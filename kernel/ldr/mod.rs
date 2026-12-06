@@ -16,14 +16,13 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::{PassiveRank, RankedMutex};
+use crate::ex::pushlock::{PassiveRank, PushLock, RankedMutex};
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock};
 use crate::mm::{self, PAGE_SIZE, map};
 use crate::{arch, export};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
 use nk_ke::BootOnce;
@@ -80,16 +79,60 @@ fn unmap_view(view: u64, pages: usize) {
     }
 }
 
-/// The bytes of a loaded image, through its view.
+/// Ref-pinned read-only view of a loaded image registered in [`MODULES`].
 ///
-/// # Safety
-/// The image stays loaded for as long as the slice is used. That holds
-/// while code of the image is on a live stack, which is when its
-/// function table is wanted.
-pub unsafe fn view<'a>(module: &Module) -> &'a [u8] {
-    // SAFETY: `map_view` mapped `size` bytes there, which nothing can
-    // write; per the contract they are still mapped.
-    unsafe { core::slice::from_raw_parts(module.view as *const u8, module.size as usize) }
+/// Holding a `ModuleView` increments the image's `view_users` count in
+/// `MODULES`, preventing [`drain_remove_module`] from removing the module or
+/// unmapping its read-only view until the `ModuleView` is dropped. Therefore
+/// [`ModuleView::bytes`] yields a safe slice whose lifetime is bounded by
+/// `&self`.
+pub struct ModuleView {
+    module: Module,
+}
+
+impl ModuleView {
+    /// Metadata for the pinned image.
+    #[inline]
+    pub fn module(&self) -> &Module {
+        &self.module
+    }
+
+    /// The entire read-only view of this image, safe for the borrow of `self`.
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `self` owns one `view_users` pin in `MODULES`, preventing
+        // `drain_remove_module` / `unmap_view` from unmapping `self.module.view`
+        // while `self` is borrowed; `map_view` mapped `size` immutable bytes.
+        unsafe {
+            core::slice::from_raw_parts(self.module.view as *const u8, self.module.size as usize)
+        }
+    }
+}
+
+impl Drop for ModuleView {
+    fn drop(&mut self) {
+        MODULES.lock().unpin_view(self.module.base);
+    }
+}
+
+/// Pin the loaded image containing `address` so its read-only view cannot be
+/// unmapped while the returned [`ModuleView`] is alive.
+pub fn pin_module(address: u64) -> Option<ModuleView> {
+    MODULES
+        .lock()
+        .pin_view(address)
+        .map(|module| ModuleView { module })
+}
+
+/// Mark the module at `base` as closing its view and wait until every active
+/// [`ModuleView`] reader drops before removing it from [`MODULES`].
+fn drain_remove_module(base: u64) -> Option<Module> {
+    loop {
+        match MODULES.lock().try_remove_for_unmap(base)? {
+            Ok(module) => return Some(module),
+            Err(()) => crate::ke::thread::yield_now(),
+        }
+    }
 }
 
 /// Remember where the boot files are, and enter the kernel's own image
@@ -214,23 +257,29 @@ impl VaQuarantine {
     }
 }
 
-/// What serialises loading and unloading, and the libraries, which
-/// belong to whoever holds it.
-struct Loader {
-    mutex: RankedMutex,
-    libraries: UnsafeCell<Vec<Library>>,
-    quarantine: UnsafeCell<VaQuarantine>,
+/// Internal mutable loader tables protected by a non-reentrant leaf
+/// [`PushLock`] (`PassiveRank::LdrState`).
+struct LoaderState {
+    libraries: Vec<Library>,
+    quarantine: VaQuarantine,
 }
 
-// SAFETY: the mutex is reached through the kernel's mutex routines,
-// which lock for themselves; `libraries` and `quarantine` only by the thread
-// that holds the mutex (`serialised`).
-unsafe impl Sync for Loader {}
+/// What serialises loading and unloading (`mutex`, re-entrant across nested
+/// imports) and the loader's internal tables (`state`, non-reentrant leaf lock).
+struct Loader {
+    mutex: RankedMutex,
+    state: PushLock<LoaderState>,
+}
 
 static LOADER: Loader = Loader {
     mutex: RankedMutex::new_uninit(PassiveRank::LdrLoader),
-    libraries: UnsafeCell::new(Vec::new()),
-    quarantine: UnsafeCell::new(VaQuarantine::new()),
+    state: PushLock::ranked(
+        PassiveRank::LdrState,
+        LoaderState {
+            libraries: Vec::new(),
+            quarantine: VaQuarantine::new(),
+        },
+    ),
 };
 
 /// Run `f` as the one load or unload in progress. The mutex is taken
@@ -242,12 +291,12 @@ fn serialised<R>(f: impl FnOnce() -> R) -> R {
     crate::ke::seh::drop_on_unwind(LOADER.mutex.lock(), |_| f())
 }
 
-/// Run `f` on the list of libraries. For the thread that holds the
-/// loader's mutex (`serialised`); `f` neither loads nor unloads, so no
-/// two calls are ever in progress at once.
+/// Run `f` on the list of libraries under the non-reentrant `LOADER.state`
+/// lock. `f` neither loads nor unloads, enforcing exclusive `&mut` access at
+/// runtime even across re-entrant `LOADER.mutex` acquisitions.
 fn with_libraries<R>(f: impl FnOnce(&mut Vec<Library>) -> R) -> R {
-    // SAFETY: per the contract above, this is the only reference.
-    f(unsafe { &mut *LOADER.libraries.get() })
+    let mut state = LOADER.state.lock();
+    f(&mut state.libraries)
 }
 
 /// How deep nested library imports may go. Mutual/circular imports (such
@@ -354,10 +403,8 @@ fn export_address(
     held: &mut Vec<u64>,
     hops: usize,
 ) -> Option<u64> {
-    // SAFETY: the image is loaded, and stays loaded while the loader's
-    // mutex is held, which it is by every caller.
-    let image = unsafe { view(module) };
-    let exports = Exports::parse(image, module.exports).ok()??;
+    let view = pin_module(module.base)?;
+    let exports = Exports::parse(view.bytes(), module.exports).ok()??;
     let export = match symbol {
         Symbol::Name(name) => exports.by_name(name),
         Symbol::Ordinal(ordinal) => exports.by_ordinal(u32::from(ordinal)),
@@ -618,9 +665,11 @@ fn library(
 /// The address of `name` among the exports of the library `module`
 /// itself: a routine the loader calls.
 fn own_export(module: &Module, name: &[u8]) -> Option<u64> {
-    // SAFETY: as in `export_address`.
-    let image = unsafe { view(module) };
-    match Exports::parse(image, module.exports).ok()??.by_name(name) {
+    let view = pin_module(module.base)?;
+    match Exports::parse(view.bytes(), module.exports)
+        .ok()??
+        .by_name(name)
+    {
         Ok(Some(Export::Rva(rva))) => Some(module.base + u64::from(rva)),
         _ => None,
     }
@@ -632,7 +681,7 @@ fn own_export(module: &Module, name: &[u8]) -> Option<u64> {
 /// pre-existing libraries are released via [`drop_importer`].
 fn rollback_pending(pending: Vec<PendingInit>) {
     for entry in &pending {
-        MODULES.lock().remove(entry.image.base);
+        drain_remove_module(entry.image.base);
     }
     for entry in pending {
         release(&entry.image, false);
@@ -665,11 +714,11 @@ fn rollback_transaction(
     }
     let mut rem_list: Vec<PendingInit> = Vec::new();
     for entry in &initialized {
-        MODULES.lock().remove(entry.0.image.base);
+        drain_remove_module(entry.0.image.base);
     }
-    MODULES.lock().remove(failed.image.base);
+    drain_remove_module(failed.image.base);
     for entry in remaining {
-        MODULES.lock().remove(entry.image.base);
+        drain_remove_module(entry.image.base);
         if rem_list.try_reserve(1).is_ok() {
             rem_list.push(entry);
         } else {
@@ -891,15 +940,14 @@ pub fn discard_init(image: &Image) {
         return;
     }
     serialised(|| {
-        let Some(module) = MODULES.lock().containing(image.base) else {
+        let Some(view) = pin_module(image.base) else {
             return;
         };
+        let module = view.module();
         if module.base != image.base || module.unloading {
             return;
         }
-        // SAFETY: `serialised` holds the loader mutex, keeping `module.view`
-        // live while we inspect the read-only header/section table.
-        let view_bytes = unsafe { view(&module) };
+        let view_bytes = view.bytes();
         for rva in (0..image.size as u32).step_by(PAGE_SIZE) {
             if !nk_pe::image_page_has_discardable_init(view_bytes, rva) {
                 continue;
@@ -1122,7 +1170,7 @@ fn load_image(
         Ok(())
     })();
     if let Err(e) = built {
-        MODULES.lock().remove(base);
+        drain_remove_module(base);
         release(&image, false);
         unmap_view(view, pages);
         return Err(e);
@@ -1529,7 +1577,7 @@ fn load_session_inner(
         Err(e) => {
             rollback_pending(pending);
             drop(first_priv_frames);
-            MODULES.lock().remove(base);
+            drain_remove_module(base);
             unmap_view(view, pages);
             mm::session::free_session_image_va(base, pages);
             for &lib in &held {
@@ -1541,7 +1589,7 @@ fn load_session_inner(
     if let Err(err) = commit_pending(pending) {
         mm::session::unmap_session_image_range(pdpt, base, pages);
         drop(first_priv_frames);
-        MODULES.lock().remove(base);
+        drain_remove_module(base);
         unmap_view(view, pages);
         mm::session::free_session_image_va(base, pages);
         for &lib in &held {
@@ -1587,17 +1635,16 @@ fn load_session_inner(
 fn release(image: &Image, quarantine_va: bool) {
     // SAFETY: the image is unloaded or never ran: nothing runs in it or
     // refers to it any more.
-    unsafe {
-        map::unmap(image.base, image.pages);
-        if quarantine_va && image.pages != 0 {
-            // SAFETY: caller holds `LOADER` mutex (`serialised`).
-            let evicted = (*LOADER.quarantine.get()).push(image.base, image.pages);
-            if let Some((old_base, old_pages)) = evicted {
-                map::free_va(old_base, old_pages);
-            }
-        } else {
-            map::free_va(image.base, image.pages);
+    unsafe { map::unmap(image.base, image.pages) };
+    if quarantine_va && image.pages != 0 {
+        let evicted = LOADER.state.lock().quarantine.push(image.base, image.pages);
+        if let Some((old_base, old_pages)) = evicted {
+            // SAFETY: quarantined VA range was already unmapped and is no longer referenced.
+            unsafe { map::free_va(old_base, old_pages) };
         }
+    } else {
+        // SAFETY: unmapped above and no longer referenced.
+        unsafe { map::free_va(image.base, image.pages) };
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
     unsafe { mm::free_frames(image.phys, image.pages) };
@@ -1633,7 +1680,7 @@ pub unsafe fn unload(image: Image) {
 
 /// As [`unload`], for the holder of the loader's mutex.
 fn unload_image(image: Image) {
-    let module = MODULES.lock().remove(image.base);
+    let module = drain_remove_module(image.base);
     // The image's addresses go back first, so that the next image of
     // this size is given them again and its view the view's.
     release(&image, true);
@@ -1727,9 +1774,8 @@ pub fn module_named(name: &str) -> Option<Module> {
 /// (following forwarders to already-loaded modules or the kernel).
 pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
     fn walk(module: &Module, symbol: Symbol<'_>, hops: usize) -> Option<u64> {
-        // SAFETY: called under `serialised`, so loaded modules stay mapped.
-        let image = unsafe { view(module) };
-        let exports = Exports::parse(image, module.exports).ok()??;
+        let view = pin_module(module.base)?;
+        let exports = Exports::parse(view.bytes(), module.exports).ok()??;
         let entry = match symbol {
             Symbol::Name(n) => exports.by_name(n),
             Symbol::Ordinal(o) => exports.by_ordinal(u32::from(o)),
@@ -1789,18 +1835,14 @@ pub fn module_containing(address: u64) -> Option<Module> {
 }
 
 /// Inspect the read-only view of the loaded image containing `address` while
-/// serialized against concurrent image unloads (at `PASSIVE_LEVEL`).
+/// pinned against concurrent image unloads.
 pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) -> Option<R> {
-    serialised(|| {
-        let module = MODULES.lock().containing(address)?;
-        if module.unloading {
-            return None;
-        }
-        // SAFETY: `serialised` holds the loader mutex, preventing `unload_image`
-        // from unmapping `module.view` for the duration of `f`.
-        let image = unsafe { view(&module) };
-        Some(f(&module, image))
-    })
+    let view = pin_module(address)?;
+    let module = view.module();
+    if module.unloading {
+        return None;
+    }
+    Some(f(module, view.bytes()))
 }
 
 /// Where `address` is, for the report of a fatal error: prints as

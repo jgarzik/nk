@@ -121,6 +121,8 @@ pub enum PassiveRank {
     GenericCallDpc = 35,
     /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
     Firmware = 36,
+    /// Kernel loader library table and VA quarantine state (`ldr::LOADER::state`).
+    LdrState = 37,
 }
 
 impl PassiveRank {
@@ -162,6 +164,7 @@ impl PassiveRank {
             PassiveRank::FsRtlContext => 33,
             PassiveRank::GenericCallDpc => 34,
             PassiveRank::Firmware => 35,
+            PassiveRank::LdrState => 36,
         }
     }
 }
@@ -204,8 +207,9 @@ const _: () = {
         PassiveRank::FsRtlContext,
         PassiveRank::GenericCallDpc,
         PassiveRank::Firmware,
+        PassiveRank::LdrState,
     ];
-    assert!(ALL.len() == 36, "ALL must cover every PassiveRank variant");
+    assert!(ALL.len() == 37, "ALL must cover every PassiveRank variant");
     let mut i = 0;
     while i < ALL.len() {
         assert!(ALL[i].ordinal() == i, "PassiveRank::ALL out of sync");

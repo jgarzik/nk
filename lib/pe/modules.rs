@@ -28,6 +28,10 @@ pub struct Module {
     pub references: u32,
     /// Unload has been claimed: no new importer may bind to this image.
     pub unloading: bool,
+    /// Active [`ModuleView`] readers pinning this image's read-only view.
+    view_users: u32,
+    /// Unmap has begun: reject new view pins so `view_users` drains to zero.
+    view_closing: bool,
     /// Its place in the order images were loaded in, given when it is
     /// entered in a table.
     order: u64,
@@ -53,6 +57,8 @@ impl Module {
             library: false,
             references: 0,
             unloading: false,
+            view_users: 0,
+            view_closing: false,
             order: 0,
         })
     }
@@ -213,6 +219,48 @@ impl<const N: usize> Modules<N> {
             .flatten()
             .copied()
             .find(|m| m.contains(address))
+    }
+
+    /// Pin the read-only view of the image containing `address` by incrementing
+    /// its active view-reader count. Returns `None` if no image covers `address`
+    /// or its view is already closing for unmap.
+    pub fn pin_view(&mut self, address: u64) -> Option<Module> {
+        let module = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|m| m.contains(address))?;
+        if module.view_closing {
+            return None;
+        }
+        module.view_users = module.view_users.checked_add(1)?;
+        Some(*module)
+    }
+
+    /// Release one view pin previously acquired by [`Self::pin_view`].
+    pub fn unpin_view(&mut self, base: u64) {
+        if let Some(module) = self.slots.iter_mut().flatten().find(|m| m.base == base) {
+            module.view_users = module.view_users.saturating_sub(1);
+        }
+    }
+
+    /// Mark the image at `base` as closing its view and remove it once all
+    /// active [`Self::pin_view`] holders have dropped.
+    ///
+    /// Returns `None` if no image is loaded at `base`, `Some(Ok(module))` once
+    /// removed with zero active view readers, or `Some(Err(()))` if readers are
+    /// still active (with `view_closing` now set so no new pins can start).
+    pub fn try_remove_for_unmap(&mut self, base: u64) -> Option<Result<Module, ()>> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.is_some_and(|m| m.base == base))?;
+        let module = slot.as_mut()?;
+        module.view_closing = true;
+        if module.view_users != 0 {
+            return Some(Err(()));
+        }
+        slot.take().map(Ok)
     }
 }
 
@@ -420,5 +468,28 @@ mod tests {
         // Canceling a failed `DllUnload` restores bindability.
         table.cancel_unload(0x2000);
         assert_eq!(table.count_importer(0x2000, 1), Some(1));
+    }
+
+    #[test]
+    fn view_pin_delays_unmap_removal_until_released() {
+        let mut table = Modules::<4>::new();
+        table.insert(module("drv.sys", 0x2000, 0x1000)).unwrap();
+        let pinned = table.pin_view(0x2100).unwrap();
+        assert_eq!(pinned.base, 0x2000);
+        // `begin_unload` (DriverUnload running) still allows pinning for SEH/unwind.
+        assert!(table.begin_unload(0x2000));
+        assert!(table.pin_view(0x2200).is_some());
+        // `try_remove_for_unmap` marks view closing and waits while `view_users > 0`.
+        assert_eq!(table.try_remove_for_unmap(0x2000), Some(Err(())));
+        // Once closing, new pins are rejected so the count drains monotonically.
+        assert_eq!(table.pin_view(0x2100), None);
+        table.unpin_view(0x2000);
+        assert_eq!(table.try_remove_for_unmap(0x2000), Some(Err(())));
+        table.unpin_view(0x2000);
+        assert_eq!(
+            table.try_remove_for_unmap(0x2000).unwrap().unwrap().base,
+            0x2000
+        );
+        assert_eq!(table.try_remove_for_unmap(0x2000), None);
     }
 }

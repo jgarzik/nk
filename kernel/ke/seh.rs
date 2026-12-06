@@ -946,7 +946,7 @@ fn frame_of(
     let pc = cpu::pc(context);
     let regs = cpu::regs(context);
     *caller = *context;
-    let Some(module) = ldr::module_containing(pc) else {
+    let Some(view) = ldr::pin_module(pc) else {
         // Code in no image cannot be waiting for a call to return. An
         // interrupt can find the processor there: a call through a
         // pointer that leads nowhere faults at its target, with the
@@ -965,17 +965,15 @@ fn frame_of(
             caller_interrupted: false,
         });
     };
+    let module = *view.module();
     let offset = pc - module.base;
     let failed = |error| WalkError::Unwind {
         module,
         offset,
         error,
     };
-    // SAFETY: the image's code is on the stack being walked, which is
-    // this thread's own: it cannot be unloaded meanwhile.
-    let image = unsafe { ldr::view(&module) };
     let step = frames::step(
-        image,
+        view.bytes(),
         module.pdata,
         offset as u32,
         &regs,
@@ -983,6 +981,7 @@ fn frame_of(
         &mut read,
     )
     .map_err(failed)?;
+    drop(view);
     let Some(step) = step else {
         // Only interrupted code can be a leaf.
         if !interrupted {
@@ -1295,18 +1294,22 @@ pub unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
     unsafe { unwind(frame, target, core::ptr::null_mut(), 0) }
 }
 
-/// The bytes of an image from `address` to the image's end, through the
-/// image's view: what a handler's data is read from.
-fn image_from(address: u64) -> &'static [u8] {
-    let Some(module) = ldr::module_containing(address) else {
+/// Pin the loaded image covering `address` and read the next scope-table entry
+/// starting at `address`, releasing the view pin before returning so no
+/// `ModuleView` lives across filter, `__finally`, or `RtlUnwindEx` jumps.
+fn next_scope_entry(
+    address: u64,
+    pc: u32,
+    phase: Phase,
+    index: u32,
+) -> Result<Option<(u32, Action)>, nk_unwind::UnwindError> {
+    let Some(view) = ldr::pin_module(address) else {
         kd::bugcheck(format_args!(
             "a language handler's data at {address:#x} is in no image"
         ));
     };
-    // SAFETY: the image has a frame on the stack being dispatched, so
-    // it stays loaded for as long as the caller uses the bytes.
-    let image = unsafe { ldr::view(&module) };
-    &image[(address - module.base) as usize..]
+    let off = (address - view.module().base) as usize;
+    scope::next(&view.bytes()[off..], pc, phase, index)
 }
 
 /// `EXCEPTION_FILTER`: the filter expression of a `__except`.
@@ -1340,7 +1343,7 @@ pub unsafe extern "C" fn __C_specific_handler(
         )
     };
     let base = given.ImageBase;
-    let table = image_from(given.HandlerData as u64);
+    let handler_data = given.HandlerData as u64;
     let pc = (cpu::scope_pc(&given) - base) as u32;
     let phase = if flags & EXCEPTION_UNWIND == 0 {
         Phase::Search
@@ -1352,7 +1355,7 @@ pub unsafe extern "C" fn __C_specific_handler(
     };
     let mut index = given.ScopeIndex;
     loop {
-        let (found, action) = match scope::next(table, pc, phase, index) {
+        let (found, action) = match next_scope_entry(handler_data, pc, phase, index) {
             Ok(Some(next)) => next,
             Ok(None) => return EXCEPTION_CONTINUE_SEARCH,
             Err(error) => kd::bugcheck(format_args!(
