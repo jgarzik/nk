@@ -994,12 +994,13 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_INVALID_PARAMETER;
     }
     let me = thread::current();
-    // SAFETY: `me` is the running thread; read its APC-disable and nesting counters.
-    let (apc_disable, nesting, tf_ptr, ef_ptr) = unsafe {
-        let combined = thread::object_field::<u32>(me, thread_layout::KERNEL_APC_DISABLE).read();
+    let apc_disable =
+        thread::CurrentThread::get().map_or(0, |ct| ct.thread().combined_apc_disable());
+    // SAFETY: `me` is the running thread; read its nesting counter and trap frame.
+    let (nesting, tf_ptr, ef_ptr) = unsafe {
         let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
         let tf = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read();
-        (combined, nest, tf, thread::active_ef())
+        (nest, tf, thread::active_ef())
     };
     if apc_disable != 0 || tf_ptr == 0 {
         return STATUS_INVALID_PARAMETER;

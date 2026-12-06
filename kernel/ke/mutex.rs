@@ -488,10 +488,7 @@ impl Drop for FastMutexUnsafeGuard {
 /// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled):
 /// whether the thread is in a critical or guarded region.
 pub extern "C" fn KeAreApcsDisabled() -> u8 {
-    // The kernel and special counts together: `CombinedApcDisable`.
-    // SAFETY: an aligned 32-bit field of the running thread's block.
-    let combined =
-        unsafe { thread::object_field::<u32>(thread::current(), KERNEL_APC_DISABLE).read() };
+    let combined = thread::CurrentThread::get().map_or(0, |me| me.thread().combined_apc_disable());
     u8::from(combined != 0)
 }
 

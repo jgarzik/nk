@@ -3104,6 +3104,8 @@ unsafe impl ForeignAbi for nk_ntabi::ke::KTIMER2 {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KDPC {}
 // SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::KENTROPY_TIMING_STATE {}
+// SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::LIST_ENTRY {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ex::WORK_QUEUE_ITEM {}
