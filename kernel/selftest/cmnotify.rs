@@ -165,8 +165,7 @@ impl Watcher {
         let five_seconds = -50_000_000i64;
         // SAFETY: the watcher's event and sentinel status block.
         unsafe {
-            let waited =
-                wait::KeWaitForSingleObject(self.event.cast(), 0, 0, 0, &raw const five_seconds);
+            let waited = wait::wait(Some(self.event.cast()), Some(five_seconds));
             waited == 0 && (*self.status).Status == 0x7777 && (*self.status).Information == 0x7777
         }
     }

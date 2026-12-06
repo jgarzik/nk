@@ -1,0 +1,21 @@
+# Exports implemented in `kernel/kd`.
+
+impl safe DbgBreakPoint() => kd::debugger::DbgBreakPoint
+impl safe DbgBreakPointWithStatus(u32) => kd::debugger::DbgBreakPointWithStatus
+impl unsafe KdAcquireDebuggerLock(*mut u8) => kd::debugger::KdAcquireDebuggerLock
+impl safe_key KdChangeOption(u32, u32, *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut u32) -> nk_ntabi::status::NTSTATUS => kd::debugger::KdChangeOption
+impl safe_key KdDeregisterPowerHandler(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => kd::debugger::KdDeregisterPowerHandler
+impl safe KdDisableDebugger() -> nk_ntabi::status::NTSTATUS => kd::debugger::KdDisableDebugger
+impl safe KdEnableDebugger() -> nk_ntabi::status::NTSTATUS => kd::debugger::KdEnableDebugger
+impl safe KdPowerTransitionEx(u32, u8) -> nk_ntabi::status::NTSTATUS => kd::debugger::KdPowerTransitionEx
+impl safe KdPollBreakIn() -> u8 => kd::debugger::KdPollBreakIn
+impl safe KdRefreshDebuggerNotPresent() -> u8 => kd::debugger::KdRefreshDebuggerNotPresent
+impl unsafe KdRegisterPowerHandler(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => kd::debugger::KdRegisterPowerHandler
+impl unsafe KdReleaseDebuggerLock(u8) => kd::debugger::KdReleaseDebuggerLock
+impl var InitSafeBootMode => kd::variables::InitSafeBootMode
+impl var KdComPortInUse => kd::variables::KdComPortInUse
+impl var KdDebuggerEnabled => kd::variables::KdDebuggerEnabled
+impl var KdDebuggerNotPresent => kd::variables::KdDebuggerNotPresent
+impl var KdHvComPortInUse => kd::variables::KdHvComPortInUse
+impl var Mm64BitPhysicalAddress => kd::variables::Mm64BitPhysicalAddress
+impl var NtBuildNumber => kd::variables::NtBuildNumber

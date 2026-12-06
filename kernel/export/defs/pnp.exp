@@ -1,0 +1,31 @@
+# Exports implemented in `kernel/pnp`.
+
+impl safe IoGetConfigurationInformation() -> *mut nk_ntabi::pnp::CONFIGURATION_INFORMATION => pnp::export::IoGetConfigurationInformation
+impl unsafe IoGetDeviceNumaNode(*mut nk_ntabi::io::DEVICE_OBJECT, *mut u16) -> nk_ntabi::status::NTSTATUS => pnp::export::IoGetDeviceNumaNode
+impl unsafe IoGetDeviceProperty(*mut nk_ntabi::io::DEVICE_OBJECT, u32, u32, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => pnp::export::IoGetDeviceProperty
+partial unsafe IoGetDevicePropertyData(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::pnp::DEVPROPKEY, u32, u32, u32, *mut u8, *mut u32, *mut u32) -> nk_ntabi::status::NTSTATUS => pnp::export::IoGetDevicePropertyData
+impl unsafe IoInvalidateDeviceRelations(*mut nk_ntabi::io::DEVICE_OBJECT, u32) => pnp::export::IoInvalidateDeviceRelations
+impl unsafe IoInvalidateDeviceState(*mut nk_ntabi::io::DEVICE_OBJECT) => pnp::export::IoInvalidateDeviceState
+partial unsafe IoReportDetectedDevice(*mut nk_ntabi::io::DRIVER_OBJECT, i32, u32, u32, *mut core::ffi::c_void, *mut core::ffi::c_void, u8, *mut *mut nk_ntabi::io::DEVICE_OBJECT) -> nk_ntabi::status::NTSTATUS => pnp::root::IoReportDetectedDevice
+impl unsafe IoReportTargetDeviceChangeAsynchronous(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::pnp::TARGET_DEVICE_CUSTOM_NOTIFICATION, usize, usize) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoReportTargetDeviceChangeAsynchronous
+impl unsafe IoOpenDeviceRegistryKey(*mut nk_ntabi::io::DEVICE_OBJECT, u32, u32, *mut nk_ntabi::ob::Handle) -> nk_ntabi::status::NTSTATUS => pnp::export::IoOpenDeviceRegistryKey
+impl unsafe IoRegisterDeviceInterface(*mut nk_ntabi::io::DEVICE_OBJECT, *const [u8; 16], *const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoRegisterDeviceInterface
+partial unsafe IoReserveDependency(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::io::UNICODE_STRING, u32) -> nk_ntabi::status::NTSTATUS => pnp::depend::IoReserveDependency
+partial unsafe IoResolveDependency(*const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::io::DEVICE_OBJECT) -> nk_ntabi::status::NTSTATUS => pnp::depend::IoResolveDependency
+partial unsafe IoSetDependency(*mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::DEVICE_OBJECT, u32) -> nk_ntabi::status::NTSTATUS => pnp::depend::IoSetDependency
+impl unsafe IoDuplicateDependency(*mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::DEVICE_OBJECT) -> nk_ntabi::status::NTSTATUS => pnp::depend::IoDuplicateDependency
+impl unsafe IoTestDependency(*mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::DEVICE_OBJECT, u32) -> u8 => pnp::depend::IoTestDependency
+impl unsafe IoRequestDeviceEject(*mut nk_ntabi::io::DEVICE_OBJECT) => pnp::export::IoRequestDeviceEject
+impl unsafe IoRequestDeviceEjectEx(*mut nk_ntabi::io::DEVICE_OBJECT, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut nk_ntabi::io::DRIVER_OBJECT) -> nk_ntabi::status::NTSTATUS => pnp::export::IoRequestDeviceEjectEx
+impl unsafe IoRequestDeviceRemovalForReset(*mut nk_ntabi::io::DEVICE_OBJECT, u32) -> nk_ntabi::status::NTSTATUS => pnp::export::IoRequestDeviceRemovalForReset
+partial unsafe IoRegisterPlugPlayNotification(u32, u32, *const core::ffi::c_void, *mut nk_ntabi::io::DRIVER_OBJECT, usize, usize, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoRegisterPlugPlayNotification
+impl unsafe IoSetDeviceInterfacePropertyData(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::pnp::DEVPROPKEY, u32, u32, u32, u32, *const u8) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoSetDeviceInterfacePropertyData
+impl unsafe IoSetDeviceInterfaceState(*const nk_ntabi::io::UNICODE_STRING, u8) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoSetDeviceInterfaceState
+impl unsafe IoUnregisterPlugPlayNotification(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoUnregisterPlugPlayNotification
+impl unsafe IoUnregisterPlugPlayNotificationEx(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoUnregisterPlugPlayNotificationEx
+impl unsafe IoSetDevicePropertyData(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::pnp::DEVPROPKEY, u32, u32, u32, u32, *const u8) -> nk_ntabi::status::NTSTATUS => pnp::export::IoSetDevicePropertyData
+impl unsafe IoGetDeviceInterfaces(*const [u8; 16], *mut nk_ntabi::io::DEVICE_OBJECT, u32, *mut *mut u16) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoGetDeviceInterfaces
+partial unsafe IoReportRootDevice(*mut nk_ntabi::io::DRIVER_OBJECT) -> nk_ntabi::status::NTSTATUS => pnp::root::IoReportRootDevice
+impl unsafe IoReportTargetDeviceChange(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::pnp::TARGET_DEVICE_CUSTOM_NOTIFICATION) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoReportTargetDeviceChange
+impl unsafe IoOpenDeviceInterfaceRegistryKey(*const nk_ntabi::io::UNICODE_STRING, u32, *mut nk_ntabi::ob::Handle) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoOpenDeviceInterfaceRegistryKey
+impl unsafe IoReportResourceForDetection(*mut nk_ntabi::io::DRIVER_OBJECT, *mut core::ffi::c_void, u32, *mut nk_ntabi::io::DEVICE_OBJECT, *mut core::ffi::c_void, u32, *mut u8) -> nk_ntabi::status::NTSTATUS => pnp::export::IoReportResourceForDetection

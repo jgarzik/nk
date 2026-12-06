@@ -499,7 +499,7 @@ pub unsafe extern "C" fn ExAcquireResourceSharedLite(resource: *mut ERESOURCE, w
 pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::KeEnterCriticalRegion();
+    crate::ke::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, None) };
     crate::ps::process::PsGetCurrentThreadWin32Thread()
@@ -514,7 +514,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
 pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::KeEnterCriticalRegion();
+    crate::ke::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
     crate::ps::process::PsGetCurrentThreadWin32Thread()
@@ -528,7 +528,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
 pub unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::KeEnterCriticalRegion();
+    crate::ke::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
     crate::ps::process::PsGetCurrentThreadWin32Thread()
@@ -542,7 +542,7 @@ pub unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
 pub unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
     unsafe { ExReleaseResourceLite(resource) };
-    crate::ke::mutex::KeLeaveCriticalRegion();
+    crate::ke::mutex::leave_critical_region();
 }
 
 /// [`ExAcquireSharedStarveExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquiresharedstarveexclusive).
@@ -791,7 +791,7 @@ mod embedded_tests {
     use super::*;
 
     use super::super::stress;
-    use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+    use crate::ke::mutex::{enter_critical_region, leave_critical_region};
     use crate::test::Slot;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use nk_ex::resource::RESOURCE_OWNED_EXCLUSIVE;
@@ -918,7 +918,7 @@ mod embedded_tests {
     }
 
     fn helper(mode: usize) {
-        KeEnterCriticalRegion();
+        enter_critical_region();
         match mode {
             WANTS_SHARED => {
                 for (tried, got) in TRIED.iter().zip([exclusive(false), shared(false)]) {
@@ -943,7 +943,7 @@ mod embedded_tests {
                 }
             }
         }
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 
     fn start(mode: usize) -> Result<(), &'static str> {
@@ -982,7 +982,7 @@ mod embedded_tests {
             return Err("a new resource is not free");
         }
         let mut acquired = 0;
-        KeEnterCriticalRegion();
+        enter_critical_region();
         let result = (|| {
             let flag = RESOURCE_OWNED_EXCLUSIVE;
             let ways: [fn() -> bool; 5] = [
@@ -1045,7 +1045,7 @@ mod embedded_tests {
             acquired += 3;
             Ok(())
         })();
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         result?;
         // SAFETY: the static resource, which nobody owns.
         if unsafe { ExReinitializeResourceLite(res()) } != STATUS_SUCCESS || held() != (false, 0, 0)
@@ -1062,7 +1062,7 @@ mod embedded_tests {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         exclusive(true);
         let result = start(WANTS_SHARED).and_then(|()| {
             if !stress::until(stress::PROMPT_MS, || waiters() == (0, 1)) {
@@ -1096,7 +1096,7 @@ mod embedded_tests {
             }
             Ok(())
         });
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         result?;
         finish(before)?;
         delete(pool_before)
@@ -1110,7 +1110,7 @@ mod embedded_tests {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         shared(true);
         let mut owed = 1;
         let result = start(WANTS_EXCLUSIVE).and_then(|()| {
@@ -1143,11 +1143,11 @@ mod embedded_tests {
         for left in (0..owed).rev() {
             let_go();
             if left == 1 && result.is_ok() && held() != (false, 1, 0) {
-                KeLeaveCriticalRegion();
+                leave_critical_region();
                 return Err("one release of two gave up the resource");
             }
         }
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         result?;
         if !stress::until(stress::PROMPT_MS, || inside() == 1) {
             return Err("the exclusive waiter was never let in after the owner let go");
@@ -1158,12 +1158,12 @@ mod embedded_tests {
         if waiters() != (0, 0) {
             return Err("after the hand-over somebody is still counted as waiting");
         }
-        KeEnterCriticalRegion();
+        enter_critical_region();
         let got = shared(false);
         if got {
             let_go();
         }
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         if got {
             return Err("a resource owned exclusively was shared without waiting");
         }
@@ -1174,10 +1174,10 @@ mod embedded_tests {
     const SHARERS: u32 = 12;
 
     fn sharer(_: usize) {
-        KeEnterCriticalRegion();
+        enter_critical_region();
         shared(true);
         stay(held() == (false, 1, 0), false);
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 
     /// More threads share the resource than its first owner table has room
@@ -1249,7 +1249,7 @@ mod embedded_tests {
 
     fn contender(index: usize) {
         for round in 0..ROUNDS {
-            KeEnterCriticalRegion();
+            enter_critical_region();
             match (round + index as u64) % 5 {
                 0 => {
                     // Exclusive, taken twice over, then turned shared.
@@ -1287,7 +1287,7 @@ mod embedded_tests {
                     unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
                 }
             }
-            KeLeaveCriticalRegion();
+            leave_critical_region();
         }
     }
 

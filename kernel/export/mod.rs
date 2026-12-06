@@ -9,9 +9,8 @@
 //! corpus imports them, not to fill out the Windows export list.
 
 use crate::rtl;
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use nk_ke::BootOnce;
+
+mod shims;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -35,128 +34,78 @@ impl State {
     }
 }
 
+/// A kernel variable exported to drivers: the PE import binder resolves a
+/// driver's IAT slot to `self.address()`, which has the exact layout of `T`.
+///
+/// Exported pointer variables hold `&'static U` (for any `U: Sync`), avoiding
+/// hand-rolled `unsafe impl Sync` wrappers per subsystem.
+#[repr(transparent)]
+pub struct Variable<T>(pub(crate) T);
+
+impl<T> Variable<T> {
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// The address drivers import.
+    pub const fn address(&'static self) -> *const () {
+        (&raw const self.0).cast()
+    }
+}
+
+impl<T> Variable<&'static T> {
+    /// The pointed-to static object address that drivers read from this
+    /// exported pointer variable.
+    #[cfg(feature = "selftest")]
+    pub const fn value(&self) -> *const T {
+        core::ptr::from_ref(self.0)
+    }
+}
+
+/// Hardware SMAP/PAN policy of an exported symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SmapMode {
+    /// Entry arms SMAP/PAN (`clac` / `msr pan, #1`) and exit restores according
+    /// to exit IRQL.
+    Armed,
+    /// Preserves caller `AC`/`PAN` for byte/string leaves and low-level stubs.
+    Leaf,
+    /// Exported global data symbol.
+    Data,
+    /// Unimplemented trap stub.
+    Trap,
+}
+
 pub struct Export {
     module: &'static str,
     name: &'static str,
     addr: *const (),
     state: State,
+    #[allow(dead_code)]
+    smap: SmapMode,
 }
 
-// SAFETY: an `Export` is immutable and its pointer names a function.
+// SAFETY: an `Export` is immutable and its pointer names a function or static.
 unsafe impl Sync for Export {}
 
 const NT: &str = "ntoskrnl.exe";
 
-macro_rules! export {
-    ($state:ident, $path:path) => {
-        Export {
-            module: NT,
-            name: {
-                // The symbol is the last path segment.
-                let full = stringify!($path).as_bytes();
-                let mut start = full.len();
-                while start > 0 && full[start - 1] != b':' {
-                    start -= 1;
-                }
-                match core::str::from_utf8(full.split_at(start).1) {
-                    Ok(name) => name,
-                    Err(_) => panic!("non-UTF-8 export name"),
-                }
-            },
-            addr: $path as *const (),
-            state: State::$state,
-        }
-    };
-}
-
-/// A variable, not a function: the import is bound to its address.
-macro_rules! export_variable {
-    ($state:ident, $name:literal, $variable:path) => {
-        Export {
-            module: NT,
-            name: $name,
-            addr: $variable.address(),
-            state: State::$state,
-        }
-    };
-}
-
-/// A function entered through an assembly stub, exported under the
-/// name drivers import, which is not the stub's.
-macro_rules! export_entry {
-    ($state:ident, $name:literal, $entry:path) => {
-        Export {
-            module: NT,
-            name: $name,
-            addr: $entry as *const (),
-            state: State::$state,
-        }
-    };
-}
-
-/// A list of routines NK exports and does not implement: defines each
-/// (see `trap`: it takes whatever the driver passed, looks at none of
-/// it, and stops the system naming itself) and the list's `EXPORTS`.
-macro_rules! trap_list {
-    ($($name:ident),* $(,)?) => {
-        $(
-            #[doc = concat!("`", stringify!($name), "`: not implemented; stops the system.")]
-            pub extern "C" fn $name(a: usize, b: usize, c: usize, d: usize) -> ! {
-                crate::kd::bugcheck(format_args!(
-                    concat!(
-                        stringify!($name),
-                        ": NK does not implement this routine (called with {:#x}, {:#x}, {:#x}, {:#x})"
-                    ),
-                    a, b, c, d
-                ))
-            }
-        )*
-
-        pub(in crate::export) static EXPORTS: &[Export] = &[
-            $(
-                Export {
-                    module: NT,
-                    name: stringify!($name),
-                    addr: $name as *const (),
-                    state: State::Traps,
-                },
-            )*
-        ];
-    };
-}
-
-mod list;
-
-/// Every export, list after list.
-fn all() -> impl Iterator<Item = &'static Export> {
-    list::ALL.iter().flat_map(|exports| exports.iter())
-}
-
-/// Sorted index of all kernel exports built once at boot by [`init`] for
-/// O(log N) binary-search resolution.
-static SORTED: BootOnce<Box<[&'static Export]>> = BootOnce::new();
-
-/// Build the sorted export index once at boot and verify there are no
-/// duplicate export names across `kernel/export/list/*.rs`.
-pub fn init() -> Result<(), &'static str> {
-    if SORTED.is_initialized() {
-        return Ok(());
+/// Verify a driver export's WDK maximum-IRQL contract during test boots.
+#[cfg(feature = "selftest")]
+pub(crate) fn check_irql(name: &str, max_irql: u8) {
+    let cur = crate::ke::irql::current();
+    if cur > max_irql {
+        crate::kd::verify(format_args!(
+            "{name}: called at IRQL {cur} (contract requires <= {max_irql})"
+        ));
     }
-    let count = all().count();
-    let mut entries: Vec<&'static Export> = Vec::new();
-    entries
-        .try_reserve_exact(count)
-        .map_err(|_| "no memory for kernel export index")?;
-    entries.extend(all());
-    entries.sort_unstable_by_key(|e| e.name.as_bytes());
-    for pair in entries.windows(2) {
-        if pair[0].name == pair[1].name {
-            kprintln!("export: duplicate kernel export name: {}", pair[0].name);
-            return Err("duplicate kernel export name");
-        }
-    }
-    let _ = SORTED.try_init(entries.into_boxed_slice());
-    Ok(())
+}
+
+include!(concat!(env!("OUT_DIR"), "/export_table.rs"));
+
+/// Every kernel export (sorted by symbol name at compile time by `nk-export`).
+fn all() -> core::slice::Iter<'static, Export> {
+    GENERATED_EXPORTS.iter()
 }
 
 /// The address a driver's import of `module!name` binds to.
@@ -168,15 +117,10 @@ pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
     if !is_kernel(module) {
         return None;
     }
-    if let Some(sorted) = SORTED.try_get() {
-        return sorted
-            .binary_search_by_key(&name, |e| e.name.as_bytes())
-            .ok()
-            .map(|i| sorted[i].addr as u64);
-    }
-    all()
-        .find(|e| e.name.as_bytes() == name)
-        .map(|e| e.addr as u64)
+    GENERATED_EXPORTS
+        .binary_search_by_key(&name, |e| e.name.as_bytes())
+        .ok()
+        .map(|i| GENERATED_EXPORTS[i].addr as u64)
 }
 
 /// The routines Microsoft's kernel exports by number alone that a

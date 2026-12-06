@@ -655,7 +655,7 @@ pub fn create_user_process<'s>(
     };
     let parent_ptr = parent_ref
         .as_ref()
-        .map_or_else(|| process::PsGetCurrentProcess(), ObRef::as_ptr);
+        .map_or_else(process::current_ptr, ObRef::as_ptr);
 
     let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
         let r =
@@ -744,7 +744,7 @@ pub fn create_user_process<'s>(
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
     let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
-        let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess());
+        let same_parent = core::ptr::eq(parent_ptr, process::current_ptr());
         if let Some(ref cp) = captured_params {
             if same_parent {
                 // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.

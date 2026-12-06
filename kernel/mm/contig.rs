@@ -94,14 +94,22 @@ pub extern "C" fn MmAllocateContiguousMemorySpecifyCache(
 }
 
 /// [`MmFreeContiguousMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemory).
-pub extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
-    // SAFETY: contiguous allocation is no longer referenced or used by DMA.
+///
+/// # Safety
+/// `base_address` was returned by `MmAllocateContiguousMemory*` and is no
+/// longer referenced by the CPU or any DMA master.
+pub unsafe extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
+    // SAFETY: per caller contract.
     unsafe { free(base_address.cast()) };
 }
 
 /// [`MmFreeContiguousMemorySpecifyCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreecontiguousmemoryspecifycache).
 /// The block knows its own size.
-pub extern "C" fn MmFreeContiguousMemorySpecifyCache(
+///
+/// # Safety
+/// `base_address` was returned by `MmAllocateContiguousMemory*` and is no
+/// longer referenced by the CPU or any DMA master.
+pub unsafe extern "C" fn MmFreeContiguousMemorySpecifyCache(
     base_address: *mut c_void,
     _number_of_bytes: usize,
     _cache_type: u32,

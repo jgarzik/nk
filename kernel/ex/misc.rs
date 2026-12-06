@@ -87,7 +87,7 @@ pub(crate) fn initialize_nls_files(
     default_casing_table_size: UserOut<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     default_locale_id.write_opt(0x0409u32)?;
-    let me = crate::ps::process::PsGetCurrentProcess();
+    let me = crate::ps::process::current_ptr();
     // SAFETY: `me` is the current live `EPROCESS`.
     let (base, size) = unsafe { crate::ps::sysdll::map_locale_nls_into(me) }?;
     base_address.write_opt(core::ptr::with_exposed_provenance_mut::<c_void>(
@@ -107,7 +107,7 @@ pub(crate) fn get_nls_section_ptr(
     section_pointer: UserOut<'_, *mut c_void>,
     section_size: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let me = crate::ps::process::PsGetCurrentProcess();
+    let me = crate::ps::process::current_ptr();
     // SAFETY: `me` is the current live `EPROCESS`.
     let (base, size) = unsafe { crate::ps::sysdll::map_nls_section_into(me, nls_type, code_page) }?;
     section_pointer.write_opt(core::ptr::with_exposed_provenance_mut::<c_void>(

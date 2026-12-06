@@ -523,13 +523,7 @@ fn write(
             0,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::KeWaitForSingleObject(
-                event.as_mut_ptr().cast(),
-                0,
-                0,
-                0,
-                core::ptr::null(),
-            );
+            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         super::fault::unmap_system(mdl);
         iosb.Status

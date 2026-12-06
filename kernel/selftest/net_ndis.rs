@@ -15,7 +15,7 @@
 
 use crate::io::mdl::MmMapLockedPagesSpecifyCache;
 use crate::io::service;
-use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, KeWaitForSingleObject};
+use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, wait};
 use crate::ldr;
 use crate::mm::pool;
 use crate::test::{Group, Report};
@@ -281,9 +281,9 @@ fn event_ptr(ev: &KEVENT) -> *mut KEVENT {
 }
 
 fn wait_event_ms(ev: &KEVENT, ms: i64) -> NTSTATUS {
-    let mut timeout = -(ms * 10_000);
+    let timeout = -(ms * 10_000);
     // SAFETY: `ev` is an initialized notification `KEVENT` at PASSIVE_LEVEL.
-    unsafe { KeWaitForSingleObject(event_ptr(ev).cast(), 0, 0, 0, &raw mut timeout) }
+    unsafe { wait(Some(event_ptr(ev).cast()), Some(timeout)) as i32 }
 }
 
 /// NDIS `BindAdapterHandlerEx` callback.

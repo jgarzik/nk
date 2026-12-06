@@ -67,7 +67,7 @@ pub fn terminate_process(
     exit_status: NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if process_handle.is_null() {
-        let me_proc = process::PsGetCurrentProcess();
+        let me_proc = process::current_ptr();
         // SAFETY: current process is live for the duration of this syscall.
         unsafe { user::terminate_other_threads(me_proc, exit_status) };
         return Ok(STATUS_SUCCESS);
@@ -80,7 +80,7 @@ pub fn terminate_process(
         return Ok(STATUS_SUCCESS);
     }
     let target = handle::lookup::<process::Process, process::ProcessTerminate>(process_handle, rq)?;
-    let me_proc = process::PsGetCurrentProcess();
+    let me_proc = process::current_ptr();
     if target.as_ptr() == me_proc {
         drop(target);
         user::request_terminate_current_process(exit_status);
@@ -401,7 +401,7 @@ pub fn query_information_process(
             )
         }
         PROCESS_COOKIE_CLASS => {
-            if rq.is_user() && !core::ptr::eq(proc_body, process::PsGetCurrentProcess()) {
+            if rq.is_user() && !core::ptr::eq(proc_body, process::current_ptr()) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             // SAFETY: `proc_body` is live.
@@ -696,7 +696,7 @@ unsafe fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
-    if proc_body != process::PsGetCurrentProcess() {
+    if proc_body != process::current_ptr() {
         return Err(STATUS_ACCESS_DENIED);
     }
     let len = length as usize;

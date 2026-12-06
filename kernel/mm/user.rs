@@ -28,40 +28,31 @@ pub const USER_PROBE_ADDRESS: u64 = 0x7FFF_FFFF_0000;
 /// The lowest address of the user range.
 pub const LOWEST_USER_ADDRESS: u64 = 0x1_0000;
 
-/// A variable drivers import: one word, which they read through the
-/// address their import is bound to and cannot write.
-#[repr(transparent)]
-pub struct Variable(u64);
-
-impl Variable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        (&raw const self.0).cast()
-    }
-}
-
 /// `MmUserProbeAddress`: the first address beyond the user range, which
 /// a driver's in-line probes compare with.
 #[allow(non_upper_case_globals)]
-pub static MmUserProbeAddress: Variable = Variable(USER_PROBE_ADDRESS);
+pub static MmUserProbeAddress: crate::export::Variable<u64> =
+    crate::export::Variable::new(USER_PROBE_ADDRESS);
 
 /// `MmHighestUserAddress`: the last byte of the user range, as Windows
 /// x64 has it: the 64 KiB below `MmUserProbeAddress` are never part of
 /// the range.
 #[allow(non_upper_case_globals)]
-pub static MmHighestUserAddress: Variable = Variable(USER_PROBE_ADDRESS - 0x1_0001);
+pub static MmHighestUserAddress: crate::export::Variable<u64> =
+    crate::export::Variable::new(USER_PROBE_ADDRESS - 0x1_0001);
 
 /// `MmBadPointer`: a pointer value guaranteed to cause an access violation if
 /// dereferenced (in the permanently unmapped lowest 64 KiB guard region).
 #[allow(non_upper_case_globals)]
-pub static MmBadPointer: Variable = Variable(0x1000);
+pub static MmBadPointer: crate::export::Variable<u64> = crate::export::Variable::new(0x1000);
 
 /// Lowest canonical kernel-space virtual address on x86-64 and aarch64.
 pub const SYSTEM_RANGE_START: u64 = 0xFFFF_8000_0000_0000;
 
 /// `MmSystemRangeStart`: lowest virtual address of kernel/system space.
 #[allow(non_upper_case_globals)]
-pub static MmSystemRangeStart: Variable = Variable(SYSTEM_RANGE_START);
+pub static MmSystemRangeStart: crate::export::Variable<u64> =
+    crate::export::Variable::new(SYSTEM_RANGE_START);
 
 #[cfg(feature = "selftest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,60 +8,26 @@
 
 #![allow(non_upper_case_globals)]
 
+use crate::export::Variable;
+
 /// `NlsMbOemCodePageTag`: a `BOOLEAN`, true when the OEM page has
 /// double-byte characters. 437 has none.
-#[repr(transparent)]
-pub struct Tag(u8);
-
-impl Tag {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        (&raw const self.0).cast()
-    }
-}
-
-/// The tag: 437 has no double-byte characters.
-pub static NlsMbOemCodePageTag: Tag = Tag(0);
+pub static NlsMbOemCodePageTag: Variable<u8> = Variable::new(0);
 
 /// For each byte, whether it leads a double-byte character: none do.
 static LEAD_BYTES: [u16; 256] = [0; 256];
 
-/// `NlsOemLeadByteInfo`: a pointer to the page's lead-byte table.
-#[repr(transparent)]
-pub struct LeadByteInfo(*const u16);
-
-// SAFETY: immutable, and the pointer names a static.
-unsafe impl Sync for LeadByteInfo {}
-
-impl LeadByteInfo {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        (&raw const self.0).cast()
-    }
-}
-
-/// The table no byte of which leads.
-pub static NlsOemLeadByteInfo: LeadByteInfo = LeadByteInfo(LEAD_BYTES.as_ptr());
+/// `NlsOemLeadByteInfo`: a pointer to the page's lead-byte table (no byte leads).
+pub static NlsOemLeadByteInfo: Variable<&'static [u16; 256]> = Variable::new(&LEAD_BYTES);
 
 /// `NlsMbCodePageTag`: `BOOLEAN`, true when the ANSI code page is MBCS (CP1252 is SBCS = 0).
-pub static NlsMbCodePageTag: Tag = Tag(0);
-
-/// Exported `USHORT` codepage variable (`NlsAnsiCodePage`, `NlsOemCodePage`).
-#[repr(transparent)]
-pub struct CodePage(u16);
-
-impl CodePage {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        (&raw const self.0).cast()
-    }
-}
+pub static NlsMbCodePageTag: Variable<u8> = Variable::new(0);
 
 /// `NlsAnsiCodePage`: `1252` (Windows-1252, English US).
-pub static NlsAnsiCodePage: CodePage = CodePage(1252);
+pub static NlsAnsiCodePage: Variable<u16> = Variable::new(1252);
 
 /// `NlsOemCodePage`: `437` (IBM437, English US).
-pub static NlsOemCodePage: CodePage = CodePage(437);
+pub static NlsOemCodePage: Variable<u16> = Variable::new(437);
 
 /// `RtlGetDefaultCodePage`: return default ANSI (1252) and OEM (437) code pages.
 ///

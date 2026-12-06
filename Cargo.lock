@@ -59,6 +59,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-export"
+version = "0.10.0"
+
+[[package]]
 name = "nk-fsrtl"
 version = "0.10.0"
 dependencies = [
@@ -218,6 +222,7 @@ dependencies = [
  "nk-disk",
  "nk-etw",
  "nk-ex",
+ "nk-export",
  "nk-fsrtl",
  "nk-hal",
  "nk-io",

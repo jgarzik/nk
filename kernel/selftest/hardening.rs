@@ -1468,13 +1468,7 @@ mod x64 {
                 )?;
                 // SAFETY: waiting on live spawned thread object.
                 unsafe {
-                    crate::ke::wait::KeWaitForSingleObject(
-                        child.cast(),
-                        0,
-                        0,
-                        0,
-                        core::ptr::null(),
-                    );
+                    crate::ke::wait::wait(Some(child.cast()), None);
                     crate::ob::object::dereference(child.cast());
                 }
                 let mut restored_prev = 0u32;
@@ -2023,7 +2017,7 @@ nk_harden_ss_end:
         unsafe {
             thread::assign_process(t, proc);
             thread::begin(t);
-            wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, core::ptr::null());
+            wait::wait(Some(t.cast()), None);
             object::dereference(t.cast());
         }
         Ok(())
@@ -2575,7 +2569,7 @@ nk_harden_ss_end:
         RACE_DONE.store(true, Ordering::Release);
         // SAFETY: waiting for `worker` to finish before dropping `proc_ref` and `vol`.
         unsafe {
-            wait::KeWaitForSingleObject(worker.cast(), 0, 0, 0, core::ptr::null());
+            wait::wait(Some(worker.cast()), None);
             object::dereference(worker.cast());
         }
         drop(proc_ref);
@@ -2837,9 +2831,7 @@ nk_harden_ss_end:
         // Sibling MUST already be terminated with exit status 0x1234!
         let zero_timeout: i64 = 0;
         // SAFETY: `sib` is kept alive by our reference.
-        let sib_done = unsafe {
-            wait::KeWaitForSingleObject(sib.cast(), 0, 0, 0, &raw const zero_timeout) == 0
-        };
+        let sib_done = unsafe { wait::wait(Some(sib.cast()), Some(zero_timeout)) as i32 == 0 };
         // SAFETY: `sib` is live.
         let sib_status = unsafe { thread::exit_status(sib) };
         // SAFETY: dropping our reference to `sib`.
@@ -2864,7 +2856,7 @@ nk_harden_ss_end:
             create: u8,
         ) {
             if create == 0 && pid.addr() == EXIT_WATCH_PID.load(Ordering::Acquire) {
-                EXIT_CALLER_PROC.store(process::PsGetCurrentProcess().addr(), Ordering::Release);
+                EXIT_CALLER_PROC.store(process::current_ptr().addr(), Ordering::Release);
             }
         }
         fn exit_ctx_child_thread(_: usize) {

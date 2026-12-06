@@ -154,14 +154,16 @@ pub fn init(number: u32) {
             OVERFLOW_ROOM as u64,
         )
         .unwrap_or(0);
-        // The IRQL is the GIC's priority mask, reached through its
-        // system registers: PASSIVE_LEVEL to begin with, whatever
-        // firmware left there.
-        super::gic::enable_system_registers();
-        super::gic::set_mask(0);
+        // SAFETY: x18 is reserved on this target; writing it cannot clobber
+        // compiler state. TPIDR_EL1 holds the same pointer.
         core::arch::asm!("msr tpidr_el1, {0}", "mov x18, {0}", in(reg) pcr as u64, options(nomem, nostack));
-        init_pan(number == 0);
     }
+    // The IRQL is the GIC's priority mask, reached through its
+    // system registers: PASSIVE_LEVEL to begin with, whatever
+    // firmware left there.
+    super::gic::enable_system_registers();
+    super::gic::set_mask(0);
+    init_pan(number == 0);
 }
 
 /// This CPU's PCR, read back through x18 the way a driver would find it.

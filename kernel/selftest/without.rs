@@ -46,37 +46,32 @@ fn headless_off() -> Result<(), &'static str> {
     let mut answer = [0xFFu8; 8];
     let mut size = 6usize;
     // SAFETY: a buffer and its length in locals, or neither.
-    unsafe {
-        if absent::HeadlessDispatch(1, none, 0, core::ptr::null_mut(), core::ptr::null_mut())
-            != STATUS_UNSUCCESSFUL
-            || absent::HeadlessDispatch(0x15, none, 0, core::ptr::null_mut(), core::ptr::null_mut())
-                != STATUS_UNSUCCESSFUL
-        {
-            return Err("a terminal that is not there was enabled or took data");
-        }
-        // A question: zeros, for the length given and no further.
-        if absent::HeadlessDispatch(2, none, 0, answer.as_mut_ptr().cast(), &raw mut size)
-            != STATUS_SUCCESS
-            || answer != [0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
-        {
-            return Err("a question was not answered with zeros");
-        }
-        if absent::HeadlessDispatch(2, none, 0, core::ptr::null_mut(), &raw mut size)
-            != STATUS_INVALID_PARAMETER
-        {
-            return Err("a question with nowhere to answer was not refused");
-        }
-        // Output: nowhere to go, and no failure.
-        if absent::HeadlessDispatch(
-            3,
-            c"text".as_ptr().cast(),
-            5,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ) != STATUS_SUCCESS
-        {
-            return Err("output to no terminal failed");
-        }
+    let (st1, st2, q1, q2, out) = unsafe {
+        (
+            absent::HeadlessDispatch(1, none, 0, core::ptr::null_mut(), core::ptr::null_mut()),
+            absent::HeadlessDispatch(0x15, none, 0, core::ptr::null_mut(), core::ptr::null_mut()),
+            absent::HeadlessDispatch(2, none, 0, answer.as_mut_ptr().cast(), &raw mut size),
+            absent::HeadlessDispatch(2, none, 0, core::ptr::null_mut(), &raw mut size),
+            absent::HeadlessDispatch(
+                3,
+                c"text".as_ptr().cast(),
+                5,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+        )
+    };
+    if st1 != STATUS_UNSUCCESSFUL || st2 != STATUS_UNSUCCESSFUL {
+        return Err("a terminal that is not there was enabled or took data");
+    }
+    if q1 != STATUS_SUCCESS || answer != [0, 0, 0, 0, 0, 0, 0xFF, 0xFF] {
+        return Err("a question was not answered with zeros");
+    }
+    if q2 != STATUS_INVALID_PARAMETER {
+        return Err("a question with nowhere to answer was not refused");
+    }
+    if out != STATUS_SUCCESS {
+        return Err("output to no terminal failed");
     }
     Ok(())
 }
@@ -181,14 +176,13 @@ fn no_debugger() -> Result<(), &'static str> {
     // The debugger's lock is a real one.
     let before = irql::current();
     let mut old = 0xFFu8;
-    // SAFETY: a local for the IRQL; released with what was given.
-    unsafe {
-        debugger::KdAcquireDebuggerLock(&raw mut old);
-        let held_at = irql::current();
-        debugger::KdReleaseDebuggerLock(old);
-        if old != before || held_at != irql::DISPATCH_LEVEL || irql::current() != before {
-            return Err("the debugger's lock was not held at DISPATCH_LEVEL and given back");
-        }
+    // SAFETY: a local for the IRQL.
+    unsafe { debugger::KdAcquireDebuggerLock(&raw mut old) };
+    let held_at = irql::current();
+    // SAFETY: released with what was given.
+    unsafe { debugger::KdReleaseDebuggerLock(old) };
+    if old != before || held_at != irql::DISPATCH_LEVEL || irql::current() != before {
+        return Err("the debugger's lock was not held at DISPATCH_LEVEL and given back");
     }
     if debugger::KdDisableDebugger() != STATUS_DEBUGGER_INACTIVE
         || debugger::KdEnableDebugger() != STATUS_DEBUGGER_INACTIVE
@@ -470,7 +464,8 @@ fn no_notification_states() -> Result<(), &'static str> {
     if (stamp, size, data) != (0x55, 8, [0xAA; 8]) || !subscription.is_null() {
         return Err("something was written for a state that does not exist");
     }
-    wnf::ExUnsubscribeWnfStateChange(core::ptr::null_mut());
+    // SAFETY: null subscription is a documented no-op.
+    unsafe { wnf::ExUnsubscribeWnfStateChange(core::ptr::null_mut()) };
     Ok(())
 }
 

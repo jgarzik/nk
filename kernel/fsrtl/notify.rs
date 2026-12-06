@@ -127,7 +127,7 @@ unsafe fn acquire_sync(sync: *mut c_void) {
     unsafe {
         let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
         if owner.load(Ordering::Acquire) != me {
-            crate::ke::mutex::KeEnterCriticalRegion();
+            crate::ke::mutex::enter_critical_region();
             ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
             owner.store(me, Ordering::Release);
         }
@@ -149,7 +149,7 @@ unsafe fn release_sync(sync: *mut c_void) {
             AtomicPtr::from_ptr(&raw mut (*s).owner)
                 .store(core::ptr::null_mut(), Ordering::Release);
             ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
-            crate::ke::mutex::KeLeaveCriticalRegion();
+            crate::ke::mutex::leave_critical_region();
         }
     }
 }

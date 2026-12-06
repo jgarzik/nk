@@ -15,7 +15,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::{irp, mdl, service};
-use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, KeWaitForSingleObject};
+use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, wait};
 use crate::ldr;
 use crate::mm::pool;
 use crate::test::{Group, Report};
@@ -283,25 +283,18 @@ impl WskIrp {
 
     fn wait(&mut self, mut status: NTSTATUS, timeout_ms: i64) -> Result<usize, NTSTATUS> {
         if status == STATUS_PENDING {
-            let mut timeout = -(timeout_ms * 10_000);
+            let timeout = -(timeout_ms * 10_000);
             // SAFETY: `self.event` is initialized and we are at PASSIVE_LEVEL.
-            let wait_st = unsafe {
-                KeWaitForSingleObject((&raw mut *self.event).cast(), 0, 0, 0, &raw mut timeout)
-            };
+            let wait_st =
+                unsafe { wait(Some((&raw mut *self.event).cast()), Some(timeout)) as i32 };
             if wait_st != STATUS_SUCCESS {
                 // Cancel the pending WSK IRP and wait briefly for completion so
                 // the IRP is not freed while still owned by `tcpip.sys`.
                 // SAFETY: `self.irp` is still live.
                 unsafe {
                     let _ = irp::IoCancelIrp(self.irp);
-                    let mut drain = -(2_000 * 10_000i64);
-                    let _ = KeWaitForSingleObject(
-                        (&raw mut *self.event).cast(),
-                        0,
-                        0,
-                        0,
-                        &raw mut drain,
-                    );
+                    let drain = -(2_000 * 10_000i64);
+                    let _ = wait(Some((&raw mut *self.event).cast()), Some(drain));
                 }
                 return Err(wait_st);
             }

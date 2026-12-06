@@ -18,7 +18,7 @@
 //! mounted file, else the file's device); NK attaches no filter to a
 //! file system, so no other device's callbacks lie between.
 
-use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+use crate::ke::mutex::{enter_critical_region, leave_critical_region};
 use crate::ke::seh::{self, Guard};
 use crate::mm::flush::FlushAcquire;
 use core::ffi::c_void;
@@ -72,7 +72,7 @@ struct Operation {
 /// # Safety
 /// Called by `ke::seh::call` only when `op.acquire` entered a critical region.
 unsafe fn leave_critical_region_unwind(_context: *mut c_void) {
-    KeLeaveCriticalRegion();
+    leave_critical_region();
 }
 
 /// Top of the device stack associated with `file` (`IoGetRelatedDeviceObject`),
@@ -96,7 +96,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
     // kernel reads them, by their sizes.
     unsafe {
         if op.acquire {
-            KeEnterCriticalRegion();
+            enter_critical_region();
         }
         // Both acquire (if callback unwinds) and release (so the critical
         // region entered by the matching acquire is always left on unwind)
@@ -176,7 +176,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
             );
         }
         if (op.acquire && nt_error(status)) || !op.acquire {
-            KeLeaveCriticalRegion();
+            leave_critical_region();
         }
         status
     }
@@ -382,7 +382,7 @@ pub unsafe fn acquire_for_mod_write(
     use crate::ex::resource::ExAcquireResourceSharedLite;
     // SAFETY: `file` is a live open file object at <= APC_LEVEL.
     unsafe {
-        KeEnterCriticalRegion();
+        enter_critical_region();
         let guard = Guard::Undo {
             undo: leave_critical_region_unwind,
             context: core::ptr::null_mut(),
@@ -482,7 +482,7 @@ pub unsafe fn acquire_for_mod_write(
             );
         }
         if nt_error(status) {
-            KeLeaveCriticalRegion();
+            leave_critical_region();
             Err(status)
         } else {
             Ok(resource)
@@ -575,6 +575,6 @@ pub unsafe fn release_for_mod_write(
                 &guard,
             );
         }
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 }

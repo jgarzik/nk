@@ -1009,7 +1009,7 @@ nk_user_stub_cb_end:
             thread::assign_process(t, proc);
             thread::set_teb(t, teb);
             thread::begin(t);
-            wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, core::ptr::null());
+            wait::wait(Some(t.cast()), None);
             object::dereference(t.cast());
         }
         Ok(())
@@ -1252,8 +1252,8 @@ nk_user_stub_cb_end:
                         thread::yield_now();
                     }
                     thread::begin(clobber);
-                    wait::KeWaitForSingleObject(clobber.cast(), 0, 0, 0, core::ptr::null());
-                    wait::KeWaitForSingleObject(waiter.cast(), 0, 0, 0, core::ptr::null());
+                    wait::wait(Some(clobber.cast()), None);
+                    wait::wait(Some(waiter.cast()), None);
                     object::dereference(clobber.cast());
                     object::dereference(waiter.cast());
                     mm::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
@@ -1409,7 +1409,7 @@ nk_user_stub_cb_end:
                     }
                     thread::request_terminate(t, nk_ntabi::status::STATUS_SUCCESS);
                     let timeout: i64 = -20_000_000; // 2 s
-                    let wst = wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, &raw const timeout);
+                    let wst = wait::wait(Some(t.cast()), Some(timeout)) as i32;
                     object::dereference(t.cast());
                     wst == STATUS_SUCCESS
                 };
@@ -1802,7 +1802,7 @@ nk_user_stub_cb_end:
                 }
                 // Verify PTE is now hardware-present!
                 let present_after_lock = {
-                    let proc = crate::ps::process::PsGetCurrentProcess();
+                    let proc = crate::ps::process::current_ptr();
                     let sp = crate::ps::process::address_space(proc)
                         .ok_or("no address space in lock residency check")?;
                     let g = sp.lock();
@@ -5095,7 +5095,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     unsafe {
         thread::assign_process(t, proc);
         thread::begin(t);
-        wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, core::ptr::null());
+        wait::wait(Some(t.cast()), None);
         object::dereference(t.cast());
     }
     // SAFETY: user thread has exited; `stack_pa` is exclusively ours.

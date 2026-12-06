@@ -1,0 +1,24 @@
+# Exports implemented in `kernel/hal`.
+
+partial var HalDispatchTable => hal::dispatch::HalDispatchTable
+partial var HalPrivateDispatchTable => hal::dispatch::HalPrivateDispatchTable
+impl unsafe HalGetBusDataByOffset(u32, u32, u32, *mut core::ffi::c_void, u32, u32) -> u32 => hal::pci::HalGetBusDataByOffset
+impl unsafe HalTranslateBusAddress(u32, u32, i64, *mut u32, *mut i64) -> u8 => hal::dma::HalTranslateBusAddress
+partial unsafe IoGetDmaAdapter(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::dma::DEVICE_DESCRIPTION, *mut u32) -> *mut nk_ntabi::dma::DMA_ADAPTER => hal::dma::IoGetDmaAdapter
+impl unsafe HalSetBusDataByOffset(u32, u32, u32, *mut core::ffi::c_void, u32, u32) -> u32 => hal::pci::HalSetBusDataByOffset
+partial unsafe HalGetInterruptTargetInformation(u32, u32, *mut crate::hal::target::INTERRUPT_TARGET_INFORMATION) -> nk_ntabi::status::NTSTATUS => hal::target::HalGetInterruptTargetInformation
+impl unsafe HalBugCheckSystem(*const nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR, *const nk_ntabi::whea::WHEA_ERROR_RECORD_HEADER) -> ! => hal::fatal::HalBugCheckSystem
+impl safe HalConvertDeviceIdtToIrql(u32) -> nk_ntabi::ke::KIRQL => hal::query::HalConvertDeviceIdtToIrql
+impl unsafe HalGetMemoryCachingRequirements(u64, usize, *mut u32) -> nk_ntabi::status::NTSTATUS => hal::query::HalGetMemoryCachingRequirements
+impl unsafe HalGetMessageRoutingInfo(*const nk_ntabi::interrupt::HAL_MESSAGE_ROUTING_REQUEST, *mut nk_ntabi::interrupt::HAL_MESSAGE_ROUTING) -> nk_ntabi::status::NTSTATUS => hal::query::HalGetMessageRoutingInfo
+impl unsafe HalGetProcessorIdByNtNumber(u32, *mut u32) -> nk_ntabi::status::NTSTATUS => hal::query::HalGetProcessorIdByNtNumber
+impl unsafe NtGetEnvironmentVariableEx(*const u16, *const crate::hal::EfiGuid, *mut core::ffi::c_void, *mut u32, *mut u32) -> nk_ntabi::status::NTSTATUS => hal::variables::NtGetEnvironmentVariableEx
+impl unsafe NtQueryEnvironmentVariableInfoEx(u32, *mut u64, *mut u64, *mut u64) -> nk_ntabi::status::NTSTATUS => hal::variables::NtQueryEnvironmentVariableInfoEx
+impl unsafe HalEnumerateEnvironmentVariablesEx(u32, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => hal::variables::HalEnumerateEnvironmentVariablesEx
+impl unsafe HalSetEnvironmentVariableEx(*const u16, *const crate::hal::EfiGuid, *const core::ffi::c_void, u32, u32) -> nk_ntabi::status::NTSTATUS => hal::variables::HalSetEnvironmentVariableEx
+impl safe_key IoGetIommuInterface(u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hal::dma::IoGetIommuInterface
+partial safe_key x86BiosAllocateBuffer(*mut u32, *mut u16, *mut u16) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosAllocateBuffer
+partial safe x86BiosFreeBuffer(u16, u16) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosFreeBuffer
+partial safe_key x86BiosReadMemory(u16, u16, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosReadMemory
+partial safe_key x86BiosWriteMemory(u16, u16, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosWriteMemory
+partial safe_key x86BiosCall(u32, *mut core::ffi::c_void) -> u8 => hal::x86bios::x86BiosCall

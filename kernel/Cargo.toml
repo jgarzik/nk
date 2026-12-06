@@ -57,5 +57,8 @@ nk-tm = { path = "../lib/tm" }
 nk-unwind = { path = "../lib/unwind" }
 nk-selftest = { path = "../lib/selftest", optional = true }
 
+[build-dependencies]
+nk-export = { path = "../lib/export" }
+
 [lints]
 workspace = true

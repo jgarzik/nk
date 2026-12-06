@@ -344,7 +344,7 @@ unsafe fn collided(block: *mut InPage) -> NTSTATUS {
 fn wait_for(event: *mut KEVENT) {
     // SAFETY: a live event; an Executive, kernel-mode, non-alertable
     // wait with no time-out.
-    unsafe { wait::KeWaitForSingleObject(event.cast(), 0, 0, 0, core::ptr::null()) };
+    unsafe { wait::wait(Some(event.cast()), None) as i32 };
 }
 
 /// Undo the system mapping a driver made of a paging request's MDL

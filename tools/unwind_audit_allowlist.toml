@@ -5,9 +5,7 @@
 # only shrinks.
 
 direct_callers = [
-    "<ob::handle::PendingHandle>::reserve_in",
     "cm::table::query_table",
-    "core::ptr::drop_glue::<ob::handle::PendingHandle>",
     "io::device::complete_delete",
     "io::driver::load",
     "io::driver::load_or_reinit_extended_service",
@@ -16,7 +14,6 @@ direct_callers = [
     "ke::seh::drop_on_unwind::run::<(alloc::vec::Vec<(*mut nk_ntabi::io::IRP, nk_fsrtl::oplock::BreakCompletion)>, alloc::vec::Vec<fsrtl::oplock::Waiter>, fsrtl::oplock::ProcDerefGuard, fsrtl::oplock::SyncWaiterGuard), fsrtl::oplock::check_or_break_impl::{closure#0}, i32>",
     "ldr::commit_pending",
     "ldr::rollback_transaction::<alloc::vec::into_iter::IntoIter<ldr::PendingInit>>",
-    "ob::handle::open_in_at",
     "pnp::engine::add_drivers",
     "pnp::notify::deliver",
     "ps::notify::dispatch_process",

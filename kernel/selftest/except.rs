@@ -117,15 +117,13 @@ pub unsafe extern "C" fn filter(pointers: *mut EXCEPTION_POINTERS, frame: u64) -
     let seed = unsafe { ((frame + SEED_SLOT) as *const u64).read() };
     SEEN_SEED.store(seed, Ordering::Relaxed);
     // SAFETY: a filter's argument names the exception's record.
-    let (code, flags, parameters, information) = unsafe {
-        let record = (*pointers).ExceptionRecord;
-        (
-            (*record).ExceptionCode,
-            (*record).ExceptionFlags,
-            (*record).NumberParameters,
-            (*record).ExceptionInformation,
-        )
-    };
+    let rec = unsafe { &*(*pointers).ExceptionRecord };
+    let (code, flags, parameters, information) = (
+        rec.ExceptionCode,
+        rec.ExceptionFlags,
+        rec.NumberParameters,
+        rec.ExceptionInformation,
+    );
     note(FILTER | flags);
     SEEN_CODE.store(code, Ordering::Relaxed);
     SEEN_PARAMETERS.store(parameters, Ordering::Relaxed);
@@ -163,13 +161,12 @@ pub(super) extern "C" fn raise(code: usize) {
 /// Raise as `ExRaiseAccessViolation` and `ExRaiseDatatypeMisalignment`
 /// do: `which` picks.
 extern "C" fn raise_named(which: usize) {
-    // SAFETY: the routines take no arguments.
-    unsafe {
-        if which == 0 {
-            arch::seh::nk_entry_ExRaiseAccessViolation();
-        } else {
-            arch::seh::nk_entry_ExRaiseDatatypeMisalignment();
-        }
+    if which == 0 {
+        // SAFETY: the routine takes no arguments.
+        unsafe { arch::seh::nk_entry_ExRaiseAccessViolation() };
+    } else {
+        // SAFETY: the routine takes no arguments.
+        unsafe { arch::seh::nk_entry_ExRaiseDatatypeMisalignment() };
     }
     note(RETURNED);
 }
@@ -334,7 +331,7 @@ static REFERENCES: AtomicU32 = AtomicU32::new(0);
 /// The thread is in a critical region `through_kernel` entered.
 unsafe fn undo_region(_: *mut c_void) {
     note(UNDO | REGION as u32);
-    mutex::KeLeaveCriticalRegion();
+    mutex::leave_critical_region();
 }
 
 /// # Safety
@@ -375,13 +372,13 @@ extern "C" fn through_kernel(kind: usize) {
     };
     match kind & !QUIET {
         REGION => {
-            mutex::KeEnterCriticalRegion();
+            mutex::enter_critical_region();
             let guard = Guard::Undo {
                 undo: undo_region,
                 context: core::ptr::null_mut(),
             };
             call(&guard, callee, CODE as usize);
-            mutex::KeLeaveCriticalRegion();
+            mutex::leave_critical_region();
         }
         IRQL => {
             let old = irql::raise(irql::DISPATCH_LEVEL);
@@ -808,6 +805,32 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
             ) != 0
         };
         let after_builtin_still_open = !has_smap_or_pan() || user_access_enabled();
+        // Stage 2 export-boundary primitives: arm on entry, restore below
+        // DISPATCH_LEVEL, keep armed when IRQL rises to DISPATCH_LEVEL, and
+        // re-open when IRQL lowers back below DISPATCH_LEVEL.
+        let saved = crate::arch::smap_enter();
+        let inside_export_armed = !user_access_enabled();
+        crate::arch::smap_exit(saved);
+        let after_export_open = !has_smap_or_pan() || user_access_enabled();
+
+        let saved_raise = crate::arch::smap_enter();
+        let prev_irql = irql::raise(irql::DISPATCH_LEVEL);
+        crate::arch::smap_exit(saved_raise);
+        let at_dispatch_armed = !user_access_enabled();
+
+        let saved_lower = crate::arch::smap_enter();
+        irql::lower(prev_irql);
+        crate::arch::smap_exit(saved_lower);
+        let after_lower_open = !has_smap_or_pan() || user_access_enabled();
+
+        // Armed `Zw*` and `nk_with_caller_context` (`ProbeForRead`) exports
+        // restore driver user access on return.
+        let _ = crate::svc::zw::ZwYieldExecution();
+        let after_zw_open = !has_smap_or_pan() || user_access_enabled();
+        // SAFETY: `va` is a mapped user page with 8-byte alignment.
+        unsafe { crate::arch::seh::nk_entry_ProbeForRead(p.cast(), 8, 8) };
+        let after_probe_open = !has_smap_or_pan() || user_access_enabled();
+
         // SAFETY: SMAP/PAN state survived context switch and nested NK thunks.
         let after = unsafe { p.read_volatile() };
         usize::from(
@@ -818,7 +841,13 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
                 && !nested_builtin
                 && after_svc_still_open
                 && after_drop_still_open
-                && after_builtin_still_open,
+                && after_builtin_still_open
+                && inside_export_armed
+                && after_export_open
+                && at_dispatch_armed
+                && after_lower_open
+                && after_zw_open
+                && after_probe_open,
         )
     }
 

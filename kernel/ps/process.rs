@@ -20,24 +20,12 @@ use nk_ntabi::process as layout;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 use nk_ntabi::thread as thread_layout;
 
-/// A variable a driver imports that holds a process: the import is
-/// bound to its address, and the driver reads the pointer.
-// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
-#[repr(transparent)]
-pub struct ProcessVariable(AtomicPtr<Process>);
-
-impl ProcessVariable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-}
-
 /// `PsInitialSystemProcess` (`ntddk.h`):
 /// the System process. Written once, before the first thread and long
 /// before the first driver.
-pub static PsInitialSystemProcess: ProcessVariable =
-    ProcessVariable(AtomicPtr::new(core::ptr::null_mut()));
+// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
+pub static PsInitialSystemProcess: crate::export::Variable<AtomicPtr<Process>> =
+    crate::export::Variable::new(AtomicPtr::new(core::ptr::null_mut()));
 
 /// The next thread id. Process and thread ids come from one sequence
 /// of multiples of four, as on Windows; the System process has the
@@ -164,7 +152,7 @@ static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Monotonic sequence number of the current thread's owning process (never
 /// reused even if a PID is recycled).
 pub fn current_process_seq() -> u64 {
-    let proc = PsGetCurrentProcess();
+    let proc = current_ptr();
     if proc.is_null() {
         return 0;
     }
@@ -643,7 +631,8 @@ pub fn primary_token_of(
     }
 }
 
-/// Typed internal equivalent of [`PsGetCurrentProcess`].
+/// Typed internal equivalent of `PsGetCurrentProcess` / `IoGetCurrentProcess`:
+/// the process whose address space the calling thread is in (`ApcState.Process`).
 #[inline]
 pub fn current_ptr() -> *mut Process {
     let me = thread::current();
@@ -653,21 +642,6 @@ pub fn current_ptr() -> *mut Process {
     // SAFETY: the running thread's block; the field is pointer-aligned
     // and only the thread itself changes it.
     unsafe { thread::object_field::<*mut Process>(me, thread_layout::APC_STATE_PROCESS).read() }
-}
-
-/// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess):
-/// the process whose address space the calling thread is in, which is
-/// what the thread says it is attached to (`ApcState.Process`). The
-/// kit's headers turn the name into `IoGetCurrentProcess`; Microsoft's
-/// own drivers import this one.
-pub extern "C" fn PsGetCurrentProcess() -> *mut Process {
-    current_ptr()
-}
-
-/// [`IoGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetcurrentprocess):
-/// [`PsGetCurrentProcess`] by its documented name.
-pub extern "C" fn IoGetCurrentProcess() -> *mut Process {
-    PsGetCurrentProcess()
 }
 
 /// Move the contents (including doubly-linked APC queues) of `KAPC_STATE`
@@ -732,7 +706,7 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
 /// `process` is a live process object; `apc_state` points to room for a
 /// `KAPC_STATE`.
 pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: *mut KAPC_STATE) {
-    let current = PsGetCurrentProcess();
+    let current = current_ptr();
     if crate::ke::dpc::running() || process.is_null() {
         crate::kd::bugcheck(format_args!(
             "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: invalid attach (parameters {process:p}, \
@@ -886,7 +860,7 @@ pub unsafe fn with_attached_process_ptr<R>(process: *mut Process, f: impl FnOnce
 /// # Safety
 /// `process` is a live process object.
 pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
-    let current = PsGetCurrentProcess();
+    let current = current_ptr();
     if crate::ke::dpc::running() || process.is_null() {
         crate::kd::bugcheck(format_args!(
             "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: invalid attach (parameters {process:p}, \
@@ -1286,7 +1260,7 @@ pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u3
 /// process (0 on NK's single-session kernel).
 pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
     // SAFETY: current process is live.
-    unsafe { PsGetProcessSessionId(PsGetCurrentProcess()) }
+    unsafe { PsGetProcessSessionId(current_ptr()) }
 }
 
 /// `PsGetProcessSessionIdEx`: session ID of `process`, or `0xFFFF_FFFF` (`-1`)
@@ -1354,7 +1328,7 @@ pub unsafe extern "C" fn PsSetProcessWin32Process(
 /// `PsGetCurrentProcessWin32Process`: `EPROCESS.Win32Process` of current process.
 pub extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
     // SAFETY: current process is live.
-    unsafe { PsGetProcessWin32Process(PsGetCurrentProcess()) }
+    unsafe { PsGetProcessWin32Process(current_ptr()) }
 }
 
 /// `PsGetProcessWin32WindowStation`: read `EPROCESS.Win32WindowStation`.
@@ -1508,14 +1482,14 @@ pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
         // SAFETY: per the contract.
         unsafe { out_process_id.write(PsGetCurrentProcessId()) };
     }
-    crate::ke::mutex::KeEnterCriticalRegion();
+    crate::ke::mutex::enter_critical_region();
     PsGetCurrentThreadWin32Thread()
 }
 
 /// `PsGetWin32KFilterSet`: Win32k syscall filter set for the current process
 /// (0 = unfiltered). Takes no parameters (`gs:0x188 -> ApcState.Process + 0x968`).
 pub extern "C" fn PsGetWin32KFilterSet() -> u32 {
-    let process = PsGetCurrentProcess();
+    let process = current_ptr();
     if process.is_null() {
         return 0;
     }
@@ -2092,7 +2066,7 @@ pub unsafe extern "C" fn PsGetProcessCreateTimeQuadPart(process: *mut Process) -
 /// [`PsGetProcessExitTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetprocessexittime):
 /// exit time of the current process (`EPROCESS.ExitTime`), or 0 while alive.
 pub extern "C" fn PsGetProcessExitTime() -> i64 {
-    let process = PsGetCurrentProcess();
+    let process = current_ptr();
     // SAFETY: current process is a live `EPROCESS`.
     unsafe {
         process
@@ -2251,7 +2225,10 @@ mod embedded_tests {
         if imported != process || process.is_null() {
             return Err("PsInitialSystemProcess does not hold the System process");
         }
-        if PsGetCurrentProcess() != process || IoGetCurrentProcess() != process {
+        if crate::export::resolve(b"ntoskrnl.exe", b"PsGetCurrentProcess").is_none()
+            || crate::export::resolve(b"ntoskrnl.exe", b"IoGetCurrentProcess").is_none()
+            || current_ptr() != process
+        {
             return Err("the current process is not the System process");
         }
         let thread = crate::ke::thread::current().cast::<u8>();
@@ -2499,7 +2476,7 @@ mod embedded_tests {
         fn peer(_: usize) {
             PEER[0].store(PsGetCurrentProcessId().addr() as u64, Ordering::Release);
             PEER[1].store(PsGetCurrentThreadId().addr() as u64, Ordering::Release);
-            PEER[2].store(PsGetCurrentProcess().addr() as u64, Ordering::Release);
+            PEER[2].store(current_ptr().addr() as u64, Ordering::Release);
         }
         let process = system();
         let me = thread::current();
@@ -2576,12 +2553,12 @@ mod embedded_tests {
         if !untouched {
             return Err("an attach that saved nothing wrote more than the mark");
         }
-        if PsGetCurrentProcess() != process || crate::ke::irql::current() != before {
+        if current_ptr() != process || crate::ke::irql::current() != before {
             return Err("an attach to the thread's own process moved the thread or the IRQL");
         }
         // SAFETY: the state the attach filled in.
         unsafe { KeUnstackDetachProcess(state.as_mut_ptr().cast()) };
-        if PsGetCurrentProcess() != process || crate::ke::irql::current() != before {
+        if current_ptr() != process || crate::ke::irql::current() != before {
             return Err("a detach moved the thread or the IRQL");
         }
 
@@ -2630,7 +2607,7 @@ mod embedded_tests {
         // check isolation on both sides and across firmware_enter/leave.
         // SAFETY: `p1` is live.
         unsafe { KeStackAttachProcess(p1.as_ptr(), st1.as_mut_ptr()) };
-        if PsGetCurrentProcess() != p1.as_ptr() || arch::current_address_space() != s1.root() {
+        if current_ptr() != p1.as_ptr() || arch::current_address_space() != s1.root() {
             // SAFETY: balances `KeStackAttachProcess` above.
             unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
             return Err("F7: top-level attach did not switch process/address space");
@@ -2640,8 +2617,7 @@ mod embedded_tests {
         // Nested attach to p2.
         // SAFETY: `p2` is live.
         unsafe { KeStackAttachProcess(p2.as_ptr(), st2.as_mut_ptr()) };
-        let nested_ok =
-            PsGetCurrentProcess() == p2.as_ptr() && arch::current_address_space() == s2.root();
+        let nested_ok = current_ptr() == p2.as_ptr() && arch::current_address_space() == s2.root();
         let initial_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
         let _ = crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64);
         let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
@@ -2657,14 +2633,12 @@ mod embedded_tests {
 
         // SAFETY: balances nested `KeStackAttachProcess(p2)` above.
         unsafe { KeUnstackDetachProcess(st2.as_mut_ptr()) };
-        let back_p1 =
-            PsGetCurrentProcess() == p1.as_ptr() && arch::current_address_space() == s1.root();
+        let back_p1 = current_ptr() == p1.as_ptr() && arch::current_address_space() == s1.root();
         let read_p1 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // SAFETY: balances outer `KeStackAttachProcess(p1)` above.
         unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
-        let back_sys =
-            PsGetCurrentProcess() == process && arch::current_address_space() == sys_root;
+        let back_sys = current_ptr() == process && arch::current_address_space() == sys_root;
         if !nested_ok || !back_p1 || !back_sys || initial_p2 != 0 {
             return Err("F7: nested attach/detach or address-space isolation failed");
         }

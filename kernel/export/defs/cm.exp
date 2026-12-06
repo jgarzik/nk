@@ -1,0 +1,21 @@
+# Exports implemented in `kernel/cm`.
+
+impl unsafe CmRegisterMachineHiveLoadedNotification(Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => cm::notify::CmRegisterMachineHiveLoadedNotification
+impl unsafe CmUnregisterMachineHiveLoadedNotification(*mut core::ffi::c_void) => cm::notify::CmUnregisterMachineHiveLoadedNotification
+impl unsafe RtlQueryRegistryValues(u32, *const u16, *const nk_ntabi::cm::RTL_QUERY_REGISTRY_TABLE, *mut core::ffi::c_void, *const u16) -> nk_ntabi::status::NTSTATUS => cm::RtlQueryRegistryValues
+impl unsafe RtlQueryRegistryValuesEx(u32, *const u16, *const nk_ntabi::cm::RTL_QUERY_REGISTRY_TABLE, *mut core::ffi::c_void, *const u16) -> nk_ntabi::status::NTSTATUS => cm::RtlQueryRegistryValuesEx
+impl svc ZwCreateKey => svc::zw_export::ZwCreateKey
+impl svc ZwDeleteKey => svc::zw_export::ZwDeleteKey
+impl svc ZwDeleteValueKey => svc::zw_export::ZwDeleteValueKey
+impl svc ZwFlushKey => svc::zw_export::ZwFlushKey
+partial svc ZwNotifyChangeKey => svc::zw_export::ZwNotifyChangeKey
+impl svc ZwEnumerateKey => svc::zw_export::ZwEnumerateKey
+impl svc ZwEnumerateValueKey => svc::zw_export::ZwEnumerateValueKey
+impl svc ZwOpenKey => svc::zw_export::ZwOpenKey
+impl svc ZwQueryKey => svc::zw_export::ZwQueryKey
+impl svc ZwQueryValueKey => svc::zw_export::ZwQueryValueKey
+impl svc ZwSetValueKey => svc::zw_export::ZwSetValueKey
+impl unsafe RtlCheckRegistryKey(u32, *const u16) -> nk_ntabi::status::NTSTATUS => cm::RtlCheckRegistryKey
+impl unsafe RtlCreateRegistryKey(u32, *const u16) -> nk_ntabi::status::NTSTATUS => cm::RtlCreateRegistryKey
+impl unsafe RtlDeleteRegistryValue(u32, *const u16, *const u16) -> nk_ntabi::status::NTSTATUS => cm::RtlDeleteRegistryValue
+impl unsafe RtlWriteRegistryValue(u32, *const u16, *const u16, u32, *const u8, u32) -> nk_ntabi::status::NTSTATUS => cm::RtlWriteRegistryValue

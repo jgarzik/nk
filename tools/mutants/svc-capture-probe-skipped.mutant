@@ -4,4 +4,4 @@ scenario: x86_64
 fails: mm.answers
 file: kernel/svc/capture.rs
 occurrence: 1
-remove:     probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
+remove:         probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;

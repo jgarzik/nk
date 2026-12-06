@@ -162,26 +162,27 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_no_duplicate_kernel_exports(self) -> None:
-        """Every kernel export name in `kernel/export/list/*.rs` must be unique."""
+        """Every kernel export name in `kernel/export/defs/*.exp` must be unique."""
         seen: dict[str, str] = {}
         dups: list[str] = []
-        for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
-            text = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
-            names: list[str] = []
-            for m in re.finditer(r"export!\s*\(\s*\w+\s*,\s*([^)]+)\)", text):
-                names.append(m.group(1).strip().split("::")[-1])
-            for m in re.finditer(
-                r'export_(?:variable|entry)!\s*\(\s*\w+\s*,\s*"([^"]+)"', text
-            ):
-                names.append(m.group(1))
-            for m in re.finditer(r"trap_list!\s*\{([^}]*)\}", text, re.S):
-                names.extend(re.findall(r"\b[A-Za-z_]\w*\b", m.group(1)))
-            for name in names:
+        for path in sorted((ROOT / "kernel/export/defs").glob("*.exp")):
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("use "):
+                    continue
+                if line.startswith("trap "):
+                    name = line.split()[1].strip('"')
+                else:
+                    lhs = line.rsplit("=>", 1)[0].strip()
+                    if "(" in lhs:
+                        name = lhs.split("(", 1)[0].split()[-1]
+                    else:
+                        name = lhs.split()[-1].strip('"')
                 if name in seen:
                     dups.append(f"{name}: {seen[name]} and {path.name}")
                 else:
                     seen[name] = path.name
-        self.assertGreater(len(seen), 100, "unexpectedly few kernel exports parsed")
+        self.assertGreater(len(seen), 1800, "unexpectedly few kernel exports parsed")
         self.assertEqual(
             dups,
             [],

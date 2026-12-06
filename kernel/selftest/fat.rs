@@ -1557,8 +1557,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             ev2.as_mut_ptr(),
             overflow_cb,
         );
-        wait::KeWaitForSingleObject(ev1.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
-        wait::KeWaitForSingleObject(ev2.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
+        wait::wait(Some(ev1.as_mut_ptr().cast()), None);
+        wait::wait(Some(ev2.as_mut_ptr().cast()), None);
     }
     if OVERFLOW_SEEN.load(Ordering::Acquire) != 3 {
         return Err("FsRtlPost{,PagingFile}StackOverflow did not run both callbacks");

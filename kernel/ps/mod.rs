@@ -326,7 +326,11 @@ pub unsafe fn create_system_thread(
 
 /// [`PsTerminateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-psterminatesystemthread):
 /// end the calling thread.
-pub extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
+///
+/// # Safety
+/// Caller must run at `PASSIVE_LEVEL` in a system thread with no live NK locks
+/// or Rust RAII guards on the stack (this call never returns).
+pub unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
     // SAFETY: WDK contract requires drivers calling `PsTerminateSystemThread`
     // to have released all locks and kernel resources at `PASSIVE_LEVEL`.
     unsafe {

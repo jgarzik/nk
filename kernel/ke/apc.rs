@@ -1118,7 +1118,7 @@ mod embedded_tests {
     pub fn critical_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
-        super::super::mutex::KeEnterCriticalRegion();
+        super::super::mutex::enter_critical_region();
         queue_it(prepare(0, me, false), 0);
         queue_it(prepare(1, me, true), 1);
         // The interrupt that runs it may lag the request a little.
@@ -1129,7 +1129,7 @@ mod embedded_tests {
             core::hint::spin_loop();
         }
         let inside = TRACE.load(Ordering::Acquire);
-        super::super::mutex::KeLeaveCriticalRegion();
+        super::super::mutex::leave_critical_region();
         if inside != 0x1 {
             return Err("inside a critical region a special APC did not run, or a normal one did");
         }
@@ -1309,9 +1309,9 @@ mod embedded_tests {
     /// not enough.
     pub fn disabled_test() -> Result<(), &'static str> {
         let free = KeAreAllApcsDisabled();
-        super::super::mutex::KeEnterCriticalRegion();
+        super::super::mutex::enter_critical_region();
         let critical = KeAreAllApcsDisabled();
-        super::super::mutex::KeLeaveCriticalRegion();
+        super::super::mutex::leave_critical_region();
         KeEnterGuardedRegion();
         let guarded = KeAreAllApcsDisabled();
         KeLeaveGuardedRegion();

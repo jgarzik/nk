@@ -491,19 +491,23 @@ macro_rules! call_from_args {
 macro_rules! define_nt_fn {
     (usermode_only, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: mints a scoped `Requestor` and delegates to the safe `Result` Rust implementation.")]
+        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: arms SMAP/PAN, mints a scoped `Requestor`, and delegates to the safe `Result` Rust implementation.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+            let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();
-            match $impl_path(&rq, $($arg),*) {
+            let st = match $impl_path(&rq, $($arg),*) {
                 Ok(st) | Err(st) => st,
-            }
+            };
+            crate::arch::smap_exit(smap);
+            st
         }
     };
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
-        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: mints a scoped `Requestor`, wraps raw caller pointers into non-`Copy` `User*` handles, and delegates to the safe `Result` Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
+        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: arms SMAP/PAN, mints a scoped `Requestor`, wraps raw caller pointers into non-`Copy` `User*` handles, and delegates to the safe `Result` Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+            let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();
             // SAFETY: caller satisfies the NT system-service contract for `PreviousMode`.
             let ($($arg,)*) = unsafe {
@@ -511,9 +515,11 @@ macro_rules! define_nt_fn {
                     $(wrap_req_param!($arg, $ty $(=> $safe_ty $([$len])?)?, rq),)*
                 )
             };
-            match $impl_path(&rq, $($arg),*) {
+            let st = match $impl_path(&rq, $($arg),*) {
                 Ok(st) | Err(st) => st,
-            }
+            };
+            crate::arch::smap_exit(smap);
+            st
         }
     };
 }
@@ -524,19 +530,25 @@ macro_rules! define_nt_fn {
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: arms SMAP/PAN, sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+            let smap = crate::arch::smap_enter();
             // SAFETY: `Zw*` thunks are exported to drivers via PE EAT (or selftest harnesses).
-            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
+            let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
+            crate::arch::smap_exit(smap);
+            st
         }
     };
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty $([$len:expr])?)?),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: arms SMAP/PAN, sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+            let smap = crate::arch::smap_enter();
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) }
+            let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
+            crate::arch::smap_exit(smap);
+            st
         }
     };
 }

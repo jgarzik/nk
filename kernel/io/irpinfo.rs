@@ -240,7 +240,7 @@ pub unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mu
 /// [`IoWithinStackLimits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowithinstacklimits):
 /// whether `[region_start, region_start + region_size)` lies inside the
 /// current stack's bounds.
-pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u8 {
+pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u32 {
     let mut low = 0usize;
     let mut high = 0usize;
     // SAFETY: local output slots.
@@ -248,7 +248,7 @@ pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -
     let Some(end) = region_start.checked_add(region_size) else {
         return 0;
     };
-    u8::from(low < high && region_start >= low && end <= high)
+    u32::from(low < high && region_start >= low && end <= high)
 }
 
 /// [`IoGetSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsilo):

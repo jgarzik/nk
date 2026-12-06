@@ -296,7 +296,7 @@ unsafe fn release_session_for_process(sess: *mut Session) {
 /// belongs to no session (e.g. the System process). Wait-free and safe at any
 /// IRQL.
 pub fn current_session_id() -> Option<u32> {
-    let proc_ptr = super::process::PsGetCurrentProcess();
+    let proc_ptr = super::process::current_ptr();
     if proc_ptr.is_null() {
         return None;
     }
@@ -355,7 +355,7 @@ pub fn session_ref(session_id: u32) -> Option<SessionRef> {
 /// (which acquires `SESSIONS.lock()` exclusively before dropping the session's
 /// last reference) can never free the session beneath this lookup.
 pub fn current_session_ref() -> Option<SessionRef> {
-    let proc_ptr = super::process::PsGetCurrentProcess();
+    let proc_ptr = super::process::current_ptr();
     if proc_ptr.is_null() {
         return None;
     }

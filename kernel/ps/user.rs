@@ -987,9 +987,7 @@ pub unsafe fn terminate_other_threads(
         let th = th_ref.as_ptr();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th` is a dispatcher object.
-            let st = unsafe {
-                crate::ke::wait::KeWaitForSingleObject(th.cast(), 0, 0, 0, &raw const timeout)
-            };
+            let st = unsafe { crate::ke::wait::wait(Some(th.cast()), Some(timeout)) as i32 };
             if st != STATUS_SUCCESS {
                 all_exited = false;
             }

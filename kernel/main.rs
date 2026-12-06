@@ -5,6 +5,7 @@
 //! map in place. See `doc/DESIGN.md`.
 
 #![no_std]
+#![deny(deprecated)]
 
 extern crate alloc;
 
@@ -166,9 +167,6 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     }
     if let Err(why) = ldr::init(info) {
         test::abort("ldr.init", format_args!("{why}"));
-    }
-    if let Err(why) = export::init() {
-        test::abort("export.init", format_args!("{why}"));
     }
 
     // Leave the loader's stack, which lies in the direct map with ordinary

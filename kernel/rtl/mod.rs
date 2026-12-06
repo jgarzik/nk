@@ -1299,7 +1299,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
             );
         }
         if st == STATUS_SUCCESS {
-            let sys_sid = (*crate::se::SeExports.table()).SeLocalSystemSid;
+            let sys_sid = (*crate::se::SeExports.0.table()).SeLocalSystemSid;
             st = crate::se::RtlAddAccessAllowedAceEx(
                 dacl.as_mut_ptr(),
                 u32::from(nk_se::ACL_REVISION),

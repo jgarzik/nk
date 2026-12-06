@@ -1,0 +1,4 @@
+# Routines Microsoft's binaries import that NK does not implement:
+# each stops the system, naming itself, if called.
+
+trap IoAssignResources

@@ -6,7 +6,7 @@
 
 use super::build::{IoBuildDeviceIoControlRequest, IoBuildSynchronousFsdRequest};
 use super::irp::IofCallDriver;
-use crate::ke::wait::{KeInitializeEvent, KeWaitForSingleObject};
+use crate::ke::wait::{KeInitializeEvent, wait};
 use crate::mm::pool::ExAllocatePoolWithTag;
 use alloc::vec;
 use core::ffi::c_void;
@@ -56,7 +56,7 @@ unsafe fn read_sectors(
         }
         let mut status = IofCallDriver(device, irp);
         if status == STATUS_PENDING {
-            KeWaitForSingleObject((&raw mut event).cast(), 0, 0, 0, core::ptr::null());
+            wait(Some((&raw mut event).cast()), None);
             status = iosb.Status;
         }
         if nt_success(status) {
@@ -98,7 +98,7 @@ unsafe fn query_sector_size(device: *mut DEVICE_OBJECT) -> u64 {
         }
         let mut status = IofCallDriver(device, irp);
         if status == STATUS_PENDING {
-            KeWaitForSingleObject((&raw mut event).cast(), 0, 0, 0, core::ptr::null());
+            wait(Some((&raw mut event).cast()), None);
             status = iosb.Status;
         }
         if nt_success(status) && iosb.Information >= 24 {

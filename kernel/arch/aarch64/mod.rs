@@ -813,17 +813,64 @@ pub fn dma_cache_sync_va(start: *const u8, len: usize, write_to_device: bool) {
     let line = dcache_line_size();
     let end = (start as usize).saturating_add(len);
     let mut addr = start as usize & !(line - 1);
-    // SAFETY: `start..start+len` is mapped kernel RAM; cache maintenance by VA
-    // to Point of Coherency has no memory-safety effect.
-    unsafe {
-        while addr < end {
-            if write_to_device {
-                core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack));
-            } else {
-                core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack));
-            }
-            addr = addr.saturating_add(line);
+    while addr < end {
+        if write_to_device {
+            // SAFETY: `start..start+len` is mapped kernel RAM; cache clean by VA
+            // to Point of Coherency has no memory-safety effect.
+            unsafe { core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack)) };
+        } else {
+            // SAFETY: `start..start+len` is mapped kernel RAM; cache clean+invalidate
+            // by VA to Point of Coherency has no memory-safety effect.
+            unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
         }
-        core::arch::asm!("dsb sy", options(nostack));
+        addr = addr.saturating_add(line);
+    }
+    // SAFETY: memory barrier has no memory-safety effect.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+/// Arm hardware PAN (`msr pan, #1`) on entry to an NK kernel export from a
+/// driver and return the caller's saved `PAN` and entry-IRQL state.
+#[inline(always)]
+pub fn smap_enter() -> super::SmapSaved {
+    let entered_at_dispatch = irql() >= 2;
+    if !cpu::has_pan() {
+        return super::SmapSaved::new(false, entered_at_dispatch);
+    }
+    let pan: u64;
+    // SAFETY: `FEAT_PAN` is active; reading `PAN` (`s3_0_c4_c2_3`) and setting
+    // `PAN = 1` (`msr pan, #1`, encoding `0xd500419f`) arms user-page access
+    // prevention for NK code.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, s3_0_c4_c2_3",
+            ".inst 0xd500419f",
+            out(reg) pan,
+            options(nomem, nostack),
+        );
+    }
+    super::SmapSaved::new((pan & (1 << 22)) == 0, entered_at_dispatch)
+}
+
+/// Restore hardware PAN (`PSTATE.PAN`) on exit from an armed NK kernel export
+/// back to its caller.
+///
+/// At `DISPATCH_LEVEL` and above, PAN remains armed (`PAN = 1`). Below
+/// `DISPATCH_LEVEL`, `PAN = 0` is restored when the caller entered with user
+/// access open or lowered IRQL from `>= DISPATCH_LEVEL` back below it.
+#[inline(always)]
+pub fn smap_exit(saved: super::SmapSaved) {
+    if !cpu::has_pan() {
+        return;
+    }
+    if irql() >= 2 {
+        return;
+    }
+    if saved.was_open() || saved.entered_at_dispatch() {
+        // SAFETY: `FEAT_PAN` is active and we are returning to a driver caller
+        // below `DISPATCH_LEVEL` (`msr pan, #0`, encoding `0xd500409f`).
+        unsafe {
+            core::arch::asm!(".inst 0xd500409f", options(nomem, nostack));
+        }
     }
 }

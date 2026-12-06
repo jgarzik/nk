@@ -1,0 +1,166 @@
+# Exports implemented in `kernel/ke`.
+
+impl unsafe IoGetAffinityInterrupt(*mut nk_ntabi::interrupt::KINTERRUPT, *mut nk_ntabi::interrupt::GROUP_AFFINITY) -> nk_ntabi::status::NTSTATUS => ke::kinterrupt::IoGetAffinityInterrupt
+impl <=DISPATCH unsafe KeAcquireInStackQueuedSpinLock(*mut nk_ntabi::ke::KSPIN_LOCK, *mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeAcquireInStackQueuedSpinLock
+impl unsafe KeAcquireInterruptSpinLock(*mut nk_ntabi::interrupt::KINTERRUPT) -> nk_ntabi::ke::KIRQL => ke::kinterrupt::KeAcquireInterruptSpinLock
+impl unsafe KeReleaseInterruptSpinLock(*mut nk_ntabi::interrupt::KINTERRUPT, nk_ntabi::ke::KIRQL) => ke::kinterrupt::KeReleaseInterruptSpinLock
+impl unsafe KeSynchronizeExecution(*mut nk_ntabi::interrupt::KINTERRUPT, Option<nk_ntabi::interrupt::KSYNCHRONIZE_ROUTINE>, *mut core::ffi::c_void) -> u8 => ke::kinterrupt::KeSynchronizeExecution
+impl unsafe KeAcquireSpinLockAtDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) => ke::kspin::KeAcquireSpinLockAtDpcLevel
+impl <=DISPATCH unsafe KeAcquireSpinLockRaiseToDpc(*mut nk_ntabi::ke::KSPIN_LOCK) -> nk_ntabi::ke::KIRQL => ke::kspin::KeAcquireSpinLockRaiseToDpc
+impl safe KeBugCheckEx(u32, usize, usize, usize, usize) -> ! => ke::bugcheck::KeBugCheckEx
+impl unsafe KeDeregisterBugCheckCallback(*mut nk_ntabi::ke::KBUGCHECK_CALLBACK_RECORD) -> u8 => ke::bugcheck::KeDeregisterBugCheckCallback
+impl unsafe KeDeregisterBugCheckReasonCallback(*mut nk_ntabi::ke::KBUGCHECK_REASON_CALLBACK_RECORD) -> u8 => ke::bugcheck::KeDeregisterBugCheckReasonCallback
+impl unsafe KeRegisterBugCheckCallback(*mut nk_ntabi::ke::KBUGCHECK_CALLBACK_RECORD, Option<nk_ntabi::ke::KBUGCHECK_CALLBACK_ROUTINE>, *mut core::ffi::c_void, u32, *mut u8) -> u8 => ke::bugcheck::KeRegisterBugCheckCallback
+impl unsafe KeGenericCallDpc(Option<nk_ntabi::ke::KDEFERRED_ROUTINE>, *mut core::ffi::c_void) => ke::dpc::KeGenericCallDpc
+impl unsafe KeSignalCallDpcDone(*mut core::ffi::c_void) => ke::dpc::KeSignalCallDpcDone
+impl unsafe KeSignalCallDpcSynchronize(*mut core::ffi::c_void) -> u32 => ke::dpc::KeSignalCallDpcSynchronize
+impl safe KeAllocateCalloutStack(u8) -> *mut core::ffi::c_void => ke::expand::KeAllocateCalloutStack
+impl unsafe KeAllocateCalloutStackEx(u32, u8, usize, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ke::expand::KeAllocateCalloutStackEx
+impl unsafe KeFreeCalloutStack(*mut core::ffi::c_void) => ke::expand::KeFreeCalloutStack
+impl unsafe KeSetActualBasePriorityThread(*mut crate::ke::thread::Thread, i32) -> i32 => ke::thread::KeSetActualBasePriorityThread
+impl unsafe KeSetBasePriorityThread(*mut crate::ke::thread::Thread, i32) -> i32 => ke::thread::KeSetBasePriorityThread
+impl unsafe KeSetIdealProcessorThread(*mut crate::ke::thread::Thread, i8) -> i8 => ke::thread::KeSetIdealProcessorThread
+impl unsafe KeQueryTotalCycleTimeThread(*mut crate::ke::thread::Thread, *mut u64) -> u64 => ke::thread::KeQueryTotalCycleTimeThread
+impl unsafe ExGetCurrentProcessorCounts(*mut u32, *mut u32, *mut u32) => ke::time::ExGetCurrentProcessorCounts
+impl unsafe ExGetCurrentProcessorCpuUsage(*mut u32) => ke::time::ExGetCurrentProcessorCpuUsage
+impl safe ExSetTimerResolution(u32, u8) -> u32 => ke::time::ExSetTimerResolution
+impl safe KeGetCurrentIrql() -> nk_ntabi::ke::KIRQL => ke::kspin::KeGetCurrentIrql
+impl unsafe KeInitializeSpinLock(*mut nk_ntabi::ke::KSPIN_LOCK) => ke::kspin::KeInitializeSpinLock
+impl <=DISPATCH unsafe KeCancelTimer(*mut nk_ntabi::ke::KTIMER) -> u8 => ke::timer::KeCancelTimer
+impl unsafe KeInitializeDpc(*mut nk_ntabi::ke::KDPC, Option<nk_ntabi::ke::KDEFERRED_ROUTINE>, *mut core::ffi::c_void) => ke::dpc::KeInitializeDpc
+impl unsafe KeInitializeTimer(*mut nk_ntabi::ke::KTIMER) => ke::timer::KeInitializeTimer
+impl unsafe KeInitializeTimerEx(*mut nk_ntabi::ke::KTIMER, u32) => ke::timer::KeInitializeTimerEx
+impl unsafe KeInsertQueueDpc(*mut nk_ntabi::ke::KDPC, *mut core::ffi::c_void, *mut core::ffi::c_void) -> u8 => ke::dpc::KeInsertQueueDpc
+impl safe KeLowerIrql(nk_ntabi::ke::KIRQL) => ke::kspin::KeLowerIrql
+impl var KeNumberProcessors => ke::smp::KeNumberProcessors
+impl safe KeQueryActiveProcessorCountEx(u16) -> u32 => ke::smp::KeQueryActiveProcessorCountEx
+impl unsafe KeQueryActiveProcessorCount(*mut u64) -> u32 => ke::smp::KeQueryActiveProcessorCount
+impl safe KeQueryActiveProcessors() -> usize => ke::smp::KeQueryActiveProcessors
+impl unsafe KeQueryPerformanceCounter(*mut i64) -> i64 => ke::time::KeQueryPerformanceCounter
+impl safe KeQueryTimeIncrement() -> u32 => ke::time::KeQueryTimeIncrement
+impl safe RtlGetEnabledExtendedFeatures(u64) -> u64 => ke::time::RtlGetEnabledExtendedFeatures
+impl unsafe KeSaveExtendedProcessorState(u64, *mut nk_ntabi::seh::x64::XSTATE_SAVE) -> nk_ntabi::status::NTSTATUS => ke::time::KeSaveExtendedProcessorState
+impl unsafe KeRestoreExtendedProcessorState(*mut nk_ntabi::seh::x64::XSTATE_SAVE) => ke::time::KeRestoreExtendedProcessorState
+impl unsafe KeRegisterBugCheckReasonCallback(*mut nk_ntabi::ke::KBUGCHECK_REASON_CALLBACK_RECORD, Option<nk_ntabi::ke::KBUGCHECK_REASON_CALLBACK_ROUTINE>, u32, *mut u8) -> u8 => ke::bugcheck::KeRegisterBugCheckReasonCallback
+impl <=DISPATCH unsafe KeReleaseInStackQueuedSpinLock(*mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeReleaseInStackQueuedSpinLock
+impl <=DISPATCH unsafe KeReleaseSpinLock(*mut nk_ntabi::ke::KSPIN_LOCK, nk_ntabi::ke::KIRQL) => ke::kspin::KeReleaseSpinLock
+impl unsafe KeReleaseSpinLockFromDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) => ke::kspin::KeReleaseSpinLockFromDpcLevel
+impl unsafe KeReadStateTimer(*mut nk_ntabi::ke::KTIMER) -> u8 => ke::timer::KeReadStateTimer
+impl <=DISPATCH unsafe KeSetEvent(*mut nk_ntabi::ke::KEVENT, i32, u8) -> i32 => ke::wait::KeSetEvent
+impl <=DISPATCH unsafe KePulseEvent(*mut nk_ntabi::ke::KEVENT, i32, u8) -> i32 => ke::wait::KePulseEvent
+impl safe KeIsExecutingDpc() -> u32 => ke::dpc::KeIsExecutingDpc
+impl safe KeShouldYieldProcessor() -> u32 => ke::dpc::KeShouldYieldProcessor
+impl unsafe KeTestSpinLock(*mut nk_ntabi::ke::KSPIN_LOCK) -> u8 => ke::kspin::KeTestSpinLock
+impl unsafe KeQuerySystemTimePrecise(*mut i64) => ke::time::KeQuerySystemTimePrecise
+impl unsafe KeRemoveQueueDpc(*mut nk_ntabi::ke::KDPC) -> u8 => ke::dpc::KeRemoveQueueDpc
+impl <=DISPATCH unsafe KeSetTimer(*mut nk_ntabi::ke::KTIMER, i64, *mut nk_ntabi::ke::KDPC) -> u8 => ke::timer::KeSetTimer
+impl <=DISPATCH unsafe KeSetTimerEx(*mut nk_ntabi::ke::KTIMER, i64, i32, *mut nk_ntabi::ke::KDPC) -> u8 => ke::timer::KeSetTimerEx
+impl safe KeStallExecutionProcessor(u32) => ke::time::KeStallExecutionProcessor
+impl unsafe KeTryToAcquireSpinLockAtDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) -> u8 => ke::kspin::KeTryToAcquireSpinLockAtDpcLevel
+impl safe KfLowerIrql(nk_ntabi::ke::KIRQL) => ke::kspin::KfLowerIrql
+impl safe KfRaiseIrql(nk_ntabi::ke::KIRQL) -> nk_ntabi::ke::KIRQL => ke::kspin::KfRaiseIrql
+impl var KiBugCheckData => ke::bugcheck::KiBugCheckData
+impl leaf unsafe __C_specific_handler(*mut nk_ntabi::seh::EXCEPTION_RECORD, u64, *mut crate::arch::seh::Context, *mut crate::arch::seh::DispatcherContext) -> u32 => ke::seh::__C_specific_handler
+impl <=APC unsafe ExAcquireFastMutex(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExAcquireFastMutex
+impl unsafe ExAcquireFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExAcquireFastMutexUnsafe
+impl <=APC unsafe ExReleaseFastMutex(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExReleaseFastMutex
+impl unsafe ExReleaseFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExReleaseFastMutexUnsafe
+impl <=APC unsafe ExTryToAcquireFastMutex(*mut nk_ntabi::ke::FAST_MUTEX) -> u8 => ke::mutex::ExTryToAcquireFastMutex
+impl safe KeAreApcsDisabled() -> u8 => ke::mutex::KeAreApcsDisabled
+impl safe KeAreAllApcsDisabled() -> u8 => ke::apc::KeAreAllApcsDisabled
+impl safe KeEnterGuardedRegion() => ke::apc::KeEnterGuardedRegion
+impl unsafe KeExpandKernelStackAndCalloutEx(crate::ke::expand::ExpandStackCallout, *mut core::ffi::c_void, usize, u8, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ke::expand::KeExpandKernelStackAndCalloutEx
+impl unsafe KeInitializeApc(*mut nk_ntabi::ke::KAPC, *mut crate::ke::thread::Thread, u32, Option<nk_ntabi::ke::PKKERNEL_ROUTINE>, Option<nk_ntabi::ke::PKRUNDOWN_ROUTINE>, Option<nk_ntabi::ke::PKNORMAL_ROUTINE>, i8, *mut core::ffi::c_void) => ke::apc::KeInitializeApc
+impl unsafe KeInsertQueueApc(*mut nk_ntabi::ke::KAPC, *mut core::ffi::c_void, *mut core::ffi::c_void, i32) -> u8 => ke::apc::KeInsertQueueApc
+impl safe KeLeaveGuardedRegion() => ke::apc::KeLeaveGuardedRegion
+impl unsafe KeRemoveQueueApc(*mut nk_ntabi::ke::KAPC) -> u8 => ke::apc::KeRemoveQueueApc
+impl <=APC unsafe KeDelayExecutionThread(i8, u8, *const i64) -> i32 => ke::wait::KeDelayExecutionThread
+impl safe KeEnterCriticalRegion() => export::shims::KeEnterCriticalRegion
+impl unsafe KeInitializeEvent(*mut nk_ntabi::ke::KEVENT, u32, u8) => ke::wait::KeInitializeEvent
+impl unsafe KeInitializeMutex(*mut nk_ntabi::ke::KMUTANT, u32) => ke::mutex::KeInitializeMutex
+impl unsafe KeInitializeSemaphore(*mut nk_ntabi::ke::KSEMAPHORE, i32, i32) => ke::wait::KeInitializeSemaphore
+impl unsafe KeInitializeQueue(*mut nk_ntabi::ke::KQUEUE, u32) => ke::queue::KeInitializeQueue
+impl <=DISPATCH unsafe KeInsertQueue(*mut nk_ntabi::ke::KQUEUE, *mut nk_ntabi::ke::LIST_ENTRY) -> i32 => ke::queue::KeInsertQueue
+impl unsafe KeInsertHeadQueue(*mut nk_ntabi::ke::KQUEUE, *mut nk_ntabi::ke::LIST_ENTRY) -> i32 => ke::queue::KeInsertHeadQueue
+impl <=DISPATCH unsafe KeRemoveQueue(*mut nk_ntabi::ke::KQUEUE, i8, *const i64) -> *mut nk_ntabi::ke::LIST_ENTRY => ke::queue::KeRemoveQueue
+impl unsafe KeReadStateQueue(*const nk_ntabi::ke::KQUEUE) -> i32 => ke::queue::KeReadStateQueue
+impl unsafe KeRundownQueue(*mut nk_ntabi::ke::KQUEUE) -> *mut nk_ntabi::ke::LIST_ENTRY => ke::queue::KeRundownQueue
+impl safe KeLeaveCriticalRegion() => export::shims::KeLeaveCriticalRegion
+impl unsafe KeReadStateEvent(*mut nk_ntabi::ke::KEVENT) -> i32 => ke::wait::KeReadStateEvent
+impl unsafe KeReadStateMutex(*mut nk_ntabi::ke::KMUTANT) -> i32 => ke::mutex::KeReadStateMutex
+impl unsafe KeReadStateSemaphore(*mut nk_ntabi::ke::KSEMAPHORE) -> i32 => ke::wait::KeReadStateSemaphore
+impl <=DISPATCH unsafe KeReleaseMutex(*mut nk_ntabi::ke::KMUTANT, u8) -> i32 => ke::mutex::KeReleaseMutex
+impl <=DISPATCH unsafe KeReleaseSemaphore(*mut nk_ntabi::ke::KSEMAPHORE, i32, i32, u8) -> i32 => ke::wait::KeReleaseSemaphore
+impl <=DISPATCH unsafe KeResetEvent(*mut nk_ntabi::ke::KEVENT) -> i32 => ke::wait::KeResetEvent
+impl <=DISPATCH unsafe KeWaitForMultipleObjects(u32, *const *mut core::ffi::c_void, u32, u32, i8, u8, *const i64, *mut nk_ntabi::ke::KWAIT_BLOCK) -> i32 => ke::wait::KeWaitForMultipleObjects
+impl <=DISPATCH unsafe KeWaitForSingleObject(*mut core::ffi::c_void, u32, i8, u8, *const i64) -> i32 => ke::wait::KeWaitForSingleObject
+impl unsafe KeSetPriorityThread(*mut crate::ke::thread::Thread, i32) -> i32 => ke::thread::KeSetPriorityThread
+impl leaf unsafe _local_unwind(u64, u64) -> ! => ke::seh::_local_unwind
+impl unsafe ExQueryTimerResolution(*mut u32, *mut u32, *mut u32) => ke::time::ExQueryTimerResolution
+partial unsafe KeInitializeTimer2(*mut nk_ntabi::ke::KTIMER2, *mut core::ffi::c_void, *mut core::ffi::c_void, u32) => ke::timer2::KeInitializeTimer2
+partial unsafe KeSetTimer2(*mut nk_ntabi::ke::KTIMER2, i64, i64, *mut core::ffi::c_void) -> u8 => ke::timer2::KeSetTimer2
+partial unsafe KeCancelTimer2(*mut nk_ntabi::ke::KTIMER2, *mut core::ffi::c_void) -> u8 => ke::timer2::KeCancelTimer2
+impl unsafe KeAcquireInStackQueuedSpinLockAtDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK, *mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeAcquireInStackQueuedSpinLockAtDpcLevel
+impl unsafe KeReleaseInStackQueuedSpinLockFromDpcLevel(*mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeReleaseInStackQueuedSpinLockFromDpcLevel
+impl unsafe KeAcquireInStackQueuedSpinLockForDpc(*mut nk_ntabi::ke::KSPIN_LOCK, *mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeAcquireInStackQueuedSpinLockForDpc
+impl unsafe KeReleaseInStackQueuedSpinLockForDpc(*mut nk_ntabi::ke::KLOCK_QUEUE_HANDLE) => ke::kspin::KeReleaseInStackQueuedSpinLockForDpc
+impl safe KeAcquireQueuedSpinLock(u32) -> nk_ntabi::ke::KIRQL => ke::kspin::KeAcquireQueuedSpinLock
+impl safe KeReleaseQueuedSpinLock(u32, nk_ntabi::ke::KIRQL) => ke::kspin::KeReleaseQueuedSpinLock
+impl safe KeGetEffectiveIrql() -> nk_ntabi::ke::KIRQL => ke::kspin::KeGetEffectiveIrql
+impl unsafe KeGetCurrentProcessorNumberEx(*mut nk_ntabi::ke::PROCESSOR_NUMBER) -> u32 => ke::smp::KeGetCurrentProcessorNumberEx
+impl unsafe KeGetProcessorIndexFromNumber(*const nk_ntabi::ke::PROCESSOR_NUMBER) -> u32 => ke::smp::KeGetProcessorIndexFromNumber
+impl unsafe KeGetProcessorNumberFromIndex(u32, *mut nk_ntabi::ke::PROCESSOR_NUMBER) -> nk_ntabi::status::NTSTATUS => ke::smp::KeGetProcessorNumberFromIndex
+impl safe KeQueryMaximumProcessorCountEx(u16) -> u32 => ke::smp::KeQueryMaximumProcessorCountEx
+impl safe KeQueryActiveGroupCount() -> u16 => ke::smp::KeQueryActiveGroupCount
+impl safe KeQueryMaximumGroupCount() -> u16 => ke::smp::KeQueryMaximumGroupCount
+impl safe KeQueryGroupAffinity(u16) -> usize => ke::smp::KeQueryGroupAffinity
+impl safe KeGetCurrentNodeNumber() -> u16 => ke::smp::KeGetCurrentNodeNumber
+impl safe KeQueryHighestNodeNumber() -> u16 => ke::smp::KeQueryHighestNodeNumber
+impl unsafe KeQueryNodeActiveAffinity(u16, *mut nk_ntabi::interrupt::GROUP_AFFINITY, *mut u16) => ke::smp::KeQueryNodeActiveAffinity
+impl unsafe KeQueryLogicalProcessorRelationship(*const nk_ntabi::ke::PROCESSOR_NUMBER, u32, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => ke::smp::KeQueryLogicalProcessorRelationship
+impl safe KeGetRecommendedSharedDataAlignment() -> u32 => ke::smp::KeGetRecommendedSharedDataAlignment
+impl unsafe KeFlushIoBuffers(*const nk_ntabi::io::MDL, u8, u8) => ke::smp::KeFlushIoBuffers
+impl safe KeFlushWriteBuffer() => ke::smp::KeFlushWriteBuffer
+impl safe KeQueryUnbiasedInterruptTime() -> u64 => ke::time::KeQueryUnbiasedInterruptTime
+impl unsafe KeQueryInterruptTimePrecise(*mut u64) -> u64 => ke::time::KeQueryInterruptTimePrecise
+impl unsafe KeQueryUnbiasedInterruptTimePrecise(*mut u64) -> u64 => ke::time::KeQueryUnbiasedInterruptTimePrecise
+impl unsafe KeInitializeThreadedDpc(*mut nk_ntabi::ke::KDPC, Option<nk_ntabi::ke::KDEFERRED_ROUTINE>, *mut core::ffi::c_void) => ke::dpc::KeInitializeThreadedDpc
+impl unsafe KeSetImportanceDpc(*mut nk_ntabi::ke::KDPC, u32) => ke::dpc::KeSetImportanceDpc
+impl unsafe KeSetTargetProcessorDpc(*mut nk_ntabi::ke::KDPC, i8) => ke::dpc::KeSetTargetProcessorDpc
+impl unsafe KeSetTargetProcessorDpcEx(*mut nk_ntabi::ke::KDPC, *const nk_ntabi::ke::PROCESSOR_NUMBER) -> nk_ntabi::status::NTSTATUS => ke::dpc::KeSetTargetProcessorDpcEx
+impl unsafe KeIpiGenericCall(nk_ntabi::ke::KIPI_BROADCAST_WORKER, usize) -> usize => ke::ipi::KeIpiGenericCall
+impl unsafe KeProcessorGroupAffinity(*mut nk_ntabi::interrupt::GROUP_AFFINITY, u32) => ke::smp::KeProcessorGroupAffinity
+impl unsafe KeRegisterProcessorChangeCallback(nk_ntabi::ke::PROCESSOR_CALLBACK_FUNCTION, *mut core::ffi::c_void, u32) -> *mut crate::ex::callback::Registration => ke::smp::KeRegisterProcessorChangeCallback
+impl safe KeReportCacheIncoherentDevice() => ke::smp::KeReportCacheIncoherentDevice
+impl safe KeSetSystemAffinityThread(usize) => ke::thread::KeSetSystemAffinityThread
+impl safe KeRevertToUserAffinityThread() => ke::thread::KeRevertToUserAffinityThread
+impl unsafe KeSetSystemGroupAffinityThread(*mut nk_ntabi::interrupt::GROUP_AFFINITY, *mut nk_ntabi::interrupt::GROUP_AFFINITY) => ke::thread::KeSetSystemGroupAffinityThread
+impl unsafe KeRevertToUserGroupAffinityThread(*mut nk_ntabi::interrupt::GROUP_AFFINITY) => ke::thread::KeRevertToUserGroupAffinityThread
+impl safe KeFlushQueuedDpcs() => ke::dpc::KeFlushQueuedDpcs
+impl unsafe KeQueryDpcWatchdogInformation(*mut nk_ntabi::ke::KDPC_WATCHDOG_INFORMATION) -> nk_ntabi::status::NTSTATUS => ke::dpc::KeQueryDpcWatchdogInformation
+partial safe_key KeCapturePersistentThreadState(*mut core::ffi::c_void, *mut crate::ke::thread::Thread, u32, usize, usize, usize, usize, *mut core::ffi::c_void) -> u32 => ke::unwind::KeCapturePersistentThreadState
+impl unsafe KeSetCoalescableTimer(*mut nk_ntabi::ke::KTIMER, i64, u32, u32, *mut nk_ntabi::ke::KDPC) -> u8 => ke::timer::KeSetCoalescableTimer
+impl <=DISPATCH unsafe KeClearEvent(*mut nk_ntabi::ke::KEVENT) => ke::wait::KeClearEvent
+impl safe KeBugCheck(u32) -> ! => ke::bugcheck::KeBugCheck
+impl unsafe KeInitializeGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::KeInitializeGuardedMutex
+impl unsafe KeAcquireGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::KeAcquireGuardedMutex
+impl unsafe KeReleaseGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::KeReleaseGuardedMutex
+impl unsafe KeAddSystemServiceTable(*const u32, *const u32, u32, *const u8, u32) -> u8 => svc::shadow::KeAddSystemServiceTable
+impl safe KeRemoveSystemServiceTable(u32) -> u8 => svc::shadow::KeRemoveSystemServiceTable
+impl unsafe KeUserModeCallback(u32, *const core::ffi::c_void, u32, *mut *mut core::ffi::c_void, *mut u32) -> nk_ntabi::status::NTSTATUS => arch::KeUserModeCallback
+impl svc ZwYieldExecution => svc::zw_export::ZwYieldExecution
+impl unsafe ExEnterCriticalRegionAndAcquireFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExEnterCriticalRegionAndAcquireFastMutexUnsafe
+impl unsafe ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(*mut nk_ntabi::ke::FAST_MUTEX) => ke::mutex::ExReleaseFastMutexUnsafeAndLeaveCriticalRegion
+partial unsafe KeQueryRuntimeThread(*mut crate::ke::thread::Thread, *mut u32) -> u32 => ke::thread::KeQueryRuntimeThread
+impl unsafe KeExpandKernelStackAndCallout(Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, *mut core::ffi::c_void, usize) -> nk_ntabi::status::NTSTATUS => ke::thread::KeExpandKernelStackAndCallout
+impl safe KeSetKernelStackSwapEnable(u8) -> u8 => ke::thread::KeSetKernelStackSwapEnable
+impl unsafe KeInvalidateRangeAllCaches(*const core::ffi::c_void, u32) => ke::KeInvalidateRangeAllCaches
+impl safe KeInvalidateAllCaches() -> u8 => ke::KeInvalidateAllCaches
+impl unsafe KeQueryPriorityThread(*mut crate::ke::thread::Thread) -> i32 => ke::thread::KeQueryPriorityThread
+impl unsafe KeTryToAcquireGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) -> u8 => ke::mutex::KeTryToAcquireGuardedMutex
+impl safe_key KeStartDynamicProcessor(u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ke::smp::KeStartDynamicProcessor
+impl unsafe KeFindConfigurationEntry(*mut nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA, u32, u32, *const u32) -> *mut nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA => hal::description::KeFindConfigurationEntry
+impl safe KeSweepLocalCaches() => ke::KeSweepLocalCaches
+impl unsafe KeQueryEffectivePriorityThread(*mut crate::ke::thread::Thread) -> i32 => ke::thread::KeQueryEffectivePriorityThread
+impl safe KeQueryNodeMaximumProcessorCount(u16) -> u16 => ke::smp::KeQueryNodeMaximumProcessorCount
+impl svc ZwSetSystemTime => svc::zw_export::ZwSetSystemTime

@@ -125,7 +125,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
 /// that each field read is told apart. Returns the cases checked.
 fn requestor_process() -> Result<u32, &'static str> {
     let system = process::system().addr();
-    if system == 0 || process::IoGetCurrentProcess().addr() != system {
+    if system == 0 || process::current_ptr().addr() != system {
         return Err("the current process is not the System process");
     }
     CREATE_REQUESTOR.store(0, Ordering::Release);
@@ -388,14 +388,14 @@ unsafe extern "C" fn free_context(context: *mut FSRTL_PER_STREAM_CONTEXT) {
             {
                 wrong |= IN_CRITICAL_REGION;
             }
-            crate::ke::mutex::KeEnterCriticalRegion();
+            crate::ke::mutex::enter_critical_region();
             if pushlock::ExTryAcquirePushLockExclusiveEx(&raw mut (*stream).PushLock, 0) == 0 {
                 wrong |= LOCK_HELD;
             } else {
                 wrong |= inspect();
                 pushlock::ExReleasePushLockEx(&raw mut (*stream).PushLock, 0);
             }
-            crate::ke::mutex::KeLeaveCriticalRegion();
+            crate::ke::mutex::leave_critical_region();
         } else if crate::ke::mutex::ExTryToAcquireFastMutex((*stream).FastMutex) == 0 {
             wrong |= LOCK_HELD;
         } else {
@@ -460,7 +460,7 @@ impl Stream {
         unsafe {
             let pushed = has_push_lock(self.header);
             if pushed {
-                crate::ke::mutex::KeEnterCriticalRegion();
+                crate::ke::mutex::enter_critical_region();
                 pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*self.header).PushLock, 0);
             } else {
                 crate::ke::mutex::ExAcquireFastMutex((*self.header).FastMutex);
@@ -468,7 +468,7 @@ impl Stream {
             let result = ids.iter().try_for_each(|&id| attach(self.header, id));
             if pushed {
                 pushlock::ExReleasePushLockEx(&raw mut (*self.header).PushLock, 0);
-                crate::ke::mutex::KeLeaveCriticalRegion();
+                crate::ke::mutex::leave_critical_region();
             } else {
                 crate::ke::mutex::ExReleaseFastMutex((*self.header).FastMutex);
             }

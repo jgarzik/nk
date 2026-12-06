@@ -1,0 +1,80 @@
+# Exports implemented in `kernel/ob`.
+
+impl var ExEventObjectType => ob::object::ExEventObjectType
+impl safe IoGetFileObjectGenericMapping() -> *const nk_ntabi::ob::GENERIC_MAPPING => ob::object::IoGetFileObjectGenericMapping
+impl unsafe ObDereferenceSecurityDescriptor(*mut core::ffi::c_void, u32) => ob::security::ObDereferenceSecurityDescriptor
+impl unsafe ObGetObjectSecurity(*mut core::ffi::c_void, *mut *mut core::ffi::c_void, *mut u8) -> nk_ntabi::status::NTSTATUS => ob::security::ObGetObjectSecurity
+impl unsafe ObLogSecurityDescriptor(*const core::ffi::c_void, *mut *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => ob::security::ObLogSecurityDescriptor
+impl unsafe ObReleaseObjectSecurity(*mut core::ffi::c_void, u8) => ob::security::ObReleaseObjectSecurity
+impl safe ObCloseHandle(nk_ntabi::ob::Handle, i8) -> nk_ntabi::status::NTSTATUS => ob::handle::ObCloseHandle
+impl safe ObIsKernelHandle(nk_ntabi::ob::Handle) -> u8 => ob::handle::ObIsKernelHandle
+impl <=APC unsafe ObReferenceObjectByHandle(nk_ntabi::ob::Handle, u32, *const crate::ob::object::ObjectType, i8, *mut *mut core::ffi::c_void, *mut [u32; 2]) -> nk_ntabi::status::NTSTATUS => ob::handle::ObReferenceObjectByHandle
+impl unsafe ObReferenceObjectByHandleWithTag(nk_ntabi::ob::Handle, u32, *const crate::ob::object::ObjectType, i8, u32, *mut *mut core::ffi::c_void, *mut [u32; 2]) -> nk_ntabi::status::NTSTATUS => ob::handle::ObReferenceObjectByHandleWithTag
+impl unsafe ObReferenceSecurityDescriptor(*mut core::ffi::c_void, u32) => ob::security::ObReferenceSecurityDescriptor
+impl <=PASSIVE unsafe ObCreateObject(i8, *const crate::ob::object::ObjectType, *const nk_ntabi::ob::OBJECT_ATTRIBUTES, i8, *mut core::ffi::c_void, u32, u32, u32, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ob::object::ObCreateObject
+impl unsafe ObCreateObjectType(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::ob::OBJECT_TYPE_INITIALIZER, *mut core::ffi::c_void, *mut *const crate::ob::object::ObjectType) -> nk_ntabi::status::NTSTATUS => ob::object::ObCreateObjectType
+impl unsafe ObGetObjectType(*mut core::ffi::c_void) -> *const nk_ntabi::ob::OBJECT_TYPE => ob::object::ObGetObjectType
+impl <=PASSIVE unsafe ObInsertObject(*mut core::ffi::c_void, *mut core::ffi::c_void, u32, u32, *mut *mut core::ffi::c_void, *mut nk_ntabi::ob::Handle) -> nk_ntabi::status::NTSTATUS => ob::object::ObInsertObject
+impl unsafe ObMakeTemporaryObject(*mut core::ffi::c_void) => ob::ObMakeTemporaryObject
+impl <=PASSIVE unsafe ObQueryNameString(*mut core::ffi::c_void, *mut core::ffi::c_void, u32, *mut u32) -> nk_ntabi::status::NTSTATUS => ob::ObQueryNameString
+impl <=PASSIVE unsafe ObReferenceObjectByName(*const nk_ntabi::io::UNICODE_STRING, u32, *mut core::ffi::c_void, u32, *const crate::ob::object::ObjectType, i8, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ob::ObReferenceObjectByName
+impl <=DISPATCH unsafe ObfDereferenceObject(*mut core::ffi::c_void) -> isize => ob::object::ObfDereferenceObject
+impl unsafe ObfDereferenceObjectWithTag(*mut core::ffi::c_void, u32) -> isize => ob::object::ObfDereferenceObjectWithTag
+impl <=DISPATCH unsafe ObfReferenceObject(*mut core::ffi::c_void) -> isize => ob::object::ObfReferenceObject
+impl unsafe ObfReferenceObjectWithTag(*mut core::ffi::c_void, u32) -> isize => ob::object::ObfReferenceObjectWithTag
+impl var PsJobType => ob::object::PsJobType
+impl var PsThreadType => ob::object::PsThreadType
+impl var PsProcessType => ob::object::PsProcessType
+partial svc ZwCreateEvent => svc::zw_export::ZwCreateEvent
+impl svc ZwOpenEvent => svc::zw_export::ZwOpenEvent
+impl var IoDeviceObjectType => ob::object::IoDeviceObjectType
+impl <=PASSIVE unsafe ObOpenObjectByPointer(*mut core::ffi::c_void, u32, *mut core::ffi::c_void, u32, *const crate::ob::object::ObjectType, i8, *mut nk_ntabi::ob::Handle) -> nk_ntabi::status::NTSTATUS => ob::handle::ObOpenObjectByPointer
+impl var IoFileObjectType => ob::object::IoFileObjectType
+impl var MmSectionObjectType => ob::object::MmSectionObjectType
+impl var ExSemaphoreObjectType => ob::object::ExSemaphoreObjectType
+impl var LpcPortObjectType => ob::object::LpcPortObjectType
+impl var ExWindowStationObjectType => ob::object::ExWindowStationObjectType
+impl var ExDesktopObjectType => ob::object::ExDesktopObjectType
+impl var ExCompositionObjectType => ob::object::ExCompositionObjectType
+impl var ExRawInputManagerObjectType => ob::object::ExRawInputManagerObjectType
+impl var ExCoreMessagingObjectType => ob::object::ExCoreMessagingObjectType
+impl var ExActivationObjectType => ob::object::ExActivationObjectType
+impl var ExTimerObjectType => ob::object::ExTimerObjectType
+impl var IoDriverObjectType => ob::object::IoDriverObjectType
+impl var SeTokenObjectType => ob::object::SeTokenObjectType
+impl var PsPartitionType => ob::object::PsPartitionType
+impl unsafe ObReferenceObjectByPointer(*mut core::ffi::c_void, u32, *const crate::ob::object::ObjectType, i8) -> nk_ntabi::status::NTSTATUS => ob::object::ObReferenceObjectByPointer
+partial svc ZwWaitForSingleObject => svc::zw_export::ZwWaitForSingleObject
+impl svc ZwWaitForMultipleObjects => svc::zw_export::ZwWaitForMultipleObjects
+impl svc ZwSetEvent => svc::zw_export::ZwSetEvent
+impl svc ZwClearEvent => svc::zw_export::ZwClearEvent
+partial svc ZwCreateDirectoryObject => svc::zw_export::ZwCreateDirectoryObject
+partial svc ZwMakeTemporaryObject => svc::zw_export::ZwMakeTemporaryObject
+impl unsafe ObDereferenceObjectDeferDelete(*mut core::ffi::c_void) => ob::object::ObDereferenceObjectDeferDelete
+impl unsafe ObFindHandleForObject(*mut crate::ps::process::Process, *mut core::ffi::c_void, *const crate::ob::object::ObjectType, *const core::ffi::c_void, *mut nk_ntabi::ob::Handle) -> u8 => ob::handle::ObFindHandleForObject
+impl unsafe ObOpenObjectByName(*const nk_ntabi::ob::OBJECT_ATTRIBUTES, *const crate::ob::object::ObjectType, i8, *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ob::ObOpenObjectByName
+partial svc NtDuplicateObject => svc::nt_export::NtDuplicateObject
+partial svc ZwDuplicateObject => svc::zw_export::ZwDuplicateObject
+impl svc ZwOpenSymbolicLinkObject => svc::zw_export::ZwOpenSymbolicLinkObject
+impl svc ZwQuerySymbolicLinkObject => svc::zw_export::ZwQuerySymbolicLinkObject
+impl unsafe IoCreateNotificationEvent(*const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::ob::Handle) -> *mut nk_ntabi::ke::KEVENT => ob::event::IoCreateNotificationEvent
+partial unsafe ObCheckObjectAccess(*mut core::ffi::c_void, *mut core::ffi::c_void, u8, i8, *mut nk_ntabi::status::NTSTATUS) -> u8 => ob::object::ObCheckObjectAccess
+impl safe_key ObDeleteCapturedInsertInfo(*mut core::ffi::c_void) => ob::object::ObDeleteCapturedInsertInfo
+impl unsafe ObReferenceObjectSafe(*mut core::ffi::c_void) -> u8 => ob::object::ObReferenceObjectSafe
+partial unsafe ObDuplicateObject(*mut crate::ps::process::Process, nk_ntabi::ob::Handle, *mut crate::ps::process::Process, *mut nk_ntabi::ob::Handle, u32, u32, u32, i8) -> nk_ntabi::status::NTSTATUS => ob::object::ObDuplicateObject
+partial unsafe ObAssignSecurity(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void, *const crate::ob::object::ObjectType) -> nk_ntabi::status::NTSTATUS => ob::object::ObAssignSecurity
+partial unsafe ObCheckCreateObjectAccess(*mut core::ffi::c_void, u32, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, u8, i8, *mut nk_ntabi::status::NTSTATUS) -> u8 => ob::object::ObCheckCreateObjectAccess
+impl unsafe ObQueryNameInfo(*mut core::ffi::c_void) -> *mut nk_ntabi::ob::OBJECT_HEADER_NAME_INFO => ob::object::ObQueryNameInfo
+impl unsafe ObSetHandleAttributes(nk_ntabi::ob::Handle, *const u8, i8) -> nk_ntabi::status::NTSTATUS => ob::object::ObSetHandleAttributes
+impl unsafe ObSetSecurityDescriptorInfo(*mut core::ffi::c_void, *const u32, *mut core::ffi::c_void, *mut *mut core::ffi::c_void, u32, *const nk_ntabi::ob::GENERIC_MAPPING) -> nk_ntabi::status::NTSTATUS => ob::object::ObSetSecurityDescriptorInfo
+partial unsafe ObWaitForSingleObject(nk_ntabi::ob::Handle, u8, *const i64) -> nk_ntabi::status::NTSTATUS => ob::object::ObWaitForSingleObject
+impl unsafe ObWaitForMultipleObjects(u32, *const nk_ntabi::ob::Handle, u32, i8, u8, *const i64) -> nk_ntabi::status::NTSTATUS => ob::object::ObWaitForMultipleObjects
+impl svc ZwOpenDirectoryObject => svc::zw_export::ZwOpenDirectoryObject
+partial svc ZwQueryObject => svc::zw_export::ZwQueryObject
+impl svc ZwResetEvent => svc::zw_export::ZwResetEvent
+impl unsafe ObQueryObjectAuditingByHandle(nk_ntabi::ob::Handle, *mut u8) -> nk_ntabi::status::NTSTATUS => ob::handle::ObQueryObjectAuditingByHandle
+impl unsafe ObIsDosDeviceLocallyMapped(u32, *mut u8) -> nk_ntabi::status::NTSTATUS => ob::directory::ObIsDosDeviceLocallyMapped
+impl svc ZwSetInformationObject => svc::zw_export::ZwSetInformationObject
+impl svc ZwQueryDirectoryObject => svc::zw_export::ZwQueryDirectoryObject
+impl svc ZwCreateSymbolicLinkObject => svc::zw_export::ZwCreateSymbolicLinkObject
+impl unsafe IoCreateSynchronizationEvent(*const nk_ntabi::io::UNICODE_STRING, *mut nk_ntabi::ob::Handle) -> *mut nk_ntabi::ke::KEVENT => ob::event::IoCreateSynchronizationEvent

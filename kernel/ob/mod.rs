@@ -1154,13 +1154,13 @@ fn check_namespace_create(
     }
     let raw_mode = mode.as_i8();
     if permanent
-        && crate::se::access::SeSinglePrivilegeCheck(
+        && !crate::se::access::single_privilege_check(
             nk_ntabi::se::LUID {
                 LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
                 HighPart: 0,
             },
-            raw_mode,
-        ) == 0
+            mode,
+        )
     {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }

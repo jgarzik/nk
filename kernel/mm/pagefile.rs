@@ -336,13 +336,7 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
             0,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::KeWaitForSingleObject(
-                event.as_mut_ptr().cast(),
-                0,
-                0,
-                0,
-                core::ptr::null(),
-            );
+            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         super::fault::unmap_system(mdl);
         object::dereference(file_ptr.cast());
@@ -393,13 +387,7 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
             &raw mut iosb,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::KeWaitForSingleObject(
-                event.as_mut_ptr().cast(),
-                0,
-                0,
-                0,
-                core::ptr::null(),
-            );
+            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         super::fault::unmap_system(mdl);
         object::dereference(file_ptr.cast());

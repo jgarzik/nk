@@ -1,0 +1,6 @@
+# Exports implemented by `kernel/export` itself.
+
+use core::ffi::c_void;
+use nk_ntabi::io::UNICODE_STRING;
+
+impl <=PASSIVE unsafe MmGetSystemRoutineAddress(*const UNICODE_STRING) -> *mut c_void => export::MmGetSystemRoutineAddress

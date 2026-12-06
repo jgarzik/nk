@@ -63,7 +63,10 @@ fn attached() -> *mut *mut c_void {
 /// to, for [`PsDetachSiloFromCurrentThread`] to put back. A thread
 /// attached to nothing, which is how a thread starts, returns Windows'
 /// mark for that (-3), not a silo.
-pub extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void {
+///
+/// # Safety
+/// `silo` is null (host silo) or a valid silo pointer per the WDK contract.
+pub unsafe extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void {
     // SAFETY: a pointer-aligned field of the running thread's block,
     // which only the thread itself reads and writes.
     unsafe { attached().replace(silo) }
@@ -71,7 +74,11 @@ pub extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void 
 
 /// [`PsDetachSiloFromCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psdetachsilofromcurrentthread):
 /// put back what [`PsAttachSiloToCurrentThread`] returned.
-pub extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
+///
+/// # Safety
+/// `previous` is the exact token returned by the matching
+/// [`PsAttachSiloToCurrentThread`] call on this thread.
+pub unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     unsafe { attached().write(previous) };
 }
@@ -912,9 +919,12 @@ mod embedded_tests {
     pub fn self_test() -> Result<u32, &'static str> {
         static PEER_STARTED_WITH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
         fn peer(_: usize) {
-            let previous = PsAttachSiloToCurrentThread(core::ptr::null_mut());
-            PEER_STARTED_WITH.store(previous, Ordering::Release);
-            PsDetachSiloFromCurrentThread(previous);
+            // SAFETY: null attaches to the host silo and `previous` is restored immediately.
+            unsafe {
+                let previous = PsAttachSiloToCurrentThread(core::ptr::null_mut());
+                PEER_STARTED_WITH.store(previous, Ordering::Release);
+                PsDetachSiloFromCurrentThread(previous);
+            }
         }
         let host = core::ptr::null_mut::<c_void>();
         let mark = core::ptr::without_provenance_mut::<c_void>(THREAD_NOT_ATTACHED);
@@ -960,13 +970,17 @@ mod embedded_tests {
         drop(job_ob);
 
         // Attaching: what comes back is what to put back.
-        let previous = PsAttachSiloToCurrentThread(host);
-        let attached_to = (PsGetCurrentSilo(), PsGetCurrentServerSilo());
-        let inner = PsAttachSiloToCurrentThread(host);
-        PsDetachSiloFromCurrentThread(inner);
-        PsDetachSiloFromCurrentThread(previous);
-        let again = PsAttachSiloToCurrentThread(host);
-        PsDetachSiloFromCurrentThread(again);
+        // SAFETY: attaching and detaching the host silo (`null`) in balanced pairs.
+        let (previous, attached_to, inner, again) = unsafe {
+            let previous = PsAttachSiloToCurrentThread(host);
+            let attached_to = (PsGetCurrentSilo(), PsGetCurrentServerSilo());
+            let inner = PsAttachSiloToCurrentThread(host);
+            PsDetachSiloFromCurrentThread(inner);
+            PsDetachSiloFromCurrentThread(previous);
+            let again = PsAttachSiloToCurrentThread(host);
+            PsDetachSiloFromCurrentThread(again);
+            (previous, attached_to, inner, again)
+        };
         if previous != mark || again != mark || !inner.is_null() {
             return Err("attaching did not return what the thread was attached to before");
         }
@@ -1138,9 +1152,13 @@ mod embedded_tests {
             return Err("a registration that says too little was accepted");
         }
         // A thread attached to something that is not the host silo.
-        let previous = PsAttachSiloToCurrentThread(core::ptr::dangling_mut());
-        let elsewhere = register(&registration(true, &raw const name, true, true));
-        PsDetachSiloFromCurrentThread(previous);
+        // SAFETY: test exercises non-host sentinel before restoring `previous`.
+        let elsewhere = unsafe {
+            let previous = PsAttachSiloToCurrentThread(core::ptr::dangling_mut());
+            let elsewhere = register(&registration(true, &raw const name, true, true));
+            PsDetachSiloFromCurrentThread(previous);
+            elsewhere
+        };
         if elsewhere != (STATUS_PRIVILEGE_NOT_HELD, untouched) {
             return Err("a monitor was registered from outside the host silo");
         }
