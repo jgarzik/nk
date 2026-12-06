@@ -305,7 +305,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
     // `release_resources = false`) so repinned `Obcb`s do not deadlock when
     // `CcUnpinRepinnedBcb(..., write_through=1)` acquires exclusive resources.
     unsafe {
-        if release_resources && *(*obcb_ptr).holds_resource.lock() {
+        if release_resources && core::mem::replace(&mut *(*obcb_ptr).holds_resource.lock(), false) {
             if !(*obcb_ptr).bcbs.is_empty() {
                 for (b, took_res) in &(*obcb_ptr).bcbs {
                     if took_res.load(Ordering::Acquire) {
@@ -809,7 +809,9 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             // Promote a cross-view `CcMapData` (or `CcRemapBcb`) `Obcb`
             // in-place so the caller's existing contiguous `Buffer` VA stays
             // mapped while acquiring every child BCB's `ERESOURCE`.
-            // Use shared `&Obcb` + atomic fields to avoid `&mut` aliasing UB.
+            // Use shared `&Obcb` + `holds_resource` spin lock to avoid `&mut`
+            // aliasing UB and serialize concurrent promotions without holding
+            // a spin lock across blocking `ExAcquireResource*` calls.
             let ob = obcb_of(old_handle);
             if *ob.holds_resource.lock() {
                 return 1;
@@ -839,17 +841,33 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                     };
                     if got == 0 {
                         for item in targets.iter().take(i).rev() {
-                            if is_remapped || item.1.swap(false, Ordering::AcqRel) {
-                                resource::ExReleaseResourceLite((*item.0).resource());
-                            }
+                            resource::ExReleaseResourceLite((*item.0).resource());
                         }
                         return 0;
                     }
-                    if !is_remapped {
-                        targets[i].1.store(true, Ordering::Release);
+                }
+                let won = {
+                    let mut held = ob.holds_resource.lock();
+                    if *held {
+                        false
+                    } else {
+                        if !is_remapped {
+                            for item in targets {
+                                item.1.store(true, Ordering::Release);
+                            }
+                        }
+                        *held = true;
+                        true
+                    }
+                };
+                if !won {
+                    // Another thread promoted this `Obcb` while we were
+                    // acquiring child resources; release our duplicate holds
+                    // so `CcUnpinData` never leaks a shared acquisition.
+                    for item in targets.iter().rev() {
+                        resource::ExReleaseResourceLite((*item.0).resource());
                     }
                 }
-                *ob.holds_resource.lock() = true;
             }
             return 1;
         }

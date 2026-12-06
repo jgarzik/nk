@@ -145,8 +145,8 @@ pub enum Rank {
     WheaSources = 239,
     /// A processor's queue of deferred procedure calls (`ke::dpc`).
     DpcQueue = 240,
-    /// System wall-clock epoch (`ke::time::BOOT_TIME`): read and updated from
-    /// any IRQL up to `HIGH_LEVEL` / `IPI_LEVEL`.
+    /// System wall-clock epoch (`ke::time::CLOCK_LOCK` / `BOOT_TIME`):
+    /// updated from any IRQL up to `HIGH_LEVEL` / `IPI_LEVEL`.
     Clock = 241,
     /// The bugcheck callback records drivers registered (`ke::bugcheck`):
     /// registered and taken back at any IRQL.

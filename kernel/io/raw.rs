@@ -26,7 +26,9 @@ use nk_ntabi::status::*;
 
 /// RAW's driver object.
 static DRIVER: BootOncePtr<DRIVER_OBJECT> = BootOncePtr::new();
-/// RAW's control devices: disk, CD-ROM, tape.
+/// RAW's control devices: disk, CD-ROM, tape. Matching against these slots
+/// is gated by `!SHUTDOWN.is_initialized()` so addresses deleted during
+/// `IRP_MJ_SHUTDOWN` can never match a later recycled `DEVICE_OBJECT`.
 static CONTROL: [BootOncePtr<DEVICE_OBJECT>; 3] = [const { BootOncePtr::new() }; 3];
 /// One-shot shutdown latch so RAW's control devices are unregistered and
 /// deleted at most once.
@@ -144,7 +146,8 @@ unsafe extern "C" fn file_system_control(
     // SAFETY: the request's location is valid per the dispatch contract.
     unsafe {
         let location = (*request).CurrentStackLocation;
-        let control = CONTROL.iter().any(|c| c.get_or_null() == device);
+        let control =
+            !SHUTDOWN.is_initialized() && CONTROL.iter().any(|c| c.get_or_null() == device);
         if control {
             if (*location).MinorFunction != IRP_MN_MOUNT_VOLUME {
                 return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);

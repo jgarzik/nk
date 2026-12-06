@@ -244,12 +244,17 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
         return Err("the GIC implements too few priority levels for 16 IRQLs");
     }
     set_mask(super::cpu::irql());
-    // What NK enabled before this processor ran.
+    // Publish this CPU's redistributor before reading `ENABLED` (Dekker pair
+    // with `interrupt_enable`), so a private interrupt enabled concurrently
+    // with AP bring-up is enabled either by `interrupt_enable` or below.
+    REDISTRIBUTORS[number].init(redistributor);
+    // SeqCst: pairs with `interrupt_enable` (`ENABLED.fetch_or` -> fence -> walk `REDISTRIBUTORS`).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // What NK enabled before or concurrently with this processor publishing.
     let enabled = ENABLED.load(Ordering::Acquire);
     for vector in (0..PRIVATE).filter(|v| enabled & 1 << v != 0) {
         enable_on(redistributor, vector);
     }
-    REDISTRIBUTORS[number].init(redistributor);
     Ok(())
 }
 
@@ -278,6 +283,8 @@ pub fn interrupt_enable(vector: u32, level: u8) {
         return;
     }
     ENABLED.fetch_or(1 << vector, Ordering::AcqRel);
+    // SeqCst: pairs with `init_cpu` (`REDISTRIBUTORS.init` -> fence -> load `ENABLED`).
+    core::sync::atomic::fence(Ordering::SeqCst);
     for redistributor in &REDISTRIBUTORS {
         if let Some(&base) = redistributor.try_get() {
             enable_on(base, vector);
