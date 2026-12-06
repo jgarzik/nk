@@ -4267,9 +4267,7 @@ fn ps_audit() -> Result<(), &'static str> {
     fn noop(_arg: usize) {}
     let unstarted = thread::create_unstarted(noop, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
         .map_err(|_| "create_unstarted failed in ps.audit")?;
-    // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
-    let tid =
-        unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
+    let tid = unstarted.cid()[1];
     let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
@@ -4278,11 +4276,8 @@ fn ps_audit() -> Result<(), &'static str> {
             &raw mut looked_up,
         )
     };
-    // SAFETY: discard and drop creator's reference.
-    unsafe {
-        thread::discard(unstarted);
-        object::dereference(unstarted.cast());
-    }
+    unstarted.discard();
+    drop(unstarted);
     if lookup_st == STATUS_SUCCESS {
         if !looked_up.is_null() {
             // SAFETY: balance unexpected lookup ref.

@@ -806,39 +806,36 @@ pub fn query_information_thread(
     return_length: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
-    let th = target.as_ptr();
     match class {
         THREAD_BASIC_INFORMATION_CLASS => {
-            // SAFETY: `th` is a live `ETHREAD` referenced by `target`.
-            let tbi = unsafe {
-                let state = thread::object_field::<u8>(th, thread_layout::STATE).read();
-                let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
-                THREAD_BASIC_INFORMATION {
-                    ExitStatus: if state == thread_layout::state::TERMINATED {
-                        let st = thread::exit_status(th);
-                        if st == STATUS_PENDING {
-                            STATUS_SUCCESS
-                        } else {
-                            st
-                        }
+            let state = target.state();
+            let cid = target.cid();
+            let teb = target
+                .atomic_u64(thread_layout::field::TEB)
+                .load(core::sync::atomic::Ordering::Acquire) as *mut TEB;
+            let affinity = target
+                .atomic_u64(thread_layout::field::AFFINITY)
+                .load(core::sync::atomic::Ordering::Acquire);
+            let tbi = THREAD_BASIC_INFORMATION {
+                ExitStatus: if state == thread_layout::state::TERMINATED {
+                    let st = target.exit_status();
+                    if st == STATUS_PENDING {
+                        STATUS_SUCCESS
                     } else {
-                        STATUS_PENDING
-                    },
-                    _pad0: 0,
-                    TebBaseAddress: thread::object_field::<*mut TEB>(th, thread_layout::TEB).read(),
-                    ClientId: CLIENT_ID {
-                        UniqueProcess: core::ptr::with_exposed_provenance_mut(cid[0] as usize),
-                        UniqueThread: core::ptr::with_exposed_provenance_mut(cid[1] as usize),
-                    },
-                    AffinityMask: thread::object_field::<u64>(th, thread_layout::AFFINITY).read()
-                        as usize,
-                    Priority: i32::from(
-                        thread::object_field::<u8>(th, thread_layout::PRIORITY).read() as i8,
-                    ),
-                    BasePriority: i32::from(
-                        thread::object_field::<u8>(th, thread_layout::BASE_PRIORITY).read() as i8,
-                    ),
-                }
+                        st
+                    }
+                } else {
+                    STATUS_PENDING
+                },
+                _pad0: 0,
+                TebBaseAddress: teb,
+                ClientId: CLIENT_ID {
+                    UniqueProcess: core::ptr::with_exposed_provenance_mut(cid[0] as usize),
+                    UniqueThread: core::ptr::with_exposed_provenance_mut(cid[1] as usize),
+                },
+                AffinityMask: affinity as usize,
+                Priority: i32::from(target.priority() as i8),
+                BasePriority: i32::from(target.base_priority() as i8),
             };
             write_info_struct(information, length, return_length, tbi)
         }
@@ -847,9 +844,8 @@ pub fn query_information_thread(
             write_info_out(information, length, return_length, &zeros)
         }
         THREAD_QUERY_SET_WIN32_START_ADDRESS_CLASS => {
-            // SAFETY: `th` is live.
-            let addr =
-                unsafe { thread::object_field::<u64>(th, thread_layout::START_ADDRESS).read() };
+            // SAFETY: `target` keeps the `ETHREAD` live; `START_ADDRESS` is initialized before start.
+            let addr = unsafe { target.field_ptr(thread_layout::field::START_ADDRESS).read() };
             let val = addr.to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
@@ -858,45 +854,38 @@ pub fn query_information_thread(
             write_info_out(information, length, return_length, &val)
         }
         20 => {
-            // SAFETY: `th` is a live `ETHREAD` referenced by `target`.
-            let state = unsafe { thread::object_field::<u8>(th, thread_layout::STATE).read() };
-            // SAFETY: `th` is live.
             let term =
-                state == thread_layout::state::TERMINATED || unsafe { thread::is_terminating(th) };
+                target.state() == thread_layout::state::TERMINATED || target.is_terminating();
             let val = u32::from(term).to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
         12 => {
-            // SAFETY: `th` is a live `ETHREAD` whose owning `EPROCESS` outlives it (`SafeBody`).
-            let is_last: u32 = unsafe {
-                let proc =
-                    thread::object_field::<*mut process::Process>(th, thread_layout::PROCESS)
-                        .read();
-                match (&*proc).user_state() {
-                    Some(st) => u32::from(
-                        st.active_threads
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            <= 1,
-                    ),
-                    None => 0,
-                }
+            let proc = target
+                .atomic_ptr(thread_layout::field::PROCESS)
+                .load(core::sync::atomic::Ordering::Acquire)
+                .cast::<process::Process>();
+            // SAFETY: `target` is a live `ETHREAD` whose owning `EPROCESS` outlives it (`SafeBody`).
+            let is_last: u32 = match unsafe { &*proc }.user_state() {
+                Some(st) => u32::from(
+                    st.active_threads
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        <= 1,
+                ),
+                None => 0,
             };
             let val = is_last.to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
         THREAD_HIDE_FROM_DEBUGGER_CLASS => {
-            // SAFETY: `th` is live.
-            let val = [u8::from(unsafe { thread::hide_from_debugger(th) })];
+            let val = [u8::from(target.hide_from_debugger())];
             write_info_out(information, length, return_length, &val)
         }
         THREAD_IDEAL_PROCESSOR_CLASS => {
-            // SAFETY: `th` is live.
-            let val = unsafe { thread::ideal_processor(th) }.to_le_bytes();
+            let val = target.ideal_processor().to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
         THREAD_NAME_INFORMATION_CLASS => {
-            // SAFETY: `th` is live.
-            let name = unsafe { thread::name(th) };
+            let name = target.name();
             let str_bytes = name.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes;
             return_length.write_opt(total as u32)?;
@@ -1032,17 +1021,13 @@ pub fn create_thread_ex<'s>(
         && !dst.is_null()
         && size >= size_of::<CLIENT_ID>()
     {
-        // SAFETY: `target_proc` and `th_ref` are live.
-        let cid = unsafe {
-            let raw = thread::object_field::<[u64; 2]>(th_ref.as_ptr(), thread_layout::CID).read();
-            CLIENT_ID {
-                UniqueProcess: core::ptr::with_exposed_provenance_mut(raw[0] as usize),
-                UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
-            }
+        let raw = th_ref.cid();
+        let cid = CLIENT_ID {
+            UniqueProcess: core::ptr::with_exposed_provenance_mut(raw[0] as usize),
+            UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
         };
         if let Err(st) = dst.write(cid) {
-            // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
+            th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st);
         }
         let _ = ret_len.write_opt(size_of::<CLIENT_ID>());
@@ -1054,8 +1039,7 @@ pub fn create_thread_ex<'s>(
         // SAFETY: `th_ref` is live.
         let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
         if let Err(st) = dst.write(teb_va) {
-            // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
+            th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st);
         }
         let _ = ret_len.write_opt(size_of::<*mut c_void>());
@@ -1073,19 +1057,16 @@ pub fn create_thread_ex<'s>(
     ) {
         Ok(p) => p,
         Err(st) => {
-            // SAFETY: `th_ref` is a live suspended thread.
-            unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
+            th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st);
         }
     };
     if let Err(st) = pending.publish_to(thread_handle) {
-        // SAFETY: `th_ref` is a live suspended thread.
-        unsafe { thread::request_terminate(th_ref.as_ptr(), STATUS_CANCELLED) };
+        th_ref.request_terminate(STATUS_CANCELLED);
         return Err(st);
     }
     if !caller_suspended {
-        // SAFETY: `th_ref` is a live suspended thread.
-        unsafe { thread::resume_thread(th_ref.as_ptr()) };
+        let _ = th_ref.resume();
     }
     Ok(STATUS_SUCCESS)
 }
@@ -1097,8 +1078,7 @@ pub fn resume_thread(
     previous_suspend_count: capture::UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
-    // SAFETY: `target` holds a live `ETHREAD`.
-    let prev = unsafe { thread::resume_thread(target.as_ptr()) };
+    let prev = target.resume();
     previous_suspend_count.write_opt(prev)?;
     Ok(STATUS_SUCCESS)
 }

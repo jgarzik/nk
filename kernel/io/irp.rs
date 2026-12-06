@@ -440,7 +440,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
             return;
         }
         crate::ob::object::reference(thread.cast());
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             list_insert_tail(head, &raw mut (*irp).ThreadListEntry);
         });
     }
@@ -577,7 +577,7 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
             .tracked_thread
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !thread.is_null() {
-            ke::thread::with_irp_list(thread, |_| {
+            (&*thread).with_irp_list(|_| {
                 list_remove(&raw mut (*irp).ThreadListEntry);
             });
         }
@@ -816,7 +816,7 @@ pub unsafe fn cancel_synchronous_irps(
     let mut batch = CancelBatch::new();
     // SAFETY: `thread` is live; `with_irp_list` guards its `irp_list`.
     unsafe {
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             let mut at = (*head).Flink;
             while !at.is_null() && at != head {
                 let irp = irp_from_thread_link(at);
@@ -1393,7 +1393,7 @@ pub unsafe fn cancel_thread_irps(thread: *mut ke::thread::Thread) {
     let mut batch = CancelBatch::new();
     // SAFETY: `thread` is live; `with_irp_list` guards its intrusive `irp_list`.
     unsafe {
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             let mut at = (*head).Flink;
             while !at.is_null() && at != head {
                 let irp = irp_from_thread_link(at);
@@ -1701,7 +1701,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         } else if !sync_error_async
             && apc_routine != 0
             && !irp_thread.is_null()
-            && !ke::thread::is_terminating(irp_thread.cast())
+            && !(&*irp_thread.cast::<ke::thread::Thread>()).is_terminating()
         {
             if !req_is_user {
                 let _ = ke::apc::queue_kernel_apc_to_thread(

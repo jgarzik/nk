@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ps.thread.no-handle
 file: kernel/ps/mod.rs
-replace:         if nt_success(status) {
-with:         if true {
+replace:     if nt_success(status) {
+with:     if true {

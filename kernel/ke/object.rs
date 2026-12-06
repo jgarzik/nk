@@ -308,7 +308,7 @@ impl ObjectLock {
                 };
                 // A thread already woken by something else keeps its block
                 // here until it gets round to unlinking it: pass over it.
-                let Some(claim) = thread::wait_register(waiter).claim(claim_status) else {
+                let Some(claim) = (&*waiter).wait_register().claim(claim_status) else {
                     continue;
                 };
                 self.unlink(block);
@@ -341,7 +341,7 @@ impl ObjectLock {
                 }
                 let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
                 let key = u32::from((&raw const (*block).WaitKey).read());
-                let Some(claim) = thread::wait_register(waiter).claim(key) else {
+                let Some(claim) = (&*waiter).wait_register().claim(key) else {
                     continue;
                 };
                 self.unlink(block);
@@ -370,7 +370,7 @@ impl ObjectLock {
                     continue;
                 }
                 let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
-                let Some(claim) = thread::wait_register(waiter).claim(status) else {
+                let Some(claim) = (&*waiter).wait_register().claim(status) else {
                     continue;
                 };
                 self.unlink(block);
@@ -463,7 +463,7 @@ impl Woken {
             unsafe {
                 next = thread::take_wake_link(thread);
                 if boost > 0 {
-                    thread::boost_priority(thread, boost);
+                    (&*thread).boost_priority(boost);
                 }
                 thread::make_ready(thread);
             }

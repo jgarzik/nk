@@ -967,9 +967,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
                 }
             };
             let registered = if pushed {
-                // SAFETY: `th_ref` keeps `th_ptr` alive; `bind_worker_factory`
-                // atomically checks against `on_thread_exit` under `Thread`'s `ObjectLock`.
-                let attached = unsafe { (*th_ptr).bind_worker_factory(wf.clone()) };
+                let attached = th_ref.bind_worker_factory(wf.clone());
                 if !attached {
                     let mut st = wf.state.lock();
                     if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
@@ -980,14 +978,10 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
             } else {
                 false
             };
-            // SAFETY: `th_ref` is a live thread created suspended above; if
-            // registration could not complete, mark it terminating before resume.
-            unsafe {
-                if !registered {
-                    crate::ke::thread::request_terminate(th_ptr, STATUS_INSUFFICIENT_RESOURCES);
-                }
-                let _ = crate::ke::thread::resume_thread(th_ptr);
+            if !registered {
+                th_ref.request_terminate(STATUS_INSUFFICIENT_RESOURCES);
             }
+            let _ = th_ref.resume();
             registered
         }
         Err(err_st) => {

@@ -229,7 +229,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
                         <= AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE))
                             .load(Ordering::Acquire) as i8;
                 let claimed = if alertable {
-                    thread::wait_register(thread).claim(STATUS_ALERTED)
+                    (&*thread).wait_register().claim(STATUS_ALERTED)
                 } else {
                     None
                 };
@@ -255,7 +255,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
 /// `object` is a live dispatcher object that stays valid until this
 /// returns.
 pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>) -> u32 {
-    let blocks = thread::wait_block(thread::current(), 0);
+    let blocks = thread::CurrentThread::current().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe { wait_objects(object.as_slice(), false, timeout, blocks, None) }
 }
@@ -272,7 +272,7 @@ pub unsafe fn wait_as(
     wait_mode: crate::svc::capture::PreviousMode,
     alertable: bool,
 ) -> u32 {
-    let blocks = thread::wait_block(thread::current(), 0);
+    let blocks = thread::CurrentThread::current().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe {
         wait_objects_as(
@@ -380,11 +380,11 @@ pub unsafe fn wait_objects_as(
     }
     // SAFETY: `wait` checked `old <= DISPATCH_LEVEL`; dispatcher wait loop runs at `DISPATCH_LEVEL`.
     unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
-    let me = thread::current();
-    // SAFETY: the running thread.
-    let register = unsafe { thread::wait_register(me) };
-    let timer_block = thread::wait_block(me, TIMER_WAIT_BLOCK);
-    let my_timer = thread::timer(me);
+    let cur = thread::CurrentThread::current();
+    let me = cur.ptr();
+    let register = cur.wait_register();
+    let timer_block = cur.wait_block(TIMER_WAIT_BLOCK);
+    let my_timer = cur.timer();
     // A time limit is fixed once, as a system time, however often a
     // wait for all has to look again.
     let deadline = timeout.map(|due| nk_ke::wait::deadline(due, time::system_time()));
@@ -412,8 +412,7 @@ pub unsafe fn wait_objects_as(
             // SeqCst: pairs with `request_terminate`'s fence between `terminating` store and wait claim.
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         }
-        // SAFETY: `me` is the live running thread.
-        if user_interruptible && unsafe { thread::is_terminating(me) } {
+        if user_interruptible && cur.is_terminating() {
             let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
         }
         let mut linked = 0;
@@ -559,8 +558,7 @@ pub unsafe fn wait_objects_as(
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
                 }
-                // SAFETY: `me` is the live running thread.
-                if user_interruptible && unsafe { thread::is_terminating(me) } {
+                if user_interruptible && cur.is_terminating() {
                     break nk_ntabi::status::STATUS_USER_APC as u32;
                 }
             }
@@ -594,12 +592,13 @@ unsafe fn set_wait_irql(me: *mut thread::Thread, level: u8) {
 /// # Safety
 /// `thread` is a thread being created.
 pub unsafe fn init_thread(thread: *mut thread::Thread) {
-    // SAFETY: per the contract.
+    // SAFETY: `thread` is a live `Thread` being initialized.
     unsafe {
+        let th = &*thread;
         for index in 0..=TIMER_WAIT_BLOCK {
-            (&raw mut (*thread::wait_block(thread, index)).BlockState).write(WAIT_BLOCK_INACTIVE);
+            (&raw mut (*th.wait_block(index)).BlockState).write(WAIT_BLOCK_INACTIVE);
         }
-        timer::KeInitializeTimer(thread::timer(thread));
+        timer::KeInitializeTimer(th.timer());
     }
 }
 
@@ -1205,7 +1204,7 @@ pub unsafe extern "C" fn KeWaitForMultipleObjects(
             return nk_ntabi::status::STATUS_INVALID_PARAMETER;
         }
         let blocks = if wait_block_array.is_null() {
-            thread::wait_block(thread::current(), 0)
+            thread::CurrentThread::current().wait_block(0)
         } else {
             wait_block_array
         };
@@ -1800,8 +1799,9 @@ mod embedded_tests {
                 _: *mut core::ffi::c_void,
             ) {
             }
-            let me = thread::current();
-            let reg = thread::wait_register(me);
+            let cur = thread::CurrentThread::current();
+            let me = cur.ptr();
+            let reg = cur.wait_register();
             let mut apc: nk_ntabi::ke::KAPC = core::mem::zeroed();
             crate::ke::apc::KeInitializeApc(
                 &raw mut apc,

@@ -19,8 +19,12 @@ use nk_ntabi::ke::KIPI_BROADCAST_WORKER;
 /// What a call runs on each processor.
 pub type Routine = fn(argument: usize);
 
+/// Witness token held while broadcasting an interprocessor call; serializes
+/// writes to [`ROUTINE`], [`ARGUMENT`], and [`PENDING`].
+struct IpiCaller;
+
 /// Serialises calls.
-static CALL: SpinLock<()> = SpinLock::new(Rank::Ipi, ());
+static CALL: SpinLock<IpiCaller> = SpinLock::new(Rank::Ipi, IpiCaller);
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target routine published before setting PENDING bits
 static ROUTINE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING bits
@@ -51,39 +55,44 @@ pub fn init() {
     super::interrupt::register(vector, level, interrupt);
 }
 
+impl IpiCaller {
+    fn run(&mut self, processors: u64, routine: Routine, argument: usize) {
+        let me = pcr::current_processor();
+        let others = processors & smp::online() & !(1 << me);
+        ROUTINE.store(routine as *mut (), Ordering::Release);
+        ARGUMENT.store(argument, Ordering::Release);
+        PENDING.store(others, Ordering::Release);
+        for number in (0..64).filter(|n| others & 1 << n != 0) {
+            arch::ipi_send(number);
+        }
+        if processors & 1 << me != 0 {
+            irql::at(arch::IPI.1, || routine(argument));
+        }
+        if others == 0 {
+            return;
+        }
+        let deadline = time::interrupt_time() + TIMEOUT;
+        loop {
+            let pending = PENDING.load(Ordering::Acquire);
+            if pending == 0 {
+                return;
+            }
+            if time::interrupt_time() > deadline {
+                crate::kd::bugcheck(format_args!(
+                    "processor {} did not answer an interprocessor interrupt",
+                    pending.trailing_zeros()
+                ));
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// Run `routine(argument)` on each running processor in the mask
 /// `processors`, this one included if it is named, and return when all
 /// have finished.
 pub fn call(processors: u64, routine: Routine, argument: usize) {
-    let _call = CALL.lock();
-    let me = pcr::current_processor();
-    let others = processors & smp::online() & !(1 << me);
-    ROUTINE.store(routine as *mut (), Ordering::Release);
-    ARGUMENT.store(argument, Ordering::Release);
-    PENDING.store(others, Ordering::Release);
-    for number in (0..64).filter(|n| others & 1 << n != 0) {
-        arch::ipi_send(number);
-    }
-    if processors & 1 << me != 0 {
-        irql::at(arch::IPI.1, || routine(argument));
-    }
-    if others == 0 {
-        return;
-    }
-    let deadline = time::interrupt_time() + TIMEOUT;
-    loop {
-        let pending = PENDING.load(Ordering::Acquire);
-        if pending == 0 {
-            return;
-        }
-        if time::interrupt_time() > deadline {
-            crate::kd::bugcheck(format_args!(
-                "processor {} did not answer an interprocessor interrupt",
-                pending.trailing_zeros()
-            ));
-        }
-        core::hint::spin_loop();
-    }
+    CALL.lock().run(processors, routine, argument);
 }
 
 /// Run `routine(argument)` on every running processor.

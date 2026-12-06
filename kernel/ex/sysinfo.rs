@@ -1379,10 +1379,7 @@ pub(crate) fn set_system_information(
                 return Err(nk_ntabi::status::STATUS_INVALID_CID);
             }
         }
-        // SAFETY: `held` owns a live `ETHREAD` and `req.Priority` is validated in `1..=31`.
-        unsafe {
-            crate::ke::thread::set_priority(held.as_ptr(), req.Priority as u8);
-        }
+        held.set_priority(req.Priority as u8);
         return Ok(STATUS_SUCCESS);
     }
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`

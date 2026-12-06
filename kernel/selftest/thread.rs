@@ -215,11 +215,10 @@ pub static GROUPS: &[&Group] = &[&GROUP];
 
 use crate::arch;
 use crate::ke::thread::{
-    ANYWHERE, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
-    KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, begin, count,
-    create, create_referenced, create_unstarted, current, current_quantum, misc_flags_val,
-    object_field, priority_val, queued_on_processor, raise_ready_selftest, reconsider_selftest,
-    settle, settle_within, switches_here, yield_now,
+    ANYWHERE, CurrentThread, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
+    KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
+    create_referenced, create_unstarted, current, current_quantum, queued_on_processor,
+    raise_ready_selftest, reconsider_selftest, settle, settle_within, switches_here, yield_now,
 };
 use crate::ke::{irql, pcr};
 use crate::mm;
@@ -742,7 +741,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
             while ROUND.load(Ordering::Acquire) == round && !STOP.load(Ordering::Acquire) {
                 // SAFETY: the test holds the runner until this thread
                 // has ended.
-                let above = unsafe { priority_val(runner) } > PUSHER;
+                let above = unsafe { &*runner }.priority() > PUSHER;
                 if RAISED.load(Ordering::Acquire) && above {
                     outranked += 1;
                     if outranked == PATIENCE {
@@ -799,7 +798,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
         // times what it needs, in looks like its own.
         for _ in 0..4 * PATIENCE {
             // SAFETY: a thread this test holds a reference to.
-            let above = unsafe { priority_val(running) } > PUSHER;
+            let above = unsafe { &*running }.priority() > PUSHER;
             core::hint::black_box(
                 above
                     && RAISED.load(Ordering::Acquire)
@@ -1135,12 +1134,13 @@ pub fn system_affinity_test() -> Result<u32, &'static str> {
         // SAFETY: a local.
         unsafe { KeRevertToUserGroupAffinityThread(&raw mut previous) };
     }
-    let me = current();
-    // SAFETY: the running thread's own fields.
-    let affinity = || unsafe { object_field::<u64>(me, layout::AFFINITY).read() };
+    let cur = CurrentThread::current();
+    let affinity = || {
+        cur.atomic_u64(layout::field::AFFINITY)
+            .load(Ordering::Acquire)
+    };
     let active =
-        // SAFETY: the running thread.
-        || unsafe { misc_flags_val(me) } & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
+        || cur.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
     let processors = crate::ke::smp::online_count() as u32;
     let online = crate::ke::smp::online();
     let own = affinity();
@@ -1271,27 +1271,26 @@ pub fn steal_behind_test() -> Result<u32, &'static str> {
     // thread, so it is queued there, where it would rather be.
     let made = create(pinned, 0, NORMAL_PRIORITY, 1 << there)
         .and_then(|_| create_unstarted(free, 0, NORMAL_PRIORITY, 1 << there | 1 << me));
-    let waited = made.map(|thread| {
-        // SAFETY: a thread this test holds a reference to, not yet
-        // started; then waited for, and let go of.
-        unsafe {
-            object_field::<u32>(thread, layout::IDEAL_PROCESSOR).write(there as u32);
-            begin(thread);
+    let waited = match &made {
+        Ok(thread) => {
+            let _ = thread.set_ideal_processor(there as u32);
+            thread.begin();
             let queued_there = queued_on_processor(thread) == Some(there);
-            // This processor goes idle for as long as the wait lasts.
-            let status = wait::wait(Some(thread.cast()), Some(-100_000_000));
-            (queued_there, status)
+            // SAFETY: `thread` owns a live thread reference.
+            let status = unsafe { wait::wait(Some(thread.as_ptr().cast()), Some(-100_000_000)) };
+            Ok((queued_there, status))
         }
-    });
+        Err(e) => Err(*e),
+    };
     let ran = RAN.load(Ordering::Acquire);
     STOP.store(true, Ordering::Release);
     if let Ok(thread) = made {
-        // SAFETY: the reference `create_unstarted` gave; the thread
-        // has run by now or runs once the spinner has gone.
+        // SAFETY: `thread` owns a live thread reference; it has run by now or
+        // runs once the spinner has gone.
         unsafe {
-            wait::wait(Some(thread.cast()), None);
-            ob::object::dereference(thread.cast());
+            wait::wait(Some(thread.as_ptr().cast()), None);
         }
+        drop(thread);
     }
     settle(before);
     let (queued_there, status) = waited?;

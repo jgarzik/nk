@@ -833,9 +833,7 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
         return 2;
     }
     super::enable_interrupts();
-    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no active
-    // callback frames or live NK guards.
-    let st = unsafe { thread::exit_status(me) };
+    let st = thread::CurrentThread::current().exit_status();
     crate::ps::user::notify_thread_exit(st);
     // SAFETY: as above.
     unsafe { thread::exit() }
@@ -1039,8 +1037,8 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         }
     }
 
-    // SAFETY: `me` is the live current `Thread`.
-    if !unsafe { thread::is_terminating(me) } {
+    let cur = thread::CurrentThread::current();
+    if !cur.is_terminating() {
         if !thread::take_force_iret() {
             // SAFETY: `frame` is exclusively ours after service dispatch returned.
             unsafe { (*frame).x[0] = ret_x0 };
@@ -1055,8 +1053,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     // terminating while it ran, unwind any active `KeUserModeCallback` first
     // so suspended outer kernel frames run all their destructors,
     // then exit cleanly once `callback_frame()` is null.
-    // SAFETY: `me` is the live current `Thread` at `PASSIVE_LEVEL`.
-    if unsafe { thread::is_terminating(me) } {
+    if cur.is_terminating() {
         // SAFETY: if a callback is active we return `2` straight to `nk_trap_common`.
         if let Some(saved_sp) = unsafe { pop_callback_frame_masked(me) } {
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
@@ -1071,8 +1068,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             thread::set_previous_mode(old_mode);
             thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
         }
-        // SAFETY: `me` is the running thread with zero live guards or callbacks.
-        let exit_st = unsafe { thread::exit_status(me) };
+        let exit_st = cur.exit_status();
         crate::ps::user::notify_thread_exit(exit_st);
         // SAFETY: all syscall guards and SEH frames have unwound and no callback is active.
         unsafe { thread::exit() };

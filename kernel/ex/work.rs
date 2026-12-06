@@ -156,8 +156,7 @@ fn spawner(_: usize) {
                         // `pool.workers()` already includes it when it
                         // begins executing.
                         queue.state.lock().pool.spawn_succeeded();
-                        // SAFETY: `thread` is whole and not yet started.
-                        unsafe { thread::begin(thread) };
+                        thread.begin();
                         spawned = true;
                     }
                     Err(_) => {

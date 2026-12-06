@@ -136,25 +136,14 @@ pub fn terminate_thread(
     exit_status: NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
     if thread_handle.is_null() || thread_handle == nk_ntabi::ob::Handle::CURRENT_THREAD {
-        let me = thread::current();
-        // SAFETY: `me` is the running thread; defer actual exit to the
-        // syscall/trap boundary in every mode so Rust service/Zw frames,
-        // active `KeUserModeCallback` frames, and any live NK guards unwind
-        // cleanly.
-        unsafe { thread::request_terminate(me, exit_status) };
+        // Defer actual exit to the syscall/trap boundary in every mode so Rust
+        // service/Zw frames, active `KeUserModeCallback` frames, and any live
+        // NK guards unwind cleanly.
+        thread::CurrentThread::current().request_terminate(exit_status);
         return Ok(STATUS_SUCCESS);
     }
     let target = handle::lookup::<thread::Thread, thread::ThreadTerminate>(thread_handle, rq)?;
-    let th = target.as_ptr();
-    if th == thread::current() {
-        drop(target);
-        // SAFETY: `th` is the running thread; defer actual exit to the
-        // syscall/trap boundary.
-        unsafe { thread::request_terminate(th, exit_status) };
-        return Ok(STATUS_SUCCESS);
-    }
-    // SAFETY: `target` holds a live reference to `th`, and `th != current()`.
-    unsafe { thread::request_terminate(th, exit_status) };
+    target.request_terminate(exit_status);
     Ok(STATUS_SUCCESS)
 }
 
@@ -210,12 +199,15 @@ pub unsafe extern "C" fn PsCreateSystemThread(
     unsafe {
         create_system_thread(routine, start_context, |thread| {
             let proc_body = if let Some(ref p) = target_proc {
-                thread::assign_process(thread.cast(), p.as_ptr());
+                thread::assign_process(&*thread.cast::<thread::Thread>(), p);
                 // System threads inside a user process (e.g. `win32k` RIT/MIT
                 // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
-                let flags =
-                    thread::object_field::<u32>(thread.cast(), nk_ntabi::thread::MISC_FLAGS);
-                flags.write(flags.read() | nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD);
+                (&*thread.cast::<thread::Thread>())
+                    .atomic_u32(nk_ntabi::thread::field::MISC_FLAGS)
+                    .fetch_or(
+                        nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD,
+                        core::sync::atomic::Ordering::AcqRel,
+                    );
                 p.as_ptr()
             } else {
                 process::system()
@@ -309,19 +301,15 @@ pub unsafe fn create_system_thread(
         drop(unsafe { Box::from_raw(start) });
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let status = announce(new.cast());
-    // SAFETY: a thread from `create_unstarted`, started or taken back
-    // once; one taken back never ran, so the box is still ours. Then
-    // the reference `create_unstarted` gave.
-    unsafe {
-        if nt_success(status) {
-            thread::begin(new);
-        } else {
-            thread::discard(new);
-            drop(Box::from_raw(start));
-        }
-        object::dereference(new.cast());
+    let status = announce(new.as_ptr().cast());
+    if nt_success(status) {
+        new.begin();
+    } else {
+        new.discard();
+        // SAFETY: the thread was discarded without running, so `start` is still ours.
+        drop(unsafe { Box::from_raw(start) });
     }
+    drop(new);
     status
 }
 
@@ -332,12 +320,10 @@ pub unsafe fn create_system_thread(
 /// Caller must run at `PASSIVE_LEVEL` in a system thread with no live NK locks
 /// or Rust RAII guards on the stack (this call never returns).
 pub unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
+    thread::CurrentThread::current().set_exit_status(exit_status);
     // SAFETY: WDK contract requires drivers calling `PsTerminateSystemThread`
     // to have released all locks and kernel resources at `PASSIVE_LEVEL`.
-    unsafe {
-        thread::set_exit_status(thread::current(), exit_status);
-        thread::exit()
-    }
+    unsafe { thread::exit() }
 }
 
 /// Access check for opening a process or thread handle, honoring
@@ -486,10 +472,10 @@ pub fn alert_thread(
 fn with_thread<R: handle::Right<thread::Thread>>(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    set: impl FnOnce(*mut thread::Thread) -> NTSTATUS,
+    set: impl FnOnce(&thread::Thread) -> NTSTATUS,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let body = handle::lookup::<thread::Thread, R>(thread_handle, rq)?;
-    Ok(set(body.as_ptr()))
+    Ok(set(&body))
 }
 
 pub fn set_information_thread(
@@ -519,8 +505,7 @@ pub fn set_information_thread(
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
-                // SAFETY: a thread, referenced by the look-up.
-                unsafe { thread::set_priority(thread, priority as u8) };
+                thread.set_priority(priority as u8);
                 STATUS_SUCCESS
             })
         }
@@ -533,9 +518,7 @@ pub fn set_information_thread(
                 if !info::base_increment_allowed(increment) {
                     return STATUS_INVALID_PARAMETER;
                 }
-                // SAFETY: a thread, referenced by the look-up; its
-                // process is the System process, whose base is 8.
-                unsafe { thread::set_base_priority(thread, increment) };
+                thread.set_base_priority(increment);
                 STATUS_SUCCESS
             })
         }
@@ -545,8 +528,14 @@ pub fn set_information_thread(
             }
             let token = information.read::<nk_ntabi::ob::Handle>()?;
             with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
-                // SAFETY: a thread, referenced by the look-up.
-                unsafe { crate::se::impersonate::set_thread_impersonation_token(rq, thread, token) }
+                // SAFETY: `thread` is referenced by the handle lookup.
+                unsafe {
+                    crate::se::impersonate::set_thread_impersonation_token(
+                        rq,
+                        core::ptr::from_ref(thread).cast_mut(),
+                        token,
+                    )
+                }
             })
         }
         nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
@@ -554,8 +543,7 @@ pub fn set_information_thread(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                // SAFETY: `thread` is referenced by the lookup.
-                unsafe { thread::set_hide_from_debugger(thread, true) };
+                thread.set_hide_from_debugger(true);
                 STATUS_SUCCESS
             })
         }
@@ -572,11 +560,10 @@ pub fn set_information_thread(
                 return Err(STATUS_INVALID_PARAMETER);
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
-                // SAFETY: `target` is referenced by the handle lookup.
-                let proc_ptr = unsafe {
-                    thread::object_field::<*mut process::Process>(target, nk_ntabi::thread::PROCESS)
-                        .read()
-                };
+                let proc_ptr = target
+                    .atomic_ptr(nk_ntabi::thread::field::PROCESS)
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .cast::<process::Process>();
                 if proc_ptr.is_null() {
                     return STATUS_SUCCESS;
                 }
@@ -588,23 +575,15 @@ pub fn set_information_thread(
                     let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
                     let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
                     for th_ref in &threads {
-                        let th = th_ref.as_ptr();
-                        // SAFETY: `th_ref` keeps `th` alive.
-                        let (state, teb) = unsafe {
-                            (
-                                thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
-                                thread::object_field::<*mut nk_ntabi::user::TEB>(
-                                    th,
-                                    nk_ntabi::thread::TEB,
-                                )
-                                .read(),
-                            )
-                        };
-                        if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
+                        let state = th_ref.state();
+                        let teb_va = th_ref
+                            .atomic_u64(nk_ntabi::thread::field::TEB)
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            as usize;
+                        if state == nk_ntabi::thread::state::TERMINATED || teb_va == 0 {
                             continue;
                         }
                         let user = capture::UserHalf::new();
-                        let teb_va = teb.addr();
                         if slot < TLS_MINIMUM_AVAILABLE {
                             if let Some(cell_va) = teb_va
                                 .checked_add(tls_off)
@@ -637,10 +616,7 @@ pub fn set_information_thread(
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 if cpu < online {
-                    // SAFETY: `thread` is referenced by the lookup.
-                    unsafe {
-                        let _ = thread::set_ideal_processor(thread, cpu);
-                    }
+                    let _ = thread.set_ideal_processor(cpu);
                 }
                 STATUS_SUCCESS
             })
@@ -657,10 +633,7 @@ pub fn set_information_thread(
                 return Err(STATUS_INVALID_PARAMETER);
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                // SAFETY: `thread` is referenced by the lookup.
-                unsafe {
-                    let _ = thread::set_ideal_processor(thread, cpu);
-                }
+                let _ = thread.set_ideal_processor(cpu);
                 STATUS_SUCCESS
             })
         }
@@ -673,8 +646,7 @@ pub fn set_information_thread(
                 return Err(STATUS_NAME_TOO_LONG);
             }
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
-                // SAFETY: `thread` is referenced by the lookup.
-                unsafe { thread::set_name(thread, name) };
+                thread.set_name(name);
                 STATUS_SUCCESS
             })
         }

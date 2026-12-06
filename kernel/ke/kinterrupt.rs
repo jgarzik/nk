@@ -76,10 +76,13 @@ static CHAINS: [Chain; VECTORS] = [const {
     }
 }; VECTORS];
 
+/// Witness token held while connecting or disconnecting interrupt chains.
+struct ConnectLock;
+
 /// Serialises connecting and disconnecting, so that a vector's first
 /// connection and last disconnection turn its interrupt on and off in
 /// order.
-static CONNECT: SpinLock<()> = SpinLock::new(Rank::InterruptConnect, ());
+static CONNECT: SpinLock<ConnectLock> = SpinLock::new(Rank::InterruptConnect, ConnectLock);
 
 impl Chain {
     /// Walk the chain: `walk` is given the first object, or null.
@@ -103,7 +106,11 @@ impl Chain {
 
     /// Change the chain, with no processor walking it: at `HIGH_LEVEL`,
     /// so the vector's interrupt cannot arrive here and wait for itself.
-    fn changing<R>(&self, change: impl FnOnce(&AtomicPtr<KINTERRUPT>) -> R) -> R {
+    fn changing<R>(
+        &self,
+        _connect: &mut ConnectLock,
+        change: impl FnOnce(&AtomicPtr<KINTERRUPT>) -> R,
+    ) -> R {
         irql::at(irql::HIGH_LEVEL, || {
             while self.gate.fetch_or(CHANGING, Ordering::Acquire) & CHANGING != 0 {
                 // Another processor is changing it: wait for the bit to clear.
@@ -410,9 +417,9 @@ unsafe fn free(interrupt: *mut KINTERRUPT) {
 /// # Safety
 /// `interrupt` is a live interrupt object from [`connect`].
 pub unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
-    let _serial = CONNECT.lock();
-    // SAFETY: per the contract; connection state changes only under
-    // `CONNECT`.
+    let mut connect = CONNECT.lock();
+    // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
+    // state changes only under `CONNECT`.
     unsafe {
         if (*interrupt).Connected != 0 {
             return true;
@@ -428,7 +435,7 @@ pub unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
             return false;
         }
         let entry = &raw mut (*interrupt).InterruptListEntry;
-        chain.changing(|head| {
+        chain.changing(&mut connect, |head| {
             if first.is_null() {
                 (*entry).Flink = entry;
                 (*entry).Blink = entry;
@@ -459,8 +466,9 @@ pub unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
 /// # Safety
 /// `interrupt` is a live interrupt object from [`connect`].
 pub unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
-    let _serial = CONNECT.lock();
-    // SAFETY: per the contract; as in `activate`.
+    let mut connect = CONNECT.lock();
+    // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
+    // state changes only under `CONNECT`.
     unsafe {
         if (*interrupt).Connected == 0 {
             return;
@@ -472,7 +480,7 @@ pub unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
             // Nothing is left to serve the interrupt: hold it back first.
             hal::interrupt::enable(vector, false);
         }
-        CHAINS[vector as usize].changing(|head| {
+        CHAINS[vector as usize].changing(&mut connect, |head| {
             if alone {
                 head.store(core::ptr::null_mut(), Ordering::Release);
             } else {

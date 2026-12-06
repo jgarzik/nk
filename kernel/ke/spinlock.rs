@@ -569,6 +569,13 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Raw pointer to the guarded value (for pre-publication in-place
+    /// initialization of `Opaque<T>` fields before the owning object is shared).
+    #[inline(always)]
+    pub(in crate::ke) fn data_ptr(&self) -> *mut T {
+        self.value.get()
+    }
+
     /// Take the lock even if it is held, checking nothing. For the path
     /// that stops the system only: the holder will never run again.
     ///

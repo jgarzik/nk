@@ -2013,12 +2013,11 @@ nk_harden_ss_end:
         }
         let t = thread::create_unstarted(enter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         // SAFETY: `t` is unstarted and `proc` is live.
-        unsafe {
-            thread::assign_process(t, proc);
-            thread::begin(t);
-            wait::wait(Some(t.cast()), None);
-            object::dereference(t.cast());
-        }
+        unsafe { thread::assign_process(&t, &*proc) };
+        t.begin();
+        // SAFETY: `t` owns a live thread reference.
+        unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
+        drop(t);
         Ok(())
     }
 
@@ -2655,20 +2654,19 @@ nk_harden_ss_end:
             }
             let _ = teb_va;
 
-            let me = thread::current();
-            // SAFETY: `me` is current thread; save and restore TEB around test.
-            let old_teb = unsafe {
-                let prev = thread::object_field::<u64>(me, nk_ntabi::thread::TEB).read();
-                thread::set_teb(me, teb2_va);
-                prev
-            };
+            let me = thread::CurrentThread::current();
+            let old_teb = me
+                .atomic_u64(nk_ntabi::thread::field::TEB)
+                .load(Ordering::Acquire);
+            // SAFETY: `me` is the current thread; save and restore TEB around test.
+            unsafe { thread::set_teb(&me, teb2_va) };
             let payload: u64 = 0x55AA_1234_5678_9ABC;
             // Touch the guard page from KERNEL mode via `mm::user::write_pod_user`!
             let copy_ok = mm::user::UserPtr::<u64>::from_u64(guard_va)
                 .ok_or(())
                 .and_then(|p| mm::user::write_pod_user(p, &payload).map_err(|_| ()));
             // SAFETY: restoring previous TEB.
-            unsafe { thread::set_teb(me, old_teb) };
+            unsafe { thread::set_teb(&me, old_teb) };
 
             if copy_ok.is_err() {
                 return Err(
@@ -2789,9 +2787,7 @@ nk_harden_ss_end:
                 crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null(), core::ptr::null())
             };
             // If woken for termination, record exit and exit cleanly.
-            let me = thread::current();
-            // SAFETY: `me` is running thread.
-            let st = unsafe { thread::exit_status(me) };
+            let st = thread::CurrentThread::current().exit_status();
             ps_user::notify_thread_exit(st);
             // SAFETY: test thread holds no guards or callback frames.
             unsafe { thread::exit() };
@@ -2804,10 +2800,8 @@ nk_harden_ss_end:
             thread::ANYWHERE,
         )?;
         // SAFETY: `sib` is unstarted and `child` is live.
-        unsafe {
-            thread::assign_process(sib, child);
-            thread::begin(sib);
-        }
+        unsafe { thread::assign_process(&sib, &*child) };
+        sib.begin();
         while !SIBLING_READY.load(Ordering::Acquire) {
             thread::yield_now();
         }
@@ -2825,11 +2819,10 @@ nk_harden_ss_end:
         // Sibling MUST already be terminated with exit status 0x1234!
         let zero_timeout: i64 = 0;
         // SAFETY: `sib` is kept alive by our reference.
-        let sib_done = unsafe { wait::wait(Some(sib.cast()), Some(zero_timeout)) as i32 == 0 };
-        // SAFETY: `sib` is live.
-        let sib_status = unsafe { thread::exit_status(sib) };
-        // SAFETY: dropping our reference to `sib`.
-        unsafe { object::dereference(sib.cast()) };
+        let sib_done =
+            unsafe { wait::wait(Some(sib.as_ptr().cast()), Some(zero_timeout)) as i32 == 0 };
+        let sib_status = sib.exit_status();
+        drop(sib);
         if st_null != STATUS_SUCCESS || !sib_done || sib_status != 0x1234 {
             return Err("NtTerminateProcess(NULL) did not terminate sleeping sibling thread");
         }
@@ -2864,7 +2857,7 @@ nk_harden_ss_end:
                     crate::svc::capture::PreviousMode::User,
                     true,
                 );
-                let st = thread::exit_status(thread::current());
+                let st = thread::CurrentThread::current().exit_status();
                 ps_user::notify_thread_exit(st);
                 thread::exit();
             }
@@ -2880,7 +2873,7 @@ nk_harden_ss_end:
             let Ok(child2_ref) =
                 process::create_minimal(b"exitctx.exe", process::system_ref(), false)
             else {
-                object::dereference(child2_th.cast());
+                child2_th.discard();
                 return Err("exit-ctx child create_minimal failed");
             };
             let child2 = child2_ref.as_ptr();
@@ -2893,7 +2886,7 @@ nk_harden_ss_end:
             if let Some(st) = child2_ref.user_state() {
                 st.active_threads.fetch_add(1, Ordering::AcqRel);
             }
-            thread::assign_process(child2_th, child2);
+            thread::assign_process(&child2_th, &child2_ref);
             EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
             EXIT_CALLER_PROC.store(0, Ordering::Release);
             EXIT_THREAD_READY.store(false, Ordering::Release);
@@ -2901,7 +2894,7 @@ nk_harden_ss_end:
                 exit_ctx_notify as *const () as *mut c_void,
                 0,
             );
-            thread::begin(child2_th);
+            child2_th.begin();
             while !EXIT_THREAD_READY.load(Ordering::Acquire) {
                 thread::yield_now();
             }
@@ -2912,7 +2905,7 @@ nk_harden_ss_end:
                 1,
             );
             EXIT_WATCH_PID.store(0, Ordering::Release);
-            object::dereference(child2_th.cast());
+            drop(child2_th);
             let seen_proc = EXIT_CALLER_PROC.load(Ordering::Acquire);
             let ok = if reg_st != STATUS_SUCCESS {
                 Err("PsSetCreateProcessNotifyRoutine registration failed")
