@@ -64,8 +64,9 @@ points to the design document that holds the mechanism.
    typed raw / `NonNull` intrusive pointers (`&raw const` / `&raw mut` /
    `Opaque<T>`). Single shared words follow the shared-word access policy
    (atomic vs lock-guarded, never mixed).
-   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` field
-     types, and `doc/LOCKING.md`.
+   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
+     `Field<Prefix, T>` offset tokens (checked for offset and byte size against
+     PDB), and `doc/LOCKING.md`.
 
 6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
    driver function pointers and raw `transmute`s into `extern "C" fn` are
