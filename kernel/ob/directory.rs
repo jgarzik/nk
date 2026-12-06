@@ -1115,7 +1115,12 @@ mod embedded_tests {
                 there("\\Device\\NkHarddisk7\\DR0"),
             );
             // SAFETY: the event's header says where it is.
-            let in_disk = unsafe { (*object::name_info(event)).Directory.cast::<u8>() };
+            let in_disk = unsafe {
+                (*object::name_info(event))
+                    .Directory
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .cast::<u8>()
+            };
             // The handle keeps the directory once the reference goes.
             let disk_body =
                 handle::reference(disk, None).map_or(core::ptr::null_mut(), |held| held.body());
@@ -1144,7 +1149,13 @@ mod embedded_tests {
             // SAFETY: as above.
             let (after, name_left) = unsafe {
                 let info = object::name_info(event);
-                ((*info).Directory.cast::<u8>(), (*info).Name.Length)
+                (
+                    (*info)
+                        .Directory
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        .cast::<u8>(),
+                    (*info).Name.Length,
+                )
             };
             // The name is free again while the old directory lives on.
             let (again_status, again) = create(DISK, 0, KERNEL);

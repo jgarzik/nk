@@ -40,12 +40,16 @@ fn small_routines() -> Result<(), &'static str> {
         mutex::KeAcquireGuardedMutex(guarded);
         let held = (
             irql::current(),
-            (*guarded).Count,
+            (*guarded).Count.load(core::sync::atomic::Ordering::Relaxed),
             (*guarded).Owner.is_null(),
         );
         let again = mutex::ExTryToAcquireFastMutex(guarded);
         mutex::KeReleaseGuardedMutex(guarded);
-        if held.0 != 1 || held.2 || again != 0 || irql::current() != level || (*guarded).Count != 1
+        if held.0 != 1
+            || held.2
+            || again != 0
+            || irql::current() != level
+            || (*guarded).Count.load(core::sync::atomic::Ordering::Relaxed) != 1
         {
             return Err("a guarded mutex is not a fast mutex held at APC_LEVEL");
         }

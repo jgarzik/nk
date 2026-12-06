@@ -98,7 +98,10 @@ pub unsafe extern "C" fn KeInitializeTimer2(
     unsafe {
         timer::KeInitializeTimer(&raw mut (*timer).timer);
         if attributes & NOTIFICATION == 0 {
-            (&raw mut (*timer).timer.Header.Type).write(TIMER_SYNCHRONIZATION_OBJECT);
+            (*timer).timer.Header.Type.store(
+                TIMER_SYNCHRONIZATION_OBJECT,
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
         dpc::KeInitializeDpc(&raw mut (*timer).dpc, Some(expired), callback);
         (&raw mut (*timer).context).write(context);

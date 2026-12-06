@@ -25,7 +25,7 @@ use crate::kd;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{irql, kspin};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::io::*;
 
 /// The device queue entry of `request`.
@@ -111,8 +111,8 @@ unsafe fn remove(queue: *mut KDEVICE_QUEUE) -> *mut KDEVICE_QUEUE_ENTRY {
 /// # Safety
 /// `device` is a live device object.
 unsafe fn start_io_flags<'a>(device: *mut DEVICE_OBJECT) -> &'a AtomicU32 {
-    // SAFETY: per the contract.
-    unsafe { AtomicU32::from_ptr(&raw mut (*device::extra(device)).StartIoFlags) }
+    // SAFETY: per the contract; `DEVOBJ_EXTENSION.StartIoFlags` is `AtomicU32`.
+    unsafe { &(*device::extra(device)).StartIoFlags }
 }
 
 /// What `IoStartPacket` owes if `StartIo` or the cancel routine it
@@ -169,35 +169,47 @@ pub unsafe extern "C" fn IoStartPacket(
             undo: lower,
             context: core::ptr::without_provenance_mut(usize::from(old)),
         };
-        let mut cancel_irql = 0;
-        if let Some(cancel) = cancel {
-            irp::IoAcquireCancelSpinLock(&raw mut cancel_irql);
-            (*request).CancelRoutine = cancel as *mut c_void;
-        }
+        let cancel_lock = if let Some(cancel) = cancel {
+            let lock = irp::CancelLock::acquire();
+            // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
+            (*request)
+                .CancelRoutine
+                .store(cancel as *mut c_void, Ordering::Relaxed);
+            Some(lock)
+        } else {
+            None
+        };
         let key = (!key.is_null()).then(|| key.read_unaligned());
         if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
-            (*device).CurrentIrp = request;
-            if cancel.is_some() {
+            if let Some(lock) = cancel_lock {
+                lock.set_current_irp(device, request);
                 if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
-                    (*request).CancelRoutine = core::ptr::null_mut();
+                    (*request)
+                        .CancelRoutine
+                        .store(core::ptr::null_mut(), Ordering::Relaxed);
                 }
-                irp::IoReleaseCancelSpinLock(cancel_irql);
+                drop(lock);
+            } else {
+                (*device).CurrentIrp = request;
             }
             start(device, request, &guard);
-        } else if let Some(cancel) = cancel {
-            if (*request).Cancel != 0 {
+        } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
+            // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
+            if (*request).Cancel.load(Ordering::Relaxed) != 0 {
                 // Cancelled before it was queued: the routine is
                 // entered as `IoCancelIrp` enters it, the cancel lock
                 // its to release.
-                (*request).CancelRoutine = core::ptr::null_mut();
-                (*request).CancelIrql = cancel_irql;
+                (*request)
+                    .CancelRoutine
+                    .store(core::ptr::null_mut(), Ordering::Relaxed);
+                (*request).CancelIrql = lock.into_raw_irql();
                 seh::call(
                     cancel as *const () as usize,
                     [device.addr(), request.addr(), 0, 0],
                     &guard,
                 );
             } else {
-                irp::IoReleaseCancelSpinLock(cancel_irql);
+                drop(lock);
             }
         }
         irql::lower(old);
@@ -212,25 +224,28 @@ pub unsafe extern "C" fn IoStartPacket(
 unsafe fn start_next(device: *mut DEVICE_OBJECT, cancelable: bool) {
     // SAFETY: per the contract; a queued entry is part of a live IRP.
     unsafe {
-        let mut cancel_irql = 0;
-        if cancelable {
-            irp::IoAcquireCancelSpinLock(&raw mut cancel_irql);
+        let cancel_lock = cancelable.then(irp::CancelLock::acquire);
+        if let Some(ref lock) = cancel_lock {
+            lock.set_current_irp(device, core::ptr::null_mut());
+        } else {
+            (*device).CurrentIrp = core::ptr::null_mut();
         }
-        (*device).CurrentIrp = core::ptr::null_mut();
         let entry = remove(&raw mut (*device).DeviceQueue);
         if entry.is_null() {
-            if cancelable {
-                irp::IoReleaseCancelSpinLock(cancel_irql);
-            }
+            drop(cancel_lock);
             return;
         }
         let request = entry.byte_sub(IRP_DEVICE_QUEUE_ENTRY).cast::<IRP>();
-        (*device).CurrentIrp = request;
-        if cancelable {
+        if let Some(lock) = cancel_lock {
+            lock.set_current_irp(device, request);
             if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
-                (*request).CancelRoutine = core::ptr::null_mut();
+                (*request)
+                    .CancelRoutine
+                    .store(core::ptr::null_mut(), Ordering::Relaxed);
             }
-            irp::IoReleaseCancelSpinLock(cancel_irql);
+            drop(lock);
+        } else {
+            (*device).CurrentIrp = request;
         }
         // The caller's IRQL is its own: nothing is owed for an unwind.
         start(device, request, &Guard::Nothing);
@@ -261,7 +276,7 @@ pub unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelabl
             return;
         }
         let extension = device::extra(device);
-        let count = AtomicI32::from_ptr(&raw mut (*extension).StartIoCount);
+        let count = &(*extension).StartIoCount;
         let mut asked = DOE_SIO_NO_KEY
             | if cancelable != 0 {
                 DOE_SIO_CANCELABLE

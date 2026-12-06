@@ -297,7 +297,7 @@ unsafe fn write_path(
     // SAFETY: per the contract.
     unsafe {
         if cc::throttle::CcCanIWrite(file, length, u8::from(wait), 0) == 0
-            || (*file).Flags & FO_WRITE_THROUGH != 0
+            || (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_WRITE_THROUGH != 0
             || length >= WONT_FLUSH_LIMIT
         {
             return 0;

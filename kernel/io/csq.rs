@@ -16,19 +16,8 @@
 use super::irp::IoReleaseCancelSpinLock;
 use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-
-/// The request's cancel routine slot, to be changed in one step
-/// (`IoSetCancelRoutine`).
-///
-/// # Safety
-/// `irp` is a live IRP.
-unsafe fn cancel_routine<'a>(irp: *mut IRP) -> &'a AtomicPtr<c_void> {
-    // SAFETY: per the contract.
-    unsafe { AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine) }
-}
 
 /// Forget that `irp` is queued: clear its context pointer and, if the
 /// caller gave a context block, that block's pointer to the request.
@@ -295,23 +284,8 @@ pub unsafe extern "C" fn IoCsqInsertIrpEx(
         }
         // `IoMarkIrpPending`.
         (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-        // Install the routine, then look at the cancel flag; the
-        // canceller sets the flag, then looks for the routine. Each
-        // must see the other's write if it came first, so both sides
-        // use sequentially consistent operations: with anything weaker
-        // each can miss the other, and a cancelled request stays
-        // queued for good.
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        cancel_routine(irp).swap(cancelled as *mut c_void, Ordering::SeqCst);
-        // Cancelled before the routine was in place? Then nobody will
-        // call it: if it can still be taken back out, the request is
-        // this call's to complete. If it cannot, the canceller has it
-        // and waits for the queue's lock.
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        if super::irp::cancel_flag(irp).load(Ordering::SeqCst) != 0
-            && !cancel_routine(irp)
-                .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                .is_null()
+        if super::irp::install_cancel_routine(irp, cancelled)
+            == super::irp::CancelInstall::AlreadyCancelled
         {
             queue.remove(csq, irp);
             unmark(irp);
@@ -344,11 +318,7 @@ pub unsafe extern "C" fn IoCsqRemoveIrp(
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
         let irp = (&raw const (*context).Irp).read_unaligned();
-        let removed = if !irp.is_null()
-            && !cancel_routine(irp)
-                .swap(core::ptr::null_mut(), Ordering::AcqRel)
-                .is_null()
-        {
+        let removed = if !irp.is_null() && super::irp::clear_cancel_routine(irp) {
             queue.remove(csq, irp);
             unmark(irp);
             irp
@@ -384,10 +354,7 @@ pub unsafe extern "C" fn IoCsqRemoveNextIrp(
             }
             // Its cancel routine already taken: it is being cancelled,
             // and belongs to the canceller.
-            if cancel_routine(irp)
-                .swap(core::ptr::null_mut(), Ordering::AcqRel)
-                .is_null()
-            {
+            if !super::irp::clear_cancel_routine(irp) {
                 continue;
             }
             queue.remove(csq, irp);

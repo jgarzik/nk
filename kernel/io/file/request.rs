@@ -116,7 +116,12 @@ impl Pending {
                 // blocked in synchronous I/O, cancel the pended IRP cleanly,
                 // and then wait uninterruptibly until the driver actually
                 // finishes completing it so `self.waiting.done` stays valid.
-                let alertable = !self.held.is_null() && (*self.held).Flags & FO_ALERTABLE_IO != 0;
+                let alertable = !self.held.is_null()
+                    && (*self.held)
+                        .Flags
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        & FO_ALERTABLE_IO
+                        != 0;
                 let wst = ke::wait::wait_as(
                     Some(done.cast()),
                     None,
@@ -525,7 +530,9 @@ unsafe fn setup_transfer_buffers(
                 probe_read(buffer)?;
             }
         }
-        let flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
+        let flags = (*(*irp::next_location(irp)).DeviceObject)
+            .Flags
+            .load(core::sync::atomic::Ordering::Acquire);
         if flags & DO_BUFFERED_IO != 0 {
             if len != 0 {
                 let system = irp::alloc_system_buffer(irp, len);
@@ -755,7 +762,7 @@ pub unsafe fn set_completion_context(
         (*ctx).Port = port_raw.cast();
         (*ctx).Key = key;
         (*ctx).UsageCount = 1;
-        let slot = core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*file).CompletionContext);
+        let slot = &(*file).CompletionContext;
         if slot
             .compare_exchange(
                 core::ptr::null_mut(),
@@ -878,7 +885,7 @@ pub unsafe fn transfer_scatter_gather_async(
     let (off, sync) = unsafe {
         (
             offset.unwrap_or((*file).CurrentByteOffset),
-            ((*file).Flags & FO_SYNCHRONOUS_IO) != 0,
+            ((*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO) != 0,
         )
     };
     let Ok(len_i64) = i64::try_from(total_len) else {
@@ -924,7 +931,9 @@ pub unsafe fn transfer_scatter_gather_async(
                     mdl::probe_and_lock_scatter(described, segs, mode.as_i8(), operation)
                         .map_err(IoError::Refused)?;
                     (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(first_va);
-                    let dev_flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
+                    let dev_flags = (*(*irp::next_location(irp)).DeviceObject)
+                        .Flags
+                        .load(core::sync::atomic::Ordering::Acquire);
                     if dev_flags & DO_BUFFERED_IO != 0 {
                         // Map the locked scatter/gather MDL into one contiguous system VA
                         // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
@@ -1663,7 +1672,8 @@ pub unsafe fn try_fast_device_control(
     if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
         // SAFETY: `file` is live; check associated IOCP (`CompletionContext`).
         let comp_ctx = unsafe {
-            core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*file).CompletionContext)
+            (*file)
+                .CompletionContext
                 .load(core::sync::atomic::Ordering::Acquire)
                 .cast::<IO_COMPLETION_CONTEXT>()
         };

@@ -468,7 +468,7 @@ impl Drop for RankedGuardedMutexGuard<'_> {
 /// held. Releasing leaves the matching region. Callers holding a
 /// guarded-region `PushLock` must not wait on APC-completed I/O.
 pub struct PushLock<T> {
-    lock: UnsafeCell<EX_PUSH_LOCK>,
+    lock: EX_PUSH_LOCK,
     rank: PassiveRank,
     value: UnsafeCell<T>,
 }
@@ -495,10 +495,15 @@ impl<T> PushLock<T> {
     /// A new unlocked push lock with a mandatory passive-lock ordering rank.
     pub const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
-            lock: UnsafeCell::new(0),
+            lock: EX_PUSH_LOCK::new(0),
             rank,
             value: UnsafeCell::new(value),
         }
+    }
+
+    #[inline]
+    fn lock_ptr(&self) -> *mut EX_PUSH_LOCK {
+        core::ptr::from_ref(&self.lock).cast_mut()
     }
 
     fn check_irql(&self) {
@@ -506,7 +511,7 @@ impl<T> PushLock<T> {
         if level >= crate::ke::irql::DISPATCH_LEVEL {
             crate::kd::bugcheck(format_args!(
                 "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive PushLock at {:p} taken at IRQL {level}",
-                self.lock.get()
+                self.lock_ptr()
             ));
         }
     }
@@ -514,7 +519,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn enter_rank(&self) {
         let r = self.rank as u8;
-        let id = self.lock.get().addr();
+        let id = self.lock_ptr().addr();
         if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
             crate::kd::bugcheck(format_args!(
                 "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
@@ -525,7 +530,7 @@ impl<T> PushLock<T> {
 
     #[inline]
     fn leave_rank(&self) {
-        let id = self.lock.get().addr();
+        let id = self.lock_ptr().addr();
         crate::ke::thread::passive_ranks_leave(id);
     }
 
@@ -562,7 +567,7 @@ impl<T> PushLock<T> {
         self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        unsafe { acquire(self.lock.get(), Access::Exclusive) };
+        unsafe { acquire(self.lock_ptr(), Access::Exclusive) };
         crate::ke::thread::guard_enter();
         WriteGuard {
             lock: self,
@@ -579,7 +584,7 @@ impl<T> PushLock<T> {
         self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        unsafe { acquire(self.lock.get(), Access::Shared) };
+        unsafe { acquire(self.lock_ptr(), Access::Shared) };
         crate::ke::thread::guard_enter();
         ReadGuard {
             lock: self,
@@ -602,7 +607,7 @@ impl<T> PushLock<T> {
     pub unsafe fn unlock_for_unwind(&self) {
         crate::ke::thread::guard_leave();
         // SAFETY: per the contract.
-        unsafe { release(self.lock.get(), pushlock::release_exclusive) };
+        unsafe { release(self.lock_ptr(), pushlock::release_exclusive) };
         self.leave_rank();
         self.leave_region();
     }
@@ -620,7 +625,7 @@ impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         crate::ke::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
-        unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
+        unsafe { release(self.lock.lock_ptr(), pushlock::release_shared) };
         self.lock.leave_rank();
         self.lock.leave_region();
     }
@@ -645,7 +650,7 @@ impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         crate::ke::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
-        unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
+        unsafe { release(self.lock.lock_ptr(), pushlock::release_exclusive) };
         self.lock.leave_rank();
         self.lock.leave_region();
     }
@@ -766,9 +771,8 @@ impl Queue {
 /// # Safety
 /// `lock` points to a live, aligned `EX_PUSH_LOCK`.
 unsafe fn word<'a>(lock: *mut EX_PUSH_LOCK) -> &'a AtomicU64 {
-    // SAFETY: per the contract; an atomic view is how a word that other
-    // processors and the driver also touch must be accessed.
-    unsafe { AtomicU64::from_ptr(lock.cast()) }
+    // SAFETY: per the contract; `EX_PUSH_LOCK` is `AtomicU64`.
+    unsafe { &*lock }
 }
 
 /// Take the lock if `step` lets the caller in as the word stands; store
@@ -1538,7 +1542,7 @@ mod embedded_tests {
         // SAFETY: static storage nobody else is using: a push lock is
         // initialised by zeroing it.
         unsafe {
-            LOCK.ptr().write(0);
+            LOCK.ptr().write(EX_PUSH_LOCK::new(0));
             wait::KeInitializeEvent(GO.ptr(), 0, 0);
         }
         ASKED.store(0, Ordering::Release);

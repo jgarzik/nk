@@ -455,7 +455,9 @@ unsafe extern "C" fn add_device(driver: *mut DRIVER_OBJECT, pdo: *mut DEVICE_OBJ
             return STATUS_NO_SUCH_DEVICE;
         }
         (*extension(made)).lower = lower;
-        (*made).Flags &= !DO_DEVICE_INITIALIZING;
+        (*made)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
     }
     STATUS_SUCCESS
 }
@@ -599,7 +601,11 @@ impl Bench {
         for (at, slot) in CHILDREN.iter().enumerate() {
             let child = make(bus, Role::Child, at as u32 + 1)?;
             // SAFETY: the device just made.
-            unsafe { (*child).Flags &= !DO_DEVICE_INITIALIZING };
+            unsafe {
+                (*child)
+                    .Flags
+                    .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+            }
             slot.store(child, Ordering::Release);
         }
         bench.reported = pnp::report_detected_device(BUS, Some("Internal"))
@@ -613,7 +619,9 @@ impl Bench {
                 return Err("the bus's device could not be attached");
             }
             (*extension(bench.function)).lower = lower;
-            (*bench.function).Flags &= !DO_DEVICE_INITIALIZING;
+            (*bench.function)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
         Ok(bench)
     }
@@ -772,7 +780,11 @@ fn enumerate(bench: &Bench) -> Result<(), &'static str> {
         return Err("the node does not hold the requirements the installed device states");
     }
     // SAFETY: the tree's device.
-    let flags = unsafe { (*(found.pdo() as *mut DEVICE_OBJECT)).Flags };
+    let flags = unsafe {
+        (*(found.pdo() as *mut DEVICE_OBJECT))
+            .Flags
+            .load(Ordering::Acquire)
+    };
     if flags & 0x1000 == 0 {
         return Err("the child is not marked DO_BUS_ENUMERATED_DEVICE");
     }
@@ -1850,7 +1862,11 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("pnp.re-enumerated", || {
         let again = make(bench.drivers[0], Role::Child, 1)?;
         // SAFETY: the device just made.
-        unsafe { (*again).Flags &= !DO_DEVICE_INITIALIZING };
+        unsafe {
+            (*again)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+        }
         CHILDREN[0].store(again, Ordering::Release);
         DEVICE_STATE.store(0, Ordering::Release);
         bench.report(1);
@@ -2001,7 +2017,11 @@ fn run(r: &mut Report, _: &BootInfo) {
             // child's handle closes.
             let again2 = make(bench.drivers[0], Role::Child, 1)?;
             // SAFETY: fresh device object.
-            unsafe { (*again2).Flags &= !DO_DEVICE_INITIALIZING };
+            unsafe {
+                (*again2)
+                    .Flags
+                    .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+            }
             CHILDREN[0].store(again2, Ordering::Release);
             bench.report(1);
             pnp::settle();

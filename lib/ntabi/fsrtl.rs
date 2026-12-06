@@ -9,6 +9,7 @@ use crate::DriverFn;
 use crate::ex::{ERESOURCE, EX_PUSH_LOCK};
 use crate::ke::{FAST_MUTEX, LIST_ENTRY};
 use core::ffi::c_void;
+use core::sync::atomic::AtomicPtr;
 
 /// [`FSRTL_COMMON_FCB_HEADER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_fsrtl_common_fcb_header).
 #[repr(C)]
@@ -103,8 +104,8 @@ pub struct FILE_LOCK {
     pub UnlockRoutine: *mut c_void,
     pub FastIoIsQuestionable: u8,
     pub SpareC: [u8; 3],
-    /// The kernel's own record of the locks, made with the first lock.
-    pub LockInformation: *mut c_void,
+    /// The kernel's own record of the locks, published atomically on first lock.
+    pub LockInformation: AtomicPtr<c_void>,
     /// `FILE_LOCK_INFO LastReturnedLockInfo`.
     pub LastReturnedLockInfo: [u64; 6],
     pub LastReturnedLock: *mut c_void,

@@ -664,16 +664,25 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
             });
         }
         (&raw mut (*dst).Process).write_unaligned((&raw const (*src).Process).read_unaligned());
-        (&raw mut (*dst).InProgressFlags).write((*src).InProgressFlags);
-        (&raw mut (*dst).KernelApcPending).write((*src).KernelApcPending);
-        (&raw mut (*dst).UserApcPendingAll).write((*src).UserApcPendingAll);
+        (*dst).InProgressFlags.store(
+            (*src).InProgressFlags.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        (*dst).KernelApcPending.store(
+            (*src).KernelApcPending.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        (*dst).UserApcPendingAll.store(
+            (*src).UserApcPendingAll.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         // Leave `src.Process` non-null until the caller overwrites it (when
         // `src` is `active`) or clears it explicitly (when `src` is detached),
         // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
         // during an attach transition.
-        (&raw mut (*src).InProgressFlags).write(0);
-        (&raw mut (*src).KernelApcPending).write(0);
-        (&raw mut (*src).UserApcPendingAll).write(0);
+        (*src).InProgressFlags.store(0, Ordering::Relaxed);
+        (*src).KernelApcPending.store(0, Ordering::Relaxed);
+        (*src).UserApcPendingAll.store(0, Ordering::Relaxed);
     }
 }
 
@@ -767,7 +776,7 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
         let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
         let kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let user_head = kernel_head.add(1);
-        if (*active).InProgressFlags != 0
+        if (*active).InProgressFlags.load(Ordering::Relaxed) != 0
             || (*kernel_head).Flink != kernel_head
             || (*user_head).Flink != user_head
         {
@@ -785,10 +794,10 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
         let restored = (*active).Process;
         arch::switch_address_space(directory_table_base(restored.cast()));
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let has_kernel_apc = (*active).KernelApcPending != 0
+        let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
         if has_kernel_apc {
-            (*active).KernelApcPending = 1;
+            (*active).KernelApcPending.store(1, Ordering::Relaxed);
         }
         has_kernel_apc
     };
@@ -888,7 +897,7 @@ pub extern "C" fn KeDetachProcess() {
         let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
         let kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let user_head = kernel_head.add(1);
-        if (*active).InProgressFlags != 0
+        if (*active).InProgressFlags.load(Ordering::Relaxed) != 0
             || (*kernel_head).Flink != kernel_head
             || (*user_head).Flink != user_head
         {
@@ -902,10 +911,10 @@ pub extern "C" fn KeDetachProcess() {
         let restored = (*active).Process;
         arch::switch_address_space(directory_table_base(restored.cast()));
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let has_kernel_apc = (*active).KernelApcPending != 0
+        let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
         if has_kernel_apc {
-            (*active).KernelApcPending = 1;
+            (*active).KernelApcPending.store(1, Ordering::Relaxed);
         }
         has_kernel_apc
     };

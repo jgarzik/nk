@@ -33,9 +33,8 @@ static QUEUED_LOCKS: [AtomicBool; LOCK_QUEUE_MAX] =
 /// # Safety
 /// `lock` points to a live, aligned `KSPIN_LOCK`.
 pub(super) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
-    // SAFETY: per the contract; an atomic view is how a word that other
-    // processors and the driver also touch must be accessed.
-    unsafe { AtomicUsize::from_ptr(lock) }
+    // SAFETY: per the contract; `KSPIN_LOCK` is `AtomicUsize`.
+    unsafe { &*lock }
 }
 
 /// Spin until the lock is taken.
@@ -449,7 +448,7 @@ pub extern "C" fn KeGetEffectiveIrql() -> KIRQL {
 /// second handle queued behind the first is handed the lock by its
 /// release. Returns the handles used.
 pub fn queued_test() -> Result<u32, &'static str> {
-    let mut lock: KSPIN_LOCK = 0;
+    let mut lock: KSPIN_LOCK = KSPIN_LOCK::new(0);
     let lock = &raw mut lock;
     let level = irql::current();
     // SAFETY: the lock and the handles are this frame's, used by this
@@ -459,10 +458,14 @@ pub fn queued_test() -> Result<u32, &'static str> {
         let first = (&raw mut handles).cast::<KLOCK_QUEUE_HANDLE>();
         let second = first.add(1);
         KeAcquireInStackQueuedSpinLock(lock, first);
-        let held = (lock.read(), irql::current(), (*first).OldIrql);
+        let held = (
+            (*lock).load(Ordering::Relaxed),
+            irql::current(),
+            (*first).OldIrql,
+        );
         KeReleaseInStackQueuedSpinLock(first);
         if held != (first.addr(), irql::DISPATCH_LEVEL, level)
-            || lock.read() != 0
+            || (*lock).load(Ordering::Relaxed) != 0
             || irql::current() != level
         {
             return Err("a queued spin lock held alone is not its handle at DISPATCH_LEVEL");
@@ -470,7 +473,10 @@ pub fn queued_test() -> Result<u32, &'static str> {
         KeAcquireInStackQueuedSpinLockForDpc(lock, first);
         let raised = irql::current();
         KeReleaseInStackQueuedSpinLockForDpc(first);
-        if raised != irql::DISPATCH_LEVEL || irql::current() != level || lock.read() != 0 {
+        if raised != irql::DISPATCH_LEVEL
+            || irql::current() != level
+            || (*lock).load(Ordering::Relaxed) != 0
+        {
             return Err("the queued lock for a DPC did not raise and restore the IRQL");
         }
         // A waiter, as another processor would leave it: at the tail,
@@ -479,14 +485,14 @@ pub fn queued_test() -> Result<u32, &'static str> {
         let queue = &raw mut (*second).LockQueue;
         (&raw mut (*queue).Next).write(core::ptr::null_mut());
         (&raw mut (*queue).Lock).write(lock.map_addr(|address| address | QUEUE_WAIT));
-        lock.write(queue.addr());
+        (*lock).store(queue.addr(), Ordering::Relaxed);
         (&raw mut (*first).LockQueue.Next).write(queue.cast());
         KeReleaseInStackQueuedSpinLockFromDpcLevel(first);
-        if (*queue).Lock != lock || lock.read() != queue.addr() {
+        if (*queue).Lock != lock || (*lock).load(Ordering::Relaxed) != queue.addr() {
             return Err("releasing a queued spin lock did not hand it to the waiter behind");
         }
         KeReleaseInStackQueuedSpinLockFromDpcLevel(second);
-        if lock.read() != 0 || irql::current() != level {
+        if (*lock).load(Ordering::Relaxed) != 0 || irql::current() != level {
             return Err("the last holder's release did not free a queued spin lock");
         }
         if KeGetEffectiveIrql() != level {

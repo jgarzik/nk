@@ -110,7 +110,7 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
         // frame, which then owes nothing: the blocks not yet handed
         // over stay with nobody, as the driver chose.
         while !entry.is_null() {
-            let next = (&raw const (*entry).Next).read();
+            let next = (*entry).Next.load(core::sync::atomic::Ordering::Relaxed);
             let _ = free.call((entry.cast(),), &Guard::Nothing);
             entry = next;
         }
@@ -249,7 +249,7 @@ pub unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
         let free = (&raw const (*list).L.Free).cast::<usize>().read();
         let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).L.ListHead);
         while !entry.is_null() {
-            let next = (&raw const (*entry).Next).read();
+            let next = (*entry).Next.load(core::sync::atomic::Ordering::Relaxed);
             seh::call(free, [entry.addr(), list.addr(), 0, 0], &Guard::Nothing);
             entry = next;
         }

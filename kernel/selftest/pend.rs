@@ -107,7 +107,7 @@ fn complete_held() {
     // `IoSetCancelRoutine(Irp, NULL)`: whoever takes the routine out
     // completes the request; if it is gone, the cancel routine will.
     unsafe {
-        let had = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine);
+        let had = &(*irp).CancelRoutine;
         let cancellable =
             (*(*irp).CurrentStackLocation).Parameters[2] as u32 == code(HOLD_OR_TIMER);
         if cancellable && had.swap(core::ptr::null_mut(), Ordering::AcqRel).is_null() {
@@ -189,7 +189,8 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
         if how == code(HOLD) || how == code(HOLD_OR_TIMER) {
             // `IoSetCancelRoutine`, then look whether it was cancelled
             // before there was a routine to call.
-            AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
+            (*irp)
+                .CancelRoutine
                 .store(cancel_routine as *mut c_void, Ordering::Release);
         }
         HELD.store(irp, Ordering::Release);
@@ -256,7 +257,9 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
             let _ = pool::free(driver.cast());
             return Err("could not create the test device");
         }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = match super::open("\\Device\\NkPend") {
             Ok(opened) => {
                 let result = test(opened);
@@ -596,11 +599,12 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         // SAFETY: `ctx` and `(*ctx).file` outlive all worker threads.
         unsafe {
             for _ in 0..(*ctx).rounds {
-                if file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel)
-                    == STATUS_SUCCESS
-                {
+                if let Ok(_lock) = file::FileObjectLock::acquire(
+                    (*ctx).file,
+                    crate::svc::capture::PreviousMode::Kernel,
+                ) {
                     time::stall(20);
-                    file::release_file_lock((*ctx).file);
+                    drop(_lock);
                     (*ctx).completed.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -613,12 +617,14 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
             (*ctx)
                 .alert_thread
                 .store(thread::current().addr(), Ordering::Release);
-            let st =
-                file::acquire_file_lock((*ctx).file, crate::svc::capture::PreviousMode::Kernel);
+            let st = match file::FileObjectLock::acquire(
+                (*ctx).file,
+                crate::svc::capture::PreviousMode::Kernel,
+            ) {
+                Ok(_lock) => STATUS_SUCCESS,
+                Err(st) => st,
+            };
             (*ctx).alert_status.store(st, Ordering::Release);
-            if st == STATUS_SUCCESS {
-                file::release_file_lock((*ctx).file);
-            }
         }
     }
 
@@ -646,12 +652,12 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
     // SAFETY: `fo_ref` keeps `fo` live.
-    if unsafe { file::acquire_file_lock(fo, crate::svc::capture::PreviousMode::Kernel) }
-        != STATUS_SUCCESS
-    {
+    let Ok(parent_lock) =
+        (unsafe { file::FileObjectLock::acquire(fo, crate::svc::capture::PreviousMode::Kernel) })
+    else {
         let _ = file::close(h);
-        return Err("initial acquire_file_lock failed");
-    }
+        return Err("initial FileObjectLock::acquire failed");
+    };
     let before_threads = thread::count();
     thread::create(
         alertable_waiter,
@@ -663,7 +669,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
     for _ in 0..200 {
         let t = ctx.alert_thread.load(Ordering::Acquire);
         // SAFETY: `fo` is live; wait until waiter increments `Waiters`.
-        if t != 0 && unsafe { (&raw const (*fo).Waiters).read_volatile() } > 0 {
+        if t != 0 && unsafe { (*fo).Waiters.load(Ordering::Acquire) } > 0 {
             // SAFETY: `t` is the live waiter thread.
             unsafe {
                 wait::alert(
@@ -677,12 +683,11 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         unsafe { wait::wait(None, Some(-10_000)) };
     }
     thread::settle(before_threads);
-    // SAFETY: release lock held by parent.
-    unsafe { file::release_file_lock(fo) };
+    drop(parent_lock);
 
     let alert_st = ctx.alert_status.load(Ordering::Acquire);
     // SAFETY: `fo` is live.
-    let waiters_after_alert = unsafe { (&raw const (*fo).Waiters).read_volatile() };
+    let waiters_after_alert = unsafe { (*fo).Waiters.load(Ordering::Acquire) };
 
     // Part 2: Heavy 2-thread contention to verify `Waiters` stays balanced.
     let before_threads2 = thread::count();
@@ -697,7 +702,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
     }
     thread::settle(before_threads2);
     // SAFETY: `fo` is live.
-    let waiters_after = unsafe { (&raw const (*fo).Waiters).read_volatile() };
+    let waiters_after = unsafe { (*fo).Waiters.load(Ordering::Acquire) };
     drop(fo_ref);
     let _ = file::close(h);
 

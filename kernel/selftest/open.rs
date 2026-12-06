@@ -152,7 +152,7 @@ unsafe extern "C" fn create(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTAT
             name_bytes: name.Length,
             name_room: name.MaximumLength,
             name_buffer: !name.Buffer.is_null(),
-            file_flags: (*file).Flags,
+            file_flags: (*file).Flags.load(Ordering::Acquire),
             parameters: (*location).Parameters,
             location_flags: (*location).Flags,
             allocation: (*irp).Overlay[0],
@@ -536,7 +536,9 @@ fn with_driver(
             let _ = pool::free(driver.cast());
             return Err("could not create the test device");
         }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = if ob::insert_link(&wide(LINK), &wide(DEVICE)) == STATUS_SUCCESS {
             let result = test(device_object);
             ob::remove_link(&wide(LINK));
@@ -803,7 +805,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let (handle, information) = file::open(&request).map_err(|_| "the open failed")?;
     let seen = last();
     // SAFETY: the file is open: its object is there to be read.
-    let flags_after = unsafe { (*seen.file).Flags };
+    let flags_after = unsafe { (*seen.file).Flags.load(Ordering::Acquire) };
     file::close(handle);
     if information != OPENED {
         return Err("the open did not return what the driver reported for the create");
@@ -1154,7 +1156,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let closed = file::close(second);
     let after_handles = counts();
     // SAFETY: the reference taken above keeps the object.
-    let flags = unsafe { (*file).Flags };
+    let flags = unsafe { (*file).Flags.load(Ordering::Acquire) };
     let cleanup_at = CLEANUP_AT.load(Ordering::Acquire);
     // The reference taken above, given up: the last one.
     drop(held);

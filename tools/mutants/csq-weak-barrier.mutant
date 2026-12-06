@@ -4,6 +4,6 @@
 # queued for good. Needs real processors to show (KVM).
 scenario: x86_64
 fails: io.csq-race
-file: kernel/io/csq.rs
-replace:         cancel_routine(irp).swap(cancelled as *mut c_void, Ordering::SeqCst);
-with:         cancel_routine(irp).store(cancelled as *mut c_void, Ordering::Release);
+file: kernel/io/irp.rs
+replace:             .swap(routine as *mut core::ffi::c_void, Ordering::SeqCst);
+with:             .store(routine as *mut core::ffi::c_void, Ordering::Release);

@@ -117,7 +117,11 @@ impl ExtensionTable<'_> {
 impl Drop for ExtensionTable<'_> {
     fn drop(&mut self) {
         // SAFETY: `self` owns one run-down protection hold acquired in `table`.
-        unsafe { super::rundown::ExReleaseRundownProtection(self.host.rundown.as_ptr()) };
+        unsafe {
+            super::rundown::ExReleaseRundownProtection(
+                core::ptr::from_ref(&self.host.rundown).cast_mut(),
+            )
+        };
     }
 }
 
@@ -125,7 +129,10 @@ impl Drop for ExtensionTable<'_> {
 /// ([`ExtensionTable`]); `None` with no table (`ExGetExtensionTable`).
 pub fn table(host: &Host) -> Option<ExtensionTable<'_>> {
     // SAFETY: the host's protection, which lives for ever.
-    if unsafe { super::rundown::ExAcquireRundownProtection(host.rundown.as_ptr()) } == 0 {
+    if unsafe {
+        super::rundown::ExAcquireRundownProtection(core::ptr::from_ref(&host.rundown).cast_mut())
+    } == 0
+    {
         return None;
     }
     Some(ExtensionTable {
@@ -202,7 +209,9 @@ pub unsafe extern "C" fn ExRegisterExtension(
     }
     // The table may be used from now on.
     // SAFETY: the host's protection, run down while it had no table.
-    unsafe { super::rundown::ExInitializeRundownProtection(host.rundown.as_ptr()) };
+    unsafe {
+        super::rundown::ExInitializeRundownProtection(core::ptr::from_ref(&host.rundown).cast_mut())
+    };
     if let Some(notify) = host.notify {
         notify(1);
     }
@@ -233,7 +242,11 @@ pub unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
         notify(2);
     }
     // SAFETY: the host's protection, which lives for ever.
-    unsafe { super::rundown::ExWaitForRundownProtectionRelease(host.rundown.as_ptr()) };
+    unsafe {
+        super::rundown::ExWaitForRundownProtectionRelease(
+            core::ptr::from_ref(&host.rundown).cast_mut(),
+        )
+    };
     host.table.store(core::ptr::null_mut(), Ordering::Release);
     if let Some(notify) = host.notify {
         notify(3);

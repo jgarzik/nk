@@ -2,13 +2,14 @@
 
 use crate::DriverFn;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicUsize};
 
 /// `KIRQL`: an interrupt request level, one byte.
 pub type KIRQL = u8;
 
-/// `KSPIN_LOCK`: one pointer-sized word owned by the driver, zero when
+/// `KSPIN_LOCK`: one atomic pointer-sized word owned by the driver, zero when
 /// the lock is free.
-pub type KSPIN_LOCK = usize;
+pub type KSPIN_LOCK = AtomicUsize;
 
 /// `KSPIN_LOCK_QUEUE`: a waiter's place in a queued spin lock.
 #[repr(C)]
@@ -59,14 +60,16 @@ pub const MEDIUM_IMPORTANCE: u8 = 1;
 pub struct KDPC {
     pub Type: u8,
     pub Importance: u8,
-    pub Number: u16,
+    /// Target processor number; updated atomically by `KeSetTargetProcessorDpc*`.
+    pub Number: AtomicU16,
     pub DpcListEntry: SINGLE_LIST_ENTRY,
     pub ProcessorHistory: usize,
     pub DeferredRoutine: DriverFn<KDEFERRED_ROUTINE>,
     pub DeferredContext: *mut c_void,
     pub SystemArgument1: *mut c_void,
     pub SystemArgument2: *mut c_void,
-    pub DpcData: *mut c_void,
+    /// Non-null while queued (atomic claim word for `KeInsertQueueDpc`/`KeRemoveQueueDpc`).
+    pub DpcData: AtomicPtr<c_void>,
 }
 
 /// `KENTROPY_TIMING_STATE`: what each processor gathers of the times
@@ -76,8 +79,8 @@ pub struct KDPC {
 /// the halves of `Buffer` its routine is given.
 #[repr(C)]
 pub struct KENTROPY_TIMING_STATE {
-    /// Interrupts recorded.
-    pub EntropyCount: u32,
+    /// Interrupts recorded (atomic counter read by the entropy DPC).
+    pub EntropyCount: AtomicU32,
     /// Two halves of 32 words each that the interrupts' cycle counts are
     /// folded into, and one spare word.
     pub Buffer: [u32; 65],
@@ -114,9 +117,12 @@ pub struct KAPC_STATE {
     /// leaves [`KAPC_STATE_NOT_ATTACHED`] here when the thread was in
     /// the process already and nothing was saved.
     pub Process: *mut core::ffi::c_void,
-    pub InProgressFlags: u8,
-    pub KernelApcPending: u8,
-    pub UserApcPendingAll: u8,
+    /// Atomic per-thread APC delivery flags (cross-CPU APC fences).
+    pub InProgressFlags: AtomicU8,
+    /// Atomic pending kernel-APC flag (cross-CPU APC fences).
+    pub KernelApcPending: AtomicU8,
+    /// Atomic pending user-APC flag (cross-CPU APC fences).
+    pub UserApcPendingAll: AtomicU8,
 }
 
 /// What `KAPC_STATE.Process` holds after an attach that did nothing.
@@ -182,6 +188,7 @@ pub struct KAPC {
     pub ApcStateIndex: u8,
     /// A `KPROCESSOR_MODE`.
     pub ApcMode: i8,
+    /// Plain under the target thread's `Thread.apc` spin lock (`Rank::Apc`).
     pub Inserted: u8,
 }
 
@@ -224,13 +231,16 @@ pub struct LIST_ENTRY {
 /// names here are the timer's.
 #[repr(C)]
 pub struct DISPATCHER_HEADER {
-    /// The object's type; bit 7 is the object's lock.
-    pub Type: u8,
+    /// The object's type; bit 7 is the atomic per-object spin lock (`OBJECT_LOCK`).
+    pub Type: AtomicU8,
     pub TimerControlFlags: u8,
     pub Hand: u8,
-    /// Bit 6: the timer is in a timer table.
-    pub TimerMiscFlags: u8,
-    pub SignalState: i32,
+    /// Bit 6: the timer is in a timer table (atomic claim flags).
+    pub TimerMiscFlags: AtomicU8,
+    /// Atomic so lockless readers (`KeReadState*`) and foreign binaries may
+    /// read it; every write holds `ObjectLock`.
+    pub SignalState: AtomicI32,
+    /// Plain under `ObjectLock`.
     pub WaitListHead: LIST_ENTRY,
 }
 
@@ -478,10 +488,14 @@ pub struct KMUTANT {
 /// one lower for each thread waiting.
 #[repr(C)]
 pub struct FAST_MUTEX {
-    pub Count: i32,
+    /// Atomic ABI lock word (`1` = free, `0` = held, `< 0` = waiters).
+    pub Count: AtomicI32,
+    /// Plain, written only by the current lock holder.
     pub Owner: *mut c_void,
-    pub Contention: u32,
+    /// Atomic contention counter.
+    pub Contention: AtomicU32,
     pub Event: KEVENT,
+    /// Plain, written only by the current lock holder.
     pub OldIrql: u32,
 }
 

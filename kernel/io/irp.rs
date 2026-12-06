@@ -928,7 +928,7 @@ pub unsafe extern "C" fn IoAllocateIrpEx(
         true
     } else {
         // SAFETY: `device_object` is non-null, non-sentinel, and live per caller contract.
-        unsafe { (&raw const (*device_object).Flags).read() & 0x0800_0000 != 0 }
+        unsafe { (*device_object).Flags.load(Ordering::Acquire) & 0x0800_0000 != 0 }
     };
     if needs_ext {
         let Some(inc) = needed.checked_add(1).filter(|&n| n < i8::MAX) else {
@@ -995,7 +995,7 @@ unsafe extern "C" fn completion_ex_trampoline(
             let wanted = completion_routine_wanted(
                 saved.control,
                 (*irp).IoStatus.Status,
-                (*irp).Cancel != 0,
+                (*irp).Cancel.load(Ordering::Acquire) != 0,
             );
             if wanted {
                 seh::call(
@@ -1142,10 +1142,10 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
                 "IoCompleteRequest: IRP {irp:p} completed with STATUS_PENDING"
             ));
         }
-        if !(*irp).CancelRoutine.is_null() {
+        let cancel_routine = (*irp).CancelRoutine.load(Ordering::Acquire);
+        if !cancel_routine.is_null() {
             kd::bugcheck(format_args!(
-                "CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} still has CancelRoutine {:p}",
-                (*irp).CancelRoutine
+                "CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} still has CancelRoutine {cancel_routine:p}"
             ));
         }
 
@@ -1157,7 +1157,11 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
             let control = (*location).Control;
             (*irp).PendingReturned = control & SL_PENDING_RETURNED;
             let status = (*irp).IoStatus.Status;
-            let wanted = completion_routine_wanted(control, status, (*irp).Cancel != 0);
+            let wanted = completion_routine_wanted(
+                control,
+                status,
+                (*irp).Cancel.load(Ordering::Acquire) != 0,
+            );
             let (routine, context) = ((*location).CompletionRoutine, (*location).Context);
             // Match Windows `IopfCompleteRequest`: clear MinorFunction, Flags,
             // Control (except SL_ERROR_RETURNED = 0x02), Parameters[0..3],
@@ -1652,10 +1656,11 @@ unsafe fn complete_request(irp: *mut IRP) {
         let event = (*irp).UserEvent;
         let orig_file = (*irp).OriginalFileObject;
         let (fo_flags, comp_ctx) = if !orig_file.is_null() {
-            let ctx = AtomicPtr::from_ptr(&raw mut (*orig_file).CompletionContext)
+            let ctx = (*orig_file)
+                .CompletionContext
                 .load(Ordering::Acquire)
                 .cast::<IO_COMPLETION_CONTEXT>();
-            let fl = AtomicU32::from_ptr(&raw mut (*orig_file).Flags).load(Ordering::Acquire);
+            let fl = (*orig_file).Flags.load(Ordering::Acquire);
             (fl, ctx)
         } else {
             (0, core::ptr::null_mut())
@@ -1850,7 +1855,7 @@ pub unsafe extern "C" fn IoMakeAssociatedIrpEx(
     }
     let mut needed = stack_size;
     // SAFETY: `device` is null or live per caller contract.
-    if !device.is_null() && unsafe { (&raw const (*device).Flags).read() & 0x0800_0000 != 0 } {
+    if !device.is_null() && unsafe { (*device).Flags.load(Ordering::Acquire) & 0x0800_0000 != 0 } {
         needed = needed.saturating_add(1);
     }
     // SAFETY: per the contract.
@@ -1994,7 +1999,7 @@ pub unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
         if (*irp).Type != IO_TYPE_IRP {
             kd::bugcheck(format_args!("IoReuseIrp: {irp:p} is not an IRP"));
         }
-        if !(*irp).CancelRoutine.is_null() {
+        if !(*irp).CancelRoutine.load(Ordering::Acquire).is_null() {
             kd::bugcheck(format_args!(
                 "IoReuseIrp: IRP {irp:p} still has a cancel routine"
             ));
@@ -2187,14 +2192,111 @@ pub extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
     ke::irql::lower(irql);
 }
 
-/// A request's cancel flag (`Irp->Cancel`), for reading and writing
-/// in step with its cancel routine.
+/// Scoped RAII guard and witness for the global IRP cancel spin lock
+/// (`CANCEL_LOCK`, acquired by [`IoAcquireCancelSpinLock`]).
+///
+/// Serves as the compile-time proof that the cancel spin lock is held for
+/// writes to `IRP.Cancel`, `IRP.CancelIrql`, and `DEVICE_OBJECT.CurrentIrp`.
+#[must_use = "dropping CancelLock immediately releases the cancel spin lock"]
+pub struct CancelLock {
+    old_irql: u8,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl CancelLock {
+    /// Acquire the global cancel spin lock, raising IRQL to `DISPATCH_LEVEL`.
+    pub fn acquire() -> Self {
+        let mut old_irql = 0u8;
+        // SAFETY: `old_irql` is a local writable byte.
+        unsafe { IoAcquireCancelSpinLock(&raw mut old_irql) };
+        Self {
+            old_irql,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Consume `self` without releasing the cancel spin lock, returning the
+    /// saved `KIRQL` to store in `IRP.CancelIrql` before transferring lock
+    /// ownership to a driver's cancel routine.
+    #[inline]
+    pub fn into_raw_irql(self) -> u8 {
+        let old_irql = self.old_irql;
+        let _ = core::mem::ManuallyDrop::new(self);
+        old_irql
+    }
+
+    /// Write `DEVICE_OBJECT.CurrentIrp` while holding the cancel spin lock.
+    ///
+    /// # Safety
+    /// `device` points to a live `DEVICE_OBJECT`.
+    #[inline]
+    pub unsafe fn set_current_irp(&self, device: *mut DEVICE_OBJECT, irp: *mut IRP) {
+        // SAFETY: `device` is a live `DEVICE_OBJECT` and `self` holds `CANCEL_LOCK`.
+        unsafe { (*device).CurrentIrp = irp };
+    }
+}
+
+impl Drop for CancelLock {
+    fn drop(&mut self) {
+        IoReleaseCancelSpinLock(self.old_irql);
+    }
+}
+
+/// Outcome of installing a cancel routine on a pended IRP via
+/// [`install_cancel_routine`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use = "caller must handle AlreadyCancelled by completing the IRP as cancelled"]
+pub enum CancelInstall {
+    /// Cancel routine is armed (or `IoCancelIrp` already claimed it and is
+    /// running the cancel routine concurrently).
+    Installed,
+    /// `IRP.Cancel` was already set and we reclaimed our cancel routine before
+    /// `IoCancelIrp` could claim it; the caller owns completing the IRP.
+    AlreadyCancelled,
+}
+
+/// Atomically install `routine` as `irp`'s cancel routine and Dekker-check
+/// `IRP.Cancel`, pairing with [`IoCancelIrp`]'s `store(Cancel)/swap(CancelRoutine)`.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller with no cancel routine currently set.
+pub unsafe fn install_cancel_routine(irp: *mut IRP, routine: DRIVER_CANCEL) -> CancelInstall {
+    // SAFETY: `irp` is a live IRP; `CancelRoutine` and `Cancel` are atomic fields.
+    unsafe {
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+        (*irp)
+            .CancelRoutine
+            .swap(routine as *mut core::ffi::c_void, Ordering::SeqCst);
+        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+        if (*irp).Cancel.load(Ordering::SeqCst) != 0
+            && !(*irp)
+                .CancelRoutine
+                .swap(core::ptr::null_mut(), Ordering::SeqCst)
+                .is_null()
+        {
+            CancelInstall::AlreadyCancelled
+        } else {
+            CancelInstall::Installed
+        }
+    }
+}
+
+/// Atomically clear `irp`'s cancel routine to reclaim ownership for normal
+/// completion. Returns `true` if a non-null cancel routine was cleared (so
+/// `IoCancelIrp` will not run it), or `false` if `IoCancelIrp` already claimed it.
 ///
 /// # Safety
 /// `irp` is a live IRP.
-pub unsafe fn cancel_flag<'a>(irp: *mut IRP) -> &'a core::sync::atomic::AtomicU8 {
-    // SAFETY: per the contract.
-    unsafe { core::sync::atomic::AtomicU8::from_ptr(&raw mut (*irp).Cancel) }
+#[must_use = "only complete the IRP if clear_cancel_routine returned true"]
+pub unsafe fn clear_cancel_routine(irp: *mut IRP) -> bool {
+    // SAFETY: `irp` is a live IRP; `CancelRoutine` is `AtomicPtr<c_void>`.
+    // Single-word atomic claim racing with `IoCancelIrp`'s `swap(null, SeqCst)`.
+    !unsafe {
+        (*irp)
+            .CancelRoutine
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+    }
+    .is_null()
 }
 
 /// [`IoCancelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocancelirp):
@@ -2205,22 +2307,22 @@ pub unsafe fn cancel_flag<'a>(irp: *mut IRP) -> &'a core::sync::atomic::AtomicU8
 /// # Safety
 /// `irp` is a live IRP that will not be freed during the call.
 pub unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
+    let lock = CancelLock::acquire();
     // SAFETY: per the contract.
     unsafe {
-        let mut old = 0;
-        IoAcquireCancelSpinLock(&raw mut old);
         // The flag, then the routine; whoever makes a request
         // cancellable installs the routine, then reads the flag. Both
         // orders must be seen by both sides: sequentially consistent
         // operations (`doc/design/io.md`).
         // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
-        cancel_flag(irp).store(1, Ordering::SeqCst);
+        (*irp).Cancel.store(1, Ordering::SeqCst);
         // Taken out in one step: the driver takes it out the same way
         // when it means to complete the request itself.
-        let routine = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine)
+        let routine = (*irp)
+            .CancelRoutine
             .swap(core::ptr::null_mut(), Ordering::SeqCst);
         if routine.is_null() {
-            IoReleaseCancelSpinLock(old);
+            drop(lock);
             return 0;
         }
         if (*irp).CurrentLocation > (*irp).StackCount + 1 {
@@ -2229,7 +2331,7 @@ pub unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
                  cancel routine still set"
             ));
         }
-        (*irp).CancelIrql = old;
+        (*irp).CancelIrql = lock.into_raw_irql();
         // The cancel lock and the IRQL it raised are the routine's to
         // give back; nothing else is held across it. Avoid reading past the
         // stack location array if `CurrentLocation == StackCount + 1`.

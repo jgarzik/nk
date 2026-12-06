@@ -167,14 +167,11 @@ fn mount() -> Result<(), &'static str> {
             crate::ob::handle::reference(handle, Some(&raw const crate::ob::object::FILE_TYPE))
                 .map_err(|_| "could not reference file object for lock test")?;
         // SAFETY: `fo` holds a live `FILE_OBJECT`.
-        unsafe {
-            if file::acquire_file_lock(fo.cast(), crate::svc::capture::PreviousMode::Kernel)
-                != STATUS_SUCCESS
-            {
-                return Err("acquire_file_lock failed on uncontended file");
-            }
-            file::release_file_lock(fo.cast());
+        let _lock = unsafe {
+            file::FileObjectLock::acquire(fo.cast(), crate::svc::capture::PreviousMode::Kernel)
         }
+        .map_err(|_| "FileObjectLock::acquire failed on uncontended file")?;
+        drop(_lock);
         Ok(())
     })();
     file::close(handle);

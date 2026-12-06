@@ -104,7 +104,9 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             let _ = pool::free(driver.cast());
             return Err("could not create the test device");
         }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = test();
         device::IoDeleteDevice(device_object);
         result
@@ -444,7 +446,7 @@ impl Stream {
             let head = &raw mut (*header).FilterContexts;
             (*head).Flink = head;
             (*head).Blink = head;
-            (*fast_mutex).Count = 1;
+            (*fast_mutex).Count.store(1, Ordering::Relaxed);
             crate::ke::wait::KeInitializeEvent(&raw mut (*fast_mutex).Event, 1, 0);
             (*header).FastMutex = fast_mutex;
         }
@@ -492,8 +494,8 @@ impl Stream {
             let head = &raw mut (*self.header).FilterContexts;
             (*head).Flink == head
                 && (*head).Blink == head
-                && (*self.header).PushLock == 0
-                && (*(*self.header).FastMutex).Count == 1
+                && (*self.header).PushLock.load(Ordering::Acquire) == 0
+                && (*(*self.header).FastMutex).Count.load(Ordering::Acquire) == 1
         }
     }
 }

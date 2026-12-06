@@ -131,7 +131,7 @@ unsafe fn fsd_request(
         (*location).MajorFunction = major as u8;
         if !fsd_request_has_no_buffer(major) {
             let write = major == u32::from(IRP_MJ_WRITE);
-            let flags = (*device).Flags;
+            let flags = (*device).Flags.load(core::sync::atomic::Ordering::Acquire);
             let built = if flags & DO_BUFFERED_IO != 0 {
                 let copy = if write { length as usize } else { 0 };
                 (*request).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;

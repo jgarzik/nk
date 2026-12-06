@@ -159,7 +159,7 @@ pub unsafe extern "C" fn CcCopyWriteWontFlush(
         return 0;
     }
     // SAFETY: per caller contract.
-    let flags = unsafe { (*file).Flags };
+    let flags = unsafe { (*file).Flags.load(core::sync::atomic::Ordering::Acquire) };
     if (flags & FO_WRITE_THROUGH) != 0 {
         return 0;
     }
@@ -296,7 +296,7 @@ pub unsafe fn copy_write(
     let (scm, flags, vdl) = unsafe {
         (
             cached(file, "CcCopyWriteEx"),
-            (*file).Flags,
+            (*file).Flags.load(core::sync::atomic::Ordering::Acquire),
             valid_data_length(file),
         )
     };

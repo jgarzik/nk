@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ex.slist.order
 file: kernel/ex/slist.rs
-remove:             (&raw mut (*entry).Next).write(next);
+remove:             (*entry).Next.store(next, Ordering::Relaxed);

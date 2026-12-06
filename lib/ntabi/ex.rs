@@ -4,18 +4,19 @@
 use crate::DriverFn;
 use crate::ke::{KSPIN_LOCK, LIST_ENTRY};
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
 
-/// `EX_PUSH_LOCK`: one word the driver owns, zero when the lock is
+/// `EX_PUSH_LOCK`: one atomic word the driver owns, zero when the lock is
 /// free. Its bits are `nk_ex::pushlock`'s.
-pub type EX_PUSH_LOCK = usize;
+pub type EX_PUSH_LOCK = AtomicU64;
 
-/// `EX_RUNDOWN_REF`: one word the driver owns, zero when new. Its bits
-/// are `nk_ex::rundown`'s.
-pub type EX_RUNDOWN_REF = usize;
+/// `EX_RUNDOWN_REF`: one atomic word the driver owns, zero when new. Its
+/// bits are `nk_ex::rundown`'s.
+pub type EX_RUNDOWN_REF = AtomicUsize;
 
-/// `EX_SPIN_LOCK`: a `LONG` the driver owns, zero when free. Its bits
-/// are `nk_ex::spinlock`'s.
-pub type EX_SPIN_LOCK = i32;
+/// `EX_SPIN_LOCK`: an atomic 32-bit `LONG` the driver owns, zero when free.
+/// Its bits are `nk_ex::spinlock`'s.
+pub type EX_SPIN_LOCK = AtomicU32;
 
 /// `EX_RUNDOWN_REF_CACHE_AWARE`: run-down protection with a word a
 /// processor. Drivers hold it by pointer; the layout is the kernel's
@@ -36,18 +37,22 @@ pub struct EX_RUNDOWN_REF_CACHE_AWARE {
 
 /// `SLIST_ENTRY`: an entry of a sequenced list; 16-byte aligned, which
 /// is what leaves the header four bits to spare.
+///
+/// `Next` is atomic because `ExpInterlockedPopEntrySList` speculatively reads
+/// the head entry's `Next` before its 16-byte CAS while another CPU may pop
+/// and re-push or reuse the entry concurrently.
 #[repr(C, align(16))]
 pub struct SLIST_ENTRY {
-    pub Next: *mut SLIST_ENTRY,
+    pub Next: AtomicPtr<SLIST_ENTRY>,
 }
 
-/// `SLIST_HEADER`: the head of a sequenced list, as its two quadwords.
+/// `SLIST_HEADER`: the head of a sequenced list, as its two atomic quadwords.
 /// The fields inside them (`HeaderX64`, and `HeaderArm64`, which has the
 /// same ones at the same bits) are `nk_ex::slist`'s.
 #[repr(C, align(16))]
 pub struct SLIST_HEADER {
-    pub Alignment: u64,
-    pub Region: u64,
+    pub Alignment: AtomicU64,
+    pub Region: AtomicU64,
 }
 
 /// `GUID`, which `UUID` is another name for.

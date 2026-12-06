@@ -20,15 +20,15 @@ pub const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
 /// # Safety
 /// `lock` points to a live `IO_REMOVE_LOCK`.
 unsafe fn count<'a>(lock: *mut IO_REMOVE_LOCK) -> &'a AtomicI32 {
-    // SAFETY: per the contract.
-    unsafe { AtomicI32::from_ptr(&raw mut (*lock).IoCount) }
+    // SAFETY: per the contract; `IO_REMOVE_LOCK.IoCount` is `AtomicI32`.
+    unsafe { &(*lock).IoCount }
 }
 
 /// # Safety
 /// `lock` points to a live `IO_REMOVE_LOCK`.
 unsafe fn removed<'a>(lock: *mut IO_REMOVE_LOCK) -> &'a AtomicU8 {
-    // SAFETY: per the contract.
-    unsafe { AtomicU8::from_ptr(&raw mut (*lock).Removed) }
+    // SAFETY: per the contract; `IO_REMOVE_LOCK.Removed` is `AtomicU8`.
+    unsafe { &(*lock).Removed }
 }
 
 /// [`IoInitializeRemoveLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeremovelock).
@@ -46,8 +46,8 @@ pub unsafe extern "C" fn IoInitializeRemoveLockEx(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        (&raw mut (*lock).Removed).write(0);
-        (&raw mut (*lock).IoCount).write(1);
+        (*lock).Removed.store(0, Ordering::Relaxed);
+        (*lock).IoCount.store(1, Ordering::Relaxed);
         wait::KeInitializeEvent(&raw mut (*lock).RemoveEvent, 1, 0);
     }
 }

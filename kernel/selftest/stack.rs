@@ -196,7 +196,9 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
 unsafe fn transfer_buffer(irp: *mut IRP) -> *mut u8 {
     // SAFETY: per the contract.
     unsafe {
-        let flags = (*(*(*irp).CurrentStackLocation).DeviceObject).Flags;
+        let flags = (*(*(*irp).CurrentStackLocation).DeviceObject)
+            .Flags
+            .load(Ordering::Acquire);
         if flags & DO_BUFFERED_IO != 0 {
             (*irp).SystemBuffer.cast()
         } else if flags & DO_DIRECT_IO != 0 {
@@ -367,12 +369,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> 
         if function == HOLD {
             // `IoSetCancelRoutine`, then look whether the request was
             // cancelled before there was a routine to call.
-            let routine = AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine);
-            routine.store(bus_cancel as *mut c_void, Ordering::SeqCst);
-            if irp::cancel_flag(irp).load(Ordering::SeqCst) != 0
-                && !routine
-                    .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                    .is_null()
+            if irp::install_cancel_routine(irp, bus_cancel) == irp::CancelInstall::AlreadyCancelled
             {
                 HELD.store(core::ptr::null_mut(), Ordering::Release);
                 (*irp).IoStatus.Status = STATUS_CANCELLED;
@@ -552,8 +549,10 @@ pub(super) fn make_device(
             return Err("could not create a device of the stack");
         }
         (*layer(made)).level = level;
-        (*made).Flags |= DO_BUFFERED_IO;
-        (*made).Flags &= !DO_DEVICE_INITIALIZING;
+        (*made).Flags.fetch_or(DO_BUFFERED_IO, Ordering::AcqRel);
+        (*made)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
     }
     Ok(made)
 }
@@ -713,9 +712,13 @@ fn attach() -> Result<u32, &'static str> {
             let result = upper.and_then(|upper| {
                 (*lower).AlignmentRequirement = 0x1FF;
                 (*lower).SectorSize = 4096;
-                (*lower).Flags |= DO_DEVICE_INITIALIZING;
+                (*lower)
+                    .Flags
+                    .fetch_or(DO_DEVICE_INITIALIZING, Ordering::AcqRel);
                 let refused = device::IoAttachDeviceToDeviceStack(upper, lower);
-                (*lower).Flags &= !DO_DEVICE_INITIALIZING;
+                (*lower)
+                    .Flags
+                    .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
                 let attached = device::IoAttachDeviceToDeviceStack(upper, lower);
                 let passed_on = ((*upper).AlignmentRequirement, (*upper).SectorSize);
                 if attached == lower {

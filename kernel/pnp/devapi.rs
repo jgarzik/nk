@@ -1498,7 +1498,7 @@ pub fn init() -> Result<(), &'static str> {
     // Clear `DO_DEVICE_INITIALIZING` so user-mode opens succeed immediately.
     // SAFETY: `dev` was just created by `IoCreateDevice`.
     unsafe {
-        (*dev).Flags &= !0x0000_0080;
+        crate::io::device::clear_device_flags(dev, 0x0000_0080);
     }
     Ok(())
 }

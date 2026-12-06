@@ -326,7 +326,7 @@ pub unsafe fn mdl_write_complete2(
     let (scm, write_through) = unsafe {
         (
             cached(file, "CcMdlWriteComplete"),
-            (*file).Flags & FO_WRITE_THROUGH != 0,
+            (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_WRITE_THROUGH != 0,
         )
     };
     let mut failed = None;

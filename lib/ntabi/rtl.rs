@@ -2,6 +2,11 @@
 
 use crate::DriverFn;
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::AtomicUsize;
+
+/// `RTL_RUN_ONCE`: one atomic pointer-sized word the caller owns, zero when
+/// uninitialised (`RtlRunOnceInitialize` / `RtlRunOnceExecuteOnce`).
+pub type RTL_RUN_ONCE = AtomicUsize;
 
 /// [`STRING`](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-string),
 /// under its other names `ANSI_STRING` and `OEM_STRING`: a counted
@@ -393,6 +398,7 @@ pub struct RTL_GENERIC_TABLE {
 }
 
 const _: () = {
+    assert!(size_of::<RTL_RUN_ONCE>() == 8);
     assert!(size_of::<RTL_BALANCED_NODE>() == 24);
     assert!(offset_of!(RTL_BALANCED_NODE, Left) == 0);
     assert!(offset_of!(RTL_BALANCED_NODE, Right) == 8);

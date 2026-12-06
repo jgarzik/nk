@@ -1531,8 +1531,12 @@ fn wmi_stack(device: *mut DEVICE_OBJECT) -> Result<(), &'static str> {
         {
             return Err("could not create a second device object");
         }
-        (*device).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
-        (*upper).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
+        (*device)
+            .Flags
+            .fetch_and(!nk_ntabi::io::DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+        (*upper)
+            .Flags
+            .fetch_and(!nk_ntabi::io::DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let below = IoAttachDeviceToDeviceStack(upper, device);
         let verdict = (|| {
             if below != device {

@@ -108,7 +108,11 @@ fn set_transfer_method(stack: &Stack, flags: u32) {
         // SAFETY: live devices of the test's, with no request under
         // way.
         unsafe {
-            (*device).Flags = (*device).Flags & !(DO_BUFFERED_IO | DO_DIRECT_IO) | flags;
+            let cur = (*device).Flags.load(Ordering::Acquire);
+            (*device).Flags.store(
+                cur & !(DO_BUFFERED_IO | DO_DIRECT_IO) | flags,
+                Ordering::Release,
+            );
         }
     }
 }
@@ -432,11 +436,11 @@ fn synchronous_call() -> Result<u32, &'static str> {
                 }
                 sent += 1;
                 // Used again: as new, but for the status given.
-                (*request).Cancel = 1;
+                (*request).Cancel.store(1, Ordering::Release);
                 irp::IoReuseIrp(request, STATUS_NOT_SUPPORTED);
                 if (*request).IoStatus.Status != STATUS_NOT_SUPPORTED
                     || (*request).IoStatus.Information != 0
-                    || (*request).Cancel != 0
+                    || (*request).Cancel.load(Ordering::Acquire) != 0
                     || (*request).PendingReturned != 0
                     || !(*request).SystemBuffer.is_null()
                     || (*request).StackCount != 3

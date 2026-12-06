@@ -64,7 +64,7 @@ pub extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT {
         let head = &raw mut (*q).DeviceListHead;
         (*head).Flink = head;
         (*head).Blink = head;
-        (*q).Lock = 0;
+        (*q).Lock.store(0, core::sync::atomic::Ordering::Relaxed);
         (*q).Busy = 0;
     }
     ctrl

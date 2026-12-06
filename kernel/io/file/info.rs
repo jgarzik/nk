@@ -557,7 +557,9 @@ pub fn query_ea_as(
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 (*next).Flags = sl_flags;
-                let dev_flags = (*(*next).DeviceObject).Flags;
+                let dev_flags = (*(*next).DeviceObject)
+                    .Flags
+                    .load(core::sync::atomic::Ordering::Acquire);
                 setup_device_buffer(irp, dev_flags, out_buf, true, mode)
             },
         )
@@ -580,7 +582,9 @@ pub fn set_ea_captured(handle: u64, data: &[u8], rq: &Requestor<'_>) -> Result<I
             Needs::All(FILE_WRITE_EA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
-                let dev_flags = (*(*next).DeviceObject).Flags;
+                let dev_flags = (*(*next).DeviceObject)
+                    .Flags
+                    .load(core::sync::atomic::Ordering::Acquire);
                 setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
@@ -629,7 +633,9 @@ pub fn query_quota_as(
             |_, irp, _| {
                 let next = irp::next_location(irp);
                 (*next).Flags = sl_flags;
-                let dev_flags = (*(*next).DeviceObject).Flags;
+                let dev_flags = (*(*next).DeviceObject)
+                    .Flags
+                    .load(core::sync::atomic::Ordering::Acquire);
                 setup_device_buffer(irp, dev_flags, out_buf, true, mode)
             },
         )
@@ -655,7 +661,9 @@ pub fn set_quota_captured(
             Needs::All(FILE_WRITE_DATA),
             |_, irp, _| {
                 let next = irp::next_location(irp);
-                let dev_flags = (*(*next).DeviceObject).Flags;
+                let dev_flags = (*(*next).DeviceObject)
+                    .Flags
+                    .load(core::sync::atomic::Ordering::Acquire);
                 setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
             },
         )
@@ -719,7 +727,9 @@ pub unsafe fn query_directory_as(
                 let next = irp::next_location(irp);
                 (*next).MinorFunction = IRP_MN_QUERY_DIRECTORY;
                 (*next).Flags |= flags;
-                let dev_flags = (*(*next).DeviceObject).Flags;
+                let dev_flags = (*(*next).DeviceObject)
+                    .Flags
+                    .load(core::sync::atomic::Ordering::Acquire);
                 setup_device_buffer(irp, dev_flags, out_buf, true, mode)
             },
         )

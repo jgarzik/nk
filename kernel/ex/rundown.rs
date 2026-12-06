@@ -49,9 +49,8 @@ struct Block {
 /// # Safety
 /// `reference` points to a live, aligned `EX_RUNDOWN_REF`.
 unsafe fn word<'a>(reference: *mut EX_RUNDOWN_REF) -> &'a AtomicUsize {
-    // SAFETY: per the contract; an atomic view is how a word that other
-    // processors and the driver also touch must be accessed.
-    unsafe { AtomicUsize::from_ptr(reference) }
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    unsafe { &*reference }
 }
 
 fn acquire(word: &AtomicUsize) -> u8 {
@@ -674,7 +673,7 @@ fn waiter(cache_aware: usize) {
     // keeps until this thread has ended.
     unsafe {
         if cache_aware == 0 {
-            ExWaitForRundownProtectionRelease(SHARED.as_ptr());
+            ExWaitForRundownProtectionRelease(core::ptr::from_ref(&SHARED).cast_mut());
         } else {
             let block =
                 core::ptr::with_exposed_provenance_mut(SHARED_BLOCK.load(Ordering::Acquire));
@@ -709,7 +708,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
 pub fn self_test() -> Result<u32, &'static str> {
     use super::stress;
     let before = crate::ke::thread::count();
-    let reference = SHARED.as_ptr();
+    let reference = core::ptr::from_ref(&SHARED).cast_mut();
     RUN_DOWN.store(0, Ordering::Release);
     // SAFETY: the static reference; the blocks are allocated here and
     // freed after the threads that use them have ended.

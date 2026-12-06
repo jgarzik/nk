@@ -1422,7 +1422,7 @@ pub unsafe extern "C" fn ObQueryNameInfo(object: *mut c_void) -> *mut OBJECT_HEA
     }
     let body = object.cast::<u8>();
     // SAFETY: per the contract, `body` is a live OB object body.
-    let info_mask = unsafe { (*header(body)).InfoMask };
+    let info_mask = unsafe { (*header(body)).InfoMask.load(Ordering::Relaxed) };
     if info_mask & OB_INFOMASK_NAME == 0 {
         return core::ptr::null_mut();
     }
@@ -1775,15 +1775,15 @@ pub(super) fn header(body: *mut u8) -> *mut OBJECT_HEADER {
 /// # Safety
 /// `body` is a live object from [`create`].
 pub unsafe fn pointer_count<'a>(body: *mut u8) -> &'a AtomicI64 {
-    // SAFETY: per the contract.
-    unsafe { AtomicI64::from_ptr(&raw mut (*header(body)).PointerCount) }
+    // SAFETY: per the contract; `OBJECT_HEADER.PointerCount` is `AtomicI64`.
+    unsafe { &(*header(body)).PointerCount }
 }
 
 /// # Safety
 /// `body` is a live object from [`create`].
 pub unsafe fn handle_count<'a>(body: *mut u8) -> &'a AtomicI64 {
-    // SAFETY: per the contract.
-    unsafe { AtomicI64::from_ptr(&raw mut (*header(body)).HandleCount) }
+    // SAFETY: per the contract; `OBJECT_HEADER.HandleCount` is `AtomicI64`.
+    unsafe { &(*header(body)).HandleCount }
 }
 
 /// The name information in front of an object's header, or null for an
@@ -1795,7 +1795,7 @@ pub unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
     let header = header(body);
     // SAFETY: per the contract; the mask was written when the object
     // was made and never changes.
-    if unsafe { (&raw const (*header).InfoMask).read() } & OB_INFOMASK_NAME == 0 {
+    if unsafe { (*header).InfoMask.load(Ordering::Relaxed) } & OB_INFOMASK_NAME == 0 {
         return core::ptr::null_mut();
     }
     header.cast::<OBJECT_HEADER_NAME_INFO>().wrapping_sub(1)
@@ -1854,7 +1854,7 @@ pub(super) unsafe fn name_pin_op(body: *mut u8, op: NamePinOp) -> bool {
         if info.is_null() {
             return false;
         }
-        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        let word = &(*info).Reserved;
         match op {
             NamePinOp::Pin => {
                 let prev = word.fetch_add(1, Ordering::AcqRel);
@@ -1900,10 +1900,7 @@ pub unsafe fn has_name(body: *mut u8) -> bool {
     // in `entered`/`left`.
     unsafe {
         let info = name_info(body);
-        !info.is_null()
-            && !AtomicPtr::from_ptr(&raw mut (*info).Directory)
-                .load(Ordering::Acquire)
-                .is_null()
+        !info.is_null() && !(*info).Directory.load(Ordering::Acquire).is_null()
     }
 }
 
@@ -1960,12 +1957,10 @@ pub(crate) unsafe fn verified_block_of_type(
     // SAFETY: `hdr` is 16-byte aligned and verified within direct-mapped RAM;
     // atomic reads avoid data races against concurrent refcount/teardown updates.
     let (tag, raw_type, info_mask, ptr_count) = unsafe {
-        let tag = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*hdr_ptr).Reserved)
-            .load(Ordering::Acquire);
-        let raw_type = AtomicU8::from_ptr(&raw mut (*hdr_ptr).TypeIndex).load(Ordering::Relaxed);
-        let info_mask = AtomicU8::from_ptr(&raw mut (*hdr_ptr).InfoMask).load(Ordering::Relaxed);
-        let ptr_count =
-            AtomicI64::from_ptr(&raw mut (*hdr_ptr).PointerCount).load(Ordering::Acquire);
+        let tag = (*hdr_ptr).Reserved.load(Ordering::Acquire);
+        let raw_type = (*hdr_ptr).TypeIndex.load(Ordering::Relaxed);
+        let info_mask = (*hdr_ptr).InfoMask.load(Ordering::Relaxed);
+        let ptr_count = (*hdr_ptr).PointerCount.load(Ordering::Acquire);
         (tag, raw_type, info_mask, ptr_count)
     };
     let expected_idx = expected.index();
@@ -2054,12 +2049,11 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
     // keep it so aligned.
     unsafe {
         let header = block.add(front).cast::<OBJECT_HEADER>();
-        (&raw mut (*header).PointerCount).write(1);
-        (&raw mut (*header).TypeIndex).write(type_index(
-            ty.index(),
-            COOKIE.load(Ordering::Relaxed),
-            header as u64,
-        ));
+        (*header).PointerCount.store(1, Ordering::Relaxed);
+        (*header).TypeIndex.store(
+            type_index(ty.index(), COOKIE.load(Ordering::Relaxed), header as u64),
+            Ordering::Relaxed,
+        );
         if named {
             let info = block
                 .add(own + size_of::<NameCheckLink>())
@@ -2072,12 +2066,15 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
                 Buffer: buffer,
             });
             (&raw mut (*info).ReferenceCount).write(1);
-            (&raw mut (*header).InfoMask).write(OB_INFOMASK_NAME);
+            (*header)
+                .InfoMask
+                .store(OB_INFOMASK_NAME, Ordering::Relaxed);
         }
         // Publish authentication tag LAST (`Release`) so lock-free
         // `verified_block_of_type` (`Acquire`) always observes the final
         // `InfoMask` and `OBJECT_HEADER_NAME_INFO`.
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header).Reserved)
+        (*header)
+            .Reserved
             .store(header_tag(header as u64, ty.index()), Ordering::Release);
         Some(block.add(front + OBJECT_BODY))
     }
@@ -2105,7 +2102,8 @@ pub unsafe fn entered(body: *mut u8, directory: *mut u8) {
     // SAFETY: per the contract: the object has name information.
     unsafe {
         reference(directory);
-        AtomicPtr::from_ptr(&raw mut (*name_info(body)).Directory)
+        (*name_info(body))
+            .Directory
             .store(directory.cast(), Ordering::Release);
     }
 }
@@ -2128,7 +2126,8 @@ pub unsafe fn left(body: *mut u8) -> Option<*mut u8> {
         if info.is_null() {
             return None;
         }
-        let directory = AtomicPtr::from_ptr(&raw mut (*info).Directory)
+        let directory = (*info)
+            .Directory
             .swap(core::ptr::null_mut(), Ordering::AcqRel)
             .cast::<u8>();
         (&raw mut (*info).Name).write(UNICODE_STRING {
@@ -2149,9 +2148,7 @@ pub unsafe fn left(body: *mut u8) -> Option<*mut u8> {
 pub unsafe fn permanent(body: *mut u8) -> bool {
     // SAFETY: per the contract; atomic Acquire pairs with `set_permanent`/`set_exclusive`.
     unsafe {
-        AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
-            & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT
-            != 0
+        (*header(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0
     }
 }
 
@@ -2169,7 +2166,8 @@ static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap
 pub unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
     // SAFETY: per the contract; atomic RMW avoids racing with `set_permanent`.
     unsafe {
-        AtomicU8::from_ptr(&raw mut (*header(body)).Flags)
+        (*header(body))
+            .Flags
             .fetch_or(nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT, Ordering::AcqRel);
     }
     EXCLUSIVE_OWNERS
@@ -2189,9 +2187,7 @@ pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
     }
     // SAFETY: per the contract.
     let is_excl = unsafe {
-        AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
-            & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
-            != 0
+        (*header(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
     };
     if !is_excl {
         return Ok(());
@@ -2215,7 +2211,7 @@ pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
 pub unsafe fn set_permanent(body: *mut u8, permanent: bool) {
     // SAFETY: per the contract; atomic RMW avoids racing with `set_exclusive`.
     unsafe {
-        let flags = AtomicU8::from_ptr(&raw mut (*header(body)).Flags);
+        let flags = &(*header(body)).Flags;
         if permanent {
             flags.fetch_or(nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT, Ordering::AcqRel);
         } else {
@@ -2231,7 +2227,7 @@ pub unsafe fn set_permanent(body: *mut u8, permanent: bool) {
 pub unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
     let header = header(body);
     // SAFETY: per the contract; the byte was written by `create`.
-    let stored = unsafe { (&raw const (*header).TypeIndex).read() };
+    let stored = unsafe { (*header).TypeIndex.load(Ordering::Relaxed) };
     let index = type_index(stored, COOKIE.load(Ordering::Relaxed), header as u64);
     match type_at(index) {
         Some(ty) => ty,
@@ -2239,8 +2235,12 @@ pub unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
             // SAFETY: reading diagnostic fields from the bad header.
             let (pc, hc) = unsafe {
                 (
-                    (&raw const (*header).PointerCount).read_unaligned(),
-                    (&raw const (*header).HandleCount).read_unaligned(),
+                    (&raw const (*header).PointerCount)
+                        .cast::<i64>()
+                        .read_unaligned(),
+                    (&raw const (*header).HandleCount)
+                        .cast::<i64>()
+                        .read_unaligned(),
                 )
             };
             crate::kd::bugcheck(format_args!(
@@ -2325,8 +2325,7 @@ unsafe fn delete(body: *mut u8) {
             (body.cast(),),
             type_of(body).procedure_guard(del, &Guard::Base(Unhandled::KernelMode)),
         );
-        if AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
-            & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
+        if (*header(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
             != 0
         {
             let mut guard = EXCLUSIVE_OWNERS.lock();
@@ -2340,8 +2339,7 @@ unsafe fn delete(body: *mut u8) {
         super::security::object_freed(body);
         // Clear the lock-free header authentication tag before returning the
         // block to the pool so stale/reallocated memory never matches.
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header(body)).Reserved)
-            .store(0, Ordering::Release);
+        (*header(body)).Reserved.store(0, Ordering::Release);
     }
     // SAFETY: `body` is uniquely owned with zero references; compute its
     // block base before returning the allocation to the pool.
@@ -2828,7 +2826,7 @@ pub(super) unsafe fn defer_name_check(body: *mut u8) {
         if info.is_null() {
             return;
         }
-        let word = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved);
+        let word = &(*info).Reserved;
         if (word.fetch_or(NAME_CHECK_QUEUED, Ordering::AcqRel) & NAME_CHECK_QUEUED) != 0 {
             return;
         }
@@ -2959,7 +2957,8 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
             let info = name_info(name_body);
             if !info.is_null() {
                 // SeqCst: pairs with `defer_name_check`'s `fetch_or(NAME_CHECK_QUEUED)` and `check_deferred_name_delete_inline`.
-                core::sync::atomic::AtomicU32::from_ptr(&raw mut (*info).Reserved)
+                (*info)
+                    .Reserved
                     .fetch_and(!NAME_CHECK_QUEUED, Ordering::SeqCst);
             }
             super::check_deferred_name_delete_inline(name_body);
@@ -3417,8 +3416,7 @@ impl<T> Drop for ObRef<T> {
 unsafe fn free_uninitialized(body: *mut u8) {
     // SAFETY: per the contract; clear header auth tag and return block to pool.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header(body)).Reserved)
-            .store(0, Ordering::Release);
+        (*header(body)).Reserved.store(0, Ordering::Release);
         let freed = pool::free(block(body));
         debug_assert!(freed.is_ok());
     }
@@ -3795,7 +3793,7 @@ mod embedded_tests {
                 return None;
             }
             // SAFETY: a live object made above.
-            let byte = unsafe { (&raw const (*header(body)).TypeIndex).read() };
+            let byte = unsafe { (*header(body)).TypeIndex.load(Ordering::Relaxed) };
             Some((byte, (header(body) as u64 >> 8) as u8))
         });
         for (body, stored) in bodies.iter().zip(stored) {

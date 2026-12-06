@@ -509,8 +509,10 @@ impl TestDisk {
             (*head).Blink = head;
             dpc::KeInitializeDpc(&raw mut (*own).dpc, Some(finished), made.cast());
             (*own).store = store;
-            (*made).Flags |= DO_DIRECT_IO;
-            (*made).Flags &= !DO_DEVICE_INITIALIZING;
+            (*made).Flags.fetch_or(DO_DIRECT_IO, Ordering::AcqRel);
+            (*made)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
         Fault::None.at(0);
         Ok(Self {

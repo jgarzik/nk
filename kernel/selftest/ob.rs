@@ -262,7 +262,9 @@ fn file_ext_test() -> Result<(), &'static str> {
         {
             return Err("IoCreateDevice(lower) failed");
         }
-        (*lower_dev).Flags &= !DO_DEVICE_INITIALIZING;
+        (*lower_dev)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
         if device::IoCreateDevice(
             upper_drv,
@@ -282,7 +284,9 @@ fn file_ext_test() -> Result<(), &'static str> {
             .DeviceExtension
             .cast::<*mut DEVICE_OBJECT>()
             .write(attached);
-        (*upper_dev).Flags &= !DO_DEVICE_INITIALIZING;
+        (*upper_dev)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
         if device::IoCreateDevice(
             lower_drv,
@@ -299,7 +303,9 @@ fn file_ext_test() -> Result<(), &'static str> {
             device::IoDeleteDevice(lower_dev);
             return Err("IoCreateDevice(stray) failed");
         }
-        (*stray_dev).Flags &= !DO_DEVICE_INITIALIZING;
+        (*stray_dev)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
     };
     let res = {
         let req = file::OpenRequest::new("\\Device\\NkFileExtTest");

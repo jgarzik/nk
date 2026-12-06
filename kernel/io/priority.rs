@@ -48,7 +48,7 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
     // SAFETY: per the contract; a driver registers from its own entry
     // point or unload path, one at a time.
     unsafe {
-        if (*driver).Flags & DRVO_PRIORITY_CALLBACK != 0 {
+        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK != 0 {
             return STATUS_ALREADY_REGISTERED;
         }
         for place in &REGISTERED {
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
 pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT) {
     // SAFETY: per the contract.
     unsafe {
-        if (*driver).Flags & DRVO_PRIORITY_CALLBACK == 0 {
+        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK == 0 {
             return;
         }
         for place in &REGISTERED {
@@ -268,7 +268,7 @@ pub unsafe fn test(driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     // SAFETY: per the contract.
     unsafe {
         if IoRegisterPriorityCallback(driver, test as *const () as usize) != STATUS_SUCCESS
-            || (*driver).Flags & DRVO_PRIORITY_CALLBACK == 0
+            || (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK == 0
         {
             return Err("a driver's routine was not registered");
         }
@@ -278,7 +278,7 @@ pub unsafe fn test(driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
             return Err("a driver's second routine was not refused");
         }
         IoUnregisterPriorityCallback(driver);
-        if (*driver).Flags & DRVO_PRIORITY_CALLBACK != 0
+        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK != 0
             || REGISTERED
                 .iter()
                 .any(|place| place.driver.load(Ordering::Acquire) == driver)

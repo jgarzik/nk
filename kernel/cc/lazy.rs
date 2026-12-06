@@ -1036,7 +1036,7 @@ pub unsafe fn schedule_read_ahead(
         return;
     }
     // SAFETY: a live file object of the caller's.
-    let fo_flags = unsafe { (*file).Flags };
+    let fo_flags = unsafe { (*file).Flags.load(Ordering::Acquire) };
     let p = pattern(&before, offset, fo_flags);
     let Some((at, len)) = plan(&before, p, offset, u64::from(length), u64::from(mask)) else {
         return;

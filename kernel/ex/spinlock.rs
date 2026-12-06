@@ -27,9 +27,8 @@ use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
 /// # Safety
 /// `lock` points to a live, aligned `EX_SPIN_LOCK`.
 unsafe fn word<'a>(lock: *mut EX_SPIN_LOCK) -> &'a AtomicU32 {
-    // SAFETY: per the contract; an atomic view is how a word that other
-    // processors and the driver also touch must be accessed.
-    unsafe { AtomicU32::from_ptr(lock.cast()) }
+    // SAFETY: per the contract; `EX_SPIN_LOCK` is `AtomicU32`.
+    unsafe { &*lock }
 }
 
 /// Leave the note that somebody is spinning, and spin once.
@@ -385,7 +384,7 @@ pub unsafe extern "C" fn ExInterlockedAddLargeInteger(
 /// spin lock, the sequenced list's first entry among them.
 pub fn self_test() -> Result<(), &'static str> {
     use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
-    let mut lock: EX_SPIN_LOCK = 0;
+    let mut lock: EX_SPIN_LOCK = EX_SPIN_LOCK::new(0);
     let word = &raw mut lock;
     let level = irql::current();
     // SAFETY: every lock, list and entry is a local, used by this thread
@@ -393,31 +392,39 @@ pub fn self_test() -> Result<(), &'static str> {
     unsafe {
         let old = ExAcquireSpinLockShared(word);
         ExAcquireSpinLockSharedAtDpcLevel(word);
-        let inside = (old, irql::current(), word.read());
+        let inside = (old, irql::current(), (*word).load(Ordering::Relaxed));
         ExReleaseSpinLockSharedFromDpcLevel(word);
-        let one = word.read();
+        let one = (*word).load(Ordering::Relaxed);
         ExReleaseSpinLockShared(word, old);
-        if inside != (level, irql::DISPATCH_LEVEL, 2) || one != 1 || word.read() != 0 {
+        if inside != (level, irql::DISPATCH_LEVEL, 2)
+            || one != 1
+            || (*word).load(Ordering::Relaxed) != 0
+        {
             return Err("two readers are not a count of two at DISPATCH_LEVEL");
         }
         if irql::current() != level {
             return Err("releasing a reader/writer spin lock did not restore the IRQL");
         }
         let old = ExAcquireSpinLockExclusive(word);
-        let inside = (old, irql::current(), word.read() as u32);
+        let inside = (old, irql::current(), (*word).load(Ordering::Relaxed));
         ExReleaseSpinLockExclusive(word, old);
-        if inside != (level, irql::DISPATCH_LEVEL, spinlock::EXCLUSIVE) || word.read() != 0 {
+        if inside != (level, irql::DISPATCH_LEVEL, spinlock::EXCLUSIVE)
+            || (*word).load(Ordering::Relaxed) != 0
+        {
             return Err("a writer is not bit 31 of the word at DISPATCH_LEVEL");
         }
         ExAcquireSpinLockExclusiveAtDpcLevel(word);
-        let held = word.read() as u32;
+        let held = (*word).load(Ordering::Relaxed);
         ExReleaseSpinLockExclusiveFromDpcLevel(word);
-        if held != spinlock::EXCLUSIVE || word.read() != 0 || irql::current() != level {
+        if held != spinlock::EXCLUSIVE
+            || (*word).load(Ordering::Relaxed) != 0
+            || irql::current() != level
+        {
             return Err("the routines for DISPATCH_LEVEL moved the IRQL or miskept the word");
         }
 
         // A doubly linked list under a spin lock.
-        let mut guard: KSPIN_LOCK = 0;
+        let mut guard: KSPIN_LOCK = KSPIN_LOCK::new(0);
         let guard = &raw mut guard;
         let mut head = core::mem::zeroed::<LIST_ENTRY>();
         let mut entries = core::mem::zeroed::<[LIST_ENTRY; 3]>();
@@ -446,7 +453,7 @@ pub fn self_test() -> Result<(), &'static str> {
         if !empty.is_null() || ExInterlockedRemoveHeadList(head, guard) != a {
             return Err("an insert at the tail of an empty list did not return null");
         }
-        if guard.read() != 0 || irql::current() != level {
+        if (*guard).load(Ordering::Relaxed) != 0 || irql::current() != level {
             return Err("an interlocked list routine left its lock held or the IRQL raised");
         }
 

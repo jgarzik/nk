@@ -978,14 +978,15 @@ pub(crate) fn query_mutant(
     }
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
-    // SAFETY: `held` is a live `KMUTANT`.
+    let cur = crate::ke::thread::current().cast::<c_void>();
+    // SAFETY: `held` is a live `KMUTANT`; hold `ObjectLock` for a consistent
+    // snapshot of `SignalState`, `OwnerThread`, and `MutantFlags`.
     let (count, owned, abandoned) = unsafe {
         let m = held.as_ptr();
-        let count = (*m).Header.SignalState;
+        let lock = crate::ke::object::ObjectLock::take(&raw mut (*m).Header);
         let owner = (*m).OwnerThread;
-        let cur = crate::ke::thread::current().cast::<c_void>();
         (
-            count,
+            lock.signal_state(),
             u8::from(!owner.is_null() && owner == cur),
             (*m).MutantFlags & 1,
         )
@@ -1022,9 +1023,14 @@ pub(crate) fn query_event(
     // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
     let (ev_type, ev_state) = unsafe {
         let hdr = held.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        let ty = u32::from((*hdr).Type != 0);
-        let st = crate::ke::object::signal(hdr).load(core::sync::atomic::Ordering::Acquire);
-        (ty, st)
+        (
+            u32::from(
+                ((*hdr).Type.load(core::sync::atomic::Ordering::Relaxed)
+                    & !nk_ntabi::ke::OBJECT_LOCK)
+                    != 0,
+            ),
+            crate::ke::object::read_signal(hdr),
+        )
     };
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());

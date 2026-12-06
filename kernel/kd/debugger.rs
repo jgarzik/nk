@@ -8,7 +8,6 @@
 
 use crate::ke::kspin;
 use crate::ke::{Rank, SpinLock};
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ke::kdpower::{Handler, Handlers};
 use nk_ntabi::ke::KSPIN_LOCK;
@@ -19,13 +18,7 @@ use nk_ntabi::status::{
 
 /// The debugger's lock: a spin lock of the kind drivers have, which a
 /// driver holds from `KdAcquireDebuggerLock` to `KdReleaseDebuggerLock`.
-struct DebuggerLock(UnsafeCell<KSPIN_LOCK>);
-
-// SAFETY: the word is only reached through the spin lock routines,
-// which make every access to it atomic.
-unsafe impl Sync for DebuggerLock {}
-
-static DEBUGGER_LOCK: DebuggerLock = DebuggerLock(UnsafeCell::new(0));
+static DEBUGGER_LOCK: KSPIN_LOCK = KSPIN_LOCK::new(0);
 
 /// The routines registered to be called around a power transition.
 static POWER_HANDLERS: SpinLock<Handlers> = SpinLock::new(Rank::TableLeaf, Handlers::new());
@@ -40,7 +33,8 @@ pub unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
     // SAFETY: the lock's word, initialised free; the caller's place
     // for the IRQL.
     unsafe {
-        let old = kspin::KeAcquireSpinLockRaiseToDpc(DEBUGGER_LOCK.0.get());
+        let old =
+            kspin::KeAcquireSpinLockRaiseToDpc(core::ptr::from_ref(&DEBUGGER_LOCK).cast_mut());
         old_irql.write(old);
     }
 }
@@ -53,7 +47,7 @@ pub unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
 /// gave it `old_irql`.
 pub unsafe extern "C" fn KdReleaseDebuggerLock(old_irql: u8) {
     // SAFETY: per the contract.
-    unsafe { kspin::KeReleaseSpinLock(DEBUGGER_LOCK.0.get(), old_irql) };
+    unsafe { kspin::KeReleaseSpinLock(core::ptr::from_ref(&DEBUGGER_LOCK).cast_mut(), old_irql) };
 }
 
 /// [`KdDisableDebugger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kddisabledebugger):

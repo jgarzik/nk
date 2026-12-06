@@ -197,26 +197,15 @@ unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine).store(
-            cancel_notify_irp as *const () as *mut c_void,
-            Ordering::SeqCst,
-        );
-        if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
-            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
-            let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
-                .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if !prev.is_null() {
-                if !loc.is_null() {
-                    (*loc).Control &= !SL_PENDING_RETURNED;
-                }
-                table.armed.remove(&irp_addr);
-                table.unlink_from_queue(watch_id, irp_addr);
-                return false;
+        if crate::io::irp::install_cancel_routine(irp_ptr, cancel_notify_irp)
+            == crate::io::irp::CancelInstall::AlreadyCancelled
+        {
+            if !loc.is_null() {
+                (*loc).Control &= !SL_PENDING_RETURNED;
             }
-            // `IoCancelIrp` already grabbed the routine and will unlink and
-            // complete `irp_ptr` once we drop `ACTIVE_NOTIFY_IRPS`.
-            return true;
+            table.armed.remove(&irp_addr);
+            table.unlink_from_queue(watch_id, irp_addr);
+            return false;
         }
     }
     true
@@ -338,12 +327,8 @@ fn pop_claimable_irp(watch_id: u64) -> Option<*mut IRP> {
         // SAFETY: `irp_ptr` was armed and has not been completed because
         // `cancel_notify_irp` cannot run `IofCompleteRequest` until it acquires
         // `ACTIVE_NOTIFY_IRPS` and removes `irp_addr` from `armed`.
-        // SeqCst: pairs with `IoCancelIrp`'s swap(CancelRoutine) Dekker.
-        let prev = unsafe {
-            AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
-                .swap(core::ptr::null_mut(), Ordering::SeqCst)
-        };
-        if !prev.is_null() {
+        // SAFETY: `irp_ptr` is a live pended IRP tracked in `ACTIVE_NOTIFY_IRPS`.
+        if unsafe { crate::io::irp::clear_cancel_routine(irp_ptr) } {
             table.armed.remove(&irp_addr);
             return Some(irp_ptr);
         }

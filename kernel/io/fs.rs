@@ -83,7 +83,9 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
         if matches!(queue, Some(Queue::Disk | Queue::CdRom | Queue::Tape)) {
             super::driver::set_driver_flags((*device).DriverObject, DRVO_BASE_FILESYSTEM_DRIVER);
         }
-        let low = (*device).Flags & DO_LOW_PRIORITY_FILESYSTEM != 0;
+        let low = (*device).Flags.load(core::sync::atomic::Ordering::Acquire)
+            & DO_LOW_PRIORITY_FILESYSTEM
+            != 0;
         device::clear_device_flags(device, DO_DEVICE_INITIALIZING);
         {
             let mut database = DATABASE.lock();
@@ -737,7 +739,8 @@ pub unsafe extern "C" fn IoIsOperationSynchronous(request: *mut IRP) -> u8 {
         let flags = (*request).Flags;
         let file = (*(*request).CurrentStackLocation).FileObject;
         let synchronous =
-            (*file).Flags & FO_SYNCHRONOUS_IO != 0 || flags & IRP_SYNCHRONOUS_API != 0;
+            (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0
+                || flags & IRP_SYNCHRONOUS_API != 0;
         let paging = flags & (IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
         u8::from(
             (synchronous || paging == IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)

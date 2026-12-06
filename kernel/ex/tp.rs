@@ -288,8 +288,8 @@ pub(crate) fn associate_wait_completion_packet(
         // Check target signal state / link wait block under `ObjectLock` (no spinlock held!).
         // SAFETY: `target_hdr` and `wcp_ref` are live objects (`target` is held inside `wcp.state`).
         let signaled_now = unsafe {
-            let _lock = ObjectLock::take(target_hdr);
-            if ke_obj::signal(target_hdr).load(Ordering::Relaxed) > 0 {
+            let lock = ObjectLock::take(target_hdr);
+            if lock.signal_state() > 0 {
                 ke_obj::take(target_hdr, ke_obj::TakeReason::Wcp);
                 true
             } else {

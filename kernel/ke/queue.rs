@@ -37,7 +37,7 @@ pub(super) const QUEUE_RUNDOWN: u8 = 0x80;
 #[inline]
 unsafe fn is_rundown(queue: *const KQUEUE) -> bool {
     // SAFETY: per caller contract.
-    unsafe { ((*queue).Header.TimerMiscFlags & QUEUE_RUNDOWN) != 0 }
+    unsafe { ((*queue).Header.TimerMiscFlags.load(Ordering::Relaxed) & QUEUE_RUNDOWN) != 0 }
 }
 
 /// Unlink `entry` from a circular list if it is currently linked.
@@ -178,11 +178,11 @@ unsafe fn pop_head(head: *mut LIST_ENTRY) -> *mut LIST_ENTRY {
 pub unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32) {
     // SAFETY: per caller contract.
     unsafe {
-        (*queue).Header.Type = QUEUE_OBJECT;
+        (*queue).Header.Type.store(QUEUE_OBJECT, Ordering::Relaxed);
         (*queue).Header.TimerControlFlags = 0;
         (*queue).Header.Hand = (size_of::<KQUEUE>() / 4) as u8;
-        (*queue).Header.TimerMiscFlags = 0;
-        (*queue).Header.SignalState = 0;
+        (*queue).Header.TimerMiscFlags.store(0, Ordering::Relaxed);
+        (*queue).Header.SignalState.store(0, Ordering::Relaxed);
         init_list(&raw mut (*queue).Header.WaitListHead);
         init_list(&raw mut (*queue).EntryListHead);
         init_list(&raw mut (*queue).ThreadListHead);
@@ -203,13 +203,13 @@ unsafe fn insert(queue: *mut KQUEUE, entry: *mut LIST_ENTRY, at_head: bool) -> i
     // SAFETY: per caller contract.
     let (prev, woken) = unsafe {
         let header = &raw mut (*queue).Header;
-        let _lock = ObjectLock::take(header);
+        let lock = ObjectLock::take(header);
         if at_head {
             push_head(&raw mut (*queue).EntryListHead, entry);
         } else {
             push_tail(&raw mut (*queue).EntryListHead, entry);
         }
-        let prev = object::signal(header).fetch_add(1, Ordering::Relaxed);
+        let prev = lock.add_signal_state(1);
         let woken = if !is_rundown(queue) && (*queue).CurrentCount < (*queue).MaximumCount {
             object::satisfy_one(header)
         } else {
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
         let (step, woken) = unsafe {
             let _attach = QUEUE_ATTACH_LOCK.lock();
             let header = &raw mut (*queue).Header;
-            let _lock = ObjectLock::take(header);
+            let lock = ObjectLock::take(header);
             if thread::active_queue() == queue {
                 unlink_if_linked(thread::queue_link_ptr());
                 (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
                 && (*queue).CurrentCount < (*queue).MaximumCount
             {
                 let e = pop_head(&raw mut (*queue).EntryListHead);
-                object::signal(header).fetch_sub(1, Ordering::Relaxed);
+                lock.sub_signal_state(1);
                 (*queue).CurrentCount = (*queue).CurrentCount.saturating_add(1);
                 push_tail(&raw mut (*queue).ThreadListHead, thread::queue_link_ptr());
                 thread::set_active_queue(queue);
@@ -370,7 +370,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
 /// `queue` is an initialized `KQUEUE`.
 pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
     // SAFETY: per caller contract.
-    unsafe { object::signal((&raw const (*queue).Header).cast_mut()).load(Ordering::Acquire) }
+    unsafe { object::read_signal(&raw const (*queue).Header) }
 }
 
 /// [`KeRundownQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kerundownqueue):
@@ -385,8 +385,11 @@ pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
     let (first, woken) = unsafe {
         let _attach = QUEUE_ATTACH_LOCK.lock();
         let header = &raw mut (*queue).Header;
-        let _lock = ObjectLock::take(header);
-        (*queue).Header.TimerMiscFlags |= QUEUE_RUNDOWN;
+        let lock = ObjectLock::take(header);
+        (*queue)
+            .Header
+            .TimerMiscFlags
+            .fetch_or(QUEUE_RUNDOWN, Ordering::Relaxed);
         // Disassociate every active thread still linked on `ThreadListHead` so
         // `thread_exit()` never touches `queue` after rundown.
         let threads = &raw mut (*queue).ThreadListHead;
@@ -407,7 +410,7 @@ pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
             init_list(head);
             f
         };
-        object::signal(header).store(0, Ordering::Relaxed);
+        lock.set_signal_state(0);
         (first, woken)
     };
     woken.ready();

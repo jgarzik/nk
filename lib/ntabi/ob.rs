@@ -6,21 +6,30 @@ use crate::DriverFn;
 use crate::io::UNICODE_STRING;
 use crate::status::NTSTATUS;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize};
 
 /// `OBJECT_HEADER`, up to where the object itself (`Body`) begins. The
 /// x86-64 layout is checked against the public symbols of the pinned
 /// kernel build (`pdb.rs`).
 #[repr(C)]
 pub struct OBJECT_HEADER {
-    pub PointerCount: i64,
-    pub HandleCount: i64,
-    pub Lock: usize,
-    pub TypeIndex: u8,
+    /// Atomic kernel reference count (`ObfReferenceObject` / `ObfDereferenceObject`).
+    pub PointerCount: AtomicI64,
+    /// Atomic open handle count.
+    pub HandleCount: AtomicI64,
+    /// Atomic per-object spin lock guarding `SecurityDescriptor` (`Rank::ObjectHeader`).
+    pub Lock: AtomicUsize,
+    /// Atomic object type index (validated locklessly by `ob::object`).
+    pub TypeIndex: AtomicU8,
     pub TraceFlags: u8,
-    pub InfoMask: u8,
-    pub Flags: u8,
-    pub Reserved: u32,
+    /// Atomic optional-header bitmask (validated locklessly by `ob::object`).
+    pub InfoMask: AtomicU8,
+    /// Atomic object flags (`OB_FLAG_PERMANENT_OBJECT`, `OB_FLAG_EXCLUSIVE_OBJECT`).
+    pub Flags: AtomicU8,
+    /// Atomic header liveness/state tag (`ob::object`).
+    pub Reserved: AtomicU32,
     pub ObjectCreateInfo: *mut c_void,
+    /// Plain under `Lock`.
     pub SecurityDescriptor: *mut c_void,
 }
 
@@ -46,12 +55,13 @@ pub const OB_INFOMASK_NAME: u8 = 0x02;
 #[repr(C)]
 pub struct OBJECT_HEADER_NAME_INFO {
     /// The directory object holding the name; null once the object has
-    /// lost its name.
-    pub Directory: *mut c_void,
+    /// lost its name (atomic publication pointer).
+    pub Directory: AtomicPtr<c_void>,
     /// The name within that directory: the path's last component.
     pub Name: crate::io::UNICODE_STRING,
     pub ReferenceCount: i32,
-    pub Reserved: u32,
+    /// Atomic name-info state word (`ob::object`).
+    pub Reserved: AtomicU32,
 }
 
 /// Size of `OBJECT_DIRECTORY`, a directory object's body.

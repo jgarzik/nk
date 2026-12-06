@@ -138,15 +138,6 @@ unsafe fn next(interrupt: *mut KINTERRUPT) -> *mut KINTERRUPT {
     object_of(unsafe { (&raw const (*interrupt).InterruptListEntry.Flink).read() })
 }
 
-/// A counter of an interrupt object, which a debugger may read.
-///
-/// # Safety
-/// `field` points into a live interrupt object.
-unsafe fn count(field: *mut u32) {
-    // SAFETY: per the contract; several processors may count at once.
-    unsafe { AtomicU32::from_ptr(field) }.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Call one object's service routine: at its `SynchronizeIrql`, with
 /// its lock held. Whether the routine claimed the interrupt.
 ///
@@ -166,7 +157,7 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
             arch::set_irql(synchronize);
         }
         kspin::acquire(lock);
-        count(&raw mut (*interrupt).DispatchCount);
+        (*interrupt).DispatchCount.fetch_add(1, Ordering::Relaxed);
         // No driver's frame lies beneath a service routine.
         let guard = seh::Guard::Base(seh::Unhandled::KernelMode);
         let msg_routine = (&raw const (*interrupt).MessageServiceRoutine).read();
@@ -185,7 +176,7 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
             arch::set_irql(old);
         }
         if claimed {
-            count(&raw mut (*interrupt).ServiceCount);
+            (*interrupt).ServiceCount.fetch_add(1, Ordering::Relaxed);
         }
         claimed
     }
@@ -277,10 +268,7 @@ pub fn served(vector: u32) -> (u32, u32) {
             // linked and live; the counter is read through a pointer,
             // other processors counting in it meanwhile.
             unsafe {
-                calls = calls.wrapping_add(
-                    AtomicU32::from_ptr(&raw mut (*interrupt).DispatchCount)
-                        .load(Ordering::Relaxed),
-                );
+                calls = calls.wrapping_add((*interrupt).DispatchCount.load(Ordering::Relaxed));
                 interrupt = next(interrupt);
             }
             if interrupt == first {
@@ -359,7 +347,7 @@ pub unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTAT
             MessageServiceRoutine: message_routine,
             MessageIndex: message,
             ServiceContext: connection.context,
-            SpinLock: 0,
+            SpinLock: KSPIN_LOCK::new(0),
             TickCount: 0,
             ActualLock: if connection.lock.is_null() {
                 own_lock
@@ -379,8 +367,8 @@ pub unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTAT
             InternalState: 0,
             Mode: connection.trigger.mode(),
             Polarity: connection.polarity.value(),
-            ServiceCount: 0,
-            DispatchCount: 0,
+            ServiceCount: AtomicU32::new(0),
+            DispatchCount: AtomicU32::new(0),
             PassiveEvent: core::ptr::null_mut(),
             TrapFrame: core::ptr::null_mut(),
             DisconnectData: core::ptr::null_mut(),

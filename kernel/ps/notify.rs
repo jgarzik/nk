@@ -8,7 +8,6 @@ use crate::ex::rundown;
 use crate::ke::seh::{self, Guard};
 use crate::ke::spinlock::{Rank, SpinLock};
 use alloc::sync::Arc;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::io::UNICODE_STRING;
@@ -34,38 +33,37 @@ struct Entry {
 /// caller's driver can unload.
 struct NotifySlot<T: Copy + PartialEq> {
     item: T,
-    rundown: UnsafeCell<EX_RUNDOWN_REF>,
+    rundown: EX_RUNDOWN_REF,
 }
 
-// SAFETY: `rundown` uses atomic operations internally; `item` is immutable.
-unsafe impl<T: Copy + PartialEq + Send> Send for NotifySlot<T> {}
-// SAFETY: as above.
-unsafe impl<T: Copy + PartialEq + Sync> Sync for NotifySlot<T> {}
-
 impl<T: Copy + PartialEq> NotifySlot<T> {
+    fn rundown_ptr(&self) -> *mut EX_RUNDOWN_REF {
+        core::ptr::from_ref(&self.rundown).cast_mut()
+    }
+
     fn new(item: T) -> Arc<Self> {
         let slot = Arc::new(Self {
             item,
-            rundown: UnsafeCell::new(0),
+            rundown: EX_RUNDOWN_REF::new(0),
         });
         // SAFETY: freshly initialized rundown reference.
-        unsafe { rundown::ExInitializeRundownProtection(slot.rundown.get()) };
+        unsafe { rundown::ExInitializeRundownProtection(slot.rundown_ptr()) };
         slot
     }
 
     fn acquire(&self) -> bool {
         // SAFETY: `self.rundown` is initialized for the lifetime of `NotifySlot`.
-        unsafe { rundown::ExAcquireRundownProtection(self.rundown.get()) != 0 }
+        unsafe { rundown::ExAcquireRundownProtection(self.rundown_ptr()) != 0 }
     }
 
     fn release(&self) {
         // SAFETY: balances a successful `acquire()`.
-        unsafe { rundown::ExReleaseRundownProtection(self.rundown.get()) };
+        unsafe { rundown::ExReleaseRundownProtection(self.rundown_ptr()) };
     }
 
     fn wait_for_release(&self) {
         // SAFETY: `self.rundown` is initialized and detached from `TABLES`.
-        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown.get()) };
+        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown_ptr()) };
     }
 }
 

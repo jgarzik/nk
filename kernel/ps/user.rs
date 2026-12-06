@@ -1089,8 +1089,8 @@ unsafe fn finalize_process_exit(proc_ptr: *mut super::process::Process) {
         crate::etw::trace::on_process_exit(pid);
         let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let woken = {
-            let _lock = crate::ke::object::ObjectLock::take(header);
-            crate::ke::object::signal(header).store(1, Ordering::Release);
+            let lock = crate::ke::object::ObjectLock::take(header);
+            lock.set_signal_state(1);
             crate::ke::object::satisfy(header)
         };
         woken.ready();

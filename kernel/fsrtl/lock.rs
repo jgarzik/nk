@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::fsrtl::FILE_LOCK;
 use nk_ntabi::io::{
     DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, IRP_MN_LOCK, IRP_MN_UNLOCK_SINGLE, SL_EXCLUSIVE_LOCK,
@@ -200,11 +200,7 @@ static FILE_LOCK_SPIN: SpinLock<FileLockGlobal> =
 unsafe fn record_of(lock: *const FILE_LOCK) -> *mut LockRecord {
     // SAFETY: per the contract; `LockInformation` is a pointer-aligned field
     // published via `AtomicPtr::compare_exchange(..., AcqRel, Acquire)`.
-    unsafe {
-        AtomicPtr::from_ptr(&raw mut (*lock.cast_mut()).LockInformation)
-            .load(Ordering::Acquire)
-            .cast()
-    }
+    unsafe { (*lock).LockInformation.load(Ordering::Acquire).cast() }
 }
 
 /// Return or lazily allocate the [`LockRecord`] for `lock`.
@@ -212,8 +208,8 @@ unsafe fn record_of(lock: *const FILE_LOCK) -> *mut LockRecord {
 /// # Safety
 /// `lock` is a live, initialized `FILE_LOCK`.
 unsafe fn ensure_record(lock: *mut FILE_LOCK) -> *mut LockRecord {
-    // SAFETY: `LockInformation` is a pointer-sized aligned field in `FILE_LOCK`.
-    let slot = unsafe { AtomicPtr::from_ptr(&raw mut (*lock).LockInformation) };
+    // SAFETY: `LockInformation` is `AtomicPtr<c_void>` in `FILE_LOCK`.
+    let slot = unsafe { &(*lock).LockInformation };
     let cur = slot.load(Ordering::Acquire);
     if !cur.is_null() {
         return cur.cast::<LockRecord>();
@@ -240,12 +236,8 @@ unsafe fn ensure_record(lock: *mut FILE_LOCK) -> *mut LockRecord {
 /// # Safety
 /// Caller holds `FILE_LOCK_SPIN` and `irp_ptr` is live.
 unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
-    // SAFETY: SeqCst pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-    let prev = unsafe {
-        AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
-            .swap(core::ptr::null_mut(), Ordering::SeqCst)
-    };
-    if !prev.is_null() {
+    // SAFETY: `irp_ptr` is a live IRP tracked in `g`.
+    if unsafe { crate::io::irp::clear_cancel_routine(irp_ptr) } {
         g.remove_armed(irp_ptr as usize);
         true
     } else {
@@ -279,23 +271,14 @@ unsafe fn arm_waiting_irp(
         if !loc.is_null() {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine).store(
-            cancel_lock_irp as *const () as *mut c_void,
-            Ordering::SeqCst,
-        );
-        if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
-            // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
-            let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
-                .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if !prev.is_null() {
-                if !loc.is_null() {
-                    (*loc).Control &= !SL_PENDING_RETURNED;
-                }
-                g.remove_armed(irp_ptr as usize);
-                return false;
+        if crate::io::irp::install_cancel_routine(irp_ptr, cancel_lock_irp)
+            == crate::io::irp::CancelInstall::AlreadyCancelled
+        {
+            if !loc.is_null() {
+                (*loc).Control &= !SL_PENDING_RETURNED;
             }
-            return true;
+            g.remove_armed(irp_ptr as usize);
+            return false;
         }
     }
     true
@@ -482,7 +465,9 @@ pub unsafe extern "C" fn FsRtlInitializeFileLock(
     // SAFETY: per the contract.
     unsafe {
         (&raw mut (*lock).CompleteLockIrpRoutine).write_unaligned(complete);
-        (&raw mut (*lock).LockInformation).write_unaligned(core::ptr::null_mut());
+        (*lock)
+            .LockInformation
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
         (&raw mut (*lock).FastIoIsQuestionable).write(0);
         (&raw mut (*lock).UnlockRoutine).write_unaligned(unlock);
         (&raw mut (*lock).LockRequestsInProgress).write_unaligned(0);
@@ -500,8 +485,9 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
     }
     // SAFETY: per the contract; exclusive teardown of `lock`.
     let raw = unsafe {
-        let slot = AtomicPtr::from_ptr(&raw mut (*lock).LockInformation);
-        slot.swap(core::ptr::null_mut(), Ordering::AcqRel)
+        (*lock)
+            .LockInformation
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
     };
     if raw.is_null() {
         return;

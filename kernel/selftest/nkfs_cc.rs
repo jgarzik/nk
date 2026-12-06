@@ -1845,7 +1845,12 @@ fn fast_paths(volume: &Volume, verdicts: &mut Verdicts) {
             )
         };
         // SAFETY: nkfs's file object.
-        let (flags, position) = unsafe { ((*file).Flags, (*file).CurrentByteOffset) };
+        let (flags, position) = unsafe {
+            (
+                (*file).Flags.load(Ordering::Acquire),
+                (*file).CurrentByteOffset,
+            )
+        };
         let good = (0..0x100).all(|i| buffer[i] == nkfs::pattern(0x40000 + i));
         let end = nkfs::FILE_BYTES as i64;
         let mut eof = IO_STATUS_BLOCK {
@@ -1914,7 +1919,7 @@ fn fast_paths(volume: &Volume, verdicts: &mut Verdicts) {
             )
         };
         // SAFETY: as above.
-        let flags = unsafe { (*file).Flags };
+        let flags = unsafe { (*file).Flags.load(Ordering::Acquire) };
         let beyond = nkfs::FILE_BYTES as i64 - 8;
         // SAFETY: as above.
         let past = unsafe {

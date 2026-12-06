@@ -1018,7 +1018,9 @@ impl Bus {
             if device::IoAttachDeviceToDeviceStack(own, reported).is_null() {
                 return Err("the bus's device could not be attached");
             }
-            (*own).Flags &= !DO_DEVICE_INITIALIZING;
+            (*own)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
         Ok(bus)
     }
@@ -1040,7 +1042,11 @@ impl Bus {
         )
         .ok_or("the child could not be made")?;
         // SAFETY: the device just made.
-        unsafe { (*child).Flags &= !DO_DEVICE_INITIALIZING };
+        unsafe {
+            (*child)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+        }
         REFUSE_START.store(refuse_start, Ordering::Release);
         CHILD.store(child, Ordering::Release);
         PRESENT.store(true, Ordering::Release);

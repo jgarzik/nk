@@ -2805,7 +2805,10 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             if st_dev != STATUS_SUCCESS {
                 Err("se.acl: IoCreateDevice failed")
             } else {
-                (*dev_obj).Flags &= !DO_DEVICE_INITIALIZING;
+                (*dev_obj).Flags.fetch_and(
+                    !DO_DEVICE_INITIALIZING,
+                    core::sync::atomic::Ordering::AcqRel,
+                );
                 let mut dev_sd =
                     Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&DEVICE_DACL));
                 let st_sd = ObSetSecurityObjectByPointer(

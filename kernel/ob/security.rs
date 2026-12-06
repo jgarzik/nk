@@ -36,7 +36,7 @@ use super::object;
 use crate::ke::{Rank, Ranked, SpinLock};
 use crate::mm::pool;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
 use nk_ob::descriptors::{Entry, Released, Store, hash};
 
@@ -188,7 +188,7 @@ unsafe fn locked<R>(body: *mut u8, f: impl FnOnce(*mut *mut c_void) -> R) -> R {
     // SAFETY: per the contract; the lock word and the field are in the
     // header, which lives as long as the object.
     unsafe {
-        let lock = AtomicUsize::from_ptr(&raw mut (*header).Lock);
+        let lock = &(*header).Lock;
         let hold = Ranked::enter(lock.as_ptr().addr(), Rank::ObjectHeader);
         while lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)

@@ -288,7 +288,9 @@ pub unsafe extern "C" fn parse_device(
     // initialized is not opened.
     let live = unsafe {
         let counted = device::reference_unless_deleted(device);
-        let ready = counted && (*device).Flags & DO_DEVICE_INITIALIZING == 0;
+        let ready = counted
+            && (*device).Flags.load(core::sync::atomic::Ordering::Acquire) & DO_DEVICE_INITIALIZING
+                == 0;
         if counted && !ready {
             device::dereference(device);
         }
@@ -436,10 +438,15 @@ pub unsafe extern "C" fn parse_device(
         (*file).RelatedFileObject = related.as_ref().map_or(core::ptr::null_mut(), ObRef::cast);
         if request.create_options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0
         {
-            (*file).Flags = FO_SYNCHRONOUS_IO;
-            if request.create_options & FILE_SYNCHRONOUS_IO_ALERT != 0 {
-                (*file).Flags |= FO_ALERTABLE_IO;
-            }
+            (*file).Flags.store(
+                FO_SYNCHRONOUS_IO
+                    | if request.create_options & FILE_SYNCHRONOUS_IO_ALERT != 0 {
+                        FO_ALERTABLE_IO
+                    } else {
+                        0
+                    },
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
         ke::wait::KeInitializeEvent(&raw mut (*file).Lock, 1, 0);
         ke::wait::KeInitializeEvent(&raw mut (*file).Event, 0, 0);
@@ -1199,7 +1206,9 @@ pub unsafe extern "C" fn handle_closed(
     // SAFETY: per the contract: `object` is a live `FILE_OBJECT` whose create
     // succeeded (so it has its device).
     unsafe {
-        if process_handle_count != 0 || (*file).Flags & FO_HANDLE_CREATED != 0 {
+        if process_handle_count != 0
+            || (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_HANDLE_CREATED != 0
+        {
             cleanup(object.cast());
         }
     }
@@ -1228,8 +1237,9 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
         let device = (*file).DeviceObject;
         if !device.is_null() {
             ke::irql::expect_passive("closing a file object");
-            if (*file).Flags & FO_FILE_OPEN_CANCELLED == 0 {
-                if (*file).Flags & FO_HANDLE_CREATED == 0 {
+            let fo_flags = (*file).Flags.load(core::sync::atomic::Ordering::Acquire);
+            if fo_flags & FO_FILE_OPEN_CANCELLED == 0 {
+                if fo_flags & FO_HANDLE_CREATED == 0 {
                     cleanup(file);
                 }
                 let irp = request_must_succeed(file, IRP_MJ_CLOSE);
@@ -1261,7 +1271,8 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             (*ext_ptr).magic = 0;
             core::ptr::drop_in_place(ext_ptr);
         }
-        let comp_ctx = core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*file).CompletionContext)
+        let comp_ctx = (*file)
+            .CompletionContext
             .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel)
             .cast::<IO_COMPLETION_CONTEXT>();
         if !comp_ctx.is_null() {
@@ -1399,7 +1410,12 @@ pub unsafe extern "C" fn IoCancelFileOpen(
     }
     // SAFETY: per the contract.
     unsafe {
-        if (*file_object).Flags & FO_HANDLE_CREATED != 0 {
+        if (*file_object)
+            .Flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            & FO_HANDLE_CREATED
+            != 0
+        {
             crate::kd::bugcheck(format_args!(
                 "0x000000E8 INVALID_CANCEL_OF_FILE_OPEN: handle already created for {file_object:p}"
             ));

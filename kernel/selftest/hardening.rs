@@ -504,8 +504,10 @@ mod x64 {
                 let _ = mm::pool::free(drv.cast());
                 return Err("failed to create test device");
             }
-            (*dev).Flags |= DO_BUFFERED_IO;
-            (*dev).Flags &= !DO_DEVICE_INITIALIZING;
+            (*dev).Flags.fetch_or(DO_BUFFERED_IO, Ordering::AcqRel);
+            (*dev)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
 
         let res = with_attached_proc(b"h-io.exe", |_proc| -> Result<(), &'static str> {
@@ -1265,7 +1267,11 @@ mod x64 {
                     return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
                 }
                 // SAFETY: clear initializing flag on freshly created device.
-                unsafe { (*rdev).Flags &= !DO_DEVICE_INITIALIZING };
+                unsafe {
+                    (*rdev)
+                        .Flags
+                        .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+                }
                 let opened = crate::io::file::open(&crate::io::file::OpenRequest::new(
                     "\\Device\\NkReparseSrc",
                 ));
