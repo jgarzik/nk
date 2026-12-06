@@ -373,7 +373,8 @@ pub unsafe extern "C" fn IoVerifyVolume(
     let (status, needs_remount) = ke::seh::drop_on_unwind(guard, |g| {
         // SAFETY: per caller contract; `g` holds `DeviceLock` and the critical region.
         unsafe {
-            if ((*device).Flags & DO_VERIFY_VOLUME) == 0 {
+            if ((*device).Flags.load(core::sync::atomic::Ordering::Acquire) & DO_VERIFY_VOLUME) == 0
+            {
                 return (STATUS_SUCCESS, false);
             }
             let (vpb, fs_dev) = {

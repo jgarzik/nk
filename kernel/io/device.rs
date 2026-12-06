@@ -169,10 +169,10 @@ pub unsafe extern "C" fn IoCreateDevice(
             (*device).DeviceExtension = device.add(1).cast();
         }
         // Cleared by the I/O manager once the driver's entry returns.
-        (*device).Flags = DO_DEVICE_INITIALIZING;
-        if exclusive != 0 {
-            (*device).Flags |= DO_EXCLUSIVE;
-        }
+        (*device).Flags.store(
+            DO_DEVICE_INITIALIZING | if exclusive != 0 { DO_EXCLUSIVE } else { 0 },
+            core::sync::atomic::Ordering::Relaxed,
+        );
         ke::wait::KeInitializeEvent(&raw mut (*device).DeviceLock, 1, 1);
         let queue = &raw mut (*device).DeviceQueue;
         (*queue).Type = DEVICE_QUEUE_OBJECT;
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn IoCreateDevice(
                 ob::object::dereference(body);
                 return status;
             }
-            (*device).Flags |= DO_DEVICE_HAS_NAME;
+            set_device_flags(device, DO_DEVICE_HAS_NAME);
         }
         // Newest device first, as on Windows. The list belongs to the
         // database lock: devices are deleted, and others created, at the
@@ -454,11 +454,15 @@ pub unsafe fn replace_security(
 /// whichever of `IoDeleteDevice` and the last dereference comes second
 /// sees both, under the lock, and it alone frees the device, after
 /// letting go.
-static DATABASE: SpinLock<()> = SpinLock::new(Rank::IoDatabase, ());
+/// Sealed token type owned by [`DATABASE`] so lock-requiring helpers like
+/// [`top_locked`] accept only a real I/O database lock guard.
+pub(super) struct IoDatabase;
+
+static DATABASE: SpinLock<IoDatabase> = SpinLock::new(Rank::IoDatabase, IoDatabase);
 
 /// Take the database lock, for what else of the I/O manager's Windows
 /// keeps under it: a driver object's list of extensions.
-pub(super) fn database() -> crate::ke::spinlock::Guard<'static, ()> {
+pub(super) fn database() -> crate::ke::spinlock::Guard<'static, IoDatabase> {
     DATABASE.lock()
 }
 
@@ -480,7 +484,10 @@ pub unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
     unsafe {
         check(device, "IoDeleteDevice");
         destroy_timer(device);
-        if (*device).Flags & super::shutdown::DO_SHUTDOWN_REGISTERED != 0 {
+        if (*device).Flags.load(core::sync::atomic::Ordering::Acquire)
+            & super::shutdown::DO_SHUTDOWN_REGISTERED
+            != 0
+        {
             super::shutdown::IoUnregisterShutdownNotification(device);
         }
         let vpb = (*device).Vpb.cast::<VPB>();
@@ -546,7 +553,7 @@ unsafe fn detach_routine(device: *mut DEVICE_OBJECT) -> Option<usize> {
 /// `device` is a live device object in that state.
 unsafe fn complete_delete(
     device: *mut DEVICE_OBJECT,
-    database: crate::ke::spinlock::Guard<'_, ()>,
+    database: crate::ke::spinlock::Guard<'_, IoDatabase>,
 ) {
     // SAFETY: per the contract. The device is counted across the call
     // into the driver, so nothing frees it meanwhile.
@@ -588,8 +595,11 @@ unsafe fn complete_delete(
 /// The top of the stack `device` is in, with the database lock held.
 ///
 /// # Safety
-/// `device` is a live device object and the caller holds the lock.
-unsafe fn top_locked(mut device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
+/// `device` is a live device object.
+unsafe fn top_locked(
+    mut device: *mut DEVICE_OBJECT,
+    _database: &crate::ke::spinlock::Guard<'_, IoDatabase>,
+) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract: the chain belongs to the lock, and a
     // device with another attached to it is not freed.
     unsafe {
@@ -609,9 +619,9 @@ unsafe fn top_locked(mut device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
 /// # Safety
 /// `device` is a live device object.
 pub unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
-    let _database = DATABASE.lock();
+    let database = DATABASE.lock();
     // SAFETY: per the contract.
-    unsafe { top_locked(device) }
+    unsafe { top_locked(device, &database) }
 }
 
 /// Atomically set `bits` in `(*device).Flags`.
@@ -620,9 +630,10 @@ pub unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
 /// `device` is a live `DEVICE_OBJECT`.
 #[inline]
 pub unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
-    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DEVICE_OBJECT`.
+    // SAFETY: per the contract; `DEVICE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*device).Flags)
+        (*device)
+            .Flags
             .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -633,9 +644,10 @@ pub unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
 /// `device` is a live `DEVICE_OBJECT`.
 #[inline]
 pub unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
-    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DEVICE_OBJECT`.
+    // SAFETY: per the contract; `DEVICE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*device).Flags)
+        (*device)
+            .Flags
             .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -680,10 +692,11 @@ pub unsafe extern "C" fn IoAttachDeviceToDeviceStack(
     unsafe {
         check(source, "IoAttachDeviceToDeviceStack");
         check(target, "IoAttachDeviceToDeviceStack");
-        let _database = DATABASE.lock();
-        let top = top_locked(target);
+        let database = DATABASE.lock();
+        let top = top_locked(target, &database);
         let flags = (*extra(top)).ExtensionFlags;
-        if (*top).Flags & DO_DEVICE_INITIALIZING != 0
+        let top_flags = (*top).Flags.load(core::sync::atomic::Ordering::Acquire);
+        if top_flags & DO_DEVICE_INITIALIZING != 0
             || flags & DOE_GOING != 0
             || (*top).StackSize >= MAXIMUM_ATTACH_STACK_SIZE
         {
@@ -693,7 +706,7 @@ pub unsafe extern "C" fn IoAttachDeviceToDeviceStack(
         (*source).AlignmentRequirement = (*top).AlignmentRequirement;
         (*source).SectorSize = (*top).SectorSize;
         (*extra(source)).ExtensionFlags |= flags & DOE_START_PENDING;
-        set_device_flags(source, (*top).Flags & DO_DEVICE_IRP_REQUIRES_EXTENSION);
+        set_device_flags(source, top_flags & DO_DEVICE_IRP_REQUIRES_EXTENSION);
         (*top).AttachedDevice = source;
         (*top).Spare1 = (*top).Spare1.wrapping_add(1);
         (*extra(source)).AttachedTo = top;
@@ -810,8 +823,8 @@ pub unsafe extern "C" fn IoGetAttachedDeviceReference(
     // owns the chain is held, and referenced before it is dropped.
     unsafe {
         check(device, "IoGetAttachedDeviceReference");
-        let _database = DATABASE.lock();
-        let top = top_locked(device);
+        let database = DATABASE.lock();
+        let top = top_locked(device, &database);
         ob::object::reference(top.cast());
         top
     }
@@ -827,8 +840,8 @@ pub unsafe extern "C" fn IoGetAttachedDevice(device: *mut DEVICE_OBJECT) -> *mut
     // SAFETY: per the contract.
     unsafe {
         check(device, "IoGetAttachedDevice");
-        let _database = DATABASE.lock();
-        top_locked(device)
+        let database = DATABASE.lock();
+        top_locked(device, &database)
     }
 }
 

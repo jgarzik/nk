@@ -227,6 +227,7 @@ fn prepare_io_event(
 /// synchronous `NtReadFile` / `NtWriteFile` call, reusing the already-resolved
 /// `FILE_OBJECT` without re-looking up the handle.
 struct SyncFileLock {
+    lock: core::mem::ManuallyDrop<file::FileObjectLock>,
     file: *mut nk_ntabi::io::FILE_OBJECT,
 }
 
@@ -241,28 +242,35 @@ impl SyncFileLock {
         mode: PreviousMode,
     ) -> Result<Option<Self>, NTSTATUS> {
         // SAFETY: per the contract.
-        let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
+        let sync = unsafe {
+            (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0
+        };
         if !sync {
             return Ok(None);
         }
         // SAFETY: `file` is a live `FILE_OBJECT`; take a ref held until drop.
         unsafe { crate::ob::object::reference(file.cast()) };
         // SAFETY: `file` is referenced above.
-        let st = unsafe { file::acquire_file_lock(file, mode) };
-        if st != STATUS_SUCCESS {
-            // SAFETY: release reference on acquire failure/alert.
-            unsafe { crate::ob::object::dereference(file.cast()) };
-            return Err(st);
+        match unsafe { file::FileObjectLock::acquire(file, mode) } {
+            Ok(lock) => Ok(Some(Self {
+                lock: core::mem::ManuallyDrop::new(lock),
+                file,
+            })),
+            Err(st) => {
+                // SAFETY: release reference on acquire failure/alert.
+                unsafe { crate::ob::object::dereference(file.cast()) };
+                Err(st)
+            }
         }
-        Ok(Some(Self { file }))
     }
 }
 
 impl Drop for SyncFileLock {
     fn drop(&mut self) {
-        // SAFETY: `self.file` is kept alive by the OB ref taken in `acquire_for`.
+        // SAFETY: release `FileObjectLock` before dropping the OB reference
+        // that keeps `self.file` alive.
         unsafe {
-            file::release_file_lock(self.file);
+            core::mem::ManuallyDrop::drop(&mut self.lock);
             crate::ob::object::dereference(self.file.cast());
         }
     }
@@ -297,7 +305,8 @@ fn nt_transfer_file(
         file::reference_file_for_io(file_handle.as_u64(), rq, file::transfer_needs(major))?;
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` alive.
-    let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
+    let is_sync =
+        unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
@@ -956,7 +965,12 @@ fn nt_control_file(
     }
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
-    let (is_sync, dev_ptr) = unsafe { ((*fo).Flags & FO_SYNCHRONOUS_IO != 0, (*fo).DeviceObject) };
+    let (is_sync, dev_ptr) = unsafe {
+        (
+            (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0,
+            (*fo).DeviceObject,
+        )
+    };
     // Snapshot the driver name while `file_ref` is still held so `log_ioctl_miss`
     // never dereferences `dev_ptr` after `file_ref` is consumed.
     let trace_drv = if crate::kd::trace_miss() && !dev_ptr.is_null() {
@@ -1159,7 +1173,7 @@ pub fn query_information_file(
                 const FO_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
                 const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
                 // SAFETY: `held` keeps `FILE_OBJECT` alive.
-                let flags = unsafe { (*fo).Flags };
+                let flags = unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) };
                 let mut fmode = 0u32;
                 if (flags & FO_WRITE_THROUGH) != 0 {
                     fmode |= 0x02;
@@ -1286,7 +1300,8 @@ pub fn set_information_file(
                 // (modes cannot be cleared once enabled) and synchronizes with
                 // `io::irp::complete_request`'s `Acquire` load.
                 unsafe {
-                    core::sync::atomic::AtomicU32::from_ptr(&raw mut (*fo).Flags)
+                    (*fo)
+                        .Flags
                         .fetch_or(set_flags, core::sync::atomic::Ordering::Release);
                 }
             }
@@ -1564,7 +1579,13 @@ fn nt_notify_directory_common(
     let h = file_handle.as_u64();
     let is_async = file::reference_file_for_io(h, rq, file::Needs::All(0)).is_ok_and(|(fo, _)| {
         // SAFETY: `fo` keeps `FILE_OBJECT` alive.
-        unsafe { ((*fo.as_ptr()).Flags & FO_SYNCHRONOUS_IO) == 0 }
+        unsafe {
+            ((*fo.as_ptr())
+                .Flags
+                .load(core::sync::atomic::Ordering::Acquire)
+                & FO_SYNCHRONOUS_IO)
+                == 0
+        }
     });
     if is_async {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());

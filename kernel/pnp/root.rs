@@ -334,8 +334,11 @@ fn new_device() -> Option<*mut DEVICE_OBJECT> {
     }
     // SAFETY: the device just made, which nothing else knows yet.
     unsafe {
-        let flags = &raw mut (*made).Flags;
-        flags.write((flags.read() | DO_BUS_ENUMERATED_DEVICE) & !DO_DEVICE_INITIALIZING);
+        let cur = (*made).Flags.load(core::sync::atomic::Ordering::Relaxed);
+        (*made).Flags.store(
+            (cur | DO_BUS_ENUMERATED_DEVICE) & !DO_DEVICE_INITIALIZING,
+            core::sync::atomic::Ordering::Release,
+        );
     }
     Some(made)
 }

@@ -256,8 +256,13 @@ pub unsafe fn mount(
         (*volume).SectorSize = (*target).SectorSize;
         // Requests are built for RAW's device and passed on as they are:
         // they carry the buffer the way the device beneath asks for.
-        let method = (*target).Flags & (DO_DIRECT_IO | DO_BUFFERED_IO);
-        (*volume).Flags = ((*volume).Flags | method) & !DO_DEVICE_INITIALIZING;
+        let method = (*target).Flags.load(core::sync::atomic::Ordering::Acquire)
+            & (DO_DIRECT_IO | DO_BUFFERED_IO);
+        (*volume).Flags.store(
+            ((*volume).Flags.load(core::sync::atomic::Ordering::Relaxed) | method)
+                & !DO_DEVICE_INITIALIZING,
+            core::sync::atomic::Ordering::Release,
+        );
         (*volume).DeviceExtension.cast::<Vcb>().write(Vcb {
             vpb,
             target,
@@ -367,7 +372,7 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
         drop(state);
         (*file).Vpb = (*vcb).vpb.cast();
         (*file).FsContext = vcb.cast::<c_void>();
-        (*file).Flags |= FO_NO_INTERMEDIATE_BUFFERING;
+        super::file::set_file_flags(file, FO_NO_INTERMEDIATE_BUFFERING);
         complete(request, STATUS_SUCCESS, FILE_OPENED)
     }
 }

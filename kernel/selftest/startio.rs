@@ -114,7 +114,8 @@ unsafe extern "C" fn start_io(device: *mut DEVICE_OBJECT, request: *mut IRP) {
             return;
         }
         // `IoSetCancelRoutine(Irp, NULL)`.
-        let routine = AtomicPtr::from_ptr(&raw mut (*request).CancelRoutine)
+        let routine = (*request)
+            .CancelRoutine
             .swap(core::ptr::null_mut(), Ordering::SeqCst);
         irp::IoReleaseCancelSpinLock(old);
         let at = STARTS.fetch_add(1, Ordering::AcqRel);
@@ -418,7 +419,7 @@ fn cancel_test() -> Result<u32, &'static str> {
         if request.is_null() {
             return Err("a control request could not be built");
         }
-        (*request).Cancel = 1;
+        (*request).Cancel.store(1, Ordering::Release);
         let returned = irp::IofCallDriver(driver.device, request);
         crate::ke::wait::wait(Some((&raw mut event).cast()), None);
         (returned, (&raw const block).read_volatile().Status)
@@ -490,7 +491,9 @@ fn deferred() -> Result<u32, &'static str> {
     // SAFETY: the driver's live device.
     unsafe {
         startio::IoSetStartIoAttributes(driver.device, 1, 1);
-        let flags = (*(*driver.device).DeviceObjectExtension).StartIoFlags;
+        let flags = (*(*driver.device).DeviceObjectExtension)
+            .StartIoFlags
+            .load(Ordering::Acquire);
         if flags != DOE_SIO_DEFERRED | DOE_SIO_NO_CANCEL {
             return Err("the start attributes are not in the extension's StartIoFlags");
         }
@@ -504,8 +507,9 @@ fn deferred() -> Result<u32, &'static str> {
     // SAFETY: the driver's live device.
     unsafe {
         let extension = (*driver.device).DeviceObjectExtension;
-        if (*extension).StartIoCount != 0
-            || (*extension).StartIoFlags != DOE_SIO_DEFERRED | DOE_SIO_NO_CANCEL
+        if (*extension).StartIoCount.load(Ordering::Acquire) != 0
+            || (*extension).StartIoFlags.load(Ordering::Acquire)
+                != DOE_SIO_DEFERRED | DOE_SIO_NO_CANCEL
         {
             return Err("deferred start left word of a call that was carried out");
         }

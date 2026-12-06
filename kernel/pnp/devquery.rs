@@ -22,7 +22,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::Ordering;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_CANCELLED, STATUS_INVALID_HANDLE,
@@ -397,7 +397,8 @@ pub unsafe fn ioctl(
                         let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
                         // SAFETY: `old_req` is a live pended IRP; SeqCst pairs with `IoCancelIrp` Dekker.
                         let took = unsafe {
-                            AtomicPtr::from_ptr(&raw mut (*old_req).CancelRoutine)
+                            (*old_req)
+                                .CancelRoutine
                                 .swap(core::ptr::null_mut(), Ordering::SeqCst)
                         };
                         if !took.is_null() {
@@ -570,10 +571,13 @@ pub unsafe fn ioctl(
             let cancelled_now = unsafe {
                 (*(*req).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
                 // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-                AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                (*req)
+                    .CancelRoutine
                     .swap(cancel_wait_irp as *mut c_void, Ordering::SeqCst);
+                // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
                 irp::cancel_flag(req).load(Ordering::SeqCst) != 0
-                    && !AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                    && !(*req)
+                        .CancelRoutine
                         .swap(core::ptr::null_mut(), Ordering::SeqCst)
                         .is_null()
             };
@@ -635,7 +639,8 @@ pub fn notify_device_changed(instance: &str) {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
                 // SAFETY: `req` is a live pended IRP in `SESSIONS`; SeqCst pairs with `IoCancelIrp` Dekker.
                 let took = unsafe {
-                    AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                    (*req)
+                        .CancelRoutine
                         .swap(core::ptr::null_mut(), Ordering::SeqCst)
                 };
                 if !took.is_null() {
@@ -686,7 +691,8 @@ pub fn notify_device_removed(instance: &str) {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
                 // SAFETY: `req` is a live pended IRP in `SESSIONS`; SeqCst pairs with `IoCancelIrp` Dekker.
                 let took = unsafe {
-                    AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                    (*req)
+                        .CancelRoutine
                         .swap(core::ptr::null_mut(), Ordering::SeqCst)
                 };
                 if !took.is_null() {
@@ -718,7 +724,8 @@ pub fn cleanup_file(file_obj: usize) {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
                 // SAFETY: `req` is a live pended IRP; SeqCst pairs with `IoCancelIrp` Dekker.
                 let took = unsafe {
-                    AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                    (*req)
+                        .CancelRoutine
                         .swap(core::ptr::null_mut(), Ordering::SeqCst)
                 };
                 if !took.is_null() {

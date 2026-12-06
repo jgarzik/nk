@@ -11,6 +11,7 @@
 use crate::DriverFn;
 use crate::status::{NTSTATUS, nt_success};
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32};
 
 pub type PVOID = *mut c_void;
 
@@ -116,9 +117,11 @@ const _: () = {
 /// only. The fields a checked build adds follow it and are not NK's.
 #[repr(C)]
 pub struct IO_REMOVE_LOCK {
-    pub Removed: u8,
+    /// Atomic remove-requested flag (Dekker pair with `IoCount`).
+    pub Removed: AtomicU8,
     pub Reserved: [u8; 3],
-    pub IoCount: i32,
+    /// Atomic active I/O reference count (Dekker pair with `Removed`).
+    pub IoCount: AtomicI32,
     pub RemoveEvent: KEVENT,
 }
 
@@ -433,9 +436,10 @@ pub const MAXIMUM_DRIVER_OBJECT_EXTENSION: u32 = 0xFFFF_FFEF;
 pub struct DRIVER_OBJECT {
     pub Type: i16,
     pub Size: i16,
-    /// Head of the driver's device list, linked through `NextDevice`.
+    /// Head of the driver's device list, linked through `NextDevice` (plain under `io::DATABASE`).
     pub DeviceObject: *mut DEVICE_OBJECT,
-    pub Flags: u32,
+    /// Atomic driver flags (`DRVO_*`).
+    pub Flags: AtomicU32,
     pub DriverStart: PVOID,
     pub DriverSize: u32,
     pub DriverSection: PVOID,
@@ -529,13 +533,17 @@ pub struct WAIT_CONTEXT_BLOCK {
 pub struct DEVICE_OBJECT {
     pub Type: i16,
     pub Size: u16,
+    /// Plain under `io::DATABASE` (`Rank::IoDatabase`).
     pub ReferenceCount: i32,
     pub DriverObject: *mut DRIVER_OBJECT,
     pub NextDevice: *mut DEVICE_OBJECT,
+    /// Plain under `io::DATABASE` (`Rank::IoDatabase`).
     pub AttachedDevice: *mut DEVICE_OBJECT,
+    /// Plain under the cancel spin lock (`CancelLock`).
     pub CurrentIrp: *mut IRP,
     pub Timer: PVOID,
-    pub Flags: u32,
+    /// Atomic device flags (`DO_*`): NK updates via `fetch_or`/`fetch_and` and reads atomically.
+    pub Flags: AtomicU32,
     pub Characteristics: u32,
     pub Vpb: PVOID,
     pub DeviceExtension: PVOID,
@@ -592,9 +600,11 @@ pub struct DEVOBJ_EXTENSION {
     pub DeviceNode: PVOID,
     /// The device this one is attached to, the next lower of its stack.
     pub AttachedTo: *mut DEVICE_OBJECT,
-    pub StartIoCount: i32,
+    /// Atomic StartIo nesting counter (`io::startio`).
+    pub StartIoCount: AtomicI32,
     pub StartIoKey: i32,
-    pub StartIoFlags: u32,
+    /// Atomic StartIo attributes (`DOE_SIO_*`).
+    pub StartIoFlags: AtomicU32,
     pub Vpb: PVOID,
     pub DependencyNode: PVOID,
     pub InterruptContext: PVOID,
@@ -842,6 +852,7 @@ pub struct FILE_OBJECT {
     pub FsContext: PVOID,
     pub FsContext2: PVOID,
     pub SectionObjectPointer: PVOID,
+    /// Plain under `cc::MASTER`.
     pub PrivateCacheMap: PVOID,
     pub FinalStatus: NTSTATUS,
     pub RelatedFileObject: *mut FILE_OBJECT,
@@ -853,16 +864,21 @@ pub struct FILE_OBJECT {
     pub SharedRead: u8,
     pub SharedWrite: u8,
     pub SharedDelete: u8,
-    pub Flags: u32,
+    /// Atomic file-object flags (`FO_*`): NK updates via `fetch_or`/`fetch_and` and reads atomically.
+    pub Flags: AtomicU32,
     pub FileName: UNICODE_STRING,
+    /// Plain under `FileObjectLock` (synchronous files).
     pub CurrentByteOffset: i64,
-    pub Waiters: u32,
-    pub Busy: u32,
+    /// Atomic waiter count (`FileObjectLock` Dekker pair with `Busy`).
+    pub Waiters: AtomicU32,
+    /// Atomic lock state (`FileObjectLock` Dekker pair with `Waiters`).
+    pub Busy: AtomicU32,
     pub LastLock: PVOID,
     pub Lock: KEVENT,
     pub Event: KEVENT,
-    pub CompletionContext: PVOID,
-    pub IrpListLock: usize,
+    /// Atomic publish-once completion port binding (`*mut IO_COMPLETION_CONTEXT`).
+    pub CompletionContext: AtomicPtr<c_void>,
+    pub IrpListLock: crate::ke::KSPIN_LOCK,
     pub IrpList: LIST_ENTRY,
     pub FileObjectExtension: PVOID,
 }
@@ -1061,27 +1077,37 @@ pub const USER_MODE: i8 = 1;
 pub struct IRP {
     pub Type: i16,
     pub Size: u16,
+    /// Plain, owner-only while the IRP is in flight.
     pub MdlAddress: *mut MDL,
+    /// Plain, owner-only.
     pub Flags: u32,
     /// `AssociatedIrp`: a union; drivers of buffered I/O read `SystemBuffer`.
     pub SystemBuffer: PVOID,
+    /// Plain under `Thread.irp_lock` (`Rank::ThreadIrps`).
     pub ThreadListEntry: LIST_ENTRY,
+    /// Plain, owner-only until `IoCompleteRequest`.
     pub IoStatus: IO_STATUS_BLOCK,
     pub RequestorMode: i8,
+    /// Plain, owner-only during completion.
     pub PendingReturned: u8,
     pub StackCount: i8,
+    /// Plain, owner-only.
     pub CurrentLocation: i8,
-    pub Cancel: u8,
+    /// Atomic ABI pair of `CancelRoutine`; written only under `CancelLock` (`IoCancelIrp`).
+    pub Cancel: AtomicU8,
+    /// Plain under `CancelLock`.
     pub CancelIrql: u8,
     pub ApcEnvironment: i8,
     pub AllocationFlags: u8,
+    /// Plain, owner-only.
     pub UserIosb: *mut IO_STATUS_BLOCK,
     pub UserEvent: *mut KEVENT,
     /// `Overlay`: APC routine and context, or an allocation size. The
     /// first word is `IssuingProcess` instead in a request marked
     /// [`IRP_ISSUING_PROCESS_IN_OVERLAY`].
     pub Overlay: [u64; 2],
-    pub CancelRoutine: PVOID,
+    /// Atomic ABI cancel-routine slot (`IoSetCancelRoutine` is an inline interlocked exchange).
+    pub CancelRoutine: AtomicPtr<c_void>,
     pub UserBuffer: PVOID,
     /// `Tail.Overlay.DriverContext`: four pointers for the driver's use.
     pub DriverContext: [PVOID; 4],

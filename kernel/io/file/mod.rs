@@ -132,9 +132,10 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
 pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
-    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
+    // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
+        (*file)
+            .Flags
             .fetch_or(bits, core::sync::atomic::Ordering::AcqRel)
     }
 }
@@ -145,9 +146,10 @@ pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
 pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
-    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
+    // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
+        (*file)
+            .Flags
             .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -158,8 +160,8 @@ pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
 pub unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
-    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
-    let flags = unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags) };
+    // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
+    let flags = unsafe { &(*file).Flags };
     let _ = flags.try_update(
         core::sync::atomic::Ordering::AcqRel,
         core::sync::atomic::Ordering::Acquire,
@@ -392,7 +394,11 @@ pub fn reference_file_for_io(
     )?;
     let mask = granted.granted_access();
     // SAFETY: `granted` holds a live OB reference to `FILE_OBJECT`.
-    let flags = unsafe { (*granted.as_ptr()).Flags };
+    let flags = unsafe {
+        (*granted.as_ptr())
+            .Flags
+            .load(core::sync::atomic::Ordering::Acquire)
+    };
     if rq.is_user() {
         match needs {
             Needs::All(req) if (mask & req) != req => {
@@ -543,67 +549,86 @@ pub(super) unsafe fn copy_in(
     }
 }
 
-/// Acquire a synchronous file object's per-file serialization lock
-/// (`IopAcquireFileObjectLock`).
+/// Scoped RAII guard for a synchronous file object's per-file serialization
+/// lock (`FILE_OBJECT.{Busy, Waiters, Lock}`, `IopAcquireFileObjectLock` /
+/// `IopReleaseFileObjectLock`).
 ///
-/// Uses a Dekker-ordered `SeqCst` double-check around `Waiters`, where each
-/// waiter exclusively owns its `+1`/`-1` balance (never decremented by
-/// [`release_file_lock`]) so `Waiters` can never underflow under contention or
-/// alerts, and returns `STATUS_ALERTED` / `STATUS_USER_APC` promptly.
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT` the caller holds a reference to.
-pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: PreviousMode) -> NTSTATUS {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
-    unsafe {
-        let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
-        let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
-        let alertable = (*file).Flags & FO_ALERTABLE_IO != 0;
-        loop {
-            // SeqCst: pairs with `release_file_lock`'s store(Busy)/load(Waiters) Dekker.
-            if busy
-                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return STATUS_SUCCESS;
-            }
-            // SeqCst: pairs with `release_file_lock`'s store(Busy)/load(Waiters) Dekker.
-            waiters.fetch_add(1, Ordering::SeqCst);
-            if busy
-                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                waiters.fetch_sub(1, Ordering::SeqCst);
-                return STATUS_SUCCESS;
-            }
-            let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
-                as NTSTATUS;
-            // SeqCst: pairs with `release_file_lock`'s load(Waiters) Dekker.
-            waiters.fetch_sub(1, Ordering::SeqCst);
-            if st != STATUS_SUCCESS {
-                return st;
+/// # Invariants
+/// - `file` is a live `FILE_OBJECT` kept alive by the caller for the lifetime
+///   of `self`.
+/// - `(*file).Busy` is `1` (held by the current thread) until `Drop`.
+#[must_use = "dropping FileObjectLock immediately releases FILE_OBJECT.Busy"]
+pub struct FileObjectLock {
+    file: *mut FILE_OBJECT,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl FileObjectLock {
+    /// Acquire `file`'s per-file serialization lock (`IopAcquireFileObjectLock`).
+    ///
+    /// Uses a Dekker-ordered `SeqCst` double-check around `Waiters`, where each
+    /// waiter exclusively owns its `+1`/`-1` balance (never decremented by
+    /// `Drop`) so `Waiters` can never underflow under contention or alerts, and
+    /// returns `STATUS_ALERTED` / `STATUS_USER_APC` promptly.
+    ///
+    /// # Safety
+    /// `file` is a live `FILE_OBJECT` that stays alive until the returned guard
+    /// is dropped.
+    pub unsafe fn acquire(file: *mut FILE_OBJECT, mode: PreviousMode) -> Result<Self, NTSTATUS> {
+        use core::sync::atomic::Ordering;
+        // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
+        unsafe {
+            let alertable = (*file).Flags.load(Ordering::Acquire) & FO_ALERTABLE_IO != 0;
+            loop {
+                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+                if (*file)
+                    .Busy
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return Ok(Self {
+                        file,
+                        _not_send: core::marker::PhantomData,
+                    });
+                }
+                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+                (*file).Waiters.fetch_add(1, Ordering::SeqCst);
+                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+                if (*file)
+                    .Busy
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
+                    (*file).Waiters.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(Self {
+                        file,
+                        _not_send: core::marker::PhantomData,
+                    });
+                }
+                let st =
+                    ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
+                        as NTSTATUS;
+                // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
+                (*file).Waiters.fetch_sub(1, Ordering::SeqCst);
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
             }
         }
     }
 }
 
-/// Release a synchronous file object's per-file serialization lock
-/// (`IopReleaseFileObjectLock`).
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT` whose lock the caller acquired via
-/// [`acquire_file_lock`].
-pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    // SAFETY: per the contract.
-    unsafe {
-        let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
-        let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
-        // SeqCst: pairs with `acquire_file_lock`'s fetch_add(Waiters)/CAS(Busy) Dekker.
-        busy.store(0, Ordering::SeqCst);
-        if waiters.load(Ordering::SeqCst) > 0 {
-            ke::wait::KeSetEvent(&raw mut (*file).Lock, 0, 0);
+impl Drop for FileObjectLock {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering;
+        // SAFETY: `self.file` stays live until `Drop` completes, and `self` owns `Busy`.
+        unsafe {
+            // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
+            (*self.file).Busy.store(0, Ordering::SeqCst);
+            if (*self.file).Waiters.load(Ordering::SeqCst) > 0 {
+                ke::wait::KeSetEvent(&raw mut (*self.file).Lock, 0, 0);
+            }
         }
     }
 }
@@ -638,7 +663,10 @@ unsafe fn create_stream_file_object(
         (*stream).Size = size_of::<FILE_OBJECT>() as i16;
         (*stream).DeviceObject = device;
         (*stream).Vpb = vpb.cast();
-        (*stream).Flags = FO_STREAM_FILE | FO_HANDLE_CREATED;
+        (*stream).Flags.store(
+            FO_STREAM_FILE | FO_HANDLE_CREATED,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         ke::wait::KeInitializeEvent(&raw mut (*stream).Lock, 1, 0);
         ke::wait::KeInitializeEvent(&raw mut (*stream).Event, 0, 0);
         (*stream).IrpList.Flink = &raw mut (*stream).IrpList;
@@ -778,7 +806,13 @@ pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_
     // `FO_IGNORE_SHARING_ACCESS_CHECK` (`0x0080_0000` in `wdm.h` / `ntifs.h`).
     const FO_IGNORE_SHARING_ACCESS_CHECK: u32 = 0x0080_0000;
     // SAFETY: per caller contract.
-    u8::from(unsafe { ((*file_object).Flags & FO_IGNORE_SHARING_ACCESS_CHECK) != 0 })
+    u8::from(unsafe {
+        ((*file_object)
+            .Flags
+            .load(core::sync::atomic::Ordering::Acquire)
+            & FO_IGNORE_SHARING_ACCESS_CHECK)
+            != 0
+    })
 }
 
 /// [`IoSetFileOrigin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetfileorigin):

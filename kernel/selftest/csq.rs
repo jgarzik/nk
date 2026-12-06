@@ -149,7 +149,7 @@ fn in_and_out() -> Result<(), &'static str> {
             IoCsqInsertIrp(csq, requests[2], core::ptr::null_mut());
             for &irp in &requests {
                 if (*(*irp).CurrentStackLocation).Control & SL_PENDING_RETURNED == 0
-                    || (*irp).CancelRoutine.is_null()
+                    || (*irp).CancelRoutine.load(Ordering::Acquire).is_null()
                 {
                     return Err("a queued request was not marked pending and made cancellable");
                 }
@@ -180,7 +180,9 @@ fn in_and_out() -> Result<(), &'static str> {
                 return Err("requests did not come off the queue in order");
             }
             for &irp in &requests {
-                if !(*irp).CancelRoutine.is_null() || !(*irp).DriverContext[3].is_null() {
+                if !(*irp).CancelRoutine.load(Ordering::Acquire).is_null()
+                    || !(*irp).DriverContext[3].is_null()
+                {
                     return Err("a request taken off the queue is still marked as queued");
                 }
             }
@@ -241,17 +243,18 @@ fn cancel() -> Result<(), &'static str> {
             }
             // Its cancel routine taken, as a canceller on its way would
             // have: the request is not handed out.
-            let taken =
-                core::mem::replace(&mut (*requests[1]).CancelRoutine, core::ptr::null_mut());
+            let taken = (*requests[1])
+                .CancelRoutine
+                .swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !IoCsqRemoveNextIrp(csq, core::ptr::null_mut()).is_null() {
                 return Err("a request that is being cancelled was handed out");
             }
-            (*requests[1]).CancelRoutine = taken;
+            (*requests[1]).CancelRoutine.store(taken, Ordering::Release);
             if IoCsqRemoveNextIrp(csq, core::ptr::null_mut()) != requests[1] {
                 return Err("the queue lost a request");
             }
             // Cancelled before it is queued.
-            (*requests[2]).Cancel = 1;
+            (*requests[2]).Cancel.store(1, Ordering::Release);
             IoCsqInsertIrp(csq, requests[2], core::ptr::null_mut());
             if CANCELLED.load(Ordering::Acquire) != 2
                 || LAST_CANCELLED.load(Ordering::Acquire) != requests[2]
@@ -261,7 +264,10 @@ fn cancel() -> Result<(), &'static str> {
                 );
             }
             if !IoCsqRemoveNextIrp(csq, core::ptr::null_mut()).is_null()
-                || !(*requests[2]).CancelRoutine.is_null()
+                || !(*requests[2])
+                    .CancelRoutine
+                    .load(Ordering::Acquire)
+                    .is_null()
             {
                 return Err("a request cancelled before it was queued stayed on the queue");
             }
@@ -330,7 +336,7 @@ fn race() -> Result<u32, &'static str> {
         // SAFETY: the test's own request, on no queue between rounds,
         // which the canceller touches only during a round.
         unsafe {
-            (*irp).Cancel = 0;
+            (*irp).Cancel.store(0, Ordering::Release);
             (*(*irp).CurrentStackLocation).Control = 0;
             ROUND.store(round, Ordering::Release);
             for _ in 0..round % 8 {
@@ -353,7 +359,9 @@ fn race() -> Result<u32, &'static str> {
             for slot in &QUEUE {
                 slot.store(core::ptr::null_mut(), Ordering::Release);
             }
-            (*irp).CancelRoutine = core::ptr::null_mut();
+            (*irp)
+                .CancelRoutine
+                .store(core::ptr::null_mut(), Ordering::Release);
         }
     }
     while thread::count() != threads {

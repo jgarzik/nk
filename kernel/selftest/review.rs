@@ -1478,8 +1478,12 @@ fn cancel_file_open() -> Result<(), &'static str> {
             ObfDereferenceObject(lower_drv.cast());
             return Err("IoCreateDevice failed");
         }
-        (*lower).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
-        (*upper).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
+        (*lower)
+            .Flags
+            .fetch_and(!nk_ntabi::io::DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+        (*upper)
+            .Flags
+            .fetch_and(!nk_ntabi::io::DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let attached = IoAttachDeviceToDeviceStack(upper, lower);
         if attached != lower {
             IoDeleteDevice(upper);
@@ -1501,7 +1505,7 @@ fn cancel_file_open() -> Result<(), &'static str> {
         ObfDereferenceObject(upper_drv.cast());
         ObfDereferenceObject(lower_drv.cast());
 
-        let flags = fo.Flags;
+        let flags = fo.Flags.load(Ordering::Acquire);
         if UPPER_HIT.load(Ordering::Acquire) != 0 {
             return Err("IoCancelFileOpen sent IRPs to the attached upper filter");
         }
@@ -2321,7 +2325,9 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             {
                 return Err("IoCreateDevice failed");
             }
-            (*device).Flags &= !DO_DEVICE_INITIALIZING;
+            (*device)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
         let user_rq = crate::svc::capture::Requestor::user();
         let (fh, _) = file::open_for(
@@ -2468,7 +2474,9 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
             return Err("IoAllocateIrp failed");
         }
         (*irp).Thread = thread::current().cast();
-        (*irp).CancelRoutine = review_thread_irp_cancel as *mut c_void;
+        (*irp)
+            .CancelRoutine
+            .store(review_thread_irp_cancel as *mut c_void, Ordering::Release);
         crate::io::irp::IoQueueThreadIrp(irp);
         crate::io::irp::cancel_thread_irps(thread::current().cast());
     }
@@ -2600,7 +2608,9 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
             {
                 return Err("IoCreateDevice failed");
             }
-            (*device).Flags &= !DO_DEVICE_INITIALIZING;
+            (*device)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
             if IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_REGISTER) != STATUS_SUCCESS {
                 return Err("IoWMIRegistrationControl(REGISTER) failed");
             }

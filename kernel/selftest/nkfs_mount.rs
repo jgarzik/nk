@@ -127,7 +127,7 @@ unsafe extern "C" fn fs_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) 
     unsafe {
         let location = (*request).CurrentStackLocation;
         let file = (*location).FileObject;
-        let stream = !file.is_null() && (*file).Flags & FO_STREAM_FILE != 0;
+        let stream = !file.is_null() && (*file).Flags.load(Ordering::Acquire) & FO_STREAM_FILE != 0;
         match (*location).MajorFunction {
             IRP_MJ_FILE_SYSTEM_CONTROL if (*location).MinorFunction == IRP_MN_MOUNT_VOLUME => {
                 mount(device, request)
@@ -182,7 +182,9 @@ unsafe fn mount(cdo: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
         if !nt_success(status) {
             return complete(request, status, 0);
         }
-        (*volume).Flags &= !DO_DEVICE_INITIALIZING;
+        (*volume)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         (*vpb).DeviceObject = volume;
         (*vpb).SerialNumber = 0x4E4B_0001;
         VOLUME.store(volume, Ordering::Release);
@@ -317,7 +319,9 @@ fn create_device(
         )) {
             return None;
         }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
     }
     Some(device_object)
 }
@@ -360,7 +364,9 @@ fn run(r: &mut Report, _: &BootInfo) {
     }
     // SAFETY: the test's control devices.
     unsafe {
-        (*taker).Flags |= DO_LOW_PRIORITY_FILESYSTEM;
+        (*taker)
+            .Flags
+            .fetch_or(DO_LOW_PRIORITY_FILESYSTEM, Ordering::AcqRel);
         fs::IoRegisterFileSystem(taker);
         fs::IoRegisterFileSystem(refuser);
     }

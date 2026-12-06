@@ -26,8 +26,8 @@ use nk_ntabi::status::*;
 /// # Safety
 /// `irp` is a live IRP.
 unsafe fn cancel_routine<'a>(irp: *mut IRP) -> &'a AtomicPtr<c_void> {
-    // SAFETY: per the contract.
-    unsafe { AtomicPtr::from_ptr(&raw mut (*irp).CancelRoutine) }
+    // SAFETY: per the contract; `IRP.CancelRoutine` is `AtomicPtr<c_void>`.
+    unsafe { &(*irp).CancelRoutine }
 }
 
 /// Forget that `irp` is queued: clear its context pointer and, if the

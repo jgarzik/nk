@@ -162,7 +162,7 @@ unsafe extern "C" fn bus_dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP)
                 // routine to call.
                 (*location).Control |= SL_PENDING_RETURNED;
                 WAKE.store(request, Ordering::Release);
-                let routine = AtomicPtr::from_ptr(&raw mut (*request).CancelRoutine);
+                let routine = &(*request).CancelRoutine;
                 routine.store(wake_cancel as *mut c_void, Ordering::SeqCst);
                 if irp::cancel_flag(request).load(Ordering::SeqCst) != 0
                     && !routine

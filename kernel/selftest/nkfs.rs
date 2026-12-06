@@ -586,7 +586,9 @@ impl Volume {
                 let _ = pool::free(driver.cast());
                 return Err("could not create the nkfs device");
             }
-            (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+            (*device_object)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         }
         let mut volume = Self {
             driver,
@@ -1008,7 +1010,11 @@ impl LargeVolume {
             return Err("IoCreateDevice(\\Device\\NkFsLarge) failed");
         }
         // SAFETY: device created above.
-        unsafe { (*dev).Flags &= !DO_DEVICE_INITIALIZING };
+        unsafe {
+            (*dev)
+                .Flags
+                .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+        }
         Ok(Self {
             driver,
             device: dev,

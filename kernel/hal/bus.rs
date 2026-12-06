@@ -366,8 +366,8 @@ pub fn init() -> Result<(), &'static str> {
             return Err("the HAL's device could not be attached");
         }
         (*(*function).DeviceExtension.cast::<Extension>()).lower = lower;
-        (*function).Flags &= !DO_DEVICE_INITIALIZING;
-        (*child).Flags &= !DO_DEVICE_INITIALIZING;
+        device::clear_device_flags(function, DO_DEVICE_INITIALIZING);
+        device::clear_device_flags(child, DO_DEVICE_INITIALIZING);
     }
     REPORTED.store(reported, Ordering::Release);
     CHILD.store(child, Ordering::Release);

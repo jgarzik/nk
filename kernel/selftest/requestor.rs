@@ -144,7 +144,7 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
     if major == IRP_MJ_CREATE && name.Length != 0 {
         // SAFETY: `file` and `name.Buffer` are live per `IRP_MJ_CREATE` contract.
         let last = unsafe {
-            (*file).Flags |= FO_NAMED_PIPE;
+            (*file).Flags.fetch_or(FO_NAMED_PIPE, Ordering::AcqRel);
             name.Buffer.add(usize::from(name.Length) / 2 - 1).read()
         };
         if last == NEVER {
@@ -280,7 +280,11 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         return Err("could not create the test device");
     }
     // SAFETY: `device_object` was just created above.
-    unsafe { (*device_object).Flags &= !DO_DEVICE_INITIALIZING };
+    unsafe {
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
+    }
     let result = test();
     // SAFETY: `device_object` is live until `IoDeleteDevice` below.
     let open = unsafe {

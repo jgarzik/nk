@@ -232,9 +232,10 @@ static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> =
 /// `driver` is a live `DRIVER_OBJECT`.
 #[inline]
 pub unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
-    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DRIVER_OBJECT`.
+    // SAFETY: per the contract; `DRIVER_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*driver).Flags)
+        (*driver)
+            .Flags
             .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -245,9 +246,10 @@ pub unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
 /// `driver` is a live `DRIVER_OBJECT`.
 #[inline]
 pub unsafe fn clear_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
-    // SAFETY: per the contract; `Flags` is 4-byte aligned in `DRIVER_OBJECT`.
+    // SAFETY: per the contract; `DRIVER_OBJECT.Flags` is `AtomicU32`.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*driver).Flags)
+        (*driver)
+            .Flags
             .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
     }
 }

@@ -198,13 +198,14 @@ unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
             (*loc).Control |= SL_PENDING_RETURNED;
         }
         // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine).store(
+        (*irp_ptr).CancelRoutine.store(
             cancel_notify_irp as *const () as *mut c_void,
             Ordering::SeqCst,
         );
         if crate::io::irp::cancel_flag(irp_ptr).load(Ordering::SeqCst) != 0 {
             // SeqCst: pairs with `IoCancelIrp`'s `swap(null, SeqCst)` to reclaim cancellation.
-            let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
+            let prev = (*irp_ptr)
+                .CancelRoutine
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {
                 if !loc.is_null() {
@@ -340,7 +341,8 @@ fn pop_claimable_irp(watch_id: u64) -> Option<*mut IRP> {
         // `ACTIVE_NOTIFY_IRPS` and removes `irp_addr` from `armed`.
         // SeqCst: pairs with `IoCancelIrp`'s swap(CancelRoutine) Dekker.
         let prev = unsafe {
-            AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
+            (*irp_ptr)
+                .CancelRoutine
                 .swap(core::ptr::null_mut(), Ordering::SeqCst)
         };
         if !prev.is_null() {

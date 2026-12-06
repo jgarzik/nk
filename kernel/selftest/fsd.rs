@@ -104,7 +104,9 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             let _ = pool::free(driver.cast());
             return Err("could not create the test device");
         }
-        (*device_object).Flags &= !DO_DEVICE_INITIALIZING;
+        (*device_object)
+            .Flags
+            .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = test();
         device::IoDeleteDevice(device_object);
         result

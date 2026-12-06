@@ -34,7 +34,7 @@ fn device_checks() -> Result<(), &'static str> {
             (
                 (*device).DeviceType,
                 (*device).Characteristics,
-                (*device).Flags,
+                (*device).Flags.load(core::sync::atomic::Ordering::Acquire),
             )
         });
         drop(body);
