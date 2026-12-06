@@ -666,13 +666,13 @@ pub fn raise_ready_test() -> Result<u32, &'static str> {
         // An idle processor that is interrupted looks for work: a
         // run of interrupts, of a length that differs from round to
         // round, keeps them looking while the priority changes.
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        for _ in 0..1 + round % 24 {
-            for other in (0..processors).filter(|&other| other != me) {
-                reconsider_selftest(other);
+        irql::at(irql::DISPATCH_LEVEL, || {
+            for _ in 0..1 + round % 24 {
+                for other in (0..processors).filter(|&other| other != me) {
+                    reconsider_selftest(other);
+                }
             }
-        }
-        irql::lower(old);
+        });
         // A halted processor takes longer to start looking.
         for _ in 0..round % 509 {
             core::hint::spin_loop();
@@ -1195,10 +1195,10 @@ pub fn system_affinity_test() -> Result<u32, &'static str> {
         // At DISPATCH_LEVEL the thread stays where it is until the IRQL
         // comes down.
         let other = last - 1;
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let _ = set(1 << other);
-        let during = pcr::current_processor();
-        irql::lower(old);
+        let during = irql::at(irql::DISPATCH_LEVEL, || {
+            let _ = set(1 << other);
+            pcr::current_processor()
+        });
         // The move is made by an interrupt this lowering lets in.
         while pcr::current_processor() == last {
             core::hint::spin_loop();
@@ -1318,16 +1318,17 @@ pub fn identity_test() -> Result<u64, &'static str> {
         }
         // At DISPATCH_LEVEL the thread cannot move: what the
         // per-processor register leads to must be this processor's.
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let here = arch::hardware_processor();
-        if old != irql::PASSIVE_LEVEL
-            || platform_number(here) != Some(pcr::current_processor())
-            || arch::percpu_of(pcr::current_processor() as usize)
-                .is_none_or(|p| !core::ptr::eq(p, arch::percpu()))
-        {
-            WRONG.fetch_add(1, Ordering::Relaxed);
-        }
-        irql::lower(old);
+        let old = irql::current();
+        irql::at(irql::DISPATCH_LEVEL, || {
+            let here = arch::hardware_processor();
+            if old != irql::PASSIVE_LEVEL
+                || platform_number(here) != Some(pcr::current_processor())
+                || arch::percpu_of(pcr::current_processor() as usize)
+                    .is_none_or(|p| !core::ptr::eq(p, arch::percpu()))
+            {
+                WRONG.fetch_add(1, Ordering::Relaxed);
+            }
+        });
     }
     /// The processor number firmware's list gives hardware id `id`.
     fn platform_number(id: u64) -> Option<u32> {

@@ -68,10 +68,11 @@ fn small_routines() -> Result<(), &'static str> {
         let dpc = &raw mut threaded;
         dpc::KeInitializeThreadedDpc(dpc, Some(count), core::ptr::without_provenance_mut(1));
         dpc::KeSetImportanceDpc(dpc, 2);
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let queued = dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-        let before = RAN.load(Ordering::Acquire);
-        irql::lower(old);
+        let (queued, before) = irql::at(irql::DISPATCH_LEVEL, || {
+            let queued = dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+            let before = RAN.load(Ordering::Acquire);
+            (queued, before)
+        });
         dpc::KeFlushQueuedDpcs();
         if queued != 1 || before != 0 || RAN.load(Ordering::Acquire) != 1 || (*dpc).Importance != 2
         {

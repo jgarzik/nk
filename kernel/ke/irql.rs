@@ -16,7 +16,10 @@ pub fn current() -> u8 {
 
 /// Raise the IRQL to `new` and return the level it was at. Raising to a
 /// lower level is a bug and stops the system.
-pub fn raise(new: u8) -> u8 {
+///
+/// Restricted to `crate::ke` for scheduler/lock internals that sleep or manage
+/// guard stacks; all other kernel code must use [`raise_to`] or [`at`].
+pub(in crate::ke) fn raise(new: u8) -> u8 {
     let old = current();
     if let Err(v) = nk_ke::check_raise(old, new) {
         violation(v);
@@ -28,7 +31,10 @@ pub fn raise(new: u8) -> u8 {
 
 /// Lower the IRQL to `new`. Lowering to a higher level is a bug and stops
 /// the system.
-pub fn lower(new: u8) {
+///
+/// Restricted to `crate::ke`; all other kernel code lowers IRQL by dropping
+/// [`Raised`] or returning from [`at`].
+pub(in crate::ke) fn lower(new: u8) {
     if let Err(v) = nk_ke::check_lower(current(), new) {
         violation(v);
     }
@@ -221,72 +227,84 @@ pub fn expect_passive(what: &str) {
 }
 
 #[cfg(feature = "selftest")]
-/// Raising and lowering move the level and report where it was; taking
-/// locks moves it too, nests in rank order, and leaves nothing held.
-pub fn self_test() -> Result<(), &'static str> {
-    use super::{Rank, SpinLock};
-    static OUTER: SpinLock<u32> = SpinLock::new(Rank::Pool, 1);
-    static INNER: SpinLock<u32> = SpinLock::new(Rank::Pfn, 2);
-    static CONSOLE_RANKED: SpinLock<u32> = SpinLock::new(Rank::Console, 3);
+pub mod testing {
+    use super::*;
 
-    if current() != PASSIVE_LEVEL {
-        return Err("the tests do not run at PASSIVE_LEVEL");
+    /// Negative-test hook exercising `irql::lower` directly (kept private to
+    /// `crate::ke` outside `selftest`).
+    pub fn lower_for_neg_test(level: u8) {
+        lower(level);
     }
-    let old = raise(DISPATCH_LEVEL);
-    if (old, current()) != (PASSIVE_LEVEL, DISPATCH_LEVEL) {
-        return Err("raise did not report the old level and set the new one");
-    }
-    let old = raise(HIGH_LEVEL);
-    if (old, current()) != (DISPATCH_LEVEL, HIGH_LEVEL) {
-        return Err("raise from DISPATCH_LEVEL to HIGH_LEVEL went wrong");
-    }
-    lower(DISPATCH_LEVEL);
-    lower(PASSIVE_LEVEL);
-    if current() != PASSIVE_LEVEL {
-        return Err("lower did not return to PASSIVE_LEVEL");
-    }
-    {
-        let outer = OUTER.lock();
-        if current() != DISPATCH_LEVEL {
-            return Err("holding a lock did not raise the IRQL to DISPATCH_LEVEL");
+
+    /// Raising and lowering move the level and report where it was; taking
+    /// locks moves it too, nests in rank order, and leaves nothing held.
+    pub fn self_test() -> Result<(), &'static str> {
+        use crate::ke::{Rank, SpinLock};
+        static OUTER: SpinLock<u32> = SpinLock::new(Rank::Pool, 1);
+        static INNER: SpinLock<u32> = SpinLock::new(Rank::Pfn, 2);
+        static CONSOLE_RANKED: SpinLock<u32> = SpinLock::new(Rank::Console, 3);
+
+        if current() != PASSIVE_LEVEL {
+            return Err("the tests do not run at PASSIVE_LEVEL");
         }
-        let inner = INNER.lock();
+        let old = raise(DISPATCH_LEVEL);
+        if (old, current()) != (PASSIVE_LEVEL, DISPATCH_LEVEL) {
+            return Err("raise did not report the old level and set the new one");
+        }
+        let old = raise(HIGH_LEVEL);
+        if (old, current()) != (DISPATCH_LEVEL, HIGH_LEVEL) {
+            return Err("raise from DISPATCH_LEVEL to HIGH_LEVEL went wrong");
+        }
+        lower(DISPATCH_LEVEL);
+        lower(PASSIVE_LEVEL);
+        if current() != PASSIVE_LEVEL {
+            return Err("lower did not return to PASSIVE_LEVEL");
+        }
         {
-            let console = CONSOLE_RANKED.lock();
-            if current() != HIGH_LEVEL {
-                return Err("a console-rank lock did not raise the IRQL to HIGH_LEVEL");
+            let outer = OUTER.lock();
+            if current() != DISPATCH_LEVEL {
+                return Err("holding a lock did not raise the IRQL to DISPATCH_LEVEL");
             }
-            if *outer + *inner + *console != 6 {
-                return Err("locked values are wrong");
+            let inner = INNER.lock();
+            {
+                let console = CONSOLE_RANKED.lock();
+                if current() != HIGH_LEVEL {
+                    return Err("a console-rank lock did not raise the IRQL to HIGH_LEVEL");
+                }
+                if *outer + *inner + *console != 6 {
+                    return Err("locked values are wrong");
+                }
+            }
+            if current() != DISPATCH_LEVEL {
+                return Err("releasing the innermost lock did not restore DISPATCH_LEVEL");
             }
         }
-        if current() != DISPATCH_LEVEL {
-            return Err("releasing the innermost lock did not restore DISPATCH_LEVEL");
+        let depth = {
+            let irq = arch::InterruptsOff::new();
+            crate::ke::percpu::PerCpu::held_depth(&irq)
+        };
+        if depth != 0 || current() != PASSIVE_LEVEL {
+            return Err("locks or a raised IRQL were left behind");
         }
-    }
-    let depth = {
-        let irq = arch::InterruptsOff::new();
-        super::percpu::PerCpu::held_depth(&irq)
-    };
-    if depth != 0 || current() != PASSIVE_LEVEL {
-        return Err("locks or a raised IRQL were left behind");
-    }
-    // Verify LIFO `Raised` guards across `APC_LEVEL`, `DISPATCH_LEVEL`, and `HIGH_LEVEL`.
-    {
-        let _apc = raise_to(nk_ntabi::pcr::APC_LEVEL);
-        if current() != nk_ntabi::pcr::APC_LEVEL {
-            return Err("raise_to(APC_LEVEL) did not raise IRQL");
+        // Verify LIFO `Raised` guards across `APC_LEVEL`, `DISPATCH_LEVEL`, and `HIGH_LEVEL`.
+        {
+            let _apc = raise_to(nk_ntabi::pcr::APC_LEVEL);
+            if current() != nk_ntabi::pcr::APC_LEVEL {
+                return Err("raise_to(APC_LEVEL) did not raise IRQL");
+            }
+            at(DISPATCH_LEVEL, || {
+                let _hi = raise_to(HIGH_LEVEL);
+                debug_assert_eq!(current(), HIGH_LEVEL);
+            });
+            if current() != nk_ntabi::pcr::APC_LEVEL {
+                return Err(
+                    "nested at(DISPATCH_LEVEL)/raise_to(HIGH_LEVEL) did not restore APC_LEVEL",
+                );
+            }
         }
-        at(DISPATCH_LEVEL, || {
-            let _hi = raise_to(HIGH_LEVEL);
-            debug_assert_eq!(current(), HIGH_LEVEL);
-        });
-        if current() != nk_ntabi::pcr::APC_LEVEL {
-            return Err("nested at(DISPATCH_LEVEL)/raise_to(HIGH_LEVEL) did not restore APC_LEVEL");
+        if current() != PASSIVE_LEVEL || cpu_stack_depth() != 0 {
+            return Err("Raised guards did not restore PASSIVE_LEVEL and empty IRQL stack");
         }
+        Ok(())
     }
-    if current() != PASSIVE_LEVEL || cpu_stack_depth() != 0 {
-        return Err("Raised guards did not restore PASSIVE_LEVEL and empty IRQL stack");
-    }
-    Ok(())
 }

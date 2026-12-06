@@ -1599,7 +1599,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: raise to DISPATCH_LEVEL briefly and invoke twice on the same
     // pre-allocated 1-segment pool (wait = 0).
     let (st_ex2, st_ex3) = unsafe {
-        let old = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        let old = crate::ke::kspin::KfRaiseIrql(crate::ke::irql::DISPATCH_LEVEL);
         let s2 = expand::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
@@ -1614,7 +1614,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             0,
             callout_ctx,
         );
-        crate::ke::irql::lower(old);
+        crate::ke::kspin::KeLowerIrql(old);
         (s2, s3)
     };
     // SAFETY: free callout stack pool.

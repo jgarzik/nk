@@ -185,9 +185,9 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
             }
         };
         let (apc, kernel, mut normal, mut context, mut arg1, mut arg2) = popped?;
-        let old_irql = irql::raise(APC_LEVEL);
+        let _apc_irql = irql::raise_to(APC_LEVEL);
         // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
-        // `APC_LEVEL` through SEH.
+        // `APC_LEVEL` through SEH (`Guard::Base` covers `_apc_irql`).
         let _ = unsafe {
             kernel.call(
                 (
@@ -200,7 +200,7 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
                 &Guard::Base(Unhandled::KernelMode),
             )
         };
-        irql::lower(old_irql);
+        drop(_apc_irql);
         if let Some(normal_addr) = normal.addr() {
             return Some((
                 normal_addr as u64,

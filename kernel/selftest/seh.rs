@@ -249,10 +249,10 @@ fn in_interrupt(_: u32) {
 /// it called.
 #[inline(never)]
 fn take_interrupt() -> Result<&'static Trace, &'static str> {
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    arch::self_interrupt(arch::TEST_LOW.0);
-    let trace = collect();
-    irql::lower(old);
+    let trace = irql::at(irql::DISPATCH_LEVEL, || {
+        arch::self_interrupt(arch::TEST_LOW.0);
+        collect()
+    });
     black_box(trace)
 }
 

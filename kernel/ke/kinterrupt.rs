@@ -104,20 +104,20 @@ impl Chain {
     /// Change the chain, with no processor walking it: at `HIGH_LEVEL`,
     /// so the vector's interrupt cannot arrive here and wait for itself.
     fn changing<R>(&self, change: impl FnOnce(&AtomicPtr<KINTERRUPT>) -> R) -> R {
-        let old = irql::raise(irql::HIGH_LEVEL);
-        while self.gate.fetch_or(CHANGING, Ordering::Acquire) & CHANGING != 0 {
-            // Another processor is changing it: wait for the bit to clear.
-            while self.gate.load(Ordering::Relaxed) & CHANGING != 0 {
+        irql::at(irql::HIGH_LEVEL, || {
+            while self.gate.fetch_or(CHANGING, Ordering::Acquire) & CHANGING != 0 {
+                // Another processor is changing it: wait for the bit to clear.
+                while self.gate.load(Ordering::Relaxed) & CHANGING != 0 {
+                    core::hint::spin_loop();
+                }
+            }
+            while self.gate.load(Ordering::Acquire) != CHANGING {
                 core::hint::spin_loop();
             }
-        }
-        while self.gate.load(Ordering::Acquire) != CHANGING {
-            core::hint::spin_loop();
-        }
-        let result = change(&self.first);
-        self.gate.store(0, Ordering::Release);
-        irql::lower(old);
-        result
+            let result = change(&self.first);
+            self.gate.store(0, Ordering::Release);
+            result
+        })
     }
 }
 

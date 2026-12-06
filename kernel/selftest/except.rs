@@ -335,12 +335,6 @@ unsafe fn undo_region(_: *mut c_void) {
 }
 
 /// # Safety
-/// `old` is the IRQL `through_kernel` raised from.
-unsafe fn undo_irql(old: *mut c_void) {
-    note(UNDO | IRQL as u32);
-    irql::lower(old.addr() as u8);
-}
-
 /// # Safety
 /// `through_kernel` holds a reference.
 unsafe fn undo_reference(_: *mut c_void) {
@@ -381,13 +375,29 @@ extern "C" fn through_kernel(kind: usize) {
             mutex::leave_critical_region();
         }
         IRQL => {
-            let old = irql::raise(irql::DISPATCH_LEVEL);
-            let guard = Guard::Undo {
-                undo: undo_irql,
-                context: core::ptr::without_provenance_mut(usize::from(old)),
-            };
-            call(&guard, callee, CODE as usize);
-            irql::lower(old);
+            let raised = irql::raise_to(irql::DISPATCH_LEVEL);
+            struct NoteRaised {
+                raised: Option<irql::Raised>,
+                armed: bool,
+            }
+            impl Drop for NoteRaised {
+                fn drop(&mut self) {
+                    if self.armed {
+                        note(UNDO | IRQL as u32);
+                    }
+                    drop(self.raised.take());
+                }
+            }
+            seh::drop_on_unwind(
+                NoteRaised {
+                    raised: Some(raised),
+                    armed: true,
+                },
+                |g| {
+                    call(&Guard::Nothing, callee, CODE as usize);
+                    g.armed = false;
+                },
+            );
         }
         REFERENCE => {
             REFERENCES.fetch_add(1, Ordering::Relaxed);
@@ -423,7 +433,7 @@ fn restored() -> Result<(), &'static str> {
     }
     if irql::current() != irql::PASSIVE_LEVEL {
         // Not left raised for the tests after this one.
-        irql::lower(irql::PASSIVE_LEVEL);
+        crate::ke::kspin::KeLowerIrql(irql::PASSIVE_LEVEL);
         return Err("the IRQL the kernel frame raised was not put back");
     }
     if REFERENCES.swap(0, Ordering::Relaxed) != 0 {
@@ -484,7 +494,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
                 crate::ke::percpu::PerCpu::spin_guard_leave_masked(&irq);
             }
         }
-        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let old = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         {
             let irq = crate::arch::InterruptsOff::new();
             crate::ke::percpu::PerCpu::spin_guard_enter_masked(&irq);
@@ -499,7 +509,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             seh::drop_on_unwind(inner, |_| {});
             crate::ke::percpu::PerCpu::spin_guard_covered()
         });
-        irql::lower(old);
+        crate::ke::kspin::KeLowerIrql(old);
         if covered_after > 1 {
             return Err(
                 "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
@@ -814,12 +824,12 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let after_export_open = !has_smap_or_pan() || user_access_enabled();
 
         let saved_raise = crate::arch::smap_enter();
-        let prev_irql = irql::raise(irql::DISPATCH_LEVEL);
+        let prev_irql = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         crate::arch::smap_exit(saved_raise);
         let at_dispatch_armed = !user_access_enabled();
 
         let saved_lower = crate::arch::smap_enter();
-        irql::lower(prev_irql);
+        crate::ke::kspin::KeLowerIrql(prev_irql);
         crate::arch::smap_exit(saved_lower);
         let after_lower_open = !has_smap_or_pan() || user_access_enabled();
 
@@ -897,17 +907,18 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         // Driver callbacks entered at `DISPATCH_LEVEL` (StartIo, completion,
         // DPC) must also disarm SMAP/PAN so resident locked user VAs work as on
         // Windows, re-arming SMAP/PAN when returning to NK.
-        let old_irql = irql::raise(irql::DISPATCH_LEVEL);
-        // SAFETY: `driver_dispatch_cb` reads resident `VA` at `DISPATCH_LEVEL`.
-        let dispatch_ok = unsafe {
-            crate::ke::seh::call(
-                driver_dispatch_cb as *const () as usize,
-                [VA as usize, 0, 0, 0],
-                &crate::ke::seh::Guard::Nothing,
-            )
-        };
-        let after_dispatch_uaccess = user_access_enabled();
-        irql::lower(old_irql);
+        let raised = irql::raise_to(irql::DISPATCH_LEVEL);
+        let (dispatch_ok, after_dispatch_uaccess) = seh::drop_on_unwind(raised, |_| {
+            // SAFETY: `driver_dispatch_cb` reads resident `VA` at `DISPATCH_LEVEL`.
+            let ok = unsafe {
+                crate::ke::seh::call(
+                    driver_dispatch_cb as *const () as usize,
+                    [VA as usize, 0, 0, 0],
+                    &crate::ke::seh::Guard::Nothing,
+                )
+            };
+            (ok, user_access_enabled())
+        });
         if dispatch_ok != 1 || after_dispatch_uaccess {
             return Err("driver callback at DISPATCH_LEVEL failed SMAP/PAN check");
         }
@@ -1412,10 +1423,10 @@ pub static FAULT_AT_DISPATCH: Group = Group {
 fn fault_at_dispatch(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.seh-fault-at-dispatch");
     arm([ACCEPT, ACCEPT]);
-    let old = irql::raise(irql::DISPATCH_LEVEL);
+    let _dispatch = irql::raise_to(irql::DISPATCH_LEVEL);
     // SAFETY: the read is meant to fault.
     let code = unsafe { nk_seh_try(nk_seh_read, UNMAPPED, 7) };
-    irql::lower(old);
+    drop(_dispatch);
     r.fail(
         "neg.seh-fault-at-dispatch",
         format_args!("a fault at DISPATCH_LEVEL was survived: the __try returned {code:#x}"),

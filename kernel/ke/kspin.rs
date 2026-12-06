@@ -87,6 +87,28 @@ pub extern "C" fn KeGetCurrentIrql() -> KIRQL {
     irql::current()
 }
 
+/// Acquire a kernel-owned `KSPIN_LOCK` (such as the global IRP cancel lock),
+/// raising IRQL to at least `DISPATCH_LEVEL` and returning the prior IRQL.
+pub fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
+    let old = irql::current();
+    if old < irql::DISPATCH_LEVEL {
+        let _ = irql::raise(irql::DISPATCH_LEVEL);
+    }
+    while lock.swap(1, Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    old
+}
+
+/// Release a kernel-owned `KSPIN_LOCK` acquired via [`acquire_global`] and
+/// restore `new_irql`, reporting via `kd::verify` if it was not held.
+pub fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
+    if lock.swap(0, Ordering::Release) == 0 {
+        crate::kd::verify(format_args!("{name} released while not held"));
+    }
+    irql::lower(new_irql);
+}
+
 /// [`KeInitializeSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializespinlock).
 ///
 /// # Safety

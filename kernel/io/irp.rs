@@ -8,7 +8,7 @@ use crate::mm::pool;
 use crate::{kd, ke};
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
@@ -2159,7 +2159,7 @@ pub extern "C" fn PoStartNextPowerIrp(_irp: *mut IRP) {}
 /// kind of lock (taken here, released there), so it is not one of NK's
 /// ranked locks.
 // ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
-static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
+static CANCEL_LOCK: nk_ntabi::ke::KSPIN_LOCK = nk_ntabi::ke::KSPIN_LOCK::new(0);
 
 /// [`IoAcquireCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioacquirecancelspinlock):
 /// take the cancel lock, raising the IRQL to `DISPATCH_LEVEL`; the level
@@ -2168,16 +2168,7 @@ static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
 /// # Safety
 /// `irql` points to room for a `KIRQL`.
 pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
-    let old = ke::irql::current();
-    if old < ke::irql::DISPATCH_LEVEL {
-        let _ = ke::irql::raise(ke::irql::DISPATCH_LEVEL);
-    }
-    while CANCEL_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    let old = ke::kspin::acquire_global(&CANCEL_LOCK);
     // SAFETY: per the contract.
     unsafe { irql.write(old) };
 }
@@ -2185,10 +2176,7 @@ pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
 /// [`IoReleaseCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreleasecancelspinlock):
 /// release the cancel lock and set the IRQL to `irql`.
 pub extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
-    if !CANCEL_LOCK.swap(false, Ordering::Release) {
-        kd::verify(format_args!("the cancel spin lock released while not held"));
-    }
-    ke::irql::lower(irql);
+    ke::kspin::release_global(&CANCEL_LOCK, irql, "the cancel spin lock");
 }
 
 /// Scoped RAII guard and witness for the global IRP cancel spin lock

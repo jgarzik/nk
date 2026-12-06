@@ -236,15 +236,6 @@ fn start_worker() {
     unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
 }
 
-/// Give the IRQL a callback was raised for back, if the callback is
-/// unwound.
-///
-/// # Safety
-/// `context` is the level to return to.
-unsafe fn lower(context: *mut c_void) {
-    irql::lower(context.addr() as u8);
-}
-
 /// Tell the driver what is owed about component `index`, one thing
 /// after another, until nothing is: the active-condition callback at
 /// the IRQL of this thread, the idle-condition callback at
@@ -303,16 +294,12 @@ unsafe fn drive(fx_ptr: FxPtr, index: u32, mut step: Option<(Tell, usize, PO_FX_
             Tell::Idle => {
                 let routine = callbacks.ComponentIdleConditionCallback;
                 if !routine.is_null() {
-                    let old = irql::raise(irql::DISPATCH_LEVEL);
-                    let guard = Guard::Undo {
-                        undo: lower,
-                        context: core::ptr::without_provenance_mut(usize::from(old)),
-                    };
-                    // SAFETY: the routine the driver registered. If it
-                    // is unwound the IRQL is given back and the
-                    // component stays in its transition.
-                    unsafe { seh::call(routine.addr(), arguments, &guard) };
-                    irql::lower(old);
+                    let raised = irql::raise_to(irql::DISPATCH_LEVEL);
+                    seh::drop_on_unwind(raised, |_| {
+                        // SAFETY: the routine the driver registered. If it
+                        // unwinds, `drop_on_unwind` drops `raised` and restores IRQL.
+                        unsafe { seh::call(routine.addr(), arguments, &Guard::Nothing) };
+                    });
                 }
                 // SAFETY: `fx_ptr` is pinned by the caller's `serving` count.
                 unsafe {

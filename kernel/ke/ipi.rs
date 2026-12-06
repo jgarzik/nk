@@ -65,9 +65,7 @@ pub fn call(processors: u64, routine: Routine, argument: usize) {
         arch::ipi_send(number);
     }
     if processors & 1 << me != 0 {
-        let old = irql::raise(arch::IPI.1);
-        routine(argument);
-        irql::lower(old);
+        irql::at(arch::IPI.1, || routine(argument));
     }
     if others == 0 {
         return;

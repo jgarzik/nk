@@ -920,7 +920,7 @@ mod embedded_tests {
         /// # Safety
         /// Called as a work routine.
         unsafe extern "C" fn raise(_: *mut c_void) {
-            let _ = irql::raise(irql::DISPATCH_LEVEL);
+            let _ = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         }
         // SAFETY: static storage for an item that is on no queue.
         unsafe {

@@ -207,7 +207,7 @@ pub static IRQL_LOWER: Group = Group {
 
 fn irql_lower(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.irql-lower");
-    irql::lower(irql::DISPATCH_LEVEL);
+    irql::testing::lower_for_neg_test(irql::DISPATCH_LEVEL);
     r.fail(
         "neg.irql-lower",
         format_args!("the IRQL was lowered upward"),

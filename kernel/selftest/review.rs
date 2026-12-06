@@ -345,21 +345,21 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
     if !alone {
         thread::create(waker, 0, thread::NORMAL_PRIORITY, 1 << other).map_err(|_| "no thread")?;
     }
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    if alone {
-        // SAFETY: as in `sleeper`.
-        unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
-    } else {
-        GO.store(true, Ordering::Release);
-        while !SET.load(Ordering::Acquire) {
-            core::hint::spin_loop();
+    let early = irql::at(irql::DISPATCH_LEVEL, || {
+        if alone {
+            // SAFETY: as in `sleeper`.
+            unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
+        } else {
+            GO.store(true, Ordering::Release);
+            while !SET.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // Long enough for the other processor's notice to arrive, well
+            // short of a clock tick.
+            time::stall(300);
         }
-        // Long enough for the other processor's notice to arrive, well
-        // short of a clock tick.
-        time::stall(300);
-    }
-    let early = WOKEN.load(Ordering::Acquire);
-    irql::lower(old);
+        WOKEN.load(Ordering::Acquire)
+    });
     let ran = WOKEN.load(Ordering::Acquire);
     while thread::count() != threads {
         thread::yield_now();
@@ -3201,10 +3201,10 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     };
     // SAFETY: local `KEVENT`.
     unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.ev, 0, 0) };
-    let old = irql::raise(irql::DISPATCH_LEVEL);
+    let old = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: valid DPC callback and pinned context.
     unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
-    irql::lower(old);
+    crate::ke::kspin::KeLowerIrql(old);
     if ctx.bad_irql.load(Ordering::Acquire) {
         return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
     }
@@ -4057,14 +4057,14 @@ fn io_audit() -> Result<(), &'static str> {
         _dev: *mut DEVICE_OBJECT,
         req: *mut nk_ntabi::io::IRP,
     ) -> nk_ntabi::status::NTSTATUS {
-        let old_irql = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        let old_irql = crate::ke::kspin::KfRaiseIrql(crate::ke::irql::DISPATCH_LEVEL);
         // SAFETY: `req` is live and owned by this dispatch routine.
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0x42;
             irp::IofCompleteRequest(req, 0);
         }
-        crate::ke::irql::lower(old_irql);
+        crate::ke::kspin::KeLowerIrql(old_irql);
         STATUS_SUCCESS
     }
     // SAFETY: `drv` and `dev` are still live here.
