@@ -173,7 +173,11 @@ pub unsafe extern "C" fn IoCreateDevice(
             DO_DEVICE_INITIALIZING | if exclusive != 0 { DO_EXCLUSIVE } else { 0 },
             core::sync::atomic::Ordering::Relaxed,
         );
-        ke::wait::KeInitializeEvent(&raw mut (*device).DeviceLock, 1, 1);
+        ke::wait::init_event_raw(
+            &raw mut (*device).DeviceLock,
+            crate::ke::EventKind::Synchronization,
+            true,
+        );
         let queue = &raw mut (*device).DeviceQueue;
         (*queue).Type = DEVICE_QUEUE_OBJECT;
         (*queue).Size = size_of::<KDEVICE_QUEUE>() as i16;

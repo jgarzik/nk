@@ -13,7 +13,6 @@
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock};
 use crate::kd;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ke::bugcheck::{self as rules, Walk};
@@ -58,11 +57,7 @@ pub extern "C" fn KeBugCheck(code: u32) -> ! {
 
 /// The head of the list of registered records. Its links are null until
 /// the first record is registered.
-struct Head(UnsafeCell<LIST_ENTRY>);
-
-// SAFETY: the list is touched only under its lock, or by the one
-// processor left running when the system stops.
-unsafe impl Send for Head {}
+struct Head(crate::ob::object::Opaque<LIST_ENTRY>);
 
 /// The registered records, linked through their `Entry`. Held at
 /// `HIGH_LEVEL`: a record is registered and taken back at any IRQL.
@@ -74,11 +69,11 @@ struct Lists {
 static RECORDS: SpinLock<Lists> = SpinLock::new(
     Rank::BugCheckCallbacks,
     Lists {
-        reason: Head(UnsafeCell::new(LIST_ENTRY {
+        reason: Head(crate::ob::object::Opaque::new(LIST_ENTRY {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         })),
-        plain: Head(UnsafeCell::new(LIST_ENTRY {
+        plain: Head(crate::ob::object::Opaque::new(LIST_ENTRY {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         })),
@@ -90,7 +85,7 @@ static RECORDS: SpinLock<Lists> = SpinLock::new(
 /// # Safety
 /// The caller holds the list's lock, or is stopping the system.
 unsafe fn head(head: &Head) -> *mut LIST_ENTRY {
-    let head = head.0.get();
+    let head = head.0.as_ptr();
     // SAFETY: per the contract, nothing else touches the head.
     unsafe {
         if (*head).Flink.is_null() {

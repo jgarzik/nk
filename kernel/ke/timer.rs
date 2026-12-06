@@ -308,7 +308,7 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
                     let timer_lock = lock(expired);
                     if finish_in_flight_expiry(misc_flags(expired)) {
                         timer_lock.set_signal_state(1);
-                        let woken = object::satisfy(&raw mut (*expired).Header);
+                        let woken = timer_lock.satisfy();
                         fire(timer_dpc);
                         woken
                     } else {
@@ -455,7 +455,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
         } else {
             // Already due: it fires here and now.
             timer_lock.set_signal_state(1);
-            let woken = object::satisfy(&raw mut (*timer).Header);
+            let woken = timer_lock.satisfy();
             if period > 0 {
                 let next = now + period as u64 * 10_000;
                 insert(table, &mut table.buckets.lock(), timer, next);

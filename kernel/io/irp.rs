@@ -8,7 +8,7 @@ use crate::mm::pool;
 use crate::{kd, ke};
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
@@ -440,7 +440,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
             return;
         }
         crate::ob::object::reference(thread.cast());
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             list_insert_tail(head, &raw mut (*irp).ThreadListEntry);
         });
     }
@@ -577,7 +577,7 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
             .tracked_thread
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !thread.is_null() {
-            ke::thread::with_irp_list(thread, |_| {
+            (&*thread).with_irp_list(|_| {
                 list_remove(&raw mut (*irp).ThreadListEntry);
             });
         }
@@ -816,7 +816,7 @@ pub unsafe fn cancel_synchronous_irps(
     let mut batch = CancelBatch::new();
     // SAFETY: `thread` is live; `with_irp_list` guards its `irp_list`.
     unsafe {
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             let mut at = (*head).Flink;
             while !at.is_null() && at != head {
                 let irp = irp_from_thread_link(at);
@@ -1393,7 +1393,7 @@ pub unsafe fn cancel_thread_irps(thread: *mut ke::thread::Thread) {
     let mut batch = CancelBatch::new();
     // SAFETY: `thread` is live; `with_irp_list` guards its intrusive `irp_list`.
     unsafe {
-        ke::thread::with_irp_list(thread, |head| {
+        (&*thread).with_irp_list(|head| {
             let mut at = (*head).Flink;
             while !at.is_null() && at != head {
                 let irp = irp_from_thread_link(at);
@@ -1701,7 +1701,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         } else if !sync_error_async
             && apc_routine != 0
             && !irp_thread.is_null()
-            && !ke::thread::is_terminating(irp_thread.cast())
+            && !(&*irp_thread.cast::<ke::thread::Thread>()).is_terminating()
         {
             if !req_is_user {
                 let _ = ke::apc::queue_kernel_apc_to_thread(
@@ -1723,7 +1723,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             }
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
-            ke::wait::KeSetEvent(file_event, boost, 0);
+            ke::wait::set_event_raw(file_event, boost);
         }
         if !sync_error_async
             && !event.is_null()
@@ -1731,7 +1731,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         {
             // Last: from here a requestor that keeps its IRP may free
             // it, and one that does not may let go of the event.
-            ke::wait::KeSetEvent(event, boost, 0);
+            ke::wait::set_event_raw(event, boost);
         }
         if !tracked_thread_ref.is_null() {
             crate::ob::object::dereference(tracked_thread_ref);
@@ -1768,7 +1768,7 @@ unsafe fn complete_paging(irp: *mut IRP) -> bool {
         let event = (*irp).UserEvent;
         (*irp).MdlAddress = core::ptr::null_mut();
         free(irp);
-        ke::wait::KeSetEvent(event, 0, 0);
+        ke::wait::set_event_raw(event, 0);
     }
     true
 }
@@ -2159,7 +2159,7 @@ pub extern "C" fn PoStartNextPowerIrp(_irp: *mut IRP) {}
 /// kind of lock (taken here, released there), so it is not one of NK's
 /// ranked locks.
 // ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
-static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
+static CANCEL_LOCK: nk_ntabi::ke::KSPIN_LOCK = nk_ntabi::ke::KSPIN_LOCK::new(0);
 
 /// [`IoAcquireCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioacquirecancelspinlock):
 /// take the cancel lock, raising the IRQL to `DISPATCH_LEVEL`; the level
@@ -2168,16 +2168,7 @@ static CANCEL_LOCK: AtomicBool = AtomicBool::new(false);
 /// # Safety
 /// `irql` points to room for a `KIRQL`.
 pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
-    let old = ke::irql::current();
-    if old < ke::irql::DISPATCH_LEVEL {
-        let _ = ke::irql::raise(ke::irql::DISPATCH_LEVEL);
-    }
-    while CANCEL_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    let old = ke::kspin::acquire_global(&CANCEL_LOCK);
     // SAFETY: per the contract.
     unsafe { irql.write(old) };
 }
@@ -2185,10 +2176,7 @@ pub unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
 /// [`IoReleaseCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreleasecancelspinlock):
 /// release the cancel lock and set the IRQL to `irql`.
 pub extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
-    if !CANCEL_LOCK.swap(false, Ordering::Release) {
-        kd::verify(format_args!("the cancel spin lock released while not held"));
-    }
-    ke::irql::lower(irql);
+    ke::kspin::release_global(&CANCEL_LOCK, irql, "the cancel spin lock");
 }
 
 /// Scoped RAII guard and witness for the global IRP cancel spin lock

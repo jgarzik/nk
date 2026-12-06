@@ -261,7 +261,7 @@ impl IoCompletion {
         drop(q);
         // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
         if let Some(wf) = wf_ref {
             crate::ex::tp::on_iocp_packet(wf);
         }
@@ -307,10 +307,10 @@ impl IoCompletion {
         if became_empty {
             // Clear `ready` only if still empty to avoid lost wakeups.
             // SAFETY: `self.ready` is a live `KEVENT`.
-            unsafe { wait::KeClearEvent(self.ready.as_ptr()) };
+            unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
             if !self.queue.lock().packets.is_empty() {
                 // SAFETY: `self.ready` is a live `KEVENT`.
-                unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+                unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
             }
         }
         seh::drop_on_unwind(minis.into_iter(), |iter| {

@@ -322,7 +322,7 @@ fn waker(_: usize) {
         thread::yield_now();
     }
     // SAFETY: as in `sleeper`.
-    unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
     SET.store(true, Ordering::Release);
 }
 
@@ -338,28 +338,28 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
     WOKEN.store(false, Ordering::Release);
     SET.store(false, Ordering::Release);
     // SAFETY: static storage, used by this test's threads only.
-    unsafe { wait::KeInitializeEvent(EVENT.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(EVENT.ptr(), crate::ke::EventKind::Synchronization, false) };
     // Above this thread: it runs at once, as far as its wait.
     thread::create(sleeper, 0, thread::NORMAL_PRIORITY + 4, 1 << me).map_err(|_| "no thread")?;
     let alone = other == me;
     if !alone {
         thread::create(waker, 0, thread::NORMAL_PRIORITY, 1 << other).map_err(|_| "no thread")?;
     }
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    if alone {
-        // SAFETY: as in `sleeper`.
-        unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
-    } else {
-        GO.store(true, Ordering::Release);
-        while !SET.load(Ordering::Acquire) {
-            core::hint::spin_loop();
+    let early = irql::at(irql::DISPATCH_LEVEL, || {
+        if alone {
+            // SAFETY: as in `sleeper`.
+            unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
+        } else {
+            GO.store(true, Ordering::Release);
+            while !SET.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            // Long enough for the other processor's notice to arrive, well
+            // short of a clock tick.
+            time::stall(300);
         }
-        // Long enough for the other processor's notice to arrive, well
-        // short of a clock tick.
-        time::stall(300);
-    }
-    let early = WOKEN.load(Ordering::Acquire);
-    irql::lower(old);
+        WOKEN.load(Ordering::Acquire)
+    });
     let ran = WOKEN.load(Ordering::Acquire);
     while thread::count() != threads {
         thread::yield_now();
@@ -1495,7 +1495,11 @@ fn cancel_file_open() -> Result<(), &'static str> {
 
         let mut fo = core::mem::zeroed::<FILE_OBJECT>();
         fo.DeviceObject = lower;
-        crate::ke::wait::KeInitializeEvent(&raw mut fo.Event, 0, 0);
+        crate::ke::wait::init_event_raw(
+            &raw mut fo.Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
 
         IoCancelFileOpen(lower, &raw mut fo);
 
@@ -2149,7 +2153,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     let ev =
         crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>()).ok_or("create event failed")?;
     // SAFETY: `ev` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::KeInitializeEvent(ev.cast(), 0, 1) };
+    unsafe { wait::init_event_raw(ev.cast(), crate::ke::EventKind::Notification, true) };
     // SAFETY: `ev` is a live `KEVENT` object.
     let h = unsafe { handle::open(ev, 0x001F_0003) }.map_err(|_| {
         // SAFETY: release creator reference on error.
@@ -2182,7 +2186,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     let ev2 = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>())
         .ok_or("create event2 failed")?;
     // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::KeInitializeEvent(ev2.cast(), 0, 1) };
+    unsafe { wait::init_event_raw(ev2.cast(), crate::ke::EventKind::Notification, true) };
     // SAFETY: `ev2` is a live `KEVENT` object.
     let kh = unsafe {
         handle::open_with(
@@ -3039,10 +3043,12 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 Some(&raw const crate::ob::object::EVENT_TYPE),
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
-                disc_signaled_before = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
+                disc_signaled_before =
+                    unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
                 let _ = handle::close(connect_h);
                 // SAFETY: `ev_obj` is still held live.
-                disc_signaled_after = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
+                disc_signaled_after =
+                    unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
             } else {
                 let _ = handle::close(connect_h);
             }
@@ -3190,7 +3196,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         // under `Rank::Ipi (200)` or at `IPI_LEVEL (14)`.
         // SAFETY: `c.ev` is an initialized `KEVENT`.
         unsafe {
-            crate::ke::wait::KeSetEvent((&raw const c.ev).cast_mut(), 0, 0);
+            crate::ke::wait::set_event_raw((&raw const c.ev).cast_mut(), 0);
             KeSignalCallDpcDone(arg1);
         }
     }
@@ -3200,11 +3206,13 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         ev: unsafe { core::mem::zeroed() },
     };
     // SAFETY: local `KEVENT`.
-    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.ev, 0, 0) };
-    let old = irql::raise(irql::DISPATCH_LEVEL);
+    unsafe {
+        crate::ke::wait::init_event_raw(&raw mut ctx.ev, crate::ke::EventKind::Notification, false)
+    };
+    let old = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: valid DPC callback and pinned context.
     unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
-    irql::lower(old);
+    crate::ke::kspin::KeLowerIrql(old);
     if ctx.bad_irql.load(Ordering::Acquire) {
         return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
     }
@@ -3770,7 +3778,13 @@ fn ob_audit() -> Result<(), &'static str> {
     let null_sd_evt = object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
         .ok_or("failed to create null-SD event")?;
     // SAFETY: fresh event body.
-    unsafe { crate::ke::wait::KeInitializeEvent(null_sd_evt.cast(), 0, 0) };
+    unsafe {
+        crate::ke::wait::init_event_raw(
+            null_sd_evt.cast(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     // SAFETY: `null_sd_evt` is a live event object.
     let h_ro = unsafe {
         handle::open_with(
@@ -3948,7 +3962,11 @@ fn io_audit() -> Result<(), &'static str> {
     unsafe {
         crate::io::device::reference(dev);
         (*fo.cast::<FILE_OBJECT>()).DeviceObject = dev;
-        crate::ke::wait::KeInitializeEvent(&raw mut (*fo.cast::<FILE_OBJECT>()).Event, 0, 0);
+        crate::ke::wait::init_event_raw(
+            &raw mut (*fo.cast::<FILE_OBJECT>()).Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
     }
     let h_sync_only =
         // SAFETY: `fo` is a live `FILE_OBJECT`.
@@ -4057,14 +4075,14 @@ fn io_audit() -> Result<(), &'static str> {
         _dev: *mut DEVICE_OBJECT,
         req: *mut nk_ntabi::io::IRP,
     ) -> nk_ntabi::status::NTSTATUS {
-        let old_irql = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        let old_irql = crate::ke::kspin::KfRaiseIrql(crate::ke::irql::DISPATCH_LEVEL);
         // SAFETY: `req` is live and owned by this dispatch routine.
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0x42;
             irp::IofCompleteRequest(req, 0);
         }
-        crate::ke::irql::lower(old_irql);
+        crate::ke::kspin::KeLowerIrql(old_irql);
         STATUS_SUCCESS
     }
     // SAFETY: `drv` and `dev` are still live here.
@@ -4079,7 +4097,11 @@ fn io_audit() -> Result<(), &'static str> {
     };
     // SAFETY: local stack event and IOSB remain live across synchronous `IoCallDriver`.
     let (sync_st, ev_state_in_guard) = unsafe {
-        crate::ke::wait::KeInitializeEvent(sync_ev.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            sync_ev.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         crate::ke::apc::KeEnterGuardedRegion();
         let req = crate::io::build::IoBuildDeviceIoControlRequest(
             0x0022_0000,
@@ -4096,7 +4118,7 @@ fn io_audit() -> Result<(), &'static str> {
             (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
         } else {
             let st = irp::IofCallDriver(dev, req);
-            let ev_st = crate::ke::wait::KeReadStateEvent(sync_ev.as_mut_ptr());
+            let ev_st = crate::ke::wait::read_state_event_raw(sync_ev.as_mut_ptr());
             (st, ev_st)
         };
         crate::ke::apc::KeLeaveGuardedRegion();
@@ -4267,9 +4289,7 @@ fn ps_audit() -> Result<(), &'static str> {
     fn noop(_arg: usize) {}
     let unstarted = thread::create_unstarted(noop, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
         .map_err(|_| "create_unstarted failed in ps.audit")?;
-    // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
-    let tid =
-        unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
+    let tid = unstarted.cid()[1];
     let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
@@ -4278,11 +4298,8 @@ fn ps_audit() -> Result<(), &'static str> {
             &raw mut looked_up,
         )
     };
-    // SAFETY: discard and drop creator's reference.
-    unsafe {
-        thread::discard(unstarted);
-        object::dereference(unstarted.cast());
-    }
+    unstarted.discard();
+    drop(unstarted);
     if lookup_st == STATUS_SUCCESS {
         if !looked_up.is_null() {
             // SAFETY: balance unexpected lookup ref.

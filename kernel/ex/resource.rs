@@ -316,7 +316,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                     }
                 }
                 Acquire::Wait => {
-                    wait::KeInitializeEvent(event, 1, 0);
+                    wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
                     (&raw mut (*waiter).thread).write(me);
                     (&raw mut (*waiter).next).write(core::ptr::null_mut());
                     // Last in the queue: waiters are served in order of
@@ -339,8 +339,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                         && let Some(owner_ref) =
                             crate::ps::cid::try_reference_thread_by_body(owner_id)
                     {
-                        // SAFETY: `owner_ref` keeps the owner `Thread` live.
-                        thread::boost_to_floor(owner_ref.as_ptr(), my_prio);
+                        owner_ref.boost_to_floor(my_prio);
                     }
                     // The releaser that sets the event has made this
                     // thread an owner first.
@@ -399,7 +398,7 @@ unsafe fn wake(mut waiters: *mut Waiter) {
         // link is read first.
         unsafe {
             let next = (*waiters).next;
-            wait::KeSetEvent(&raw mut (*waiters).event, 0, 0);
+            wait::set_event_raw(&raw mut (*waiters).event, 0);
             waiters = next;
         }
     }
@@ -877,7 +876,7 @@ mod embedded_tests {
         // SAFETY: static storage nobody else is using.
         unsafe {
             res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>());
-            wait::KeInitializeEvent(GO.ptr(), 0, 0);
+            wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false);
             ExInitializeResourceLite(res())
         }
     }
@@ -964,7 +963,7 @@ mod embedded_tests {
     /// Let the helpers go and wait for them to end.
     fn finish(threads_before: u32) -> Result<(), &'static str> {
         // SAFETY: the static event.
-        unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(GO.ptr(), 0) };
         stress::ended(threads_before);
         if held() != (false, 0, 0) || waiters() != (0, 0) {
             return Err("the resource was not left free");

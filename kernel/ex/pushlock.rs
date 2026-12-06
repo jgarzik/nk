@@ -854,7 +854,7 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
                 }
                 (&raw mut (*me).lock).write(lock);
                 (&raw mut (*me).access).write(access);
-                wait::KeInitializeEvent(event, 1, 0);
+                wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
                 queue.push(me);
             }
             wait::wait(Some(event.cast()), None);
@@ -897,7 +897,7 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
             // set: its link is read first.
             unsafe {
                 let next = (*woken).next;
-                wait::KeSetEvent(&raw mut (*woken).event, 0, 0);
+                wait::set_event_raw(&raw mut (*woken).event, 0);
                 woken = next;
             }
         }
@@ -1260,7 +1260,7 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags:
 /// (rank 215 > `Rank::Pool` 100).
 struct AddrWaitSlot {
     lock_addr: usize,
-    event: UnsafeCell<KEVENT>,
+    event: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
     next: UnsafeCell<*const AddrWaitSlot>,
 }
 
@@ -1343,21 +1343,11 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Allocate `AddrWaitSlot` on the heap BEFORE calling `KeInitializeEvent`:
-    // `KeInitializeEvent` sets `WaitListHead.{Flink,Blink}` to point at itself,
-    // so moving a `KEVENT` after initialization would leave `WaitListHead`
-    // pointing at stale stack memory.
     let slot = alloc::sync::Arc::new(AddrWaitSlot {
         lock_addr: lock.addr(),
-        // SAFETY: `KEVENT` is POD and initialized in-place below before sharing.
-        event: UnsafeCell::new(unsafe { core::mem::zeroed::<KEVENT>() }),
+        event: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
         next: UnsafeCell::new(core::ptr::null()),
     });
-    // SAFETY: `slot` is at its final heap address inside `Arc` and not yet
-    // published to `ADDR_WAITERS`.
-    unsafe {
-        wait::KeInitializeEvent(slot.event.get(), 0 /* NotificationEvent */, 0)
-    };
     // Snapshot `*compare_address` at caller's IRQL (`<= APC_LEVEL`) before
     // taking any `DISPATCH_LEVEL` spinlock so paged-pool operands never fault
     // under `ADDR_WAITERS`.
@@ -1385,14 +1375,9 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     // SAFETY: checked non-null and valid `address_size` above; IRQL <= APC_LEVEL.
     let actual = unsafe { read_addr_value(address, address_size) };
     let st = if actual == expected {
-        // SAFETY: `slot` stays alive via `Arc` for the entire wait; `timeout`
-        // is null or points to a readable due time per caller contract.
-        unsafe {
-            wait::wait(
-                Some(slot.event.get().cast()),
-                (!timeout.is_null()).then(|| timeout.read_unaligned()),
-            ) as i32
-        }
+        // SAFETY: `timeout` is null or points to a readable due time per caller contract.
+        let due = unsafe { (!timeout.is_null()).then(|| timeout.read_unaligned()) };
+        slot.event.as_ref().wait(due) as i32
     } else {
         STATUS_SUCCESS
     };
@@ -1504,10 +1489,8 @@ pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, f
     let mut cur = taken_head;
     while !cur.is_null() {
         // SAFETY: `cur` is exclusively owned by this chain via its `Arc` ref.
-        let next = unsafe { (*cur).next.get().read() };
-        // SAFETY: `KeSetEvent` runs outside `ADDR_WAITERS`; `cur` stays alive
-        // until `Arc::from_raw` drops it below.
-        unsafe { wait::KeSetEvent((*cur).event.get().cast(), 0, 0) };
+        let (next, ev) = unsafe { ((*cur).next.get().read(), (*cur).event.as_ref()) };
+        ev.set();
         // SAFETY: balances `Arc::into_raw` from `ExBlockOnAddressPushLock`.
         drop(unsafe { alloc::sync::Arc::from_raw(cur) });
         cur = next;
@@ -1584,7 +1567,7 @@ mod embedded_tests {
         // initialised by zeroing it.
         unsafe {
             LOCK.ptr().write(EX_PUSH_LOCK::new(0));
-            wait::KeInitializeEvent(GO.ptr(), 0, 0);
+            wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false);
         }
         ASKED.store(0, Ordering::Release);
         INSIDE.store(0, Ordering::Release);
@@ -1622,7 +1605,7 @@ mod embedded_tests {
     /// Let the helpers go and wait for them to end.
     fn finish(threads_before: u32) -> Result<(), &'static str> {
         // SAFETY: the static event.
-        unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(GO.ptr(), 0) };
         stress::ended(threads_before);
         if lock_word() != 0 {
             return Err("the lock was not left free");

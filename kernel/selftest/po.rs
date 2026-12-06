@@ -613,13 +613,13 @@ unsafe extern "C" fn setting_changed(
         }
         let stay = STAY.swap(0, Ordering::AcqRel);
         if stay != 0 {
-            wait::KeSetEvent(ENTERED.ptr(), 0, 0);
+            wait::set_event_raw(ENTERED.ptr(), 0);
             let interval = -i64::from(stay) * 10_000;
             wait::KeDelayExecutionThread(0, 0, &raw const interval);
             STAYED.store(1, Ordering::Release);
         }
         CALLS[which].fetch_add(1, Ordering::AcqRel);
-        wait::KeSetEvent(CALLED.ptr(), 0, 0);
+        wait::set_event_raw(CALLED.ptr(), 0);
     }
     STATUS_SUCCESS
 }
@@ -646,7 +646,7 @@ fn await_calls(which: usize, times: u32) {
         // SAFETY: the event the callback sets, initialised by the test.
         unsafe {
             wait::wait(Some(CALLED.ptr().cast()), None);
-            wait::KeClearEvent(CALLED.ptr());
+            wait::clear_event_raw(CALLED.ptr());
         }
     }
 }
@@ -660,8 +660,8 @@ fn reset_calls() {
     }
     // SAFETY: static storage for events nothing waits on.
     unsafe {
-        wait::KeInitializeEvent(CALLED.ptr(), 0, 0);
-        wait::KeInitializeEvent(ENTERED.ptr(), 0, 0);
+        wait::init_event_raw(CALLED.ptr(), crate::ke::EventKind::Notification, false);
+        wait::init_event_raw(ENTERED.ptr(), crate::ke::EventKind::Notification, false);
     }
 }
 
@@ -776,7 +776,13 @@ fn setting_unregister() -> Result<u32, &'static str> {
     // From inside: the callback waits to be told which handle is its
     // own, which is known only once it is registered.
     // SAFETY: static storage for an event nothing waits on.
-    unsafe { wait::KeInitializeEvent(HANDLE_KNOWN.ptr(), 0, 0) };
+    unsafe {
+        wait::init_event_raw(
+            HANDLE_KNOWN.ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     OWN_STATUS.store(u32::MAX, Ordering::Release);
     TAKES_ITSELF_BACK.store(1, Ordering::Release);
     let (status, own) = register(&GUID_CONSOLE_DISPLAY_STATE, 2);
@@ -785,7 +791,7 @@ fn setting_unregister() -> Result<u32, &'static str> {
     }
     OWN.store(own, Ordering::Release);
     // SAFETY: the event above.
-    unsafe { wait::KeSetEvent(HANDLE_KNOWN.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(HANDLE_KNOWN.ptr(), 0) };
     await_calls(2, 1);
     if OWN_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
         return Err("a callback could not take its own registration back");

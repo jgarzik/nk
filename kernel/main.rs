@@ -238,19 +238,20 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     // whatever calls them; this context idles. Phase-1 subsystems that spawn
     // worker threads or acquire blocking PushLocks must run on a schedulable
     // thread, never on CPU 0's idle thread.
-    let info = core::ptr::from_ref(info) as usize;
-    if let Err(why) = ke::thread::create(system_thread, info, ke::thread::NORMAL_PRIORITY, 1) {
+    BOOT_INFO.init(info);
+    if let Err(why) = ke::thread::create(system_thread, 0, ke::thread::NORMAL_PRIORITY, 1) {
         test::abort("ke.thread", format_args!("{why}"));
     }
     ke::thread::idle_loop()
 }
 
+/// Loader hand-off block published once in [`boot_main`] for [`system_thread`].
+static BOOT_INFO: nk_ke::BootOnce<&'static BootInfo> = nk_ke::BootOnce::new();
+
 /// The first thread: finish Phase-1 kernel initialization, start the drivers
 /// that start at boot, run the OS or tests, then power off.
-fn system_thread(info: usize) {
-    // SAFETY: the address of the loader's hand-off block, which lives
-    // for ever and is never written.
-    let info = unsafe { &*(info as *const BootInfo) };
+fn system_thread(_: usize) {
+    let info = *BOOT_INFO.get();
     if let Err(why) = ex::work::init() {
         test::abort("ex.work", format_args!("{why}"));
     }

@@ -15,7 +15,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::{irp, mdl, service};
-use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, wait};
+use crate::ke::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
 use crate::ldr;
 use crate::mm::pool;
 use crate::test::{Group, Report};
@@ -243,7 +243,7 @@ unsafe extern "C" fn wsk_complete(
 ) -> NTSTATUS {
     if !context.is_null() {
         // SAFETY: per the contract, `context` is the caller's `KEVENT`.
-        unsafe { KeSetEvent(context.cast(), 0, 0) };
+        unsafe { set_event_raw(context.cast(), 0) };
     }
     STATUS_MORE_PROCESSING_REQUIRED
 }
@@ -263,7 +263,7 @@ impl WskIrp {
         // SAFETY: `KEVENT` is all-zeros valid before `KeInitializeEvent`.
         let mut event = Box::new(unsafe { core::mem::zeroed::<KEVENT>() });
         // SAFETY: initialize as NotificationEvent (0), unsignaled (0).
-        unsafe { KeInitializeEvent(&raw mut *event, 0, 0) };
+        unsafe { init_event_raw(&raw mut *event, crate::ke::EventKind::Notification, false) };
         Some(Self { irp: ptr, event })
     }
 
@@ -272,7 +272,7 @@ impl WskIrp {
         // SAFETY: `self.irp` is owned by us and idle; `self.event` outlives the IRP.
         unsafe {
             irp::IoReuseIrp(self.irp, STATUS_SUCCESS);
-            KeResetEvent(&raw mut *self.event);
+            reset_event_raw(&raw mut *self.event);
             let loc = irp::next_location(self.irp);
             (*loc).CompletionRoutine = crate::ke::seh::DriverFn::some(wsk_complete);
             (*loc).Context = ev_ptr;

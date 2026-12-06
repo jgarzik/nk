@@ -607,7 +607,7 @@ impl Process {
         let woken = unsafe {
             let lock = crate::ke::object::ObjectLock::take(header);
             lock.set_signal_state(1);
-            crate::ke::object::satisfy(header)
+            lock.satisfy()
         };
         woken.ready();
     }
@@ -1136,7 +1136,7 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: 
     // Holding the thread's APC lock raises IRQL to DISPATCH_LEVEL so no
     // preemption or concurrent APC insertion can observe a half-swapped state.
     unsafe {
-        let _lock = thread::apc_lock(me).lock();
+        let _lock = (&*me).apc_lock().lock();
         let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
@@ -1182,7 +1182,7 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let deliver_apc = unsafe {
-        let _lock = thread::apc_lock(me).lock();
+        let _lock = (&*me).apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
         if index_ptr.read() == 0 {
             crate::kd::bugcheck(format_args!(
@@ -1275,7 +1275,7 @@ pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
     let me = thread::current();
     // SAFETY: `me` is the running thread and `process` is a live process.
     unsafe {
-        let _lock = thread::apc_lock(me).lock();
+        let _lock = (&*me).apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
         if index_ptr.read() != 0 {
             crate::kd::bugcheck(format_args!(
@@ -1302,7 +1302,7 @@ pub extern "C" fn KeDetachProcess() {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let deliver_apc = unsafe {
-        let _lock = thread::apc_lock(me).lock();
+        let _lock = (&*me).apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
         if index_ptr.read() == 0 {
             return;
@@ -1843,8 +1843,7 @@ pub unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTATUS {
     let pid = unsafe { PsGetProcessId(process) }.addr() as u64;
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
-        // SAFETY: `th_ref` keeps the `ETHREAD` alive.
-        unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
+        let _ = th_ref.resume();
     }
     STATUS_SUCCESS
 }

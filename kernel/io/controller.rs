@@ -84,14 +84,6 @@ pub unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) 
     let _ = unsafe { pool::free(controller.cast()) };
 }
 
-/// Lower IRQL back to `old` if a controller callback unwinds via SEH.
-///
-/// # Safety
-/// `ctx` holds the saved prior IRQL as a pointer-sized integer.
-unsafe fn lower_irql_unwind(ctx: *mut c_void) {
-    irql::lower(ctx.addr() as u8);
-}
-
 /// Invoke `routine(device, device->CurrentIrp, null, context)` at
 /// `DISPATCH_LEVEL` and return its `IO_ALLOCATION_ACTION`.
 ///
@@ -102,25 +94,21 @@ unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut 
     let current_irp = if device.is_null() {
         core::ptr::null_mut()
     } else {
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
         unsafe { (&raw const (*device).CurrentIrp).read_unaligned() }
     };
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    let guard = Guard::Undo {
-        undo: lower_irql_unwind,
-        context: core::ptr::without_provenance_mut(usize::from(old)),
-    };
-    // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
-    // spinlock held; `Guard::Undo` lowers IRQL if the callback raises SEH.
-    let action = unsafe {
-        seh::call(
-            routine,
-            [device.addr(), current_irp.addr(), 0, context.addr()],
-            &guard,
-        ) as u32
-    };
-    irql::lower(old);
-    action
+    let raised = irql::raise_to(irql::DISPATCH_LEVEL);
+    seh::drop_on_unwind(raised, |_| {
+        // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
+        // spinlock held; `drop_on_unwind` lowers IRQL if the callback raises SEH.
+        unsafe {
+            seh::call(
+                routine,
+                [device.addr(), current_irp.addr(), 0, context.addr()],
+                &Guard::Nothing,
+            ) as u32
+        }
+    })
 }
 
 /// [`IoAllocateController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioallocatecontroller):

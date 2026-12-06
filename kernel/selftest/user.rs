@@ -1006,12 +1006,13 @@ nk_user_stub_cb_end:
             thread::create_unstarted(enter_user_trampoline, 0, thread::NORMAL_PRIORITY, affinity)?;
         // SAFETY: `t` is unstarted and `proc` is a live process.
         unsafe {
-            thread::assign_process(t, proc);
-            thread::set_teb(t, teb);
-            thread::begin(t);
-            wait::wait(Some(t.cast()), None);
-            object::dereference(t.cast());
+            thread::assign_process(&t, &*proc);
+            thread::set_teb(&t, teb);
         }
+        t.begin();
+        // SAFETY: `t` owns a live thread reference.
+        unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
+        drop(t);
         Ok(())
     }
 
@@ -1238,22 +1239,22 @@ nk_user_stub_cb_end:
                 arch::user::set_exception_observer(true);
                 // SAFETY: `waiter` and `clobber` are unstarted and `proc` is live.
                 let seen_teb = unsafe {
-                    thread::assign_process(waiter, proc);
-                    thread::set_teb(waiter, TEB_VA);
-                    thread::assign_process(clobber, proc);
-                    thread::set_teb(clobber, TEB_VA);
-                    thread::begin(waiter);
+                    thread::assign_process(&waiter, &*proc);
+                    thread::set_teb(&waiter, TEB_VA);
+                    thread::assign_process(&clobber, &*proc);
+                    thread::set_teb(&clobber, TEB_VA);
+                    waiter.begin();
                     let ev_slot = mm::phys_to_virt(data_pa)
                         .add(0x48)
                         .cast::<core::sync::atomic::AtomicU64>();
                     while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
                         thread::yield_now();
                     }
-                    thread::begin(clobber);
-                    wait::wait(Some(clobber.cast()), None);
-                    wait::wait(Some(waiter.cast()), None);
-                    object::dereference(clobber.cast());
-                    object::dereference(waiter.cast());
+                    clobber.begin();
+                    wait::wait(Some(clobber.as_ptr().cast()), None);
+                    wait::wait(Some(waiter.as_ptr().cast()), None);
+                    drop(clobber);
+                    drop(waiter);
                     mm::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
                 };
                 arch::user::set_exception_observer(false);
@@ -1395,8 +1396,8 @@ nk_user_stub_cb_end:
                 )?;
                 // SAFETY: `t` is unstarted and `proc` is live.
                 let exited = unsafe {
-                    thread::assign_process(t, proc);
-                    thread::begin(t);
+                    thread::assign_process(&t, &*proc);
+                    t.begin();
                     // Wait up to 200 ms for EL0 to enter the spin loop.
                     for _ in 0..200 {
                         if mm::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
@@ -1405,10 +1406,10 @@ nk_user_stub_cb_end:
                         let mut delay = -10_000i64;
                         let _ = wait::KeDelayExecutionThread(0, 0, &raw mut delay);
                     }
-                    thread::request_terminate(t, nk_ntabi::status::STATUS_SUCCESS);
+                    t.request_terminate(nk_ntabi::status::STATUS_SUCCESS);
                     let timeout: i64 = -20_000_000; // 2 s
-                    let wst = wait::wait(Some(t.cast()), Some(timeout)) as i32;
-                    object::dereference(t.cast());
+                    let wst = wait::wait(Some(t.as_ptr().cast()), Some(timeout)) as i32;
+                    drop(t);
                     wst == STATUS_SUCCESS
                 };
                 if !exited {
@@ -4970,7 +4971,6 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::ke::thread;
     use crate::ke::wait;
     use crate::mm;
-    use crate::ob::object;
     use crate::ps::process;
     use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
     use crate::testhooks::with_user_previous_mode;
@@ -5060,11 +5060,11 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     };
     // SAFETY: `t` is unstarted and `proc` is live.
     unsafe {
-        thread::assign_process(t, proc);
-        thread::begin(t);
-        wait::wait(Some(t.cast()), None);
-        object::dereference(t.cast());
+        thread::assign_process(&t, &*proc);
+        t.begin();
+        wait::wait(Some(t.as_ptr().cast()), None);
     }
+    drop(t);
     // SAFETY: user thread has exited; `stack_pa` is exclusively ours.
     let ring3_status = unsafe {
         mm::phys_to_virt(stack_pa)

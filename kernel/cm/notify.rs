@@ -20,7 +20,6 @@ use crate::ob::{handle, object};
 use crate::svc::capture::{DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_cm::notify::{self, Watch, Watches};
@@ -37,27 +36,17 @@ use nk_ntabi::status::{
 /// waiting thread so early termination of the waiter can never leave `WATCHES`
 /// holding a dangling stack `KEVENT` pointer.
 struct SyncNotify {
-    ev: UnsafeCell<KEVENT>,
+    ev: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
     // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot completion status handoff from notifier to waiter
     status: AtomicI32,
 }
 
-// SAFETY: `KEVENT` synchronization is mediated by the kernel dispatcher lock.
-unsafe impl Sync for SyncNotify {}
-// SAFETY: `SyncNotify` may be signaled and dropped from any thread.
-unsafe impl Send for SyncNotify {}
-
 impl SyncNotify {
     fn new() -> Arc<Self> {
-        // SAFETY: `KEVENT` is a POD struct initialized immediately below.
-        let ev = unsafe { core::mem::zeroed() };
-        let s = Arc::new(Self {
-            ev: UnsafeCell::new(ev),
+        Arc::new(Self {
+            ev: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
             status: AtomicI32::new(STATUS_PENDING),
-        });
-        // SAFETY: freshly allocated `KEVENT` before sharing.
-        unsafe { wait::KeInitializeEvent(s.ev.get(), 0, 0) };
-        s
+        })
     }
 }
 
@@ -118,10 +107,10 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             let _ = deferred_iosb.complete_iosb(iosb);
         }
         if let Some(ref event) = telling.event {
-            wait::KeSetEvent(event.as_ptr(), 0, 0);
+            wait::set_event_raw(event.as_ptr(), 0);
         }
         if let Some(ref sync) = telling.sync {
-            wait::KeSetEvent(sync.ev.get(), 0, 0);
+            sync.ev.as_ref().set();
         }
         if telling.work_item != 0 {
             work::ExQueueWorkItem(
@@ -285,9 +274,7 @@ pub(crate) fn notify_change_key(
             drop(added);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
-        // `wait_as` returns early on thread termination before `tell` fires.
-        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, rq.mode(), false) };
+        let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
             wait_st as NTSTATUS

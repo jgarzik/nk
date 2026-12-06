@@ -177,7 +177,7 @@ unsafe extern "C" fn completed(
     context: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { wait::KeSetEvent(context.cast(), 0, 0) };
+    unsafe { wait::set_event_raw(context.cast(), 0) };
     STATUS_MORE_PROCESSING_REQUIRED
 }
 
@@ -222,7 +222,7 @@ unsafe fn send(
             irp::free(request);
             return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
         }
-        wait::KeInitializeEvent(done, 0, 0);
+        wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
         // WMI's own location.
         (*request).CurrentLocation -= 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
@@ -245,7 +245,7 @@ unsafe fn send(
         // Nothing is owed if the routine does not return: beneath it is
         // the worker, where an exception is unhandled.
         let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && wait::KeReadStateEvent(done) == 0 {
+        if returned != STATUS_PENDING && wait::read_state_event_raw(done) == 0 {
             kd::verify(format_args!(
                 "a driver returned {returned:#010x} from IRP_MJ_SYSTEM_CONTROL without \
                  completing the request"
@@ -518,7 +518,7 @@ unsafe fn send_query(
             irp::free(request);
             return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
         }
-        wait::KeInitializeEvent(done, 0, 0);
+        wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
         (*request).CurrentLocation -= 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
         (*request).SystemBuffer = buffer.cast();
@@ -537,7 +537,7 @@ unsafe fn send_query(
         (*location).Context = done.cast();
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && wait::KeReadStateEvent(done) == 0 {
+        if returned != STATUS_PENDING && wait::read_state_event_raw(done) == 0 {
             held.into_raw();
             return None;
         }

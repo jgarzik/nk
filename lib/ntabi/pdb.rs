@@ -623,49 +623,242 @@ fn timer_matches_the_kernel() {
 
 #[test]
 fn thread_matches_the_kernel() {
+    use crate::field::Field;
     use crate::thread::*;
     let Some(types) = kernel_types() else { return };
     let kthread = types.layout("_KTHREAD").expect("_KTHREAD");
     let ethread = types.layout("_ETHREAD").expect("_ETHREAD");
-    let field = |name| offset(&kthread, "_KTHREAD", name);
+    let check = |layout: &Layout, ty: &str, name: &str, tok: (usize, usize)| {
+        let m = layout
+            .member(name)
+            .unwrap_or_else(|| panic!("{ty} has no member {name}"));
+        assert_eq!(tok.0, m.offset as usize, "{ty}.{name} offset");
+        assert_eq!(
+            Some(tok.1 as u64),
+            types.member_size(m).expect("member size"),
+            "{ty}.{name} size"
+        );
+    };
+    fn pair<T>(f: Field<ETHREAD, T>) -> (usize, usize) {
+        (f.offset(), f.size())
+    }
+    let kfield = |name| offset(&kthread, "_KTHREAD", name);
     assert_eq!(KTHREAD_SIZE, kthread.size as usize);
     assert_eq!(ETHREAD_SIZE, ethread.size as usize);
     assert_eq!(offset(&ethread, "_ETHREAD", "Tcb"), 0);
-    assert_eq!(field("Header"), 0);
-    assert_eq!(INITIAL_STACK, field("InitialStack"));
-    assert_eq!(STACK_LIMIT, field("StackLimit"));
-    assert_eq!(STACK_BASE, field("StackBase"));
-    assert_eq!(KERNEL_STACK, field("KernelStack"));
-    assert_eq!(STATE_SAVE_AREA, field("StateSaveArea"));
-    assert_eq!(SYSTEM_CALL_NUMBER, field("SystemCallNumber"));
-    assert_eq!(FIRST_ARGUMENT, field("FirstArgument"));
-    assert_eq!(TRAP_FRAME, field("TrapFrame"));
-    assert_eq!(TEB, field("Teb"));
-    assert_eq!(RUNNING, field("Running"));
-    assert_eq!(PRIORITY, field("Priority"));
-    assert_eq!(ALERTED, field("Alerted"));
-    assert_eq!(MISC_FLAGS, field("MiscFlags"));
+    check(&kthread, "_KTHREAD", "Header", pair(field::HEADER));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "InitialStack",
+        pair(field::INITIAL_STACK),
+    );
+    check(&kthread, "_KTHREAD", "StackLimit", pair(field::STACK_LIMIT));
+    check(&kthread, "_KTHREAD", "StackBase", pair(field::STACK_BASE));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "KernelStack",
+        pair(field::KERNEL_STACK),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "StateSaveArea",
+        pair(field::STATE_SAVE_AREA),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SchedulingGroup",
+        pair(field::SCHEDULING_GROUP),
+    );
+    check(&kthread, "_KTHREAD", "Running", pair(field::RUNNING));
+    check(&kthread, "_KTHREAD", "Alerted", pair(field::ALERTED));
+    check(&kthread, "_KTHREAD", "MiscFlags", pair(field::MISC_FLAGS));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SystemCallNumber",
+        pair(field::SYSTEM_CALL_NUMBER),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "FirstArgument",
+        pair(field::FIRST_ARGUMENT),
+    );
+    check(&kthread, "_KTHREAD", "TrapFrame", pair(field::TRAP_FRAME));
+    check(&kthread, "_KTHREAD", "ApcState", pair(field::APC_STATE));
+    check(&kthread, "_KTHREAD", "Priority", pair(field::PRIORITY));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "UserIdealProcessor",
+        pair(field::USER_IDEAL_PROCESSOR),
+    );
+    check(&kthread, "_KTHREAD", "WaitStatus", pair(field::WAIT_STATUS));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "WaitListEntry",
+        pair(field::WAIT_LIST_ENTRY),
+    );
+    check(&kthread, "_KTHREAD", "Teb", pair(field::TEB));
+    check(&kthread, "_KTHREAD", "Timer", pair(field::TIMER));
+    check(&kthread, "_KTHREAD", "WaitBlock", pair(field::WAIT_BLOCK));
+    check(&kthread, "_KTHREAD", "State", pair(field::STATE));
+    check(&kthread, "_KTHREAD", "WaitIrql", pair(field::WAIT_IRQL));
+    check(&kthread, "_KTHREAD", "WaitMode", pair(field::WAIT_MODE));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "Win32Thread",
+        pair(field::WIN32_THREAD),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "KernelApcDisable",
+        pair(field::KERNEL_APC_DISABLE),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SpecialApcDisable",
+        pair(field::SPECIAL_APC_DISABLE),
+    );
+    assert_eq!(KERNEL_APC_DISABLE, kfield("CombinedApcDisable"));
+    assert_eq!(KERNEL_APC_DISABLE + 2, SPECIAL_APC_DISABLE);
+    check(
+        &kthread,
+        "_KTHREAD",
+        "NextProcessor",
+        pair(field::NEXT_PROCESSOR),
+    );
+    check(&kthread, "_KTHREAD", "Process", pair(field::PROCESS));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "PreviousMode",
+        pair(field::PREVIOUS_MODE),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "BasePriority",
+        pair(field::BASE_PRIORITY),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "PriorityDecrement",
+        pair(field::PRIORITY_DECREMENT),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "ApcStateIndex",
+        pair(field::APC_STATE_INDEX),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "IdealProcessor",
+        pair(field::IDEAL_PROCESSOR),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "SavedApcState",
+        pair(field::SAVED_APC_STATE),
+    );
+    check(&kthread, "_KTHREAD", "Saturation", pair(field::SATURATION));
+    check(
+        &kthread,
+        "_KTHREAD",
+        "CallbackNestingLevel",
+        pair(field::CALLBACK_NESTING_LEVEL),
+    );
+    check(
+        &kthread,
+        "_KTHREAD",
+        "MutantListHead",
+        pair(field::MUTANT_LIST_HEAD),
+    );
+
+    // `Affinity` / `UserAffinity` are `_GROUP_AFFINITY` whose `Mask` sits at offset 0.
+    let affinity = types.layout("_GROUP_AFFINITY").expect("_GROUP_AFFINITY");
+    let mask_m = affinity.member("Mask").expect("_GROUP_AFFINITY.Mask");
+    assert_eq!(mask_m.offset, 0);
+    assert_eq!(
+        Some(field::AFFINITY.size() as u64),
+        types.member_size(mask_m).expect("Mask size")
+    );
+    assert_eq!(
+        Some(field::USER_AFFINITY.size() as u64),
+        types.member_size(mask_m).expect("Mask size")
+    );
+    assert_eq!(AFFINITY, kfield("Affinity"));
+    assert_eq!(USER_AFFINITY, kfield("UserAffinity"));
+
     let alertable = kthread.member("Alertable").expect("_KTHREAD.Alertable");
     assert_eq!(alertable.offset as usize, MISC_FLAGS);
     assert_eq!(
         alertable.bits,
         Some((MISC_FLAG_ALERTABLE.trailing_zeros() as u8, 1))
     );
-    assert_eq!(WAIT_MODE, field("WaitMode"));
-    assert_eq!(WAIT_LIST_ENTRY, field("WaitListEntry"));
-    assert_eq!(STATE, field("State"));
-    assert_eq!(NEXT_PROCESSOR, field("NextProcessor"));
-    assert_eq!(PREVIOUS_MODE, field("PreviousMode"));
-    assert_eq!(BASE_PRIORITY, field("BasePriority"));
-    assert_eq!(SATURATION, field("Saturation"));
-    assert_eq!(
-        CLIENT_SECURITY,
-        offset(&ethread, "_ETHREAD", "ClientSecurity")
+    check(
+        &ethread,
+        "_ETHREAD",
+        "StartAddress",
+        pair(field::START_ADDRESS),
     );
-    assert_eq!(
-        CROSS_THREAD_FLAGS,
-        offset(&ethread, "_ETHREAD", "CrossThreadFlags")
+    check(&ethread, "_ETHREAD", "Cid", pair(field::CID));
+    check(
+        &ethread,
+        "_ETHREAD",
+        "ClientSecurity",
+        pair(field::CLIENT_SECURITY),
     );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "TopLevelIrp",
+        pair(field::TOP_LEVEL_IRP),
+    );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "DeviceToVerify",
+        pair(field::DEVICE_TO_VERIFY),
+    );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "CrossThreadFlags",
+        pair(field::CROSS_THREAD_FLAGS),
+    );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "CacheManagerActive",
+        pair(field::CACHE_MANAGER_ACTIVE),
+    );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "DisablePageFaultClustering",
+        pair(field::DISABLE_PAGE_FAULT_CLUSTERING),
+    );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "IoBoostCount",
+        pair(field::IO_BOOST_COUNT),
+    );
+    check(&ethread, "_ETHREAD", "ActivityId", pair(field::ACTIVITY_ID));
+    check(&ethread, "_ETHREAD", "Silo", pair(field::SILO));
     let impersonating = ethread
         .member("ActiveImpersonationInfo")
         .expect("_ETHREAD.ActiveImpersonationInfo");
@@ -690,28 +883,16 @@ fn thread_matches_the_kernel() {
         assert_eq!(member.offset as usize, CROSS_THREAD_FLAGS);
         assert_eq!(member.bits, Some((shift as u8, 3)));
     }
-    assert_eq!(SCHEDULING_GROUP, field("SchedulingGroup"));
-    assert_eq!(AFFINITY, field("Affinity"));
-    assert_eq!(KERNEL_APC_DISABLE, field("KernelApcDisable"));
-    assert_eq!(KERNEL_APC_DISABLE, field("CombinedApcDisable"));
-    assert_eq!(KERNEL_APC_DISABLE + 2, field("SpecialApcDisable"));
-    assert_eq!(MUTANT_LIST_HEAD, field("MutantListHead"));
-    assert_eq!(TIMER, field("Timer"));
-    assert_eq!(WAIT_BLOCK, field("WaitBlock"));
-    assert_eq!(WAIT_STATUS, field("WaitStatus"));
     // The fields NK keeps inside the wait blocks' spare room are where
     // the blocks' used fields are not.
     let block = core::mem::size_of::<crate::ke::KWAIT_BLOCK>();
-    for inside in [STATE, field("WaitIrql")] {
+    for inside in [STATE, kfield("WaitIrql")] {
         let at = (inside - WAIT_BLOCK) % block;
         assert!(
             (20..24).contains(&at) || at >= 40,
             "{inside:#x} overlaps a wait block field"
         );
     }
-    assert_eq!(IDEAL_PROCESSOR, field("IdealProcessor"));
-    assert_eq!(USER_AFFINITY, field("UserAffinity"));
-    assert_eq!(USER_IDEAL_PROCESSOR, field("UserIdealProcessor"));
     let system_affinity = kthread
         .member("SystemAffinityActive")
         .expect("_KTHREAD.SystemAffinityActive");
@@ -720,10 +901,6 @@ fn thread_matches_the_kernel() {
         system_affinity.bits,
         Some((MISC_FLAG_SYSTEM_AFFINITY_ACTIVE.trailing_zeros() as u8, 1))
     );
-    let affinity = types.layout("_GROUP_AFFINITY").expect("_GROUP_AFFINITY");
-    assert_eq!(offset(&affinity, "_GROUP_AFFINITY", "Mask"), 0);
-    assert_eq!(START_ADDRESS, offset(&ethread, "_ETHREAD", "StartAddress"));
-    assert_eq!(PROCESS, field("Process"));
     let apc_state = types.layout("_KAPC_STATE").expect("_KAPC_STATE");
     {
         use crate::ke::KAPC_STATE;
@@ -745,15 +922,17 @@ fn thread_matches_the_kernel() {
             saved("UserApcPendingAll")
         );
     }
+    let apc_proc_m = apc_state.member("Process").expect("_KAPC_STATE.Process");
     assert_eq!(
         APC_STATE_PROCESS,
-        field("ApcState") + offset(&apc_state, "_KAPC_STATE", "Process")
+        kfield("ApcState") + apc_proc_m.offset as usize
     );
-    assert_eq!(APC_STATE, field("ApcState"));
-    assert_eq!(SAVED_APC_STATE, field("SavedApcState"));
-    assert_eq!(APC_STATE_INDEX, field("ApcStateIndex"));
-    assert_eq!(WAIT_IRQL, field("WaitIrql"));
-    assert_eq!(SPECIAL_APC_DISABLE, field("SpecialApcDisable"));
+    assert_eq!(
+        Some(field::APC_STATE_PROCESS.size() as u64),
+        types
+            .member_size(apc_proc_m)
+            .expect("ApcState.Process size")
+    );
     let queueable = kthread
         .member("ApcQueueable")
         .expect("_KTHREAD.ApcQueueable");
@@ -794,9 +973,6 @@ fn thread_matches_the_kernel() {
         assert_eq!(offset_of!(KAPC, ApcMode), field("ApcMode"));
         assert_eq!(offset_of!(KAPC, Inserted), field("Inserted"));
     }
-    assert_eq!(CID, offset(&ethread, "_ETHREAD", "Cid"));
-    assert_eq!(SILO, offset(&ethread, "_ETHREAD", "Silo"));
-    assert_eq!(TOP_LEVEL_IRP, offset(&ethread, "_ETHREAD", "TopLevelIrp"));
     let system = kthread
         .member("SystemThread")
         .expect("_KTHREAD.SystemThread");
@@ -805,20 +981,6 @@ fn thread_matches_the_kernel() {
         system.bits,
         Some((MISC_FLAG_SYSTEM_THREAD.trailing_zeros() as u8, 1))
     );
-    assert_eq!(
-        DEVICE_TO_VERIFY,
-        offset(&ethread, "_ETHREAD", "DeviceToVerify")
-    );
-    assert_eq!(IO_BOOST_COUNT, offset(&ethread, "_ETHREAD", "IoBoostCount"));
-    assert_eq!(
-        CACHE_MANAGER_ACTIVE,
-        offset(&ethread, "_ETHREAD", "CacheManagerActive")
-    );
-    assert_eq!(
-        DISABLE_PAGE_FAULT_CLUSTERING,
-        offset(&ethread, "_ETHREAD", "DisablePageFaultClustering")
-    );
-    assert_eq!(ACTIVITY_ID, offset(&ethread, "_ETHREAD", "ActivityId"));
     let cid = types.layout("_CLIENT_ID").expect("_CLIENT_ID");
     assert_eq!(offset(&cid, "_CLIENT_ID", "UniqueProcess"), 0);
     assert_eq!(offset(&cid, "_CLIENT_ID", "UniqueThread"), 8);

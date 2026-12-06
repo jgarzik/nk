@@ -101,7 +101,7 @@ impl Pending {
         // the file object's reference the request's to give up then.
         unsafe {
             returned_before_complete =
-                self.dispatch_status != STATUS_PENDING && ke::wait::KeReadStateEvent(done) == 0;
+                self.dispatch_status != STATUS_PENDING && ke::wait::read_state_event_raw(done) == 0;
             if returned_before_complete && for_create {
                 // Only `parse::open` takes this branch and immediately calls
                 // `create_not_completed(..) -> !`, so `self` is never dropped
@@ -202,7 +202,11 @@ unsafe fn start_with_iosb(
     // SAFETY: per the contract; the boxed results and event stay where
     // they are until `Pending::wait` has seen the request complete.
     unsafe {
-        ke::wait::KeInitializeEvent(&raw mut waiting.done, 0, 0);
+        ke::wait::init_event_raw(
+            &raw mut waiting.done,
+            crate::ke::EventKind::Notification,
+            false,
+        );
         (*irp).UserIosb = &raw mut waiting.iosb;
         (*irp).UserEvent = &raw mut waiting.done;
         irp::requestor_keeps(irp);
@@ -427,7 +431,7 @@ unsafe fn send_async_referenced_ex(
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
-                ke::wait::KeResetEvent(ptr.cast());
+                ke::wait::reset_event_raw(ptr.cast());
                 (*irp).UserEvent = ptr.cast();
                 if sync_wait {
                     object::reference(ptr);
@@ -435,7 +439,7 @@ unsafe fn send_async_referenced_ex(
                 ptr
             }
             None => {
-                ke::wait::KeResetEvent(&raw mut (*file).Event);
+                ke::wait::reset_event_raw(&raw mut (*file).Event);
                 (*irp).UserEvent = &raw mut (*file).Event;
                 core::ptr::null_mut()
             }
@@ -1607,7 +1611,7 @@ pub unsafe fn try_fast_device_control(
             )?
             .into_inner();
             // SAFETY: `ev` is a live `KEVENT`.
-            unsafe { ke::wait::KeResetEvent(ev.as_ptr()) };
+            unsafe { ke::wait::reset_event_raw(ev.as_ptr()) };
             Some(ev)
         }
         None => None,
@@ -1663,7 +1667,7 @@ pub unsafe fn try_fast_device_control(
     }
     if let Some(ev) = event_ref {
         // SAFETY: `ev` is a live `KEVENT`.
-        unsafe { ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
         // SAFETY: `file` is live; check associated IOCP (`CompletionContext`).

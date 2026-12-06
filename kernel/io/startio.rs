@@ -115,15 +115,6 @@ unsafe fn start_io_flags<'a>(device: *mut DEVICE_OBJECT) -> &'a AtomicU32 {
     unsafe { &(*device::extra(device)).StartIoFlags }
 }
 
-/// What `IoStartPacket` owes if `StartIo` or the cancel routine it
-/// calls is unwound: the IRQL it raised.
-///
-/// # Safety
-/// `old` is the IRQL `IoStartPacket` raised from.
-unsafe fn lower(old: *mut c_void) {
-    irql::lower(old.addr() as u8);
-}
-
 /// Call the driver's `StartIo` for `request`, now the device's current
 /// one.
 ///
@@ -162,75 +153,72 @@ pub unsafe extern "C" fn IoStartPacket(
     key: *const u32,
     cancel: Option<DRIVER_CANCEL>,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let guard = Guard::Undo {
-            undo: lower,
-            context: core::ptr::without_provenance_mut(usize::from(old)),
-        };
-        enum Action {
-            None,
-            Start,
-            Cancel(DRIVER_CANCEL),
-        }
-        let action = {
-            let cancel_lock = if let Some(cancel) = cancel {
-                let lock = irp::CancelLock::acquire();
-                // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
-                (*request)
-                    .CancelRoutine
-                    .store(cancel as *mut c_void, Ordering::Relaxed);
-                Some(lock)
-            } else {
-                None
-            };
-            let key = (!key.is_null()).then(|| key.read_unaligned());
-            if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
-                if let Some(lock) = cancel_lock {
-                    lock.set_current_irp(device, request);
-                    if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+    let raised = irql::raise_to(irql::DISPATCH_LEVEL);
+    seh::drop_on_unwind(raised, |_| {
+        // SAFETY: per the contract.
+        unsafe {
+            enum Action {
+                None,
+                Start,
+                Cancel(DRIVER_CANCEL),
+            }
+            let action = {
+                let cancel_lock = if let Some(cancel) = cancel {
+                    let lock = irp::CancelLock::acquire();
+                    // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
+                    (*request)
+                        .CancelRoutine
+                        .store(cancel as *mut c_void, Ordering::Relaxed);
+                    Some(lock)
+                } else {
+                    None
+                };
+                let key = (!key.is_null()).then(|| key.read_unaligned());
+                if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
+                    if let Some(lock) = cancel_lock {
+                        lock.set_current_irp(device, request);
+                        if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+                            (*request)
+                                .CancelRoutine
+                                .store(core::ptr::null_mut(), Ordering::Relaxed);
+                        }
+                        drop(lock);
+                    } else {
+                        (*device).CurrentIrp = request;
+                    }
+                    Action::Start
+                } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
+                    // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
+                    if (*request).Cancel.load(Ordering::Relaxed) != 0 {
+                        // Cancelled before it was queued: the routine is
+                        // entered as `IoCancelIrp` enters it, the cancel lock
+                        // its to release.
                         (*request)
                             .CancelRoutine
                             .store(core::ptr::null_mut(), Ordering::Relaxed);
+                        (*request).CancelIrql = lock.into_raw_irql();
+                        Action::Cancel(cancel)
+                    } else {
+                        drop(lock);
+                        Action::None
                     }
-                    drop(lock);
                 } else {
-                    (*device).CurrentIrp = request;
-                }
-                Action::Start
-            } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
-                // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
-                if (*request).Cancel.load(Ordering::Relaxed) != 0 {
-                    // Cancelled before it was queued: the routine is
-                    // entered as `IoCancelIrp` enters it, the cancel lock
-                    // its to release.
-                    (*request)
-                        .CancelRoutine
-                        .store(core::ptr::null_mut(), Ordering::Relaxed);
-                    (*request).CancelIrql = lock.into_raw_irql();
-                    Action::Cancel(cancel)
-                } else {
-                    drop(lock);
                     Action::None
                 }
-            } else {
-                Action::None
-            }
-        };
-        match action {
-            Action::None => {}
-            Action::Start => start(device, request, &guard),
-            Action::Cancel(cancel) => {
-                seh::call(
-                    cancel as *const () as usize,
-                    [device.addr(), request.addr(), 0, 0],
-                    &guard,
-                );
+            };
+            match action {
+                Action::None => {}
+                Action::Start => start(device, request, &Guard::Nothing),
+                Action::Cancel(cancel) => {
+                    seh::call(
+                        cancel as *const () as usize,
+                        [device.addr(), request.addr(), 0, 0],
+                        &Guard::Nothing,
+                    );
+                }
             }
         }
-        irql::lower(old);
-    }
+    });
 }
 
 /// Start the next request waiting for the device, if there is one

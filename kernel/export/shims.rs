@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
-use crate::ke::mutex;
+use crate::ke::{mutex, thread};
 use crate::ps::process::{self, Process};
 
 /// [`KeEnterCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keentercriticalregion).
@@ -21,6 +21,11 @@ pub(super) extern "C" fn KeEnterCriticalRegion() {
 /// [`KeLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keleavecriticalregion).
 pub(super) extern "C" fn KeLeaveCriticalRegion() {
     mutex::leave_critical_region();
+}
+
+/// [`KeGetCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentthread).
+pub(super) extern "C" fn KeGetCurrentThread() -> *mut thread::Thread {
+    thread::current()
 }
 
 /// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess).

@@ -102,10 +102,11 @@ unsafe fn prepare(block: *mut KWAIT_BLOCK, object: *mut DISPATCHER_HEADER, key: 
 /// `block` is one of the running thread's wait blocks and `object` is
 /// the live object it was linked on, if it still is.
 unsafe fn withdraw(object: *mut DISPATCHER_HEADER, block: *mut KWAIT_BLOCK) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `object` is live and `block` belongs to the
+    // running thread.
     unsafe {
-        let _lock = ObjectLock::take(object);
-        object::unlink(block);
+        let lock = ObjectLock::take(object);
+        lock.unlink(block);
     }
 }
 
@@ -228,7 +229,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
                         <= AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE))
                             .load(Ordering::Acquire) as i8;
                 let claimed = if alertable {
-                    thread::wait_register(thread).claim(STATUS_ALERTED)
+                    (&*thread).wait_register().claim(STATUS_ALERTED)
                 } else {
                     None
                 };
@@ -254,7 +255,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
 /// `object` is a live dispatcher object that stays valid until this
 /// returns.
 pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>) -> u32 {
-    let blocks = thread::wait_block(thread::current(), 0);
+    let blocks = thread::CurrentThread::current().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe { wait_objects(object.as_slice(), false, timeout, blocks, None) }
 }
@@ -271,7 +272,7 @@ pub unsafe fn wait_as(
     wait_mode: crate::svc::capture::PreviousMode,
     alertable: bool,
 ) -> u32 {
-    let blocks = thread::wait_block(thread::current(), 0);
+    let blocks = thread::CurrentThread::current().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe {
         wait_objects_as(
@@ -318,30 +319,28 @@ pub unsafe fn wait_objects(
 
 /// Attempt to satisfy a `WaitAll` under the held sorted object locks.
 ///
+/// Claim the `WaitAll` wait register and consume all locked objects atomically.
+///
 /// # Safety
-/// Every pointer in `objects` is a live dispatcher header whose `ObjectLock` is
-/// currently held by `me`.
+/// `me` is the live running thread; every element of `locks` is `Some` and
+/// available for `me`.
 unsafe fn satisfy_wait_all(
     register: &nk_ke::WaitRegister,
-    objects: &[*mut DISPATCHER_HEADER],
+    locks: &[Option<ObjectLock>],
     me: *mut thread::Thread,
 ) {
-    // SAFETY: per caller contract, every object lock is held.
-    unsafe {
-        let abandoned = objects
-            .iter()
-            .any(|&object| object::is_abandoned_mutant(object));
-        let st = if abandoned {
-            nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32
-        } else {
-            STATUS_SUCCESS
-        };
-        // Claim the wait register BEFORE consuming any object so a concurrent
-        // APC, alert, or termination claim never leaves objects silently taken.
-        if let Some(claim) = register.claim(st) {
-            for &object in objects {
-                let _ = object::take(object, object::TakeReason::Waiter(me, &claim));
-            }
+    let abandoned = locks.iter().flatten().any(ObjectLock::is_abandoned_mutant);
+    let st = if abandoned {
+        nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32
+    } else {
+        STATUS_SUCCESS
+    };
+    // Claim the wait register BEFORE consuming any object so a concurrent
+    // APC, alert, or termination claim never leaves objects silently taken.
+    if let Some(claim) = register.claim(st) {
+        for lock in locks.iter().flatten() {
+            // SAFETY: `me` is the live running thread and every locked object is available.
+            let _ = unsafe { lock.take_object(object::TakeReason::Waiter(me, &claim)) };
         }
     }
 }
@@ -381,11 +380,11 @@ pub unsafe fn wait_objects_as(
     }
     // SAFETY: `wait` checked `old <= DISPATCH_LEVEL`; dispatcher wait loop runs at `DISPATCH_LEVEL`.
     unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
-    let me = thread::current();
-    // SAFETY: the running thread.
-    let register = unsafe { thread::wait_register(me) };
-    let timer_block = thread::wait_block(me, TIMER_WAIT_BLOCK);
-    let my_timer = thread::timer(me);
+    let cur = thread::CurrentThread::current();
+    let me = cur.ptr();
+    let register = cur.wait_register();
+    let timer_block = cur.wait_block(TIMER_WAIT_BLOCK);
+    let my_timer = cur.timer();
     // A time limit is fixed once, as a system time, however often a
     // wait for all has to look again.
     let deadline = timeout.map(|due| nk_ke::wait::deadline(due, time::system_time()));
@@ -397,98 +396,118 @@ pub unsafe fn wait_objects_as(
     let by_address = &mut by_address[..objects.len()];
     by_address.sort_unstable_by_key(|&index| objects[index].addr());
 
-    // SAFETY: per the contract throughout.
-    let status = unsafe {
-        loop {
-            // Nothing is linked yet, so nothing can claim the thread
-            // until a block goes on a list below. Only blocks linked
-            // here are looked at again afterwards: the rest of the
-            // caller's array is whatever the caller left in it.
-            set_wait_irql(me, old);
-            register.begin();
-            // Kernel APCs queued before the wait began, which no waker
-            // will now interrupt it for, are delivered first.
-            if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
-                let _ = register.claim_self(STATUS_KERNEL_APC);
-            } else if user_interruptible {
-                // SeqCst: pairs with `request_terminate`'s fence between `terminating` store and wait claim.
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            }
-            if user_interruptible && thread::is_terminating(me) {
+    let status = loop {
+        // Nothing is linked yet, so nothing can claim the thread
+        // until a block goes on a list below. Only blocks linked
+        // here are looked at again afterwards: the rest of the
+        // caller's array is whatever the caller left in it.
+        // SAFETY: `me` is the live running thread.
+        unsafe { set_wait_irql(me, old) };
+        register.begin();
+        // Kernel APCs queued before the wait began, which no waker
+        // will now interrupt it for, are delivered first.
+        if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
+            let _ = register.claim_self(STATUS_KERNEL_APC);
+        } else if user_interruptible {
+            // SeqCst: pairs with `request_terminate`'s fence between `terminating` store and wait claim.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        if user_interruptible && cur.is_terminating() {
+            let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
+        }
+        let mut linked = 0;
+        // An alert left for the thread comes before everything
+        // else, unless a kernel APC or termination already claimed the
+        // wait (so a pending alert is never consumed and lost on retry).
+        if let Some(mode) = alert
+            && register.status().is_none()
+        {
+            // SAFETY: `me` is the running thread at `DISPATCH_LEVEL` with no object lock held.
+            if unsafe { alertable_wait_begins(me, mode) } {
+                let _ = register.claim_self(STATUS_ALERTED);
+            } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
+                super::apc::set_user_pending();
                 let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
             }
-            let mut linked = 0;
-            // An alert left for the thread comes before everything
-            // else, unless a kernel APC or termination already claimed the
-            // wait (so a pending alert is never consumed and lost on retry).
-            if let Some(mode) = alert
-                && register.status().is_none()
-            {
-                if alertable_wait_begins(me, mode) {
-                    let _ = register.claim_self(STATUS_ALERTED);
-                } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
-                    super::apc::set_user_pending();
-                    let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
-                }
+        }
+        if register.status().is_some() {
+            // Alerted already.
+        } else if all {
+            let mut locks: [Option<ObjectLock>; MAXIMUM_WAIT_OBJECTS] =
+                [const { None }; MAXIMUM_WAIT_OBJECTS];
+            for &index in by_address.iter() {
+                // SAFETY: caller guarantees every object stays live until wait returns.
+                locks[index] = Some(unsafe { ObjectLock::take_sorted(objects[index]) });
             }
-            if register.status().is_some() {
-                // Alerted already.
-            } else if all {
-                let mut locks: [Option<ObjectLock>; MAXIMUM_WAIT_OBJECTS] =
-                    [const { None }; MAXIMUM_WAIT_OBJECTS];
-                for (lock, &index) in locks.iter_mut().zip(by_address.iter()) {
-                    *lock = Some(ObjectLock::take_sorted(objects[index]));
-                }
-                if objects.iter().all(|&object| object::available(object, me)) {
-                    satisfy_wait_all(register, objects, me);
-                } else if deadline != Some(0) {
-                    for (index, &object) in objects.iter().enumerate() {
+            let active_locks = &locks[..objects.len()];
+            if active_locks.iter().flatten().all(|lock| {
+                // SAFETY: `me` is the live running thread and every object lock is held.
+                unsafe { lock.available(me) }
+            }) {
+                // SAFETY: `me` is live and all objects in `active_locks` are available.
+                unsafe { satisfy_wait_all(register, active_locks, me) };
+            } else if deadline != Some(0) {
+                for (index, (&object, lock)) in objects.iter().zip(active_locks.iter()).enumerate()
+                {
+                    // SAFETY: `blocks` has room for `objects.len()` unlinked wait blocks.
+                    unsafe {
                         let block = blocks.add(index);
                         prepare(block, object, WAKE_AND_LOOK, WAIT_ALL);
-                        object::link(object, block);
-                    }
-                    linked = objects.len();
-                }
-                // Released in the reverse of the order taken.
-                for lock in locks.iter_mut().rev() {
-                    drop(lock.take());
-                }
-            } else {
-                for (index, &object) in objects.iter().enumerate() {
-                    let _lock = ObjectLock::take(object);
-                    if object::available(object, me) {
-                        let st = if object::is_abandoned_mutant(object) {
-                            (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32)
-                                .wrapping_add(index as u32)
-                        } else {
-                            index as u32
-                        };
-                        // Unless an object earlier in the list was
-                        // signalled meanwhile and got in first.
-                        if let Some(claim) = register.claim(st) {
-                            let _ = object::take(object, object::TakeReason::Waiter(me, &claim));
+                        if let Some(lock) = lock {
+                            lock.link(block);
                         }
-                        break;
                     }
+                }
+                linked = objects.len();
+            }
+            // Released in the reverse of the order taken.
+            for &index in by_address.iter().rev() {
+                drop(locks[index].take());
+            }
+        } else {
+            for (index, &object) in objects.iter().enumerate() {
+                // SAFETY: caller guarantees `object` stays live until wait returns.
+                let lock = unsafe { ObjectLock::take(object) };
+                // SAFETY: `me` is the live running thread.
+                if unsafe { lock.available(me) } {
+                    let st = if lock.is_abandoned_mutant() {
+                        (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32)
+                            .wrapping_add(index as u32)
+                    } else {
+                        index as u32
+                    };
+                    // Unless an object earlier in the list was
+                    // signalled meanwhile and got in first.
+                    if let Some(claim) = register.claim(st) {
+                        // SAFETY: `me` is live and `lock` covers an available object.
+                        let _ = unsafe { lock.take_object(object::TakeReason::Waiter(me, &claim)) };
+                    }
+                    break;
+                }
+                // SAFETY: `blocks` has room for `objects.len()` unlinked wait blocks.
+                unsafe {
                     let block = blocks.add(index);
                     prepare(block, object, index as u32, WAIT_ANY);
-                    object::link(object, block);
-                    linked = index + 1;
+                    lock.link(block);
                 }
+                linked = index + 1;
             }
-            if register.status().is_none() {
-                if deadline == Some(0) {
-                    let _ = register.claim_self(STATUS_TIMEOUT);
-                } else {
-                    must_be_able_to_block(old);
-                }
+        }
+        if register.status().is_none() {
+            if deadline == Some(0) {
+                let _ = register.claim_self(STATUS_TIMEOUT);
+            } else {
+                must_be_able_to_block(old);
             }
-            let timed = register.status().is_none() && deadline.is_some();
-            if let Some(due) = deadline.filter(|_| timed) {
-                // Set first, then look: setting clears what an earlier
-                // expiry may have left, and a timer that has already
-                // gone off by the time its block would be linked ends
-                // the wait here instead.
+        }
+        let timed = register.status().is_none() && deadline.is_some();
+        if let Some(due) = deadline.filter(|_| timed) {
+            // Set first, then look: setting clears what an earlier
+            // expiry may have left, and a timer that has already
+            // gone off by the time its block would be linked ends
+            // the wait here instead.
+            // SAFETY: `my_timer` and `timer_block` belong to the running thread.
+            unsafe {
                 timer::KeSetTimer(my_timer, due, core::ptr::null_mut());
                 let header = &raw mut (*my_timer).Header;
                 let lock = ObjectLock::take(header);
@@ -496,48 +515,57 @@ pub unsafe fn wait_objects_as(
                     let _ = register.claim_self(STATUS_TIMEOUT);
                 } else {
                     prepare(timer_block, header, STATUS_TIMEOUT, WAIT_ANY);
-                    object::link(header, timer_block);
+                    lock.link(timer_block);
                 }
             }
+        }
 
-            thread::sleep();
+        thread::sleep();
 
-            let status = register
-                .status()
-                .expect("a thread woke from a wait that nothing ended");
-            if timed {
-                // Not just cancelled: an expiry of this timer may be
-                // under way on another processor, and once this wait
-                // returns the thread, timer and all, may be freed.
+        let status = register
+            .status()
+            .expect("a thread woke from a wait that nothing ended");
+        if timed {
+            // Not just cancelled: an expiry of this timer may be
+            // under way on another processor, and once this wait
+            // returns the thread, timer and all, may be freed.
+            // SAFETY: `my_timer` and `timer_block` belong to the running thread.
+            unsafe {
                 timer::cancel_and_settle(my_timer);
                 withdraw(&raw mut (*my_timer).Header, timer_block);
             }
-            for (index, &object) in objects.iter().enumerate().take(linked) {
-                withdraw(object, blocks.add(index));
-            }
-            if alert.is_some() {
-                alertable_wait_over(me);
-            }
-            register.finish();
-            if status == STATUS_KERNEL_APC {
-                // Delivered, and the wait goes on, its time limit as it
-                // was. A wait entered above PASSIVE_LEVEL, ended by an
-                // APC queued as it began, just waits again.
-                if old == irql::PASSIVE_LEVEL {
-                    // Temporarily drop from `DISPATCH_LEVEL` to `APC_LEVEL` to
-                    // deliver a kernel APC inside the wait loop, then raise back.
+        }
+        for (index, &object) in objects.iter().enumerate().take(linked) {
+            // SAFETY: `object` is live and `blocks.add(index)` was linked above.
+            unsafe { withdraw(object, blocks.add(index)) };
+        }
+        if alert.is_some() {
+            // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
+            unsafe { alertable_wait_over(me) };
+        }
+        register.finish();
+        if status == STATUS_KERNEL_APC {
+            // Delivered, and the wait goes on, its time limit as it
+            // was. A wait entered above PASSIVE_LEVEL, ended by an
+            // APC queued as it began, just waits again.
+            if old == irql::PASSIVE_LEVEL {
+                // Temporarily drop from `DISPATCH_LEVEL` to `APC_LEVEL` to
+                // deliver a kernel APC inside the wait loop, then raise back.
+                // SAFETY: `old == PASSIVE_LEVEL`, so dropping to `APC_LEVEL` and
+                // returning to `DISPATCH_LEVEL` preserves the wait loop's IRQL.
+                unsafe {
                     arch::set_irql(nk_ntabi::pcr::APC_LEVEL);
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
-                    if user_interruptible && thread::is_terminating(me) {
-                        break nk_ntabi::status::STATUS_USER_APC as u32;
-                    }
                 }
-                continue;
+                if user_interruptible && cur.is_terminating() {
+                    break nk_ntabi::status::STATUS_USER_APC as u32;
+                }
             }
-            if status != WAKE_AND_LOOK {
-                break status;
-            }
+            continue;
+        }
+        if status != WAKE_AND_LOOK {
+            break status;
         }
     };
     // SAFETY: `me` is the running thread.
@@ -564,12 +592,13 @@ unsafe fn set_wait_irql(me: *mut thread::Thread, level: u8) {
 /// # Safety
 /// `thread` is a thread being created.
 pub unsafe fn init_thread(thread: *mut thread::Thread) {
-    // SAFETY: per the contract.
+    // SAFETY: `thread` is a live `Thread` being initialized.
     unsafe {
+        let th = &*thread;
         for index in 0..=TIMER_WAIT_BLOCK {
-            (&raw mut (*thread::wait_block(thread, index)).BlockState).write(WAIT_BLOCK_INACTIVE);
+            (&raw mut (*th.wait_block(index)).BlockState).write(WAIT_BLOCK_INACTIVE);
         }
-        timer::KeInitializeTimer(thread::timer(thread));
+        timer::KeInitializeTimer(th.timer());
     }
 }
 
@@ -606,31 +635,398 @@ pub(crate) fn yield_execution(
     Ok(0)
 }
 
-/// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).
-/// `kind` is 0 for a notification event, 1 for a synchronization event.
+/// Kind of kernel dispatcher event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum EventKind {
+    /// Manual-reset event (`NotificationEvent`): stays signaled until reset;
+    /// wakes all waiting threads.
+    Notification = 0,
+    /// Auto-reset event (`SynchronizationEvent`): wakes one waiter and resets
+    /// automatically.
+    Synchronization = 1,
+}
+
+/// Verify under `ObjectLock` that no waiter remains linked on `event`'s wait
+/// list before its storage is dropped.
 ///
 /// # Safety
-/// `event` points to writable storage for a `KEVENT`.
-pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
-    // SAFETY: per the contract.
+/// `event` points to a live, initialized `KEVENT`.
+unsafe fn assert_event_no_waiters(event: *mut KEVENT) {
+    // SAFETY: `event` is a live, initialized `KEVENT`.
+    let empty = unsafe { ObjectLock::take(&raw mut (*event).Header).wait_list_empty() };
+    if !empty {
+        crate::kd::bugcheck(format_args!(
+            "ke::Event dropped with active waiters on {event:p}"
+        ));
+    }
+}
+
+/// Pinned, initialized kernel dispatcher event (`KEVENT`).
+///
+/// # Invariants
+/// - `raw` holds an initialized `KEVENT` whose `DISPATCHER_HEADER.WaitListHead`
+///   is linked at this pinned address (`!Unpin` via [`Opaque`](crate::ob::object::Opaque)).
+/// - No safe by-value constructor exists; an `Event` is always constructed in a
+///   pinned location ([`Event::boxed`], [`Event::try_boxed`], [`Event::arced`],
+///   [`EventSlot::init`], [`StaticEvent::init`], or [`Event::init_at`]).
+/// - Dropping an `Event` acquires its dispatcher `ObjectLock` and bugchecks
+///   fail-stop if any waiter remains linked on `WaitListHead`.
+#[repr(transparent)]
+pub struct Event {
+    raw: crate::ob::object::Opaque<KEVENT>,
+}
+
+impl Event {
+    /// Initialize a `KEVENT` in place at `dst`.
+    ///
+    /// # Safety
+    /// `dst` must point to writable, properly aligned storage for `Event` that
+    /// is pinned at its final address for the entire lifetime of the event and
+    /// has no active waiters linked.
+    pub unsafe fn init_at(dst: *mut Self, kind: EventKind, signaled: bool) {
+        // SAFETY: `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>` (which
+        // wraps `UnsafeCell<KEVENT>`), so `dst.cast::<KEVENT>()` points directly
+        // to the `KEVENT` storage.
+        unsafe { init_event_raw(dst.cast::<KEVENT>(), kind, signaled) };
+    }
+
+    /// Fallibly allocate and initialize a pinned heap `Event`, returning
+    /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
+    pub fn try_boxed(
+        kind: EventKind,
+        signaled: bool,
+    ) -> Result<core::pin::Pin<alloc::boxed::Box<Self>>, nk_ntabi::status::NTSTATUS> {
+        let slot = crate::rt::try_box(core::mem::MaybeUninit::<Self>::uninit())?;
+        let raw = alloc::boxed::Box::into_raw(slot).cast::<Self>();
+        // SAFETY: `raw` is a uniquely owned heap allocation at its final address.
+        unsafe { Self::init_at(raw, kind, signaled) };
+        // SAFETY: `raw` was just initialized in place as a valid `Event`.
+        let boxed = unsafe { alloc::boxed::Box::from_raw(raw) };
+        Ok(alloc::boxed::Box::into_pin(boxed))
+    }
+
+    /// Allocate and initialize a pinned heap `Event`.
+    pub fn boxed(kind: EventKind, signaled: bool) -> core::pin::Pin<alloc::boxed::Box<Self>> {
+        Self::try_boxed(kind, signaled).expect("out of kernel pool memory for ke::Event")
+    }
+
+    /// Signal this event with no priority boost, returning the previous state.
+    #[inline]
+    pub fn set(self: core::pin::Pin<&Self>) -> i32 {
+        self.set_with_boost(0)
+    }
+
+    /// Signal this event with dynamic priority boost `increment`, returning the
+    /// previous state.
+    #[inline]
+    pub fn set_with_boost(self: core::pin::Pin<&Self>, increment: i32) -> i32 {
+        // SAFETY: `self` is a pinned, initialized `Event`.
+        unsafe { set_event_raw(self.raw.as_ptr(), increment) }
+    }
+
+    /// Reset this event to non-signaled, returning the previous state.
+    #[inline]
+    pub fn reset(self: core::pin::Pin<&Self>) -> i32 {
+        // SAFETY: `self` is a pinned, initialized `Event`.
+        unsafe { reset_event_raw(self.raw.as_ptr()) }
+    }
+
+    /// Clear this event to non-signaled.
+    #[inline]
+    pub fn clear(self: core::pin::Pin<&Self>) {
+        let _ = self.reset();
+    }
+
+    /// Wait for this event (non-alertable kernel-mode wait) with optional
+    /// relative/absolute NT timeout.
+    #[inline]
+    pub fn wait(self: core::pin::Pin<&Self>, timeout: Option<i64>) -> u32 {
+        // SAFETY: `self` is a pinned, initialized `Event` that stays live for
+        // the duration of this borrow.
+        unsafe { wait(Some(self.as_header_ptr()), timeout) }
+    }
+
+    /// Wait for this event with explicit processor mode and alertability.
+    #[inline]
+    pub fn wait_as(
+        self: core::pin::Pin<&Self>,
+        timeout: Option<i64>,
+        wait_mode: crate::svc::capture::PreviousMode,
+        alertable: bool,
+    ) -> u32 {
+        // SAFETY: `self` is a pinned, initialized `Event` that stays live for
+        // the duration of this borrow.
+        unsafe { wait_as(Some(self.as_header_ptr()), timeout, wait_mode, alertable) }
+    }
+
+    /// Raw `*mut KEVENT` pointer for passing to NT ABI structures (e.g. `IRP.UserEvent`).
+    #[inline(always)]
+    pub fn as_kevent_ptr(self: core::pin::Pin<&Self>) -> *mut KEVENT {
+        self.raw.as_ptr()
+    }
+
+    /// Raw `*mut DISPATCHER_HEADER` pointer for multi-object waits.
+    #[inline(always)]
+    pub fn as_header_ptr(self: core::pin::Pin<&Self>) -> *mut DISPATCHER_HEADER {
+        self.raw.as_ptr().cast()
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: `self` is an initialized, pinned `Event`.
+        unsafe { assert_event_no_waiters(self.raw.as_ptr()) };
+    }
+}
+
+/// Uninitialized, `!Unpin` storage for a pinned [`Event`] (typically on the
+/// stack via `core::pin::pin!(ke::EventSlot::new())`).
+///
+/// # Invariants
+/// - `raw` holds an initialized `KEVENT` at this pinned address iff
+///   `initialized` is `true`.
+/// - `Drop` verifies no waiters remain linked when `initialized` is `true`.
+pub struct EventSlot {
+    raw: crate::ob::object::Opaque<KEVENT>,
+    initialized: bool,
+}
+
+impl Default for EventSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventSlot {
+    /// Construct an uninitialized `EventSlot`.
+    pub const fn new() -> Self {
+        Self {
+            raw: crate::ob::object::Opaque::zeroed(),
+            initialized: false,
+        }
+    }
+
+    /// Initialize this pinned slot in place and return a `Pin<&Event>` view.
+    /// Panics (bugchecks in kernel) if initialized more than once.
+    pub fn init(
+        self: core::pin::Pin<&mut Self>,
+        kind: EventKind,
+        signaled: bool,
+    ) -> core::pin::Pin<&Event> {
+        // SAFETY: we never move `self.raw` out of the pinned slot; we only set
+        // the `initialized` flag and initialize `self.raw` in place.
+        let this = unsafe { self.get_unchecked_mut() };
+        assert!(
+            !this.initialized,
+            "ke::EventSlot initialized more than once"
+        );
+        // SAFETY: `this.raw` is pinned for the lifetime of `this` and uninitialized.
+        unsafe { init_event_raw(this.raw.as_ptr(), kind, signaled) };
+        this.initialized = true;
+        // SAFETY: `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>`, and
+        // `this.raw` is pinned and initialized.
+        unsafe { core::pin::Pin::new_unchecked(&*(this.raw.as_ptr().cast::<Event>())) }
+    }
+}
+
+impl Drop for EventSlot {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: `self.raw` was initialized at its pinned address.
+            unsafe { assert_event_no_waiters(self.raw.as_ptr()) };
+        }
+    }
+}
+
+/// Static or `SafeBody`-embedded pinned [`Event`] initialized once via
+/// [`nk_ke::BootOnce`].
+///
+/// # Invariants
+/// - `raw` holds an initialized `KEVENT` at this pinned address once `init`
+///   reaches `READY` (`BootOnce::get_or_init`).
+/// - Because `'static` or `Pin<&Self>` is required for initialization, `raw`
+///   can never move after its `WaitListHead` is initialized.
+pub struct StaticEvent {
+    raw: crate::ob::object::Opaque<KEVENT>,
+    init: nk_ke::BootOnce<()>,
+}
+
+impl Default for StaticEvent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticEvent {
+    /// Construct an uninitialized `StaticEvent`.
+    pub const fn new() -> Self {
+        Self {
+            raw: crate::ob::object::Opaque::zeroed(),
+            init: nk_ke::BootOnce::new(),
+        }
+    }
+
+    /// Initialize a `'static` event exactly once, bugchecking if called twice.
+    pub fn init(&'static self, kind: EventKind, signaled: bool) -> core::pin::Pin<&'static Event> {
+        let mut ran = false;
+        self.init.get_or_init(|| {
+            ran = true;
+            // SAFETY: `'static` storage is permanently pinned; `BootOnce`
+            // serializes the single initializing caller.
+            unsafe { init_event_raw(self.raw.as_ptr(), kind, signaled) };
+        });
+        assert!(ran, "ke::StaticEvent initialized more than once");
+        self.get()
+    }
+
+    /// Lazily initialize a `'static` event on first use and return its
+    /// `Pin<&'static Event>` handle (safe under concurrent first callers).
+    pub fn get_or_init(
+        &'static self,
+        kind: EventKind,
+        signaled: bool,
+    ) -> core::pin::Pin<&'static Event> {
+        self.init.get_or_init(|| {
+            // SAFETY: `'static` storage is permanently pinned; `BootOnce`
+            // serializes the single initializing caller.
+            unsafe { init_event_raw(self.raw.as_ptr(), kind, signaled) };
+        });
+        self.get()
+    }
+
+    /// Borrow an already-initialized `'static` event, or `None` if [`init`](Self::init)
+    /// has not yet completed.
+    #[inline]
+    pub fn try_get(&'static self) -> Option<core::pin::Pin<&'static Event>> {
+        self.init.try_get()?;
+        // SAFETY: `BootOnce::try_get()` proved initialization completed with
+        // `Acquire` synchronization and `'static` storage is pinned.
+        Some(unsafe { core::pin::Pin::new_unchecked(&*(self.raw.as_ptr().cast::<Event>())) })
+    }
+
+    /// Borrow an already-initialized `'static` event, bugchecking if called
+    /// before [`init`](Self::init).
+    #[inline]
+    pub fn get(&'static self) -> core::pin::Pin<&'static Event> {
+        self.try_get()
+            .expect("ke::StaticEvent::get called before init")
+    }
+}
+
+impl Drop for StaticEvent {
+    fn drop(&mut self) {
+        if self.init.try_get().is_some() {
+            // SAFETY: `self.raw` was initialized at its pinned address.
+            unsafe { assert_event_no_waiters(self.raw.as_ptr()) };
+        }
+    }
+}
+
+/// Initialize a raw driver- or ABI-owned `KEVENT` in place.
+///
+/// # Safety
+/// `event` must point to writable, properly aligned storage for a `KEVENT` with
+/// no active waiters linked.
+pub unsafe fn init_event_raw(event: *mut KEVENT, kind: EventKind, signaled: bool) {
+    // SAFETY: caller guarantees `event` points to writable `KEVENT` storage with no active waiters.
     unsafe {
         let header = &raw mut (*event).Header;
         header
             .cast::<u8>()
             .write_bytes(0, size_of::<DISPATCHER_HEADER>());
         (*header).Type.store(
-            if kind == 0 {
-                EVENT_NOTIFICATION_OBJECT
-            } else {
-                EVENT_SYNCHRONIZATION_OBJECT
+            match kind {
+                EventKind::Notification => EVENT_NOTIFICATION_OBJECT,
+                EventKind::Synchronization => EVENT_SYNCHRONIZATION_OBJECT,
             },
             Ordering::Relaxed,
         );
         (*header)
             .SignalState
-            .store(i32::from(state != 0), Ordering::Relaxed);
+            .store(i32::from(signaled), Ordering::Relaxed);
         object::init_wait_list(header);
     }
+}
+
+/// Signal a raw driver- or ABI-owned `KEVENT` with dynamic priority boost
+/// `increment`, returning the previous signal state.
+///
+/// # Safety
+/// `event` must point to a live, initialized `KEVENT`.
+pub unsafe fn set_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    let (previous, woken) = unsafe {
+        let lock = ObjectLock::take(&raw mut (*event).Header);
+        let previous = lock.set_signal_state(1);
+        (previous, lock.satisfy())
+    };
+    let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+    woken.ready_with_boost(boost);
+    previous
+}
+
+/// Atomically signal, satisfy waiters, and reset a raw `KEVENT`.
+///
+/// # Safety
+/// `event` must point to a live, initialized `KEVENT`.
+pub unsafe fn pulse_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    let (previous, woken) = unsafe {
+        let lock = ObjectLock::take(&raw mut (*event).Header);
+        let previous = lock.set_signal_state(1);
+        let woken = lock.satisfy();
+        lock.set_signal_state(0);
+        (previous, woken)
+    };
+    let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+    woken.ready_with_boost(boost);
+    previous
+}
+
+/// Reset a raw `KEVENT` to non-signaled, returning the previous state.
+///
+/// # Safety
+/// `event` must point to a live, initialized `KEVENT`.
+pub unsafe fn reset_event_raw(event: *mut KEVENT) -> i32 {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { ObjectLock::take(&raw mut (*event).Header) }.set_signal_state(0)
+}
+
+/// Clear a raw `KEVENT` to non-signaled.
+///
+/// # Safety
+/// `event` must point to a live, initialized `KEVENT`.
+pub unsafe fn clear_event_raw(event: *mut KEVENT) {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    let _ = unsafe { reset_event_raw(event) };
+}
+
+/// Locklessly read the signal state of a raw `KEVENT`.
+///
+/// # Safety
+/// `event` must point to a live, initialized `KEVENT`.
+pub unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { object::read_signal(&raw const (*event).Header) }
+}
+
+/// [`KeInitializeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeevent).
+/// `kind` is 0 for a notification event, 1 for a synchronization event.
+///
+/// # Safety
+/// `event` points to writable storage for a `KEVENT`.
+#[deprecated(
+    note = "use ke::Event / EventSlot / StaticEvent for NK events or ke::wait::init_event_raw for driver KEVENT pointers"
+)]
+pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
+    let kind = if kind == 0 {
+        EventKind::Notification
+    } else {
+        EventKind::Synchronization
+    };
+    // SAFETY: caller guarantees `event` points to writable `KEVENT` storage.
+    unsafe { init_event_raw(event, kind, state != 0) };
 }
 
 /// [`KeSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetevent).
@@ -639,19 +1035,12 @@ pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state:
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::set / set_with_boost for NK events or ke::wait::set_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let header = &raw mut (*event).Header;
-        let (previous, woken) = {
-            let lock = ObjectLock::take(header);
-            let previous = lock.set_signal_state(1);
-            (previous, object::satisfy(header))
-        };
-        let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
-        woken.ready_with_boost(boost);
-        previous
-    }
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { set_event_raw(event, increment) }
 }
 
 /// [`KePulseEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kepulseevent):
@@ -660,20 +1049,10 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
-pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, _increment: i32, _wait: u8) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let header = &raw mut (*event).Header;
-        let (previous, woken) = {
-            let lock = ObjectLock::take(header);
-            let previous = lock.set_signal_state(1);
-            let woken = object::satisfy(header);
-            lock.set_signal_state(0);
-            (previous, woken)
-        };
-        woken.ready();
-        previous
-    }
+#[deprecated(note = "use ke::wait::pulse_event_raw for driver/OB KEVENT pointers")]
+pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { pulse_event_raw(event, increment) }
 }
 
 /// [`KeResetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keresetevent).
@@ -681,13 +1060,12 @@ pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, _increment: i32, _wait
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::reset for NK events or ke::wait::reset_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let header = &raw mut (*event).Header;
-        let lock = ObjectLock::take(header);
-        lock.set_signal_state(0)
-    }
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { reset_event_raw(event) }
 }
 
 /// [`KeClearEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keclearevent):
@@ -695,18 +1073,24 @@ pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::clear for NK events or ke::wait::clear_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
-    // SAFETY: per the contract.
-    unsafe { KeResetEvent(event) };
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { clear_event_raw(event) };
 }
 
 /// [`KeReadStateEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstateevent).
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::is_signaled for NK events or ke::wait::read_state_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: per the contract.
-    unsafe { object::read_signal(&raw const (*event).Header) }
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
+    unsafe { read_state_event_raw(event) }
 }
 
 /// [`KeInitializeSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializesemaphore).
@@ -756,7 +1140,7 @@ pub unsafe extern "C" fn KeReleaseSemaphore(
                      (count {previous}, release {adjustment}, limit {limit})"
                 )),
             }
-            (previous, object::satisfy(header))
+            (previous, lock.satisfy())
         };
         woken.ready();
         previous
@@ -786,7 +1170,7 @@ pub unsafe fn try_release_semaphore(
                 return Err(nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED);
             };
             lock.set_signal_state(count);
-            (previous, object::satisfy(header))
+            (previous, lock.satisfy())
         };
         woken.ready();
         Ok(previous)
@@ -870,7 +1254,7 @@ pub unsafe extern "C" fn KeWaitForMultipleObjects(
             return nk_ntabi::status::STATUS_INVALID_PARAMETER;
         }
         let blocks = if wait_block_array.is_null() {
-            thread::wait_block(thread::current(), 0)
+            thread::CurrentThread::current().wait_block(0)
         } else {
             wait_block_array
         };
@@ -911,6 +1295,7 @@ pub unsafe extern "C" fn KeDelayExecutionThread(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)] // Exercises the exported Ke*Event C ABI directly.
 mod embedded_tests {
     use super::*;
 
@@ -1465,8 +1850,9 @@ mod embedded_tests {
                 _: *mut core::ffi::c_void,
             ) {
             }
-            let me = thread::current();
-            let reg = thread::wait_register(me);
+            let cur = thread::CurrentThread::current();
+            let me = cur.ptr();
+            let reg = cur.wait_register();
             let mut apc: nk_ntabi::ke::KAPC = core::mem::zeroed();
             crate::ke::apc::KeInitializeApc(
                 &raw mut apc,
@@ -1889,12 +2275,26 @@ mod embedded_tests {
             if objs[1].addr() < objs[0].addr() {
                 order.swap(0, 1);
             }
-            let _l0 = ObjectLock::take_sorted(objs[order[0]]);
-            let _l1 = ObjectLock::take_sorted(objs[order[1]]);
-            satisfy_wait_all(&reg, &objs, thread::current());
+            let mut locks = [None, None];
+            locks[order[0]] = Some(ObjectLock::take_sorted(objs[order[0]]));
+            locks[order[1]] = Some(ObjectLock::take_sorted(objs[order[1]]));
+            satisfy_wait_all(&reg, &locks, thread::current());
+            drop(locks[order[1]].take());
+            drop(locks[order[0]].take());
         }
         if states() != 0b11 {
             return Err("wait for all consumed objects after losing the wait register");
+        }
+        // Exercise pinned `EventSlot` and `Event::try_boxed`.
+        let mut slot = core::pin::pin!(super::EventSlot::new());
+        let ev = slot.as_mut().init(super::EventKind::Synchronization, false);
+        if ev.set() != 0 || ev.wait(Some(0)) != 0 || ev.wait(Some(0)) != STATUS_TIMEOUT {
+            return Err("EventSlot synchronization wait failed");
+        }
+        let boxed = super::Event::try_boxed(super::EventKind::Notification, true)
+            .map_err(|_| "Event::try_boxed failed")?;
+        if boxed.as_ref().wait(Some(0)) != 0 || boxed.as_ref().set() != 1 {
+            return Err("Event::try_boxed notification wait failed");
         }
         Ok(())
     }

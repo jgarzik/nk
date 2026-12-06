@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 
 use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::ke::thread;
 use crate::ke::thread::Thread;
 use crate::ke::wait;
-use crate::ps::KeGetCurrentThread;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, counter
 /// # Safety
 /// `eof` is initialized, `fm` is held by the current thread, IRQL <= `APC_LEVEL`.
 unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
-    let me = KeGetCurrentThread();
+    let me = thread::current();
     loop {
         // SAFETY: holding `fm`.
         let owner = unsafe { (*eof).owner_thread };
@@ -189,7 +189,11 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
         let wptr = waiter.as_mut_ptr();
         // SAFETY: stack-owned `EofWaiter` stays alive until signalled and unlinked.
         unsafe {
-            wait::KeInitializeEvent(&raw mut (*wptr).event, 0, 0);
+            wait::init_event_raw(
+                &raw mut (*wptr).event,
+                crate::ke::EventKind::Notification,
+                false,
+            );
             let head = &raw mut (*eof).wait_list;
             let blink = (*head).Blink;
             (*wptr).entry.Flink = head;
@@ -263,7 +267,7 @@ pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *m
     }
     if !wake_event.is_null() {
         // SAFETY: unlinked waiter is still waiting on its stack `KEVENT`.
-        unsafe { wait::KeSetEvent(wake_event, 1, 0) };
+        unsafe { wait::set_event_raw(wake_event, 1) };
     }
 }
 
@@ -285,7 +289,7 @@ pub unsafe extern "C" fn FsRtlGetIoAtEof(
     if eof.is_null() || acquired.is_null() {
         return STATUS_SUCCESS;
     }
-    let me = KeGetCurrentThread();
+    let me = thread::current();
     // SAFETY: caller holds `eof->header->FastMutex` per `FsRtlGetIoAtEof` contract.
     unsafe {
         let owner = (*eof).owner_thread;

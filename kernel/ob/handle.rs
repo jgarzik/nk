@@ -1736,7 +1736,7 @@ mod embedded_tests {
     fn new_event() -> Result<*mut u8, &'static str> {
         let body = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
         // SAFETY: fresh storage of an event's size.
-        unsafe { wait::KeInitializeEvent(body.cast(), 1, 0) };
+        unsafe { wait::init_event_raw(body.cast(), crate::ke::EventKind::Synchronization, false) };
         Ok(body)
     }
 
@@ -1905,7 +1905,7 @@ mod embedded_tests {
             object::dereference(body);
             // The creator lets go: the handle alone keeps the object.
             object::dereference(body);
-            if wait::KeSetEvent(body.cast(), 0, 0) != 0 {
+            if wait::set_event_raw(body.cast(), 0) != 0 {
                 return Err("an object kept alive by a handle was not usable");
             }
             if close(handle) != STATUS_SUCCESS || close(handle) != STATUS_INVALID_HANDLE {

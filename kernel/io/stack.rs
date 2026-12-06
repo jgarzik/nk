@@ -72,7 +72,11 @@ pub unsafe fn send_synchronous(
             },
             done: core::mem::zeroed(),
         }));
-        ke::wait::KeInitializeEvent(&raw mut (*waiting).done, 0, 0);
+        ke::wait::init_event_raw(
+            &raw mut (*waiting).done,
+            crate::ke::EventKind::Notification,
+            false,
+        );
         (*request).UserIosb = &raw mut (*waiting).status_block;
         (*request).UserEvent = &raw mut (*waiting).done;
         irp::requestor_keeps(request);
@@ -92,7 +96,9 @@ pub unsafe fn send_synchronous(
         // Nothing is owed if the routine is unwound: the request and
         // what it points to are left as they are.
         let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && ke::wait::KeReadStateEvent(&raw mut (*waiting).done) == 0 {
+        if returned != STATUS_PENDING
+            && ke::wait::read_state_event_raw(&raw mut (*waiting).done) == 0
+        {
             crate::kd::verify(format_args!(
                 "a driver returned {:#010x} for a request (major {major:#x}, minor {minor:#x}) \
                  it had not completed",
@@ -176,7 +182,11 @@ pub unsafe fn ioctl_synchronous(
             },
             done: core::mem::zeroed(),
         }));
-        ke::wait::KeInitializeEvent(&raw mut (*waiting).done, 0, 0);
+        ke::wait::init_event_raw(
+            &raw mut (*waiting).done,
+            crate::ke::EventKind::Notification,
+            false,
+        );
         let out_raw = Box::into_raw(out_vec.into_boxed_slice());
         let out_ptr = if output_len == 0 {
             core::ptr::null_mut()
@@ -207,7 +217,9 @@ pub unsafe fn ioctl_synchronous(
             return (STATUS_INSUFFICIENT_RESOURCES, 0, Vec::new());
         }
         let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && ke::wait::KeReadStateEvent(&raw mut (*waiting).done) == 0 {
+        if returned != STATUS_PENDING
+            && ke::wait::read_state_event_raw(&raw mut (*waiting).done) == 0
+        {
             crate::kd::verify(format_args!(
                 "a driver returned {:#010x} for synchronous IOCTL {code:#010x} \
                  it had not completed",

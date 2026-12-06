@@ -42,7 +42,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     r.check("cpu.pcr", ke::pcr::self_test);
     r.check("cpu.breakpoint", ke::trap_self_test);
     r.check("cpu.fp-preserved", arch::fp_trap_test);
-    r.check("ke.irql-and-locks", ke::irql::self_test);
+    r.check("ke.irql-and-locks", ke::irql::testing::self_test);
     r.check("ke.interrupts", ke::interrupt::self_test);
     r.check("ke.entropy.register-race", ke::entropy::self_test);
     r.check("mm.frames", mm::frames_self_test);

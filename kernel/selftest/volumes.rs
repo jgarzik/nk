@@ -250,7 +250,7 @@ unsafe fn partition_info(
     unsafe {
         let mut room = [0u8; core::mem::size_of::<PARTITION_INFORMATION_EX>()];
         let mut done: KEVENT = core::mem::zeroed();
-        crate::ke::wait::KeInitializeEvent(&raw mut done, 0, 0);
+        crate::ke::wait::init_event_raw(&raw mut done, crate::ke::EventKind::Notification, false);
         let mut status = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,

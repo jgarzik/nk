@@ -843,7 +843,13 @@ pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
             alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
         };
         let wide: Vec<u16> = full.encode_utf16().collect();
-        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+            name_utf16: &wide,
+            pid: 0,
+            base: image.base,
+            size: image.size,
+            system_mode: true,
+        });
     }
     Ok(image)
 }
@@ -904,7 +910,13 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
             alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
         };
         let wide: Vec<u16> = full.encode_utf16().collect();
-        crate::ps::notify::notify_image_load(&wide, 0, image.base, image.size, true);
+        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+            name_utf16: &wide,
+            pid: 0,
+            base: image.base,
+            size: image.size,
+            system_mode: true,
+        });
     }
     Ok(image)
 }

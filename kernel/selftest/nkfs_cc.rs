@@ -709,11 +709,17 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         let mut events: [CACHE_UNINITIALIZE_EVENT; 2] = unsafe { core::mem::zeroed() };
         for e in &mut events {
             // SAFETY: the event on this stack.
-            unsafe { crate::ke::wait::KeInitializeEvent(&raw mut e.Event, 0, 0) };
+            unsafe {
+                crate::ke::wait::init_event_raw(
+                    &raw mut e.Event,
+                    crate::ke::EventKind::Notification,
+                    false,
+                )
+            };
         }
         let state = |e: &mut CACHE_UNINITIALIZE_EVENT| {
             // SAFETY: the event on this stack.
-            unsafe { crate::ke::wait::KeReadStateEvent(&raw mut e.Event) }
+            unsafe { crate::ke::wait::read_state_event_raw(&raw mut e.Event) }
         };
         // SAFETY: cached file objects; events on this stack, signalled
         // before it ends (the map is deleted below).
@@ -1230,16 +1236,22 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         // SAFETY: a zeroed event, initialised before use.
         let mut event: CACHE_UNINITIALIZE_EVENT = unsafe { core::mem::zeroed() };
         // SAFETY: the event on this stack.
-        unsafe { crate::ke::wait::KeInitializeEvent(&raw mut event.Event, 0, 0) };
+        unsafe {
+            crate::ke::wait::init_event_raw(
+                &raw mut event.Event,
+                crate::ke::EventKind::Notification,
+                false,
+            )
+        };
         // SAFETY: a cached nkfs file; the event lives until signalled
         // (waited for below).
         let kept =
             unsafe { cc::map::CcUninitializeCacheMap(file, core::ptr::null(), &raw mut event) };
         // SAFETY: as above.
-        let early = unsafe { crate::ke::wait::KeReadStateEvent(&raw mut event.Event) };
+        let early = unsafe { crate::ke::wait::read_state_event_raw(&raw mut event.Event) };
         let waited = cc::lazy::CcWaitForCurrentLazyWriterActivity();
         // SAFETY: as above.
-        let late = unsafe { crate::ke::wait::KeReadStateEvent(&raw mut event.Event) };
+        let late = unsafe { crate::ke::wait::read_state_event_raw(&raw mut event.Event) };
         // SAFETY: nkfs's pointers.
         let scm = unsafe { (*sop).SharedCacheMap };
         if late == 0 {

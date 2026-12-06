@@ -909,8 +909,7 @@ pub fn create_user_process<'s>(
     };
 
     if !caller_suspended {
-        // SAFETY: `th_ref` is a live suspended `ETHREAD`.
-        unsafe { crate::ke::thread::resume_thread(th_ref.as_ptr()) };
+        let _ = th_ref.resume();
     }
     Ok(STATUS_SUCCESS)
 }

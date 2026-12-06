@@ -84,14 +84,14 @@ unsafe fn release_active_slot_locked(queue: *mut KQUEUE) -> object::Woken {
     // SAFETY: per caller contract.
     unsafe {
         let header = &raw mut (*queue).Header;
-        let _lock = ObjectLock::take(header);
+        let lock = ObjectLock::take(header);
         unlink_if_linked(thread::queue_link_ptr());
         (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
         if !is_rundown(queue)
             && (*queue).CurrentCount < (*queue).MaximumCount
             && !is_empty(&raw mut (*queue).EntryListHead)
         {
-            object::satisfy_one(header)
+            lock.satisfy_one()
         } else {
             object::Woken::none()
         }
@@ -225,7 +225,7 @@ unsafe fn insert(queue: *mut KQUEUE, entry: *mut LIST_ENTRY, at_head: bool) -> i
         }
         let prev = lock.add_signal_state(1);
         let woken = if !is_rundown(queue) && (*queue).CurrentCount < (*queue).MaximumCount {
-            object::satisfy_one(header)
+            lock.satisfy_one()
         } else {
             object::Woken::none()
         };
@@ -412,7 +412,7 @@ pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
             thread::clear_queue_from_link(&mut attach, link);
         }
         (*queue).CurrentCount = 0;
-        let woken = object::abandon_all(header, STATUS_ABANDONED_WAIT_0 as u32);
+        let woken = lock.abandon_all(STATUS_ABANDONED_WAIT_0 as u32);
         let head = &raw mut (*queue).EntryListHead;
         let first = if is_empty(head) {
             core::ptr::null_mut()

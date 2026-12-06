@@ -326,7 +326,11 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
         for (i, &pfn) in pfns.iter().enumerate() {
             pages.add(i).write(pfn);
         }
-        crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         let sent = paging::synchronous_page_write(
             file_ptr,
             mdl,
@@ -378,7 +382,11 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         (*mdl).StartVa = core::ptr::null_mut();
         (*mdl).ByteCount = PAGE_SIZE as u32;
         mdl.add(1).cast::<u64>().write(pa / PAGE_SIZE as u64);
-        crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         let sent = paging::page_read(
             file_ptr,
             mdl,

@@ -70,7 +70,7 @@ unsafe fn wake_waiters(mut head: *mut Waiter) {
         // SAFETY: per caller contract; read `next` before waking.
         unsafe {
             let next = (*head).next;
-            wait::KeSetEvent((*head).event, 0, 0);
+            wait::set_event_raw((*head).event, 0);
             head = next;
         }
     }
@@ -234,7 +234,13 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<Mappe
                 }
                 let mut event = MaybeUninit::<KEVENT>::uninit();
                 // SAFETY: stack event, signalled before this block ends.
-                unsafe { wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+                unsafe {
+                    wait::init_event_raw(
+                        event.as_mut_ptr(),
+                        crate::ke::EventKind::Notification,
+                        false,
+                    )
+                };
                 let mut waiter = Waiter {
                     next: core::ptr::null_mut(),
                     event: event.as_mut_ptr(),
@@ -513,7 +519,13 @@ pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
             }
             let mut event = MaybeUninit::<KEVENT>::uninit();
             // SAFETY: stack event, signalled before this block ends.
-            unsafe { wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+            unsafe {
+                wait::init_event_raw(
+                    event.as_mut_ptr(),
+                    crate::ke::EventKind::Notification,
+                    false,
+                )
+            };
             let mut waiter = Waiter {
                 next: core::ptr::null_mut(),
                 event: event.as_mut_ptr(),

@@ -56,7 +56,6 @@ use crate::svc::capture::Requestor;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
@@ -118,34 +117,21 @@ pub(super) type KernelRemovedPort = RemovedPort<
     CallbackTarget,
 >;
 
-/// Heap-allocated `KEVENT` owned via [`Arc`] so synchronous reply/connect
-/// waiters can never suffer a use-after-free on timeout races.
+/// Heap-allocated pinned [`ke::Event`] owned via [`Arc`] so synchronous
+/// reply/connect waiters can never suffer a use-after-free on timeout races.
 pub(super) struct WaiterEvent {
-    ev: UnsafeCell<KEVENT>,
+    ev: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
 }
-
-// SAFETY: `KEVENT` synchronization is mediated by the kernel dispatcher lock.
-unsafe impl Sync for WaiterEvent {}
-// SAFETY: `KEVENT` can be signaled from any thread.
-unsafe impl Send for WaiterEvent {}
 
 impl WaiterEvent {
     pub(super) fn new() -> Arc<Self> {
-        // SAFETY: `KEVENT` is a POD struct initialized immediately below.
-        let ev = unsafe { core::mem::zeroed() };
-        let w = Arc::new(Self {
-            ev: UnsafeCell::new(ev),
-        });
-        // SAFETY: freshly initialized notification event before sharing.
-        unsafe {
-            wait::KeInitializeEvent(w.ev.get(), 0 /* NotificationEvent */, 0)
-        };
-        w
+        Arc::new(Self {
+            ev: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
+        })
     }
 
     pub(super) fn signal(&self) {
-        // SAFETY: `self.ev` is a live `KEVENT`.
-        unsafe { wait::KeSetEvent(self.ev.get(), 0, 0) };
+        self.ev.as_ref().set();
     }
 
     pub(super) fn wait_until(
@@ -161,15 +147,7 @@ impl WaiterEvent {
                 nk_ke::wait::deadline(due, crate::ke::time::system_time())
             }
         });
-        // SAFETY: `self.ev` is kept alive by the caller's `Arc`.
-        unsafe {
-            wait::wait_as(
-                Some(self.ev.get().cast::<DISPATCHER_HEADER>()),
-                deadline,
-                mode,
-                alertable,
-            ) as NTSTATUS
-        }
+        self.ev.as_ref().wait_as(deadline, mode, alertable) as NTSTATUS
     }
 }
 
@@ -243,13 +221,13 @@ impl AlpcPort {
     /// Signal this port's readiness event.
     pub(super) fn signal_ready(&self) {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
     }
 
     /// Clear this port's readiness event.
     pub(super) fn clear_ready(&self) {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeClearEvent(self.ready.as_ptr()) };
+        unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
     }
 
     /// Wait on this port's readiness event with optional deadline and alertability.

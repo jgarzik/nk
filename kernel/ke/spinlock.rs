@@ -334,22 +334,8 @@ const _: () = {
 
 /// Number of ranked NK spin locks currently held on this processor.
 pub fn held_depth() -> usize {
-    held(|h| h.depth())
-}
-
-/// Update this processor's record of the locks it holds. The caller is
-/// at `DISPATCH_LEVEL` or above, so stays on this processor.
-///
-/// The update runs with interrupts off. An interrupt handler may take a
-/// lock too (the console, a DPC queue), and one arriving half-way
-/// through an update would read, and then overwrite, a record that is
-/// not yet whole. Masking interrupts costs less than raising the IRQL to
-/// `HIGH_LEVEL` and back, and keeps them out as surely.
-fn held<R>(update: impl FnOnce(&mut nk_ke::Held) -> R) -> R {
-    let _irq = arch::InterruptsOff::new();
-    // SAFETY: with interrupts off nothing else runs on this processor,
-    // and the reference ends with the closure.
-    update(unsafe { arch::percpu().held() })
+    let irq = arch::InterruptsOff::new();
+    super::percpu::PerCpu::held_depth(&irq)
 }
 
 /// Raise to the level of `rank` and enter the lock `id` in the record:
@@ -358,7 +344,11 @@ fn held<R>(update: impl FnOnce(&mut nk_ke::Held) -> R) -> R {
 /// `SpinLock<T>`.
 fn enter(id: usize, rank: Rank) -> u8 {
     let old_irql = irql::raise(rank.level());
-    if let Err(v) = held(|held| held.acquire(id, rank as u8)) {
+    let res = {
+        let irq = arch::InterruptsOff::new();
+        super::percpu::PerCpu::held_acquire(&irq, id, rank as u8)
+    };
+    if let Err(v) = res {
         irql::violation(v);
     }
     old_irql
@@ -367,37 +357,60 @@ fn enter(id: usize, rank: Rank) -> u8 {
 /// Strike the lock `id` from the record and go back to `old_irql`: the
 /// reverse of [`enter`], once the lock's word is free.
 fn leave(id: usize, old_irql: u8) {
-    if let Err(v) = held(|held| held.release(id)) {
+    let res = {
+        let irq = arch::InterruptsOff::new();
+        super::percpu::PerCpu::held_release(&irq, id)
+    };
+    if let Err(v) = res {
         irql::violation(v);
     }
     irql::lower(old_irql);
 }
 
 /// Record entering a single dispatcher [`ObjectLock`](super::object::ObjectLock)
-/// at [`Rank::DispatcherObject`]. Raises IRQL to `DISPATCH_LEVEL` and verifies
-/// no lock at or above `Rank::DispatcherObject` is already held.
-pub(super) fn enter_object_lock(id: usize) -> u8 {
-    enter(id, Rank::DispatcherObject)
+/// at [`Rank::DispatcherObject`]. Raises IRQL to `DISPATCH_LEVEL`, accounts for
+/// the RAII spin guard, snapshots `irql_depth`, and verifies rank ordering.
+pub(super) fn enter_object_lock(id: usize) -> (u8, u8) {
+    enter_guard(id, Rank::DispatcherObject)
 }
 
 /// Undo [`enter_object_lock`].
-pub(super) fn leave_object_lock(id: usize, old_irql: u8) {
-    leave(id, old_irql);
+pub(super) fn leave_object_lock(id: usize, old_irql: u8, irql_depth: u8) {
+    leave_guard(id, old_irql, Some(irql_depth));
 }
 
 /// Record entering one lock in a strictly ascending address-ordered `WaitAll`
 /// set of dispatcher [`ObjectLock`](super::object::ObjectLock)s.
-pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize) {
+pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize, u8) {
     let old_irql = irql::raise(Rank::DispatcherObject.level());
-    match held(|h| h.acquire_same_sorted(id, Rank::DispatcherObject as u8)) {
-        Ok(prev_id) => (old_irql, prev_id),
+    let res = {
+        let irq = arch::InterruptsOff::new();
+        let r =
+            super::percpu::PerCpu::held_acquire_same_sorted(&irq, id, Rank::DispatcherObject as u8)
+                .map(|prev_id| (prev_id, super::percpu::PerCpu::irql_depth(&irq) as u8));
+        if r.is_ok() {
+            super::percpu::PerCpu::spin_guard_enter_masked(&irq);
+        }
+        r
+    };
+    match res {
+        Ok((prev_id, irql_depth)) => (old_irql, prev_id, irql_depth),
         Err(v) => irql::violation(v),
     }
 }
 
 /// Undo [`enter_object_lock_sorted`].
-pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8) {
-    if let Err(v) = held(|h| h.release_same_sorted(id, prev_id)) {
+pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8, irql_depth: u8) {
+    let err = {
+        let irq = arch::InterruptsOff::new();
+        if super::percpu::PerCpu::irql_depth(&irq) as u8 != irql_depth {
+            Some(nk_ke::Violation::NotInnermost)
+        } else {
+            super::percpu::PerCpu::spin_guard_leave_masked(&irq);
+            super::percpu::PerCpu::held_release_same_sorted(&irq, id, prev_id).err()
+        }
+    };
+    if let Some(v) = err {
         irql::violation(v);
     }
     irql::lower(old_irql);
@@ -436,13 +449,8 @@ fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
     let old_irql = irql::raise(rank.level());
     let res = {
         let irq = arch::InterruptsOff::new();
-        let cpu = arch::percpu();
-        // SAFETY: interrupts are masked on this processor across `held` and `irql_stack`.
-        let r = unsafe {
-            cpu.held()
-                .acquire(id, rank as u8)
-                .map(|()| cpu.irql_stack().depth() as u8)
-        };
+        let r = super::percpu::PerCpu::held_acquire(&irq, id, rank as u8)
+            .map(|()| super::percpu::PerCpu::irql_depth(&irq) as u8);
         if r.is_ok() {
             super::percpu::PerCpu::spin_guard_enter_masked(&irq);
         }
@@ -460,16 +468,13 @@ fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
 fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
     let err = {
         let irq = arch::InterruptsOff::new();
-        let cpu = arch::percpu();
-        // SAFETY: interrupts are masked on this processor across `irql_stack` and `held`.
         let depth_mismatch = expected_irql_depth
-            .is_some_and(|expected| unsafe { cpu.irql_stack() }.depth() as u8 != expected);
+            .is_some_and(|expected| super::percpu::PerCpu::irql_depth(&irq) as u8 != expected);
         if depth_mismatch {
             Some(nk_ke::Violation::NotInnermost)
         } else {
             super::percpu::PerCpu::spin_guard_leave_masked(&irq);
-            // SAFETY: interrupts are masked on this processor.
-            unsafe { cpu.held() }.release(id).err()
+            super::percpu::PerCpu::held_release(&irq, id).err()
         }
     };
     if let Some(v) = err {
@@ -562,6 +567,13 @@ impl<T> SpinLock<T> {
             leave_guard(self.id(), old_irql, None);
             None
         }
+    }
+
+    /// Raw pointer to the guarded value (for pre-publication in-place
+    /// initialization of `Opaque<T>` fields before the owning object is shared).
+    #[inline(always)]
+    pub(in crate::ke) fn data_ptr(&self) -> *mut T {
+        self.value.get()
     }
 
     /// Take the lock even if it is held, checking nothing. For the path

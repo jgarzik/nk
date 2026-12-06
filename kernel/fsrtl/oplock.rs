@@ -359,7 +359,7 @@ unsafe fn wake_waiters(waiters: Vec<Waiter>) {
                 Waiter::Sync { event } => {
                     // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
                     unsafe {
-                        wait::KeSetEvent(event, 1, 0);
+                        wait::set_event_raw(event, 1);
                     }
                 }
             }
@@ -964,7 +964,13 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     // Wait for the exclusive holder we just broke to acknowledge, then re-try.
                     let mut ev = MaybeUninit::<KEVENT>::zeroed();
                     // SAFETY: stack event, waited on before returning.
-                    unsafe { wait::KeInitializeEvent(ev.as_mut_ptr(), 0, 0) };
+                    unsafe {
+                        wait::init_event_raw(
+                            ev.as_mut_ptr(),
+                            crate::ke::EventKind::Notification,
+                            false,
+                        )
+                    };
                     let should_wait = {
                         let g = OPLOCK_LOCK.lock();
                         // SAFETY: holding `OPLOCK_LOCK`.
@@ -1168,7 +1174,13 @@ unsafe fn check_or_break_impl(
                     // Register synchronous waiter BEFORE dropping `OPLOCK_LOCK` so we
                     // cannot miss a concurrent acknowledgement!
                     // SAFETY: stack event stays alive until `KeWaitForSingleObject` completes.
-                    unsafe { wait::KeInitializeEvent(sync_event.as_mut_ptr(), 0, 0) };
+                    unsafe {
+                        wait::init_event_raw(
+                            sync_event.as_mut_ptr(),
+                            crate::ke::EventKind::Notification,
+                            false,
+                        )
+                    };
                     obj.waiters.push(Waiter::Sync {
                         event: sync_event.as_mut_ptr(),
                     });

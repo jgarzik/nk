@@ -254,7 +254,7 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let done = &raw mut (*waiting).done;
-        crate::ke::wait::KeInitializeEvent(done, 0, 0);
+        crate::ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
         (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         let was_enabled = crate::ps::IoSetThreadHardErrorMode(0);
         let returned = crate::io::irp::IofCallDriver(top, request);
         crate::ps::IoSetThreadHardErrorMode(was_enabled);
-        if returned != STATUS_PENDING && crate::ke::wait::KeReadStateEvent(done) == 0 {
+        if returned != STATUS_PENDING && crate::ke::wait::read_state_event_raw(done) == 0 {
             // The driver may still complete the request, or pass it
             // down: the block it writes and the stack it names stay
             // (as `io::stack` leaves a request).

@@ -297,7 +297,7 @@ pub(crate) fn associate_wait_completion_packet(
         let signaled_now = unsafe {
             let lock = ObjectLock::take(target_hdr);
             if lock.signal_state() > 0 {
-                ke_obj::take(target_hdr, ke_obj::TakeReason::Wcp);
+                lock.take_object(ke_obj::TakeReason::Wcp);
                 true
             } else {
                 let block = wcp_ref.wait_block.as_ptr();
@@ -308,7 +308,7 @@ pub(crate) fn associate_wait_completion_packet(
                 wcp_ref.wait_gen.store(assoc_gen, Ordering::Release);
                 // Self-reference keeps `wcp` alive while linked on `target_hdr`.
                 object::reference(wcp_ref.as_ptr().cast());
-                ke_obj::link(target_hdr, block);
+                lock.link(block);
                 false
             }
         };
@@ -371,13 +371,13 @@ pub(crate) fn cancel_wait_completion_packet(
         let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
         // SAFETY: `target_hdr` and `wcp_ref` are live; `op_lock` prevents concurrent associate.
         let unlinked = unsafe {
-            let _lock = ObjectLock::take(target_hdr);
+            let lock = ObjectLock::take(target_hdr);
             let block = wcp_ref.wait_block.as_ptr();
             if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
                 && (&raw const (*block).Object).read() == target_hdr.cast()
                 && wcp_ref.wait_gen.load(Ordering::Acquire) == snap_gen
             {
-                ke_obj::unlink(block);
+                lock.unlink(block);
                 true
             } else {
                 false
@@ -896,7 +896,7 @@ impl WorkerFactory {
     /// Signal the factory's synchronization wake event outside `self.state`.
     fn signal_wake(&self) {
         // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
-        unsafe { crate::ke::wait::KeSetEvent(self.wake.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(self.wake.as_ptr(), 0) };
     }
 }
 
@@ -967,9 +967,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
                 }
             };
             let registered = if pushed {
-                // SAFETY: `th_ref` keeps `th_ptr` alive; `bind_worker_factory`
-                // atomically checks against `on_thread_exit` under `Thread`'s `ObjectLock`.
-                let attached = unsafe { (*th_ptr).bind_worker_factory(wf.clone()) };
+                let attached = th_ref.bind_worker_factory(wf.clone());
                 if !attached {
                     let mut st = wf.state.lock();
                     if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
@@ -980,14 +978,10 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
             } else {
                 false
             };
-            // SAFETY: `th_ref` is a live thread created suspended above; if
-            // registration could not complete, mark it terminating before resume.
-            unsafe {
-                if !registered {
-                    crate::ke::thread::request_terminate(th_ptr, STATUS_INSUFFICIENT_RESOURCES);
-                }
-                let _ = crate::ke::thread::resume_thread(th_ptr);
+            if !registered {
+                th_ref.request_terminate(STATUS_INSUFFICIENT_RESOURCES);
             }
+            let _ = th_ref.resume();
             registered
         }
         Err(err_st) => {

@@ -455,7 +455,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
         worker_exiting: AtomicBool::new(false),
     };
     // SAFETY: local KEVENT.
-    unsafe { wait::KeInitializeEvent(&raw mut ctx.done, 0, 0) };
+    unsafe { wait::init_event_raw(&raw mut ctx.done, crate::ke::EventKind::Notification, false) };
     let before_threads = thread::count();
     let cancelled_before = CANCELLED.load(Ordering::Acquire);
     let spawn = thread::create(

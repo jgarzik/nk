@@ -319,7 +319,7 @@ pub fn init() -> Result<(), &'static str> {
     .ok_or("no memory for LSA_AUTHENTICATION_INITIALIZED event")?;
     // SAFETY: fresh zeroed `KEVENT`; initialize as unsignaled NotificationEvent (0).
     unsafe {
-        crate::ke::wait::KeInitializeEvent(ev_body.cast(), 0, 0);
+        crate::ke::wait::init_event_raw(ev_body.cast(), crate::ke::EventKind::Notification, false);
         if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
             let _ = ob::security::set(ev_body, &sd);
         }

@@ -215,7 +215,7 @@ pub extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
 }
 
 /// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
-static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, usize)>> =
+static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, object::ObRef<object::Untyped>)>> =
     SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new());
 
 /// Remove all properties attached to `object_addr` when the object is deleted,
@@ -230,30 +230,22 @@ pub fn clear_properties(object_addr: usize) {
                 .map(|pos| props.swap_remove(pos).2)
         };
         let Some(val) = removed else { break };
-        if val != 0 {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(val);
-            // SAFETY: `set_property` took an OB reference when storing `val`.
-            unsafe { object::dereference(ptr) };
-        }
+        drop(val);
     }
 }
 
-fn get_property(object: *mut c_void, key: *const c_void) -> *mut c_void {
-    if object.is_null() {
+fn get_property(obj: usize, key_id: usize) -> *mut c_void {
+    if obj == 0 {
         return core::ptr::null_mut();
     }
-    let (obj, k) = (object.addr(), key.addr());
     let props = PROPERTIES.lock();
     props
         .iter()
-        .find(|&&(o, key_id, _)| o == obj && key_id == k)
-        .map_or(core::ptr::null_mut(), |&(_, _, val)| {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(val);
-            // SAFETY: Windows `PsGet{Thread,Job}Property` takes an OB reference
-            // under the property lock before returning; the caller releases it
-            // via `ObDereferenceObject`.
-            unsafe { object::reference(ptr) };
-            ptr.cast()
+        .find(|&&(o, k, _)| o == obj && k == key_id)
+        .map_or(core::ptr::null_mut(), |(_, _, val)| {
+            // Windows `PsGet{Thread,Job}Property` hands the caller an OB
+            // reference that it later releases via `ObDereferenceObject`.
+            val.clone().into_raw().cast()
         })
 }
 
@@ -263,8 +255,8 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (obj, k, v) = (object.addr(), key.addr(), value.addr());
-    if v == 0 {
+    let (obj, k) = (object.addr(), key.addr());
+    if value.is_null() {
         let removed = {
             let mut props = PROPERTIES.lock();
             props
@@ -272,13 +264,7 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
                 .position(|&(o, key_id, _)| o == obj && key_id == k)
                 .map(|pos| props.swap_remove(pos).2)
         };
-        if let Some(old) = removed
-            && old != 0
-        {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(old);
-            // SAFETY: releasing the OB reference taken on insertion.
-            unsafe { object::dereference(ptr) };
-        }
+        drop(removed);
         return STATUS_SUCCESS;
     }
     let mut props = PROPERTIES.lock();
@@ -290,15 +276,18 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
     }
     // SAFETY: `PsSet{Thread,Job}Property` stores an OB-managed object and holds
     // a reference until removed or the owning thread/job is deleted.
-    unsafe { object::reference(value.cast()) };
-    props.push((obj, k, v));
+    let owned = unsafe {
+        object::reference(value.cast());
+        object::ObRef::adopt(value.cast())
+    };
+    props.push((obj, k, owned));
     STATUS_SUCCESS
 }
 
 /// `PsGetJobProperty`: retrieve a property previously attached to `job` under
 /// `key`, or null if absent.
 pub extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut c_void {
-    get_property(job, key)
+    get_property(job.addr(), key.addr())
 }
 
 /// `PsSetJobProperty`: attach or remove (`value == null`) a property on `job`.
@@ -324,7 +313,7 @@ pub extern "C" fn PsGetThreadProperty(
     if flags & !1 != 0 {
         return core::ptr::null_mut();
     }
-    get_property(thread.cast(), key)
+    get_property(thread.addr(), key.addr())
 }
 
 /// `PsSetThreadProperty`: attach or remove (`value == null`) a property on

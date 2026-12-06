@@ -473,22 +473,31 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
     hits
 }
 
+/// Parameters for [`notify_image_load`].
+pub struct ImageLoadInfo<'a> {
+    pub name_utf16: &'a [u16],
+    pub pid: u64,
+    pub base: u64,
+    pub size: usize,
+    pub system_mode: bool,
+}
+
 /// Safe convenience wrapper to dispatch registered load-image callbacks at
 /// `PASSIVE_LEVEL` when an image is loaded (driver or `SEC_IMAGE` view).
-pub fn notify_image_load(name_utf16: &[u16], pid: u64, base: u64, size: usize, system_mode: bool) {
+pub fn notify_image_load(load: ImageLoadInfo<'_>) {
     if !has_image_callbacks() {
         return;
     }
-    let us = nk_rtl::counted::unicode_string_clamped(name_utf16);
+    let us = nk_rtl::counted::unicode_string_clamped(load.name_utf16);
     let byte_len = us.Length;
     // `IMAGE_INFO.Properties`: bits 0..8 = `ImageAddressingMode`
     // (`IMAGE_ADDRESSING_MODE_32BIT = 3` on Windows 64-bit), bit 8 (`0x100`) = `SystemModeImage`.
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;
     let info = IMAGE_INFO {
-        Properties: IMAGE_ADDRESSING_MODE_32BIT | if system_mode { 1 << 8 } else { 0 },
-        ImageBase: core::ptr::with_exposed_provenance_mut(base as usize),
+        Properties: IMAGE_ADDRESSING_MODE_32BIT | if load.system_mode { 1 << 8 } else { 0 },
+        ImageBase: core::ptr::with_exposed_provenance_mut(load.base as usize),
         ImageSelector: 0,
-        ImageSize: size,
+        ImageSize: load.size,
         ImageSectionNumber: 0,
     };
     let name_ptr = if byte_len == 0 {
@@ -497,7 +506,7 @@ pub fn notify_image_load(name_utf16: &[u16], pid: u64, base: u64, size: usize, s
         &raw const us
     };
     // SAFETY: `us` and `info` live on this stack frame for the duration of the call.
-    unsafe { dispatch_image(name_ptr, pid, &raw const info) };
+    unsafe { dispatch_image(name_ptr, load.pid, &raw const info) };
 }
 
 /// Dispatch registered load-image notify routines at `PASSIVE_LEVEL`.

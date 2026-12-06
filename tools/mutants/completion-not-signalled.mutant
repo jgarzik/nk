@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/io/irp.rs
-remove:             ke::wait::KeSetEvent(event, boost, 0);
+remove:             ke::wait::set_event_raw(event, boost);

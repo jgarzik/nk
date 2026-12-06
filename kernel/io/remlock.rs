@@ -48,7 +48,11 @@ pub unsafe extern "C" fn IoInitializeRemoveLockEx(
     unsafe {
         (*lock).Removed.store(0, Ordering::Relaxed);
         (*lock).IoCount.store(1, Ordering::Relaxed);
-        wait::KeInitializeEvent(&raw mut (*lock).RemoveEvent, 1, 0);
+        wait::init_event_raw(
+            &raw mut (*lock).RemoveEvent,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
     }
 }
 
@@ -75,7 +79,7 @@ pub unsafe extern "C" fn IoAcquireRemoveLockEx(
         // the last.
         // SeqCst: pairs with `IoReleaseRemoveLockAndWaitEx`'s store(Removed)/fetch_sub(IoCount) Dekker.
         if count(lock).fetch_sub(1, Ordering::SeqCst) == 1 {
-            wait::KeSetEvent(&raw mut (*lock).RemoveEvent, 0, 0);
+            wait::set_event_raw(&raw mut (*lock).RemoveEvent, 0);
         }
         STATUS_DELETE_PENDING
     }
@@ -94,7 +98,7 @@ pub unsafe extern "C" fn IoReleaseRemoveLockEx(
     // SAFETY: per the contract.
     unsafe {
         if count(lock).fetch_sub(1, Ordering::AcqRel) == 1 {
-            wait::KeSetEvent(&raw mut (*lock).RemoveEvent, 0, 0);
+            wait::set_event_raw(&raw mut (*lock).RemoveEvent, 0);
         }
     }
 }

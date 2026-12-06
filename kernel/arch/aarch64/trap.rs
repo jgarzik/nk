@@ -776,22 +776,17 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
 
     if vector & 3 == 1 {
         super::gic::interrupt();
-        if from_user {
-            let me = crate::ke::thread::current();
-            if !me.is_null() {
-                // SAFETY: `me` is the live current `Thread`.
-                if unsafe { crate::ke::thread::is_terminating(me) } {
+        if from_user && let Some(me) = crate::ke::thread::CurrentThread::get() {
+            if me.is_terminating() {
+                return super::user::finish_user_trap_exit(frame);
+            }
+            if crate::ke::apc::user_pending() {
+                super::enable_interrupts();
+                let _ = super::user::deliver_user_apc(frame);
+                if me.is_terminating() {
                     return super::user::finish_user_trap_exit(frame);
                 }
-                if crate::ke::apc::user_pending() {
-                    super::enable_interrupts();
-                    let _ = super::user::deliver_user_apc(frame);
-                    // SAFETY: `me` is the live current `Thread`.
-                    if unsafe { crate::ke::thread::is_terminating(me) } {
-                        return super::user::finish_user_trap_exit(frame);
-                    }
-                    super::disable_interrupts();
-                }
+                super::disable_interrupts();
             }
         }
         return 0;

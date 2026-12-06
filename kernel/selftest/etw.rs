@@ -896,9 +896,7 @@ fn live_dump() -> Result<(), &'static str> {
     if capture() != STATUS_DEVICE_NOT_READY {
         return Err("a live dump was not refused as not ready");
     }
-    let old = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
-    let raised = capture();
-    crate::ke::irql::lower(old);
+    let raised = crate::ke::irql::at(crate::ke::irql::DISPATCH_LEVEL, capture);
     if raised != STATUS_INVALID_LEVEL {
         return Err("a live dump asked for at DISPATCH_LEVEL was not refused for the level");
     }
@@ -1030,9 +1028,7 @@ fn provider_registers() -> Result<(), &'static str> {
         return Err("an event written to nobody was not taken");
     }
     // Events are written from anywhere: a DPC's level, and above.
-    let old = crate::ke::irql::raise(crate::ke::irql::HIGH_LEVEL);
-    let raised = etw_write(handle, &data);
-    crate::ke::irql::lower(old);
+    let raised = crate::ke::irql::at(crate::ke::irql::HIGH_LEVEL, || etw_write(handle, &data));
     if raised != STATUS_SUCCESS {
         return Err("an event written at HIGH_LEVEL was not taken");
     }
@@ -2034,10 +2030,10 @@ fn wmi_event() -> Result<(), &'static str> {
     }
     // From a DPC's level too.
     let block = event_block(0x40, EVENT);
-    let old = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
-    // SAFETY: as above.
-    let raised = unsafe { IoWMIWriteEvent(block) };
-    crate::ke::irql::lower(old);
+    let raised = crate::ke::irql::at(crate::ke::irql::DISPATCH_LEVEL, || {
+        // SAFETY: as above.
+        unsafe { IoWMIWriteEvent(block) }
+    });
     if raised != STATUS_SUCCESS || crate::mm::pool::usage().blocks != before {
         return Err("an event fired at DISPATCH_LEVEL was not taken and freed");
     }

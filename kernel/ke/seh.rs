@@ -942,7 +942,8 @@ fn frame_of(
     interrupted: bool,
 ) -> Result<Frame, WalkError> {
     let stacks = unwind::stacks();
-    let mut read = |address| unwind::read_slot(&stacks, address);
+    // SAFETY: `stacks` describes live kernel stacks of the running thread/CPU.
+    let mut read = |address| unsafe { unwind::read_slot(&stacks, address) };
     let pc = cpu::pc(context);
     let regs = cpu::regs(context);
     *caller = *context;
@@ -1094,7 +1095,10 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
         }
         let mut frame = match frame_of(&current, &mut caller, interrupted) {
             Ok(frame) => frame,
-            Err(error) => unsearchable(record, context, error),
+            Err(error) => {
+                // SAFETY: `record` and `context` describe the exception being dispatched.
+                unsafe { unsearchable(record, context, error) }
+            }
         };
         let mut scope_index = 0;
         // Once; again for a frame taken over from an unwind this
@@ -1161,7 +1165,10 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     scope_index = dispatcher.ScopeIndex;
                     frame = match frame_of(&current, &mut caller, interrupted) {
                         Ok(frame) => frame,
-                        Err(error) => unsearchable(record, context, error),
+                        Err(error) => {
+                            // SAFETY: `record` and `context` describe the exception being dispatched.
+                            unsafe { unsearchable(record, context, error) }
+                        }
                     };
                 }
                 // SAFETY: per the contract.
@@ -1566,8 +1573,16 @@ unsafe fn raise_here(code: u32, chained: *mut EXCEPTION_RECORD) -> ! {
 /// Stop the system: the stack of the exception `record` cannot be
 /// searched for a handler. Never a guess: a frame that cannot be undone
 /// is named.
-fn unsearchable(record: *mut EXCEPTION_RECORD, context: *mut Context, error: WalkError) -> ! {
-    // SAFETY: the exception being dispatched.
+///
+/// # Safety
+/// `record` and `context` must point to the live exception record and context
+/// currently being dispatched.
+unsafe fn unsearchable(
+    record: *mut EXCEPTION_RECORD,
+    context: *mut Context,
+    error: WalkError,
+) -> ! {
+    // SAFETY: caller guarantees `record` and `context` describe the exception being dispatched.
     unsafe {
         unhandled(
             Unhandled::KernelMode,

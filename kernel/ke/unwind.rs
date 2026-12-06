@@ -122,8 +122,12 @@ pub fn stack_holding(address: u64) -> Option<Stack> {
         .find(|stack| stack.base <= address && address < stack.top)
 }
 
-/// Read the stack slot at `address`, if it is one.
-pub(super) fn read_slot(stacks: &Stacks, address: u64) -> Option<u64> {
+/// Read the stack slot at `address`, if it lies within `stacks`.
+///
+/// # Safety
+/// Every stack range in `stacks` must be a live mapped kernel stack of the
+/// running thread or processor that remains mapped for this call.
+pub(super) unsafe fn read_slot(stacks: &Stacks, address: u64) -> Option<u64> {
     let on = |stack: &Stack| {
         address
             .checked_add(8)
@@ -150,7 +154,8 @@ pub fn walk(
     mut visit: impl FnMut(&Frame),
 ) -> Result<usize, WalkError> {
     let stacks = stacks();
-    let mut read = |address| read_slot(&stacks, address);
+    // SAFETY: `stacks` describes live kernel stacks of the running thread/CPU.
+    let mut read = |address| unsafe { read_slot(&stacks, address) };
     let (mut regs, mut interrupted) = (*start, interrupted);
     for count in 0..MAX_FRAMES {
         let (pc, sp) = (unwind::pc(&regs), unwind::sp(&regs));

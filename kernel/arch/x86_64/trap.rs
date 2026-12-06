@@ -711,17 +711,14 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     if (vector >= 32 && vector != FAST_FAIL) || vector == u64::from(super::APC.0) {
         super::apic::interrupt(vector as u32);
         if from_user {
-            let me = crate::ke::thread::current();
-            // SAFETY: `me` is the running Ring 3 thread, now back at `PASSIVE_LEVEL`
-            // after EOI with no kernel frames or locks held.
-            if unsafe { crate::ke::thread::is_terminating(me) } {
+            let me = crate::ke::thread::CurrentThread::current();
+            if me.is_terminating() {
                 return super::user::finish_user_trap_exit(frame);
             }
             if crate::ke::apc::user_pending() {
                 super::enable_interrupts();
                 let _ = super::user::deliver_user_apc_from_trap(frame);
-                // SAFETY: `me` is the running Ring 3 thread.
-                if unsafe { crate::ke::thread::is_terminating(me) } {
+                if me.is_terminating() {
                     return super::user::finish_user_trap_exit(frame);
                 }
                 super::disable_interrupts();

@@ -1186,10 +1186,10 @@ fn deferred_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         return Err("an open file's handle did not give its object");
     };
     let closed = file::close(only);
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    // The reference taken above, given up: the last one.
-    drop(held);
-    irql::lower(old);
+    irql::at(irql::DISPATCH_LEVEL, || {
+        // The reference taken above, given up: the last one.
+        drop(held);
+    });
     if closed != STATUS_SUCCESS {
         return Err("the handle of a file with a reference left did not close");
     }

@@ -47,9 +47,10 @@ pub struct PerCpu {
     dpc_running_since: OwnerCell<u64, ThisCpu>,
 }
 
-// SAFETY: a processor only touches the non-atomic part of its own
-// `PerCpu`, and only at HIGH_LEVEL, where nothing else on that processor
-// can interleave (see `held`).
+// SAFETY: every non-atomic field of `PerCpu` is either interior-synchronized by
+// its own lock (`dpcs`, `timers`, `dispatcher`, `entropy`) or accessed solely on
+// the owning processor with local interrupts masked (`held`, `irql_stack`, and
+// the `OwnerCell<_, ThisCpu>` fields).
 unsafe impl Sync for PerCpu {}
 
 impl PerCpu {
@@ -99,28 +100,73 @@ impl PerCpu {
         self.ticks.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The locks this processor holds.
-    ///
-    /// # Safety
-    /// The caller is running on the processor this belongs to, with
-    /// interrupts off (or at HIGH_LEVEL), and drops the reference before
-    /// they can arrive again: an interrupt handler may take a lock, and
-    /// must not find the record half updated.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn held(&self) -> &mut Held {
-        // SAFETY: per the contract, this is the only live reference.
-        unsafe { &mut *self.held.get() }
+    /// Depth of the held-spinlock stack on the current processor.
+    #[inline]
+    pub fn held_depth(_irq: &arch::InterruptsOff) -> usize {
+        // SAFETY: interrupts are masked on this processor, and `arch::percpu()`
+        // always refers to the current processor with no re-entrant callback.
+        unsafe { (*arch::percpu().held.get()).depth() }
     }
 
-    /// This processor's LIFO stack of `DISPATCH_LEVEL`+ raised-IRQL guards.
-    ///
-    /// # Safety
-    /// Caller must run on this processor with interrupts masked (or at
-    /// `HIGH_LEVEL`) and drop the reference before interrupts can arrive.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn irql_stack(&self) -> &mut IrqlStack<16> {
-        // SAFETY: per the contract, this is the only live reference.
-        unsafe { &mut *self.irql_stack.get() }
+    /// Record acquiring spinlock `id` at `rank` on the current processor.
+    #[inline]
+    pub fn held_acquire(
+        _irq: &arch::InterruptsOff,
+        id: usize,
+        rank: u8,
+    ) -> Result<(), nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().held.get()).acquire(id, rank) }
+    }
+
+    /// Record releasing spinlock `id` on the current processor.
+    #[inline]
+    pub fn held_release(_irq: &arch::InterruptsOff, id: usize) -> Result<(), nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().held.get()).release(id) }
+    }
+
+    /// Record acquiring an address-sorted `WaitAll` dispatcher lock `id` at `rank`.
+    #[inline]
+    pub fn held_acquire_same_sorted(
+        _irq: &arch::InterruptsOff,
+        id: usize,
+        rank: u8,
+    ) -> Result<usize, nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().held.get()).acquire_same_sorted(id, rank) }
+    }
+
+    /// Record releasing an address-sorted `WaitAll` dispatcher lock `id`.
+    #[inline]
+    pub fn held_release_same_sorted(
+        _irq: &arch::InterruptsOff,
+        id: usize,
+        prev_id: usize,
+    ) -> Result<(), nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().held.get()).release_same_sorted(id, prev_id) }
+    }
+
+    /// Depth of the `DISPATCH_LEVEL`+ raised-IRQL guard stack on the current processor.
+    #[inline]
+    pub fn irql_depth(_irq: &arch::InterruptsOff) -> usize {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().irql_stack.get()).depth() }
+    }
+
+    /// Push `old` onto the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
+    #[inline]
+    pub fn irql_push(_irq: &arch::InterruptsOff, old: u8) -> Result<u16, nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().irql_stack.get()).push(old) }
+    }
+
+    /// Pop `token` from the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
+    #[inline]
+    pub fn irql_pop(_irq: &arch::InterruptsOff, token: u16) -> Result<u8, nk_ke::Violation> {
+        // SAFETY: interrupts are masked on the current processor; non-reentrant.
+        unsafe { (*arch::percpu().irql_stack.get()).pop(token) }
     }
 
     /// Record entry into an NK Rust RAII spinlock guard on the current processor

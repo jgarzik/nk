@@ -215,11 +215,10 @@ pub static GROUPS: &[&Group] = &[&GROUP];
 
 use crate::arch;
 use crate::ke::thread::{
-    ANYWHERE, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
-    KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, begin, count,
-    create, create_referenced, create_unstarted, current, current_quantum, misc_flags_val,
-    object_field, priority_val, queued_on_processor, raise_ready_selftest, reconsider_selftest,
-    settle, settle_within, switches_here, yield_now,
+    ANYWHERE, CurrentThread, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
+    KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
+    create_referenced, create_unstarted, current, current_quantum, queued_on_processor,
+    raise_ready_selftest, reconsider_selftest, settle, settle_within, switches_here, yield_now,
 };
 use crate::ke::{irql, pcr};
 use crate::mm;
@@ -482,7 +481,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     let mut changes = 0;
     TRACE.store(0, Ordering::Relaxed);
     // SAFETY: static storage nothing waits on.
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 0, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Notification, false) };
 
     // Waiting: the new priority is the one it wakes with, here above
     // this thread's, so it runs before the setting of the event
@@ -493,7 +492,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     let was = set(waiting, NORMAL_PRIORITY + 4);
     let not_yet = TRACE.load(Ordering::Acquire);
     // SAFETY: a static, initialised event.
-    unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
     let woke = TRACE.load(Ordering::Acquire);
     changes += 1;
 
@@ -529,7 +528,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
                 core::hint::spin_loop();
             };
             // SAFETY: `OTHER` is an initialised static synchronisation event.
-            unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+            unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
             let after = current_quantum();
             if arch::percpu().ticks() == t0 {
                 QUANTUM_AFTER.store(u32::from(after), Ordering::Release);
@@ -543,7 +542,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     }
     QUANTUM_AFTER.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on (SynchronizationEvent = 1).
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
     let saved_prio = set(current(), NORMAL_PRIORITY + 2);
     let refilled = create_referenced(spend_then_signal, 0, NORMAL_PRIORITY + 1, 1 << me)?;
     for _ in 0..8 {
@@ -666,13 +665,13 @@ pub fn raise_ready_test() -> Result<u32, &'static str> {
         // An idle processor that is interrupted looks for work: a
         // run of interrupts, of a length that differs from round to
         // round, keeps them looking while the priority changes.
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        for _ in 0..1 + round % 24 {
-            for other in (0..processors).filter(|&other| other != me) {
-                reconsider_selftest(other);
+        irql::at(irql::DISPATCH_LEVEL, || {
+            for _ in 0..1 + round % 24 {
+                for other in (0..processors).filter(|&other| other != me) {
+                    reconsider_selftest(other);
+                }
             }
-        }
-        irql::lower(old);
+        });
         // A halted processor takes longer to start looking.
         for _ in 0..round % 509 {
             core::hint::spin_loop();
@@ -742,7 +741,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
             while ROUND.load(Ordering::Acquire) == round && !STOP.load(Ordering::Acquire) {
                 // SAFETY: the test holds the runner until this thread
                 // has ended.
-                let above = unsafe { priority_val(runner) } > PUSHER;
+                let above = unsafe { &*runner }.priority() > PUSHER;
                 if RAISED.load(Ordering::Acquire) && above {
                     outranked += 1;
                     if outranked == PATIENCE {
@@ -770,7 +769,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
     PARKED.store(0, Ordering::Release);
     AWAKE.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on; a synchronization event.
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
     let running = create_referenced(runner, 0, NORMAL_PRIORITY, 1 << there)?;
     let pushing = create_referenced(pusher, running as usize, PUSHER, 1 << there)?;
     let set = |new: u8| {
@@ -789,7 +788,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
         // little later each round, and over a wider span every so
         // often, the raise meets that moment.
         // SAFETY: a static, initialised event.
-        unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
         for _ in 0..(round % 128) << (round / 128 % 7) {
             core::hint::spin_loop();
         }
@@ -799,7 +798,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
         // times what it needs, in looks like its own.
         for _ in 0..4 * PATIENCE {
             // SAFETY: a thread this test holds a reference to.
-            let above = unsafe { priority_val(running) } > PUSHER;
+            let above = unsafe { &*running }.priority() > PUSHER;
             core::hint::black_box(
                 above
                     && RAISED.load(Ordering::Acquire)
@@ -819,7 +818,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
     // SAFETY: a static, initialised event; threads this test holds
     // references to, which it gives up here.
     unsafe {
-        wait::KeSetEvent(OTHER.ptr(), 0, 0);
+        wait::set_event_raw(OTHER.ptr(), 0);
         for thread in [pushing, running] {
             wait::wait(Some(thread.cast()), None);
             ob::object::dereference(thread.cast());
@@ -1135,12 +1134,13 @@ pub fn system_affinity_test() -> Result<u32, &'static str> {
         // SAFETY: a local.
         unsafe { KeRevertToUserGroupAffinityThread(&raw mut previous) };
     }
-    let me = current();
-    // SAFETY: the running thread's own fields.
-    let affinity = || unsafe { object_field::<u64>(me, layout::AFFINITY).read() };
+    let cur = CurrentThread::current();
+    let affinity = || {
+        cur.atomic_u64(layout::field::AFFINITY)
+            .load(Ordering::Acquire)
+    };
     let active =
-        // SAFETY: the running thread.
-        || unsafe { misc_flags_val(me) } & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
+        || cur.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
     let processors = crate::ke::smp::online_count() as u32;
     let online = crate::ke::smp::online();
     let own = affinity();
@@ -1195,10 +1195,10 @@ pub fn system_affinity_test() -> Result<u32, &'static str> {
         // At DISPATCH_LEVEL the thread stays where it is until the IRQL
         // comes down.
         let other = last - 1;
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let _ = set(1 << other);
-        let during = pcr::current_processor();
-        irql::lower(old);
+        let during = irql::at(irql::DISPATCH_LEVEL, || {
+            let _ = set(1 << other);
+            pcr::current_processor()
+        });
         // The move is made by an interrupt this lowering lets in.
         while pcr::current_processor() == last {
             core::hint::spin_loop();
@@ -1271,27 +1271,26 @@ pub fn steal_behind_test() -> Result<u32, &'static str> {
     // thread, so it is queued there, where it would rather be.
     let made = create(pinned, 0, NORMAL_PRIORITY, 1 << there)
         .and_then(|_| create_unstarted(free, 0, NORMAL_PRIORITY, 1 << there | 1 << me));
-    let waited = made.map(|thread| {
-        // SAFETY: a thread this test holds a reference to, not yet
-        // started; then waited for, and let go of.
-        unsafe {
-            object_field::<u32>(thread, layout::IDEAL_PROCESSOR).write(there as u32);
-            begin(thread);
+    let waited = match &made {
+        Ok(thread) => {
+            let _ = thread.set_ideal_processor(there as u32);
+            thread.begin();
             let queued_there = queued_on_processor(thread) == Some(there);
-            // This processor goes idle for as long as the wait lasts.
-            let status = wait::wait(Some(thread.cast()), Some(-100_000_000));
-            (queued_there, status)
+            // SAFETY: `thread` owns a live thread reference.
+            let status = unsafe { wait::wait(Some(thread.as_ptr().cast()), Some(-100_000_000)) };
+            Ok((queued_there, status))
         }
-    });
+        Err(e) => Err(*e),
+    };
     let ran = RAN.load(Ordering::Acquire);
     STOP.store(true, Ordering::Release);
     if let Ok(thread) = made {
-        // SAFETY: the reference `create_unstarted` gave; the thread
-        // has run by now or runs once the spinner has gone.
+        // SAFETY: `thread` owns a live thread reference; it has run by now or
+        // runs once the spinner has gone.
         unsafe {
-            wait::wait(Some(thread.cast()), None);
-            ob::object::dereference(thread.cast());
+            wait::wait(Some(thread.as_ptr().cast()), None);
         }
+        drop(thread);
     }
     settle(before);
     let (queued_there, status) = waited?;
@@ -1318,16 +1317,17 @@ pub fn identity_test() -> Result<u64, &'static str> {
         }
         // At DISPATCH_LEVEL the thread cannot move: what the
         // per-processor register leads to must be this processor's.
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let here = arch::hardware_processor();
-        if old != irql::PASSIVE_LEVEL
-            || platform_number(here) != Some(pcr::current_processor())
-            || arch::percpu_of(pcr::current_processor() as usize)
-                .is_none_or(|p| !core::ptr::eq(p, arch::percpu()))
-        {
-            WRONG.fetch_add(1, Ordering::Relaxed);
-        }
-        irql::lower(old);
+        let old = irql::current();
+        irql::at(irql::DISPATCH_LEVEL, || {
+            let here = arch::hardware_processor();
+            if old != irql::PASSIVE_LEVEL
+                || platform_number(here) != Some(pcr::current_processor())
+                || arch::percpu_of(pcr::current_processor() as usize)
+                    .is_none_or(|p| !core::ptr::eq(p, arch::percpu()))
+            {
+                WRONG.fetch_add(1, Ordering::Relaxed);
+            }
+        });
     }
     /// The processor number firmware's list gives hardware id `id`.
     fn platform_number(id: u64) -> Option<u32> {

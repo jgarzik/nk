@@ -99,7 +99,7 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
                 flags() >> THREAD_IO_PRIORITY_SHIFT & 7
             };
             if io < NORMAL
-                && thread == crate::ps::KeGetCurrentThread().cast()
+                && thread == crate::ke::thread::current().cast()
                 && thread.add(IO_BOOST_COUNT).cast::<u32>().read() != 0
             {
                 io = NORMAL;
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn IoApplyPriorityInfoThread(
     thread: *mut crate::ke::thread::Thread,
 ) -> NTSTATUS {
     let target = if thread.is_null() {
-        crate::ps::KeGetCurrentThread()
+        crate::ke::thread::current()
     } else {
         thread
     };

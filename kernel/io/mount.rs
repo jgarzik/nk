@@ -364,7 +364,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 unsafe { release(vpb) };
             }
             // SAFETY: `self.device` is live and `DeviceLock` was acquired before constructing `Self`.
-            unsafe { ke::wait::KeSetEvent(&raw mut (*self.device).DeviceLock, 0, 0) };
+            unsafe { ke::wait::set_event_raw(&raw mut (*self.device).DeviceLock, 0) };
         }
     }
 
@@ -416,7 +416,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
             }
             g.target = Some(target);
             let mut event = core::mem::zeroed::<KEVENT>();
-            ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
+            ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
             let mut iosb = IO_STATUS_BLOCK {
                 Status: 0,
                 Information: 0,

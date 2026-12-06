@@ -15,7 +15,7 @@
 
 use crate::io::mdl::MmMapLockedPagesSpecifyCache;
 use crate::io::service;
-use crate::ke::wait::{KeInitializeEvent, KeResetEvent, KeSetEvent, wait};
+use crate::ke::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
 use crate::ldr;
 use crate::mm::pool;
 use crate::test::{Group, Report};
@@ -340,7 +340,7 @@ unsafe extern "C" fn on_bind_adapter(
     };
 
     // SAFETY: `open_event` is initialized and reset before NdisOpenAdapterEx.
-    unsafe { KeResetEvent(event_ptr(&state.open_event)) };
+    unsafe { reset_event_raw(event_ptr(&state.open_event)) };
     let mut binding = core::ptr::null_mut();
     // SAFETY: called inside BindAdapterHandlerEx with NDIS's bind_context.
     let mut status = unsafe {
@@ -376,7 +376,7 @@ unsafe extern "C" fn on_open_adapter_complete(
     if let Some(state) = active_state() {
         state.open_status.store(status, Ordering::Release);
         // SAFETY: `open_event` is initialized for the lifetime of `ProtoState`.
-        unsafe { KeSetEvent(event_ptr(&state.open_event), 0, 0) };
+        unsafe { set_event_raw(event_ptr(&state.open_event), 0) };
     }
 }
 
@@ -397,7 +397,7 @@ unsafe extern "C" fn on_unbind_adapter(
     }
     // SAFETY: close the active binding inside UnbindAdapterHandlerEx.
     let mut status = unsafe {
-        KeResetEvent(event_ptr(&state.close_event));
+        reset_event_raw(event_ptr(&state.close_event));
         (state.api.close_adapter_ex)(binding)
     };
     if status == STATUS_PENDING {
@@ -415,7 +415,7 @@ unsafe extern "C" fn on_close_adapter_complete(_protocol_binding_context: *mut c
     if let Some(state) = active_state() {
         state.close_status.store(STATUS_SUCCESS, Ordering::Release);
         // SAFETY: `close_event` is initialized for the lifetime of `ProtoState`.
-        unsafe { KeSetEvent(event_ptr(&state.close_event), 0, 0) };
+        unsafe { set_event_raw(event_ptr(&state.close_event), 0) };
     }
 }
 
@@ -431,7 +431,7 @@ unsafe extern "C" fn on_oid_request_complete(
     if let Some(state) = active_state() {
         state.oid_status.store(status, Ordering::Release);
         // SAFETY: `oid_event` is initialized for the lifetime of `ProtoState`.
-        unsafe { KeSetEvent(event_ptr(&state.oid_event), 0, 0) };
+        unsafe { set_event_raw(event_ptr(&state.oid_event), 0) };
     }
 }
 
@@ -447,7 +447,7 @@ unsafe extern "C" fn on_send_nbls_complete(
     if let Some(state) = active_state() {
         state.send_done.store(true, Ordering::Release);
         // SAFETY: `send_event` is initialized for the lifetime of `ProtoState`.
-        unsafe { KeSetEvent(event_ptr(&state.send_event), 0, 0) };
+        unsafe { set_event_raw(event_ptr(&state.send_event), 0) };
     }
 }
 
@@ -524,7 +524,7 @@ unsafe extern "C" fn on_receive_nbls(
                     && &frame[14..need] == PONG_PAYLOAD
                 {
                     state.recv_matched.store(true, Ordering::Release);
-                    KeSetEvent(event_ptr(&state.recv_event), 0, 0);
+                    set_event_raw(event_ptr(&state.recv_event), 0);
                 }
                 nb = (*nb).next;
             }
@@ -581,7 +581,7 @@ unsafe extern "C" fn on_net_pnp_event(
         if code == NET_EVENT_RESTART {
             // SAFETY: signal `bound_event` once NDIS finishes restart and
             // wires up the open block's OID and send handlers.
-            unsafe { KeSetEvent(event_ptr(&state.bound_event), 0, 0) };
+            unsafe { set_event_raw(event_ptr(&state.bound_event), 0) };
         }
     }
     STATUS_SUCCESS
@@ -632,7 +632,7 @@ fn do_oid(
     // SAFETY: `oid_event` is initialized; `req` stays pinned on stack until
     // synchronous completion or `oid_event` signals.
     let mut status = unsafe {
-        KeResetEvent(event_ptr(&state.oid_event));
+        reset_event_raw(event_ptr(&state.oid_event));
         (state.api.oid_request)(binding, &raw mut req)
     };
     if status == STATUS_PENDING {
@@ -678,12 +678,36 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
     });
     // SAFETY: initialize every KEVENT as NotificationEvent (0), unsignaled (0).
     unsafe {
-        KeInitializeEvent(&raw mut state.open_event, 0, 0);
-        KeInitializeEvent(&raw mut state.bound_event, 0, 0);
-        KeInitializeEvent(&raw mut state.close_event, 0, 0);
-        KeInitializeEvent(&raw mut state.oid_event, 0, 0);
-        KeInitializeEvent(&raw mut state.send_event, 0, 0);
-        KeInitializeEvent(&raw mut state.recv_event, 0, 0);
+        init_event_raw(
+            &raw mut state.open_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        init_event_raw(
+            &raw mut state.bound_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        init_event_raw(
+            &raw mut state.close_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        init_event_raw(
+            &raw mut state.oid_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        init_event_raw(
+            &raw mut state.send_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        init_event_raw(
+            &raw mut state.recv_event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
     }
     let state_ptr = alloc::boxed::Box::into_raw(state);
     ACTIVE_STATE.store(state_ptr as usize, Ordering::Release);
@@ -847,7 +871,7 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                 st_ref.send_done.store(false, Ordering::Release);
                 // SAFETY: reset send_event and transmit the single NBL via NDIS.
                 unsafe {
-                    KeResetEvent(event_ptr(&st_ref.send_event));
+                    reset_event_raw(event_ptr(&st_ref.send_event));
                     (api.send_nbls)(binding, nbl, 0, 0);
                 }
                 let _ = wait_event_ms(&st_ref.send_event, 3000);

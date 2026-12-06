@@ -326,18 +326,19 @@ pub fn try_reference_thread_by_body(body: usize) -> Option<ObRef<crate::ke::thre
         return None;
     }
     let table = CID_TABLE.lock();
-    let found = table
+    let stored_body = table
         .slots
         .iter()
-        .any(|s| s.id != 0 && !s.is_process && s.body == body)
-        || table
-            .overflow
-            .values()
-            .any(|&(b, is_proc)| !is_proc && b == body);
-    if !found {
-        return None;
-    }
-    let ptr = core::ptr::with_exposed_provenance_mut::<crate::ke::thread::Thread>(body);
+        .find(|s| s.id != 0 && !s.is_process && s.body == body)
+        .map(|s| s.body)
+        .or_else(|| {
+            table
+                .overflow
+                .values()
+                .find(|&&(b, is_proc)| !is_proc && b == body)
+                .map(|&(b, _)| b)
+        })?;
+    let ptr = core::ptr::with_exposed_provenance_mut::<crate::ke::thread::Thread>(stored_body);
     // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
     // `thread::deleted` acquires `CID_TABLE` before pool free.
     if !unsafe { object::try_reference(ptr.cast()) } {

@@ -308,7 +308,7 @@ pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
 unsafe extern "C" fn sent(_: *mut DEVICE_OBJECT, _: *mut IRP, event: *mut c_void) -> NTSTATUS {
     // SAFETY: per the contract; the sender waits for the event before
     // it lets go of it.
-    unsafe { ke::wait::KeSetEvent(event.cast(), 0, 0) };
+    unsafe { ke::wait::set_event_raw(event.cast(), 0) };
     STATUS_MORE_PROCESSING_REQUIRED
 }
 
@@ -333,7 +333,7 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
     unsafe {
         let mut done: KEVENT = core::mem::zeroed();
         let done = &raw mut done;
-        ke::wait::KeInitializeEvent(done, 0, 0);
+        ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
         let location = irp::next_location(request);
         (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(sent);
         (*location).Context = done.cast();

@@ -53,7 +53,7 @@ pub unsafe fn io_control(
     unsafe {
         let waiting = block.cast::<Waiting>();
         let done = &raw mut (*waiting).done;
-        crate::ke::wait::KeInitializeEvent(done, 0, 0);
+        crate::ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
         (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
@@ -79,7 +79,7 @@ pub unsafe fn io_control(
         let next = (*request).CurrentStackLocation.sub(1);
         (*next).Flags |= stack_flags;
         let returned = crate::io::irp::IofCallDriver(device, request);
-        if returned != STATUS_PENDING && crate::ke::wait::KeReadStateEvent(done) == 0 {
+        if returned != STATUS_PENDING && crate::ke::wait::read_state_event_raw(done) == 0 {
             kd::verify(format_args!(
                 "a driver returned {:#010x} for control code {code:#x} without completing \
                  the request",

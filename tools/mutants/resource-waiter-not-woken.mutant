@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ex.resource.hand-over
 file: kernel/ex/resource.rs
-remove:             wait::KeSetEvent(&raw mut (*waiters).event, 0, 0);
+remove:             wait::set_event_raw(&raw mut (*waiters).event, 0);

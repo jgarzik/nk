@@ -8,7 +8,7 @@ use super::sysdll::{self, MappedSysDll};
 use crate::arch;
 use crate::ke::thread;
 use crate::mm::{self, PAGE_SIZE};
-use crate::ob::object::{self, ObRef};
+use crate::ob::object::ObRef;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -585,16 +585,51 @@ struct UserThreadStart {
     ntdll_base: u64,
 }
 
-fn user_thread_trampoline(arg: usize) {
-    // SAFETY: boxed by `create_thread` and leaked exclusively to this thread.
-    let start = *unsafe { Box::from_raw(arg as *mut UserThreadStart) };
-    let me = thread::current();
+/// Pending user-thread startup records indexed by slot number so
+/// `user_thread_trampoline` never casts an integer argument back into a pointer.
+static PENDING_USER_STARTS: crate::ke::SpinLock<alloc::vec::Vec<Option<UserThreadStart>>> =
+    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, alloc::vec::Vec::new());
+
+fn store_user_start(start: UserThreadStart) -> Result<usize, NTSTATUS> {
+    let mut slots = PENDING_USER_STARTS.lock();
+    if let Some(idx) = slots.iter().position(Option::is_none) {
+        slots[idx] = Some(start);
+        return Ok(idx);
+    }
+    if slots.try_reserve(1).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let idx = slots.len();
+    slots.push(Some(start));
+    Ok(idx)
+}
+
+fn update_user_start(slot: usize, teb_va: u64, ctx_va: u64, init_rsp: u64) {
+    if let Some(Some(start)) = PENDING_USER_STARTS.lock().get_mut(slot) {
+        start.teb_va = teb_va;
+        start.ctx_va = ctx_va;
+        start.init_rsp = init_rsp;
+    }
+}
+
+fn take_user_start(slot: usize) -> Option<UserThreadStart> {
+    let mut slots = PENDING_USER_STARTS.lock();
+    let val = slots.get_mut(slot).and_then(Option::take);
+    if slots.iter().all(Option::is_none) {
+        slots.clear();
+        slots.shrink_to_fit();
+    }
+    val
+}
+
+fn user_thread_trampoline(slot: usize) {
+    let start = take_user_start(slot)
+        .expect("user_thread_trampoline started without pending UserThreadStart slot");
+    let me = thread::CurrentThread::current();
     // If terminated before ever entering Ring 3 (e.g. `CREATE_SUSPENDED` thread
     // killed by `NtTerminateProcess`), exit cleanly after freeing `start`.
-    // SAFETY: `me` is the running thread.
-    if unsafe { thread::is_terminating(me) } {
-        // SAFETY: as above.
-        let st = unsafe { thread::exit_status(me) };
+    if me.is_terminating() {
+        let st = me.exit_status();
         notify_thread_exit(st);
         // SAFETY: `start` has been freed and no guards or callback frames are active.
         unsafe { thread::exit() };
@@ -647,39 +682,35 @@ pub fn create_thread(
             .ok_or(STATUS_INVALID_PARAMETER)?;
 
         // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
-        let start_box = Box::into_raw(Box::new(UserThreadStart {
+        let start_slot = store_user_start(UserThreadStart {
             teb_va: 0,
             ldr_init_rip: sysdll.ldr_initialize_thunk,
             init_rsp: 0,
             ctx_va: 0,
             ntdll_base: sysdll.ntdll_base,
-        }));
+        })?;
         let Ok(th) = thread::create_unstarted_unpublished(
             user_thread_trampoline,
-            start_box.addr(),
+            start_slot,
             thread::NORMAL_PRIORITY,
             thread::ANYWHERE,
         ) else {
-            // SAFETY: thread creation failed, so `start_box` is still ours.
-            drop(unsafe { Box::from_raw(start_box) });
+            let _ = take_user_start(start_slot);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
-        // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
-        // before `publish_cid` and create-notify dispatch so the thread is never
-        // globally visible with a less-restrictive default SD.
-        let (pid, tid) = unsafe {
-            if let Some(sd_bytes) = explicit_sd
-                && !crate::ob::security::set(th.cast(), sd_bytes)
-            {
-                thread::discard(th);
-                object::dereference(th.cast());
-                drop(Box::from_raw(start_box));
+        if let Some(sd_bytes) = explicit_sd {
+            // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
+            // before `publish_cid` and create-notify dispatch so the thread is never
+            // globally visible with a less-restrictive default SD.
+            if !unsafe { crate::ob::security::set(th.as_ptr().cast(), sd_bytes) } {
+                th.discard();
+                let _ = take_user_start(start_slot);
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            thread::assign_process(th, core::ptr::from_ref(process).cast_mut());
-            let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
-            (cid[0], cid[1])
-        };
+        }
+        // SAFETY: `th` is unstarted and exclusive to this creator.
+        unsafe { thread::assign_process(&th, process) };
+        let [pid, tid] = th.cid();
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
         let setup: Result<(u64, u64, u64), NTSTATUS> =
@@ -828,12 +859,8 @@ pub fn create_thread(
         let (teb_va, ctx_va, init_rsp) = match setup {
             Ok(v) => v,
             Err(st) => {
-                // SAFETY: `th` was never started; discard it and free `start_box`.
-                unsafe {
-                    thread::discard(th);
-                    object::dereference(th.cast());
-                    drop(Box::from_raw(start_box));
-                }
+                th.discard();
+                let _ = take_user_start(start_slot);
                 return Err(st);
             }
         };
@@ -846,42 +873,32 @@ pub fn create_thread(
         state.active_threads.fetch_add(1, Ordering::SeqCst);
         if state.thread_rundown.is_running_down_seqcst() {
             state.active_threads.fetch_sub(1, Ordering::SeqCst);
-            // SAFETY: `th` was never published or started; discard it and free `start_box`.
-            unsafe {
-                thread::discard(th);
-                object::dereference(th.cast());
-                drop(Box::from_raw(start_box));
-            }
+            th.discard();
+            let _ = take_user_start(start_slot);
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
 
-        // SAFETY: `th` is still unstarted; fill in `start_box`, `KTHREAD.Teb`,
-        // start address, and publish into `PspCidTable` only after all fields
-        // are populated.
+        update_user_start(start_slot, teb_va, ctx_va, init_rsp);
+        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` and start address
+        // before publishing into `PspCidTable`.
         unsafe {
-            (*start_box).teb_va = teb_va;
-            (*start_box).ctx_va = ctx_va;
-            (*start_box).init_rsp = init_rsp;
-            thread::set_teb(th, teb_va);
-            thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
-            process
-                .active_threads_atomic()
-                .fetch_add(1, Ordering::AcqRel);
-            thread::publish_cid(th);
+            thread::set_teb(&th, teb_va);
+            th.field_ptr(thread_layout::field::START_ADDRESS)
+                .write(start_address);
         }
+        process
+            .active_threads_atomic()
+            .fetch_add(1, Ordering::AcqRel);
+        th.publish_cid();
 
         super::notify::dispatch_thread(pid, tid, true);
 
-        // SAFETY: `th` has one caller reference from `create_unstarted`; wrap in `ObRef<Thread>`.
-        let th_ref = unsafe { ObRef::adopt_typed(th) };
         if suspended {
-            // SAFETY: `th` is unstarted.
-            unsafe { thread::mark_suspended(th) };
+            th.mark_suspended();
         } else {
-            // SAFETY: `th` is fully initialized and unstarted.
-            unsafe { thread::begin(th) };
+            th.begin();
         }
-        Ok(th_ref)
+        Ok(th)
     })
 }
 
@@ -897,10 +914,8 @@ pub fn terminate_other_threads(proc: &super::process::Process, exit_status: NTST
     let me = thread::current();
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
-        let th = th_ref.as_ptr();
-        if th != me {
-            // SAFETY: `th_ref` keeps `th` alive and `th != me`.
-            unsafe { thread::request_terminate(th, exit_status) };
+        if th_ref.as_ptr() != me {
+            th_ref.request_terminate(exit_status);
         }
     }
     // Wait for each sibling thread to finish exiting (bounded safety timeout).
@@ -1012,12 +1027,12 @@ pub fn mark_process_terminated(proc: &super::process::Process, exit_status: NTST
 /// and request clean termination of the calling thread at the syscall or trap
 /// boundary (unwinding any active `KeUserModeCallback` frames first).
 pub fn request_terminate_current_process(exit_status: NTSTATUS) {
-    let me = thread::current();
-    // SAFETY: `me` is the running thread.
-    let proc_ptr = unsafe {
-        thread::request_terminate(me, exit_status);
-        super::process::PsGetThreadProcess(me)
-    };
+    let me = thread::CurrentThread::current();
+    me.request_terminate(exit_status);
+    let proc_ptr = me
+        .atomic_ptr(thread_layout::field::PROCESS)
+        .load(Ordering::Acquire)
+        .cast::<super::process::Process>();
     if proc_ptr.is_null() {
         return;
     }
@@ -1043,13 +1058,13 @@ pub fn request_terminate_current_process(exit_status: NTSTATUS) {
 /// process's active thread count, dispatches thread-exit notify, and signals
 /// the `EPROCESS` dispatcher object if it was the last thread.
 pub fn notify_thread_exit(exit_status: NTSTATUS) {
-    let me = thread::current();
-    // SAFETY: `me` is the running thread.
-    let (proc_ptr, pid, tid) = unsafe {
-        let p = super::process::PsGetThreadProcess(me);
-        let cid = thread::object_field::<[u64; 2]>(me, thread_layout::CID).read();
-        (p, cid[0], cid[1])
-    };
+    let cur = thread::CurrentThread::current();
+    let me = cur.ptr();
+    let proc_ptr = cur
+        .atomic_ptr(thread_layout::field::PROCESS)
+        .load(Ordering::Acquire)
+        .cast::<super::process::Process>();
+    let [pid, tid] = cur.cid();
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }

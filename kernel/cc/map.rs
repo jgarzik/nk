@@ -629,7 +629,7 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
 /// `event` is a live `CACHE_UNINITIALIZE_EVENT`.
 unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
     // SAFETY: per the contract.
-    unsafe { crate::ke::wait::KeSetEvent(&raw mut (*event).Event, 0, 0) };
+    unsafe { crate::ke::wait::set_event_raw(&raw mut (*event).Event, 0) };
 }
 
 /// Take `pcm` off `scm`'s list, under the lock.

@@ -29,46 +29,49 @@ use nk_ntabi::ke::{DISPATCHER_HEADER, FAST_MUTEX, KMUTANT, LIST_ENTRY, MUTANT_OB
 use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::thread::{KERNEL_APC_DISABLE, MUTANT_LIST_HEAD};
 
-/// Leaf spinlock serializing all mutations and traversals of every thread's
+/// Witness token serializing all mutations and traversals of every thread's
 /// `MutantListHead` / `KMUTANT.MutantListEntry` (`ObjectLock` -> `MUTANT_LIST_LOCK`).
-static MUTANT_LIST_LOCK: SpinLock<()> = SpinLock::new(Rank::MutantList, ());
+struct MutantListLock;
 
-/// Link `entry` at the tail of `head` under [`MUTANT_LIST_LOCK`].
-///
-/// # Safety
-/// `head` and `entry` are live `LIST_ENTRY` nodes; `entry` is not currently linked.
-unsafe fn link_mutant_entry(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
-    let _g = MUTANT_LIST_LOCK.lock();
-    // SAFETY: per the contract; serialized by `MUTANT_LIST_LOCK`.
-    unsafe {
-        let last = (*head).Blink;
-        entry.write(LIST_ENTRY {
-            Flink: head,
-            Blink: last,
-        });
-        (&raw mut (*last).Flink).write(entry);
-        (&raw mut (*head).Blink).write(entry);
-    }
-}
+/// Leaf spinlock guarding every thread's `MutantListHead` / `KMUTANT.MutantListEntry`.
+static MUTANT_LIST_LOCK: SpinLock<MutantListLock> = SpinLock::new(Rank::MutantList, MutantListLock);
 
-/// Unlink `entry` from its owner's `MutantListHead` under [`MUTANT_LIST_LOCK`]
-/// if it is still linked, clearing `Flink`/`Blink` to null.
-///
-/// # Safety
-/// `entry` is a live `KMUTANT.MutantListEntry`.
-unsafe fn unlink_mutant_entry(entry: *mut LIST_ENTRY) {
-    let _g = MUTANT_LIST_LOCK.lock();
-    // SAFETY: per the contract; serialized by `MUTANT_LIST_LOCK`.
-    unsafe {
-        let LIST_ENTRY { Flink, Blink } = entry.read();
-        if !Blink.is_null() && !Flink.is_null() {
-            (&raw mut (*Blink).Flink).write(Flink);
-            (&raw mut (*Flink).Blink).write(Blink);
+impl MutantListLock {
+    /// Link `entry` at the tail of `head`.
+    ///
+    /// # Safety
+    /// `head` and `entry` are live `LIST_ENTRY` nodes; `entry` is not currently linked.
+    unsafe fn link(&mut self, head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
+        // SAFETY: `head` and `entry` are live nodes and `&mut self` holds `MUTANT_LIST_LOCK`.
+        unsafe {
+            let last = (*head).Blink;
+            entry.write(LIST_ENTRY {
+                Flink: head,
+                Blink: last,
+            });
+            (&raw mut (*last).Flink).write(entry);
+            (&raw mut (*head).Blink).write(entry);
         }
-        entry.write(LIST_ENTRY {
-            Flink: core::ptr::null_mut(),
-            Blink: core::ptr::null_mut(),
-        });
+    }
+
+    /// Unlink `entry` from its owner's `MutantListHead` if still linked,
+    /// clearing `Flink`/`Blink` to null.
+    ///
+    /// # Safety
+    /// `entry` is a live `KMUTANT.MutantListEntry`.
+    unsafe fn unlink(&mut self, entry: *mut LIST_ENTRY) {
+        // SAFETY: `entry` is a live node and `&mut self` holds `MUTANT_LIST_LOCK`.
+        unsafe {
+            let LIST_ENTRY { Flink, Blink } = entry.read();
+            if !Blink.is_null() && !Flink.is_null() {
+                (&raw mut (*Blink).Flink).write(Flink);
+                (&raw mut (*Flink).Blink).write(Blink);
+            }
+            entry.write(LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            });
+        }
     }
 }
 
@@ -119,7 +122,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
             // before dropping `MUTANT_LIST_LOCK` so `delete_mutant` on another
             // CPU cannot free the mutant before we take its `ObjectLock`.
             let pinned: Option<ObRef<KMUTANT>> = {
-                let _g = MUTANT_LIST_LOCK.lock();
+                let mut g = MUTANT_LIST_LOCK.lock();
                 let entry = (*head).Flink;
                 if entry == head {
                     break;
@@ -141,15 +144,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
                         // another CPU to unlink and free this mutant. Unlink it now
                         // under `MUTANT_LIST_LOCK` and move on without touching it
                         // after releasing the lock.
-                        let LIST_ENTRY { Flink, Blink } = entry.read();
-                        if !Blink.is_null() && !Flink.is_null() {
-                            (&raw mut (*Blink).Flink).write(Flink);
-                            (&raw mut (*Flink).Blink).write(Blink);
-                        }
-                        entry.write(LIST_ENTRY {
-                            Flink: core::ptr::null_mut(),
-                            Blink: core::ptr::null_mut(),
-                        });
+                        g.unlink(entry);
                         None
                     }
                 }
@@ -164,11 +159,13 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
                 if (&raw const (*mutant).OwnerThread).read().cast() != thread {
                     object::Woken::none()
                 } else {
-                    unlink_mutant_entry(&raw mut (*mutant).MutantListEntry);
+                    MUTANT_LIST_LOCK
+                        .lock()
+                        .unlink(&raw mut (*mutant).MutantListEntry);
                     (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
                     (&raw mut (*mutant).MutantFlags).write(1);
                     lock.set_signal_state(1);
-                    object::satisfy(header)
+                    lock.satisfy()
                 }
             };
             woken.ready();
@@ -194,7 +191,9 @@ pub unsafe extern "C" fn delete_mutant(body: *mut c_void) {
         if (&raw const (*mutant).OwnerThread).read().is_null() {
             return;
         }
-        unlink_mutant_entry(&raw mut (*mutant).MutantListEntry);
+        MUTANT_LIST_LOCK
+            .lock()
+            .unlink(&raw mut (*mutant).MutantListEntry);
         (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
         (&raw mut (*mutant).MutantFlags).write(1);
         lock.set_signal_state(1);
@@ -249,7 +248,9 @@ pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
             i16::from((&raw const (*mutant).ApcDisable).read()),
             Ordering::Relaxed,
         );
-        link_mutant_entry(mutant_list(thread), &raw mut (*mutant).MutantListEntry);
+        MUTANT_LIST_LOCK
+            .lock()
+            .link(mutant_list(thread), &raw mut (*mutant).MutantListEntry);
         abandoned
     }
 }
@@ -297,9 +298,11 @@ pub unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
                 (previous, object::Woken::none())
             } else {
                 (&raw mut (*mutex).OwnerThread).write(core::ptr::null_mut());
-                unlink_mutant_entry(&raw mut (*mutex).MutantListEntry);
+                MUTANT_LIST_LOCK
+                    .lock()
+                    .unlink(&raw mut (*mutex).MutantListEntry);
                 released = i16::from((&raw const (*mutex).ApcDisable).read());
-                (previous, object::satisfy(header))
+                (previous, lock.satisfy())
             }
         };
         woken.ready();
@@ -354,9 +357,11 @@ pub unsafe fn try_release_mutant(mutant: *mut KMUTANT) -> Result<i32, nk_ntabi::
                 (previous, object::Woken::none())
             } else {
                 (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
-                unlink_mutant_entry(&raw mut (*mutant).MutantListEntry);
+                MUTANT_LIST_LOCK
+                    .lock()
+                    .unlink(&raw mut (*mutant).MutantListEntry);
                 released = i16::from((&raw const (*mutant).ApcDisable).read());
-                (previous, object::satisfy(header))
+                (previous, lock.satisfy())
             }
         };
         woken.ready();
@@ -488,10 +493,7 @@ impl Drop for FastMutexUnsafeGuard {
 /// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled):
 /// whether the thread is in a critical or guarded region.
 pub extern "C" fn KeAreApcsDisabled() -> u8 {
-    // The kernel and special counts together: `CombinedApcDisable`.
-    // SAFETY: an aligned 32-bit field of the running thread's block.
-    let combined =
-        unsafe { thread::object_field::<u32>(thread::current(), KERNEL_APC_DISABLE).read() };
+    let combined = thread::CurrentThread::get().map_or(0, |me| me.thread().combined_apc_disable());
     u8::from(combined != 0)
 }
 
@@ -532,7 +534,7 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
         if count(mutex).fetch_add(1, Ordering::AcqRel) != 0 {
             // Someone waits: the mutex passes to one of them, held.
-            wait::KeSetEvent(&raw mut (*mutex).Event, 0, 0);
+            wait::set_event_raw(&raw mut (*mutex).Event, 0);
         }
     }
 }
@@ -633,7 +635,11 @@ pub unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
         (*mutex).Count.store(1, Ordering::Relaxed);
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
         (*mutex).Contention.store(0, Ordering::Relaxed);
-        wait::KeInitializeEvent(&raw mut (*mutex).Event, 1, 0);
+        wait::init_event_raw(
+            &raw mut (*mutex).Event,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
         (&raw mut (*mutex).OldIrql).write(0);
     }
 }
@@ -708,7 +714,11 @@ mod embedded_tests {
             (*fast).Count.store(1, Ordering::Relaxed);
             (&raw mut (*fast).Owner).write(core::ptr::null_mut());
             (*fast).Contention.store(0, Ordering::Relaxed);
-            wait::KeInitializeEvent(&raw mut (*fast).Event, 1, 0);
+            wait::init_event_raw(
+                &raw mut (*fast).Event,
+                crate::ke::EventKind::Synchronization,
+                false,
+            );
         }
     }
 

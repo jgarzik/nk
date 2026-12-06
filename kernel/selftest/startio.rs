@@ -404,7 +404,7 @@ fn cancel_test() -> Result<u32, &'static str> {
     // SAFETY: the event, the status block and the buffer outlive the
     // request, which is waited for here.
     let early = unsafe {
-        crate::ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
+        crate::ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
         let request = crate::io::build::IoBuildDeviceIoControlRequest(
             code(HELD),
             driver.device,

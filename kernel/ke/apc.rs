@@ -71,12 +71,10 @@ fn apc_state(thread: *mut thread::Thread, index: u8) -> *mut KAPC_STATE {
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
 fn queue(state: *mut KAPC_STATE, mode: i8) -> *mut LIST_ENTRY {
-    // SAFETY: only the address is formed.
-    unsafe {
-        (&raw mut (*state).ApcListHead)
-            .cast::<LIST_ENTRY>()
-            .add(mode as usize & 1)
-    }
+    state
+        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
+        .cast::<LIST_ENTRY>()
+        .wrapping_add(mode as usize & 1)
 }
 
 /// The current state's queue of kernel APCs.
@@ -130,11 +128,13 @@ pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<
     // SAFETY: per caller contract; `apc_lock` serializes `user_queue(target)`
     // with `KeInsertQueueApc`, `KeRemoveQueueApc`, and `pop_user_apc`.
     unsafe {
-        let _apc_lock = thread::apc_lock(target).lock();
+        let _apc_lock = (&*target).apc_lock().lock();
         if empty(user_queue(target)) {
             return None;
         }
-        let claimed = thread::wait_register(target).claim(nk_ntabi::status::STATUS_USER_APC as u32);
+        let claimed = (&*target)
+            .wait_register()
+            .claim(nk_ntabi::status::STATUS_USER_APC as u32);
         if claimed.is_some() {
             user_pending_slot(target).fetch_or(1, Ordering::Release);
         }
@@ -161,7 +161,7 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
         // the user APC queue while popping one entry.
         let popped = unsafe {
             let head = user_queue(me);
-            let _lock = thread::apc_lock(me).lock();
+            let _lock = (&*me).apc_lock().lock();
             if empty(head) {
                 user_pending_slot(me).store(0, Ordering::Release);
                 None
@@ -185,22 +185,22 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
             }
         };
         let (apc, kernel, mut normal, mut context, mut arg1, mut arg2) = popped?;
-        let old_irql = irql::raise(APC_LEVEL);
-        // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
-        // `APC_LEVEL` through SEH.
-        let _ = unsafe {
-            kernel.call(
-                (
-                    apc,
-                    &raw mut normal,
-                    &raw mut context,
-                    &raw mut arg1,
-                    &raw mut arg2,
-                ),
-                &Guard::Base(Unhandled::KernelMode),
-            )
-        };
-        irql::lower(old_irql);
+        super::seh::drop_on_unwind(irql::raise_to(APC_LEVEL), |_| {
+            // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
+            // `APC_LEVEL` through SEH (`Guard::Base` + `drop_on_unwind` cover IRQL).
+            let _ = unsafe {
+                kernel.call(
+                    (
+                        apc,
+                        &raw mut normal,
+                        &raw mut context,
+                        &raw mut arg1,
+                        &raw mut arg2,
+                    ),
+                    &Guard::Base(Unhandled::KernelMode),
+                )
+            };
+        });
         if let Some(normal_addr) = normal.addr() {
             return Some((
                 normal_addr as u64,
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
         let target: *mut thread::Thread = (*apc).Thread.cast();
         let mut is_user_apc = false;
         let (signal, woken) = {
-            let _lock = thread::apc_lock(target).lock();
+            let _lock = (&*target).apc_lock().lock();
             if misc_flags(target).load(Ordering::Relaxed) & MISC_FLAG_APC_QUEUEABLE == 0
                 || (*apc).Inserted != 0
             {
@@ -495,7 +495,9 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                     let d = disables(target);
                     let place = Place::Waiting(byte(target, WAIT_IRQL));
                     let claimed = if rules::signal(d, special, place) == Signal::Unwait {
-                        thread::wait_register(target).claim(super::wait::STATUS_KERNEL_APC)
+                        (&*target)
+                            .wait_register()
+                            .claim(super::wait::STATUS_KERNEL_APC)
                     } else {
                         None
                     };
@@ -515,7 +517,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             fence(Ordering::SeqCst);
             let user_woken = super::wait::interrupt_for_user_apc(target);
             if boost > 0 {
-                thread::boost_priority(target, boost);
+                (&*target).boost_priority(boost);
             }
             if user_woken {
                 thread::make_ready(target);
@@ -523,12 +525,12 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             return 1;
         }
         if boost > 0 {
-            thread::boost_priority(target, boost);
+            (&*target).boost_priority(boost);
         }
         match signal {
             Signal::Interrupt => arch::self_interrupt(arch::APC.0),
             Signal::InterruptOther => {
-                let processor = thread::processor(target);
+                let processor = (&*target).processor();
                 if processor == super::pcr::current_processor() as usize {
                     arch::self_interrupt(arch::APC.0);
                 } else {
@@ -552,7 +554,7 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let target: *mut thread::Thread = (*apc).Thread.cast();
-        let _lock = thread::apc_lock(target).lock();
+        let _lock = (&*target).apc_lock().lock();
         if (*apc).Inserted == 0 {
             return 0;
         }
@@ -579,7 +581,7 @@ pub fn deliver() {
     unsafe {
         if special_disable(me).load(Ordering::Relaxed) != 0 {
             if pending(me).load(Ordering::Acquire) != 0 {
-                let _lock = thread::apc_lock(me).lock();
+                let _lock = (&*me).apc_lock().lock();
                 pending(me).store(0, Ordering::Relaxed);
             }
             return;
@@ -589,7 +591,7 @@ pub fn deliver() {
             if empty(head) && pending(me).load(Ordering::Acquire) == 0 {
                 return;
             }
-            let lock = thread::apc_lock(me).lock();
+            let lock = (&*me).apc_lock().lock();
             pending(me).store(0, Ordering::Relaxed);
             if empty(head) {
                 return;
@@ -747,7 +749,7 @@ pub fn rundown() {
     // SAFETY: the running thread; queued APCs are valid until run down.
     unsafe {
         {
-            let _lock = thread::apc_lock(me).lock();
+            let _lock = (&*me).apc_lock().lock();
             misc_flags(me).fetch_and(!MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
         }
         if !empty(kernel_queue(me)) {
@@ -759,7 +761,7 @@ pub fn rundown() {
             let head = queue(apc_state(me, index), 1);
             loop {
                 let apc = {
-                    let _lock = thread::apc_lock(me).lock();
+                    let _lock = (&*me).apc_lock().lock();
                     if empty(head) {
                         break;
                     }
@@ -1185,18 +1187,18 @@ mod embedded_tests {
             WAITED.store(status, Ordering::Release);
         }
         // SAFETY: static storage for an event.
-        unsafe { super::super::wait::KeInitializeEvent(GO.ptr(), 0, 0) };
+        unsafe {
+            super::super::wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false)
+        };
         WAITED.store(u32::MAX, Ordering::Relaxed);
         READY.store(false, Ordering::Relaxed);
         let before = thread::count();
         let target =
             thread::create_unstarted(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-        start(target);
-        // SAFETY: `target` came from `create_unstarted` and has not started.
-        unsafe { thread::begin(target) };
+        start(target.as_ptr());
+        target.begin();
         let asleep = || {
-            // SAFETY: the thread is referenced.
-            let state = unsafe { byte(target, STATE) };
+            let state = target.state();
             READY.load(Ordering::Acquire) && state == state::WAITING
         };
         let mut verdict = Ok(2);
@@ -1208,19 +1210,18 @@ mod embedded_tests {
                 thread::yield_now();
             }
         };
-        let q0 = queue_it(prepare(0, target, true), 1);
+        let q0 = queue_it(prepare(0, target.as_ptr(), true), 1);
         settle(0x1);
-        let q1 = queue_it(prepare(1, target, false), 2);
+        let q1 = queue_it(prepare(1, target.as_ptr(), false), 2);
         settle(0x129);
         let ran = TRACE.load(Ordering::Acquire);
         let still = WAITED.load(Ordering::Acquire);
-        // SAFETY: a static, initialised event; the thread is referenced
-        // until the dereference.
+        // SAFETY: a static, initialised event; `target` owns a live thread reference.
         unsafe {
-            super::super::wait::KeSetEvent(GO.ptr(), 0, 0);
-            super::super::wait::wait(Some(target.cast()), None);
-            crate::ob::object::dereference(target.cast());
+            super::super::wait::set_event_raw(GO.ptr(), 0);
+            super::super::wait::wait(Some(target.as_ptr().cast()), None);
         }
+        drop(target);
         thread::settle(before);
         if (q0, q1) != (1, 1) {
             verdict = Err("a kernel APC could not be queued to the waiting thread");
@@ -1256,20 +1257,19 @@ mod embedded_tests {
             let before = thread::count();
             let target =
                 thread::create_unstarted(busy, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-            start(target);
-            // SAFETY: `target` came from `create_unstarted` and has not started.
-            unsafe { thread::begin(target) };
-            let queued = queue_it(prepare(0, target, false), 5);
+            start(target.as_ptr());
+            target.begin();
+            let queued = queue_it(prepare(0, target.as_ptr(), false), 5);
             while queued == 1 && TRACE.load(Ordering::Acquire) != 0x58 {
                 thread::yield_now();
             }
             let ran = TRACE.load(Ordering::Acquire);
             SPIN.store(false, Ordering::Release);
-            // SAFETY: the thread is referenced until the dereference.
+            // SAFETY: `target` owns a live thread reference.
             unsafe {
-                super::super::wait::wait(Some(target.cast()), None);
-                crate::ob::object::dereference(target.cast());
+                super::super::wait::wait(Some(target.as_ptr().cast()), None);
             }
+            drop(target);
             thread::settle(before);
             if queued != 1 {
                 return Err("an APC could not be queued to a busy thread");

@@ -356,7 +356,13 @@ unsafe fn paging_read_file_range(
         // SAFETY: POD kernel structs initialized immediately below.
         let mut io_event: KEVENT = unsafe { core::mem::zeroed() };
         // SAFETY: fresh local event.
-        unsafe { crate::ke::wait::KeInitializeEvent(&raw mut io_event, 0, 0) };
+        unsafe {
+            crate::ke::wait::init_event_raw(
+                &raw mut io_event,
+                crate::ke::EventKind::Notification,
+                false,
+            )
+        };
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,
@@ -2866,13 +2872,13 @@ fn map_view_objects(
     if crate::ps::notify::has_image_callbacks()
         && let Some(UserSection::Image(img, _)) = section.user_section()
     {
-        crate::ps::notify::notify_image_load(
-            &img.file_name,
-            target_pid,
-            out_base,
-            out_size as usize,
-            false,
-        );
+        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+            name_utf16: &img.file_name,
+            pid: target_pid,
+            base: out_base,
+            size: out_size as usize,
+            system_mode: false,
+        });
     }
     Ok(status)
 }

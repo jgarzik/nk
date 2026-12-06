@@ -55,9 +55,9 @@ fn small_routines() -> Result<(), &'static str> {
         }
 
         let mut event = core::mem::zeroed::<KEVENT>();
-        wait::KeInitializeEvent(&raw mut event, 0, 1);
-        wait::KeClearEvent(&raw mut event);
-        if wait::KeReadStateEvent(&raw mut event) != 0 {
+        wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, true);
+        wait::clear_event_raw(&raw mut event);
+        if wait::read_state_event_raw(&raw mut event) != 0 {
             return Err("KeClearEvent left the event signalled");
         }
 
@@ -68,10 +68,11 @@ fn small_routines() -> Result<(), &'static str> {
         let dpc = &raw mut threaded;
         dpc::KeInitializeThreadedDpc(dpc, Some(count), core::ptr::without_provenance_mut(1));
         dpc::KeSetImportanceDpc(dpc, 2);
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let queued = dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-        let before = RAN.load(Ordering::Acquire);
-        irql::lower(old);
+        let (queued, before) = irql::at(irql::DISPATCH_LEVEL, || {
+            let queued = dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+            let before = RAN.load(Ordering::Acquire);
+            (queued, before)
+        });
         dpc::KeFlushQueuedDpcs();
         if queued != 1 || before != 0 || RAN.load(Ordering::Acquire) != 1 || (*dpc).Importance != 2
         {
@@ -135,9 +136,21 @@ fn small_routines() -> Result<(), &'static str> {
         // SAFETY: freshly allocated `KQUEUE` and `KEVENT`s.
         unsafe {
             queue::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
-            wait::KeInitializeEvent(&raw mut ctx.w1_got, 0, 0);
-            wait::KeInitializeEvent(&raw mut ctx.w1_release, 0, 0);
-            wait::KeInitializeEvent(&raw mut ctx.w3_ready, 0, 0);
+            wait::init_event_raw(
+                &raw mut ctx.w1_got,
+                crate::ke::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w1_release,
+                crate::ke::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                &raw mut ctx.w3_ready,
+                crate::ke::EventKind::Notification,
+                false,
+            );
         }
         let mut e1 = LIST_ENTRY {
             Flink: core::ptr::null_mut(),
@@ -158,7 +171,7 @@ fn small_routines() -> Result<(), &'static str> {
             // SAFETY: `c` lives until `thread::settle` in parent.
             unsafe {
                 let _ = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
-                wait::KeSetEvent(&raw mut (*c).w1_got, 0, 0);
+                wait::set_event_raw(&raw mut (*c).w1_got, 0);
                 let _ = wait::wait(Some((&raw mut (*c).w1_release).cast()), None);
             }
         }
@@ -176,7 +189,7 @@ fn small_routines() -> Result<(), &'static str> {
             let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
             // SAFETY: `c` lives until `thread::settle` in parent.
             unsafe {
-                wait::KeSetEvent(&raw mut (*c).w3_ready, 0, 0);
+                wait::set_event_raw(&raw mut (*c).w3_ready, 0);
                 let res = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
                 (*c).w3_result.store(res.addr(), Ordering::Release);
             }
@@ -199,7 +212,7 @@ fn small_routines() -> Result<(), &'static str> {
 
         // Release worker1 -> its exit decrements CurrentCount and wakes worker2.
         // SAFETY: `w1_release` is live.
-        unsafe { wait::KeSetEvent(&raw mut ctx.w1_release, 0, 0) };
+        unsafe { wait::set_event_raw(&raw mut ctx.w1_release, 0) };
         thread::settle(before);
         if w2_premature != 0 || ctx.w2_got.load(Ordering::Acquire) != 1 {
             return Err("KQUEUE did not enforce MaximumCount=1 concurrency limit");

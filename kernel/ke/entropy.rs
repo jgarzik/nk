@@ -13,7 +13,6 @@
 
 use super::seh::{self, Guard, Unhandled};
 use crate::arch;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use nk_ntabi::ke::KENTROPY_TIMING_STATE;
@@ -123,27 +122,19 @@ static SYSTEM: Registry = Registry::new();
 pub struct Timing {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU tri-state entropy DPC gate callable at any IRQL
     gate: AtomicU8,
-    state: UnsafeCell<KENTROPY_TIMING_STATE>,
+    state: crate::ob::object::Opaque<KENTROPY_TIMING_STATE>,
 }
-
-// SAFETY: a processor writes its own state only while holding `gate ==
-// GATE_RECORDING` with interrupts off; one-time registration holds
-// `gate == GATE_INITIALIZING` before `routine` is published; the DPC
-// runs on the owning processor after publication.
-unsafe impl Sync for Timing {}
 
 impl Timing {
     pub const fn new() -> Self {
         Self {
             gate: AtomicU8::new(GATE_IDLE),
-            // SAFETY: integers, raw pointers and an absent routine: all zero
-            // is a valid state, the one Windows starts each processor with.
-            state: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            state: crate::ob::object::Opaque::zeroed(),
         }
     }
 
     fn get(&self) -> *mut KENTROPY_TIMING_STATE {
-        self.state.get()
+        self.state.as_ptr()
     }
 
     /// Fold one interrupt timestamp into this state. Skips the sample if

@@ -147,7 +147,7 @@ pub unsafe extern "C" fn PoRequestShutdownEvent(
         };
         // SAFETY: freshly created `KEVENT`.
         unsafe {
-            crate::ke::wait::KeInitializeEvent(body.cast(), 0 /* NotificationEvent */, 0);
+            crate::ke::wait::init_event_raw(body.cast(), crate::ke::EventKind::Notification, false);
             event.write_unaligned(body.cast());
         }
     }

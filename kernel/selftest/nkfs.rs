@@ -129,8 +129,16 @@ pub fn arm_write_pause(offset: u64) {
     // SAFETY: static notification events initialised before arming
     // `PAUSE_WRITE_AT`.
     unsafe {
-        crate::ke::wait::KeInitializeEvent(PAUSE_EVENTS.paused.get().cast(), 0, 0);
-        crate::ke::wait::KeInitializeEvent(PAUSE_EVENTS.release.get().cast(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            PAUSE_EVENTS.paused.get().cast(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
+        crate::ke::wait::init_event_raw(
+            PAUSE_EVENTS.release.get().cast(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
     }
     WRITE_STATUS.store(STATUS_SUCCESS, Ordering::Release);
     PAUSE_WRITE_AT.store(offset + 1, Ordering::Release);
@@ -150,7 +158,7 @@ pub fn release_write_pause(status: NTSTATUS) {
     WRITE_STATUS.store(status, Ordering::Release);
     // SAFETY: initialised by `arm_write_pause`.
     unsafe {
-        crate::ke::wait::KeSetEvent(PAUSE_EVENTS.release.get().cast(), 0, 0);
+        crate::ke::wait::set_event_raw(PAUSE_EVENTS.release.get().cast(), 0);
     }
 }
 
@@ -392,7 +400,7 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
         }
         if major == IRP_MJ_WRITE && flags & IRP_PAGING_IO != 0 {
             if PAUSE_WRITE_AT.load(Ordering::Acquire) == offset + 1 {
-                crate::ke::wait::KeSetEvent(PAUSE_EVENTS.paused.get().cast(), 0, 0);
+                crate::ke::wait::set_event_raw(PAUSE_EVENTS.paused.get().cast(), 0);
                 crate::ke::wait::wait(Some(PAUSE_EVENTS.release.get().cast()), None);
                 let st = WRITE_STATUS.load(Ordering::Acquire);
                 if nt_error(st) {

@@ -3104,6 +3104,8 @@ unsafe impl ForeignAbi for nk_ntabi::ke::KTIMER2 {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KDPC {}
 // SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ke::KENTROPY_TIMING_STATE {}
+// SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::LIST_ENTRY {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ex::WORK_QUEUE_ITEM {}
@@ -3775,8 +3777,13 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
         state: u8,
     ) {
         let ev = self.field_ptr(field(self.inner));
+        let kind = if kind == 0 {
+            crate::ke::EventKind::Notification
+        } else {
+            crate::ke::EventKind::Synchronization
+        };
         // SAFETY: `ev` lies inside the unpublished, pinned OB slot.
-        unsafe { crate::ke::wait::KeInitializeEvent(ev, kind, state) };
+        unsafe { crate::ke::wait::init_event_raw(ev, kind, state != 0) };
     }
 
     /// Initialize an embedded `Opaque<LIST_ENTRY>` as an empty self-linked list

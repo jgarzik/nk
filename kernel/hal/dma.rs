@@ -813,33 +813,18 @@ unsafe fn build_offset(
     }
 }
 
-/// Give up what raising to `DISPATCH_LEVEL` for an execution routine
-/// took, if the routine does not return.
-///
-/// # Safety
-/// `old` is the IRQL to go back to, as a pointer-sized value.
-unsafe fn come_down(old: *mut c_void) {
-    irql::lower(old as usize as u8);
-}
-
 /// Call a driver's execution routine at `DISPATCH_LEVEL`, where the
 /// operations that take one are documented to be called and to call it.
 ///
 /// # Safety
 /// `routine` may be called with these arguments.
 unsafe fn execute(routine: usize, arguments: [usize; 4]) -> usize {
-    let old = irql::current();
-    if old < irql::DISPATCH_LEVEL {
-        let _ = irql::raise(irql::DISPATCH_LEVEL);
-    }
-    let guard = seh::Guard::Undo {
-        undo: come_down,
-        context: usize::from(old) as *mut c_void,
-    };
-    // SAFETY: per the contract.
-    let result = unsafe { seh::call(routine, arguments, &guard) };
-    irql::lower(old);
-    result
+    let raised =
+        (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
+    seh::drop_on_unwind(raised, |_| {
+        // SAFETY: caller guarantees `routine` may be called with `arguments` at `DISPATCH_LEVEL`.
+        unsafe { seh::call(routine, arguments, &seh::Guard::Nothing) }
+    })
 }
 
 /// The request a device object is working on, which execution routines

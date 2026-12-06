@@ -24,17 +24,15 @@ use super::{query, registry};
 use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock, wait};
+use crate::ke::{Rank, SpinLock};
 #[cfg(feature = "selftest")]
 use crate::ob::object::ObRef;
-use crate::ob::object::Opaque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
-use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_pnp::assign::{self, Claims};
@@ -101,13 +99,13 @@ struct EngineHeld(PhantomData<*mut ()>);
 struct Engine {
     mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
-    wake: Opaque<KEVENT>,
+    wake: crate::ke::StaticEvent,
     claims: ClaimsCell,
 }
 
 static ENGINE: Engine = Engine {
     mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
-    wake: Opaque::zeroed(),
+    wake: crate::ke::StaticEvent::new(),
     claims: ClaimsCell::new(),
 };
 
@@ -177,12 +175,13 @@ const SYSTEM_CLAIMS_HOLDER: usize = usize::MAX;
 /// Make the engine's mutex, seed machine-wide RAM/MMIO resource reservations,
 /// and start the PnP engine thread. Once, before anything else here is used.
 pub fn init() -> Result<(), &'static str> {
-    // SAFETY: the storage of the mutex and of the event, initialised
-    // here before any use: a synchronisation event, not signalled.
+    // SAFETY: the storage of the mutex, initialised once here before any use.
     unsafe {
         ENGINE.mutex.init();
-        wait::KeInitializeEvent(ENGINE.wake.as_ptr(), 1, 0);
     }
+    let _ = ENGINE
+        .wake
+        .init(crate::ke::EventKind::Synchronization, false);
     serialised(seed_system_claims);
     crate::ke::thread::create(thread, 0, PRIORITY, crate::ke::thread::ANYWHERE).map(|_| ())
 }
@@ -221,8 +220,7 @@ fn seed_system_claims(eng: &EngineHeld) {
 /// everything there is to do.
 fn thread(_: usize) {
     loop {
-        // SAFETY: the engine's event, initialised by `init`.
-        unsafe { wait::wait(Some(ENGINE.wake.as_ptr().cast()), None) };
+        ENGINE.wake.get().wait(None);
         settle();
     }
 }
@@ -257,8 +255,7 @@ fn request(action: Action) -> bool {
     if queued.is_err() {
         return false;
     }
-    // SAFETY: the engine's event, initialised by `init`.
-    unsafe { wait::KeSetEvent(ENGINE.wake.as_ptr(), 0, 0) };
+    ENGINE.wake.get().set();
     true
 }
 

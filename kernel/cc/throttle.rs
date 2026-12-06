@@ -146,7 +146,7 @@ pub fn post_deferred() {
         unsafe {
             match (*e).then {
                 Then::Signal(event) => {
-                    wait::KeSetEvent(event, 0, 0);
+                    wait::set_event_raw(event, 0);
                 }
                 Then::Post {
                     routine,
@@ -206,7 +206,13 @@ pub unsafe extern "C" fn CcCanIWrite(
     }
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
-    unsafe { wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+    unsafe {
+        wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     let mut entry = Deferred {
         next: core::ptr::null_mut(),
         pages: want,
