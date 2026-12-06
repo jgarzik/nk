@@ -185,7 +185,7 @@ fn tick(_: u32) {
     if super::pcr::current_processor() == 0 {
         update();
     }
-    arch::clock_next();
+    arch::clock_next(CLOCK.get().period);
 }
 
 /// Start the clock interrupt on the processor running this code.
