@@ -2872,13 +2872,13 @@ fn map_view_objects(
     if crate::ps::notify::has_image_callbacks()
         && let Some(UserSection::Image(img, _)) = section.user_section()
     {
-        crate::ps::notify::notify_image_load(
-            &img.file_name,
-            target_pid,
-            out_base,
-            out_size as usize,
-            false,
-        );
+        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+            name_utf16: &img.file_name,
+            pid: target_pid,
+            base: out_base,
+            size: out_size as usize,
+            system_mode: false,
+        });
     }
     Ok(status)
 }

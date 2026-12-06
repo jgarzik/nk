@@ -42,10 +42,11 @@ fn interrupt(_: u32) {
         return;
     }
     let routine = ROUTINE.load(Ordering::Acquire);
-    // SAFETY: the only values stored are `Routine`s, and one is stored
-    // before any bit of `PENDING` is set.
-    let routine: Routine = unsafe { core::mem::transmute(routine) };
-    routine(ARGUMENT.load(Ordering::Acquire));
+    // SAFETY: the only values stored are `unsafe fn(usize)` routines, and one
+    // is stored with `ARGUMENT` before any bit of `PENDING` is set.
+    let routine: unsafe fn(usize) = unsafe { core::mem::transmute(routine) };
+    // SAFETY: `CALL` keeps `ARGUMENT` valid until this CPU clears its `PENDING` bit.
+    unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };
     PENDING.fetch_and(!me, Ordering::Release);
 }
 
@@ -56,7 +57,10 @@ pub fn init() {
 }
 
 impl IpiCaller {
-    fn run(&mut self, processors: u64, routine: Routine, argument: usize) {
+    /// # Safety
+    /// `routine(argument)` must be safe to execute concurrently on every target
+    /// processor at `IPI_LEVEL` until this method returns.
+    unsafe fn run(&mut self, processors: u64, routine: unsafe fn(usize), argument: usize) {
         let me = pcr::current_processor();
         let others = processors & smp::online() & !(1 << me);
         ROUTINE.store(routine as *mut (), Ordering::Release);
@@ -66,7 +70,8 @@ impl IpiCaller {
             arch::ipi_send(number);
         }
         if processors & 1 << me != 0 {
-            irql::at(arch::IPI.1, || routine(argument));
+            // SAFETY: caller guarantees `routine(argument)` is sound at `IPI_LEVEL`.
+            irql::at(arch::IPI.1, || unsafe { routine(argument) });
         }
         if others == 0 {
             return;
@@ -92,7 +97,32 @@ impl IpiCaller {
 /// `processors`, this one included if it is named, and return when all
 /// have finished.
 pub fn call(processors: u64, routine: Routine, argument: usize) {
-    CALL.lock().run(processors, routine, argument);
+    // SAFETY: `routine` is a safe `fn(usize)`.
+    unsafe { CALL.lock().run(processors, routine, argument) };
+}
+
+/// Run `routine(data)` on each running processor in `processors`, borrowing
+/// `data: &T` cleanly across the synchronous IPI barrier until all targets finish.
+pub fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
+    struct RefCall<'a, T> {
+        data: &'a T,
+        routine: fn(&T),
+    }
+    /// # Safety
+    /// `ctx` points to a live `RefCall<'_, T>` on the caller's stack for the
+    /// duration of `IpiCaller::run`.
+    unsafe fn invoke<T: Sync>(ctx: usize) {
+        // SAFETY: `IpiCaller::run` does not return until every target CPU has
+        // finished executing `invoke`.
+        let call = unsafe { &*(ctx as *const RefCall<'_, T>) };
+        (call.routine)(call.data);
+    }
+    let packet = RefCall { data, routine };
+    // SAFETY: `packet` stays live on this stack frame until `IpiCaller::run` returns.
+    unsafe {
+        CALL.lock()
+            .run(processors, invoke::<T>, core::ptr::from_ref(&packet).addr())
+    };
 }
 
 /// Run `routine(argument)` on every running processor.
@@ -127,10 +157,7 @@ struct Broadcast {
 
 /// A processor's part in a `KeIpiGenericCall`: wait until every
 /// processor is here, then run the driver's function.
-fn broadcast(packet: usize) {
-    // SAFETY: the address of the `Broadcast` of a `KeIpiGenericCall`
-    // that does not return before every processor has run this.
-    let packet = unsafe { &*(packet as *const Broadcast) };
+fn broadcast(packet: &Broadcast) {
     let caller = pcr::current_processor() == packet.caller;
     if caller {
         let deadline = time::interrupt_time() + TIMEOUT;
@@ -200,7 +227,7 @@ pub unsafe extern "C" fn KeIpiGenericCall(
             waiting: AtomicU32::new(mask.count_ones()),
             result: AtomicUsize::new(0),
         };
-        call(mask, broadcast, core::ptr::from_ref(&packet) as usize);
+        call_ref(mask, &packet, broadcast);
         packet.result.load(Ordering::Acquire)
     })
 }

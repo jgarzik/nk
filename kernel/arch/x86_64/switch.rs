@@ -593,7 +593,7 @@ nk_all_registers_check:
 unsafe extern "C" {
     fn nk_context_switch(save: *mut u64, load: u64);
     fn nk_thread_start();
-    fn nk_call_on_stack(top: u64, call: extern "C" fn(usize), argument: usize);
+    fn nk_call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argument: usize);
     #[cfg(feature = "selftest")]
     fn nk_callee_saved_check(seed: u64, call: extern "C" fn()) -> u32;
     #[cfg(feature = "selftest")]
@@ -645,7 +645,7 @@ pub unsafe fn new_context(stack_top: u64, entry: extern "C" fn() -> !) -> u64 {
 /// # Safety
 /// `top` is the 16-byte-aligned top of a mapped stack nothing else is
 /// using, and nothing switches threads until `call` has returned.
-pub unsafe fn call_on_stack(top: u64, call: extern "C" fn(usize), argument: usize) {
+pub unsafe fn call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argument: usize) {
     // SAFETY: per the contract.
     unsafe { nk_call_on_stack(top, call, argument) }
 }

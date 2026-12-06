@@ -21,7 +21,6 @@ use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::thread;
 use crate::ob::{handle, object};
 use crate::svc::capture;
-use alloc::boxed::Box;
 use core::ffi::c_void;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
@@ -106,21 +105,48 @@ pub type StartRoutine = unsafe extern "C" fn(*mut c_void);
 /// What a new system thread is to run.
 struct Start {
     routine: StartRoutine,
-    context: *mut c_void,
+    context: usize,
 }
 
-fn system_thread(start: usize) {
-    // SAFETY: the box `PsCreateSystemThread` leaked for this thread.
-    // Taken apart and freed before the routine runs: a routine usually
-    // ends its thread itself and never returns here.
-    let Start { routine, context } = *unsafe { Box::from_raw(start as *mut Start) };
+/// Pending system-thread startup records indexed by slot number so
+/// `system_thread` never casts an integer argument back into a raw pointer.
+static PENDING_STARTS: crate::ke::SpinLock<alloc::vec::Vec<Option<Start>>> =
+    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, alloc::vec::Vec::new());
+
+fn store_start(start: Start) -> Result<usize, NTSTATUS> {
+    let mut slots = PENDING_STARTS.lock();
+    if let Some(idx) = slots.iter().position(Option::is_none) {
+        slots[idx] = Some(start);
+        return Ok(idx);
+    }
+    if slots.try_reserve(1).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let idx = slots.len();
+    slots.push(Some(start));
+    Ok(idx)
+}
+
+fn take_start(slot: usize) -> Option<Start> {
+    let mut slots = PENDING_STARTS.lock();
+    let val = slots.get_mut(slot).and_then(Option::take);
+    if slots.iter().all(Option::is_none) {
+        slots.clear();
+        slots.shrink_to_fit();
+    }
+    val
+}
+
+fn system_thread(slot: usize) {
+    let Start { routine, context } =
+        take_start(slot).expect("system_thread started without pending Start slot");
     // SAFETY: the routine the driver gave, at PASSIVE_LEVEL in a thread
     // of its own, with the context it gave. It is the thread's first
     // driver frame: an exception it lets out is unhandled.
     unsafe {
         seh::call(
             routine as *const () as usize,
-            [context.addr(), 0, 0, 0],
+            [context, 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         )
     };
@@ -289,16 +315,20 @@ pub unsafe fn create_system_thread(
     context: *mut c_void,
     announce: impl FnOnce(*mut u8) -> NTSTATUS,
 ) -> NTSTATUS {
-    let start = Box::into_raw(Box::new(Start { routine, context }));
+    let Ok(slot) = store_start(Start {
+        routine,
+        context: context.addr(),
+    }) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let created = thread::create_unstarted(
         system_thread,
-        start as usize,
+        slot,
         thread::NORMAL_PRIORITY,
         thread::ANYWHERE,
     );
     let Ok(new) = created else {
-        // SAFETY: the thread was not created, so the box is still ours.
-        drop(unsafe { Box::from_raw(start) });
+        let _ = take_start(slot);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let status = announce(new.as_ptr().cast());
@@ -306,8 +336,7 @@ pub unsafe fn create_system_thread(
         new.begin();
     } else {
         new.discard();
-        // SAFETY: the thread was discarded without running, so `start` is still ours.
-        drop(unsafe { Box::from_raw(start) });
+        let _ = take_start(slot);
     }
     drop(new);
     status

@@ -2,4 +2,4 @@
 scenario: aarch64
 fails: smp.each
 file: kernel/ke/ipi.rs
-remove:     routine(ARGUMENT.load(Ordering::Acquire));
+remove:     unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };

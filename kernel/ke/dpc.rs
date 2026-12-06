@@ -30,7 +30,6 @@ use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
 use crate::hal::platform::MAX_CPUS;
 use crate::mm::stack::{self, Stack};
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -123,18 +122,15 @@ fn run_queue(_: u32) {
     if super::percpu::PerCpu::dpc_running_since() != 0 {
         return;
     }
-    let argument = core::ptr::from_ref(queue) as usize;
     // SAFETY: the stack is this processor's own and mapped for good; per
     // the above nothing else on this processor is on it, and a thread
     // switch while a routine runs stops the system (`thread::switch_to`).
-    unsafe { arch::call_on_stack(queue.stack().top, drain, argument) };
+    unsafe { arch::call_on_stack(queue.stack().top, drain, 0) };
 }
 
-/// Run the DPCs of the queue at address `queue`, this processor's, until
-/// it is empty.
-extern "C" fn drain(queue: usize) {
-    // SAFETY: the address of a processor's queue, which lives for ever.
-    let queue = unsafe { &*(queue as *const Queue) };
+/// Run the DPCs of this processor's queue until it is empty.
+extern "C" fn drain(_: usize) {
+    let queue = arch::percpu().dpcs();
     loop {
         let (dpc, routine, context, argument1, argument2);
         {
@@ -722,21 +718,17 @@ pub unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
 /// What one [`flush`] waits for: a DPC for each processor and the count
 /// of those that have yet to run.
 struct Barrier {
-    dpcs: [UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS],
+    dpcs: [crate::ob::object::Opaque<KDPC>; MAX_CPUS],
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeFlushQueuedDpcs per-CPU flush barrier countdown
     left: AtomicU32,
 }
 
-/// Queue this processor's DPC of the barrier at address `barrier`.
-fn plant(barrier: usize) {
-    // SAFETY: the address of the `Barrier` of a `flush` that does not
-    // return before every processor has run this and its DPC; each
-    // processor touches its own DPC only.
+/// Queue this processor's DPC of `barrier`.
+fn plant(barrier: &Barrier) {
+    let dpc = barrier.dpcs[super::pcr::current_processor() as usize].as_ptr();
+    // SAFETY: `barrier` outlives every processor's IPI and DPC; each processor
+    // initializes and queues its own `dpcs[cpu]` slot exclusively.
     unsafe {
-        let barrier = &*(barrier as *const Barrier);
-        let dpc = barrier.dpcs[super::pcr::current_processor() as usize]
-            .get()
-            .cast::<KDPC>();
         KeInitializeDpc(
             dpc,
             Some(passed),
@@ -771,10 +763,10 @@ pub fn flush() {
     }
     let mask = super::smp::online();
     let barrier = Barrier {
-        dpcs: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_CPUS],
+        dpcs: [const { crate::ob::object::Opaque::zeroed() }; MAX_CPUS],
         left: AtomicU32::new(mask.count_ones()),
     };
-    super::ipi::call(mask, plant, core::ptr::from_ref(&barrier) as usize);
+    super::ipi::call_ref(mask, &barrier, plant);
     while barrier.left.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }
@@ -785,6 +777,7 @@ pub fn flush() {
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use core::cell::UnsafeCell;
 
     /// One slow DPC per processor, for the test of `flush`.
     struct Slow([UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS]);

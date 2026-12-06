@@ -71,12 +71,10 @@ fn apc_state(thread: *mut thread::Thread, index: u8) -> *mut KAPC_STATE {
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
 fn queue(state: *mut KAPC_STATE, mode: i8) -> *mut LIST_ENTRY {
-    // SAFETY: only the address is formed.
-    unsafe {
-        (&raw mut (*state).ApcListHead)
-            .cast::<LIST_ENTRY>()
-            .add(mode as usize & 1)
-    }
+    state
+        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
+        .cast::<LIST_ENTRY>()
+        .wrapping_add(mode as usize & 1)
 }
 
 /// The current state's queue of kernel APCs.
@@ -187,22 +185,22 @@ pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
             }
         };
         let (apc, kernel, mut normal, mut context, mut arg1, mut arg2) = popped?;
-        let _apc_irql = irql::raise_to(APC_LEVEL);
-        // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
-        // `APC_LEVEL` through SEH (`Guard::Base` covers `_apc_irql`).
-        let _ = unsafe {
-            kernel.call(
-                (
-                    apc,
-                    &raw mut normal,
-                    &raw mut context,
-                    &raw mut arg1,
-                    &raw mut arg2,
-                ),
-                &Guard::Base(Unhandled::KernelMode),
-            )
-        };
-        drop(_apc_irql);
+        super::seh::drop_on_unwind(irql::raise_to(APC_LEVEL), |_| {
+            // SAFETY: `apc` was unlinked exclusively; invoke `KernelRoutine` at
+            // `APC_LEVEL` through SEH (`Guard::Base` + `drop_on_unwind` cover IRQL).
+            let _ = unsafe {
+                kernel.call(
+                    (
+                        apc,
+                        &raw mut normal,
+                        &raw mut context,
+                        &raw mut arg1,
+                        &raw mut arg2,
+                    ),
+                    &Guard::Base(Unhandled::KernelMode),
+                )
+            };
+        });
         if let Some(normal_addr) = normal.addr() {
             return Some((
                 normal_addr as u64,

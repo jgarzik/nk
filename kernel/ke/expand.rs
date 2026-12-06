@@ -293,8 +293,12 @@ pub unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
 
 /// Run the callout at `callout` on the segment, guarded: an exception it
 /// lets out takes the thread off the segment as the unwind passes.
-extern "C" fn on_segment(callout: usize) {
-    // SAFETY: the callout the caller keeps for the call.
+///
+/// # Safety
+/// `callout` must be the address of a live `Callout` on the caller's stack
+/// that remains valid for the duration of the segment call.
+unsafe extern "C" fn on_segment(callout: usize) {
+    // SAFETY: caller guarantees `callout` points to a live `Callout` on its stack.
     let callout = unsafe { &*(callout as *const Callout) };
     let guard = Guard::Undo {
         undo: unwound,

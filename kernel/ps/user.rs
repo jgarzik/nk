@@ -585,9 +585,46 @@ struct UserThreadStart {
     ntdll_base: u64,
 }
 
-fn user_thread_trampoline(arg: usize) {
-    // SAFETY: boxed by `create_thread` and leaked exclusively to this thread.
-    let start = *unsafe { Box::from_raw(arg as *mut UserThreadStart) };
+/// Pending user-thread startup records indexed by slot number so
+/// `user_thread_trampoline` never casts an integer argument back into a pointer.
+static PENDING_USER_STARTS: crate::ke::SpinLock<alloc::vec::Vec<Option<UserThreadStart>>> =
+    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, alloc::vec::Vec::new());
+
+fn store_user_start(start: UserThreadStart) -> Result<usize, NTSTATUS> {
+    let mut slots = PENDING_USER_STARTS.lock();
+    if let Some(idx) = slots.iter().position(Option::is_none) {
+        slots[idx] = Some(start);
+        return Ok(idx);
+    }
+    if slots.try_reserve(1).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let idx = slots.len();
+    slots.push(Some(start));
+    Ok(idx)
+}
+
+fn update_user_start(slot: usize, teb_va: u64, ctx_va: u64, init_rsp: u64) {
+    if let Some(Some(start)) = PENDING_USER_STARTS.lock().get_mut(slot) {
+        start.teb_va = teb_va;
+        start.ctx_va = ctx_va;
+        start.init_rsp = init_rsp;
+    }
+}
+
+fn take_user_start(slot: usize) -> Option<UserThreadStart> {
+    let mut slots = PENDING_USER_STARTS.lock();
+    let val = slots.get_mut(slot).and_then(Option::take);
+    if slots.iter().all(Option::is_none) {
+        slots.clear();
+        slots.shrink_to_fit();
+    }
+    val
+}
+
+fn user_thread_trampoline(slot: usize) {
+    let start = take_user_start(slot)
+        .expect("user_thread_trampoline started without pending UserThreadStart slot");
     let me = thread::CurrentThread::current();
     // If terminated before ever entering Ring 3 (e.g. `CREATE_SUSPENDED` thread
     // killed by `NtTerminateProcess`), exit cleanly after freeing `start`.
@@ -645,21 +682,20 @@ pub fn create_thread(
             .ok_or(STATUS_INVALID_PARAMETER)?;
 
         // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
-        let start_box = Box::into_raw(Box::new(UserThreadStart {
+        let start_slot = store_user_start(UserThreadStart {
             teb_va: 0,
             ldr_init_rip: sysdll.ldr_initialize_thunk,
             init_rsp: 0,
             ctx_va: 0,
             ntdll_base: sysdll.ntdll_base,
-        }));
+        })?;
         let Ok(th) = thread::create_unstarted_unpublished(
             user_thread_trampoline,
-            start_box.addr(),
+            start_slot,
             thread::NORMAL_PRIORITY,
             thread::ANYWHERE,
         ) else {
-            // SAFETY: thread creation failed, so `start_box` is still ours.
-            drop(unsafe { Box::from_raw(start_box) });
+            let _ = take_user_start(start_slot);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
         if let Some(sd_bytes) = explicit_sd {
@@ -668,8 +704,7 @@ pub fn create_thread(
             // globally visible with a less-restrictive default SD.
             if !unsafe { crate::ob::security::set(th.as_ptr().cast(), sd_bytes) } {
                 th.discard();
-                // SAFETY: `th` was discarded without running, so `start_box` is still ours.
-                drop(unsafe { Box::from_raw(start_box) });
+                let _ = take_user_start(start_slot);
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
@@ -825,8 +860,7 @@ pub fn create_thread(
             Ok(v) => v,
             Err(st) => {
                 th.discard();
-                // SAFETY: `th` was discarded without running, so `start_box` is still ours.
-                drop(unsafe { Box::from_raw(start_box) });
+                let _ = take_user_start(start_slot);
                 return Err(st);
             }
         };
@@ -840,18 +874,14 @@ pub fn create_thread(
         if state.thread_rundown.is_running_down_seqcst() {
             state.active_threads.fetch_sub(1, Ordering::SeqCst);
             th.discard();
-            // SAFETY: `th` was discarded without running, so `start_box` is still ours.
-            drop(unsafe { Box::from_raw(start_box) });
+            let _ = take_user_start(start_slot);
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
 
-        // SAFETY: `th` is still unstarted; fill in `start_box`, `KTHREAD.Teb`,
-        // start address, and publish into `PspCidTable` only after all fields
-        // are populated.
+        update_user_start(start_slot, teb_va, ctx_va, init_rsp);
+        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` and start address
+        // before publishing into `PspCidTable`.
         unsafe {
-            (*start_box).teb_va = teb_va;
-            (*start_box).ctx_va = ctx_va;
-            (*start_box).init_rsp = init_rsp;
             thread::set_teb(&th, teb_va);
             th.field_ptr(thread_layout::field::START_ADDRESS)
                 .write(start_address);

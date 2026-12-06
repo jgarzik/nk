@@ -13,6 +13,7 @@ use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{IO_STATUS_BLOCK, MDL, MDL_PAGES_LOCKED};
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
 const WRITE_CLUSTER: usize = 16;
@@ -204,15 +205,14 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                 match unsafe { crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) } {
                     Err(st) => st,
                     Ok(resource) => {
-                        let event_slot = core::pin::pin!(crate::ke::EventSlot::new());
-                        let event = event_slot.init(crate::ke::EventKind::Notification, false);
+                        let mut event = MaybeUninit::<KEVENT>::zeroed();
                         let mut iosb = IO_STATUS_BLOCK {
                             Status: STATUS_PENDING,
                             Information: 0,
                         };
                         // SAFETY: `mdl` belongs exclusively to this writer thread and holds up to
                         // `WRITE_CLUSTER` PFNs; each frame in `frames` is pinned by `db.begin_write`.
-                        let sent = unsafe {
+                        let st = unsafe {
                             core::ptr::write_bytes(
                                 mdl.cast::<u8>(),
                                 0,
@@ -226,21 +226,25 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                             for (k, &frame) in frames.iter().enumerate() {
                                 pages.add(k).write(frame);
                             }
-                            crate::io::paging::synchronous_page_write(
+                            crate::ke::wait::init_event_raw(
+                                event.as_mut_ptr(),
+                                crate::ke::EventKind::Notification,
+                                false,
+                            );
+                            let sent = crate::io::paging::synchronous_page_write(
                                 file,
                                 mdl,
                                 offset as i64,
-                                event.as_kevent_ptr(),
+                                event.as_mut_ptr(),
                                 &raw mut iosb,
                                 0,
-                            )
+                            );
+                            if sent == STATUS_PENDING {
+                                crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+                            }
+                            super::fault::unmap_system(mdl);
+                            iosb.Status
                         };
-                        if sent == STATUS_PENDING {
-                            event.wait(None);
-                        }
-                        // SAFETY: `mdl` is no longer in flight after synchronous write completion.
-                        unsafe { super::fault::unmap_system(mdl) };
-                        let st = iosb.Status;
                         // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
                         unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
                         st

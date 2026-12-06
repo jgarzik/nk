@@ -75,7 +75,7 @@ flowchart TB
 Per-CPU data lives behind `GS` (x86-64) or `x18`/`TPIDR_EL1` (arm64). Below `DISPATCH_LEVEL`, a thread can migrate between any two instructions, so per-CPU fields are either accessed at `>= DISPATCH_LEVEL` or read in a single atomic register-relative instruction (e.g., `gs:[0x188]` for current thread). On arm64, interrupt exit always reloads `x18` from `TPIDR_EL1` rather than the trap frame in case the thread migrated while preempted.
 
 ### Lock-Free Context Switch
-No spin lock is held across a context switch (`kernel/ke/thread.rs` and `lib/ke/sched.rs`):
+No spin lock or `irql::Raised` guard is held across a context switch (`kernel/ke/thread.rs` and `lib/ke/sched.rs`, fail-stopped at `dispatch()` entry):
 - **`swap_busy`:** Before a departing thread is queued on a ready queue while still executing on its stack, its `swap_busy` flag is set; the *next* thread running on that CPU clears it once the old stack is retired (or buries an exiting thread — a thread never frees its own stack).
 - **Only idle threads wait or steal:** If a non-idle thread picks a successor whose `swap_busy` is still set, it switches to the CPU's idle thread to wait, and *only* idle threads steal from another CPU's ready queues. Because no CPU ever waits for an idle thread, circular stack-wait deadlocks are impossible and two ready queues are never locked simultaneously.
 - **Priority changes:** Serialized under the target thread's `ObjectLock` (which may take a ready queue lock inside it) using a publish-then-read / write-then-look protocol so a queued thread never lingers at a stale priority.
