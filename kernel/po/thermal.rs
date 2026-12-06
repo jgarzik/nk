@@ -46,8 +46,9 @@ pub unsafe extern "C" fn PoCreateThermalRequest(
     if thermal_request.is_null() || target_device_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller supplied a live `DEVICE_OBJECT`.
-    unsafe { object::ObfReferenceObject(target_device_object.cast()) };
+    // SAFETY: caller supplied a live `DEVICE_OBJECT`; `target_pdo` owns the
+    // OB reference transferred into `ThermalRequest` below.
+    let target_pdo = unsafe { crate::pnp::node::Pdo::reference(target_device_object) };
 
     let mut iface = THERMAL_COOLING_INTERFACE {
         Size: core::mem::size_of::<THERMAL_COOLING_INTERFACE>() as u16,
@@ -68,13 +69,13 @@ pub unsafe extern "C" fn PoCreateThermalRequest(
         (&raw mut iface).addr() as u64,
         0,
     );
-    // SAFETY: `target_device_object` is referenced; `guid` and `iface` are
+    // SAFETY: `target_pdo` owns a live OB reference; `guid` and `iface` are
     // stack-allocated for the synchronous PnP IRP.
-    let (status, _) = unsafe { query::pnp(target_device_object, IRP_MN_QUERY_INTERFACE, params) };
+    let (status, _) = unsafe { query::pnp(&target_pdo, IRP_MN_QUERY_INTERFACE, params) };
     let acquired = nt_success(status).then_some(iface);
 
     let req = Box::into_raw(Box::new(ThermalRequest {
-        target: target_device_object,
+        target: target_pdo.into_raw(),
         iface: acquired,
     }));
     // SAFETY: checked non-null.

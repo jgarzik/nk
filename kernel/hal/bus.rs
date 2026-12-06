@@ -13,7 +13,7 @@
 use crate::arch;
 use crate::io::{device, driver, irp};
 use crate::mm::pool;
-use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of};
+use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use nk_ke::BootOncePtr;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
@@ -205,8 +205,8 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             },
             IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
                 TARGET_DEVICE_RELATION => {
-                    let own = CHILD.get_or_null() as usize;
-                    complete_with(request, relations_of(&[own]))
+                    let own = CHILD.get_or_null();
+                    complete_with(request, relations_of_raw(&[own]))
                 }
                 _ => complete_unchanged(request),
             },
@@ -237,8 +237,8 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
         let parameters = (*location).Parameters;
         match ((*location).MinorFunction, parameters[0] as u32) {
             (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
-                let child = CHILD.get_or_null() as usize;
-                match relations_of(&[child]) {
+                let child = CHILD.get_or_null();
+                match relations_of_raw(&[child]) {
                     0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                     list => {
                         (*request).IoStatus.Status = STATUS_SUCCESS;

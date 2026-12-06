@@ -17,12 +17,84 @@
 //! across a call.
 
 use crate::ke::{Rank, SpinLock};
+use crate::ob::object::ObRef;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::pnp::DEVICE_NODE;
+
+/// Owned reference to a physical device object (`DEVICE_OBJECT`) tracked by
+/// the Plug and Play manager.
+///
+/// Replaces raw `usize` PDO handles so every PnP node, queued action, query,
+/// and device-relations builder carries a live OB reference by type.
+#[derive(Clone)]
+pub struct Pdo(ObRef<DEVICE_OBJECT>);
+
+impl Pdo {
+    /// Take ownership of an existing OB reference on `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` is a live `DEVICE_OBJECT` whose caller owns one OB reference to
+    /// transfer into `Self`.
+    #[inline]
+    pub unsafe fn adopt(ptr: *mut DEVICE_OBJECT) -> Self {
+        // SAFETY: caller transfers one live `DEVICE_OBJECT` reference.
+        Self(unsafe { ObRef::adopt_typed(ptr) })
+    }
+
+    /// Take a new OB reference on `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` is a live `DEVICE_OBJECT` with non-zero reference count.
+    #[inline]
+    pub unsafe fn reference(ptr: *mut DEVICE_OBJECT) -> Self {
+        // SAFETY: caller proves `ptr` is a live `DEVICE_OBJECT`.
+        Self(unsafe { ObRef::new_typed(ptr) })
+    }
+
+    /// Raw typed pointer to the referenced `DEVICE_OBJECT`.
+    #[inline]
+    pub fn as_ptr(&self) -> *mut DEVICE_OBJECT {
+        self.0.as_ptr()
+    }
+
+    /// Numeric address of the `DEVICE_OBJECT` (opaque key for tree/dependency tables).
+    #[inline]
+    pub fn addr(&self) -> usize {
+        self.0.as_ptr().addr()
+    }
+
+    /// Consume `self` and return the raw `DEVICE_OBJECT` pointer, transferring
+    /// ownership of its OB reference to the caller.
+    #[inline]
+    pub fn into_raw(self) -> *mut DEVICE_OBJECT {
+        self.0.into_typed_raw()
+    }
+
+    /// Borrow the underlying typed OB reference.
+    #[inline]
+    pub fn as_ob_ref(&self) -> &ObRef<DEVICE_OBJECT> {
+        &self.0
+    }
+}
+
+impl PartialEq for Pdo {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.addr() == other.addr()
+    }
+}
+
+impl Eq for Pdo {}
+
+impl core::fmt::Debug for Pdo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Pdo({:#x})", self.addr())
+    }
+}
 
 /// How far a device has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,9 +149,8 @@ pub struct BusInformation {
 /// One device.
 #[derive(Debug, Clone)]
 pub struct Node {
-    /// The address of the physical device object: the node's name
-    /// among nodes. The tree holds a reference to the object.
-    pdo: usize,
+    /// Owned reference to this node's physical device object.
+    pdo: Pdo,
     /// The parent's device, or zero for the root.
     pub parent: usize,
     /// The children's devices, in the order they were first reported.
@@ -142,10 +213,16 @@ pub struct Node {
 }
 
 impl Node {
-    /// Address of this node's physical device object (read-only).
+    /// Numeric address of this node's physical device object (read-only key).
     #[inline]
     pub fn pdo(&self) -> usize {
-        self.pdo
+        self.pdo.addr()
+    }
+
+    /// Borrow the owned reference to this node's physical device object.
+    #[inline]
+    pub fn pdo_ref(&self) -> &Pdo {
+        &self.pdo
     }
 
     /// Address of this node's driver-visible `DEVICE_NODE` block (read-only).
@@ -155,7 +232,7 @@ impl Node {
         self.visible
     }
 
-    pub fn new(pdo: usize, parent: usize, level: u32) -> Self {
+    pub fn new(pdo: Pdo, parent: usize, level: u32) -> Self {
         Self {
             pdo,
             parent,
@@ -205,46 +282,54 @@ const TAG: u32 = u32::from_le_bytes(*b"PpDn");
 /// Enter `node` in the tree, as a child of its parent if it has one,
 /// and return the address its device's `DeviceNode` field is to hold:
 /// its `DEVICE_NODE`, linked in as its parent's last child. `None` if
-/// there is no memory or the device has a node already.
+/// there is no memory or the device has a node already (dropping `node`
+/// outside `TREE.lock()`).
 pub fn insert(mut node: Node) -> Option<usize> {
-    let mut tree = TREE.lock();
-    if tree.iter().any(|known| known.pdo == node.pdo) || tree.try_reserve_exact(1).is_err() {
-        return None;
-    }
-    let (pdo, parent) = (node.pdo, node.parent);
-    let above = tree.iter().position(|known| known.pdo == parent);
-    if let Some(at) = above
-        && tree[at].children.try_reserve_exact(1).is_err()
-    {
-        return None;
-    }
-    let visible = crate::mm::pool::alloc(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
-    if visible.is_null() {
-        return None;
-    }
-    // SAFETY: a fresh block of the structure's size; the parent's block
-    // is the tree's, changed only under its lock, which is held.
-    unsafe {
-        visible
-            .cast::<u8>()
-            .write_bytes(0, size_of::<DEVICE_NODE>());
-        (*visible).PhysicalDeviceObject = pdo as *mut DEVICE_OBJECT;
-        if let Some(at) = above {
-            let up = tree[at].visible as *mut DEVICE_NODE;
-            (*visible).Parent = up;
-            match (*up).LastChild {
-                last if last.is_null() => (*up).Child = visible,
-                last => (*last).Sibling = visible,
-            }
-            (*up).LastChild = visible;
+    let pdo_addr = node.pdo.addr();
+    let pdo_ptr = node.pdo.as_ptr();
+    let parent = node.parent;
+    let visible = {
+        let mut tree = TREE.lock();
+        if tree.iter().any(|known| known.pdo.addr() == pdo_addr)
+            || tree.try_reserve_exact(1).is_err()
+        {
+            return None;
         }
-    }
-    if let Some(at) = above {
-        tree[at].children.push(pdo);
-    }
-    node.visible = visible as usize;
-    tree.push(Box::new(node));
-    Some(visible as usize)
+        let above = tree.iter().position(|known| known.pdo.addr() == parent);
+        if let Some(at) = above
+            && tree[at].children.try_reserve_exact(1).is_err()
+        {
+            return None;
+        }
+        let visible = crate::mm::pool::alloc(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
+        if visible.is_null() {
+            return None;
+        }
+        // SAFETY: a fresh block of the structure's size; the parent's block
+        // is the tree's, changed only under its lock, which is held.
+        unsafe {
+            visible
+                .cast::<u8>()
+                .write_bytes(0, size_of::<DEVICE_NODE>());
+            (*visible).PhysicalDeviceObject = pdo_ptr;
+            if let Some(at) = above {
+                let up = tree[at].visible as *mut DEVICE_NODE;
+                (*visible).Parent = up;
+                match (*up).LastChild {
+                    last if last.is_null() => (*up).Child = visible,
+                    last => (*last).Sibling = visible,
+                }
+                (*up).LastChild = visible;
+            }
+        }
+        if let Some(at) = above {
+            tree[at].children.push(pdo_addr);
+        }
+        node.visible = visible as usize;
+        tree.push(Box::new(node));
+        visible as usize
+    };
+    Some(visible)
 }
 
 /// Take the node of the device `pdo` out of the tree, and out of its
@@ -253,10 +338,13 @@ pub fn insert(mut node: Node) -> Option<usize> {
 /// field the caller's to have cleared.
 pub fn remove(pdo: usize) -> Option<Node> {
     let mut tree = TREE.lock();
-    let at = tree.iter().position(|node| node.pdo == pdo)?;
+    let at = tree.iter().position(|node| node.pdo.addr() == pdo)?;
     let node = tree.swap_remove(at);
     let visible = node.visible as *mut DEVICE_NODE;
-    if let Some(parent_idx) = tree.iter().position(|known| known.pdo == node.parent) {
+    if let Some(parent_idx) = tree
+        .iter()
+        .position(|known| known.pdo.addr() == node.parent)
+    {
         let up = tree[parent_idx].visible as *mut DEVICE_NODE;
         // Recompute sibling linkage from NK's own `children` vector rather than
         // trusting driver-visible `DEVICE_NODE.Sibling` pointers.
@@ -265,10 +353,10 @@ pub fn remove(pdo: usize) -> Option<Node> {
             let prev_pdo = pos.checked_sub(1).map(|i| tree[parent_idx].children[i]);
             let next_pdo = tree[parent_idx].children.get(pos + 1).copied();
             let before = prev_pdo
-                .and_then(|p| tree.iter().find(|n| n.pdo == p))
+                .and_then(|p| tree.iter().find(|n| n.pdo.addr() == p))
                 .map_or(core::ptr::null_mut(), |n| n.visible as *mut DEVICE_NODE);
             let after = next_pdo
-                .and_then(|p| tree.iter().find(|n| n.pdo == p))
+                .and_then(|p| tree.iter().find(|n| n.pdo.addr() == p))
                 .map_or(core::ptr::null_mut(), |n| n.visible as *mut DEVICE_NODE);
             tree[parent_idx].children.remove(pos);
             tree[parent_idx].children.shrink_to_fit();
@@ -298,7 +386,7 @@ pub fn remove(pdo: usize) -> Option<Node> {
 pub fn with<R>(pdo: usize, f: impl FnOnce(&mut Node) -> R) -> Option<R> {
     let mut tree = TREE.lock();
     tree.iter_mut()
-        .find(|node| node.pdo == pdo)
+        .find(|node| node.pdo.addr() == pdo)
         .map(|node| f(node))
 }
 
@@ -307,12 +395,36 @@ pub fn get(pdo: usize) -> Option<Node> {
     with(pdo, |node| node.clone())
 }
 
+/// Clone the owned [`Pdo`] reference for `pdo_addr` if present in the tree.
+pub fn find_pdo(pdo_addr: usize) -> Option<Pdo> {
+    let tree = TREE.lock();
+    tree.iter()
+        .find(|node| node.pdo.addr() == pdo_addr)
+        .map(|node| node.pdo.clone())
+}
+
+/// Clone owned [`Pdo`] references for every child currently listed under `parent`.
+pub fn children_pdos(parent: usize) -> Vec<Pdo> {
+    let tree = TREE.lock();
+    let Some(node) = tree.iter().find(|n| n.pdo.addr() == parent) else {
+        return Vec::new();
+    };
+    node.children
+        .iter()
+        .filter_map(|&c| {
+            tree.iter()
+                .find(|n| n.pdo.addr() == c)
+                .map(|n| n.pdo.clone())
+        })
+        .collect()
+}
+
 /// The device whose instance path is `instance`, letter case aside.
 pub fn by_instance(instance: &str) -> Option<usize> {
     let tree = TREE.lock();
     tree.iter()
         .find(|node| node.instance.eq_ignore_ascii_case(instance))
-        .map(|node| node.pdo)
+        .map(|node| node.pdo.addr())
 }
 
 /// The devices of every node, parents before their children.
@@ -322,11 +434,29 @@ pub fn all() -> Vec<usize> {
     let mut next: Vec<usize> = tree
         .iter()
         .filter(|node| node.parent == 0)
-        .map(|node| node.pdo)
+        .map(|node| node.pdo.addr())
         .collect();
     while let Some(pdo) = next.pop() {
         order.push(pdo);
-        if let Some(node) = tree.iter().find(|node| node.pdo == pdo) {
+        if let Some(node) = tree.iter().find(|node| node.pdo.addr() == pdo) {
+            next.extend(node.children.iter().rev());
+        }
+    }
+    order
+}
+
+/// Owned [`Pdo`] handles for every node, parents before their children.
+pub fn all_pdos() -> Vec<Pdo> {
+    let tree = TREE.lock();
+    let mut order = Vec::new();
+    let mut next: Vec<usize> = tree
+        .iter()
+        .filter(|node| node.parent == 0)
+        .map(|node| node.pdo.addr())
+        .collect();
+    while let Some(pdo_addr) = next.pop() {
+        if let Some(node) = tree.iter().find(|node| node.pdo.addr() == pdo_addr) {
+            order.push(node.pdo.clone());
             next.extend(node.children.iter().rev());
         }
     }
@@ -343,7 +473,7 @@ pub fn is_at_or_above(ancestor: usize, pdo: usize) -> bool {
         }
         at = tree
             .iter()
-            .find(|node| node.pdo == at)
+            .find(|node| node.pdo.addr() == at)
             .map_or(0, |node| node.parent);
     }
     false

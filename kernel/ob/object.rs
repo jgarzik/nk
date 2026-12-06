@@ -3153,7 +3153,7 @@ impl<T> Opaque<T> {
 impl<T: ForeignAbi> Opaque<T> {
     /// Construct a zeroed `Opaque<T>` placeholder for in-place initialization
     /// inside [`InitSlot::write_pinned`].
-    pub fn zeroed() -> Self {
+    pub const fn zeroed() -> Self {
         // SAFETY: `ForeignAbi` guarantees all-zero bit patterns are valid for `T`.
         Self::new(unsafe { core::mem::zeroed() })
     }

@@ -15,7 +15,7 @@ use crate::hal::interrupt as routing;
 use crate::io::{device, driver, file, irp};
 use crate::ke::{thread, time};
 use crate::pnp::node::{self, State};
-use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of};
+use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, query, registry};
 use crate::test::{Group, Report};
 use alloc::format;
@@ -293,8 +293,8 @@ unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
             IRP_MN_START_DEVICE => complete(request, STATUS_SUCCESS, 0),
             IRP_MN_SURPRISE_REMOVAL => complete(request, STATUS_SUCCESS, 0),
             IRP_MN_QUERY_DEVICE_RELATIONS if parameters[0] as u32 == TARGET_DEVICE_RELATION => {
-                // `relations_of` references each reported device for the caller.
-                answer(request, relations_of(&[device as usize]))
+                // `relations_of_raw` references each reported device for the caller.
+                answer(request, relations_of_raw(&[device]))
             }
             IRP_MN_REMOVE_DEVICE => {
                 // A device the bus no longer has goes for good.
@@ -384,11 +384,11 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
             Role::BusFunction => {
                 if minor == IRP_MN_QUERY_DEVICE_RELATIONS && parameters[0] as u32 == BUS_RELATIONS {
                     let present = PRESENT.load(Ordering::Acquire) as usize;
-                    let children: Vec<usize> = CHILDREN[..present]
+                    let children: Vec<*mut DEVICE_OBJECT> = CHILDREN[..present]
                         .iter()
-                        .map(|child| child.load(Ordering::Acquire) as usize)
+                        .map(|child| child.load(Ordering::Acquire))
                         .collect();
-                    match relations_of(&children) {
+                    match relations_of_raw(&children) {
                         0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                         list => {
                             (*request).IoStatus.Status = STATUS_SUCCESS;

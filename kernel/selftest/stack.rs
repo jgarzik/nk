@@ -1191,7 +1191,10 @@ fn send_synchronous() -> Result<u32, &'static str> {
     let (result, acpi_out) = unsafe {
         let acpi_out = match acpi_dev {
             Ok(dev) => {
-                let out = crate::pnp::query::acpi_eval_method(dev, *b"_PRT");
+                let out = crate::pnp::query::acpi_eval_method(
+                    &crate::pnp::node::Pdo::reference(dev),
+                    *b"_PRT",
+                );
                 device::IoDeleteDevice(dev);
                 Ok(out)
             }

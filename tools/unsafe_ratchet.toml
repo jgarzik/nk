@@ -54,18 +54,6 @@ s1_allowlist = [
     "kernel/mm/writer.rs::write_one_cluster",
     "kernel/ob/handle.rs::reference_for",
     "kernel/ob/mod.rs::open_by_name_typed",
-    "kernel/pnp/devapi.rs::copy_wide",
-    "kernel/pnp/devquery.rs::complete_wait_ready",
-    "kernel/pnp/engine.rs::add_drivers",
-    "kernel/pnp/engine.rs::enumerate",
-    "kernel/pnp/engine.rs::finish_remove_subtree",
-    "kernel/pnp/engine.rs::give_up",
-    "kernel/pnp/engine.rs::identify",
-    "kernel/pnp/engine.rs::requery",
-    "kernel/pnp/engine.rs::start",
-    "kernel/pnp/engine.rs::surprise_remove_subtree",
-    "kernel/pnp/export.rs::property",
-    "kernel/pnp/interface.rs::switch_link",
     "kernel/po/fx.rs::with",
     "kernel/po/request.rs::with_wait_wake",
     "kernel/ps/cid.rs::try_reference_thread_by_body",
@@ -101,16 +89,16 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1063
-unsafe_stmts = 13467
-safe_fn_raw_ptr = 307
+interior_unsafe_fn = 1051
+unsafe_stmts = 13367
+safe_fn_raw_ptr = 306
 unsafe_impl_send_sync = 83
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 778
+per_the_contract_interior = 771
 mode_lowering = 82
 dot_body = 17
-provenance = 266
+provenance = 253
 ignored_user_params = 56
 atomics = 152
 seq_cst = 71
@@ -347,16 +335,16 @@ atomics = 4
 seq_cst = 14
 
 [subsystems.pnp]
-interior_unsafe_fn = 36
-unsafe_stmts = 451
-safe_fn_raw_ptr = 4
+interior_unsafe_fn = 24
+unsafe_stmts = 351
+safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 24
+per_the_contract_interior = 17
 mode_lowering = 0
 dot_body = 0
-provenance = 18
+provenance = 5
 ignored_user_params = 0
 atomics = 4
 seq_cst = 0

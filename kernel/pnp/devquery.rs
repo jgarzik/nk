@@ -70,6 +70,83 @@ const MAX_SESSION_EVENTS: usize = 512;
 /// Maximum active `\Dev\Query` sessions across the system.
 const MAX_SESSIONS: usize = 256;
 
+/// Owned handle to a pended `IOCTL_DQ_QUERY_WAIT` IRP whose cancel routine is
+/// [`cancel_wait_irp`].
+///
+/// # Invariants
+/// - `0` points to a live `IRP` pended in `SESSIONS` with `SL_PENDING_RETURNED`
+///   set and `cancel_wait_irp` installed.
+/// - Ownership is claimed exclusively either by [`PendedIrp::detach`] (after
+///   clearing `CancelRoutine` atomically) or by [`cancel_wait_irp`].
+struct PendedIrp(core::ptr::NonNull<IRP>);
+
+// SAFETY: a pended IRP may be detached and completed on any thread once its
+// cancel routine is cleared under `SESSIONS`.
+unsafe impl Send for PendedIrp {}
+
+/// A detached `IOCTL_DQ_QUERY_WAIT` IRP exclusively owned for completion.
+///
+/// # Invariants
+/// - `0` points to a live `IRP` whose `CancelRoutine` has been cleared; no
+///   other thread can cancel or complete it.
+struct DetachedIrp(core::ptr::NonNull<IRP>);
+
+impl PendedIrp {
+    /// Wrap a newly pended `IRP` whose cancel routine is already installed.
+    ///
+    /// # Safety
+    /// `req` is a live, non-null `IRP` marked pending with `cancel_wait_irp`
+    /// installed and not yet cancelled.
+    unsafe fn new(req: *mut IRP) -> Self {
+        Self(core::ptr::NonNull::new(req).expect("pended IRP is non-null"))
+    }
+
+    fn matches(&self, req: *mut IRP) -> bool {
+        core::ptr::eq(self.0.as_ptr(), req)
+    }
+
+    /// Atomically clear `CancelRoutine` and detach the IRP for completion.
+    fn detach(slot: &mut Option<Self>) -> Option<DetachedIrp> {
+        let pended = slot.as_ref()?;
+        // SAFETY: `pended.0` is a live pended IRP tracked in `SESSIONS`.
+        if unsafe { irp::clear_cancel_routine(pended.0.as_ptr()) } {
+            slot.take().map(|p| DetachedIrp(p.0))
+        } else {
+            None
+        }
+    }
+}
+
+impl DetachedIrp {
+    /// Complete a detached `IOCTL_DQ_QUERY_WAIT` IRP with a 16-byte
+    /// `DEV_QUERY_NEXT_IOCTL_INFO` pointing to `IOCTL_DQ_QUERY_GET_RESULT`.
+    fn complete_ready(self, next_buf_size: u32) {
+        let req = self.0.as_ptr();
+        // SAFETY: `self` exclusively owns `req` with its cancel routine cleared.
+        unsafe {
+            let sys_buf = (*req).SystemBuffer.cast::<u8>();
+            if !sys_buf.is_null() {
+                let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, next_buf_size.max(0x1000));
+                core::ptr::copy_nonoverlapping(hdr.as_ptr(), sys_buf, 16);
+            }
+            (*req).IoStatus.Status = STATUS_SUCCESS;
+            (*req).IoStatus.Information = 16;
+            irp::IofCompleteRequest(req, 0);
+        }
+    }
+
+    /// Complete a detached `IOCTL_DQ_QUERY_WAIT` IRP as cancelled.
+    fn complete_cancelled(self) {
+        let req = self.0.as_ptr();
+        // SAFETY: `self` exclusively owns `req` with its cancel routine cleared.
+        unsafe {
+            (*req).IoStatus.Status = STATUS_CANCELLED;
+            (*req).IoStatus.Information = 0;
+            irp::IofCompleteRequest(req, 0);
+        }
+    }
+}
+
 struct QuerySession {
     file_obj: usize,
     object_type: u32,
@@ -78,7 +155,7 @@ struct QuerySession {
     class_guids: Vec<[u8; 16]>,
     seen: Vec<String>,
     queue: VecDeque<QueryEvent>,
-    wait_irp: usize,
+    wait_irp: Option<PendedIrp>,
 }
 
 static SESSIONS: SpinLock<Vec<QuerySession>> = SpinLock::new(Rank::TableLeaf, Vec::new());
@@ -277,12 +354,11 @@ unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
     unsafe {
         irp::IoReleaseCancelSpinLock((*req).CancelIrql);
     }
-    let addr = req as usize;
     {
         let mut sessions = SESSIONS.lock();
         for s in sessions.iter_mut() {
-            if s.wait_irp == addr {
-                s.wait_irp = 0;
+            if s.wait_irp.as_ref().is_some_and(|p| p.matches(req)) {
+                s.wait_irp = None;
             }
         }
     }
@@ -290,23 +366,6 @@ unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
     unsafe {
         (*req).IoStatus.Status = STATUS_CANCELLED;
         (*req).IoStatus.Information = 0;
-        irp::IofCompleteRequest(req, 0);
-    }
-}
-
-/// Complete a pended `IOCTL_DQ_QUERY_WAIT` IRP with a 16-byte
-/// `DEV_QUERY_NEXT_IOCTL_INFO` pointing to `IOCTL_DQ_QUERY_GET_RESULT`.
-fn complete_wait_ready(irp_addr: usize, next_buf_size: u32) {
-    let req = core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr);
-    // SAFETY: `req` was detached from `SESSIONS` with its cancel routine cleared.
-    unsafe {
-        let sys_buf = (*req).SystemBuffer.cast::<u8>();
-        if !sys_buf.is_null() {
-            let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, next_buf_size.max(0x1000));
-            core::ptr::copy_nonoverlapping(hdr.as_ptr(), sys_buf, 16);
-        }
-        (*req).IoStatus.Status = STATUS_SUCCESS;
-        (*req).IoStatus.Information = 16;
         irp::IofCompleteRequest(req, 0);
     }
 }
@@ -387,18 +446,12 @@ pub unsafe fn ioctl(
 
             let needed: usize = 16 + 64 + queue.iter().map(event_serialized_len).sum::<usize>();
             let next_len = (needed as u32).max(0x1000);
-            let mut old_wait = 0usize;
+            let mut old_wait: Option<DetachedIrp> = None;
             let inserted = {
                 let mut sessions = SESSIONS.lock();
                 if let Some(pos) = sessions.iter().position(|s| s.file_obj == file_obj) {
-                    let old = sessions.remove(pos);
-                    if old.wait_irp != 0 {
-                        let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
-                        // SAFETY: `old_req` is a live pended IRP tracked in `SESSIONS`.
-                        if unsafe { irp::clear_cancel_routine(old_req) } {
-                            old_wait = old.wait_irp;
-                        }
-                    }
+                    let mut old = sessions.remove(pos);
+                    old_wait = PendedIrp::detach(&mut old.wait_irp);
                 } else if sessions.len() >= MAX_SESSIONS {
                     return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
                 }
@@ -412,21 +465,15 @@ pub unsafe fn ioctl(
                         class_guids,
                         seen,
                         queue,
-                        wait_irp: 0,
+                        wait_irp: None,
                     });
                     true
                 }
             };
             // Always complete any detached `old_wait` IRP even if `try_reserve`
             // failed, so a pended waiter can never hang forever.
-            if old_wait != 0 {
-                let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old_wait);
-                // SAFETY: detached pended IRP with cancel routine cleared.
-                unsafe {
-                    (*old_req).IoStatus.Status = STATUS_CANCELLED;
-                    (*old_req).IoStatus.Information = 0;
-                    irp::IofCompleteRequest(old_req, 0);
-                }
+            if let Some(wait) = old_wait {
+                wait.complete_cancelled();
             }
             if !inserted {
                 return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
@@ -535,7 +582,7 @@ pub unsafe fn ioctl(
             let Some(s) = sessions.iter_mut().find(|s| s.file_obj == file_obj) else {
                 return Some((STATUS_INVALID_HANDLE, 0));
             };
-            if s.wait_irp != 0 {
+            if s.wait_irp.is_some() {
                 return Some((nk_ntabi::status::STATUS_INVALID_DEVICE_REQUEST, 0));
             }
             if !s.queue.is_empty() {
@@ -577,7 +624,8 @@ pub unsafe fn ioctl(
                 }
                 return None;
             }
-            s.wait_irp = req as usize;
+            // SAFETY: `req` is marked pending with `cancel_wait_irp` installed.
+            s.wait_irp = Some(unsafe { PendedIrp::new(req) });
             None
         }
         _ => Some((nk_ntabi::status::STATUS_NOT_SUPPORTED, 0)),
@@ -591,7 +639,7 @@ pub fn notify_device_changed(instance: &str) {
         return;
     }
     let dev_class = device_class_guid(instance);
-    let mut ready: Vec<(usize, u32)> = Vec::new();
+    let mut ready: Vec<(DetachedIrp, u32)> = Vec::new();
     {
         let mut sessions = SESSIONS.lock();
         for s in sessions.iter_mut() {
@@ -621,21 +669,18 @@ pub fn notify_device_changed(instance: &str) {
             // Reserve slot in `ready` BEFORE clearing `CancelRoutine` and
             // detaching `wait_irp`, so an OOM can never drop a detached IRP
             // and hang the waiter forever.
-            if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
-                let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
-                // SAFETY: `req` is a live pended IRP in `SESSIONS`.
-                if unsafe { irp::clear_cancel_routine(req) } {
-                    let irp_addr = s.wait_irp;
-                    s.wait_irp = 0;
-                    let needed: usize =
-                        16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                    ready.push((irp_addr, (needed as u32).max(0x1000)));
-                }
+            if s.wait_irp.is_some()
+                && ready.try_reserve(1).is_ok()
+                && let Some(detached) = PendedIrp::detach(&mut s.wait_irp)
+            {
+                let needed: usize =
+                    16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
+                ready.push((detached, (needed as u32).max(0x1000)));
             }
         }
     }
-    for (irp_addr, sz) in ready {
-        complete_wait_ready(irp_addr, sz);
+    for (detached, sz) in ready {
+        detached.complete_ready(sz);
     }
 }
 
@@ -646,7 +691,7 @@ pub fn notify_device_removed(instance: &str) {
         return;
     }
     let dev_class = device_class_guid(instance);
-    let mut ready: Vec<(usize, u32)> = Vec::new();
+    let mut ready: Vec<(DetachedIrp, u32)> = Vec::new();
     {
         let mut sessions = SESSIONS.lock();
         for s in sessions.iter_mut() {
@@ -668,21 +713,18 @@ pub fn notify_device_removed(instance: &str) {
                     instance: String::from(instance),
                 });
             }
-            if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
-                let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
-                // SAFETY: `req` is a live pended IRP in `SESSIONS`.
-                if unsafe { irp::clear_cancel_routine(req) } {
-                    let irp_addr = s.wait_irp;
-                    s.wait_irp = 0;
-                    let needed: usize =
-                        16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                    ready.push((irp_addr, (needed as u32).max(0x1000)));
-                }
+            if s.wait_irp.is_some()
+                && ready.try_reserve(1).is_ok()
+                && let Some(detached) = PendedIrp::detach(&mut s.wait_irp)
+            {
+                let needed: usize =
+                    16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
+                ready.push((detached, (needed as u32).max(0x1000)));
             }
         }
     }
-    for (irp_addr, sz) in ready {
-        complete_wait_ready(irp_addr, sz);
+    for (detached, sz) in ready {
+        detached.complete_ready(sz);
     }
 }
 
@@ -691,27 +733,17 @@ pub fn cleanup_file(file_obj: usize) {
     if file_obj == 0 {
         return;
     }
-    let mut cancel_addr = 0usize;
-    {
+    let cancel = {
         let mut sessions = SESSIONS.lock();
-        if let Some(pos) = sessions.iter().position(|s| s.file_obj == file_obj) {
-            let old = sessions.remove(pos);
-            if old.wait_irp != 0 {
-                let req = core::ptr::with_exposed_provenance_mut::<IRP>(old.wait_irp);
-                // SAFETY: `req` is a live pended IRP.
-                if unsafe { irp::clear_cancel_routine(req) } {
-                    cancel_addr = old.wait_irp;
-                }
-            }
-        }
-    }
-    if cancel_addr != 0 {
-        let req = core::ptr::with_exposed_provenance_mut::<IRP>(cancel_addr);
-        // SAFETY: detached pended IRP with cancel routine cleared.
-        unsafe {
-            (*req).IoStatus.Status = STATUS_CANCELLED;
-            (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
-        }
+        sessions
+            .iter()
+            .position(|s| s.file_obj == file_obj)
+            .and_then(|pos| {
+                let mut old = sessions.remove(pos);
+                PendedIrp::detach(&mut old.wait_irp)
+            })
+    };
+    if let Some(wait) = cancel {
+        wait.complete_cancelled();
     }
 }
