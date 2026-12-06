@@ -460,10 +460,20 @@ pub unsafe extern "C" fn CcFlushCache(
     length: u32,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per the contract.
-    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
-    // SAFETY: per caller contract.
-    let result = unsafe { flush_sop(sop, range) };
+    // SAFETY: per the contract, `sop` is live for this call and `offset` is readable when non-null.
+    let (sop, range) = unsafe {
+        (
+            crate::mm::section::Sop::from_driver(sop),
+            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
+        )
+    };
+    let result = match sop {
+        Some(sop) => flush_sop(sop, range),
+        None => IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        },
+    };
     if !iosb.is_null() {
         // SAFETY: per the contract.
         unsafe { iosb.write_unaligned(result) };
@@ -481,20 +491,30 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
     lsn: *const i64,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per caller contract.
-    let target_lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
-    if let Some(target_lsn) = target_lsn
-        && target_lsn != 0
-    {
-        // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-        if let Some(scm) = unsafe { super::acquire_map(sop) } {
-            seh::drop_on_unwind(ScmRefGuard(scm), |_| {
-                scm.flush_log_to_lsn(target_lsn);
-            });
+    // SAFETY: per caller contract, `sop` is live and `lsn` is readable when non-null.
+    let (sop, target_lsn) = unsafe {
+        (
+            crate::mm::section::Sop::from_driver(sop),
+            (!lsn.is_null()).then(|| lsn.read_unaligned()),
+        )
+    };
+    let result = match sop {
+        Some(sop) => {
+            if let Some(target_lsn) = target_lsn
+                && target_lsn != 0
+                && let Some(scm) = super::acquire_map(sop)
+            {
+                seh::drop_on_unwind(ScmRefGuard(scm), |_| {
+                    scm.flush_log_to_lsn(target_lsn);
+                });
+            }
+            flush_sop(sop, None)
         }
-    }
-    // SAFETY: per caller contract.
-    let result = unsafe { flush_sop(sop, None) };
+        None => IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        },
+    };
     if !iosb.is_null() {
         // SAFETY: per caller contract.
         unsafe { iosb.write_unaligned(result) };
@@ -503,15 +523,8 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
 
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
-///
-/// # Safety
-/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-pub unsafe fn flush_sop(
-    sop: *mut SECTION_OBJECT_POINTERS,
-    range: Option<(u64, u32)>,
-) -> IO_STATUS_BLOCK {
-    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    match unsafe { super::acquire_map(sop) } {
+pub fn flush_sop(sop: crate::mm::section::Sop, range: Option<(u64, u32)>) -> IO_STATUS_BLOCK {
+    match super::acquire_map(sop) {
         Some(scm) => seh::drop_on_unwind(ScmRefGuard(scm), |_| flush_scm(scm, range, None)),
         None => flush::flush_section(sop, range, Some(CC_FLUSH)),
     }

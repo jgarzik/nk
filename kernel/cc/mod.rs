@@ -38,7 +38,7 @@ use crate::arch::seh::Context;
 use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
 use crate::ke::spinlock::{Guard as SpinGuard, Rank, SpinLock};
 use crate::mm::pool;
-use crate::mm::section::SectionRef;
+use crate::mm::section::{SectionRef, Sop};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use nk_cc::mbcb::Mbcb;
@@ -150,7 +150,7 @@ pub struct Scm {
     pub query_log_flags: LockedCell<u32, CcMasterLock>,
     // Set while the map is being created, then fixed until it is
     // deleted.
-    pub sop: *mut SECTION_OBJECT_POINTERS,
+    pub sop: Sop,
     /// The file object the cache manager holds a reference on: the
     /// first that cached the file; published under [`MASTER`].
     pub file_object: PeekPtr<FILE_OBJECT, CcMasterLock>,
@@ -176,7 +176,7 @@ pub struct Scm {
 /// `sop` to finish, living on the sleeper's stack until signalled.
 pub struct LifecycleWaiter {
     next: *mut LifecycleWaiter,
-    sop: *mut SECTION_OBJECT_POINTERS,
+    sop: Sop,
     event: *mut KEVENT,
 }
 
@@ -207,10 +207,7 @@ impl Master {
     ///
     /// # Safety
     /// Every waiter currently on `self.waiters` is still live.
-    pub unsafe fn take_waiters_for(
-        &mut self,
-        sop: *mut SECTION_OBJECT_POINTERS,
-    ) -> *mut LifecycleWaiter {
+    pub unsafe fn take_waiters_for(&mut self, sop: Sop) -> *mut LifecycleWaiter {
         let mut woken = core::ptr::null_mut();
         let mut cursor = &raw mut self.waiters;
         // SAFETY: per caller contract.
@@ -671,10 +668,7 @@ pub fn dereference(scm: &Scm) {
 
 /// Wait on [`MASTER`] for a `BEING_CREATED` or `BEING_DELETED` map on
 /// `sop` to finish its transition, dropping `m` while sleeping.
-pub fn wait_lifecycle(
-    mut m: crate::ke::spinlock::Guard<'_, Master>,
-    sop: *mut SECTION_OBJECT_POINTERS,
-) {
+pub fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: stack event, signalled before this function returns.
     unsafe { crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
@@ -695,14 +689,12 @@ pub fn wait_lifecycle(
 /// any `BEING_CREATED` or `BEING_DELETED` transition to settle, then
 /// revalidates `(*sop).SharedCacheMap`. Returns `None` if no shared cache
 /// map remains.
-///
-/// # Safety
-/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-pub unsafe fn acquire_map(sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'static Scm> {
+pub fn acquire_map(sop: Sop) -> Option<&'static Scm> {
     loop {
         let mut m = MASTER.lock();
-        // SAFETY: per the contract; the field is the cache manager's under `MASTER`.
-        let scm = unsafe { (*sop).SharedCacheMap }.cast::<Scm>();
+        // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS`; the field is the
+        // cache manager's under `MASTER`.
+        let scm = unsafe { (*sop.as_ptr()).SharedCacheMap }.cast::<Scm>();
         // SAFETY: a map the field names is live under `MASTER`.
         match unsafe { scm.as_ref() } {
             None => return None,

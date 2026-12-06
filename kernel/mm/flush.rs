@@ -12,10 +12,12 @@
 //! bad sector is tried again page by page (`MiIsRetryIoStatus`).
 
 use super::pfn::{self, Guard, PfnLock};
-use super::section::{self, ControlArea, Subsection};
+use super::section::{self, ControlArea, FlushHold, Sop, SubsectionHold};
 use super::{PAGE_SIZE, pool};
 use crate::arch;
+use crate::ob::object::ObRef;
 use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use nk_ke::PeekPtr;
 use nk_mm::pfn::{Location, flag};
@@ -54,11 +56,7 @@ fn runs(range: Option<(u64, u32)>, size: u64) -> impl Iterator<Item = (usize, us
 /// mapped), or when a page in the range is under I/O. A page a
 /// system-cache view maps is taken out of the view first. True if the
 /// file has no data section.
-pub fn purge_section(
-    sop: *mut SECTION_OBJECT_POINTERS,
-    range: Option<(u64, u32)>,
-    require_no_views: bool,
-) -> bool {
+pub fn purge_section(sop: Sop, range: Option<(u64, u32)>, require_no_views: bool) -> bool {
     let purged = {
         let mut g = pfn::lock();
         let ca_ptr = section::control_area(&g, sop).map(|ca| {
@@ -184,13 +182,39 @@ pub struct FlushAcquire {
     pub release: unsafe fn(*mut FILE_OBJECT),
 }
 
+/// Owned pool-allocated MDL + trailing PFN slots for one flush cluster.
+///
+/// # Invariants
+/// `0` points to a live `TAG_FLUSH` pool allocation of
+/// `size_of::<MDL>() + WRITE_CLUSTER * 8` bytes.
+struct WriteMdl(NonNull<MDL>);
+
+impl WriteMdl {
+    fn alloc() -> Option<Self> {
+        let raw = pool::alloc_zeroed(size_of::<MDL>() + WRITE_CLUSTER * 8, TAG_FLUSH).cast::<MDL>();
+        NonNull::new(raw).map(Self)
+    }
+
+    #[inline]
+    fn as_ptr(&mut self) -> *mut MDL {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for WriteMdl {
+    fn drop(&mut self) {
+        // SAFETY: uniquely owned `TAG_FLUSH` pool block.
+        let _ = unsafe { pool::free(self.0.as_ptr().cast()) };
+    }
+}
+
 /// `MmFlushSection`: write the modified pages `range` covers (`None`:
 /// the whole section) to the file, and wait for the writes. With
 /// `acquire`, the file is acquired around them. `Information` is the
 /// bytes written; `Status` the first failure, or success. A file with no
 /// data section has nothing to write.
 pub fn flush_section(
-    sop: *mut SECTION_OBJECT_POINTERS,
+    sop: Sop,
     range: Option<(u64, u32)>,
     acquire: Option<FlushAcquire>,
 ) -> IO_STATUS_BLOCK {
@@ -198,53 +222,55 @@ pub fn flush_section(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    let (ca_ptr, file, size) = {
+    let (ca_hold, size) = {
         let mut g = pfn::lock();
-        let Some(ca_ptr) =
-            section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut())
-        else {
+        let Some(res) = section::with_control_area(&mut g, sop, |g, ca| {
+            let size = ca.size.read(g);
+            // The flush holds the control area, and with it the file.
+            (FlushHold::acquire_locked(ca, g), size)
+        }) else {
             return result;
         };
-        // SAFETY: `ca_ptr` is live under `pfn::lock()`.
-        let ca = unsafe { &*ca_ptr };
-        // The flush holds the control area, and with it the file.
-        ca.flushes.update(&mut g, |f| f + 1);
-        (ca_ptr, ca.file, ca.size.read(&g))
+        res
+    };
+    let Some(file) = ca_hold.as_ref().file_ref() else {
+        return result;
     };
     let thread = crate::ke::pcr::current_thread();
     // SAFETY: the current thread's own ETHREAD byte.
     let was = unsafe { thread.add(CACHE_MANAGER_ACTIVE).replace(1) };
-    // SAFETY: `file` is pinned by `ca.flushes` for the duration of this flush.
-    let status = acquire.map_or(STATUS_SUCCESS, |a| unsafe { (a.acquire)(file) });
+    // SAFETY: `file` is pinned by `ca_hold` for the duration of this flush.
+    let status = acquire.map_or(STATUS_SUCCESS, |a| unsafe { (a.acquire)(file.as_ptr()) });
     if nt_error(status) {
         result.Status = status;
     } else {
-        let block =
-            pool::alloc_zeroed(size_of::<MDL>() + WRITE_CLUSTER * 8, TAG_FLUSH).cast::<MDL>();
-        if block.is_null() {
+        let Some(mut block) = WriteMdl::alloc() else {
             result.Status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            for (i, lo, hi) in runs(range, size) {
-                flush_subsection(ca_ptr, file, i, lo, hi, block, &mut result);
+            if let Some(a) = acquire {
+                // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
+                unsafe { (a.release)(file.as_ptr()) };
             }
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(block.cast()) };
+            // SAFETY: as above.
+            unsafe { thread.add(CACHE_MANAGER_ACTIVE).write(was) };
+            drop(ca_hold);
+            section::trace(format_args!(
+                "flush {sop:p} {range:x?}: {:#x}, {:#x} bytes",
+                result.Status, result.Information
+            ));
+            return result;
+        };
+        for (i, lo, hi) in runs(range, size) {
+            flush_subsection(&ca_hold, file, i, lo, hi, &mut block, &mut result);
         }
+        drop(block);
         if let Some(a) = acquire {
-            // SAFETY: `file` was acquired above and remains pinned by `ca.flushes`.
-            unsafe { (a.release)(file) };
+            // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
+            unsafe { (a.release)(file.as_ptr()) };
         }
     }
     // SAFETY: as above.
     unsafe { thread.add(CACHE_MANAGER_ACTIVE).write(was) };
-    {
-        let mut g = pfn::lock();
-        // SAFETY: `ca_ptr` stayed pinned by `ca.flushes` until here.
-        let ca = unsafe { &*ca_ptr };
-        ca.flushes.update(&mut g, |f| f - 1);
-        let _ = section::check(&mut g, ca);
-    }
-    section::reap();
+    drop(ca_hold);
     section::trace(format_args!(
         "flush {sop:p} {range:x?}: {:#x}, {:#x} bytes",
         result.Status, result.Information
@@ -257,6 +283,31 @@ pub fn flush_section(
 pub(super) struct FlushWaiter {
     next: *mut FlushWaiter,
     event: *mut KEVENT,
+}
+
+/// Detached list of [`FlushWaiter`]s taken under `pfn::lock()` to be woken
+/// once the lock is released.
+///
+/// # Invariants
+/// Every node reachable from `0` lives on a sleeping thread's stack until
+/// [`Self::wake`] signals its event.
+#[must_use]
+pub(super) struct FlushWaiters(*mut FlushWaiter);
+
+impl FlushWaiters {
+    /// Signal every detached waiter outside `pfn::lock()`.
+    pub(super) fn wake(self) {
+        let mut head = self.0;
+        while !head.is_null() {
+            // SAFETY: each waiter lives on its sleeper's stack until signalled;
+            // read `next` before waking.
+            unsafe {
+                let next = (*head).next;
+                crate::ke::wait::KeSetEvent((*head).event, 0, 0);
+                head = next;
+            }
+        }
+    }
 }
 
 static FLUSH_WAITERS: PeekPtr<FlushWaiter, PfnLock> = PeekPtr::new(core::ptr::null_mut());
@@ -273,47 +324,29 @@ unsafe fn enqueue_flush_waiter(g: &mut Guard, waiter: *mut FlushWaiter) {
 }
 
 /// Detach every queued flush waiter under the PFN lock so the caller can
-/// signal them after dropping the lock.
-pub(super) fn take_flush_waiters(g: &mut Guard) -> *mut FlushWaiter {
-    FLUSH_WAITERS.replace(g, core::ptr::null_mut())
-}
-
-/// Signal every waiter detached by [`take_flush_waiters`], outside the PFN lock.
-pub(super) fn wake_flush_waiters(mut head: *mut FlushWaiter) {
-    while !head.is_null() {
-        // SAFETY: each waiter lives on its sleeper's stack until signalled;
-        // read `next` before waking.
-        unsafe {
-            let next = (*head).next;
-            crate::ke::wait::KeSetEvent((*head).event, 0, 0);
-            head = next;
-        }
-    }
+/// signal them after dropping the lock via [`FlushWaiters::wake`].
+pub(super) fn take_flush_waiters(g: &mut Guard) -> FlushWaiters {
+    FlushWaiters(FLUSH_WAITERS.replace(g, core::ptr::null_mut()))
 }
 
 /// Write the modified pages `lo..hi` of subsection `i` of `ca`.
 fn flush_subsection(
-    ca_ptr: *mut ControlArea,
-    file: *mut FILE_OBJECT,
+    ca: &FlushHold,
+    file: &ObRef<FILE_OBJECT>,
     i: usize,
     lo: usize,
     hi: usize,
-    mdl: *mut MDL,
+    mdl: &mut WriteMdl,
     result: &mut IO_STATUS_BLOCK,
 ) {
-    let (ss_ptr, first_page) = {
+    let ss_hold = {
         let mut g = pfn::lock();
-        // SAFETY: `ca_ptr` is pinned by `ca.flushes`.
-        let ca = unsafe { &*ca_ptr };
-        let ss = ca.subsection(&g, i);
-        // SAFETY: live in the directory, under the lock.
-        let Some(ss) = (unsafe { ss.as_ref() }) else {
+        let Some(hold) = SubsectionHold::acquire_existing(ca.as_ref(), &mut g, i) else {
             return;
         };
-        // Held like a view while the lock is dropped.
-        ss.views.update(&mut g, |v| v + 1);
-        (core::ptr::from_ref(ss).cast_mut(), ss.first_page)
+        hold
     };
+    let first_page = ss_hold.as_ref().first_page;
     let (mut j, mut alone_until) = (lo, lo);
     while j < hi {
         let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
@@ -323,7 +356,7 @@ fn flush_subsection(
             event: event.as_mut_ptr(),
         };
         let (start, view_va, frames_buf, nframes) =
-            match gather(ss_ptr, j, hi, most, &mut event, &mut waiter) {
+            match gather(&ss_hold, j, hi, most, &mut event, &mut waiter) {
                 Gathered::Run {
                     start,
                     view_va,
@@ -342,7 +375,7 @@ fn flush_subsection(
                 Gathered::Clean => break,
             };
         let frames = &frames_buf[..nframes];
-        let status = write(ca_ptr, file, first_page, view_va, start, frames, mdl);
+        let status = write(ca, file, first_page, view_va, start, frames, mdl);
         let bytes = (frames.len() * PAGE_SIZE) as u64;
         if !nt_error(status) {
             result.Information += bytes as usize;
@@ -356,10 +389,7 @@ fn flush_subsection(
         j = start + frames.len();
     }
     let mut g = pfn::lock();
-    // SAFETY: `ss_ptr` stayed pinned by `ss.views` until here.
-    let ss = unsafe { &*ss_ptr };
-    ss.views.update(&mut g, |v| v - 1);
-    section::unused_subsection(&mut g, ss);
+    ss_hold.release_locked(&mut g);
 }
 
 enum Gathered {
@@ -381,7 +411,7 @@ enum Gathered {
 /// From page `j` on (before `hi`), the first run of at most `most`
 /// modified pages, taken for writing.
 fn gather(
-    ss_ptr: *mut Subsection,
+    ss_hold: &SubsectionHold,
     mut j: usize,
     hi: usize,
     most: usize,
@@ -394,8 +424,7 @@ fn gather(
     let mut flush_hi = 0u64;
     let a = arch::pt_arch();
     let mut g = pfn::lock();
-    // SAFETY: `ss_ptr` is pinned by `ss.views` and accessed under `pfn::lock()`.
-    let ss = unsafe { &*ss_ptr };
+    let ss = ss_hold.as_ref();
     let view = ss.view_va.read(&g);
     let mut start = j;
     while j < hi && nframes < most {
@@ -480,14 +509,16 @@ fn gather(
 /// Write `frames`, pages `start..` of `ss`, and settle them by the
 /// result. Returns the write's status.
 fn write(
-    ca_ptr: *mut ControlArea,
-    file: *mut FILE_OBJECT,
+    ca: &FlushHold,
+    file: &ObRef<FILE_OBJECT>,
     first_page: u64,
     view_va: u64,
     start: usize,
     frames: &[u64],
-    mdl: *mut MDL,
+    mdl_buf: &mut WriteMdl,
 ) -> NTSTATUS {
+    let file_ptr = file.as_ptr();
+    let mdl = mdl_buf.as_ptr();
     let offset = (first_page + start as u64) * PAGE_SIZE as u64;
     let mut event = core::mem::MaybeUninit::<KEVENT>::zeroed();
     let mut iosb = IO_STATUS_BLOCK {
@@ -495,7 +526,7 @@ fn write(
         Information: 0,
     };
     section::trace(format_args!(
-        "write {file:p} at {offset:#x}, {} pages",
+        "write {file_ptr:p} at {offset:#x}, {} pages",
         frames.len()
     ));
     // SAFETY: the flush's own MDL block, with room for a cluster; the
@@ -513,7 +544,7 @@ fn write(
         }
         crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
         let sent = crate::io::paging::synchronous_page_write(
-            file,
+            file_ptr,
             mdl,
             offset as i64,
             event.as_mut_ptr(),
@@ -528,8 +559,7 @@ fn write(
     };
     let waiters = {
         let mut g = pfn::lock();
-        // SAFETY: `ca_ptr` is pinned by `ca.flushes` and accessed under `pfn::lock()`.
-        let no_write = unsafe { (*ca_ptr).no_write(&g) };
+        let no_write = ca.as_ref().no_write(&g);
         for &frame in frames {
             let db = &mut pfn::frames(&mut g).db;
             db.finish_write(frame, nt_error(status));
@@ -539,7 +569,7 @@ fn write(
         }
         take_flush_waiters(&mut g)
     };
-    wake_flush_waiters(waiters);
+    waiters.wake();
     status
 }
 
@@ -549,7 +579,7 @@ fn write(
 /// is being made or deleted, while a page is locked (unless only the cache
 /// manager writes it); true with no user reference; else only for a size at
 /// or beyond the section's end.
-pub fn can_file_be_truncated(sop: *mut SECTION_OBJECT_POINTERS, new_size: Option<u64>) -> bool {
+pub fn can_file_be_truncated(sop: Sop, new_size: Option<u64>) -> bool {
     let g = pfn::lock();
     if let Some(ica) = section::image_control_area(&g, sop)
         && (ica.mapped_views.read(&g) != 0 || ica.section_refs.read(&g) != 0)
@@ -571,7 +601,10 @@ pub unsafe extern "C" fn MmCanFileBeTruncated(
     new_size: *const i64,
 ) -> u8 {
     // SAFETY: per the contract.
-    let size = unsafe { new_size.as_ref() }.map(|&s| s as u64);
+    let (sop, size) = unsafe { (Sop::from_driver(sop), new_size.as_ref().map(|&s| s as u64)) };
+    let Some(sop) = sop else {
+        return 1;
+    };
     u8::from(can_file_be_truncated(sop, size))
 }
 
@@ -590,6 +623,10 @@ pub unsafe extern "C" fn MmFlushImageSection(
     flush_type: u32,
 ) -> u8 {
     const MM_FLUSH_FOR_DELETE: u32 = 0;
+    // SAFETY: per the contract.
+    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
+        return 1;
+    };
     let mut reap_needed = false;
     let allowed = {
         let mut g = pfn::lock();
@@ -637,9 +674,10 @@ pub unsafe extern "C" fn MmForceSectionClosed(
     sop: *mut SECTION_OBJECT_POINTERS,
     _delay_close: u8,
 ) -> u8 {
-    if sop.is_null() {
+    // SAFETY: per the contract.
+    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
         return 1;
-    }
+    };
     // First attempt to purge clean standby pages from the data section if no
     // sections or views hold it open.
     let can_try_data_purge = {
@@ -701,6 +739,10 @@ pub unsafe extern "C" fn MmForceSectionClosedEx(
 pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
     sop: *mut SECTION_OBJECT_POINTERS,
 ) -> u32 {
+    // SAFETY: per the contract.
+    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
+        return 0;
+    };
     let g = pfn::lock();
     u32::from(section::control_area(&g, sop).is_some_and(|ca| ca.writable_user_refs.read(&g) != 0))
 }
@@ -708,7 +750,7 @@ pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
 #[cfg(feature = "selftest")]
 /// `MmOnlySystemCacheViewsPresent`: whether every view of the data
 /// section is the system cache's.
-pub fn only_system_cache_views(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
+pub fn only_system_cache_views(sop: Sop) -> bool {
     let g = pfn::lock();
     section::control_area(&g, sop)
         .is_none_or(|ca| ca.mapped_views.read(&g) == ca.cache_views.read(&g))
@@ -739,7 +781,7 @@ pub enum FilePage {
 #[cfg(feature = "selftest")]
 /// The page at `offset` of the file's data section, for tests and
 /// traces.
-pub fn page_of_file(sop: *mut SECTION_OBJECT_POINTERS, offset: u64) -> FilePage {
+pub fn page_of_file(sop: Sop, offset: u64) -> FilePage {
     let mut g = pfn::lock();
     let proto_raw = {
         let Some(ca) = section::control_area(&g, sop) else {
