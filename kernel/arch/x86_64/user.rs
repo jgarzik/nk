@@ -741,12 +741,12 @@ fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Optio
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
 fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
-    let proc_ptr = crate::ps::process::current_ptr();
-    if proc_ptr.is_null() || proc_ptr == crate::ps::process::system() {
-        return None;
-    }
-    // SAFETY: `proc_ptr` is the current running process.
-    unsafe { crate::ps::process::user_state(proc_ptr) }.map(|s| s.sysdll)
+    crate::ps::process::CurrentProcess::get()?.with(|proc| {
+        if proc.is_system() {
+            return None;
+        }
+        proc.user_state().map(|s| s.sysdll)
+    })
 }
 
 /// Set up a `KiUserApcDispatcher` frame on the user stack if a user APC is pending.
@@ -1527,29 +1527,31 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         let mut mod_off = 0u64;
         let mut mod_buf = [0u8; 64];
         let mut mod_len = 0usize;
-        let cur_proc = crate::ps::process::current_ptr();
-        // SAFETY: `cur_proc` is the live current `EPROCESS`.
-        if let Some(space) = unsafe { crate::ps::process::address_space(cur_proc) } {
-            // Keep the address-space read lock held across `mapped_filename`
-            // so a concurrent `NtUnmapViewOfSection` cannot drop the VAD's
-            // section reference while we inspect it.
-            let inner = space.read();
-            if let Some(&vad) = inner.vads.find_containing(frame.rip) {
-                mod_off = frame.rip.saturating_sub(vad.start);
-                if let Some(wname) = crate::mm::view::mapped_filename(&inner, vad) {
-                    let start = wname
-                        .iter()
-                        .rposition(|&c| c == u16::from(b'\\'))
-                        .map_or(0, |i| i + 1);
-                    for &u in &wname[start..] {
-                        if mod_len >= mod_buf.len() {
-                            break;
+        if let Some(cp) = crate::ps::process::CurrentProcess::get() {
+            cp.with(|proc| {
+                if let Some(space) = proc.space() {
+                    // Keep the address-space read lock held across `mapped_filename`
+                    // so a concurrent `NtUnmapViewOfSection` cannot drop the VAD's
+                    // section reference while we inspect it.
+                    let inner = space.read();
+                    if let Some(&vad) = inner.vads.find_containing(frame.rip) {
+                        mod_off = frame.rip.saturating_sub(vad.start);
+                        if let Some(wname) = crate::mm::view::mapped_filename(&inner, vad) {
+                            let start = wname
+                                .iter()
+                                .rposition(|&c| c == u16::from(b'\\'))
+                                .map_or(0, |i| i + 1);
+                            for &u in &wname[start..] {
+                                if mod_len >= mod_buf.len() {
+                                    break;
+                                }
+                                mod_buf[mod_len] = if u < 0x80 { u as u8 } else { b'?' };
+                                mod_len += 1;
+                            }
                         }
-                        mod_buf[mod_len] = if u < 0x80 { u as u8 } else { b'?' };
-                        mod_len += 1;
                     }
                 }
-            }
+            });
         }
         let mname = core::str::from_utf8(&mod_buf[..mod_len]).unwrap_or("");
         kprintln!(

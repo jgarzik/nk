@@ -460,8 +460,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         return Err("FsRtlIsPagingFile / FsRtlIsSystemPagingFile returned 0 for active pagefile");
     }
 
-    // SAFETY: `process::system()` is live forever.
-    let proc_ref = unsafe { process::create_minimal(b"nkpf.exe", process::system(), false) }
+    let proc_ref = process::create_minimal(b"nkpf.exe", process::system_ref(), false)
         .map_err(|_| "create_minimal for pagefile proof failed")?;
     let proc = proc_ref.as_ptr();
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
@@ -510,9 +509,9 @@ fn pagefile_proof() -> Result<(), &'static str> {
             }
         }
 
-        // SAFETY: `proc` is alive.
-        let space =
-            unsafe { process::address_space(proc) }.ok_or("user process has no address space")?;
+        let space = proc_ref
+            .space()
+            .ok_or("user process has no address space")?;
         let free_before = mm::free_frame_count();
         let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
         let free_after = mm::free_frame_count();

@@ -1441,10 +1441,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(mut bm) = crate::rt::try_zeroed_bytes(bm_bytes_len) else {
         return;
     };
-    // SAFETY: `t.proc_ref` holds a live `PROCESS_TYPE` reference.
-    if unsafe { crate::mm::vm::read_process_bytes(t.proc_ref.as_ptr(), t.bitmap_ptr, &mut bm) }
-        .is_err()
-    {
+    if crate::mm::vm::read_process_bytes(&t.proc_ref, t.bitmap_ptr, &mut bm).is_err() {
         return;
     }
     // Find `n_pages` contiguous free bits in `bm`.
@@ -1472,10 +1469,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         return;
     };
     let slot_len = (n_pages as u64) * 4096;
-    // SAFETY: `t.proc_ref` is live; commit reserved slot pages as `PAGE_READWRITE`.
-    if unsafe { crate::mm::vm::commit_process_range(t.proc_ref.as_ptr(), slot_va, slot_len) }
-        .is_err()
-    {
+    if crate::mm::vm::commit_process_range(&t.proc_ref, slot_va, slot_len).is_err() {
         return;
     }
 
@@ -1512,9 +1506,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
                 mask |= 1u32 << (p - w * 32);
             }
             if let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) {
-                // SAFETY: `t.proc_ref` is live and `word_va` was validated 4-byte aligned.
-                let _ =
-                    unsafe { crate::mm::vm::atomic_and_u32(t.proc_ref.as_ptr(), word_va, !mask) };
+                let _ = crate::mm::vm::atomic_and_u32(&t.proc_ref, word_va, !mask);
             }
         }
     };
@@ -1529,46 +1521,37 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             rollback_bitmap(w);
             return;
         };
-        // SAFETY: `t.proc_ref` is live and `word_va` was validated 4-byte aligned.
-        if unsafe { crate::mm::vm::atomic_or_u32(t.proc_ref.as_ptr(), word_va, mask) }.is_err() {
+        if crate::mm::vm::atomic_or_u32(&t.proc_ref, word_va, mask).is_err() {
             rollback_bitmap(w);
             return;
         }
     }
 
-    // SAFETY: `t.proc_ref` is live; write buffer, push onto slist, and increment count.
-    let should_signal = unsafe {
-        if crate::mm::vm::write_process_bytes(t.proc_ref.as_ptr(), slot_va, &buf).is_err() {
-            rollback_bitmap(last_word + 1);
-            return;
-        }
-        let sig = if t.list_head_ptr != 0 {
-            match crate::mm::vm::atomic_push_slist_u64(
-                t.proc_ref.as_ptr(),
-                t.list_head_ptr,
-                entry_va,
-            ) {
-                // Match Windows `EtwpRealtimeInjectEtwBuffer`: signal the
-                // auto-reset `DataAvailableEvent` ONLY when the consumer's
-                // `BufferListHead` transitions from `0` (idle) to non-zero.
-                // Signaling while `old != 0` (busy sentinel `0x1` or queued
-                // list) leaves `DataAvailableEvent` spuriously signaled after
-                // `sechost.dll` drains the list back to `0`, causing it to
-                // wake on an empty head and tear down the trace session.
-                Ok(old) => old == 0,
-                Err(_) => {
-                    rollback_bitmap(last_word + 1);
-                    return;
-                }
+    if crate::mm::vm::write_process_bytes(&t.proc_ref, slot_va, &buf).is_err() {
+        rollback_bitmap(last_word + 1);
+        return;
+    }
+    let should_signal = if t.list_head_ptr != 0 {
+        match crate::mm::vm::atomic_push_slist_u64(&t.proc_ref, t.list_head_ptr, entry_va) {
+            // Match Windows `EtwpRealtimeInjectEtwBuffer`: signal the
+            // auto-reset `DataAvailableEvent` ONLY when the consumer's
+            // `BufferListHead` transitions from `0` (idle) to non-zero.
+            // Signaling while `old != 0` (busy sentinel `0x1` or queued
+            // list) leaves `DataAvailableEvent` spuriously signaled after
+            // `sechost.dll` drains the list back to `0`, causing it to
+            // wake on an empty head and tear down the trace session.
+            Ok(old) => old == 0,
+            Err(_) => {
+                rollback_bitmap(last_word + 1);
+                return;
             }
-        } else {
-            true
-        };
-        if t.buf_cnt_ptr != 0 {
-            let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.as_ptr(), t.buf_cnt_ptr);
         }
-        sig
+    } else {
+        true
     };
+    if t.buf_cnt_ptr != 0 {
+        let _ = crate::mm::vm::atomic_inc_u32(&t.proc_ref, t.buf_cnt_ptr);
+    }
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
         // SAFETY: `ev` is a live `EVENT_TYPE`.

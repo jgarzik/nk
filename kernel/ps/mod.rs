@@ -573,19 +573,16 @@ pub fn set_information_thread(
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
                 // SAFETY: `target` is referenced by the handle lookup.
-                let proc_body = unsafe {
-                    thread::object_field::<*mut u8>(target, nk_ntabi::thread::PROCESS).read()
-                };
-                if proc_body.is_null() {
-                    return STATUS_SUCCESS;
-                }
-                // SAFETY: `proc_body` is the owning `EPROCESS` of the live `target` thread.
-                let pid = unsafe {
-                    proc_body
-                        .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                        .cast::<u64>()
+                let proc_ptr = unsafe {
+                    thread::object_field::<*mut process::Process>(target, nk_ntabi::thread::PROCESS)
                         .read()
                 };
+                if proc_ptr.is_null() {
+                    return STATUS_SUCCESS;
+                }
+                // SAFETY: `proc_ptr` is the owning `Process` of the live `target` thread (`SafeBody`).
+                let proc = unsafe { &*proc_ptr };
+                let pid = proc.pid();
                 let threads = cid::snapshot_process_threads(pid);
                 let run_zero = || {
                     let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
@@ -625,8 +622,7 @@ pub fn set_information_thread(
                         }
                     }
                 };
-                // SAFETY: `proc_body` is kept live by `target` (which pins its process).
-                unsafe { process::with_attached_process_ptr(proc_body.cast(), run_zero) };
+                process::with_attached_process(proc, run_zero);
                 STATUS_SUCCESS
             })
         }

@@ -381,16 +381,9 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
 
 /// Map `ntdll.dll`, the read-only NLS tables, and the API-Set v6 schema into
 /// `process`, and patch `ntdll!LdrSystemDllInitBlock` in `process`'s address space.
-///
-/// # Safety
-/// `process` is a live non-System `EPROCESS` with an initialized `AddressSpace`.
-pub unsafe fn map_into_process(
-    process: *mut super::process::Process,
-) -> Result<MappedSysDll, NTSTATUS> {
+pub fn map_into_process(process: &super::process::Process) -> Result<MappedSysDll, NTSTATUS> {
     ensure_loaded()?;
-    // SAFETY: per the contract.
-    let space =
-        unsafe { super::process::address_space(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
 
     let (ntdll_base, ntdll_size, exports, nls_base, oem_off, case_off, apiset_base) = {
         let guard = SYSDLL.read();
@@ -463,15 +456,11 @@ pub unsafe fn map_into_process(
         MitigationAuditOptionsMap: [0; 3],
     };
     let init_block_va = ntdll_base + u64::from(exports.ldr_system_dll_init_block);
-    // SAFETY: `process` is a live `EPROCESS`; `init_block_va` lies inside `ntdll.dll`'s `.mrdata`
-    // (mapped WRITECOPY), and `init_block` is a padding-free `IntoBytes` struct.
-    let patch_res = unsafe {
-        super::process::with_attached_process_ptr(process, || {
-            mm::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
-                .ok_or(())
-                .and_then(|dst| mm::user::write_pod_user(dst, &init_block).map_err(|_| ()))
-        })
-    };
+    let patch_res = super::process::with_attached_process(process, || {
+        mm::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
+            .ok_or(())
+            .and_then(|dst| mm::user::write_pod_user(dst, &init_block).map_err(|_| ()))
+    });
     if patch_res.is_err() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -493,17 +482,12 @@ pub unsafe fn map_into_process(
 
 /// Load a read-only NLS file section into `cache` (if not already loaded) and
 /// map a read-only view into `process`.
-///
-/// # Safety
-/// `process` must be a live user `EPROCESS` with an initialized `AddressSpace`.
-unsafe fn map_cached_nls_file(
-    process: *mut super::process::Process,
+fn map_cached_nls_file(
+    process: &super::process::Process,
     cache: &PushLock<Option<CachedNlsBlob>>,
     paths: &[&str],
 ) -> Result<(u64, usize), NTSTATUS> {
-    // SAFETY: per the contract.
-    let space =
-        unsafe { super::process::address_space(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
     if cache.read().is_none() {
         let mut loaded: Option<Vec<u8>> = None;
         for path in paths {
@@ -543,40 +527,26 @@ unsafe fn map_cached_nls_file(
 }
 
 /// Map `\SystemRoot\System32\locale.nls` read-only into `process`.
-///
-/// # Safety
-/// `process` must be a live user `EPROCESS`.
-pub unsafe fn map_locale_nls_into(
-    process: *mut super::process::Process,
-) -> Result<(u64, usize), NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        map_cached_nls_file(
-            process,
-            &LOCALE_NLS,
-            &["\\SystemRoot\\System32\\locale.nls"],
-        )
-    }
+pub fn map_locale_nls_into(process: &super::process::Process) -> Result<(u64, usize), NTSTATUS> {
+    map_cached_nls_file(
+        process,
+        &LOCALE_NLS,
+        &["\\SystemRoot\\System32\\locale.nls"],
+    )
 }
 
 /// Map a requested NLS section (`nls_type`, `code_page`) read-only into `process`.
-///
-/// # Safety
-/// `process` must be a live user `EPROCESS`.
-pub unsafe fn map_nls_section_into(
-    process: *mut super::process::Process,
+pub fn map_nls_section_into(
+    process: &super::process::Process,
     nls_type: u32,
     code_page: u32,
 ) -> Result<(u64, u32), NTSTATUS> {
-    // SAFETY: per the contract.
-    let space =
-        unsafe { super::process::address_space(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
     match nls_type {
         // Code page section (`C_<cp>.NLS`).
         11 => {
             // Fast-path built-in 1252 / 437 tables already mapped in every user process.
-            // SAFETY: per the contract.
-            if let Some(state) = unsafe { super::process::user_state(process) } {
+            if let Some(state) = process.user_state() {
                 if code_page == 1252 && state.sysdll.ansi_cp_va != 0 {
                     return Ok((state.sysdll.ansi_cp_va, nk_nls::c_1252().len() as u32));
                 }
@@ -608,17 +578,14 @@ pub unsafe fn map_nls_section_into(
         }
         // SortDefault table (NLS sort keys / default sort table).
         14 | 15 => {
-            // SAFETY: per the contract.
-            let (base, size) = unsafe {
-                map_cached_nls_file(
-                    process,
-                    &SORT_DEFAULT_NLS,
-                    &[
-                        "\\SystemRoot\\Globalization\\Sorting\\SortDefault.nls",
-                        "\\SystemRoot\\System32\\SortDefault.nls",
-                    ],
-                )
-            }?;
+            let (base, size) = map_cached_nls_file(
+                process,
+                &SORT_DEFAULT_NLS,
+                &[
+                    "\\SystemRoot\\Globalization\\Sorting\\SortDefault.nls",
+                    "\\SystemRoot\\System32\\SortDefault.nls",
+                ],
+            )?;
             Ok((base, size as u32))
         }
         _ => Err(STATUS_OBJECT_NAME_NOT_FOUND),

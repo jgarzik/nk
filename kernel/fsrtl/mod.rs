@@ -668,23 +668,15 @@ pub extern "C" fn FsRtlIsExtentDangling(
 /// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
 /// (or null for kernel/system processes without a user PEB).
 pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
-    let proc = crate::ps::process::current_ptr();
-    if proc.is_null() {
+    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: `EPROCESS.Peb` is a valid pointer field on live `EPROCESS`.
-    let peb = unsafe {
-        proc.cast::<u8>()
-            .add(nk_ntabi::process::PEB)
-            .cast::<*mut u8>()
-            .read()
     };
-    if peb.is_null() {
+    let peb = cp.with(crate::ps::process::Process::peb) as usize;
+    if peb == 0 {
         return core::ptr::null_mut();
     }
     // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
-    let Some(ldr_ptr) = crate::mm::user::UserPtr::<usize>::new(peb.addr().wrapping_add(0x18))
-    else {
+    let Some(ldr_ptr) = crate::mm::user::UserPtr::<usize>::new(peb.wrapping_add(0x18)) else {
         return core::ptr::null_mut();
     };
     let Ok(ldr) = crate::mm::user::read_pod_user(ldr_ptr) else {

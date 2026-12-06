@@ -39,17 +39,6 @@ pub const IO_PRIORITY_NORMAL: u32 = 2;
 /// `MEMORY_PRIORITY_NORMAL`, the page priority of a normal thread.
 pub const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
-/// The I/O and page priority a new thread of `process` starts with, as
-/// `CrossThreadFlags` bits: the process's defaults, as `PspInsertThread`
-/// copies them.
-///
-/// # Safety
-/// `process` is a process object.
-pub unsafe fn thread_priorities(process: *const Process) -> u32 {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.thread_priorities()
-}
-
 /// Mutable per-process configuration queried and updated by
 /// `Nt{Query,Set}InformationProcess` and `Ps{Get,Set}ProcessPriorityClass`.
 pub struct ProcessConfig {
@@ -149,6 +138,16 @@ impl Process {
     }
 
     #[inline(always)]
+    fn atomic_u8(
+        &self,
+        f: nk_ntabi::Field<layout::EPROCESS, core::sync::atomic::AtomicU8>,
+    ) -> &core::sync::atomic::AtomicU8 {
+        // SAFETY: `f` is naturally aligned inside the 16-byte-aligned `Opaque`
+        // `EPROCESS` prefix and accessed atomically at every site.
+        unsafe { &*self.field_ptr(f) }
+    }
+
+    #[inline(always)]
     fn atomic_u32(
         &self,
         f: nk_ntabi::Field<layout::EPROCESS, core::sync::atomic::AtomicU32>,
@@ -182,6 +181,18 @@ impl Process {
     #[inline(always)]
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// True if `self` is the Initial System Process.
+    #[inline(always)]
+    pub fn is_system(&self) -> bool {
+        core::ptr::eq(self, system())
+    }
+
+    /// Address of this `Process` body (used as a stable identity key).
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        core::ptr::from_ref(self).addr()
     }
 
     /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
@@ -256,6 +267,62 @@ impl Process {
     #[inline]
     pub fn image_file_name_ptr(&self) -> *const u8 {
         self.field_ptr(layout::field::IMAGE_FILE_NAME).cast()
+    }
+
+    /// Copy of the 15-byte NUL-padded `EPROCESS.ImageFileName` buffer.
+    #[inline]
+    pub fn image_file_name(&self) -> [u8; layout::IMAGE_FILE_NAME_LEN] {
+        // SAFETY: initialized in place before publication and never mutated afterward.
+        unsafe { self.field_ptr(layout::field::IMAGE_FILE_NAME).read() }
+    }
+
+    /// Atomic `KPROCESS.BasePriority` byte.
+    #[inline]
+    pub fn base_priority_atomic(&self) -> &core::sync::atomic::AtomicU8 {
+        self.atomic_u8(layout::field::BASE_PRIORITY)
+    }
+
+    /// Current base priority (`KPROCESS.BasePriority`).
+    #[inline]
+    pub fn base_priority(&self) -> u8 {
+        self.base_priority_atomic().load(Ordering::Acquire)
+    }
+
+    /// Atomic `EPROCESS.ActiveThreads` count.
+    #[inline]
+    pub fn active_threads_atomic(&self) -> &core::sync::atomic::AtomicU32 {
+        self.atomic_u32(layout::field::ACTIVE_THREADS)
+    }
+
+    /// This process's handle table (`EPROCESS.ObjectTable`), if still present.
+    #[inline]
+    pub fn object_table(&self) -> Option<&crate::ob::handle::HandleTable> {
+        // SAFETY: `ObjectTable` is initialized once before publication and only
+        // freed in `process::deleted` after all references to `self` are gone.
+        let ptr = unsafe {
+            self.field_ptr(layout::field::OBJECT_TABLE)
+                .read()
+                .cast::<crate::ob::handle::HandleTable>()
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: table outlives every shared `&Process` reference.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    /// Server silo pointer (`EPROCESS.ServerSilo`), or null for the host silo.
+    #[inline]
+    pub fn server_silo(&self) -> *mut c_void {
+        self.atomic_ptr(layout::field::SERVER_SILO)
+            .load(Ordering::Acquire)
+    }
+
+    /// Whether `EPROCESS.Flags` has `BACKGROUND` set.
+    #[inline]
+    pub fn is_background(&self) -> bool {
+        self.flags_atomic().load(Ordering::Relaxed) & layout::BACKGROUND != 0
     }
 
     /// Process disk counters pointer (`EPROCESS.DiskCounters`), or null.
@@ -432,12 +499,94 @@ impl Process {
         unsafe { object::ObRef::try_new_typed(ptr) }
     }
 
-    /// Atomically take and clear `EPROCESS.Job`, returning the prior pointer.
-    pub fn take_job_ptr(&self) -> *mut crate::ps::job::Job {
+    /// Atomically install `job` into `EPROCESS.Job` if currently unassigned.
+    /// On failure, returns `Err(job)` so the caller's reference drops cleanly.
+    pub(super) fn try_assign_job(
+        &self,
+        job: object::ObRef<super::job::Job>,
+    ) -> Result<(), object::ObRef<super::job::Job>> {
         let _g = JOB_LINK_LOCK.lock();
-        self.job_slot()
+        if self
+            .job_slot()
+            .compare_exchange(
+                core::ptr::null_mut(),
+                job.as_ptr().cast(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _ = job.into_typed_raw();
+            Ok(())
+        } else {
+            Err(job)
+        }
+    }
+
+    /// Atomically take and clear `EPROCESS.Job`, returning its owned reference.
+    pub(super) fn take_job(&self) -> Option<object::ObRef<super::job::Job>> {
+        let _g = JOB_LINK_LOCK.lock();
+        let ptr = self
+            .job_slot()
             .swap(core::ptr::null_mut(), Ordering::AcqRel)
-            .cast()
+            .cast::<super::job::Job>();
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: transfers ownership of the reference held by `EPROCESS.Job`.
+            Some(unsafe { object::ObRef::adopt_typed(ptr) })
+        }
+    }
+
+    /// Record user-mode `PEB`, `SectionBaseAddress`, and primary image
+    /// `SectionObject` during pre-publication user process creation.
+    pub(super) fn set_user_image_fields(
+        &self,
+        peb_va: u64,
+        image_base: u64,
+        section: object::ObRef<crate::mm::section::Section>,
+    ) {
+        // SAFETY: called once on an unpublished process before `publish_cid`.
+        unsafe {
+            self.field_ptr(layout::field::PEB).write(peb_va);
+            self.field_ptr(layout::field::SECTION_BASE_ADDRESS)
+                .write(image_base);
+        }
+        let prev = self
+            .section_object_slot()
+            .swap(section.into_typed_raw().cast(), Ordering::AcqRel)
+            .cast::<crate::mm::section::Section>();
+        if !prev.is_null() {
+            // SAFETY: balances the reference previously owned by `EPROCESS.SectionObject`.
+            drop(unsafe { object::ObRef::adopt_typed(prev) });
+        }
+    }
+
+    /// Atomically clear `EPROCESS.SectionObject` and release its section reference, if any.
+    pub(super) fn release_section_object(&self) {
+        let sec = self
+            .section_object_slot()
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+            .cast::<crate::mm::section::Section>();
+        if !sec.is_null() {
+            // SAFETY: balances the reference owned by `EPROCESS.SectionObject`.
+            drop(unsafe { object::ObRef::adopt_typed(sec) });
+        }
+    }
+
+    /// Signal the `EPROCESS` dispatcher header (notification event semantics)
+    /// once the last thread has exited and wake all waiting threads.
+    pub(super) fn signal_exit(&self) {
+        let header = self
+            .eprocess_base()
+            .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        // SAFETY: `EPROCESS` begins with a `DISPATCHER_HEADER` initialized in place.
+        let woken = unsafe {
+            let lock = crate::ke::object::ObjectLock::take(header);
+            lock.set_signal_state(1);
+            crate::ke::object::satisfy(header)
+        };
+        woken.ready();
     }
 
     /// Drain all active `PsAcquireProcessExitSynchronization` holders.
@@ -450,7 +599,7 @@ impl Process {
 
     /// Publish this process into `PspCidTable`.
     pub fn publish_cid(&self) {
-        super::cid::insert_process(self.pid(), core::ptr::from_ref(self).cast_mut());
+        super::cid::insert_process(self.pid(), self);
     }
 }
 
@@ -511,57 +660,6 @@ pub extern "C" fn PfFileInfoNotify(_kind: u32, _info: *mut c_void, _info_len: u3
     STATUS_SUCCESS
 }
 
-/// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn win32_callout_state<'a>(process: *const Process) -> &'a core::sync::atomic::AtomicU8 {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.win32_callout_state()
-}
-
-/// Physical address of `process`'s root page table (`KPROCESS.DirectoryTableBase`).
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn directory_table_base(process: *const Process) -> u64 {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.directory_table_base()
-}
-
-/// The non-System process's user [`AddressSpace`], or `None` for the System
-/// process.
-///
-/// # Safety
-/// `process` is a live `EPROCESS` that outlives `'a`.
-pub unsafe fn address_space<'a>(process: *const Process) -> Option<&'a AddressSpace> {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.space()
-}
-
-/// The user process's [`super::user::UserProcessState`], if initialized.
-///
-/// # Safety
-/// `process` is a live `EPROCESS` that outlives `'a`.
-#[allow(dead_code)]
-pub unsafe fn user_state<'a>(process: *const Process) -> Option<&'a super::user::UserProcessState> {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.user_state()
-}
-
-/// Attach `state` to a newly created user process.
-///
-/// # Safety
-/// `process` is a live `EPROCESS` with exclusive ownership during creation.
-#[allow(dead_code)]
-pub unsafe fn set_user_state(
-    process: *mut Process,
-    state: alloc::boxed::Box<super::user::UserProcessState>,
-) {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.set_user_state(state);
-}
-
 /// Allocate a new unique process or thread id (multiples of 4, starting at 8).
 pub fn new_id() -> u64 {
     NEXT_ID.fetch_add(4, Ordering::Relaxed)
@@ -607,8 +705,8 @@ fn init_eprocess_prefix(
             .write(parent_pid);
         p.field_ptr(layout::field::CREATE_TIME)
             .write(create_time as i64);
-        p.field_ptr(layout::field::BASE_PRIORITY)
-            .write(thread::NORMAL_PRIORITY as i8);
+        p.base_priority_atomic()
+            .store(thread::NORMAL_PRIORITY, Ordering::Relaxed);
         p.exit_status_atomic()
             .store(nk_ntabi::status::STATUS_PENDING as u32, Ordering::Relaxed);
         p.flags2_atomic().store(
@@ -683,8 +781,8 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     unsafe {
         let _ = crate::se::assign_default_sd(process.cast(), false);
         let _ = crate::se::assign_default_sd(token_raw.cast(), false);
+        super::cid::insert_process(layout::SYSTEM_PROCESS_ID, &*process);
     }
-    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process);
     super::silo::init();
     Ok(())
 }
@@ -693,43 +791,23 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
 /// table (`EPROCESS.ObjectTable`), unique PID, copied primary token reference
 /// from `parent`, and optional `OBJ_INHERIT` handle duplication, and publish
 /// its PID in `PspCidTable`.
-///
-/// # Safety
-/// `parent` is a live `EPROCESS` (typically [`system()`] or the current
-/// process).
 #[cfg(feature = "selftest")]
-pub unsafe fn create_minimal(
+pub fn create_minimal(
     name: &[u8],
-    parent: *mut Process,
+    parent: &Process,
     inherit: bool,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
-    // SAFETY: per the contract.
-    let held = unsafe { create_minimal_unpublished(name, parent, inherit, None) }?;
-    // SAFETY: `held` is fully initialized for minimal process use.
-    unsafe { publish_cid(held.as_ptr()) };
+    let held = create_minimal_unpublished(name, parent, inherit, None)?;
+    held.publish_cid();
     Ok(held)
-}
-
-/// Publish `process` into `PspCidTable` once all user-mode fields (`Session`,
-/// `PEB`, `SectionObject`, `UserProcessState`) are initialized.
-///
-/// # Safety
-/// `process` is a live `EPROCESS` not yet published in `PspCidTable`.
-pub unsafe fn publish_cid(process: *mut Process) {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.publish_cid();
 }
 
 /// Create a minimal non-System process object without publishing its PID in
 /// `PspCidTable` yet; full user-mode callers finish initializing `Session`,
-/// `PEB`, and `UserProcessState` before calling [`publish_cid`].
-///
-/// # Safety
-/// `parent` is a live `EPROCESS` (typically [`system()`] or the current
-/// process).
-pub unsafe fn create_minimal_unpublished(
+/// `PEB`, and `UserProcessState` before calling [`Process::publish_cid`].
+pub fn create_minimal_unpublished(
     name: &[u8],
-    parent: *mut Process,
+    parent: &Process,
     inherit: bool,
     sd: Option<&[u8]>,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
@@ -738,18 +816,16 @@ pub unsafe fn create_minimal_unpublished(
     );
     let space = AddressSpace::new().ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     let dtb = space.root();
-    // SAFETY: `parent` is live per the contract; `Process` is a `SafeBody`.
-    let parent_ref = unsafe { &*parent };
     // Clone parent's primary token into an independent `TokenBody` so session
     // and privilege adjustments on the child never mutate the parent's token.
-    let parent_token = parent_ref
+    let parent_token = parent
         .primary_token()
         .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     let token = parent_token
         .duplicate(nk_se::token::TokenType::Primary, 0, false)
         .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     drop(parent_token);
-    let parent_pid = parent_ref.pid();
+    let parent_pid = parent.pid();
     let pid = new_id();
     let now = crate::ke::time::system_time();
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -791,8 +867,7 @@ pub unsafe fn create_minimal_unpublished(
         return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     }
     if inherit {
-        // SAFETY: both `parent` and `held` are live with valid tables.
-        unsafe { crate::ob::handle::inherit_handles(parent, held.as_ptr()) }?;
+        crate::ob::handle::inherit_handles(parent, &held)?;
     }
     Ok(held)
 }
@@ -808,8 +883,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during object deletion.
     unsafe {
         let proc_ref = &*proc_ptr;
-        super::win32::on_process_exit(proc_ptr);
-        super::job::on_process_exit(proc_ptr);
+        super::win32::on_process_exit(proc_ref);
+        super::job::on_process_exit(proc_ref);
         let pid = proc_ref.pid();
         crate::tm::on_process_exit(pid as usize);
         crate::ex::wnf::on_process_exit(pid);
@@ -829,21 +904,34 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if !old_tok.is_null() {
             object::dereference(old_tok);
         }
-        let sec = proc_ref
-            .section_object_slot()
-            .swap(core::ptr::null_mut(), Ordering::AcqRel)
-            .cast::<u8>();
-        if !sec.is_null() {
-            object::dereference(sec);
-        }
-        super::session::leave_process_session(proc_ptr);
+        proc_ref.release_section_object();
+        super::session::leave_process_session(proc_ref);
         core::ptr::drop_in_place(proc_ptr);
     }
 }
 
-/// The System process object.
+/// The System process object (raw pointer for ABI boundaries).
 pub fn system() -> *mut Process {
     PsInitialSystemProcess.0.load(Ordering::Acquire)
+}
+
+/// Shared reference to the System process, or `None` during early boot before
+/// [`init`] publishes `PsInitialSystemProcess`.
+#[inline]
+pub fn system_opt() -> Option<&'static Process> {
+    let p = system();
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: `PsInitialSystemProcess` is initialized once and lives forever.
+        Some(unsafe { &*p })
+    }
+}
+
+/// Shared reference to the System process (panics if called before [`init`]).
+#[inline]
+pub fn system_ref() -> &'static Process {
+    system_opt().expect("ps::process::system_ref called before ps::process::init")
 }
 
 #[cfg(feature = "selftest")]
@@ -893,6 +981,19 @@ impl CurrentProcess {
     pub fn with<R>(self, f: impl FnOnce(&Process) -> R) -> R {
         // SAFETY: `self` witnesses a live current process (`SafeBody`).
         f(unsafe { &*self.ptr() })
+    }
+
+    /// Take an owned [`object::ObRef<Process>`] on the current process.
+    #[inline]
+    pub fn reference(self) -> object::ObRef<Process> {
+        // SAFETY: `self` witnesses a live current process.
+        unsafe { object::ObRef::new_typed(self.ptr()) }
+    }
+
+    /// True if `other` is the calling thread's current process.
+    #[inline]
+    pub fn ptr_eq(self, other: &Process) -> bool {
+        core::ptr::eq(self.ptr(), other)
     }
 }
 
@@ -1014,7 +1115,7 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: 
             // Nested attach: save current attached state in caller's `apc_state`.
             move_apc_state(active, apc_state);
         }
-        arch::switch_address_space(directory_table_base(process));
+        arch::switch_address_space((*process).directory_table_base());
         (&raw mut (*active).Process).write(process.cast());
     }
 }
@@ -1072,8 +1173,8 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
         } else {
             move_apc_state(apc_state, active);
         }
-        let restored = (*active).Process;
-        arch::switch_address_space(directory_table_base(restored.cast()));
+        let restored = (*active).Process.cast::<Process>();
+        arch::switch_address_space((*restored).directory_table_base());
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
@@ -1087,10 +1188,10 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
     }
 }
 
-/// SEH unwind callback for [`with_attached_process_ptr`].
+/// SEH unwind callback for [`with_attached_process`].
 ///
 /// # Safety
-/// `ctx` points to the live pinned `KAPC_STATE` on `with_attached_process_ptr`'s
+/// `ctx` points to the live pinned `KAPC_STATE` on `with_attached_process`'s
 /// stack frame.
 unsafe fn detach_process_unwind(ctx: *mut c_void) {
     // SAFETY: per the contract.
@@ -1100,21 +1201,17 @@ unsafe fn detach_process_unwind(ctx: *mut c_void) {
 /// Attach the calling thread to `process`'s address space for the duration of
 /// `f`, guaranteeing [`KeUnstackDetachProcess`] runs on normal return, early
 /// return, or SEH unwind without moving the pinned `KAPC_STATE`.
-pub fn with_attached_process<R>(process: &object::ObRef<Process>, f: impl FnOnce() -> R) -> R {
-    // SAFETY: `process` owns a live OB reference for the duration of `f`.
-    unsafe { with_attached_process_ptr(process.as_ptr(), f) }
-}
-
-/// Raw-pointer variant of [`with_attached_process`] for callers holding a live
-/// `*mut Process` (e.g., `process::system()` or a referenced `EPROCESS`).
-///
-/// # Safety
-/// `process` is a live `Process` object for the entire duration of `f`.
-pub unsafe fn with_attached_process_ptr<R>(process: *mut Process, f: impl FnOnce() -> R) -> R {
+pub fn with_attached_process<R>(process: &Process, f: impl FnOnce() -> R) -> R {
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
-    // SAFETY: `process` is live per contract; `apc_state` remains pinned on
-    // this stack frame until `KeUnstackDetachProcess` runs on return or SEH unwind.
-    unsafe { KeStackAttachProcess(process, apc_state.as_mut_ptr()) };
+    // SAFETY: `process` is a live `&Process` for the entire duration of `f`;
+    // `apc_state` remains pinned on this stack frame until
+    // `KeUnstackDetachProcess` runs on return or SEH unwind.
+    unsafe {
+        KeStackAttachProcess(
+            core::ptr::from_ref(process).cast_mut(),
+            apc_state.as_mut_ptr(),
+        )
+    };
     // SAFETY: `detach_process_unwind` detaches `apc_state` if SEH unwinds.
     let result = unsafe {
         crate::ke::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), f)
@@ -1158,7 +1255,7 @@ pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
         move_apc_state(active, saved);
         index_ptr.write(1);
-        arch::switch_address_space(directory_table_base(process));
+        arch::switch_address_space((*process).directory_table_base());
         (&raw mut (*active).Process).write(process.cast());
     }
 }
@@ -1189,8 +1286,8 @@ pub extern "C" fn KeDetachProcess() {
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
         move_apc_state(saved, active);
         index_ptr.write(0);
-        let restored = (*active).Process;
-        arch::switch_address_space(directory_table_base(restored.cast()));
+        let restored = (*active).Process.cast::<Process>();
+        arch::switch_address_space((*restored).directory_table_base());
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
@@ -1320,26 +1417,6 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *m
     }
 }
 
-/// Read `process`'s session ID atomically (`None` when not attached to any
-/// session, e.g. the System process). Safe at any IRQL without dereferencing
-/// `EPROCESS.Session`.
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn session_id_opt(process: *const Process) -> Option<u32> {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.session_id_opt()
-}
-
-/// Update `process`'s cached atomic session ID alongside `EPROCESS.Session`.
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn set_session_id_opt(process: *const Process, sid: Option<u32>) {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.set_session_id_opt(sid);
-}
-
 /// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
 /// `EPROCESS.Session` is null).
 ///
@@ -1353,92 +1430,11 @@ pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut Process) -> u32 {
     unsafe { &*process }.session_id_opt().unwrap_or(0)
 }
 
-/// Atomically load `EPROCESS.Session`.
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn load_session_ptr(process: *const Process) -> *mut c_void {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.load_session_ptr()
-}
-
-/// Atomically swap `EPROCESS.Session` to `session`, returning the previous
-/// pointer (eliminating double-release races on concurrent session updates).
-///
-/// # Safety
-/// `process` is a live `EPROCESS`; `session` is null or a live
-/// `ps::session::Session` whose `process_refs` includes `process`.
-pub unsafe fn swap_session_ptr(process: *mut Process, session: *mut c_void) -> *mut c_void {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }
-        .session_slot()
-        .swap(session, Ordering::AcqRel)
-}
-
-/// Serializes `EPROCESS.Job` reference acquisition against `take_job_ptr` so
-/// concurrent readers can take an `ObRef` on a process's job without racing
+/// Serializes `EPROCESS.Job` reference acquisition against [`Process::take_job`]
+/// so concurrent readers can take an `ObRef` on a process's job without racing
 /// with `on_process_exit` dereferencing and freeing it.
 static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
     crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
-
-/// Safely take a live [`object::ObRef`] on `process`'s assigned `Job` object,
-/// if any, synchronized against concurrent `take_job_ptr` during process exit.
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn reference_job(process: *mut Process) -> Option<object::ObRef<crate::ps::job::Job>> {
-    if process.is_null() {
-        return None;
-    }
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.reference_job()
-}
-
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn try_set_job_ptr(process: *mut Process, job: *mut crate::ps::job::Job) -> bool {
-    let _g = JOB_LINK_LOCK.lock();
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }
-        .job_slot()
-        .compare_exchange(
-            core::ptr::null_mut(),
-            job.cast(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
-}
-
-/// Whether `process` has already begun termination (`EXIT_STATUS != STATUS_PENDING`).
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn is_terminating(process: *mut Process) -> bool {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.is_terminating()
-}
-
-/// Atomically take and clear `EPROCESS.Job`, returning the prior pointer
-/// (or null if none).
-///
-/// # Safety
-/// `process` is a live `EPROCESS`.
-pub unsafe fn take_job_ptr(process: *mut Process) -> *mut crate::ps::job::Job {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.take_job_ptr()
-}
-
-/// Replace `process`'s primary token (`EPROCESS.Token`) with `new_token` and
-/// dereference the previous token.
-///
-/// # Safety
-/// `process` is a newly created `EPROCESS` (before any thread starts running in it).
-pub unsafe fn replace_primary_token(process: *mut Process, new_token: object::ObRef) {
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe { &*process }.replace_primary_token(new_token);
-}
 
 /// `PsGetThreadSessionId` (exported, not in the kit's headers): the
 /// session of the process `thread` belongs to.
@@ -1453,8 +1449,7 @@ pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u3
 /// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
 /// process (0 on NK's single-session kernel).
 pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
-    // SAFETY: current process is live.
-    unsafe { PsGetProcessSessionId(current_ptr()) }
+    CurrentProcess::get().map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)))
 }
 
 /// `PsGetProcessSessionIdEx`: session ID of `process`, or `0xFFFF_FFFF` (`-1`)
@@ -1466,8 +1461,8 @@ pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -> u32 {
     if process.is_null() {
         return u32::MAX;
     }
-    // SAFETY: per the contract.
-    unsafe { session_id_opt(process).unwrap_or(u32::MAX) }
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    unsafe { &*process }.session_id_opt().unwrap_or(u32::MAX)
 }
 
 /// `PsGetProcessWin32Process`: read `EPROCESS.Win32Process`.
@@ -1800,19 +1795,6 @@ pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Proce
     }
 }
 
-/// Block new [`PsAcquireProcessExitSynchronization`] callers and wait for all
-/// active holders to release before tearing down `process`'s handles and
-/// user address space.
-///
-/// # Safety
-/// `process` is a live `EPROCESS` undergoing exit teardown at `PASSIVE_LEVEL`.
-pub unsafe fn wait_exit_rundown(process: *mut Process) {
-    if !process.is_null() {
-        // SAFETY: per the contract; `Process` is a `SafeBody`.
-        unsafe { &*process }.wait_exit_rundown();
-    }
-}
-
 /// `PsResumeProcess`: resume every suspended thread of `process` (used by
 /// `condrv.sys` after creating `conhost.exe` with `THREAD_CREATE_FLAGS_CREATE_SUSPENDED`).
 ///
@@ -1998,8 +1980,8 @@ pub unsafe extern "C" fn PsGetProcessExitProcessCalled(process: *mut Process) ->
     if process.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    u8::from(unsafe { is_terminating(process) })
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    u8::from(unsafe { &*process }.is_terminating())
 }
 
 /// `PsIsSystemProcess`: non-zero if `process` is the Initial System Process.
@@ -2200,12 +2182,11 @@ pub unsafe extern "C" fn PsQueryProcessCommandLine(
     if process.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let units: alloc::vec::Vec<u16> = unsafe {
-        user_state(process)
-            .map(|s| s.cmd_line.clone())
-            .unwrap_or_default()
-    };
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    let units: alloc::vec::Vec<u16> = unsafe { &*process }
+        .user_state()
+        .map(|s| s.cmd_line.clone())
+        .unwrap_or_default();
     let char_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let byte_len = char_len * 2;
     let hdr = size_of::<nk_ntabi::io::UNICODE_STRING>();
@@ -2396,8 +2377,7 @@ mod embedded_tests {
                     object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev2.cast()),
                 )
             };
-            // SAFETY: `system()` is live.
-            let p1 = unsafe { create_minimal(b"test1.exe", process, false) }
+            let p1 = create_minimal(b"test1.exe", system_ref(), false)
                 .map_err(|_| "F4: could not create process 1")?;
             // Open one inheritable handle and one non-inheritable handle in P1.
             // SAFETY: `p1`, `ev1`, and `ev2` are live.
@@ -2444,8 +2424,7 @@ mod embedded_tests {
                 return Err("F4: handle in P1 resolved to wrong object");
             }
             drop(found_p1);
-            // SAFETY: `p1` is live.
-            let p2 = unsafe { create_minimal(b"test2.exe", p1.as_ptr(), true) }
+            let p2 = create_minimal(b"test2.exe", &p1, true)
                 .map_err(|_| "F4: could not create child process P2")?;
             // P2 must inherit ev1 (first slot -> same handle value `h_inh`) and NOT ev2 (`h_priv`).
             // SAFETY: `p2` is live.
@@ -2681,21 +2660,16 @@ mod embedded_tests {
         let pool_before = pool::usage().blocks - handle::storage().0;
         let sys_root = arch::kernel_address_space();
 
-        // SAFETY: `system()` is live.
-        let p1 = unsafe { create_minimal(b"space1.exe", system(), false) }
+        let p1 = create_minimal(b"space1.exe", system_ref(), false)
             .map_err(|_| "F7: could not create process 1")?;
-        // SAFETY: `system()` is live.
-        let p2 = unsafe { create_minimal(b"space2.exe", system(), false) }
+        let p2 = create_minimal(b"space2.exe", system_ref(), false)
             .map_err(|_| "F7: could not create process 2")?;
         let f1 = mm::alloc_frames(1).ok_or("F7: no frame for p1")?;
         let f2 = mm::alloc_frames(1).ok_or("F7: no frame for p2")?;
-        // SAFETY: `p1` and `p2` are live non-System processes with distinct spaces.
-        let (s1, s2) = unsafe {
-            (
-                address_space(p1.as_ptr()).ok_or("F7: p1 has no address space")?,
-                address_space(p2.as_ptr()).ok_or("F7: p2 has no address space")?,
-            )
-        };
+        let (s1, s2) = (
+            p1.space().ok_or("F7: p1 has no address space")?,
+            p2.space().ok_or("F7: p2 has no address space")?,
+        );
         if s1.root() == sys_root || s2.root() == sys_root || s1.root() == s2.root() {
             return Err("F7: processes do not have distinct root page tables");
         }

@@ -35,14 +35,14 @@ pub mod field {
     use crate::field::Field;
     use crate::ke::LIST_ENTRY;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32};
+    use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32};
 
     /// `KPROCESS.DirectoryTableBase`: physical address of the process's top-level
     /// page table (CR3 on x86-64, TTBR0 on arm64).
     pub const DIRECTORY_TABLE_BASE: Field<EPROCESS, u64> = Field::at(0x28);
     /// `KPROCESS.BasePriority`: one signed byte, the priority a thread of
     /// the process has unless it is set apart. The System process's is 8.
-    pub const BASE_PRIORITY: Field<EPROCESS, i8> = Field::at(0x280);
+    pub const BASE_PRIORITY: Field<EPROCESS, AtomicU8> = Field::at(0x280);
     /// `UniqueProcessId`: the process id, pointer-sized.
     pub const UNIQUE_PROCESS_ID: Field<EPROCESS, u64> = Field::at(0x440);
     /// `ActiveProcessLinks`: doubly-linked list of live processes.

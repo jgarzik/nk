@@ -357,13 +357,10 @@ unsafe fn create_peb_in_attached(
 
 /// Create a user-mode process backed by the PE32+ image at `image_path`
 /// (e.g. `\SystemRoot\System32\nkt.exe`).
-///
-/// # Safety
-/// `parent` is a live `EPROCESS`.
-pub unsafe fn create_process(
+pub fn create_process(
     image_path: &str,
     cmd_line: &str,
-    parent: *mut super::process::Process,
+    parent: &super::process::Process,
     inherit_handles: bool,
 ) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     let params = super::create::CapturedParams {
@@ -384,39 +381,33 @@ pub unsafe fn create_process(
         window_flags: 0,
         show_window_flags: 0,
     };
-    // SAFETY: per the contract.
-    let (proc_ref, _) = unsafe {
-        create_process_with_params(image_path, Some(&params), parent, inherit_handles, 0)
-    }?;
+    let (proc_ref, _) =
+        create_process_with_params(image_path, Some(&params), parent, inherit_handles, 0)?;
     Ok(proc_ref)
 }
 
 /// Create a user-mode process with optional caller-captured
 /// `RTL_USER_PROCESS_PARAMETERS` and initial `session_id`, using `KernelMode`
 /// when opening the executable image.
-///
-/// # Safety
-/// `parent` is a live `EPROCESS`.
-pub unsafe fn create_process_with_params(
+pub fn create_process_with_params(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
-    parent: *mut super::process::Process,
+    parent: &super::process::Process,
     inherit_handles: bool,
     session_id: u32,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        create_process_with_params_as(
-            image_path,
-            caller_params,
-            parent,
-            inherit_handles,
-            session_id,
-            &crate::svc::capture::Requestor::kernel(),
-            None,
-            None,
-        )
-    }
+    // SAFETY: internal kernel-mode process creation path.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    create_process_with_params_as(
+        image_path,
+        caller_params,
+        parent,
+        inherit_handles,
+        session_id,
+        &rq,
+        None,
+        None,
+    )
 }
 
 /// Create a user-mode process with optional caller-captured
@@ -424,14 +415,11 @@ pub unsafe fn create_process_with_params(
 /// `requestor_mode` for executable file access checks, and optional
 /// `explicit_token` (installed BEFORE `publish_cid` so `EPROCESS.Token` is
 /// immutable once visible), returning `(process_ref, params_va)`.
-///
-/// # Safety
-/// `parent` is a live `EPROCESS`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn create_process_with_params_as(
+pub fn create_process_with_params_as(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
-    parent: *mut super::process::Process,
+    parent: &super::process::Process,
     inherit_handles: bool,
     session_id: u32,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -455,34 +443,27 @@ pub unsafe fn create_process_with_params_as(
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(short_name.len());
-    // SAFETY: `parent` is a live `EPROCESS` per the contract.
-    let proc_ref = unsafe {
-        super::process::create_minimal_unpublished(
-            &short_name[..short_len],
-            parent,
-            inherit_handles,
-            explicit_sd,
-        )
-    }?;
-    let proc_body = proc_ref.as_ptr();
+    let proc_ref = super::process::create_minimal_unpublished(
+        &short_name[..short_len],
+        parent,
+        inherit_handles,
+        explicit_sd,
+    )?;
 
     // Install any explicit primary token BEFORE `set_process_session` and
     // `publish_cid` so `EPROCESS.Token` is immutable once globally visible.
     if let Some(tok) = explicit_token {
-        // SAFETY: `proc_body` is unpublished and exclusively owned here.
-        unsafe { super::process::replace_primary_token(proc_body, tok) };
+        proc_ref.replace_primary_token(tok);
     }
 
     // Assign the process to its session (`EPROCESS.Session`, per-session PDPT
     // in PML4 slot 498, and primary token session ID).
-    // SAFETY: `proc_body` is a live `EPROCESS`.
-    let st = unsafe { super::session::set_process_session(proc_body, session_id) };
+    let st = super::session::set_process_session(&proc_ref, session_id);
     if !nt_success(st) {
         return Err(st);
     }
 
-    // SAFETY: `proc_body` is a live non-System `EPROCESS`.
-    let space = unsafe { super::process::address_space(proc_body) }.ok_or(STATUS_UNSUCCESSFUL)?;
+    let space = proc_ref.space().ok_or(STATUS_UNSUCCESSFUL)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let (image_base, _, _) = unsafe {
         mm::view::map_view_in_space(
@@ -498,21 +479,16 @@ pub unsafe fn create_process_with_params_as(
     }?;
 
     // Map `ntdll.dll`, NLS, API-Set and patch `LdrSystemDllInitBlock`.
-    // SAFETY: `proc_body` is a live non-System `EPROCESS`.
-    let mapped_sysdll = unsafe { sysdll::map_into_process(proc_body) }?;
+    let mapped_sysdll = sysdll::map_into_process(&proc_ref)?;
 
     // Kernel-spawned initial boot user processes (Windows' `smss.exe`, or
     // standalone user-mode selftest binaries run before `smss.exe`) run as
     // Protected Process Light (`IsProtectedProcess | IsProtectedProcessLight`)
     // so `ntdll!LdrpInitializeProcess` tolerates `\KnownDlls` not existing yet
     // — `smss.exe` itself creates `\KnownDlls` during initialization.
-    let peb_bit_field = if core::ptr::eq(parent, super::process::system()) {
-        0x42
-    } else {
-        0
-    };
+    let peb_bit_field = if parent.is_system() { 0x42 } else { 0 };
 
-    // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_body`.
+    // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_ref`.
     let (peb_va, params_va) = super::process::with_attached_process(&proc_ref, || {
         // SAFETY: attached to `proc_ref`'s live address space.
         unsafe {
@@ -542,15 +518,7 @@ pub unsafe fn create_process_with_params_as(
         }
         None => image_path.encode_utf16().collect(),
     };
-    // SAFETY: `proc_body` is newly created and `INHERITED_FROM_UNIQUE_PROCESS_ID`
-    // was written by `process::create_user_process`.
-    let parent_pid = unsafe {
-        proc_body
-            .cast::<u8>()
-            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read()
-    };
+    let parent_pid = proc_ref.parent_pid();
     let thread_rundown_done =
         new_unsignaled_notification_event().ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let state = Box::new(UserProcessState {
@@ -567,55 +535,31 @@ pub unsafe fn create_process_with_params_as(
         thread_rundown_done,
         cookie,
     });
-    // Transfer the `exe_sec` reference into `EPROCESS.SectionObject` (dropped in `process::deleted`).
-    let sec_ptr = exe_sec.into_typed_raw().cast::<u8>();
-    // SAFETY: `proc_body` is newly created and exclusively owned here.
-    unsafe {
-        (*proc_body).lock_config().console_host_process = parent_pid;
-        let proc_raw = proc_body.cast::<u8>();
-        proc_raw.add(proc_layout::PEB).cast::<u64>().write(peb_va);
-        proc_raw
-            .add(proc_layout::SECTION_BASE_ADDRESS)
-            .cast::<u64>()
-            .write(image_base);
-        proc_raw
-            .add(proc_layout::SECTION_OBJECT)
-            .cast::<*mut u8>()
-            .write(sec_ptr);
-        super::process::set_user_state(proc_body, state);
-        // Publish into `PspCidTable` only after all process fields (`Session`,
-        // `PEB`, `SectionObject`, `UserProcessState`) are initialized.
-        super::process::publish_cid(proc_body);
-    }
+    proc_ref.lock_config().console_host_process = parent_pid;
+    proc_ref.set_user_image_fields(peb_va, image_base, exe_sec);
+    proc_ref.set_user_state(state);
+    // Publish into `PspCidTable` only after all process fields (`Session`,
+    // `PEB`, `SectionObject`, `UserProcessState`) are initialized.
+    proc_ref.publish_cid();
 
     // Dispatch process-creation notify routines (`cng.sys`, etc.).
-    // SAFETY: `proc_body` and `parent` are live processes.
-    let (pid, parent_pid) = unsafe {
-        (
-            super::process::PsGetProcessId(proc_body).addr() as u64,
-            super::process::PsGetProcessId(parent).addr() as u64,
-        )
-    };
-    // SAFETY: `state` lives inside `proc_ref` for the duration of the notify
-    // dispatch below; `unicode_string_clamped` computes byte lengths from the
-    // stored UTF-16 slices rather than UTF-8 byte counts.
-    let (mut img_us, mut cmd_us) = unsafe {
-        match super::process::user_state(proc_body) {
-            Some(s) => (
-                nk_rtl::counted::unicode_string_clamped(&s.image_path),
-                nk_rtl::counted::unicode_string_clamped(&s.cmd_line),
-            ),
-            None => (
-                nk_rtl::counted::unicode_string_clamped(&[]),
-                nk_rtl::counted::unicode_string_clamped(&[]),
-            ),
-        }
+    let pid = proc_ref.pid();
+    let parent_pid = parent.pid();
+    let (mut img_us, mut cmd_us) = match proc_ref.user_state() {
+        Some(s) => (
+            nk_rtl::counted::unicode_string_clamped(&s.image_path),
+            nk_rtl::counted::unicode_string_clamped(&s.cmd_line),
+        ),
+        None => (
+            nk_rtl::counted::unicode_string_clamped(&[]),
+            nk_rtl::counted::unicode_string_clamped(&[]),
+        ),
     };
     let mut notify_info = PS_CREATE_NOTIFY_INFO {
         Size: size_of::<PS_CREATE_NOTIFY_INFO>(),
         Flags: 0,
         _pad0: 0,
-        ParentProcessId: core::ptr::with_exposed_provenance_mut(parent_pid as usize),
+        ParentProcessId: core::ptr::without_provenance_mut(parent_pid as usize),
         CreatingThreadId: CLIENT_ID {
             UniqueProcess: super::process::PsGetCurrentProcessId(),
             UniqueThread: super::process::PsGetCurrentThreadId(),
@@ -626,9 +570,9 @@ pub unsafe fn create_process_with_params_as(
         CreationStatus: STATUS_SUCCESS,
         _pad1: 0,
     };
-    // SAFETY: `proc_body` and `notify_info` are valid for the call.
+    // SAFETY: `notify_info` points to live stack `UNICODE_STRING`s for this call.
     let notify_st = unsafe {
-        super::notify::dispatch_process(proc_body, parent_pid, pid, Some(&mut notify_info))
+        super::notify::dispatch_process(&proc_ref, parent_pid, pid, Some(&mut notify_info))
     };
     if !nt_success(notify_st) {
         return Err(notify_st);
@@ -676,12 +620,9 @@ fn user_thread_trampoline(arg: usize) {
 /// Create a user-mode thread in `process` whose initial `CONTEXT` begins at
 /// `ntdll!RtlUserThreadStart(start_address, start_param)`, entered through
 /// `ntdll!LdrInitializeThunk(ctx_va, ntdll_base)`.
-///
-/// # Safety
-/// `process` is a live user `EPROCESS` created by [`create_process`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn create_thread(
-    process: *mut super::process::Process,
+pub fn create_thread(
+    process: &super::process::Process,
     start_address: u64,
     start_param: u64,
     stack_reserve: u64,
@@ -690,8 +631,7 @@ pub unsafe fn create_thread(
     suspended: bool,
     explicit_sd: Option<&[u8]>,
 ) -> Result<ObRef<thread::Thread>, NTSTATUS> {
-    // SAFETY: per the contract.
-    let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    let state = process.user_state().ok_or(STATUS_INVALID_PARAMETER)?;
     let create_guard = state
         .thread_rundown
         .try_acquire()
@@ -741,15 +681,14 @@ pub unsafe fn create_thread(
                 drop(Box::from_raw(start_box));
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            thread::assign_process(th, process);
+            thread::assign_process(th, core::ptr::from_ref(process).cast_mut());
             let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
             (cid[0], cid[1])
         };
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
-        // SAFETY: `process` is live.
-        let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
-            super::process::with_attached_process_ptr(process, || {
+        let setup: Result<(u64, u64, u64), NTSTATUS> =
+            super::process::with_attached_process(process, || {
                 let mut stack_alloc_va: Option<u64> = None;
                 let mut teb_alloc_va: Option<u64> = None;
                 let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
@@ -784,7 +723,8 @@ pub unsafe fn create_thread(
                     // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
                     let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
                     teb_alloc_va = Some(teb_va);
-                    let mut teb: TEB = core::mem::zeroed();
+                    // SAFETY: `TEB` is an all-zero-valid C ABI struct.
+                    let mut teb: TEB = unsafe { core::mem::zeroed() };
                     teb.NtTib.ExceptionList = core::ptr::null_mut();
                     teb.NtTib.StackBase =
                         core::ptr::with_exposed_provenance_mut(stack_top as usize);
@@ -827,18 +767,22 @@ pub unsafe fn create_thread(
                     if initial_thread {
                         teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
                     }
-                    mm::user::copy_to_user_raw(
-                        mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
-                            .ok_or(STATUS_ACCESS_VIOLATION)?,
-                        (&raw const teb).cast::<u8>(),
-                    )
+                    // SAFETY: `teb` is a live initialized `TEB` of `size_of::<TEB>()` bytes.
+                    unsafe {
+                        mm::user::copy_to_user_raw(
+                            mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
+                                .ok_or(STATUS_ACCESS_VIOLATION)?,
+                            (&raw const teb).cast::<u8>(),
+                        )
+                    }
                     .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
                     // 5. Place initial `CONTEXT` on the user stack for `LdrInitializeThunk`
                     //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
                     let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
                     let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
-                    let mut ctx: CONTEXT = core::mem::zeroed();
+                    // SAFETY: `CONTEXT` is an all-zero-valid C ABI struct.
+                    let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
                     ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
                     ctx.MxCsr = 0x1F80;
                     ctx.SegCs = 0x33;
@@ -884,8 +828,7 @@ pub unsafe fn create_thread(
                     }
                 }
                 r
-            })
-        };
+            });
 
         let (teb_va, ctx_va, init_rsp) = match setup {
             Ok(v) => v,
@@ -917,20 +860,18 @@ pub unsafe fn create_thread(
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
 
-        // SAFETY: `th` is still unstarted and `process` is live; fill in
-        // `start_box`, `KTHREAD.Teb`, start address, `EPROCESS.ActiveThreads`, and
-        // publish into `PspCidTable` only after all fields are populated.
+        // SAFETY: `th` is still unstarted; fill in `start_box`, `KTHREAD.Teb`,
+        // start address, and publish into `PspCidTable` only after all fields
+        // are populated.
         unsafe {
             (*start_box).teb_va = teb_va;
             (*start_box).ctx_va = ctx_va;
             (*start_box).init_rsp = init_rsp;
             thread::set_teb(th, teb_va);
             thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
-            let slot = process
-                .cast::<u8>()
-                .add(proc_layout::ACTIVE_THREADS)
-                .cast::<AtomicU32>();
-            (*slot).fetch_add(1, Ordering::AcqRel);
+            process
+                .active_threads_atomic()
+                .fetch_add(1, Ordering::AcqRel);
             thread::publish_cid(th);
         }
 
@@ -949,28 +890,15 @@ pub unsafe fn create_thread(
     })
 }
 
-/// Terminate all live threads belonging to `proc_ptr` OTHER than the calling
+/// Terminate all live threads belonging to `proc` OTHER than the calling
 /// thread and wait for them to exit. Returns `true` if every sibling thread
 /// exited within the wait timeout, or `false` if any sibling is still running
 /// (e.g. blocked inside a kernel driver).
-///
-/// # Safety
-/// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn terminate_other_threads(
-    proc_ptr: *mut super::process::Process,
-    exit_status: NTSTATUS,
-) -> bool {
-    if proc_ptr.is_null() || proc_ptr == super::process::system() {
+pub fn terminate_other_threads(proc: &super::process::Process, exit_status: NTSTATUS) -> bool {
+    if proc.is_system() {
         return true;
     }
-    // SAFETY: per the contract.
-    let pid = unsafe {
-        proc_ptr
-            .cast::<u8>()
-            .add(proc_layout::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read()
-    };
+    let pid = proc.pid();
     let me = thread::current();
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
@@ -996,129 +924,92 @@ pub unsafe fn terminate_other_threads(
     all_exited
 }
 
-/// Run final process-exit teardown once every thread of `proc_ptr` has exited
+/// Run final process-exit teardown once every thread of `proc` has exited
 /// (in the last exiting thread's context, or in the terminator's context for
 /// processes with zero threads).
-///
-/// # Safety
-/// `proc_ptr` is a live non-System `EPROCESS` with no remaining active user
-/// threads.
-unsafe fn finalize_process_exit(proc_ptr: *mut super::process::Process) {
-    let proc_raw = proc_ptr.cast::<u8>();
-    // SAFETY: `proc_ptr` is live and has no remaining active user threads.
-    unsafe {
-        if let Some(state) = super::process::user_state(proc_ptr) {
-            if state.exit_finalized.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            // Wait for any in-flight `create_thread` calls that entered before
-            // termination began.
-            let _ = state.drain_thread_creation();
+fn finalize_process_exit(proc: &super::process::Process) {
+    if let Some(state) = proc.user_state() {
+        if state.exit_finalized.swap(true, Ordering::AcqRel) {
+            return;
         }
-        // Drain any active `PsAcquireProcessExitSynchronization` holders before
-        // closing handles and tearing down user virtual mappings.
-        super::process::wait_exit_rundown(proc_ptr);
-        // Close user handles while `W32PROCESS` and user mappings are still
-        // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
-        // observe a valid Win32 process state.
-        crate::ob::handle::close_all_handles(proc_ptr);
-        // Run Win32 process teardown after every thread has finished
-        // `win32::on_thread_exit` and before `clean_user_mappings` removes the
-        // user address space.
-        super::win32::on_process_exit(proc_ptr);
-        if let Some(space) = super::process::address_space(proc_ptr) {
-            space.clean_user_mappings();
-        }
-        // Release `EPROCESS.SectionObject` at exit time so the executable image
-        // file is unpinned immediately even while a parent still holds a handle
-        // to the terminated process.
-        let sec_slot = proc_raw
-            .add(proc_layout::SECTION_OBJECT)
-            .cast::<core::sync::atomic::AtomicPtr<u8>>();
-        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !sec.is_null() {
-            object::dereference(sec);
-        }
-        let pid = proc_raw
-            .add(proc_layout::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        let parent_pid = proc_raw
-            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read();
-        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
-        super::job::on_process_exit(proc_ptr);
-        crate::ex::wnf::on_process_exit(pid);
-        crate::etw::trace::on_process_exit(pid);
-        let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        let woken = {
-            let lock = crate::ke::object::ObjectLock::take(header);
-            lock.set_signal_state(1);
-            crate::ke::object::satisfy(header)
-        };
-        woken.ready();
+        // Wait for any in-flight `create_thread` calls that entered before
+        // termination began.
+        let _ = state.drain_thread_creation();
     }
+    // Drain any active `PsAcquireProcessExitSynchronization` holders before
+    // closing handles and tearing down user virtual mappings.
+    proc.wait_exit_rundown();
+    // Close user handles while `W32PROCESS` and user mappings are still
+    // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
+    // observe a valid Win32 process state.
+    crate::ob::handle::close_all_handles(proc);
+    // Run Win32 process teardown after every thread has finished
+    // `win32::on_thread_exit` and before `clean_user_mappings` removes the
+    // user address space.
+    super::win32::on_process_exit(proc);
+    if let Some(space) = proc.space() {
+        space.clean_user_mappings();
+    }
+    // Release `EPROCESS.SectionObject` at exit time so the executable image
+    // file is unpinned immediately even while a parent still holds a handle
+    // to the terminated process.
+    proc.release_section_object();
+    let pid = proc.pid();
+    let parent_pid = proc.parent_pid();
+    // SAFETY: `create_info` is `None`.
+    unsafe { super::notify::dispatch_process(proc, parent_pid, pid, None) };
+    super::job::on_process_exit(proc);
+    crate::ex::wnf::on_process_exit(pid);
+    crate::etw::trace::on_process_exit(pid);
+    proc.signal_exit();
 }
 
-/// Mark `proc_ptr` terminated with `exit_status`, close its thread-creation
+/// Mark `proc` terminated with `exit_status`, close its thread-creation
 /// gate, and request termination of all sibling threads. Final teardown
 /// (handle-table close, Win32 process exit, mapping teardown, exit notify
 /// callbacks, job/WNF/ETW hooks, and `EPROCESS` signaling) runs in the last
 /// exiting thread's context inside [`notify_thread_exit`], or directly here if
-/// `proc_ptr` has zero threads.
-///
-/// # Safety
-/// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn mark_process_terminated(
-    proc_ptr: *mut super::process::Process,
-    exit_status: NTSTATUS,
-) {
-    if proc_ptr.is_null() || proc_ptr == super::process::system() {
+/// `proc` has zero threads.
+pub fn mark_process_terminated(proc: &super::process::Process, exit_status: NTSTATUS) {
+    if proc.is_system() {
         return;
     }
-    let proc_raw = proc_ptr.cast::<u8>();
-    // SAFETY: `proc_ptr` is live.
-    let first_to_terminate = unsafe {
-        let st_ptr = proc_raw.add(proc_layout::EXIT_STATUS).cast::<AtomicU32>();
-        let was_pending = (*st_ptr)
-            .compare_exchange(
-                STATUS_PENDING as u32,
-                exit_status as u32,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok();
-        if let Some(state) = super::process::user_state(proc_ptr) {
-            // Closes thread creation and drains every in-flight `create_thread`
-            // holder before sibling enumeration below.
-            state.drain_thread_creation()
-        } else {
-            was_pending
-        }
+    let was_pending = proc
+        .exit_status_atomic()
+        .compare_exchange(
+            STATUS_PENDING as u32,
+            exit_status as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    let first_to_terminate = if let Some(state) = proc.user_state() {
+        // Closes thread creation and drains every in-flight `create_thread`
+        // holder before sibling enumeration below.
+        state.drain_thread_creation()
+    } else {
+        was_pending
     };
     if !first_to_terminate {
         return;
     }
     // Terminate sibling threads and wait for them to finish exiting. When
-    // `proc_ptr` has live threads, the last exiting thread runs
-    // `finalize_process_exit` in `proc_ptr`'s own context inside
+    // `proc` has live threads, the last exiting thread runs
+    // `finalize_process_exit` in `proc`'s own context inside
     // `notify_thread_exit`. If a sibling failed to exit within the wait
     // timeout, mark the address space terminating and let that thread run
     // final teardown when it eventually exits (or `process::deleted` at final
     // dereference). For zero-thread processes (e.g. suspended/minimal
     // processes killed before starting any thread), finalize here.
-    // SAFETY: `proc_ptr` is live.
-    unsafe {
-        let all_exited = terminate_other_threads(proc_ptr, exit_status);
-        let no_live_threads = all_exited
-            && super::process::user_state(proc_ptr)
-                .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
-        if no_live_threads {
-            finalize_process_exit(proc_ptr);
-        } else if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
-            space.mark_terminating();
-        }
+    let all_exited = terminate_other_threads(proc, exit_status);
+    let no_live_threads = all_exited
+        && proc
+            .user_state()
+            .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
+    if no_live_threads {
+        finalize_process_exit(proc);
+    } else if !all_exited && let Some(space) = proc.space() {
+        space.mark_terminating();
     }
 }
 
@@ -1132,33 +1023,25 @@ pub fn request_terminate_current_process(exit_status: NTSTATUS) {
         thread::request_terminate(me, exit_status);
         super::process::PsGetThreadProcess(me)
     };
-    if crate::kd::trace_miss() && !proc_ptr.is_null() {
-        let proc_raw = proc_ptr.cast::<u8>();
-        // SAFETY: `proc_ptr` is kept alive by `me`.
-        let pid = unsafe {
-            proc_raw
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read()
-        };
-        let mut name_buf = [0u8; 16];
-        // SAFETY: `proc_ptr` is a live `EPROCESS` with `IMAGE_FILE_NAME` (15 bytes).
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                proc_raw.add(nk_ntabi::process::IMAGE_FILE_NAME),
-                name_buf.as_mut_ptr(),
-                15,
-            );
-        }
-        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(15);
+    if proc_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `proc_ptr` is kept alive by `me`; `Process` is a `SafeBody`.
+    let proc = unsafe { &*proc_ptr };
+    if crate::kd::trace_miss() {
+        let pid = proc.pid();
+        let name_buf = proc.image_file_name();
+        let end = name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_buf.len());
         let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
         kprintln!(
             "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
             exit_status as u32
         );
     }
-    // SAFETY: `proc_ptr` is kept alive by `me`.
-    unsafe { mark_process_terminated(proc_ptr, exit_status) };
+    mark_process_terminated(proc, exit_status);
 }
 
 /// Called when a user-mode thread is terminating: decrements its owning
@@ -1182,20 +1065,14 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     }
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
-    // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
-    let Some(state) = (unsafe { super::process::user_state(proc_ptr) }) else {
+    // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
+    let proc = unsafe { &*proc_ptr };
+    let Some(state) = proc.user_state() else {
         return;
     };
     // SeqCst: pairs with `create_thread`'s `fetch_add` and `drain_thread_creation` rundown.
     let prev = state.active_threads.fetch_sub(1, Ordering::SeqCst);
-    // SAFETY: `proc_ptr` is live.
-    unsafe {
-        let slot = proc_ptr
-            .cast::<u8>()
-            .add(proc_layout::ACTIVE_THREADS)
-            .cast::<AtomicU32>();
-        (*slot).fetch_sub(1, Ordering::AcqRel);
-    }
+    proc.active_threads_atomic().fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
         // Last thread of the process exited: ensure termination flags/status
         // are published (for natural last-thread exit without
@@ -1203,32 +1080,25 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         // `drain_thread_creation()` (`thread_rundown`), terminate any thread
         // that slipped in before `thread_rundown` closed, and run final
         // process-exit teardown in this thread's context
-        // (`PsGetCurrentProcess() == proc_ptr`) only once zero active threads
+        // (`PsGetCurrentProcess() == proc`) only once zero active threads
         // remain.
-        // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
-        unsafe {
-            let st_ptr = proc_ptr
-                .cast::<u8>()
-                .add(proc_layout::EXIT_STATUS)
-                .cast::<AtomicU32>();
-            let _ = (*st_ptr).compare_exchange(
-                STATUS_PENDING as u32,
-                exit_status as u32,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            let _ = state.drain_thread_creation();
-            let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
-            if !no_live_threads {
-                let all_exited = terminate_other_threads(proc_ptr, exit_status);
-                no_live_threads = all_exited && state.active_threads.load(Ordering::Acquire) == 0;
-                if !all_exited && let Some(space) = super::process::address_space(proc_ptr) {
-                    space.mark_terminating();
-                }
+        let _ = proc.exit_status_atomic().compare_exchange(
+            STATUS_PENDING as u32,
+            exit_status as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let _ = state.drain_thread_creation();
+        let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
+        if !no_live_threads {
+            let all_exited = terminate_other_threads(proc, exit_status);
+            no_live_threads = all_exited && state.active_threads.load(Ordering::Acquire) == 0;
+            if !all_exited && let Some(space) = proc.space() {
+                space.mark_terminating();
             }
-            if no_live_threads {
-                finalize_process_exit(proc_ptr);
-            }
+        }
+        if no_live_threads {
+            finalize_process_exit(proc);
         }
     }
 }
@@ -1241,8 +1111,7 @@ pub fn create_suspended_process(
     cmd_line: &str,
 ) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     sysdll::ensure_system_root(info)?;
-    // SAFETY: `system()` is always live.
-    unsafe { create_process(image_path, cmd_line, super::process::system(), false) }
+    create_process(image_path, cmd_line, super::process::system_ref(), false)
 }
 
 /// Bootstrap the first user-mode process (`image_path`, `cmd_line`) after
@@ -1254,55 +1123,40 @@ pub fn start_first(
     cmd_line: &str,
 ) -> Result<(ObRef<super::process::Process>, ObRef<thread::Thread>), NTSTATUS> {
     sysdll::ensure_system_root(info)?;
-    // SAFETY: `system()` is always live.
-    let proc_ref =
-        unsafe { create_process(image_path, cmd_line, super::process::system(), false) }?;
-    // SAFETY: `proc_ref` is a live user process created above.
-    let (entry, peb_va, stack_reserve, stack_commit) = unsafe {
-        let s = super::process::user_state(proc_ref.as_ptr()).ok_or(STATUS_UNSUCCESSFUL)?;
-        (
-            s.entry_va,
-            s.peb_va,
-            s.image_info.MaximumStackSize,
-            s.image_info.CommittedStackSize,
-        )
-    };
-    // SAFETY: `proc_ref` is live.
-    let th_ref = unsafe {
-        create_thread(
-            proc_ref.as_ptr(),
-            entry,
-            peb_va,
-            stack_reserve,
-            stack_commit,
-            true,
-            false,
-            None,
-        )
-    }?;
+    let proc_ref = create_process(image_path, cmd_line, super::process::system_ref(), false)?;
+    let s = proc_ref.user_state().ok_or(STATUS_UNSUCCESSFUL)?;
+    let (entry, peb_va, stack_reserve, stack_commit) = (
+        s.entry_va,
+        s.peb_va,
+        s.image_info.MaximumStackSize,
+        s.image_info.CommittedStackSize,
+    );
+    let th_ref = create_thread(
+        &proc_ref,
+        entry,
+        peb_va,
+        stack_reserve,
+        stack_commit,
+        true,
+        false,
+        None,
+    )?;
     Ok((proc_ref, th_ref))
 }
 
-/// Write `session_id` into `proc_ptr`'s user-mode `PEB.SessionId` (if it has one).
-///
-/// # Safety
-/// `proc_ptr` must be a live `EPROCESS`.
-pub unsafe fn update_peb_session_id(proc_ptr: *mut super::process::Process, session_id: u32) {
-    // SAFETY: per the contract.
-    let Some(peb_va) = unsafe { super::process::user_state(proc_ptr) }.map(|s| s.peb_va) else {
+/// Write `session_id` into `proc`'s user-mode `PEB.SessionId` (if it has one).
+pub fn update_peb_session_id(proc: &super::process::Process, session_id: u32) {
+    let Some(peb_va) = proc.user_state().map(|s| s.peb_va) else {
         return;
     };
     if peb_va == 0 {
         return;
     }
-    // SAFETY: `proc_ptr` is a live `EPROCESS`.
-    unsafe {
-        super::process::with_attached_process_ptr(proc_ptr, || {
-            let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
-            let bytes = session_id.to_le_bytes();
-            if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {
-                let _ = crate::mm::user::copy_to_user(dst, &bytes);
-            }
-        });
-    }
+    super::process::with_attached_process(proc, || {
+        let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
+        let bytes = session_id.to_le_bytes();
+        if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {
+            let _ = crate::mm::user::copy_to_user(dst, &bytes);
+        }
+    });
 }

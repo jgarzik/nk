@@ -1024,12 +1024,10 @@ nk_user_stub_cb_end:
     }
 
     pub fn run() -> Result<(), &'static str> {
-        // SAFETY: `process::system()` is live for the lifetime of the kernel.
-        let proc_ref = unsafe { process::create_minimal(b"stub.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"stub.exe", process::system_ref(), false)
             .map_err(|_| "failed to create stub user process")?;
         let proc = proc_ref.as_ptr();
-        // SAFETY: `proc_ref` keeps `proc` alive for the entire test.
-        let Some(space) = (unsafe { process::address_space(proc) }) else {
+        let Some(space) = proc_ref.space() else {
             return Err("stub user process has no AddressSpace");
         };
         let code_frame =
@@ -1445,12 +1443,10 @@ nk_user_stub_cb_end:
         };
         use nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION;
 
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(b"vmtest.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"vmtest.exe", process::system_ref(), false)
             .map_err(|_| "failed to create vmtest process")?;
         let proc = proc_ref.as_ptr();
-        // SAFETY: `proc_ref` keeps `proc` alive for the entire test.
-        let Some(space) = (unsafe { process::address_space(proc) }) else {
+        let Some(space) = proc_ref.space() else {
             return Err("vmtest process has no AddressSpace");
         };
 
@@ -1801,16 +1797,18 @@ nk_user_stub_cb_end:
                     return Err("ZwLockVirtualMemory on demand-zero page failed");
                 }
                 // Verify PTE is now hardware-present!
-                let present_after_lock = {
-                    let proc = crate::ps::process::current_ptr();
-                    let sp = crate::ps::process::address_space(proc)
-                        .ok_or("no address space in lock residency check")?;
-                    let g = sp.lock();
-                    nk_mm::pt::Arch::present(
-                        &crate::arch::pt_arch(),
-                        g.read_pte(dz_base.addr() as u64),
-                    )
-                };
+                let present_after_lock = crate::ps::process::CurrentProcess::get()
+                    .ok_or("no current process in lock residency check")?
+                    .with(|proc| {
+                        let sp = proc
+                            .space()
+                            .ok_or("no address space in lock residency check")?;
+                        let g = sp.lock();
+                        Ok(nk_mm::pt::Arch::present(
+                            &crate::arch::pt_arch(),
+                            g.read_pte(dz_base.addr() as u64),
+                        ))
+                    })?;
                 if !present_after_lock {
                     return Err("ZwLockVirtualMemory did not establish hardware residency");
                 }
@@ -2175,12 +2173,10 @@ nk_user_stub_cb_end:
         use nk_ntabi::ob::OBJECT_ATTRIBUTES;
         use nk_ntabi::status::STATUS_IMAGE_NOT_AT_BASE;
 
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(b"sectest.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"sectest.exe", process::system_ref(), false)
             .map_err(|_| "failed to create sectest process")?;
         let proc = proc_ref.as_ptr();
-        // SAFETY: `proc_ref` keeps `proc` alive for the test.
-        let Some(space) = (unsafe { process::address_space(proc) }) else {
+        let Some(space) = proc_ref.space() else {
             return Err("sectest process has no AddressSpace");
         };
 
@@ -2535,14 +2531,11 @@ nk_user_stub_cb_end:
         }
         RtlSetActiveConsoleId(saved_console);
 
-        // SAFETY: `process::system()` is live forever.
-        let p1a_ref = unsafe { process::create_minimal(b"sess1a.exe", process::system(), false) }
+        let p1a_ref = process::create_minimal(b"sess1a.exe", process::system_ref(), false)
             .map_err(|_| "failed to create sess1a")?;
-        // SAFETY: `process::system()` is live forever.
-        let p1b_ref = unsafe { process::create_minimal(b"sess1b.exe", process::system(), false) }
+        let p1b_ref = process::create_minimal(b"sess1b.exe", process::system_ref(), false)
             .map_err(|_| "failed to create sess1b")?;
-        // SAFETY: `process::system()` is live forever.
-        let p2_ref = unsafe { process::create_minimal(b"sess2.exe", process::system(), false) }
+        let p2_ref = process::create_minimal(b"sess2.exe", process::system_ref(), false)
             .map_err(|_| "failed to create sess2")?;
 
         let p1a = p1a_ref.as_ptr();
@@ -2550,14 +2543,14 @@ nk_user_stub_cb_end:
         let p2 = p2_ref.as_ptr();
 
         // Assign p1a, p1b to Session 1 and p2 to Session 2.
+        if ps_session::set_process_session(&p1a_ref, 1) != STATUS_SUCCESS
+            || ps_session::set_process_session(&p1b_ref, 1) != STATUS_SUCCESS
+            || ps_session::set_process_session(&p2_ref, 2) != STATUS_SUCCESS
+        {
+            return Err("set_process_session failed");
+        }
         // SAFETY: all three processes are live via their ObRefs.
         unsafe {
-            if ps_session::set_process_session(p1a, 1) != STATUS_SUCCESS
-                || ps_session::set_process_session(p1b, 1) != STATUS_SUCCESS
-                || ps_session::set_process_session(p2, 2) != STATUS_SUCCESS
-            {
-                return Err("set_process_session failed");
-            }
             if process::PsGetProcessSessionIdEx(p1a.cast()) != 1
                 || process::PsGetProcessSessionIdEx(p1b.cast()) != 1
                 || process::PsGetProcessSessionIdEx(p2.cast()) != 2
@@ -2746,8 +2739,7 @@ nk_user_stub_cb_end:
             // PDPT, view, and region heap cleanly.
             let pin = ps_session::session_ref(2)
                 .ok_or("session_ref(2) missing while p2 is still attached")?;
-            // SAFETY: `p2` is live.
-            unsafe { ps_session::detach_process_session(p2) };
+            ps_session::detach_process_session(&p2_ref);
             // SAFETY: `p2` is live.
             if unsafe { process::PsGetProcessSessionIdEx(p2.cast()) } != u32::MAX {
                 return Err("detach_process_session did not clear Process session ID");
@@ -3050,17 +3042,14 @@ nk_user_stub_cb_end:
             }
         }
 
-        // SAFETY: `process::system()` is live forever.
-        let Ok(proc_ref) =
-            (unsafe { process::create_minimal(b"cbtest.exe", process::system(), false) })
+        let Ok(proc_ref) = process::create_minimal(b"cbtest.exe", process::system_ref(), false)
         else {
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("failed to create cbtest process");
         };
         let proc = proc_ref.as_ptr();
-        // SAFETY: `proc_ref` keeps `proc` alive.
-        let Some(space) = (unsafe { process::address_space(proc) }) else {
+        let Some(space) = proc_ref.space() else {
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
@@ -3254,8 +3243,7 @@ nk_user_stub_cb_end:
         }
 
         // 2. Attach to a fresh user process for VM/section/KUSD/quota checks.
-        // SAFETY: `process::system()` is always live.
-        let proc_ref = unsafe { process::create_minimal(b"mmhard", process::system(), false) }
+        let proc_ref = process::create_minimal(b"mmhard", process::system_ref(), false)
             .map_err(|_| "create_minimal(mmhard) failed")?;
         let proc = proc_ref.as_ptr();
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
@@ -3733,8 +3721,7 @@ nk_user_stub_cb_end:
 
         // Process still holds 64 private pages + intermediate page tables.
         let frames_before_exit = mm::free_frame_count();
-        // SAFETY: `proc_ref` keeps `proc` alive while simulating process termination.
-        unsafe { crate::ps::user::mark_process_terminated(proc, STATUS_SUCCESS) };
+        crate::ps::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
         let frames_after_exit = mm::free_frame_count();
         if frames_after_exit < frames_before_exit + 64 {
             drop(proc_ref);
@@ -3750,13 +3737,10 @@ nk_user_stub_cb_end:
             use nk_mm::protect::PAGE_EXECUTE_READ;
             use nk_ntabi::mm::SECTION_ALL_ACCESS;
 
-            // SAFETY: `process::system()` is always live.
-            let p_ref = unsafe { process::create_minimal(b"mmproto", process::system(), false) }
+            let p_ref = process::create_minimal(b"mmproto", process::system_ref(), false)
                 .map_err(|_| "create_minimal(mmproto) failed")?;
             let p_body = p_ref.as_ptr();
-            // SAFETY: `p_ref` keeps `p_body` alive.
-            let p_space =
-                unsafe { process::address_space(p_body) }.ok_or("mmproto has no address space")?;
+            let p_space = p_ref.space().ok_or("mmproto has no address space")?;
             let mut p_apc = MaybeUninit::<KAPC_STATE>::zeroed();
             // SAFETY: `p_body` is live; balanced with detach below.
             unsafe { process::KeStackAttachProcess(p_body.cast(), p_apc.as_mut_ptr()) };
@@ -4336,15 +4320,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
     unsafe { ob::object::dereference(done_ev) };
 
     if wait_st != STATUS_SUCCESS as u32 {
-        // SAFETY: `proc_ref` is live; `EXIT_STATUS` is a plain `NTSTATUS` field.
-        let exit_code = unsafe {
-            proc_ref
-                .as_ptr()
-                .cast::<u8>()
-                .add(nk_ntabi::process::EXIT_STATUS)
-                .cast::<nk_ntabi::status::NTSTATUS>()
-                .read()
-        };
+        let exit_code = proc_ref.exit_status();
         r.fail(
             "user.smss",
             format_args!("smss.exe did not complete SubSystems\\Windows ALPC handshake (wait={wait_st:#x}, smss_exit={exit_code:#010x})"),
@@ -4355,8 +4331,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
     // Flush dirty registry + FAT32 cache buffers cleanly before shutdown.
     crate::cc::lazy::shutdown_flush();
     // Terminate `smss.exe` cleanly so shutdown doesn't race with background threads.
-    // SAFETY: `proc_ref` is live.
-    unsafe { crate::ps::user::mark_process_terminated(proc_ref.as_ptr(), STATUS_SUCCESS) };
+    crate::ps::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
     kprintln!("");
     r.ok_with(
         "user.smss",
@@ -4466,8 +4441,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     }
 
     crate::cc::lazy::shutdown_flush();
-    // SAFETY: `smss_proc` is live.
-    unsafe { crate::ps::user::mark_process_terminated(smss_proc.as_ptr(), STATUS_SUCCESS) };
+    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
@@ -4603,8 +4577,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
     }
 
     crate::cc::lazy::shutdown_flush();
-    // SAFETY: `smss_proc` is live.
-    unsafe { crate::ps::user::mark_process_terminated(smss_proc.as_ptr(), STATUS_SUCCESS) };
+    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     let w32k = ldr::module_named("win32k.sys").is_some()
         && ldr::module_named("win32kbase.sys").is_some()
@@ -4773,8 +4746,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
     }
 
     crate::cc::lazy::shutdown_flush();
-    // SAFETY: `smss_proc` is live.
-    unsafe { crate::ps::user::mark_process_terminated(smss_proc.as_ptr(), STATUS_SUCCESS) };
+    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     let w32k = ldr::module_named("win32k.sys").is_some()
         && ldr::module_named("win32kbase.sys").is_some()
@@ -4965,8 +4937,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     }
 
     crate::cc::lazy::shutdown_flush();
-    // SAFETY: `smss_proc` is live.
-    unsafe { crate::ps::user::mark_process_terminated(smss_proc.as_ptr(), STATUS_SUCCESS) };
+    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
@@ -5037,16 +5008,12 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
         0x00, 0x00, 0x20, 0xD4, // brk #0
     ];
 
-    // SAFETY: `process::system()` is live forever.
-    let Ok(proc_ref) =
-        (unsafe { process::create_minimal(b"svctrap.exe", process::system(), false) })
-    else {
+    let Ok(proc_ref) = process::create_minimal(b"svctrap.exe", process::system_ref(), false) else {
         r.fail("user.svc_trap", format_args!("create_minimal failed"));
         return;
     };
     let proc = proc_ref.as_ptr();
-    // SAFETY: `proc_ref` keeps `proc` alive.
-    let Some(space) = (unsafe { process::address_space(proc) }) else {
+    let Some(space) = proc_ref.space() else {
         r.fail("user.svc_trap", format_args!("no AddressSpace"));
         return;
     };
@@ -5203,8 +5170,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
     let (_, writer_pages_before) = mm::writer::stats();
 
     let res: Result<(), &'static str> = (|| {
-        // SAFETY: `process::system()` is live forever.
-        let proc_ref = unsafe { process::create_minimal(b"lowmem.exe", process::system(), false) }
+        let proc_ref = process::create_minimal(b"lowmem.exe", process::system_ref(), false)
             .map_err(|_| "create_minimal(lowmem.exe) failed")?;
         let proc = proc_ref.as_ptr();
 

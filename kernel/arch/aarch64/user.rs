@@ -401,12 +401,12 @@ fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Optio
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
 fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
-    let proc_ptr = crate::ps::process::current_ptr();
-    if proc_ptr.is_null() || proc_ptr == crate::ps::process::system() {
-        return None;
-    }
-    // SAFETY: `proc_ptr` is the current running process.
-    unsafe { crate::ps::process::user_state(proc_ptr) }.map(|s| s.sysdll)
+    crate::ps::process::CurrentProcess::get()?.with(|proc| {
+        if proc.is_system() {
+            return None;
+        }
+        proc.user_state().map(|s| s.sysdll)
+    })
 }
 
 /// Offset from `SP_EL0` to `EXCEPTION_RECORD` / `KCONTINUE_ARGUMENT` on ARM64

@@ -1549,12 +1549,10 @@ impl PendingProcessView {
 
 impl Drop for PendingProcessView {
     fn drop(&mut self) {
-        if !self.committed {
-            // SAFETY: `self.process` keeps the target `EPROCESS` and its `AddressSpace` alive.
-            if let Some(space) = unsafe { crate::ps::process::address_space(self.process.as_ptr()) }
-            {
-                let _ = unmap_view_if_generation(space, self.base, self.generation);
-            }
+        if !self.committed
+            && let Some(space) = self.process.space()
+        {
+            let _ = unmap_view_if_generation(space, self.base, self.generation);
         }
     }
 }
@@ -1568,18 +1566,10 @@ pub fn map_view_in_current_pending(
     req_view_size: u64,
     win32_protect: u32,
 ) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ptr = crate::ps::process::current_ptr();
-    if proc_ptr.is_null() {
-        return Err(STATUS_INVALID_HANDLE);
-    }
-    // SAFETY: current process is live; take a counted `ObRef<Process>` keeping
-    // its `AddressSpace` alive.
-    let (proc_ref, space) = unsafe {
-        let r = object::ObRef::new_typed(proc_ptr);
-        let s = crate::ps::process::address_space(r.as_ptr());
-        (r, s)
-    };
-    let Some(space) = space else {
+    let proc_ref = crate::ps::process::CurrentProcess::get()
+        .ok_or(STATUS_INVALID_HANDLE)?
+        .reference();
+    let Some(space) = proc_ref.space() else {
         return Err(STATUS_INVALID_HANDLE);
     };
     let (pending, _) = map_view_in_space_pending(
@@ -3235,12 +3225,10 @@ pub(crate) fn are_mapped_files_the_same(
     {
         return Err(STATUS_INVALID_ADDRESS);
     }
-    let proc = crate::ps::process::current_ptr();
-    if proc.is_null() {
-        return Err(STATUS_INVALID_ADDRESS);
-    }
-    // SAFETY: current process is live.
-    let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
+    let proc_ref = crate::ps::process::CurrentProcess::get()
+        .ok_or(STATUS_INVALID_ADDRESS)?
+        .reference();
+    let Some(space) = proc_ref.space() else {
         return Err(STATUS_INVALID_ADDRESS);
     };
     let inner = space.read();
@@ -3857,18 +3845,12 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
-    let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
+    // SAFETY: `process` is a live `PROCESS_TYPE` object (`SafeBody`) per contract.
+    let proc = unsafe { &*process };
+    let Some(space) = proc.space() else {
         return STATUS_INVALID_HANDLE;
     };
-    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
-    let target_pid = unsafe {
-        process
-            .cast::<u8>()
-            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-            .cast::<u64>()
-            .read_unaligned()
-    };
+    let target_pid = proc.pid();
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
     let (sec_ref, rq) = unsafe {
         (
@@ -3902,15 +3884,8 @@ pub unsafe extern "C" fn MmMapViewOfSection(
         Ok(s) | Err(s) => s,
     };
     if !nt_success(st) && crate::kd::trace_miss() {
-        let is_sys = process == crate::ps::process::system();
-        // SAFETY: `process` is a live `EPROCESS`.
-        let pid = unsafe {
-            process
-                .cast::<u8>()
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read()
-        };
+        let is_sys = proc.is_system();
+        let pid = target_pid;
         kprintln!(
             "mm-miss: MmMapViewOfSection(proc={process:p} pid={pid} is_sys={is_sys} sec={section_object:p} alloc={allocation_type:#x} prot={win32_protect:#x}) -> {st:#x}"
         );
@@ -3934,8 +3909,8 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
     if !core::ptr::eq(proc_ty, &raw const object::PROCESS_TYPE) {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
-    let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
+    // SAFETY: `process` is a live `PROCESS_TYPE` object (`SafeBody`) per contract.
+    let Some(space) = unsafe { &*process }.space() else {
         return STATUS_INVALID_HANDLE;
     };
     unmap_view_in_space(space, base_address.addr() as u64)

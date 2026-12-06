@@ -647,33 +647,33 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     if va_u64 >= user_limit || end > user_limit {
         return 0;
     }
-    let proc = crate::ps::process::current_ptr();
-    if proc.is_null() {
-        return 0;
-    }
-    // SAFETY: current process is live.
-    let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
+    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
         return 0;
     };
-    let start = va_u64 & !(PAGE_SIZE as u64 - 1);
-    let a = arch::pt_arch();
-    let guard = space.read();
-    let mut marked = false;
-    let mut g = pfn::lock();
-    let mut page = start;
-    while page < end {
-        let e = guard.read_pte(page);
-        if a.present(e) {
-            let pfn = a.addr(e) / PAGE_SIZE as u64;
-            let db = &mut pfn::frames(&mut g).db;
-            if pfn < db.len() {
-                db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
-                marked = true;
+    cp.with(|proc| {
+        let Some(space) = proc.space() else {
+            return 0;
+        };
+        let start = va_u64 & !(PAGE_SIZE as u64 - 1);
+        let a = arch::pt_arch();
+        let guard = space.read();
+        let mut marked = false;
+        let mut g = pfn::lock();
+        let mut page = start;
+        while page < end {
+            let e = guard.read_pte(page);
+            if a.present(e) {
+                let pfn = a.addr(e) / PAGE_SIZE as u64;
+                let db = &mut pfn::frames(&mut g).db;
+                if pfn < db.len() {
+                    db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+                    marked = true;
+                }
             }
+            page += PAGE_SIZE as u64;
         }
-        page += PAGE_SIZE as u64;
-    }
-    u8::from(marked)
+        u8::from(marked)
+    })
 }
 
 /// A read-ahead's result (`MmPrefetchForCacheManager`).

@@ -154,16 +154,12 @@ pub fn init(info: &BootInfo) {
 /// `CR3`/`TTBR0_EL1` and unmap firmware's identity-mapped low half.
 fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let cur_thread = crate::ke::pcr::current_thread();
-    let system = crate::ps::process::system();
-    let need_attach = crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+    if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
         && !cur_thread.is_null()
-        && !system.is_null()
-        && !core::ptr::eq(crate::ps::process::current_ptr(), system);
-    if need_attach {
-        // SAFETY: `system` is the permanent System `EPROCESS` and IRQL < DISPATCH_LEVEL.
-        unsafe {
-            crate::ps::process::with_attached_process_ptr(system, || arch::firmware_call(call))
-        }
+        && let Some(system) = crate::ps::process::system_opt()
+        && !crate::ps::process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(system))
+    {
+        crate::ps::process::with_attached_process(system, || arch::firmware_call(call))
     } else {
         arch::firmware_call(call)
     }

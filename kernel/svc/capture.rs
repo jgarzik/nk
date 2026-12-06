@@ -1113,16 +1113,12 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// `iosb` with zeroed inter-field padding to the deferred user address.
     pub fn complete_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
         let user = UserHalf::new();
-        let proc_ptr = self.process.as_ptr();
-        if crate::ps::process::current_ptr() == proc_ptr {
+        if crate::ps::process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&self.process)) {
             user.user_out(self.va).write_iosb(iosb)
         } else {
-            // SAFETY: `self.process` holds a live `ObRef<Process>`.
-            unsafe {
-                crate::ps::process::with_attached_process_ptr(proc_ptr, || {
-                    user.user_out(self.va).write_iosb(iosb)
-                })
-            }
+            crate::ps::process::with_attached_process(&self.process, || {
+                user.user_out(self.va).write_iosb(iosb)
+            })
         }
     }
 }

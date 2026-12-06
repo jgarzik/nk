@@ -4292,8 +4292,7 @@ fn ps_audit() -> Result<(), &'static str> {
     }
 
     // 2. Process priority class round-trip & exit synchronization rundown.
-    // SAFETY: `process::system()` is the live System `EPROCESS`.
-    let test_proc = unsafe { process::create_minimal(b"psaudit", process::system(), false) }
+    let test_proc = process::create_minimal(b"psaudit", process::system_ref(), false)
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
@@ -4312,9 +4311,7 @@ fn ps_audit() -> Result<(), &'static str> {
     fn rundown_waiter(proc_addr: usize) {
         let p = core::ptr::with_exposed_provenance_mut::<process::Process>(proc_addr);
         // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
-        unsafe {
-            process::wait_exit_rundown(p);
-        }
+        unsafe { &*p }.wait_exit_rundown();
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.

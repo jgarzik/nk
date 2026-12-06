@@ -937,19 +937,16 @@ const MAX_WORKER_FACTORY_THREADS: u32 = 128;
 /// Spawn one worker thread for which `st.spawning` was already reserved under
 /// `wf.state`. Always releases the `st.spawning` reservation before returning.
 fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
-    // SAFETY: `wf.process` is a live user `EPROCESS`.
-    let spawned = unsafe {
-        crate::ps::user::create_thread(
-            wf.process.as_ptr(),
-            wf.start_routine,
-            wf.start_param,
-            wf.stack_reserve,
-            wf.stack_commit,
-            false,
-            true, // start suspended until membership is recorded
-            None,
-        )
-    };
+    let spawned = crate::ps::user::create_thread(
+        &wf.process,
+        wf.start_routine,
+        wf.start_param,
+        wf.stack_reserve,
+        wf.stack_commit,
+        false,
+        true, // start suspended until membership is recorded
+        None,
+    );
     match spawned {
         Ok(th_ref) => {
             let th_ptr = th_ref.as_ptr();
