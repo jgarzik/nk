@@ -5,8 +5,8 @@ use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::{
     AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
     alpc_err, capture_current_sender, current_ids, lookup_delivered_sender, port_max_message_total,
-    record_delivered_sender, ref_port, release_delivered_reply, release_handle_transfer,
-    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
+    record_delivered_sender, ref_port, release_delivered_reply, remove_delivered_sender,
+    remove_delivered_sender_if_owned,
 };
 use crate::ob::handle;
 use crate::ob::object::ObRef;
@@ -320,8 +320,8 @@ pub(super) fn send_wait_receive_core<'s>(
         }
         let CapturedSendAttrs {
             view: view_tx,
-            handle: handle_tx,
-            extra_handles: extra_handles_tx,
+            handle: mut handle_tx,
+            extra_handles: mut extra_handles_tx,
             msg_ctx,
             sec_override,
         } = capture_send_attrs(rq, port_id, send_message_attributes)?;
@@ -358,7 +358,7 @@ pub(super) fn send_wait_receive_core<'s>(
                     tid,
                     payload,
                     view_tx,
-                    handle_tx,
+                    &mut handle_tx,
                     eff_imp,
                     &mut sender_slot,
                 ) {
@@ -366,22 +366,20 @@ pub(super) fn send_wait_receive_core<'s>(
                         st.engine.set_message_extra_handles(
                             wake.port,
                             MessageId(hdr.MessageId),
-                            extra_handles_tx,
+                            &mut extra_handles_tx,
                         );
                         Ok(ReadyWake::prepare(&st, wake))
                     }
-                    Err(e) => Err((e, extra_handles_tx)),
+                    Err(e) => Err(e),
                 }
             };
             drop(sender_slot);
+            drop(handle_tx);
+            drop(extra_handles_tx);
             let ready_wake = match reply_res {
                 Ok(rw) => rw,
-                Err((e, unused_extra)) => {
+                Err(e) => {
                     remove_delivered_sender_if_owned(port_id, hdr.MessageId);
-                    if let Some(ht) = handle_tx {
-                        release_handle_transfer(ht);
-                    }
-                    release_handle_transfers(unused_extra);
                     return Err(alpc_err(e));
                 }
             };
@@ -438,7 +436,7 @@ pub(super) fn send_wait_receive_core<'s>(
                         msg_ctx,
                         payload,
                         view_tx,
-                        handle_tx,
+                        &mut handle_tx,
                         expects_reply,
                         &mut waiter_slot,
                         max_imp,
@@ -454,7 +452,7 @@ pub(super) fn send_wait_receive_core<'s>(
                         msg_ctx,
                         payload,
                         view_tx,
-                        handle_tx,
+                        &mut handle_tx,
                         expects_reply,
                         &mut waiter_slot,
                         max_imp,
@@ -464,7 +462,7 @@ pub(super) fn send_wait_receive_core<'s>(
                 match res {
                     Ok((mid, wake)) => {
                         st.engine
-                            .set_message_extra_handles(wake.port, mid, extra_handles_tx);
+                            .set_message_extra_handles(wake.port, mid, &mut extra_handles_tx);
                         if let (Some(dp), Some(imp)) = (wake.port, imp_override) {
                             st.engine.set_message_impersonation(dp, mid, imp);
                         }
@@ -475,20 +473,16 @@ pub(super) fn send_wait_receive_core<'s>(
                         let rw = ReadyWake::prepare(&st, wake);
                         Ok((mid, rw))
                     }
-                    Err(e) => Err((e, extra_handles_tx)),
+                    Err(e) => Err(e),
                 }
             };
             drop(sender_slot);
             drop(waiter_slot);
+            drop(handle_tx);
+            drop(extra_handles_tx);
             let (msg_id, ready_wake) = match send_res {
                 Ok(pair) => pair,
-                Err((e, unused_extra)) => {
-                    if let Some(ht) = handle_tx {
-                        release_handle_transfer(ht);
-                    }
-                    release_handle_transfers(unused_extra);
-                    return Err(alpc_err(e));
-                }
+                Err(e) => return Err(alpc_err(e)),
             };
             // Echo the kernel-assigned `MessageId` back into `send_message`
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
@@ -521,13 +515,7 @@ pub(super) fn send_wait_receive_core<'s>(
         };
         drop(abandoned_waiter);
         if abandoned {
-            if let Some(KernelReplyOutcome::Replied(m)) = outcome {
-                if let Some(ht) = m.handle {
-                    release_handle_transfer(ht);
-                }
-                release_handle_transfers(m.extra_handles);
-                drop(m.sender);
-            }
+            drop(outcome);
             remove_delivered_sender(msg_id.0);
             return Err(if wst != STATUS_SUCCESS {
                 wst
@@ -572,11 +560,7 @@ pub(super) fn send_wait_receive_core<'s>(
                 }
             }
         }
-        if let Some(ht) = delivered.handle {
-            release_handle_transfer(ht);
-        }
-        release_handle_transfers(delivered.extra_handles);
-        drop(delivered.sender);
+        drop(delivered);
         return Err(st);
     }
     let cap = delivered.sender.take();
@@ -593,7 +577,7 @@ pub(super) fn send_wait_receive_core<'s>(
         },
         cap,
     );
-    write_recv_attrs(rq, port_id, receive_message_attributes, &delivered)?;
+    write_recv_attrs(rq, port_id, receive_message_attributes, &mut delivered)?;
     let _ = port_context_out.write_opt(core::ptr::with_exposed_provenance_mut(
         delivered.port_context,
     ));
@@ -652,8 +636,8 @@ pub(crate) fn alpc_cancel_message(
         }
     };
     drop(dropped_senders);
+    drop(dropped_handles);
     remove_delivered_sender(ctx.MessageId);
-    release_handle_transfers(dropped_handles);
     rw.fire();
     Ok(STATUS_SUCCESS)
 }

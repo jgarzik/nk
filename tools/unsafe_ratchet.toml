@@ -102,7 +102,7 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1063
-unsafe_stmts = 13473
+unsafe_stmts = 13467
 safe_fn_raw_ptr = 307
 unsafe_impl_send_sync = 83
 missing_invariants = 20
@@ -110,7 +110,7 @@ per_the_contract_safe = 33
 per_the_contract_interior = 778
 mode_lowering = 82
 dot_body = 17
-provenance = 275
+provenance = 266
 ignored_user_params = 56
 atomics = 152
 seq_cst = 71
@@ -123,7 +123,7 @@ dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 45
+unsafe_stmts = 39
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -131,7 +131,7 @@ per_the_contract_safe = 0
 per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
-provenance = 19
+provenance = 10
 ignored_user_params = 5
 atomics = 0
 seq_cst = 0

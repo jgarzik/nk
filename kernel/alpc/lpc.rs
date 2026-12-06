@@ -12,8 +12,7 @@ use super::port::{
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
     STATE, alpc_err, current_ids, lookup_delivered_connect_port, port_max_message_total,
-    record_delivered_sender, ref_port, release_handle_transfer, release_handle_transfers,
-    remove_delivered_sender, reserve_port_handle,
+    record_delivered_sender, ref_port, remove_delivered_sender, reserve_port_handle,
 };
 use crate::mm::view;
 use crate::ob::object::ObRef;
@@ -283,10 +282,8 @@ pub(crate) fn listen_port<'s>(
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     loop {
         let mut msg = wait_for_inbox_message(rq, &port_obj, port_id, None, false)?;
-        if let Some(ht) = msg.handle {
-            release_handle_transfer(ht);
-        }
-        release_handle_transfers(core::mem::take(&mut msg.extra_handles));
+        drop(msg.handle.take());
+        drop(core::mem::take(&mut msg.extra_handles));
         if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
             let port_max_total = port_max_message_total(port_id);
             write_port_message(
