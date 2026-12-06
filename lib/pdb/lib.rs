@@ -30,11 +30,14 @@ const NIL_STREAM: u32 = u32::MAX;
 /// Type indices below this are built-in types, not records.
 const FIRST_RECORD: u32 = 0x1000;
 
+const LF_MODIFIER: u16 = 0x1001;
+const LF_POINTER: u16 = 0x1002;
 const LF_FIELDLIST: u16 = 0x1203;
 const LF_BITFIELD: u16 = 0x1205;
 const LF_BCLASS: u16 = 0x1400;
 const LF_INDEX: u16 = 0x1404;
 const LF_ENUMERATE: u16 = 0x1502;
+const LF_ARRAY: u16 = 0x1503;
 const LF_CLASS: u16 = 0x1504;
 const LF_ENUM: u16 = 0x1507;
 const LF_STRUCTURE: u16 = 0x1505;
@@ -46,6 +49,8 @@ const LF_NESTTYPE: u16 = 0x1510;
 const PROP_FORWARD: u16 = 0x80;
 /// A field list may continue in another record this many times.
 const MAX_CONTINUATIONS: usize = 64;
+/// Maximum indirection depth when resolving a member's byte size.
+const MAX_TYPE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdbError {
@@ -203,7 +208,7 @@ impl<'a> Pdb<'a> {
 }
 
 /// One data member of a structure or union.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Member {
     pub name: String,
     /// Byte offset from the start of the structure.
@@ -211,6 +216,15 @@ pub struct Member {
     /// `(first bit, bit count)` for a bit field, inside the storage unit
     /// at `offset`.
     pub bits: Option<(u8, u8)>,
+    /// CodeView type index of the member (resolved on demand by
+    /// [`Types::member_size`]).
+    type_index: u32,
+}
+
+impl PartialEq for Member {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.offset == other.offset && self.bits == other.bits
+    }
 }
 
 /// The layout of a structure or union. Members of anonymous unions and
@@ -380,7 +394,10 @@ impl Types {
         let full = bodies.next().ok_or(PdbError::NoSuchType)?;
         for partial in bodies {
             for m in &partial.members {
-                if full.member(&m.name).is_some_and(|f| f != m) {
+                if full
+                    .member(&m.name)
+                    .is_some_and(|f| f.offset != m.offset || f.bits != m.bits)
+                {
                     return Err(PdbError::Conflict);
                 }
             }
@@ -441,12 +458,14 @@ impl Types {
                 }
                 let used = match u16_at(b, 0)? {
                     LF_MEMBER => {
+                        let ty = u32_at(b, 4)?;
                         let (offset, n) = numeric(b.get(8..).ok_or(PdbError::Truncated)?)?;
                         let (text, m) = name(&b[8 + n..])?;
                         members.push(Member {
                             name: String::from(text),
                             offset,
-                            bits: self.bit_field(u32_at(b, 4)?)?,
+                            bits: self.bit_field(ty)?,
+                            type_index: ty,
                         });
                         8 + n + m
                     }
@@ -489,6 +508,78 @@ impl Types {
         }
         let b = body.get(4..6).ok_or(PdbError::Truncated)?;
         Ok(Some((b[1], b[0])))
+    }
+
+    /// Byte size of a structure member's type (or the underlying storage unit
+    /// for a bit field), resolving forward-declared aggregates by name.
+    pub fn member_size(&self, member: &Member) -> Result<Option<u64>, PdbError> {
+        self.type_size(member.type_index, MAX_TYPE_DEPTH)
+    }
+
+    /// Byte size of the CodeView type `index`, or `None` for unsized/unknown
+    /// primitive forms.
+    fn type_size(&self, index: u32, depth: usize) -> Result<Option<u64>, PdbError> {
+        if depth == 0 {
+            return Ok(None);
+        }
+        if index < self.first {
+            // Built-in CodeView simple type: bits 8..12 are the pointer mode.
+            let mode = (index >> 8) & 0xF;
+            return Ok(match mode {
+                0x6 => Some(8), // TM_NPTR64
+                0x4 => Some(4), // TM_NPTR32
+                0x0 => match index & 0xFF {
+                    0x10 | 0x20 | 0x30 | 0x68 | 0x69 | 0x70 => Some(1),
+                    0x11 | 0x21 | 0x31 | 0x71 | 0x72 | 0x73 | 0x7A => Some(2),
+                    0x12 | 0x22 | 0x32 | 0x40 | 0x74 | 0x75 | 0x7B => Some(4),
+                    0x13 | 0x23 | 0x33 | 0x41 | 0x76 | 0x77 => Some(8),
+                    0x14 | 0x24 | 0x78 | 0x79 => Some(16),
+                    _ => None,
+                },
+                _ => None,
+            });
+        }
+        let (kind, body) = self.record(index)?;
+        match kind {
+            LF_MODIFIER | LF_BITFIELD => self.type_size(u32_at(body, 0)?, depth - 1),
+            LF_ENUM => self.type_size(u32_at(body, 4)?, depth - 1),
+            LF_POINTER => {
+                let attrs = u32_at(body, 4)?;
+                let explicit = u64::from((attrs >> 13) & 0x3F);
+                if explicit != 0 {
+                    return Ok(Some(explicit));
+                }
+                Ok(match attrs & 0x1F {
+                    0x0C => Some(8), // CV_PTR_64
+                    0x0A => Some(4), // CV_PTR_NEAR32
+                    _ => None,
+                })
+            }
+            LF_ARRAY => {
+                let (size, _) = numeric(body.get(8..).ok_or(PdbError::Truncated)?)?;
+                Ok(Some(size))
+            }
+            LF_STRUCTURE | LF_CLASS | LF_UNION => {
+                let Some(agg) = Self::aggregate(kind, body)? else {
+                    return Ok(None);
+                };
+                if !agg.forward {
+                    return Ok(Some(agg.size));
+                }
+                let mut best: Option<u64> = None;
+                for i in 0..self.records.len() as u32 {
+                    let (k, b) = self.record(self.first + i)?;
+                    if let Some(def) = Self::aggregate(k, b)?
+                        && !def.forward
+                        && def.name == agg.name
+                    {
+                        best = Some(best.map_or(def.size, |prev| prev.max(def.size)));
+                    }
+                }
+                Ok(best)
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -663,6 +754,7 @@ mod tests {
             name: name.into(),
             offset,
             bits: None,
+            type_index: 0,
         }
     }
 
@@ -779,6 +871,15 @@ mod tests {
         assert_eq!(layout.member("AllBits"), Some(&m("AllBits", 4)));
         assert_eq!(layout.member("Far"), Some(&m("Far", 0x9000)));
         assert_eq!(layout.member("VeryFar"), Some(&m("VeryFar", 0x1_0000_0000)));
+        let types = Pdb::parse(&pdb_with(&records)).unwrap().types().unwrap();
+        assert_eq!(
+            types.member_size(layout.member("Low").unwrap()).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            types.member_size(layout.member("Far").unwrap()).unwrap(),
+            Some(8)
+        );
     }
 
     #[test]

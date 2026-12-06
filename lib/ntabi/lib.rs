@@ -27,6 +27,8 @@ pub mod em;
 pub use driver_fn::{DriverFn, DriverSig};
 pub mod etw;
 pub mod ex;
+pub mod field;
+pub use field::{Field, Prefix};
 pub mod fsrtl;
 pub mod hal;
 pub mod interrupt;
