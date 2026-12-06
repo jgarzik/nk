@@ -508,7 +508,7 @@ pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
 
 /// Body of a `SESSION_TYPE` kernel object (`\KernelObjects\Session<N>`).
 #[repr(C)]
-struct SessionObject {
+pub(super) struct SessionObject {
     session_id: u32,
 }
 

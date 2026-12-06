@@ -54,6 +54,7 @@ pub fn register_object_types() {
             delete: Some(device::deleted),
             parse: Some(file::parse_device),
             security: Some(device::security_procedure),
+            delete_at_dispatch: true,
             ..Default::default()
         });
         object::DRIVER_TYPE.register_procedures(TypeProcedures {
@@ -70,7 +71,9 @@ pub fn register_object_types() {
         });
         object::Kind::<completion::IoCompletion>::new().register(TypeProcedures {
             delete: Some(completion::deleted),
+            delete_at_dispatch: true,
             ..Default::default()
         });
     }
+    object::Kind::<wmi::WmiGuidBlock>::new().register_plain();
 }

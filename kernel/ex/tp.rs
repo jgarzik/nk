@@ -38,6 +38,7 @@ pub fn register_object_types() {
     unsafe {
         object::Kind::<WaitCompletionPacket>::new().register(TypeProcedures {
             delete: Some(wcp_deleted),
+            delete_at_dispatch: true,
             ..Default::default()
         });
         object::Kind::<UserTimer2>::new().register(TypeProcedures {

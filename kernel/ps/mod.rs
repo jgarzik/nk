@@ -36,6 +36,7 @@ pub fn register_object_types() {
     unsafe {
         object::PROCESS_TYPE.register_procedures(TypeProcedures {
             delete: Some(process::deleted),
+            nk_private: true,
             ..Default::default()
         });
         object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
@@ -97,6 +98,7 @@ pub fn register_object_types() {
             ..Default::default()
         });
     }
+    object::Kind::<session::SessionObject>::new().register_plain();
 }
 
 /// `KSTART_ROUTINE`.

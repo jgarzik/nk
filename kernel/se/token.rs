@@ -37,7 +37,10 @@ use nk_se::token::{
 pub fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent token creation.
     unsafe {
-        object::Kind::<TokenBody>::new().register(object::TypeProcedures::default());
+        object::Kind::<TokenBody>::new().register(object::TypeProcedures {
+            delete_at_dispatch: true,
+            ..Default::default()
+        });
     }
 }
 

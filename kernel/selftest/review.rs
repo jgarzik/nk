@@ -2110,20 +2110,19 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
 /// slot in `ob::object::TYPES` so `type_of` resolves them accurately instead of
 /// aliasing `RESERVE_OBJECT_TYPE`.
 fn ob_partition_type() -> Result<(), &'static str> {
-    use crate::ob::object::{self, PARTITION_TYPE, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE};
-    let part = object::create(&PARTITION_TYPE, 16).ok_or("create partition failed")?;
-    let Some(wmi) = object::create(&WMI_GUID_TYPE, 16) else {
-        // SAFETY: `part` is owned by this test.
-        unsafe { object::dereference(part) };
-        return Err("create wmi guid failed");
+    use crate::io::wmi::WmiGuidBlock;
+    use crate::ob::object::{
+        self, PARTITION_TYPE, PartitionBody, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE,
     };
-    // SAFETY: both `part` and `wmi` are live objects created above.
-    let (part_ty, wmi_ty) = unsafe { (object::type_of(part), object::type_of(wmi)) };
-    // SAFETY: release our references.
-    unsafe {
-        object::dereference(wmi);
-        object::dereference(part);
-    }
+    let part = object::create_typed(PartitionBody::zeroed()).ok_or("create partition failed")?;
+    let wmi = object::create_typed(WmiGuidBlock::new([0; 16])).ok_or("create wmi guid failed")?;
+    // SAFETY: both `part` and `wmi` are live objects owned by `ObRef`.
+    let (part_ty, wmi_ty) = unsafe {
+        (
+            object::type_of(part.as_ptr().cast()),
+            object::type_of(wmi.as_ptr().cast()),
+        )
+    };
     if !core::ptr::eq(part_ty, &raw const PARTITION_TYPE)
         || core::ptr::eq(part_ty, &raw const RESERVE_OBJECT_TYPE)
     {

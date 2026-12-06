@@ -154,6 +154,11 @@ fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback,
     }
 }
 
+/// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata during early boot.
+pub fn register_object_types() {
+    object::Kind::<Callback>::new().register_plain();
+}
+
 /// Make the callback objects Windows has from the start.
 pub fn init() -> Result<(), &'static str> {
     for (slot, name) in SYSTEM_OBJECTS.iter().zip(SYSTEM) {

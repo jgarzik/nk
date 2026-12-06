@@ -1066,6 +1066,8 @@ pub fn register_object_types() {
     unsafe {
         ob::object::THREAD_TYPE.register_procedures(ob::object::TypeProcedures {
             delete: Some(deleted),
+            nk_private: true,
+            delete_at_dispatch: true,
             ..Default::default()
         });
     }

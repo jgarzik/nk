@@ -2106,7 +2106,7 @@ pub(crate) fn open_partition(
     let kernel_h = object_attributes
         .capture_oa()?
         .is_some_and(|oa| oa.attributes() & 0x200 != 0);
-    let Some(part) = crate::ob::object::create_typed(crate::ob::object::PartitionBody([0; 16]))
+    let Some(part) = crate::ob::object::create_typed(crate::ob::object::PartitionBody::zeroed())
     else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
