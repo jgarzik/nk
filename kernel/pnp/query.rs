@@ -10,6 +10,7 @@
 //! reaches. An answer that is not the start of a pool block is not
 //! read at all.
 
+use super::node::Pdo;
 use crate::io::stack::{ioctl_synchronous, send_synchronous};
 use crate::mm::pool;
 use alloc::string::String;
@@ -27,18 +28,24 @@ const LONGEST: usize = 1 << 20;
 /// default of the reference Windows.
 const LOCALE: u32 = 0x409;
 
-/// Send a Plug and Play request to the stack of `device`.
+/// Send a Plug and Play request with caller-supplied raw `parameters` to the
+/// stack of `pdo`.
 ///
 /// # Safety
-/// `device` is a live device object; `parameters` names nothing that
-/// goes away during the call. `PASSIVE_LEVEL`.
-pub unsafe fn pnp(
-    device: *mut DEVICE_OBJECT,
-    minor: u8,
-    parameters: [u64; 4],
-) -> (NTSTATUS, usize) {
-    // SAFETY: per the contract.
-    unsafe { send_synchronous(device, IRP_MJ_PNP, minor, parameters, None) }
+/// `parameters` must name nothing that goes away during the call; caller is at
+/// `PASSIVE_LEVEL`.
+pub unsafe fn pnp(pdo: &Pdo, minor: u8, parameters: [u64; 4]) -> (NTSTATUS, usize) {
+    // SAFETY: `pdo` owns a live OB reference to its `DEVICE_OBJECT`; caller
+    // upholds `parameters` and `PASSIVE_LEVEL`.
+    unsafe { send_synchronous(pdo.as_ptr(), IRP_MJ_PNP, minor, parameters, None) }
+}
+
+/// Send a zero-parameter Plug and Play request (`minor`) to the stack of `pdo`.
+pub fn pnp_simple(pdo: &Pdo, minor: u8) -> (NTSTATUS, usize) {
+    crate::ke::irql::expect_passive("pnp::query::pnp_simple");
+    // SAFETY: `pdo` owns a live `DEVICE_OBJECT`, `parameters` carry no pointers,
+    // and IRQL is `PASSIVE_LEVEL`.
+    unsafe { pnp(pdo, minor, [0; 4]) }
 }
 
 /// A copy of the pool block at `address`, as long as the block is.
@@ -87,17 +94,15 @@ fn text_of(bytes: &[u8], multi: bool) -> Option<Vec<u16>> {
     None
 }
 
-/// What the stack of `device` answers `IRP_MN_QUERY_ID` for `kind`
+/// What the stack of `pdo` answers `IRP_MN_QUERY_ID` for `kind`
 /// with: one identifier, or for the hardware and the compatible
 /// identifiers a list of them. `Ok(empty)` if no driver answers.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn id(device: *mut DEVICE_OBJECT, kind: u32) -> Result<Vec<String>, NTSTATUS> {
-    // SAFETY: per the contract; a successful answer is a string from
-    // the pool, the manager's to free.
+pub fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
+    crate::ke::irql::expect_passive("pnp::query::id");
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT`, parameters are scalar, and a
+    // successful answer is a string from the pool, the manager's to free.
     unsafe {
-        let (status, information) = pnp(device, IRP_MN_QUERY_ID, query_id_parameters(kind));
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_ID, query_id_parameters(kind));
         if !nt_success(status) || information == 0 {
             return if status == STATUS_NOT_SUPPORTED || nt_success(status) {
                 Ok(Vec::new())
@@ -118,14 +123,12 @@ pub unsafe fn id(device: *mut DEVICE_OBJECT, kind: u32) -> Result<Vec<String>, N
 }
 
 /// What the stack answers `IRP_MN_QUERY_DEVICE_TEXT` with, if anything.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn text(device: *mut DEVICE_OBJECT, kind: u32) -> Option<String> {
+pub fn text(pdo: &Pdo, kind: u32) -> Option<String> {
+    crate::ke::irql::expect_passive("pnp::query::text");
     // SAFETY: as in `id`.
     unsafe {
         let parameters = query_device_text_parameters(kind, LOCALE);
-        let (status, information) = pnp(device, IRP_MN_QUERY_DEVICE_TEXT, parameters);
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters);
         if !nt_success(status) || information == 0 {
             return None;
         }
@@ -134,13 +137,11 @@ pub unsafe fn text(device: *mut DEVICE_OBJECT, kind: u32) -> Option<String> {
     }
 }
 
-/// The capabilities the stack of `device` states: its flags, `Address`
+/// The capabilities the stack of `pdo` states: its flags, `Address`
 /// and `UINumber`. The structure starts out as Windows sends it:
 /// version 1, address and number all ones.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn capabilities(device: *mut DEVICE_OBJECT) -> Result<(u32, u32, u32), NTSTATUS> {
+pub fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
+    crate::ke::irql::expect_passive("pnp::query::capabilities");
     // An all-zero structure is a valid value. It is the drivers' to
     // write: reached by pointer only.
     let block = pool::alloc_zeroed(size_of::<DEVICE_CAPABILITIES>(), super::TAG)
@@ -156,7 +157,7 @@ pub unsafe fn capabilities(device: *mut DEVICE_OBJECT) -> Result<(u32, u32, u32)
         (&raw mut (*block).Address).write(u32::MAX);
         (&raw mut (*block).UINumber).write(u32::MAX);
         let parameters = device_capabilities_parameters(block as u64);
-        let (status, _) = pnp(device, IRP_MN_QUERY_CAPABILITIES, parameters);
+        let (status, _) = pnp(pdo, IRP_MN_QUERY_CAPABILITIES, parameters);
         let answer = (
             (&raw const (*block).Flags).read(),
             (&raw const (*block).Address).read(),
@@ -174,13 +175,11 @@ pub unsafe fn capabilities(device: *mut DEVICE_OBJECT) -> Result<(u32, u32, u32)
 /// What the stack answers `IRP_MN_QUERY_BUS_INFORMATION` with: a
 /// `PNP_BUS_INFORMATION` (the bus type's GUID, the legacy bus type,
 /// the bus number).
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn bus_information(device: *mut DEVICE_OBJECT) -> Option<super::node::BusInformation> {
+pub fn bus_information(pdo: &Pdo) -> Option<super::node::BusInformation> {
+    crate::ke::irql::expect_passive("pnp::query::bus_information");
     // SAFETY: a successful answer is a structure from the pool.
     unsafe {
-        let (status, information) = pnp(device, IRP_MN_QUERY_BUS_INFORMATION, [0; 4]);
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_BUS_INFORMATION, [0; 4]);
         if !nt_success(status) || information == 0 {
             return None;
         }
@@ -210,13 +209,11 @@ pub unsafe fn resource_list_at(address: usize) -> Option<Vec<u8>> {
 /// What the stack answers `IRP_MN_QUERY_RESOURCE_REQUIREMENTS` with,
 /// as bytes; empty if it has no requirements, or answered with what
 /// is not a list.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn requirements(device: *mut DEVICE_OBJECT) -> Vec<u8> {
+pub fn requirements(pdo: &Pdo) -> Vec<u8> {
+    crate::ke::irql::expect_passive("pnp::query::requirements");
     // SAFETY: a successful answer is a list from the pool.
     unsafe {
-        let (status, information) = pnp(device, IRP_MN_QUERY_RESOURCE_REQUIREMENTS, [0; 4]);
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_RESOURCE_REQUIREMENTS, [0; 4]);
         if !nt_success(status) || information == 0 {
             return Vec::new();
         }
@@ -228,13 +225,11 @@ pub unsafe fn requirements(device: *mut DEVICE_OBJECT) -> Vec<u8> {
 
 /// What the stack answers `IRP_MN_QUERY_RESOURCES` with (the device's
 /// boot configuration), as bytes; empty if it has none.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn resources(device: *mut DEVICE_OBJECT) -> Vec<u8> {
+pub fn resources(pdo: &Pdo) -> Vec<u8> {
+    crate::ke::irql::expect_passive("pnp::query::resources");
     // SAFETY: a successful answer is a list from the pool.
     unsafe {
-        let (status, information) = pnp(device, IRP_MN_QUERY_RESOURCES, [0; 4]);
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_RESOURCES, [0; 4]);
         if !nt_success(status) || information == 0 {
             return Vec::new();
         }
@@ -251,10 +246,8 @@ pub unsafe fn resources(device: *mut DEVICE_OBJECT) -> Vec<u8> {
 /// starts out successful and holding the list; without one, as not
 /// supported and holding nothing. A driver that changes the list frees
 /// the one it was given and hands over its own.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn filtered(device: *mut DEVICE_OBJECT, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
+pub fn filtered(pdo: &Pdo, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
+    crate::ke::irql::expect_passive("pnp::query::filtered");
     let sent = if list.is_empty() {
         core::ptr::null_mut()
     } else {
@@ -267,12 +260,11 @@ pub unsafe fn filtered(device: *mut DEVICE_OBJECT, list: &[u8]) -> Result<Vec<u8
         sent
     };
     let start = (!sent.is_null()).then_some((STATUS_SUCCESS, sent as usize));
-    // SAFETY: per the contract. What comes back in `Information` is
-    // the list now in force, from the pool: the one sent, or a
-    // driver's that replaced it (which freed the one sent).
+    // SAFETY: `pdo` owns a live `DEVICE_OBJECT`; `sent` is a fresh pool block
+    // whose ownership transfers per `IRP_MN_FILTER_RESOURCE_REQUIREMENTS`.
     unsafe {
         let (status, information) = send_synchronous(
-            device,
+            pdo.as_ptr(),
             IRP_MJ_PNP,
             IRP_MN_FILTER_RESOURCE_REQUIREMENTS,
             filter_resource_requirements_parameters(sent as u64),
@@ -296,21 +288,16 @@ pub unsafe fn filtered(device: *mut DEVICE_OBJECT, list: &[u8]) -> Result<Vec<u8
     }
 }
 
-/// The devices the stack of `device` reports for `relation`, each
-/// referenced for the caller, as the driver that answered referenced
-/// them. `Ok(None)` if no driver answers.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn relations(
-    device: *mut DEVICE_OBJECT,
-    relation: u32,
-) -> Result<Option<Vec<usize>>, NTSTATUS> {
-    // SAFETY: a successful answer is a `DEVICE_RELATIONS` from the
-    // pool.
+/// The devices the stack of `pdo` reports for `relation`, each adopted into an
+/// owned [`Pdo`] reference from the driver's `DEVICE_RELATIONS` report.
+/// `Ok(None)` if no driver answers.
+pub fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NTSTATUS> {
+    crate::ke::irql::expect_passive("pnp::query::relations");
+    // SAFETY: a successful answer is a `DEVICE_RELATIONS` from the pool whose
+    // entries carry one OB reference per reported `DEVICE_OBJECT`.
     unsafe {
         let parameters = query_device_relations_parameters(relation);
-        let (status, information) = pnp(device, IRP_MN_QUERY_DEVICE_RELATIONS, parameters);
+        let (status, information) = pnp(pdo, IRP_MN_QUERY_DEVICE_RELATIONS, parameters);
         if status == STATUS_NOT_SUPPORTED {
             return Ok(None);
         }
@@ -331,12 +318,18 @@ pub unsafe fn relations(
         if count > objects.len() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        Ok(Some(
-            objects[..count]
-                .iter()
-                .map(|object| usize::from_le_bytes(*object))
-                .collect(),
-        ))
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        for object in &objects[..count] {
+            let ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
+                usize::from_le_bytes(*object),
+            );
+            if !ptr.is_null() {
+                out.push(Pdo::adopt(ptr));
+            }
+        }
+        Ok(Some(out))
     }
 }
 
@@ -347,12 +340,8 @@ pub const PNP_DEVICE_REMOVED: u32 = 0x8;
 
 /// What the stack answers `IRP_MN_QUERY_PNP_DEVICE_STATE` with: the
 /// `PNP_DEVICE_STATE` bits, zero if no driver answers.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn device_state(device: *mut DEVICE_OBJECT) -> u32 {
-    // SAFETY: per the contract.
-    let (status, information) = unsafe { pnp(device, IRP_MN_QUERY_PNP_DEVICE_STATE, [0; 4]) };
+pub fn device_state(pdo: &Pdo) -> u32 {
+    let (status, information) = pnp_simple(pdo, IRP_MN_QUERY_PNP_DEVICE_STATE);
     if nt_success(status) {
         information as u32
     } else {
@@ -363,10 +352,8 @@ pub unsafe fn device_state(device: *mut DEVICE_OBJECT) -> u32 {
 /// Read the 1-based PCI configuration `InterruptPin` (`0x3D`, 1 = INTA# .. 4 = INTD#)
 /// from a PCI PDO via `IRP_MN_READ_CONFIG`. Returns `None` if the device has no
 /// INTx pin or does not support config reads.
-///
-/// # Safety
-/// As [`pnp`].
-pub unsafe fn pci_interrupt_pin(dev: *mut DEVICE_OBJECT) -> Option<u8> {
+pub fn pci_interrupt_pin(pdo: &Pdo) -> Option<u8> {
+    crate::ke::irql::expect_passive("pnp::query::pci_interrupt_pin");
     let block = pool::alloc_zeroed(4, super::TAG);
     if block.is_null() {
         return None;
@@ -375,7 +362,7 @@ pub unsafe fn pci_interrupt_pin(dev: *mut DEVICE_OBJECT) -> Option<u8> {
     // request completes.
     unsafe {
         let params = read_write_config_parameters(PCI_WHICHSPACE_CONFIG, block as u64, 0x3D, 1);
-        let (status, info) = pnp(dev, IRP_MN_READ_CONFIG, params);
+        let (status, info) = pnp(pdo, IRP_MN_READ_CONFIG, params);
         let pin = block.read();
         let _ = pool::free(block);
         (nt_success(status) && info >= 1 && (1..=4).contains(&pin)).then_some(pin)
@@ -383,18 +370,17 @@ pub unsafe fn pci_interrupt_pin(dev: *mut DEVICE_OBJECT) -> Option<u8> {
 }
 
 /// Send an ACPI evaluation IOCTL (`IOCTL_ACPI_EVAL_METHOD` or
-/// `IOCTL_ACPI_EVAL_METHOD_EX`) to `dev` and return the `ACPI_EVAL_OUTPUT_BUFFER`
+/// `IOCTL_ACPI_EVAL_METHOD_EX`) to `pdo` and return the `ACPI_EVAL_OUTPUT_BUFFER`
 /// bytes on success, retrying once with the required length on
 /// `STATUS_BUFFER_OVERFLOW`.
-///
-/// # Safety
-/// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
-unsafe fn acpi_eval_ioctl(dev: *mut DEVICE_OBJECT, code: u32, input: &[u8]) -> Option<Vec<u8>> {
+fn acpi_eval_ioctl(pdo: &Pdo, code: u32, input: &[u8]) -> Option<Vec<u8>> {
+    crate::ke::irql::expect_passive("pnp::query::acpi_eval_ioctl");
     const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as NTSTATUS;
     let mut out_len = 512usize;
     for _ in 0..2 {
-        // SAFETY: `dev` is a live device object and caller is at PASSIVE_LEVEL.
-        let (status, info, mut output) = unsafe { ioctl_synchronous(dev, code, input, out_len) };
+        // SAFETY: `pdo` owns a live `DEVICE_OBJECT` and IRQL is `PASSIVE_LEVEL`.
+        let (status, info, mut output) =
+            unsafe { ioctl_synchronous(pdo.as_ptr(), code, input, out_len) };
         if nt_success(status) {
             let used = info.min(output.len());
             output.truncate(used);
@@ -413,25 +399,17 @@ unsafe fn acpi_eval_ioctl(dev: *mut DEVICE_OBJECT, code: u32, input: &[u8]) -> O
     None
 }
 
-/// Evaluate a zero-argument ACPI method (e.g. `*b"_PRT"`) on `dev` via
+/// Evaluate a zero-argument ACPI method (e.g. `*b"_PRT"`) on `pdo` via
 /// `IOCTL_ACPI_EVAL_METHOD`. Returns the raw `ACPI_EVAL_OUTPUT_BUFFER` bytes on
 /// success.
-///
-/// # Safety
-/// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
-pub unsafe fn acpi_eval_method(dev: *mut DEVICE_OBJECT, method: [u8; 4]) -> Option<Vec<u8>> {
+pub fn acpi_eval_method(pdo: &Pdo, method: [u8; 4]) -> Option<Vec<u8>> {
     let input = nk_pnp::prt::eval_input(method);
-    // SAFETY: per the contract.
-    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD, &input) }
+    acpi_eval_ioctl(pdo, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD, &input)
 }
 
 /// Evaluate a zero-argument ACPI method path (e.g. `"GSIH._CRS"`) relative to
-/// `dev` via `IOCTL_ACPI_EVAL_METHOD_EX`.
-///
-/// # Safety
-/// `dev` is a live device object; caller is at `PASSIVE_LEVEL`.
-pub unsafe fn acpi_eval_method_ex(dev: *mut DEVICE_OBJECT, method_path: &str) -> Option<Vec<u8>> {
+/// `pdo` via `IOCTL_ACPI_EVAL_METHOD_EX`.
+pub fn acpi_eval_method_ex(pdo: &Pdo, method_path: &str) -> Option<Vec<u8>> {
     let input = nk_pnp::prt::eval_input_ex(method_path)?;
-    // SAFETY: per the contract.
-    unsafe { acpi_eval_ioctl(dev, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &input) }
+    acpi_eval_ioctl(pdo, nk_pnp::prt::IOCTL_ACPI_EVAL_METHOD_EX, &input)
 }

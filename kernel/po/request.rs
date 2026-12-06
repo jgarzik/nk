@@ -13,7 +13,7 @@ use super::{POWER, dope};
 use crate::io::{device, irp};
 use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
-use crate::ob::object::{self, ObRef};
+use crate::ob::object::ObRef;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
@@ -30,9 +30,9 @@ struct Request {
     /// told.
     device: *mut DEVICE_OBJECT,
     /// The bottom and the top of the stack that device is in, each
-    /// held by a pointer reference until the request has completed.
-    base: *mut DEVICE_OBJECT,
-    top: *mut DEVICE_OBJECT,
+    /// held by an owned OB reference until the request has completed.
+    base: ObRef<DEVICE_OBJECT>,
+    top: ObRef<DEVICE_OBJECT>,
     minor: u8,
     state: u32,
     completion: usize,
@@ -82,14 +82,11 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
         };
         // Given up on the way out, unless the request is sent or made
         // to wait: its record holds them then.
-        let ends = (
-            ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast()),
-            ObRef::adopt(device::IoGetDeviceAttachmentBaseRef(device).cast()),
-        );
-        let (top, base) = (
-            ends.0.cast::<DEVICE_OBJECT>(),
-            ends.1.cast::<DEVICE_OBJECT>(),
-        );
+        let top_ref =
+            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device));
+        let base_ref =
+            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetDeviceAttachmentBaseRef(device));
+        let (top, base) = (top_ref.as_ptr(), base_ref.as_ptr());
         if (*(*base).DeviceObjectExtension).DeviceNode.is_null() {
             return STATUS_INVALID_DEVICE_REQUEST;
         }
@@ -105,8 +102,8 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
         record.write(Request {
             irp: request,
             device,
-            base,
-            top,
+            base: base_ref,
+            top: top_ref,
             minor,
             state,
             completion: completion.addr(),
@@ -160,11 +157,6 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
                 send
             }
         };
-        if send.is_some() {
-            // The record's now, given up when the request completes.
-            ends.0.into_raw();
-            ends.1.into_raw();
-        }
         match send {
             Some(true) => {
                 // Nothing is owed if the dispatch routine is unwound:
@@ -177,6 +169,7 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
                     irp_out.write(core::ptr::null_mut());
                 }
                 irp::free(request);
+                record.drop_in_place();
                 let _ = pool::free(record.cast());
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -204,7 +197,7 @@ unsafe extern "C" fn completed(
     // devices.
     unsafe {
         let record = context.cast::<Request>();
-        let (base, top) = ((*record).base, (*record).top);
+        let base = (*record).base.as_ptr();
         if (*record).completion != 0 {
             // Nothing is held. If the function is unwound the request
             // stays as it is, and the device's later requests wait
@@ -250,27 +243,29 @@ unsafe extern "C" fn completed(
             // As Windows: from the thread that completed the one
             // before. The next request's own references keep its
             // stack.
-            irp::call_driver((*next).top, (*next).irp, &Guard::Nothing);
+            irp::call_driver((*next).top.as_ptr(), (*next).irp, &Guard::Nothing);
         }
+        let owned = record.read();
         let _ = pool::free(record.cast());
         irp::free(request);
-        object::dereference(top.cast());
-        object::dereference(base.cast());
+        drop(owned);
     }
     STATUS_MORE_PROCESSING_REQUIRED
 }
 
-/// Run `f` on the power manager's record of `request`, if `request` is
+/// Run `f` on the power manager's record of `request_addr`, if it names
 /// a wait-wake the power manager made that has not completed. The
-/// pointer is only compared.
-fn with_wait_wake<R>(request: *mut IRP, f: impl FnOnce(&mut bool) -> R) -> Option<R> {
+/// address is only compared against live records under [`POWER`].
+fn with_wait_wake<R>(request_addr: usize, f: impl FnOnce(&mut bool) -> R) -> Option<R> {
     let power = POWER.lock();
     power
         .requests
         .iter()
         .map(|&live| live as *mut Request)
         // SAFETY: a record on the list is live while the lock is held.
-        .find(|&live| unsafe { (*live).irp == request && (*live).minor == IRP_MN_WAIT_WAKE })
+        .find(|&live| unsafe {
+            (*live).irp.addr() == request_addr && (*live).minor == IRP_MN_WAIT_WAKE
+        })
         // SAFETY: as above; the flag is read and written under the
         // lock.
         .map(|live| f(unsafe { &mut (*live).system_wake }))
@@ -282,7 +277,7 @@ fn with_wait_wake<R>(request: *mut IRP, f: impl FnOnce(&mut bool) -> R) -> Optio
 /// power manager did not make, which has no such mark (Windows reads
 /// the mark out of whatever such an IRP's topmost location holds).
 pub extern "C" fn PoSetSystemWake(request: *mut IRP) {
-    with_wait_wake(request, |mark| *mark = true);
+    with_wait_wake(request.addr(), |mark| *mark = true);
 }
 
 /// [`PoSetSystemWakeDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetsystemwakedevice):
@@ -294,7 +289,7 @@ pub extern "C" fn PoSetSystemWakeDevice(_device: *mut DEVICE_OBJECT) {}
 /// whether a wait-wake request has been marked as one that woke the
 /// system. `FALSE` for any other request.
 pub extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
-    u8::from(with_wait_wake(request, |mark| *mark).unwrap_or(false))
+    u8::from(with_wait_wake(request.addr(), |mark| *mark).unwrap_or(false))
 }
 
 /// [`PoSetPowerState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetpowerstate):

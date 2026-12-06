@@ -304,7 +304,10 @@ pub unsafe fn discard(volume: *mut DEVICE_OBJECT) {
 }
 
 /// The extension of RAW's volume device `volume`.
-fn vcb(volume: *mut DEVICE_OBJECT) -> *mut Vcb {
+///
+/// # Safety
+/// `volume` is a live RAW `DEVICE_OBJECT`.
+unsafe fn vcb(volume: *mut DEVICE_OBJECT) -> *mut Vcb {
     // SAFETY: RAW's devices have a `Vcb` as their extension.
     unsafe { (*volume).DeviceExtension.cast() }
 }

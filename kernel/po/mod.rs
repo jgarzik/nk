@@ -69,12 +69,11 @@ struct Power {
     coalescing: Vec<setting::Coalescing>,
     /// How many coalescing registrations have been made.
     coalescing_made: usize,
-    /// The address of every device registered with the runtime power
-    /// framework (`fx::Fx`).
-    fx: Vec<usize>,
+    /// Every device registered with the runtime power framework (`fx::Fx`).
+    fx: Vec<fx::FxPtr>,
     /// Those whose drivers are owed callbacks from a worker, oldest
     /// first, and whether a worker is making them or queued to.
-    fx_work: Vec<usize>,
+    fx_work: Vec<fx::FxPtr>,
     fx_working: bool,
     /// Why sleep states cannot be entered, as logged.
     sleep_disabled: Reasons,

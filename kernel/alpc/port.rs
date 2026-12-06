@@ -7,9 +7,8 @@ use super::msg::{capture_port_message, capture_port_message_for_write, write_por
 use super::{
     AlpcPort, AlpcSection, KernelMessage, KernelReplyOutcome, MAX_PORT_SECTIONS, PORT_ALL_ACCESS,
     PORT_CONNECT, ReadyWake, STATE, WaiterEvent, alloc_port_object, alpc_err,
-    capture_current_sender, current_ids, port_max_message_total, ref_port, release_handle_transfer,
-    release_handle_transfers, remove_delivered_sender, remove_delivered_sender_if_owned,
-    reserve_port_handle, rollback_port,
+    capture_current_sender, current_ids, port_max_message_total, ref_port, remove_delivered_sender,
+    remove_delivered_sender_if_owned, reserve_port_handle, rollback_port,
 };
 use crate::io::completion;
 use crate::ob::object::ObRef;
@@ -33,8 +32,10 @@ use nk_ntabi::status::*;
 fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
     let should_signal = {
         let mut st = STATE.lock();
-        st.set_port_body(port_id, obj.as_ptr());
-        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id)
+        let (state, witness) = st.split_mut();
+        let weak = crate::ob::object::Weak::new(obj, witness);
+        state.set_port_body(port_id, weak);
+        state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
     if should_signal {
         obj.signal_ready();
@@ -550,17 +551,8 @@ fn connect_port_common<'s>(
         let (conn_obj, _) =
             ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
         let conn_id = conn_obj.id;
-        let CapturedSendAttrs {
-            view,
-            handle,
-            extra_handles,
-            msg_ctx,
-            ..
-        } = capture_send_attrs(rq, conn_id, out_message_attributes)?;
-        if let Some(ht) = handle {
-            release_handle_transfer(ht);
-        }
-        release_handle_transfers(extra_handles);
+        let CapturedSendAttrs { view, msg_ctx, .. } =
+            capture_send_attrs(rq, conn_id, out_message_attributes)?;
         (view, msg_ctx)
     };
 
@@ -612,7 +604,7 @@ fn connect_port_common<'s>(
     let (pid, tid) = current_ids();
     match connected.outcome {
         Some(KernelReplyOutcome::Accepted { payload, view, .. }) => {
-            let reply_msg = KernelMessage {
+            let mut reply_msg = KernelMessage {
                 id: connected.msg_id,
                 msg_type: LPC_CONNECTION_REPLY,
                 data_info_offset: 0,
@@ -635,7 +627,12 @@ fn connect_port_common<'s>(
                 let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
                 write_port_message(conn_out, buffer_length, fallback_cap, &reply_msg)?;
             }
-            write_recv_attrs(rq, connected.client_id, in_message_attributes, &reply_msg)?;
+            write_recv_attrs(
+                rq,
+                connected.client_id,
+                in_message_attributes,
+                &mut reply_msg,
+            )?;
             let pending =
                 reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
             pending.publish_to(port_handle)?;
@@ -837,15 +834,8 @@ pub(crate) fn alpc_accept_connect_port<'s>(
         None => 0,
     };
     let CapturedSendAttrs {
-        view: reply_view,
-        handle: reply_handle,
-        extra_handles: reply_extra_handles,
-        ..
+        view: reply_view, ..
     } = capture_send_attrs(rq, conn_id, connection_message_attributes)?;
-    if let Some(ht) = reply_handle {
-        release_handle_transfer(ht);
-    }
-    release_handle_transfers(reply_extra_handles);
 
     let accept_res = {
         let mut st = STATE.lock();
@@ -915,8 +905,8 @@ pub(crate) fn alpc_set_information(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let info = port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()?;
-            let (new_iocp_pair, mut new_iocp_ref) = if info.CompletionPort.is_null() {
-                (None, None)
+            let mut new_iocp = if info.CompletionPort.is_null() {
+                None
             } else {
                 // Associating an IOCP posts completions into it.
                 let iocp_ref = handle::lookup::<
@@ -926,38 +916,28 @@ pub(crate) fn alpc_set_information(
                     nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
                 )?
                 .into_inner();
-                let addr = iocp_ref.as_ptr().expose_provenance();
-                let sr = iocp_ref.into_untyped();
-                (Some((addr, info.CompletionKey.addr())), Some(sr))
+                Some((iocp_ref, info.CompletionKey.addr()))
             };
 
-            let (assoc_res, old_ref, post_iocp) = {
+            let (assoc_res, old_iocp, post_iocp) = {
                 let mut st = STATE.lock();
-                if let Err(e) = st.engine.associate_iocp(port_id, new_iocp_pair) {
-                    (Err(alpc_err(e)), None, None)
-                } else {
-                    let old = st.engine.port_meta_mut(port_id).and_then(|meta| {
-                        core::mem::replace(&mut meta.iocp_ref, new_iocp_ref.take())
-                    });
-                    // Take an independent `ObRef` while `STATE` holds the association so
-                    // a concurrent rebind cannot free the IOCP before `completion::post`.
-                    let pending_msgs = st.engine.inbox_len(port_id);
-                    let post = if let Some((iocp_ptr, key)) = new_iocp_pair
-                        && pending_msgs > 0
-                    {
-                        let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(
-                            iocp_ptr,
-                        );
-                        // SAFETY: `PortMeta::iocp_ref` holds a live reference while under `STATE`.
-                        Some((unsafe { ObRef::new_typed(ptr) }, key, pending_msgs))
-                    } else {
-                        None
-                    };
-                    (Ok(()), old, post)
+                match st.engine.associate_iocp(port_id, &mut new_iocp) {
+                    Err(e) => (Err(alpc_err(e)), None, None),
+                    Ok(old) => {
+                        let pending_msgs = st.engine.inbox_len(port_id);
+                        let post = if pending_msgs > 0 {
+                            st.engine
+                                .port_iocp(port_id)
+                                .map(|(r, key)| (r.clone_ref(), *key, pending_msgs))
+                        } else {
+                            None
+                        };
+                        (Ok(()), old, post)
+                    }
                 }
             };
-            drop(new_iocp_ref);
-            drop(old_ref);
+            drop(new_iocp);
+            drop(old_iocp);
             assoc_res?;
             if let Some((iocp_held, key, count)) = post_iocp {
                 for _ in 0..count {
@@ -975,8 +955,8 @@ pub(crate) fn alpc_set_information(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let info = port_information.read::<ALPC_REGISTER_CALLBACK>()?;
-            let (new_cb_pair, mut new_cb_ref) = if info.CallbackObject.is_null() {
-                (None, None)
+            let mut new_cb = if info.CallbackObject.is_null() {
+                None
             } else {
                 let cb_body = info.CallbackObject.cast::<u8>();
                 // SAFETY: kernel caller passes a `PCALLBACK_OBJECT` from `ExCreateCallback`.
@@ -986,36 +966,30 @@ pub(crate) fn alpc_set_information(
                 if !is_cb {
                     return Err(STATUS_OBJECT_TYPE_MISMATCH);
                 }
-                // SAFETY: verified live `CALLBACK_TYPE` object; take a reference.
-                let sr = unsafe { ObRef::new(cb_body) };
-                let addr = cb_body.expose_provenance();
-                (Some((addr, info.CallbackContext.addr())), Some(sr))
+                // SAFETY: verified live `CALLBACK_TYPE` object; take a typed reference.
+                let cb_ref =
+                    unsafe { ObRef::<crate::ex::callback::Callback>::new_typed(cb_body.cast()) };
+                Some((cb_ref, info.CallbackContext.addr()))
             };
 
-            let (assoc_res, old_ref, post_cb) = {
+            let (assoc_res, old_cb, post_cb) = {
                 let mut st = STATE.lock();
-                if let Err(e) = st.engine.associate_callback(port_id, new_cb_pair) {
-                    (Err(alpc_err(e)), None, None)
-                } else {
-                    let old = st.engine.port_meta_mut(port_id).and_then(|meta| {
-                        core::mem::replace(&mut meta.callback_ref, new_cb_ref.take())
-                    });
-                    let post = if let Some((cb_ptr, ctx)) = new_cb_pair
-                        && st.engine.has_messages(port_id)
-                    {
-                        let ptr = core::ptr::with_exposed_provenance_mut::<
-                            crate::ex::callback::Callback,
-                        >(cb_ptr);
-                        // SAFETY: `PortMeta::callback_ref` holds a live reference under `STATE`.
-                        Some((unsafe { ObRef::new_typed(ptr) }, ctx))
-                    } else {
-                        None
-                    };
-                    (Ok(()), old, post)
+                match st.engine.associate_callback(port_id, &mut new_cb) {
+                    Err(e) => (Err(alpc_err(e)), None, None),
+                    Ok(old) => {
+                        let post = if st.engine.has_messages(port_id) {
+                            st.engine
+                                .port_callback(port_id)
+                                .map(|(r, ctx)| (r.clone_ref(), *ctx))
+                        } else {
+                            None
+                        };
+                        (Ok(()), old, post)
+                    }
                 }
             };
-            drop(new_cb_ref);
-            drop(old_ref);
+            drop(new_cb);
+            drop(old_cb);
             assoc_res?;
             if let Some((cb_held, ctx)) = post_cb {
                 // SAFETY: `cb_held` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.

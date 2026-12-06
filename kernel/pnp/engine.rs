@@ -19,19 +19,19 @@
 //! `PipCallDriverAddDevice`, `PnpStartDevice` and what follows it in
 //! the pinned kernel): `doc/design/pnp.md`.
 
-use super::node::{self, Node, State};
+use super::node::{self, Node, Pdo, State};
 use super::{query, registry};
 use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock, wait};
-use crate::ob::object;
 #[cfg(feature = "selftest")]
 use crate::ob::object::ObRef;
+use crate::ob::object::Opaque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::KEVENT;
@@ -92,22 +92,22 @@ impl ClaimsCell {
     }
 }
 
+/// Zero-sized, `!Send` witness proving the current thread holds
+/// `ENGINE.mutex` at `PASSIVE_LEVEL` via [`serialised`].
+struct EngineHeld(PhantomData<*mut ()>);
+
 /// The engine's mutex, the event its thread waits for, and what only
 /// the mutex's holder touches: which resources every device holds.
 struct Engine {
     mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
-    wake: UnsafeCell<MaybeUninit<KEVENT>>,
+    wake: Opaque<KEVENT>,
     claims: ClaimsCell,
 }
 
-// SAFETY: the mutex and event are reached through kernel dispatcher routines;
-// `claims` is synchronized by `ClaimsCell`.
-unsafe impl Sync for Engine {}
-
 static ENGINE: Engine = Engine {
     mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
-    wake: UnsafeCell::new(MaybeUninit::uninit()),
+    wake: Opaque::zeroed(),
     claims: ClaimsCell::new(),
 };
 
@@ -133,15 +133,15 @@ pub fn device_unreferenced() {
 enum Action {
     /// Ask this device, which the entry holds a reference to, for its
     /// children again.
-    Enumerate(usize),
+    Enumerate(Pdo),
     /// Ask this device, which the entry holds a reference to, for its
     /// state again.
-    Requery(usize),
+    Requery(Pdo),
     /// Eject (`eject = true`) or remove-for-reset (`eject = false`) `pdo` on
     /// the dedicated PnP engine thread under `ENGINE.mutex` (never from
     /// `DELAYED_WORK_QUEUE`, which would deadlock with `ENGINE.mutex`).
     Eject {
-        pdo: usize,
+        pdo: Pdo,
         eject: bool,
         callback: usize,
         context: usize,
@@ -181,7 +181,7 @@ pub fn init() -> Result<(), &'static str> {
     // here before any use: a synchronisation event, not signalled.
     unsafe {
         ENGINE.mutex.init();
-        wait::KeInitializeEvent(ENGINE.wake.get().cast(), 1, 0);
+        wait::KeInitializeEvent(ENGINE.wake.as_ptr(), 1, 0);
     }
     serialised(seed_system_claims);
     crate::ke::thread::create(thread, 0, PRIORITY, crate::ke::thread::ANYWHERE).map(|_| ())
@@ -190,7 +190,7 @@ pub fn init() -> Result<(), &'static str> {
 /// Seed `ENGINE.claims` with UEFI RAM (hard-claimed) and platform firmware/ECAM/
 /// interrupt-controller MMIO (kept reservations) so PnP BAR relocation never
 /// overlaps host memory or fixed platform hardware.
-fn seed_system_claims() {
+fn seed_system_claims(eng: &EngineHeld) {
     let reserved = crate::hal::platform::reserved_physical_ranges();
     let to_ranges = |src: Vec<(u64, u64)>| -> Vec<assign::Range> {
         src.into_iter()
@@ -207,7 +207,7 @@ fn seed_system_claims() {
     };
     let ram_ranges = to_ranges(reserved.ram);
     let mmio_ranges = to_ranges(reserved.mmio);
-    with_claims(|claims| {
+    with_claims(eng, |claims| {
         if !ram_ranges.is_empty() {
             let _ = claims.claim(SYSTEM_CLAIMS_HOLDER, &ram_ranges);
         }
@@ -222,21 +222,22 @@ fn seed_system_claims() {
 fn thread(_: usize) {
     loop {
         // SAFETY: the engine's event, initialised by `init`.
-        unsafe { wait::wait(Some(ENGINE.wake.get().cast()), None) };
+        unsafe { wait::wait(Some(ENGINE.wake.as_ptr().cast()), None) };
         settle();
     }
 }
 
 /// Run `f` as the one piece of Plug and Play work in progress. The
 /// mutex may be taken again by the thread that holds it.
-fn serialised<R>(f: impl FnOnce() -> R) -> R {
+fn serialised<R>(f: impl FnOnce(&EngineHeld) -> R) -> R {
     crate::ke::irql::expect_passive("Plug and Play work");
-    seh::drop_on_unwind(ENGINE.mutex.lock(), |_| f())
+    let held = EngineHeld(PhantomData);
+    seh::drop_on_unwind(ENGINE.mutex.lock(), |_| f(&held))
 }
 
 /// Run `f` on the table of claims under `ENGINE.claims` exclusion guard so
 /// concurrent or recursive callers can never alias `&mut Claims`.
-fn with_claims<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
+fn with_claims<R>(_eng: &EngineHeld, f: impl FnOnce(&mut Claims) -> R) -> R {
     ENGINE.claims.with(f)
 }
 
@@ -244,15 +245,20 @@ fn with_claims<R>(f: impl FnOnce(&mut Claims) -> R) -> R {
 /// is no memory: the action is then not done. Callable at
 /// `DISPATCH_LEVEL`.
 fn request(action: Action) -> bool {
-    {
+    let queued = {
         let mut requests = REQUESTS.lock();
         if requests.actions.try_reserve(1).is_err() {
-            return false;
+            Err(action)
+        } else {
+            requests.actions.push(action);
+            Ok(())
         }
-        requests.actions.push(action);
+    };
+    if queued.is_err() {
+        return false;
     }
     // SAFETY: the engine's event, initialised by `init`.
-    unsafe { wait::KeSetEvent(ENGINE.wake.get().cast(), 0, 0) };
+    unsafe { wait::KeSetEvent(ENGINE.wake.as_ptr(), 0, 0) };
     true
 }
 
@@ -262,8 +268,9 @@ fn request(action: Action) -> bool {
 /// # Safety
 /// `pdo` is a live device object.
 pub unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
-    unsafe { later(pdo, Action::Enumerate(pdo as usize)) }
+    // SAFETY: per the contract; `Pdo` holds the queued action's reference.
+    let held = unsafe { Pdo::reference(pdo) };
+    let _ = request(Action::Enumerate(held));
 }
 
 /// Have the device `pdo` asked for its state again, by the engine's
@@ -272,8 +279,9 @@ pub unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `pdo` is a live device object.
 pub unsafe fn requery_later(pdo: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
-    unsafe { later(pdo, Action::Requery(pdo as usize)) }
+    // SAFETY: per the contract; `Pdo` holds the queued action's reference.
+    let held = unsafe { Pdo::reference(pdo) };
+    let _ = request(Action::Requery(held));
 }
 
 /// Queue an asynchronous eject (`eject = true`) or reset-removal
@@ -288,17 +296,14 @@ pub unsafe fn eject_later(
     context: usize,
 ) -> NTSTATUS {
     // SAFETY: per the contract; the reference is owned by the queued action.
-    unsafe {
-        object::reference(pdo.cast());
-        if !request(Action::Eject {
-            pdo: pdo.expose_provenance(),
-            eject,
-            callback,
-            context,
-        }) {
-            object::dereference(pdo.cast());
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    let held = unsafe { Pdo::reference(pdo) };
+    if !request(Action::Eject {
+        pdo: held,
+        eject,
+        callback,
+        context,
+    }) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     STATUS_SUCCESS
 }
@@ -309,36 +314,22 @@ pub fn look_later() {
     request(Action::Look);
 }
 
-/// Queue `action`, which names `pdo`.
-///
-/// # Safety
-/// `pdo` is a live device object.
-unsafe fn later(pdo: *mut DEVICE_OBJECT, action: Action) {
-    // SAFETY: per the contract; the reference is the queued action's,
-    // given back when it has been carried out or could not be queued.
-    unsafe {
-        object::reference(pdo.cast());
-        if !request(action) {
-            object::dereference(pdo.cast());
-        }
-    }
-}
-
 /// Ask the started device `pdo` for its state: one its drivers now
 /// call failed, disabled or removed is taken down as after a start.
-fn requery(pdo: usize) {
-    // SAFETY: the tree's device; the engine's mutex is held, at
-    // `PASSIVE_LEVEL`.
-    let state = unsafe { query::device_state(pdo as *mut DEVICE_OBJECT) };
+fn requery(eng: &EngineHeld, pdo: &Pdo) {
+    let state = query::device_state(pdo);
     if state & (query::PNP_DEVICE_FAILED | query::PNP_DEVICE_DISABLED | query::PNP_DEVICE_REMOVED)
         != 0
     {
-        if let Some(found) = node::get(pdo) {
+        if let Some(found) = node::get(pdo.addr()) {
             for child in found.children {
-                remove(child, false);
+                if let Some(child_pdo) = node::find_pdo(child) {
+                    remove(eng, &child_pdo, false);
+                }
             }
         }
         give_up(
+            eng,
             pdo,
             node::CM_PROB_FAILED_POST_START,
             format_args!("its drivers report it unusable (device state {state:#x})"),
@@ -357,7 +348,7 @@ pub fn boot_drivers_loaded() {
 /// `\SystemRoot` and the `DRIVERS` hive were mounted (`problem 28`/`39`) back
 /// to `State::Identified`, then mark boot drivers loaded and settle PnP.
 pub fn retry_deferred_after_sysroot() {
-    serialised(|| {
+    serialised(|_eng| {
         for pdo in node::all() {
             node::with(pdo, |n| {
                 if n.state == State::Failed
@@ -379,7 +370,7 @@ pub fn retry_deferred_after_sysroot() {
 /// Collect all currently started nodes in the subtree rooted at `pdo` in
 /// post-order (children before parents) so query-remove and remove run
 /// strictly bottom-up.
-fn collect_started_subtree(pdo: usize, out: &mut Vec<usize>) {
+fn collect_started_subtree(pdo: usize, out: &mut Vec<Pdo>) {
     let Some(found) = node::get(pdo) else {
         return;
     };
@@ -387,7 +378,7 @@ fn collect_started_subtree(pdo: usize, out: &mut Vec<usize>) {
         collect_started_subtree(*child, out);
     }
     if found.state == State::Started {
-        out.push(pdo);
+        out.push(found.pdo_ref().clone());
     }
 }
 
@@ -398,72 +389,59 @@ fn collect_started_subtree(pdo: usize, out: &mut Vec<usize>) {
 /// order with `IRP_MN_CANCEL_REMOVE_DEVICE` if any node vetoes.
 /// Phase 2 commits `IRP_MN_REMOVE_DEVICE` and teardown bottom-up once the
 /// entire subtree has agreed.
-///
-/// # Safety
-/// Caller holds the PnP engine serialization mutex at `PASSIVE_LEVEL`.
-unsafe fn query_remove_subtree_locked(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
+fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTSTATUS, u32)> {
     if node::get(pdo).is_none() {
         return Err((STATUS_NO_SUCH_DEVICE, 0));
     }
-    let mut targets: Vec<usize> = Vec::new();
+    let mut targets: Vec<Pdo> = Vec::new();
     collect_started_subtree(pdo, &mut targets);
 
     // Phase 1: query every started node bottom-up; roll back all queried nodes
     // on any open-reference or driver veto before removing anything.
-    let mut queried: Vec<usize> = Vec::new();
-    for &target in &targets {
-        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(target);
-        // SAFETY: `device` is a live PDO in `node::TREE`; the engine mutex is
-        // held at `PASSIVE_LEVEL`.
-        let veto = unsafe {
-            if device::stack_has_references(device) {
-                // `PNP_VetoOutstandingOpen = 6`.
-                Some((STATUS_UNSUCCESSFUL, 6))
-            } else {
-                let (qst, _) = query::pnp(device, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]);
-                (!nt_success(qst)).then(|| {
-                    query::pnp(device, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
-                    // `PNP_VetoDriver = 3`.
-                    (STATUS_UNSUCCESSFUL, 3)
-                })
-            }
+    let mut queried: Vec<Pdo> = Vec::new();
+    for target in &targets {
+        // SAFETY: `target` owns a live OB reference to the PDO; `eng` proves
+        // `ENGINE.mutex` is held at `PASSIVE_LEVEL`.
+        let has_refs = unsafe { device::stack_has_references(target.as_ptr()) };
+        let veto = if has_refs {
+            // `PNP_VetoOutstandingOpen = 6`.
+            Some((STATUS_UNSUCCESSFUL, 6))
+        } else {
+            let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_REMOVE_DEVICE);
+            (!nt_success(qst)).then(|| {
+                query::pnp_simple(target, IRP_MN_CANCEL_REMOVE_DEVICE);
+                // `PNP_VetoDriver = 3`.
+                (STATUS_UNSUCCESSFUL, 3)
+            })
         };
         if let Some(err) = veto {
-            for &prev in queried.iter().rev() {
-                let prev_dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(prev);
-                // SAFETY: `prev_dev` succeeded `IRP_MN_QUERY_REMOVE_DEVICE` above.
-                unsafe {
-                    query::pnp(prev_dev, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
-                }
+            for prev in queried.iter().rev() {
+                query::pnp_simple(prev, IRP_MN_CANCEL_REMOVE_DEVICE);
             }
             return Err(err);
         }
-        queried.push(target);
+        queried.push(target.clone());
     }
 
     // Phase 2: every started node in the subtree agreed — commit removal
     // bottom-up.
-    for &target in &targets {
-        let Some(found) = node::get(target) else {
+    for target in &targets {
+        let Some(found) = node::get(target.addr()) else {
             continue;
         };
-        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(target);
-        // SAFETY: `device` is a live PDO in the tree; the engine mutex is held
-        // at `PASSIVE_LEVEL`.
-        unsafe {
-            super::interface::device_stopped(target, false);
-            super::depend::forget(target);
-            if !found.reported {
-                query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]);
-            }
-            crate::po::fx::abandon_device(device);
-            take_back(target);
+        super::interface::device_stopped(target, false);
+        super::depend::forget(target.addr());
+        if !found.reported {
+            query::pnp_simple(target, IRP_MN_REMOVE_DEVICE);
         }
+        // SAFETY: `target` owns a live OB reference to the PDO.
+        unsafe { crate::po::fx::abandon_device(target.as_ptr()) };
+        take_back(eng, target);
         for svc in &found.drivers {
             registry::service_stopped_serving(svc, &found.instance);
         }
         registry::clear_allocation(&found.instance);
-        node::with(target, |n| {
+        node::with(target.addr(), |n| {
             n.state = State::Failed;
             n.problem = node::CM_PROB_WILL_BE_REMOVED;
             n.enumerated = false;
@@ -483,16 +461,13 @@ unsafe fn query_remove_subtree_locked(pdo: usize) -> Result<(), (NTSTATUS, u32)>
 /// `CM_Query_And_Remove_SubTree`), leaving the PDO registered with
 /// `CM_PROB_WILL_BE_REMOVED` so a subsequent restart can re-stack and start it.
 pub fn query_remove_device(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
-    serialised(|| {
-        // SAFETY: `serialised` holds the PnP engine mutex at `PASSIVE_LEVEL`.
-        unsafe { query_remove_subtree_locked(pdo) }
-    })
+    serialised(|eng| query_remove_subtree_locked(eng, pdo))
 }
 
 /// Re-evaluate and start (or re-enumerate if already started) a device node
 /// after user-mode installation updates its `Enum` key (`PiCMDeviceAction`).
 pub fn restart_device(pdo: usize) {
-    let was_started = serialised(|| {
+    let was_started = serialised(|eng| {
         let state = node::with(pdo, |n| {
             if n.state == State::Started {
                 true
@@ -507,9 +482,9 @@ pub fn restart_device(pdo: usize) {
             }
         });
         if state == Some(true) {
-            // Re-enumerate directly under `serialised` while `pdo` is still
-            // pinned in `node::TREE` (no uncounted `Action::Enumerate` push).
-            enumerate(pdo);
+            if let Some(held) = node::find_pdo(pdo) {
+                enumerate(eng, &held);
+            }
         } else if state == Some(false) {
             REQUESTS.lock().failed.clear();
         }
@@ -541,7 +516,7 @@ fn has_failed(name: &str) -> bool {
 /// nothing moves.
 pub fn settle() {
     loop {
-        let pending_callback = serialised(|| {
+        let pending_callback = serialised(|eng| {
             loop {
                 let next = {
                     let mut requests = REQUESTS.lock();
@@ -554,18 +529,16 @@ pub fn settle() {
                 };
                 match next {
                     Some(Action::Enumerate(pdo)) => {
-                        if node::with(pdo, |node| node.state == State::Started) == Some(true) {
-                            enumerate(pdo);
+                        if node::with(pdo.addr(), |node| node.state == State::Started) == Some(true)
+                        {
+                            enumerate(eng, &pdo);
                         }
-                        // SAFETY: the action's reference.
-                        unsafe { object::dereference(pdo as *mut u8) };
                     }
                     Some(Action::Requery(pdo)) => {
-                        if node::with(pdo, |node| node.state == State::Started) == Some(true) {
-                            requery(pdo);
+                        if node::with(pdo.addr(), |node| node.state == State::Started) == Some(true)
+                        {
+                            requery(eng, &pdo);
                         }
-                        // SAFETY: the action's reference.
-                        unsafe { object::dereference(pdo as *mut u8) };
                     }
                     Some(Action::Eject {
                         pdo,
@@ -576,23 +549,14 @@ pub fn settle() {
                         use nk_ntabi::pnp::{
                             IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
                         };
-                        let pdo_ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
                         let eject_status = if eject {
-                            // SAFETY: `pdo_ptr` is pinned by the action's reference,
-                            // executing on the PnP engine thread under `ENGINE.mutex`.
-                            let (qr_st, _) =
-                                unsafe { query::pnp(pdo_ptr, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
+                            let (qr_st, _) = query::pnp_simple(&pdo, IRP_MN_QUERY_REMOVE_DEVICE);
                             if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
-                                // SAFETY: `pdo_ptr` is still live.
-                                let _ = unsafe {
-                                    query::pnp(pdo_ptr, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4])
-                                };
+                                let _ = query::pnp_simple(&pdo, IRP_MN_CANCEL_REMOVE_DEVICE);
                                 qr_st
                             } else {
-                                remove(pdo, false);
-                                // SAFETY: `pdo_ptr` stays alive until `object::dereference` below.
-                                let (ej_st, _) =
-                                    unsafe { query::pnp(pdo_ptr, IRP_MN_EJECT, [0; 4]) };
+                                remove(eng, &pdo, false);
+                                let (ej_st, _) = query::pnp_simple(&pdo, IRP_MN_EJECT);
                                 if ej_st == STATUS_NOT_SUPPORTED {
                                     STATUS_SUCCESS
                                 } else {
@@ -600,24 +564,22 @@ pub fn settle() {
                                 }
                             }
                         } else {
-                            remove(pdo, true);
+                            remove(eng, &pdo, true);
                             STATUS_SUCCESS
                         };
                         if callback != 0 {
                             // Invoke the driver's eject callback outside `ENGINE.mutex`
-                            // with `Guard::Nothing` (and `pdo_ptr` covered by
+                            // with `Guard::Nothing` (and `pdo` covered by
                             // `drop_on_unwind`), so an exception can unwind cleanly
-                            // without leaking `ENGINE.mutex` or `pdo_ptr`.
-                            return Some((pdo_ptr, callback, eject_status, context));
+                            // without leaking `ENGINE.mutex` or `pdo`.
+                            return Some((pdo, callback, eject_status, context));
                         }
-                        // SAFETY: balances `object::reference` in `eject_later`.
-                        unsafe { object::dereference(pdo_ptr.cast()) };
                     }
                     Some(Action::Look) => {}
                     None => {
                         let mut moved = false;
-                        for pdo in node::all() {
-                            moved |= advance(pdo);
+                        for pdo in node::all_pdos() {
+                            moved |= advance(eng, &pdo);
                         }
                         if !moved {
                             return None;
@@ -626,14 +588,12 @@ pub fn settle() {
                 }
             }
         });
-        let Some((pdo_ptr, callback, eject_status, context)) = pending_callback else {
+        let Some((pdo, callback, eject_status, context)) = pending_callback else {
             break;
         };
-        // SAFETY: balances `object::reference` in `eject_later`.
-        let held = unsafe { object::ObRef::<DEVICE_OBJECT>::adopt_typed(pdo_ptr) };
-        crate::ke::seh::drop_on_unwind(held, |_| {
+        crate::ke::seh::drop_on_unwind(pdo, |_| {
             // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`
-            // invoked outside `ENGINE.mutex` with `pdo_ptr` covered by `drop_on_unwind`.
+            // invoked outside `ENGINE.mutex` with `pdo` covered by `drop_on_unwind`.
             unsafe {
                 crate::ke::seh::call(
                     callback,
@@ -647,25 +607,26 @@ pub fn settle() {
 }
 
 /// Take the device `pdo` one step further, if a step can be taken.
-fn advance(pdo: usize) -> bool {
-    let Some((state, enumerated)) = node::with(pdo, |node| (node.state, node.enumerated)) else {
+fn advance(eng: &EngineHeld, pdo: &Pdo) -> bool {
+    let Some((state, enumerated)) = node::with(pdo.addr(), |node| (node.state, node.enumerated))
+    else {
         return false;
     };
     match state {
         State::New => {
-            identify(pdo);
+            identify(eng, pdo);
             true
         }
-        State::Identified => add_drivers(pdo),
+        State::Identified => add_drivers(eng, pdo),
         State::Stacked => {
-            start(pdo);
+            start(eng, pdo);
             true
         }
         State::Started if !enumerated => {
-            enumerate(pdo);
+            enumerate(eng, pdo);
             true
         }
-        State::SurpriseRemoved | State::RemovePending => finish_remove_subtree(pdo),
+        State::SurpriseRemoved | State::RemovePending => finish_remove_subtree(eng, pdo),
         State::Started | State::Failed => false,
     }
 }
@@ -683,159 +644,153 @@ fn fail(pdo: usize, problem: u32, why: core::fmt::Arguments<'_>) {
 }
 
 /// Ask a newly reported device who it is, and make its key.
-fn identify(pdo: usize) {
-    let device = pdo as *mut DEVICE_OBJECT;
-    let Some(mut found) = node::get(pdo) else {
+fn identify(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    let Some(mut found) = node::get(pdo_addr) else {
         return;
     };
-    // SAFETY: the tree holds a reference to the device; the engine's
-    // mutex is held, at `PASSIVE_LEVEL`.
-    unsafe {
-        if !found.reported {
-            // An enumerator and a device, one backslash between.
-            let id = query::id(device, BUS_QUERY_DEVICE_ID)
-                .ok()
-                .and_then(|mut ids| ids.pop())
-                .and_then(|id| ids::fixed_up(&id, ids::MAX_ID, ids::Separators::Exactly(1)))
-                .filter(|id| id.split('\\').all(|part| !part.is_empty()));
-            match id {
-                Some(id) => found.device_id = id,
-                None => {
-                    return fail(
-                        pdo,
-                        node::CM_PROB_INVALID_DATA,
-                        format_args!("its bus driver gave no valid device identifier"),
-                    );
-                }
-            }
-        }
-        match query::capabilities(device) {
-            Ok((flags, address, number)) => {
-                found.capabilities = flags;
-                found.address = address;
-                found.ui_number = number;
-            }
-            Err(status) => {
+    if !found.reported {
+        // An enumerator and a device, one backslash between.
+        let id = query::id(pdo, BUS_QUERY_DEVICE_ID)
+            .ok()
+            .and_then(|mut ids| ids.pop())
+            .and_then(|id| ids::fixed_up(&id, ids::MAX_ID, ids::Separators::Exactly(1)))
+            .filter(|id| id.split('\\').all(|part| !part.is_empty()));
+        match id {
+            Some(id) => found.device_id = id,
+            None => {
                 return fail(
-                    pdo,
+                    pdo_addr,
                     node::CM_PROB_INVALID_DATA,
-                    format_args!(
-                        "the query for its capabilities failed ({:#010x})",
-                        status as u32
-                    ),
+                    format_args!("its bus driver gave no valid device identifier"),
                 );
             }
         }
-        found.description = query::text(device, DEVICE_TEXT_DESCRIPTION);
-        found.location = query::text(device, DEVICE_TEXT_LOCATION_INFORMATION);
-        if !found.reported {
-            // No backslash: the identifier is one key's name. A bus
-            // driver that answers none, or fails the query for any
-            // reason but want of memory, has a device without one, as
-            // on Windows (`PnpQueryID`): ACPI's devices without `_UID`.
-            let instance = match query::id(device, BUS_QUERY_INSTANCE_ID).as_deref() {
-                Ok([id]) => {
-                    let fixed = ids::fixed_up(id, ids::MAX_ID, ids::Separators::Exactly(0))
-                        .filter(|id| !id.is_empty());
-                    let Some(fixed) = fixed else {
-                        node::with(pdo, |node| node.instance = found.device_id.clone());
-                        return fail(
-                            pdo,
-                            node::CM_PROB_INVALID_DATA,
-                            format_args!("its bus driver gave an invalid instance identifier"),
-                        );
-                    };
-                    Some(fixed)
-                }
-                Err(&STATUS_INSUFFICIENT_RESOURCES) => {
-                    node::with(pdo, |node| node.instance = found.device_id.clone());
+    }
+    match query::capabilities(pdo) {
+        Ok((flags, address, number)) => {
+            found.capabilities = flags;
+            found.address = address;
+            found.ui_number = number;
+        }
+        Err(status) => {
+            return fail(
+                pdo_addr,
+                node::CM_PROB_INVALID_DATA,
+                format_args!(
+                    "the query for its capabilities failed ({:#010x})",
+                    status as u32
+                ),
+            );
+        }
+    }
+    found.description = query::text(pdo, DEVICE_TEXT_DESCRIPTION);
+    found.location = query::text(pdo, DEVICE_TEXT_LOCATION_INFORMATION);
+    if !found.reported {
+        // No backslash: the identifier is one key's name. A bus
+        // driver that answers none, or fails the query for any
+        // reason but want of memory, has a device without one, as
+        // on Windows (`PnpQueryID`): ACPI's devices without `_UID`.
+        let instance = match query::id(pdo, BUS_QUERY_INSTANCE_ID).as_deref() {
+            Ok([id]) => {
+                let fixed = ids::fixed_up(id, ids::MAX_ID, ids::Separators::Exactly(0))
+                    .filter(|id| !id.is_empty());
+                let Some(fixed) = fixed else {
+                    node::with(pdo_addr, |node| node.instance = found.device_id.clone());
                     return fail(
-                        pdo,
+                        pdo_addr,
+                        node::CM_PROB_INVALID_DATA,
+                        format_args!("its bus driver gave an invalid instance identifier"),
+                    );
+                };
+                Some(fixed)
+            }
+            Err(&STATUS_INSUFFICIENT_RESOURCES) => {
+                node::with(pdo_addr, |node| node.instance = found.device_id.clone());
+                return fail(
+                    pdo_addr,
+                    node::CM_PROB_OUT_OF_MEMORY,
+                    format_args!("no memory for its instance identifier"),
+                );
+            }
+            _ => None,
+        };
+        let unique = found.capabilities & DEVICE_CAPABILITY_UNIQUE_ID != 0;
+        let prefix = if unique && instance.is_some() {
+            String::new()
+        } else {
+            let parent = node::with(found.parent, |above| (above.instance.clone(), above.level));
+            let Some((path, level)) = parent else {
+                return;
+            };
+            match registry::parent_prefix(&path, level) {
+                Ok(prefix) => {
+                    node::with(found.parent, |above| {
+                        above.child_prefix = Some(prefix.clone());
+                    });
+                    prefix
+                }
+                Err(_) => {
+                    return fail(
+                        pdo_addr,
                         node::CM_PROB_OUT_OF_MEMORY,
-                        format_args!("no memory for its instance identifier"),
+                        format_args!("no memory for its parent's prefix"),
                     );
                 }
-                _ => None,
-            };
-            let unique = found.capabilities & DEVICE_CAPABILITY_UNIQUE_ID != 0;
-            let prefix = if unique && instance.is_some() {
-                String::new()
-            } else {
-                let parent =
-                    node::with(found.parent, |above| (above.instance.clone(), above.level));
-                let Some((path, level)) = parent else {
-                    return;
-                };
-                match registry::parent_prefix(&path, level) {
-                    Ok(prefix) => {
-                        node::with(found.parent, |above| {
-                            above.child_prefix = Some(prefix.clone());
-                        });
-                        prefix
-                    }
-                    Err(_) => {
-                        return fail(
-                            pdo,
-                            node::CM_PROB_OUT_OF_MEMORY,
-                            format_args!("no memory for its parent's prefix"),
-                        );
-                    }
-                }
-            };
-            found.instance =
-                ids::instance_path(&found.device_id, instance.as_deref(), unique, &prefix);
-            if node::by_instance(&found.instance).is_some_and(|other| other != pdo) {
-                // Windows stops for this (`PNP_DETECTED_FATAL_ERROR`);
-                // NK leaves the second device unstarted.
-                node::with(pdo, |node| node.instance = found.instance.clone());
-                return fail(
-                    pdo,
-                    node::CM_PROB_DUPLICATE_DEVICE,
-                    format_args!("another device has the same instance path"),
-                );
             }
-            // The device has its name from here on, and its key: a bus
-            // driver that is asked for the device's requirements next
-            // may look in the key for what an earlier installation left
-            // there, as it can on Windows, where the instance key is
-            // made before those queries.
-            let named = (found.instance.clone(), found.device_id.clone());
-            node::with(pdo, |node| (node.instance, node.device_id) = named);
-            if crate::cm::write_path(&registry::enum_key(&found.instance), &[]).is_err() {
-                return fail(
-                    pdo,
-                    node::CM_PROB_OUT_OF_MEMORY,
-                    format_args!("its key could not be made"),
-                );
-            }
-        }
-        // A list with an invalid identifier in it is no list.
-        let list = |kind| {
-            query::id(device, kind)
-                .ok()
-                .and_then(|list| ids::fixed_up_list(&list))
-                .unwrap_or_default()
         };
-        found.hardware_ids = list(BUS_QUERY_HARDWARE_IDS);
-        found.compatible_ids = list(BUS_QUERY_COMPATIBLE_IDS);
-        if found.reported {
-            // What the report itself stated comes behind what the
-            // device's driver answers.
-            let stated = node::with(pdo, |node| node.compatible_ids.clone()).unwrap_or_default();
-            for id in stated {
-                if !found.compatible_ids.contains(&id) {
-                    found.compatible_ids.push(id);
-                }
+        found.instance = ids::instance_path(&found.device_id, instance.as_deref(), unique, &prefix);
+        if node::by_instance(&found.instance).is_some_and(|other| other != pdo_addr) {
+            // Windows stops for this (`PNP_DETECTED_FATAL_ERROR`);
+            // NK leaves the second device unstarted.
+            node::with(pdo_addr, |node| node.instance = found.instance.clone());
+            return fail(
+                pdo_addr,
+                node::CM_PROB_DUPLICATE_DEVICE,
+                format_args!("another device has the same instance path"),
+            );
+        }
+        // The device has its name from here on, and its key: a bus
+        // driver that is asked for the device's requirements next
+        // may look in the key for what an earlier installation left
+        // there, as it can on Windows, where the instance key is
+        // made before those queries.
+        let named = (found.instance.clone(), found.device_id.clone());
+        node::with(pdo_addr, |node| (node.instance, node.device_id) = named);
+        if crate::cm::write_path(&registry::enum_key(&found.instance), &[]).is_err() {
+            return fail(
+                pdo_addr,
+                node::CM_PROB_OUT_OF_MEMORY,
+                format_args!("its key could not be made"),
+            );
+        }
+    }
+    // A list with an invalid identifier in it is no list.
+    let list = |kind| {
+        query::id(pdo, kind)
+            .ok()
+            .and_then(|list| ids::fixed_up_list(&list))
+            .unwrap_or_default()
+    };
+    found.hardware_ids = list(BUS_QUERY_HARDWARE_IDS);
+    found.compatible_ids = list(BUS_QUERY_COMPATIBLE_IDS);
+    if found.reported {
+        // What the report itself stated comes behind what the
+        // device's driver answers.
+        let stated = node::with(pdo_addr, |node| node.compatible_ids.clone()).unwrap_or_default();
+        for id in stated {
+            if !found.compatible_ids.contains(&id) {
+                found.compatible_ids.push(id);
             }
         }
-        found.bus = query::bus_information(device);
-        found.requirements = query::requirements(device);
-        found.boot = query::resources(device);
     }
+    found.bus = query::bus_information(pdo);
+    found.requirements = query::requirements(pdo);
+    found.boot = query::resources(pdo);
     if registry::write_identity(&found).is_err() {
-        node::with(pdo, |node| node.instance = found.instance.clone());
+        node::with(pdo_addr, |node| node.instance = found.instance.clone());
         return fail(
-            pdo,
+            pdo_addr,
             node::CM_PROB_OUT_OF_MEMORY,
             format_args!("its key could not be written"),
         );
@@ -846,21 +801,20 @@ fn identify(pdo: usize) {
         let ranges: Option<Vec<Option<assign::Range>>> =
             list.partials().map(assign::held_by).collect();
         let Some(ranges) = ranges else {
-            node::with(pdo, |node| node.instance = found.instance.clone());
+            node::with(pdo_addr, |node| node.instance = found.instance.clone());
             return fail(
-                pdo,
+                pdo_addr,
                 node::CM_PROB_INVALID_DATA,
                 format_args!("its boot configuration names a range that does not exist"),
             );
         };
         let ranges: Vec<assign::Range> = ranges.into_iter().flatten().collect();
-        with_claims(|claims| claims.keep(pdo, &ranges));
+        with_claims(eng, |claims| claims.keep(pdo_addr, &ranges));
     }
-    // SAFETY: as above.
-    unsafe { query::pnp(device, IRP_MN_DEVICE_ENUMERATED, [0; 4]) };
+    query::pnp_simple(pdo, IRP_MN_DEVICE_ENUMERATED);
     kprintln!("pnp: {}: found", found.instance);
     found.state = State::Identified;
-    node::with(pdo, |node| *node = found);
+    let _old = node::with(pdo_addr, |node| core::mem::replace(node, found));
 }
 
 /// A driver named for a device's stack, and whether it is a filter.
@@ -873,14 +827,14 @@ struct Wanted {
 /// Returns whether anything changed: a device whose drivers are not
 /// all running yet, while boot-start drivers are still being started,
 /// waits as it is.
-fn add_drivers(pdo: usize) -> bool {
-    let device = pdo as *mut DEVICE_OBJECT;
-    let Some(found) = node::get(pdo) else {
+fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
+    let pdo_addr = pdo.addr();
+    let Some(found) = node::get(pdo_addr) else {
         return false;
     };
     // A device waits for the devices it depends on to have started.
-    if !found.reported && super::depend::blocked(pdo) {
-        if !node::with(pdo, |node| {
+    if !found.reported && super::depend::blocked(pdo_addr) {
+        if !node::with(pdo_addr, |node| {
             node.problem = node::CM_PROB_WAITING_ON_DEPENDENCY;
             core::mem::replace(&mut node.held_back, true)
         })
@@ -891,7 +845,7 @@ fn add_drivers(pdo: usize) -> bool {
         return false;
     }
     if found.problem == node::CM_PROB_WAITING_ON_DEPENDENCY {
-        node::with(pdo, |node| {
+        node::with(pdo_addr, |node| {
             node.problem = node::PROBLEM_NONE;
             node.held_back = false;
         });
@@ -907,7 +861,7 @@ fn add_drivers(pdo: usize) -> bool {
     {
         if registry::install(&found, &record).is_err() {
             fail(
-                pdo,
+                pdo_addr,
                 node::CM_PROB_OUT_OF_MEMORY,
                 format_args!("its key could not be written"),
             );
@@ -926,22 +880,20 @@ fn add_drivers(pdo: usize) -> bool {
         // supports one. On Windows the device was installed before
         // this boot and its bus driver found the settings when first
         // asked; here it is asked again, now that they are there.
-        // SAFETY: the tree's device; the engine's mutex is held, at
-        // `PASSIVE_LEVEL`.
-        let requirements = unsafe { query::requirements(device) };
+        let requirements = query::requirements(pdo);
         if requirements != found.requirements {
-            node::with(pdo, |node| node.requirements = requirements);
-            if let Some(now) = node::get(pdo) {
+            node::with(pdo_addr, |node| node.requirements = requirements);
+            if let Some(now) = node::get(pdo_addr) {
                 let _ = registry::write_identity(&now);
             }
         }
     }
     let class = registry::string(&key, "ClassGUID");
-    node::with(pdo, |node| node.class = class.clone());
+    node::with(pdo_addr, |node| node.class = class.clone());
     if found.reported {
         // The driver that reported the device serves it: its device is
         // on the stack, and the device counts as started.
-        node::with(pdo, |node| node.state = State::Started);
+        node::with(pdo_addr, |node| node.state = State::Started);
         // What its driver enabled while it set the device up exists now
         // (`volmgr.sys` enables its manager's interface in its own
         // `AddDevice`, before the device counts as started).
@@ -953,11 +905,11 @@ fn add_drivers(pdo: usize) -> bool {
         registry::string(&key, "Service").map(|value| String::from(database::service_name(&value)));
     let Some(service) = service else {
         if found.capabilities & DEVICE_CAPABILITY_RAW_DEVICE_OK != 0 {
-            node::with(pdo, |node| node.state = State::Stacked);
+            node::with(pdo_addr, |node| node.state = State::Stacked);
             return true;
         }
         fail(
-            pdo,
+            pdo_addr,
             node::CM_PROB_FAILED_INSTALL,
             format_args!("no driver is installed for it"),
         );
@@ -988,7 +940,7 @@ fn add_drivers(pdo: usize) -> bool {
             Some(driver) => Some(driver),
             None if has_failed(&name) => {
                 fail(
-                    pdo,
+                    pdo_addr,
                     node::CM_PROB_FAILED_DRIVER_ENTRY,
                     format_args!("its {kind} {name} failed to initialise"),
                 );
@@ -1009,7 +961,7 @@ fn add_drivers(pdo: usize) -> bool {
                         Ok(driver) => Some(driver),
                         Err(problem) => {
                             fail(
-                                pdo,
+                                pdo_addr,
                                 problem,
                                 format_args!("its {kind} {name} did not start"),
                             );
@@ -1025,7 +977,7 @@ fn add_drivers(pdo: usize) -> bool {
                 }
                 _ => {
                     fail(
-                        pdo,
+                        pdo_addr,
                         node::CM_PROB_DRIVER_FAILED_LOAD,
                         format_args!("its driver {name} has no image"),
                     );
@@ -1056,7 +1008,7 @@ fn add_drivers(pdo: usize) -> bool {
             } else {
                 seh::call(
                     add as usize,
-                    [driver.addr(), pdo, 0, 0],
+                    [driver.addr(), pdo_addr, 0, 0],
                     &Guard::Base(Unhandled::SystemThread),
                 ) as u32 as NTSTATUS
             }
@@ -1065,8 +1017,7 @@ fn add_drivers(pdo: usize) -> bool {
             // The devices attached so far go: their drivers are told
             // the device is removed.
             if at != 0 {
-                // SAFETY: the tree's device, at `PASSIVE_LEVEL`.
-                unsafe { query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]) };
+                query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
             }
             const STATUS_PNP_DEVICE_CONFIGURATION_PENDING: NTSTATUS = 0xC000_0495u32 as i32;
             let problem = if status == STATUS_PNP_DEVICE_CONFIGURATION_PENDING {
@@ -1075,14 +1026,14 @@ fn add_drivers(pdo: usize) -> bool {
                 node::CM_PROB_FAILED_ADD
             };
             fail(
-                pdo,
+                pdo_addr,
                 problem,
                 format_args!("AddDevice of {name} failed ({:#010x})", status as u32),
             );
             return true;
         }
     }
-    node::with(pdo, |node| {
+    node::with(pdo_addr, |node| {
         node.service = Some(service);
         node.drivers = drivers.into_iter().map(|(name, _)| name).collect();
         node.state = State::Stacked;
@@ -1170,7 +1121,7 @@ fn release_vectors(vectors: &[u32]) {
 /// Choose the device's resources out of its requirements (as its
 /// drivers filtered them) and translate them. The problem code and the
 /// reason if that cannot be done.
-fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
+fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
     let nothing = Given {
         raw: Vec::new(),
         translated: Vec::new(),
@@ -1227,7 +1178,7 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
             });
             is_pci_svc && (is_pci_node || is_root_bridge)
         });
-    let assignment = with_claims(|claims| {
+    let assignment = with_claims(eng, |claims| {
         let parent_windows = if is_pci_bridge_parent {
             claims.assigned_ranges(found.parent)
         } else {
@@ -1343,17 +1294,15 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
     if found.address == u32::MAX {
         return None;
     }
-    // SAFETY: `found.pdo()` is a live device object in the PnP tree; called at
-    // `PASSIVE_LEVEL` under the PnP engine mutex.
-    let mut pin = unsafe { query::pci_interrupt_pin(found.pdo() as *mut DEVICE_OBJECT) }?;
+    let mut pin = query::pci_interrupt_pin(found.pdo_ref())?;
     let mut slot = ((found.address >> 16) & 0x1F) as u8;
     let mut parent = found.parent;
     for _ in 0..16 {
         if parent == 0 {
             return None;
         }
-        // SAFETY: `parent` is a live ancestor PDO in the PnP tree; at `PASSIVE_LEVEL`.
-        let prt = unsafe { query::acpi_eval_method(parent as *mut DEVICE_OBJECT, *b"_PRT") };
+        let parent_pdo = node::find_pdo(parent)?;
+        let prt = query::acpi_eval_method(&parent_pdo, *b"_PRT");
         if let Some(prt) = prt
             && let Some(route) = nk_pnp::prt::lookup_route(&prt, slot, pin)
         {
@@ -1367,29 +1316,23 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
                 PrtRoute::Link { source, index } => {
                     let trimmed = source.trim_start_matches('\\');
                     let rel = alloc::format!("{trimmed}._CRS");
-                    // SAFETY: `parent` and its ACPI ancestor `gp` are live device objects
-                    // in the PnP tree; called at `PASSIVE_LEVEL` under the engine mutex.
                     // Try evaluating relative to `parent` first, then under the parent ACPI
                     // scope (`\` / `\_SB.` / `\_SB.PCI0.`) on the ACPI root stack.
-                    let crs = unsafe {
-                        query::acpi_eval_method_ex(parent as *mut DEVICE_OBJECT, &rel).or_else(
-                            || {
-                                let gp = node::get(parent)?.parent;
-                                if gp == 0 {
-                                    return None;
-                                }
-                                let gp_dev = gp as *mut DEVICE_OBJECT;
-                                let candidates = [
-                                    alloc::format!("\\{trimmed}._CRS"),
-                                    alloc::format!("\\_SB.{trimmed}._CRS"),
-                                    alloc::format!("\\_SB.PCI0.{trimmed}._CRS"),
-                                ];
-                                candidates
-                                    .iter()
-                                    .find_map(|p| query::acpi_eval_method_ex(gp_dev, p))
-                            },
-                        )
-                    };
+                    let crs = query::acpi_eval_method_ex(&parent_pdo, &rel).or_else(|| {
+                        let gp = node::get(parent)?.parent;
+                        if gp == 0 {
+                            return None;
+                        }
+                        let gp_pdo = node::find_pdo(gp)?;
+                        let candidates = [
+                            alloc::format!("\\{trimmed}._CRS"),
+                            alloc::format!("\\_SB.{trimmed}._CRS"),
+                            alloc::format!("\\_SB.PCI0.{trimmed}._CRS"),
+                        ];
+                        candidates
+                            .iter()
+                            .find_map(|p| query::acpi_eval_method_ex(&gp_pdo, p))
+                    });
                     crs.and_then(|bytes| nk_pnp::prt::parse_crs_irq(&bytes, index))
                 }
             };
@@ -1509,37 +1452,37 @@ fn translate_interrupt(
 /// (for PCIe bridge-window verification in self-tests).
 #[cfg(feature = "selftest")]
 pub fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
-    serialised(|| with_claims(|claims| claims.assigned_ranges(pdo)))
+    serialised(|eng| with_claims(eng, |claims| claims.assigned_ranges(pdo)))
 }
 
 /// Take from the device everything `start` gave it.
-fn take_back(pdo: usize) {
-    let vectors = node::with(pdo, |node| {
+fn take_back(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    let vectors = node::with(pdo_addr, |node| {
         node.raw = Vec::new();
         node.translated = Vec::new();
         core::mem::take(&mut node.vectors)
     })
     .unwrap_or_default();
-    io::interrupt::withdraw(pdo as *mut DEVICE_OBJECT);
+    io::interrupt::withdraw(pdo.as_ptr());
     release_vectors(&vectors);
-    if let Some(instance) = node::with(pdo, |node| node.instance.clone()) {
+    if let Some(instance) = node::with(pdo_addr, |node| node.instance.clone()) {
         registry::clear_connection(&instance);
     }
-    with_claims(|claims| claims.release(pdo));
+    with_claims(eng, |claims| claims.release(pdo_addr));
 }
 
 /// Give the device its resources and start it.
-fn start(pdo: usize) {
-    let device = pdo as *mut DEVICE_OBJECT;
-    let Some(found) = node::get(pdo) else {
+fn start(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    let Some(found) = node::get(pdo_addr) else {
         return;
     };
-    // SAFETY: the tree's device; the engine's mutex is held, at
-    // `PASSIVE_LEVEL`.
-    let filtered = match unsafe { query::filtered(device, &found.requirements) } {
+    let filtered = match query::filtered(pdo, &found.requirements) {
         Ok(filtered) => filtered,
         Err(status) => {
             return give_up(
+                eng,
                 pdo,
                 node::CM_PROB_FAILED_START,
                 format_args!(
@@ -1549,24 +1492,25 @@ fn start(pdo: usize) {
             );
         }
     };
-    let given = match give(&found, &filtered) {
+    let given = match give(eng, &found, &filtered) {
         Ok(given) => given,
-        Err((problem, why)) => return give_up(pdo, problem, format_args!("{why}")),
+        Err((problem, why)) => return give_up(eng, pdo, problem, format_args!("{why}")),
     };
     // What was kept for the device from its boot configuration gives
     // way to what it now holds.
-    let recorded = with_claims(|claims| {
-        claims.release(pdo);
-        claims.claim(pdo, &given.ranges)
-    }) && io::interrupt::assign(device, &given.interrupts);
+    let recorded = with_claims(eng, |claims| {
+        claims.release(pdo_addr);
+        claims.claim(pdo_addr, &given.ranges)
+    }) && io::interrupt::assign(pdo.as_ptr(), &given.interrupts);
     let lists = (Handed::new(&given.raw), Handed::new(&given.translated));
-    node::with(pdo, |node| {
+    node::with(pdo_addr, |node| {
         node.raw = given.raw.clone();
         node.translated = given.translated.clone();
         node.vectors = given.vectors.clone();
     });
     let (true, (Some(raw), Some(translated))) = (recorded, lists) else {
         return give_up(
+            eng,
             pdo,
             node::CM_PROB_OUT_OF_MEMORY,
             format_args!("no memory for its resources"),
@@ -1577,6 +1521,7 @@ fn start(pdo: usize) {
         && registry::write_connection(&found.instance, &given.connection).is_err()
     {
         return give_up(
+            eng,
             pdo,
             node::CM_PROB_OUT_OF_MEMORY,
             format_args!("no memory for its interrupt connection data"),
@@ -1586,31 +1531,32 @@ fn start(pdo: usize) {
     let parameters = start_device_parameters(raw.0 as u64, translated.0 as u64);
     // From here the device's drivers may register it with the runtime
     // power framework, as on Windows (`PnpStartDevice`).
-    // SAFETY: as above; the lists stay until the request has completed.
+    // SAFETY: `pdo` owns a live OB reference to the PDO; `raw` and `translated`
+    // stay alive until `query::pnp` completes.
     let (status, _) = unsafe {
-        crate::po::fx::prepare_device(device);
-        query::pnp(device, IRP_MN_START_DEVICE, parameters)
+        crate::po::fx::prepare_device(pdo.as_ptr());
+        query::pnp(pdo, IRP_MN_START_DEVICE, parameters)
     };
     if !nt_success(status) {
         return give_up(
+            eng,
             pdo,
             node::CM_PROB_FAILED_START,
             format_args!("its drivers failed to start it ({:#010x})", status as u32),
         );
     }
-    // SAFETY: as above.
-    let (capabilities, state) =
-        unsafe { (query::capabilities(device), query::device_state(device)) };
+    let (capabilities, state) = (query::capabilities(pdo), query::device_state(pdo));
     if state & (query::PNP_DEVICE_FAILED | query::PNP_DEVICE_DISABLED | query::PNP_DEVICE_REMOVED)
         != 0
     {
         return give_up(
+            eng,
             pdo,
             node::CM_PROB_FAILED_POST_START,
             format_args!("its drivers report it unusable (device state {state:#x})"),
         );
     }
-    node::with(pdo, |node| {
+    node::with(pdo_addr, |node| {
         if let Ok((flags, address, number)) = capabilities {
             node.capabilities = flags;
             node.address = address;
@@ -1618,7 +1564,7 @@ fn start(pdo: usize) {
         }
         node.state = State::Started;
     });
-    if let Some(now) = node::get(pdo) {
+    if let Some(now) = node::get(pdo_addr) {
         let _ = registry::write_identity(&now);
     }
     if let Some(service) = &found.service {
@@ -1638,35 +1584,31 @@ fn start(pdo: usize) {
 /// The device's start failed after its drivers were added: tell them
 /// the device is removed, so that they detach and delete what they
 /// attached, take back what it was given, and leave it failed.
-fn give_up(pdo: usize, problem: u32, why: core::fmt::Arguments<'_>) {
+fn give_up(eng: &EngineHeld, pdo: &Pdo, problem: u32, why: core::fmt::Arguments<'_>) {
+    let pdo_addr = pdo.addr();
     super::interface::device_stopped(pdo, false);
-    // SAFETY: the tree's device; the engine's mutex is held, at
-    // `PASSIVE_LEVEL`.
-    unsafe {
-        query::pnp(pdo as *mut DEVICE_OBJECT, IRP_MN_REMOVE_DEVICE, [0; 4]);
-        crate::po::fx::abandon_device(pdo as *mut DEVICE_OBJECT);
-    }
-    take_back(pdo);
-    if let Some(found) = node::get(pdo) {
+    query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
+    // SAFETY: `pdo` owns a live OB reference to the PDO.
+    unsafe { crate::po::fx::abandon_device(pdo.as_ptr()) };
+    take_back(eng, pdo);
+    if let Some(found) = node::get(pdo_addr) {
         registry::clear_allocation(&found.instance);
     }
-    node::with(pdo, |node| node.drivers = Vec::new());
-    fail(pdo, problem, why);
+    node::with(pdo_addr, |node| node.drivers = Vec::new());
+    fail(pdo_addr, problem, why);
 }
 
 /// Ask the started device `pdo` for its children; make nodes for those
 /// that are new, and take down those that are gone.
-fn enumerate(pdo: usize) {
-    let device = pdo as *mut DEVICE_OBJECT;
-    let Some((known, level, instance)) = node::with(pdo, |node| {
+fn enumerate(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    let Some((known, level, instance)) = node::with(pdo_addr, |node| {
         node.enumerated = true;
         (node.children.clone(), node.level, node.instance.clone())
     }) else {
         return;
     };
-    // SAFETY: the tree's device; the engine's mutex is held, at
-    // `PASSIVE_LEVEL`.
-    let reported = match unsafe { query::relations(device, BUS_RELATIONS) } {
+    let reported = match query::relations(pdo, BUS_RELATIONS) {
         Ok(Some(reported)) => reported,
         Ok(None) => return,
         Err(status) => {
@@ -1677,50 +1619,48 @@ fn enumerate(pdo: usize) {
             return;
         }
     };
-    let change = relations::change(&known, &reported);
+    let reported_addrs: Vec<usize> = reported.iter().map(Pdo::addr).collect();
+    let change = relations::change(&known, &reported_addrs);
     if !change.repeated.is_empty() {
         crate::kd::verify(format_args!(
             "the bus driver of {instance} reported a child more than once"
         ));
     }
     // The driver referenced each device it reported, for the manager.
-    // The tree keeps one reference per device, taken when the device
-    // was first reported: the others are given back.
-    let mut seen: Vec<usize> = Vec::new();
-    for child in &reported {
-        let first = !seen.contains(child);
-        if first {
-            seen.push(*child);
-        }
-        if !(first && change.arrived.contains(child)) {
-            // SAFETY: the reference the driver took for this report.
-            unsafe { object::dereference(*child as *mut u8) };
+    // The tree keeps one `Pdo` reference per newly arrived device; every
+    // duplicate or already-known `Pdo` drops here and releases its extra
+    // reference automatically.
+    let mut arrived_pdos: Vec<Pdo> = Vec::new();
+    for child_pdo in reported {
+        let addr = child_pdo.addr();
+        if change.arrived.contains(&addr)
+            && !arrived_pdos.iter().any(|existing| existing.addr() == addr)
+        {
+            arrived_pdos.push(child_pdo);
         }
     }
-    for child in change.arrived {
+    for child_pdo in arrived_pdos {
+        let child_ptr = child_pdo.as_ptr();
         // Set `DO_BUS_ENUMERATED_DEVICE` atomically BEFORE inserting into
         // `TREE` so any concurrent observer sees the flag immediately.
-        // SAFETY: `child` is a live PDO referenced by the bus driver's report.
+        // SAFETY: `child_pdo` owns a live OB reference to the newly reported PDO.
         unsafe {
-            crate::io::device::set_device_flags(
-                child as *mut DEVICE_OBJECT,
-                DO_BUS_ENUMERATED_DEVICE,
-            );
+            crate::io::device::set_device_flags(child_ptr, DO_BUS_ENUMERATED_DEVICE);
         }
-        let Some(address) = node::insert(Node::new(child, pdo, level + 1)) else {
-            // No memory: the device is reported again another time.
-            // SAFETY: the reference the driver took.
-            unsafe { object::dereference(child as *mut u8) };
+        let Some(address) = node::insert(Node::new(child_pdo, pdo_addr, level + 1)) else {
+            // No memory: `Node` dropped `child_pdo` outside `TREE`, releasing
+            // the bus driver's reference.
             continue;
         };
-        // SAFETY: a live device object the tree now holds a reference to.
+        // SAFETY: `child_ptr` is a live device object now pinned by the tree.
         unsafe {
-            let child = child as *mut DEVICE_OBJECT;
-            (&raw mut (*(*child).DeviceObjectExtension).DeviceNode).write(address as PVOID);
+            (&raw mut (*(*child_ptr).DeviceObjectExtension).DeviceNode).write(address as PVOID);
         }
     }
     for child in change.gone {
-        remove(child, true);
+        if let Some(child_pdo) = node::find_pdo(child) {
+            remove(eng, &child_pdo, true);
+        }
     }
 }
 
@@ -1729,36 +1669,36 @@ fn enumerate(pdo: usize) {
 /// node to `State::SurpriseRemoved`. Already surprise-removed nodes are left
 /// untouched so a repeat bus enumeration never delivers `IRP_MN_SURPRISE_REMOVAL`
 /// twice.
-fn surprise_remove_subtree(pdo: usize) {
-    let Some(found) = node::get(pdo) else {
+fn surprise_remove_subtree(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    let Some(found) = node::get(pdo_addr) else {
         return;
     };
     for child in &found.children {
-        surprise_remove_subtree(*child);
+        if let Some(child_pdo) = node::find_pdo(*child) {
+            surprise_remove_subtree(eng, &child_pdo);
+        }
     }
     if found.state == State::SurpriseRemoved {
         return;
     }
     let already_pending = found.state == State::RemovePending;
-    let device = pdo as *mut DEVICE_OBJECT;
     if !already_pending {
-        // SAFETY: `device` is a live PDO in the PnP tree; block new opens and
-        // attaches immediately upon surprise removal.
-        unsafe { device::mark_remove_pending(device) };
+        // SAFETY: `pdo` owns a live OB reference to the PDO; block new opens
+        // and attaches immediately upon surprise removal.
+        unsafe { device::mark_remove_pending(pdo.as_ptr()) };
         super::interface::device_stopped(pdo, true);
-        super::depend::forget(pdo);
+        super::depend::forget(pdo_addr);
     }
     if found.state == State::Started {
-        // SAFETY: the tree's device; the engine's mutex is held, at
-        // `PASSIVE_LEVEL`.
-        unsafe { query::pnp(device, IRP_MN_SURPRISE_REMOVAL, [0; 4]) };
+        query::pnp_simple(pdo, IRP_MN_SURPRISE_REMOVAL);
         // Release assigned BARs, ports, and interrupt vectors immediately after
         // the stack handles `IRP_MN_SURPRISE_REMOVAL` (matching Windows
         // `IopReleaseDeviceResources`) so a re-plugged device can reclaim them
         // even while old file handles defer `IRP_MN_REMOVE_DEVICE`.
-        take_back(pdo);
+        take_back(eng, pdo);
     }
-    node::with(pdo, |node| node.state = State::SurpriseRemoved);
+    node::with(pdo_addr, |node| node.state = State::SurpriseRemoved);
     if !already_pending {
         SURPRISE_PENDING.fetch_add(1, Ordering::AcqRel);
         super::devquery::notify_device_removed(&found.instance);
@@ -1766,7 +1706,7 @@ fn surprise_remove_subtree(pdo: usize) {
     // Deliver GUID_TARGET_DEVICE_REMOVE_COMPLETE once at the surprise-removal
     // transition (as Windows does) so target-device subscribers can close their
     // handles and allow deferred IRP_MN_REMOVE_DEVICE to proceed.
-    super::notify::device_removed(pdo);
+    super::notify::device_removed(pdo_addr);
 }
 
 /// Phase 2 of removal: recursively deliver `IRP_MN_REMOVE_DEVICE` bottom-up
@@ -1775,40 +1715,43 @@ fn surprise_remove_subtree(pdo: usize) {
 /// encounters a child still awaiting handle closure, mark the parent
 /// `State::RemovePending` so [`advance`] finishes it once its children go.
 /// Returns `true` if `pdo` (or any descendant) progressed.
-fn finish_remove_subtree(pdo: usize) -> bool {
-    let Some(found) = node::get(pdo) else {
+fn finish_remove_subtree(eng: &EngineHeld, pdo: &Pdo) -> bool {
+    let pdo_addr = pdo.addr();
+    let Some(found) = node::get(pdo_addr) else {
         return false;
     };
     let mut progress = false;
     for child in &found.children {
-        progress |= finish_remove_subtree(*child);
+        if let Some(child_pdo) = node::find_pdo(*child) {
+            progress |= finish_remove_subtree(eng, &child_pdo);
+        }
     }
-    let Some(found) = node::get(pdo) else {
+    let Some(found) = node::get(pdo_addr) else {
         return progress;
     };
+    let device = pdo.as_ptr();
     if !found.children.is_empty() {
         if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {
-            // SAFETY: the tree holds a pointer reference to `pdo`.
-            unsafe { device::mark_remove_pending(pdo as *mut DEVICE_OBJECT) };
+            // SAFETY: `pdo` owns a live OB reference to the PDO.
+            unsafe { device::mark_remove_pending(device) };
             super::interface::device_stopped(pdo, true);
-            super::depend::forget(pdo);
-            node::with(pdo, |node| node.state = State::RemovePending);
+            super::depend::forget(pdo_addr);
+            node::with(pdo_addr, |node| node.state = State::RemovePending);
             SURPRISE_PENDING.fetch_add(1, Ordering::AcqRel);
             return true;
         }
         return progress;
     }
-    let device = pdo as *mut DEVICE_OBJECT;
     // Defer removal whenever open file handles/references still exist on the
     // device stack — for both surprise AND orderly removal.
-    // SAFETY: the tree holds a pointer reference to `device`.
+    // SAFETY: `pdo` owns a live OB reference to the PDO.
     if unsafe { device::stack_has_references(device) } {
         if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {
-            // SAFETY: the tree holds a pointer reference to `device`.
+            // SAFETY: `pdo` owns a live OB reference to the PDO.
             unsafe { device::mark_remove_pending(device) };
             super::interface::device_stopped(pdo, true);
-            super::depend::forget(pdo);
-            node::with(pdo, |node| node.state = State::RemovePending);
+            super::depend::forget(pdo_addr);
+            node::with(pdo_addr, |node| node.state = State::RemovePending);
             SURPRISE_PENDING.fetch_add(1, Ordering::AcqRel);
             super::devquery::notify_device_removed(&found.instance);
             return true;
@@ -1816,42 +1759,44 @@ fn finish_remove_subtree(pdo: usize) -> bool {
         return progress;
     }
     let was_deferred = matches!(found.state, State::SurpriseRemoved | State::RemovePending);
-    // SAFETY: the tree's device; the engine's mutex is held, at
-    // `PASSIVE_LEVEL`. The reference dropped last is the tree's.
-    unsafe {
-        if !was_deferred {
-            super::interface::device_stopped(pdo, true);
-            super::depend::forget(pdo);
-            super::devquery::notify_device_removed(&found.instance);
-        }
-        // Whatever is on the stack hears of it, be that only the bus
-        // driver, which deletes a device its bus no longer has. A
-        // reported device's stack is its reporter's to take down.
-        if !found.reported {
-            query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]);
-        }
-        if found.state != State::SurpriseRemoved {
-            super::notify::device_removed(pdo);
-        }
-        // What its drivers left with the power framework goes, as
-        // Windows' `IopRemoveDevice` sees to.
-        crate::po::fx::abandon_device(device);
-        take_back(pdo);
-        if let Some(service) = &found.service {
-            registry::service_stopped_serving(service, &found.instance);
-        }
-        registry::clear_allocation(&found.instance);
-        (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(core::ptr::null_mut());
-        node::remove(pdo);
-        if was_deferred {
-            SURPRISE_PENDING.fetch_sub(1, Ordering::AcqRel);
-        }
-        if found.reported && found.delete_reported {
-            device::IoDeleteDevice(device);
-        }
-        kprintln!("pnp: {}: removed", found.instance);
-        object::dereference(device.cast());
+    if !was_deferred {
+        super::interface::device_stopped(pdo, true);
+        super::depend::forget(pdo_addr);
+        super::devquery::notify_device_removed(&found.instance);
     }
+    // Whatever is on the stack hears of it, be that only the bus
+    // driver, which deletes a device its bus no longer has. A
+    // reported device's stack is its reporter's to take down.
+    if !found.reported {
+        query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
+    }
+    if found.state != State::SurpriseRemoved {
+        super::notify::device_removed(pdo_addr);
+    }
+    // What its drivers left with the power framework goes, as
+    // Windows' `IopRemoveDevice` sees to.
+    // SAFETY: `pdo` owns a live OB reference to the PDO.
+    unsafe { crate::po::fx::abandon_device(device) };
+    take_back(eng, pdo);
+    if let Some(service) = &found.service {
+        registry::service_stopped_serving(service, &found.instance);
+    }
+    registry::clear_allocation(&found.instance);
+    // SAFETY: `pdo` owns a live OB reference; clearing `DeviceNode` before
+    // removing the node from `TREE`.
+    unsafe {
+        (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(core::ptr::null_mut());
+    }
+    let _removed = node::remove(pdo_addr);
+    if was_deferred {
+        SURPRISE_PENDING.fetch_sub(1, Ordering::AcqRel);
+    }
+    if found.reported && found.delete_reported {
+        // SAFETY: `pdo` is a live reported device object now out of the tree.
+        unsafe { device::IoDeleteDevice(device) };
+    }
+    kprintln!("pnp: {}: removed", found.instance);
+    // `_removed` drops here, releasing the tree's `Pdo` reference.
     true
 }
 
@@ -1860,17 +1805,21 @@ fn finish_remove_subtree(pdo: usize) -> bool {
 /// bottom-up across the subtree first and defer `IRP_MN_REMOVE_DEVICE` for
 /// any node whose stack still has open file handles until the last handle
 /// closes (matching Windows PnP).
-pub fn remove(pdo: usize, surprise: bool) {
+fn remove(eng: &EngineHeld, pdo: &Pdo, surprise: bool) {
     if surprise {
-        surprise_remove_subtree(pdo);
+        surprise_remove_subtree(eng, pdo);
     }
-    finish_remove_subtree(pdo);
+    finish_remove_subtree(eng, pdo);
 }
 
 /// [`remove`], for a caller that does not hold the engine's mutex.
 #[cfg(feature = "selftest")]
 pub fn remove_now(pdo: usize, surprise: bool) {
-    serialised(|| remove(pdo, surprise));
+    serialised(|eng| {
+        if let Some(held) = node::find_pdo(pdo) {
+            remove(eng, &held, surprise);
+        }
+    });
 }
 
 #[cfg(feature = "selftest")]
@@ -1882,9 +1831,11 @@ pub fn remove_now(pdo: usize, surprise: bool) {
 /// `pdo` was created by `root::report_detected_device` and has nothing
 /// attached above it.
 pub unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
-    let delete_now = serialised(|| {
-        remove(pdo as usize, false);
-        node::with(pdo as usize, |node| node.delete_reported = true).is_none()
+    let delete_now = serialised(|eng| {
+        if let Some(held) = node::find_pdo(pdo.addr()) {
+            remove(eng, &held, false);
+        }
+        node::with(pdo.addr(), |node| node.delete_reported = true).is_none()
     });
     if delete_now {
         // SAFETY: per the contract; the node is out of the tree.

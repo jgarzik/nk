@@ -364,7 +364,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
 
 /// Stop the service `name`: have its driver unload, and free it.
 pub fn stop(name: &str) -> Result<(), &'static str> {
-    driver::unload(driver::running(name).ok_or("the service is not running")?)
+    driver::unload(driver::claim_unload(name)?)
 }
 
 /// Extract `<name>` from `\Registry\Machine\System\CurrentControlSet\Services\<name>`.

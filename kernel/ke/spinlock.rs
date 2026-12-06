@@ -597,6 +597,38 @@ impl SpinLock<()> {
     }
 }
 
+// SAFETY: holding `&Guard<'_, T>` proves the `SpinLock<T>` at `self.lock.id()`
+// is exclusively locked for the borrow lifetime.
+unsafe impl<T> nk_ke::LockGuard<T> for Guard<'_, T> {
+    #[inline]
+    fn lock_id(&self) -> usize {
+        self.lock.id()
+    }
+}
+
+impl<T> Guard<'_, T> {
+    /// Borrow a [`nk_ke::LockWitness`] proving this `SpinLock<T>` instance is held.
+    #[inline]
+    pub fn witness(&self) -> nk_ke::LockWitness<'_, T> {
+        nk_ke::LockWitness::from_guard(self)
+    }
+
+    /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
+    /// can mutate the payload while passing the lock witness to weak upgrades.
+    #[inline]
+    pub fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+        let id = self.lock.id();
+        // SAFETY: holding `&mut self` holds the spinlock exclusively for the
+        // returned borrow lifetime.
+        unsafe {
+            (
+                &mut *self.lock.value.get(),
+                nk_ke::LockWitness::from_raw_id(id),
+            )
+        }
+    }
+}
+
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -607,8 +639,7 @@ impl<T> Deref for Guard<'_, T> {
 
 impl<T> DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: holding the guard means holding the lock.
-        unsafe { &mut *self.lock.value.get() }
+        self.split_mut().0
     }
 }
 

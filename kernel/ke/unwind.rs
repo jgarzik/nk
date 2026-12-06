@@ -17,7 +17,7 @@
 //! - **Stack reads are bounded.** A slot is read only if it lies on the
 //!   running thread's stack or, at `DISPATCH_LEVEL` and above, on this
 //!   processor's DPC stack. Anything else ends the walk.
-//! - **Images are read through their views** (`ldr::view`), whole and
+//! - **Images are read through their ref-pinned views** (`ldr::pin_module`), whole and
 //!   constant, so unwind data that points anywhere in its image reads
 //!   bytes, never a fault.
 //! - **A function with no entry is a leaf only where a leaf can be.** A
@@ -157,19 +157,18 @@ pub fn walk(
         if pc == 0 && !interrupted {
             return Ok(count);
         }
-        let module = ldr::module_containing(pc).ok_or(WalkError::NoImage { pc })?;
+        let view = ldr::pin_module(pc).ok_or(WalkError::NoImage { pc })?;
+        let module = *view.module();
         let offset = pc - module.base;
-        // SAFETY: the image's code is on the stack being walked, which
-        // is this thread's own: it cannot be unloaded meanwhile.
-        let image = unsafe { ldr::view(&module) };
         let step = unwind::step(
-            image,
+            view.bytes(),
             module.pdata,
             offset as u32,
             &regs,
             !interrupted,
             &mut read,
         );
+        drop(view);
         let failed = |error| WalkError::Unwind {
             module,
             offset,

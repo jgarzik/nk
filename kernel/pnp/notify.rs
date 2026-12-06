@@ -591,20 +591,13 @@ struct Report {
 /// # Safety
 /// `file` is an open file object. Called at `PASSIVE_LEVEL`.
 pub unsafe fn related_target(file: *mut nk_ntabi::io::FILE_OBJECT) -> Result<usize, NTSTATUS> {
-    // SAFETY: per the contract.
-    let reported = unsafe {
-        super::query::relations(
-            crate::io::file::related_device(file),
-            TARGET_DEVICE_RELATION,
-        )
-    }?
-    .ok_or(STATUS_NOT_SUPPORTED)?;
-    let (first, rest) = reported.split_first().ok_or(STATUS_NOT_SUPPORTED)?;
-    for extra in rest {
-        // SAFETY: each device the driver reported comes referenced.
-        unsafe { object::dereference(*extra as *mut u8) };
-    }
-    Ok(*first)
+    // SAFETY: per the contract, `file` is an open file object whose related device is live.
+    let related = unsafe { super::node::Pdo::reference(crate::io::file::related_device(file)) };
+    let reported =
+        super::query::relations(&related, TARGET_DEVICE_RELATION)?.ok_or(STATUS_NOT_SUPPORTED)?;
+    let first = reported.into_iter().next().ok_or(STATUS_NOT_SUPPORTED)?;
+    // Any extra reported PDOs drop automatically with `reported`.
+    Ok(first.into_raw() as usize)
 }
 
 /// A report of `notification` for `device`, copied into a block for

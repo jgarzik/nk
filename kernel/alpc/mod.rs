@@ -58,7 +58,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use nk_alpc::{AlpcError, Engine, HandleTransfer, PortId, RemovedPort, Wake};
+use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
@@ -84,12 +84,39 @@ pub(super) const MAX_PORT_SEC_CTXS: usize = 1024;
 pub(super) const PORT_CONNECT: u32 = 0x0001;
 pub(super) const PORT_ALL_ACCESS: u32 = 0x001F_0001;
 
+/// Owned kernel object reference transferred via `ALPC_MESSAGE_HANDLE_ATTRIBUTE`.
+/// Non-`Copy` so dropping an unconsumed message releases the OB reference exactly once.
+pub(super) struct OwnedTransfer {
+    pub(super) object: ObRef,
+    pub(super) object_type: u32,
+    pub(super) granted_access: u32,
+}
+
+pub(super) type IocpTarget = (ObRef<completion::IoCompletion>, usize);
+pub(super) type CallbackTarget = (ObRef<crate::ex::callback::Callback>, usize);
+
 /// Kernel ALPC engine carrying typed per-port metadata, in-band send-time
-/// sender captures, and refcounted synchronous waiter events.
-pub(super) type KernelEngine = Engine<PortMeta, Option<CapturedSender>, Arc<WaiterEvent>>;
-pub(super) type KernelMessage = nk_alpc::Message<Option<CapturedSender>>;
-pub(super) type KernelWake = Wake<Arc<WaiterEvent>>;
-pub(super) type KernelReplyOutcome = nk_alpc::ReplyOutcome<Option<CapturedSender>>;
+/// sender captures, refcounted synchronous waiter events, owned handle
+/// transfers, and owned IOCP/callback targets.
+pub(super) type KernelEngine = Engine<
+    PortMeta,
+    Option<CapturedSender>,
+    Arc<WaiterEvent>,
+    OwnedTransfer,
+    IocpTarget,
+    CallbackTarget,
+>;
+pub(super) type KernelMessage = nk_alpc::Message<Option<CapturedSender>, OwnedTransfer>;
+pub(super) type KernelWake = Wake<Arc<WaiterEvent>, IocpTarget, CallbackTarget>;
+pub(super) type KernelReplyOutcome = nk_alpc::ReplyOutcome<Option<CapturedSender>, OwnedTransfer>;
+pub(super) type KernelRemovedPort = RemovedPort<
+    PortMeta,
+    Option<CapturedSender>,
+    Arc<WaiterEvent>,
+    OwnedTransfer,
+    IocpTarget,
+    CallbackTarget,
+>;
 
 /// Heap-allocated `KEVENT` owned via [`Arc`] so synchronous reply/connect
 /// waiters can never suffer a use-after-free on timeout races.
@@ -208,6 +235,10 @@ crate::define_right!(AlpcPort =>
 // immutable after initialization.
 unsafe impl object::SafeBody for AlpcPort {}
 
+// SAFETY: `AlpcPort::deleted` acquires `STATE` and removes `port_id` (dropping
+// its `PortMeta` and weak reference) before freeing the `AlpcPort` body.
+unsafe impl object::WeakGuarded<AlpcState> for AlpcPort {}
+
 impl AlpcPort {
     /// Signal this port's readiness event.
     pub(super) fn signal_ready(&self) {
@@ -261,13 +292,9 @@ pub(super) struct SecCtx {
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.
 #[derive(Default)]
 pub(super) struct PortMeta {
-    /// Exposed address of the live `AlpcPort` body (0 until `alloc_port_object`
-    /// attaches it, cleared when removed in `deleted`).
-    pub(super) body: usize,
-    /// Owned reference to the associated `IO_COMPLETION_TYPE` object, if any.
-    pub(super) iocp_ref: Option<ObRef>,
-    /// Owned reference to the associated `CALLBACK_TYPE` object, if any.
-    pub(super) callback_ref: Option<ObRef>,
+    /// Lock-witnessed weak reference to the live `AlpcPort` body (`None` until
+    /// `bind_port_body` attaches it, dropped when removed in `deleted`).
+    pub(super) body: Option<object::Weak<AlpcPort, AlpcState>>,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
@@ -718,22 +745,6 @@ pub(super) fn alpc_object_type_code(ty: *const object::ObjectType) -> u32 {
     }
 }
 
-/// Release a vec of unconsumed `HandleTransfer`s.
-pub(super) fn release_handle_transfers(handles: Vec<HandleTransfer>) {
-    for ht in handles {
-        release_handle_transfer(ht);
-    }
-}
-
-/// Release the kernel object reference carried by an unconsumed `HandleTransfer`.
-pub(super) fn release_handle_transfer(ht: HandleTransfer) {
-    if ht.object_body != 0 {
-        let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
-        // SAFETY: `HandleTransfer::object_body` owns one reference from `capture_send_attrs`.
-        unsafe { object::dereference(body) };
-    }
-}
-
 /// Global ALPC state protected by [`STATE`].
 ///
 /// Port bodies, sections, reserves, security contexts, IOCP/callback refs,
@@ -762,14 +773,13 @@ impl AlpcState {
         }
     }
 
-    pub(super) fn port_body(&self, id: PortId) -> Option<*mut AlpcPort> {
-        let addr = self.engine.port_meta(id)?.body;
-        (addr != 0).then(|| core::ptr::with_exposed_provenance_mut(addr))
+    pub(super) fn port_body(&self, id: PortId) -> Option<&object::Weak<AlpcPort, AlpcState>> {
+        self.engine.port_meta(id)?.body.as_ref()
     }
 
-    pub(super) fn set_port_body(&mut self, id: PortId, body: *mut AlpcPort) {
+    pub(super) fn set_port_body(&mut self, id: PortId, body: object::Weak<AlpcPort, AlpcState>) {
         if let Some(meta) = self.engine.port_meta_mut(id) {
-            meta.body = body.expose_provenance();
+            meta.body = Some(body);
         }
     }
 }
@@ -803,32 +813,21 @@ pub(super) struct ReadyWake {
 }
 
 impl ReadyWake {
-    pub(super) fn prepare(st: &AlpcState, wake: KernelWake) -> Self {
+    pub(super) fn prepare(
+        st: &crate::ex::pushlock::WriteGuard<'_, AlpcState>,
+        wake: KernelWake,
+    ) -> Self {
+        let witness = st.witness();
         let port = wake.port.and_then(|pid| {
-            let ptr = st.port_body(pid)?;
-            // SAFETY: `ptr` is live while `STATE` is held (removed in `deleted`).
-            unsafe { ObRef::<AlpcPort>::try_new_typed(ptr) }
-        });
-        let iocp = wake.iocp.and_then(|(body, key)| {
-            if body == 0 {
-                return None;
-            }
-            let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(body);
-            // SAFETY: `PortMeta::iocp_ref` keeps `ptr` referenced while under `STATE`.
-            unsafe { Some((ObRef::new_typed(ptr), key)) }
-        });
-        let callback = wake.callback.and_then(|(body, ctx)| {
-            if body == 0 {
-                return None;
-            }
-            let ptr = core::ptr::with_exposed_provenance_mut::<crate::ex::callback::Callback>(body);
-            // SAFETY: `PortMeta::callback_ref` keeps `ptr` referenced while under `STATE`.
-            unsafe { Some((ObRef::new_typed(ptr), ctx)) }
+            let body = st.port_body(pid)?;
+            // SAFETY: `body` lives in `STATE`'s port metadata table and is
+            // unlinked in `port::deleted` under `STATE` before freeing.
+            unsafe { body.upgrade(witness) }
         });
         Self {
             port,
-            iocp,
-            callback,
+            iocp: wake.iocp,
+            callback: wake.callback,
             waiter: wake.waiter,
         }
     }
@@ -857,16 +856,10 @@ impl ReadyWake {
 }
 
 /// Drain a removed port outside `STATE.lock()`: drop its `PortMeta` (sections,
-/// security contexts, IOCP/callback refs), dropped senders/waiters, release
-/// unconsumed transferred handles, and fire all prepared wakes.
-pub(super) fn finish_removed_port(
-    removed: RemovedPort<PortMeta, Option<CapturedSender>, Arc<WaiterEvent>>,
-    ready_wakes: Vec<ReadyWake>,
-) {
-    drop(removed.meta);
-    drop(removed.dropped_senders);
-    drop(removed.dropped_waiters);
-    release_handle_transfers(removed.dropped_handles);
+/// security contexts), IOCP/callback refs, dropped senders/waiters/handles,
+/// and fire all prepared wakes.
+pub(super) fn finish_removed_port(removed: KernelRemovedPort, ready_wakes: Vec<ReadyWake>) {
+    drop(removed);
     for rw in ready_wakes {
         rw.fire();
     }
@@ -890,13 +883,7 @@ pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::Mes
         (rem, ready, ao, aw)
     };
     drop(abandoned_waiter);
-    if let Some(nk_alpc::ReplyOutcome::Replied(m)) = abandoned_outcome {
-        if let Some(ht) = m.handle {
-            release_handle_transfer(ht);
-        }
-        release_handle_transfers(m.extra_handles);
-        drop(m.sender);
-    }
+    drop(abandoned_outcome);
     if let Some(mid) = pending_msg_id {
         remove_delivered_sender(mid.0);
     }

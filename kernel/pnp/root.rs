@@ -10,7 +10,7 @@
 //! succeeds what a bus driver succeeds for a device that is simply
 //! there.
 
-use super::node::{self, Node, State};
+use super::node::{self, Node, Pdo, State};
 use super::registry::{self, REG_DWORD, REG_MULTI_SZ, REG_SZ};
 use crate::io::{device, driver, irp};
 use crate::mm::pool;
@@ -80,22 +80,49 @@ pub unsafe fn complete_unchanged(request: *mut IRP) -> NTSTATUS {
     }
 }
 
-/// A `DEVICE_RELATIONS` naming `devices`, each referenced, in a pool
-/// block the receiver frees. Zero without memory.
-pub fn relations_of(devices: &[usize]) -> usize {
+/// A `DEVICE_RELATIONS` naming `devices`, each referenced for the receiver,
+/// in a pool block the receiver frees. Zero without memory.
+pub fn relations_of(devices: &[Pdo]) -> usize {
     let size = device_relations_size(devices.len().max(1));
     let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
     if block.is_null() {
         return 0;
     }
-    // SAFETY: a fresh block with room for the count and the pointers;
-    // each device is live, and referenced for the receiver.
+    // SAFETY: a fresh block with room for the count and the pointers; each
+    // `Pdo` owns a live OB reference whose clone transfers one reference to
+    // the receiver.
     unsafe {
         (&raw mut (*block).Count).write(devices.len() as u32);
-        let objects = (&raw mut (*block).Objects).cast::<usize>();
+        let objects = (&raw mut (*block).Objects).cast::<*mut DEVICE_OBJECT>();
         for (at, device) in devices.iter().enumerate() {
-            crate::ob::object::reference(*device as *mut u8);
-            objects.add(at).write(*device);
+            objects
+                .add(at)
+                .write(device.as_ob_ref().clone_ref().into_typed_raw());
+        }
+    }
+    block as usize
+}
+
+/// Raw-pointer variant of [`relations_of`] for bus-driver dispatch routines
+/// whose `DEVICE_OBJECT` pointers arrive from the WDK driver ABI.
+///
+/// # Safety
+/// Every entry in `devices` is a live `DEVICE_OBJECT` with a non-zero OB
+/// reference count.
+pub unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
+    let size = device_relations_size(devices.len().max(1));
+    let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
+    if block.is_null() {
+        return 0;
+    }
+    // SAFETY: a fresh block with room for the count and the pointers; each
+    // device is live per caller contract and referenced for the receiver.
+    unsafe {
+        (&raw mut (*block).Count).write(devices.len() as u32);
+        let objects = (&raw mut (*block).Objects).cast::<*mut DEVICE_OBJECT>();
+        for (at, &device) in devices.iter().enumerate() {
+            crate::ob::object::reference(device.cast());
+            objects.add(at).write(device);
         }
     }
     block as usize
@@ -138,11 +165,11 @@ fn discover_registry_devices() {
             let Some(pdo) = new_device() else {
                 continue;
             };
-            let mut found = Node::new(pdo as usize, root_pdo, 1);
+            // SAFETY: fresh PDO owned by PnpManager; take the tree's OB reference.
+            let mut found = Node::new(unsafe { Pdo::reference(pdo) }, root_pdo, 1);
             found.instance = instance;
             found.device_id = format!("ROOT\\{device_key}");
-            // SAFETY: fresh PDO owned by PnpManager.
-            if unsafe { adopt(pdo, found) }.is_none() {
+            if adopt(found).is_none() {
                 // SAFETY: never adopted.
                 unsafe { device::IoDeleteDevice(pdo) };
             }
@@ -190,15 +217,13 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
             IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
                 BUS_RELATIONS if is_root => {
                     discover_registry_devices();
-                    let children = node::get(device as usize)
-                        .map(|node| node.children)
-                        .unwrap_or_default();
+                    let children = node::children_pdos(device as usize);
                     match relations_of(&children) {
                         0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                         list => complete(request, STATUS_SUCCESS, list),
                     }
                 }
-                TARGET_DEVICE_RELATION if !is_root => match relations_of(&[device as usize]) {
+                TARGET_DEVICE_RELATION if !is_root => match relations_of_raw(&[device]) {
                     0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                     list => complete(request, STATUS_SUCCESS, list),
                 },
@@ -286,7 +311,8 @@ pub fn init() -> Result<(), &'static str> {
     DRIVER.init(made);
     let root = new_device().ok_or("no memory for the root device")?;
     ROOT.init(root);
-    let mut top = Node::new(root as usize, 0, 0);
+    // SAFETY: root PDO just created by PnpManager; take the tree's OB reference.
+    let mut top = Node::new(unsafe { Pdo::reference(root) }, 0, 0);
     top.instance = ROOT_INSTANCE.into();
     top.state = State::Started;
     // Windows' root: unique, silently installed, usable raw.
@@ -302,8 +328,7 @@ pub fn init() -> Result<(), &'static str> {
             )
         })
         .map_err(|_| "the root device's key could not be written")?;
-    // SAFETY: a device of the manager's, just made.
-    unsafe { adopt(root, top) }.ok_or("no memory for the root device's node")
+    adopt(top).ok_or("no memory for the root device's node")
 }
 
 /// A device of the manager's: unnamed for the root, else named by the
@@ -341,22 +366,12 @@ fn new_device() -> Option<*mut DEVICE_OBJECT> {
     Some(made)
 }
 
-/// Enter `node` in the tree for `device`, which the tree then holds a
-/// reference to, and point the device at it.
-///
-/// # Safety
-/// `device` is a live device of the manager's.
-unsafe fn adopt(device: *mut DEVICE_OBJECT, node: Node) -> Option<()> {
-    // Take the tree's OB reference BEFORE inserting `node` into `TREE` so no
-    // concurrent removal/lookup can observe the node without its reference.
-    // SAFETY: a live device of the manager's.
-    unsafe { crate::ob::object::reference(device.cast()) };
-    let Some(address) = node::insert(node) else {
-        // SAFETY: balances `reference` above.
-        unsafe { crate::ob::object::dereference(device.cast()) };
-        return None;
-    };
-    // SAFETY: a live device of the manager's.
+/// Enter `node` (which already carries the tree's [`Pdo`] reference) in the
+/// tree and point its `DEVICE_OBJECT` at the new `DEVICE_NODE`.
+fn adopt(node: Node) -> Option<()> {
+    let device = node.pdo_ref().as_ptr();
+    let address = node::insert(node)?;
+    // SAFETY: `device` is kept alive by the `Pdo` reference now held in `TREE`.
     unsafe {
         (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(address as PVOID);
     }
@@ -385,7 +400,8 @@ pub fn report_detected_device(
         return Err(STATUS_OBJECT_NAME_COLLISION);
     }
     let pdo = new_device().ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let mut found = Node::new(pdo as usize, root() as usize, 1);
+    // SAFETY: fresh PDO created by PnpManager; take the tree's OB reference.
+    let mut found = Node::new(unsafe { Pdo::reference(pdo) }, root() as usize, 1);
     found.instance = instance;
     found.reported = true;
     found.device_id = format!("ROOT\\{service}");
@@ -413,8 +429,7 @@ pub fn report_detected_device(
             &[("DeviceReported", REG_DWORD, &1u32.to_le_bytes())],
         )
     });
-    // SAFETY: a device of the manager's, just made.
-    if written.is_err() || unsafe { adopt(pdo, found) }.is_none() {
+    if written.is_err() || adopt(found).is_none() {
         // SAFETY: the device just made, which nothing else knows.
         unsafe { device::IoDeleteDevice(pdo) };
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -540,7 +555,8 @@ pub unsafe extern "C" fn IoReportRootDevice(driver: *mut nk_ntabi::io::DRIVER_OB
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let device_id = format!("ROOT\\{service}");
-    let mut found = Node::new(pdo as usize, root() as usize, 1);
+    // SAFETY: fresh PDO created by PnpManager; take the tree's OB reference.
+    let mut found = Node::new(unsafe { Pdo::reference(pdo) }, root() as usize, 1);
     found.instance = instance;
     found.reported = false;
     found.device_id = device_id.clone();
@@ -551,8 +567,7 @@ pub unsafe extern "C" fn IoReportRootDevice(driver: *mut nk_ntabi::io::DRIVER_OB
         .flat_map(u16::to_le_bytes)
         .collect();
     let written = crate::cm::write_path(&key, &[("HardwareID", REG_MULTI_SZ, &hw_bytes)]);
-    // SAFETY: fresh PDO owned by PnpManager.
-    if written.is_err() || unsafe { adopt(pdo, found) }.is_none() {
+    if written.is_err() || adopt(found).is_none() {
         // SAFETY: never adopted.
         unsafe { device::IoDeleteDevice(pdo) };
         return STATUS_INSUFFICIENT_RESOURCES;

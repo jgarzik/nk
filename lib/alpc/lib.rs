@@ -82,9 +82,10 @@ pub struct HandleTransfer {
     pub granted_access: u32,
 }
 
-/// A queued ALPC message carrying caller-defined sender metadata `S`.
+/// A queued ALPC message carrying caller-defined sender metadata `S` and
+/// handle-transfer payload `H`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message<S = ()> {
+pub struct Message<S = (), H = HandleTransfer> {
     pub id: MessageId,
     pub msg_type: u16,
     pub data_info_offset: u16,
@@ -103,19 +104,19 @@ pub struct Message<S = ()> {
     pub expects_reply: bool,
     pub payload: Vec<u8>,
     pub view: Option<ViewTransfer>,
-    pub handle: Option<HandleTransfer>,
+    pub handle: Option<H>,
     /// Additional handles beyond `handle` for indirect multi-handle transfers
     /// (`ALPC_HANDLEFLG_DUPLICATE_INDIRECT`). Empty (zero-alloc) for normal messages.
-    pub extra_handles: Vec<HandleTransfer>,
+    pub extra_handles: Vec<H>,
     /// In-band authenticated sender metadata captured at send time.
     pub sender: S,
 }
 
 /// Outcome of a synchronous reply or connection wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplyOutcome<S = ()> {
+pub enum ReplyOutcome<S = (), H = HandleTransfer> {
     /// Reply arrived with message data.
-    Replied(Message<S>),
+    Replied(Message<S, H>),
     /// Connection was accepted (`server_comm` created) with optional reply payload.
     Accepted {
         server_comm: PortId,
@@ -143,7 +144,7 @@ pub enum AlpcError {
 }
 
 /// Per-port state inside [`Engine`].
-struct PortState<P, S> {
+struct PortState<P, S, H, I, C> {
     id: PortId,
     role: PortRole,
     flags: u32,
@@ -155,17 +156,17 @@ struct PortState<P, S> {
     sequence_no: u32,
     disconnected: bool,
     /// Incoming messages queued for receivers on this port.
-    inbox: VecDeque<Message<S>>,
-    /// Opaque IOCP association (kernel object pointer + completion key).
-    iocp: Option<(usize, usize)>,
-    /// Opaque kernel callback association (`PCALLBACK_OBJECT` + context).
-    callback: Option<(usize, usize)>,
+    inbox: VecDeque<Message<S, H>>,
+    /// Associated IOCP target (e.g. `(ObRef<IoCompletion>, completion_key)`).
+    iocp: Option<I>,
+    /// Associated kernel callback target (e.g. `(ObRef<Callback>, context)`).
+    callback: Option<C>,
     /// Caller-owned per-port metadata (e.g. port body, sections, security contexts).
     meta: P,
 }
 
 /// A pending synchronous request or connection awaiting a reply.
-struct PendingSlot<S, W> {
+struct PendingSlot<S, W, H> {
     id: MessageId,
     /// Port waiting for this reply (`ClientComm` for connect/client requests,
     /// `ServerComm` or `Connection` for server-to-client requests).
@@ -186,24 +187,24 @@ struct PendingSlot<S, W> {
     /// Client's `PORT_MESSAGE.ClientViewSizeOrCallbackId` to echo on async replies.
     callback_id: usize,
     /// Completed outcome once resolved (`None` while still pending).
-    outcome: Option<ReplyOutcome<S>>,
+    outcome: Option<ReplyOutcome<S, H>>,
 }
 
 /// A notification the kernel should deliver after dropping the engine lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wake<W = ()> {
+pub struct Wake<W = (), I = (usize, usize), C = (usize, usize)> {
     /// Port whose waitable event / IOCP should be signaled, if any.
     pub port: Option<PortId>,
-    /// Associated IOCP `(body, completion_key)` if the destination port has one.
-    pub iocp: Option<(usize, usize)>,
-    /// Associated kernel callback `(callback_body, callback_context)` if the
-    /// destination port has one (`AlpcRegisterCallbackInformation`).
-    pub callback: Option<(usize, usize)>,
+    /// Associated IOCP target if the destination port has one.
+    pub iocp: Option<I>,
+    /// Associated kernel callback target if the destination port has one
+    /// (`AlpcRegisterCallbackInformation`).
+    pub callback: Option<C>,
     /// Synchronous waiter handle of a resolved pending slot.
     pub waiter: Option<W>,
 }
 
-impl<W> Wake<W> {
+impl<W, I, C> Wake<W, I, C> {
     pub const fn none() -> Self {
         Self {
             port: None,
@@ -216,30 +217,53 @@ impl<W> Wake<W> {
 
 /// Resources drained by [`Engine::remove_port`] so the caller can drop all
 /// kernel object references and fire wakes outside the engine lock.
-pub struct RemovedPort<P = (), S = (), W = ()> {
+pub struct RemovedPort<
+    P = (),
+    S = (),
+    W = (),
+    H = HandleTransfer,
+    I = (usize, usize),
+    C = (usize, usize),
+> {
     pub meta: Option<P>,
-    pub wakes: Vec<Wake<W>>,
-    pub dropped_handles: Vec<HandleTransfer>,
+    pub wakes: Vec<Wake<W, I, C>>,
+    pub dropped_handles: Vec<H>,
     pub dropped_senders: Vec<S>,
     pub dropped_waiters: Vec<W>,
+    pub dropped_iocp: Option<I>,
+    pub dropped_callback: Option<C>,
 }
+
+/// Return type of [`Engine::begin_connect`].
+pub type ConnectResult<W, I, C> = Result<(PortId, MessageId, Wake<W, I, C>), AlpcError>;
+
+/// Return type of [`Engine::accept_connect`] and [`Engine::accept_connect_any`].
+pub type AcceptResult<W, I, C> = Result<(Option<PortId>, Wake<W, I, C>), AlpcError>;
 
 /// Pure ALPC state machine parameterized over per-port metadata `P`,
-/// per-message sender payload `S`, and synchronous waiter handle `W`.
-pub struct Engine<P = (), S = (), W = ()> {
+/// per-message sender payload `S`, synchronous waiter handle `W`, transferred
+/// handle payload `H`, IOCP target `I`, and callback target `C`.
+pub struct Engine<
+    P = (),
+    S = (),
+    W = (),
+    H = HandleTransfer,
+    I = (usize, usize),
+    C = (usize, usize),
+> {
     next_port: u64,
     next_msg: u32,
-    ports: Vec<PortState<P, S>>,
-    pending: Vec<PendingSlot<S, W>>,
+    ports: Vec<PortState<P, S, H, I, C>>,
+    pending: Vec<PendingSlot<S, W, H>>,
 }
 
-impl<P: Default, S: Default, W> Default for Engine<P, S, W> {
+impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Default for Engine<P, S, W, H, I, C> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P: Default, S: Default, W> Engine<P, S, W> {
+impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> {
     pub const fn new() -> Self {
         Self {
             next_port: 1,
@@ -261,11 +285,11 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         id
     }
 
-    fn port(&self, id: PortId) -> Option<&PortState<P, S>> {
+    fn port(&self, id: PortId) -> Option<&PortState<P, S, H, I, C>> {
         self.ports.iter().find(|p| p.id == id)
     }
 
-    fn port_mut(&mut self, id: PortId) -> Option<&mut PortState<P, S>> {
+    fn port_mut(&mut self, id: PortId) -> Option<&mut PortState<P, S, H, I, C>> {
         self.ports.iter_mut().find(|p| p.id == id)
     }
 
@@ -413,27 +437,39 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
     }
 
     /// Associate an I/O completion port with `port_id`
-    /// (`AlpcAssociateCompletionPortInformation`).
+    /// (`AlpcAssociateCompletionPortInformation`), returning any previous
+    /// association so the caller can drop it outside the engine lock.
+    /// `iocp` is only consumed on `Ok`.
     pub fn associate_iocp(
         &mut self,
         port_id: PortId,
-        iocp: Option<(usize, usize)>,
-    ) -> Result<(), AlpcError> {
+        iocp: &mut Option<I>,
+    ) -> Result<Option<I>, AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        p.iocp = iocp;
-        Ok(())
+        Ok(core::mem::replace(&mut p.iocp, iocp.take()))
+    }
+
+    /// Borrow the IOCP target currently associated with `port_id`.
+    pub fn port_iocp(&self, port_id: PortId) -> Option<&I> {
+        self.port(port_id)?.iocp.as_ref()
     }
 
     /// Associate a kernel callback object + context with `port_id`
-    /// (`AlpcRegisterCallbackInformation`, kernel-mode only).
+    /// (`AlpcRegisterCallbackInformation`, kernel-mode only), returning any
+    /// previous association so the caller can drop it outside the engine lock.
+    /// `callback` is only consumed on `Ok`.
     pub fn associate_callback(
         &mut self,
         port_id: PortId,
-        callback: Option<(usize, usize)>,
-    ) -> Result<(), AlpcError> {
+        callback: &mut Option<C>,
+    ) -> Result<Option<C>, AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        p.callback = callback;
-        Ok(())
+        Ok(core::mem::replace(&mut p.callback, callback.take()))
+    }
+
+    /// Borrow the callback target currently associated with `port_id`.
+    pub fn port_callback(&self, port_id: PortId) -> Option<&C> {
+        self.port(port_id)?.callback.as_ref()
     }
 
     /// Query basic port info: `(flags, sequence_no, port_context, max_message_len)`.
@@ -476,8 +512,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         max_message_len: usize,
         impersonation_level: u32,
         sender: &mut S,
-    ) -> Result<(PortId, MessageId, Wake<W>), AlpcError> {
-        let (conn_max, conn_iocp, conn_cb) = {
+    ) -> ConnectResult<W, I, C> {
+        let conn_max = {
             let c = self.port(conn_port).ok_or(AlpcError::InvalidPort)?;
             if c.disconnected || !matches!(c.role, PortRole::Connection) {
                 return Err(AlpcError::Disconnected);
@@ -487,7 +523,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             {
                 return Err(AlpcError::QuotaExceeded);
             }
-            (c.max_message_len, c.iocp, c.callback)
+            c.max_message_len
         };
         let eff_max = if max_message_len == 0 {
             conn_max
@@ -543,6 +579,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         });
 
         let c = self.port_mut(conn_port).expect("validated above");
+        let conn_iocp = c.iocp.clone();
+        let conn_cb = c.callback.clone();
         c.sequence_no = c.sequence_no.wrapping_add(1);
         let seq = c.sequence_no;
         c.queued_bytes = c.queued_bytes.saturating_add(payload.len());
@@ -591,7 +629,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         reply_view: Option<ViewTransfer>,
         flags: u32,
         max_message_len: usize,
-    ) -> Result<(Option<PortId>, Wake<W>), AlpcError> {
+    ) -> AcceptResult<W, I, C> {
         let slot_idx = self
             .pending
             .iter()
@@ -625,7 +663,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         reply_view: Option<ViewTransfer>,
         flags: u32,
         max_message_len: usize,
-    ) -> Result<(Option<PortId>, Wake<W>), AlpcError> {
+    ) -> AcceptResult<W, I, C> {
         let slot_idx = self
             .pending
             .iter()
@@ -652,7 +690,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         reply_view: Option<ViewTransfer>,
         flags: u32,
         max_message_len: usize,
-    ) -> Result<(Option<PortId>, Wake<W>), AlpcError> {
+    ) -> AcceptResult<W, I, C> {
         let conn_port = self.pending[slot_idx].responder_port;
         let msg_id = self.pending[slot_idx].id;
         let client_port = self.pending[slot_idx].waiter_port;
@@ -693,8 +731,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                     cp.disconnected = true;
                     wake = Wake {
                         port: Some(client_port),
-                        iocp: cp.iocp,
-                        callback: cp.callback,
+                        iocp: cp.iocp.clone(),
+                        callback: cp.callback.clone(),
                         waiter: None,
                     };
                 }
@@ -789,8 +827,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                 });
                 wake = Wake {
                     port: Some(client_port),
-                    iocp: cp.iocp,
-                    callback: cp.callback,
+                    iocp: cp.iocp.clone(),
+                    callback: cp.callback.clone(),
                     waiter: None,
                 };
             }
@@ -817,7 +855,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Pop the next queued message from `port_id`'s inbox (if any). Once the
     /// inbox of a disconnected port is drained, returns `Err(Disconnected)`.
-    pub fn try_receive(&mut self, port_id: PortId) -> Result<Option<Message<S>>, AlpcError> {
+    pub fn try_receive(&mut self, port_id: PortId) -> Result<Option<Message<S, H>>, AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
         if let Some(msg) = p.inbox.pop_front() {
             p.queued_bytes = p.queued_bytes.saturating_sub(msg.payload.len());
@@ -831,7 +869,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Send a reply to an existing pending request (`msg_id`).
     ///
-    /// `sender` is only consumed on `Ok`.
+    /// `handle` and `sender` are only consumed on `Ok`.
     #[allow(clippy::too_many_arguments)]
     pub fn send_reply(
         &mut self,
@@ -841,10 +879,10 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         client_tid: usize,
         payload: Vec<u8>,
         view: Option<ViewTransfer>,
-        handle: Option<HandleTransfer>,
+        handle: &mut Option<H>,
         max_impersonation: u32,
         sender: &mut S,
-    ) -> Result<Wake<W>, AlpcError> {
+    ) -> Result<Wake<W, I, C>, AlpcError> {
         let port = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
         let eff_imp = port.impersonation_level.min(max_impersonation.min(3));
         let conn_of_sender = match port.role {
@@ -881,16 +919,18 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                     _ => (waiter_port, 0),
                 }
             };
-            let (dest_iocp, dest_cb) = {
+            {
                 let d = self.port(deliver_port).ok_or(AlpcError::Disconnected)?;
                 if d.disconnected {
                     return Err(AlpcError::Disconnected);
                 }
-                (d.iocp, d.callback)
-            };
+            }
             let slot = self.pending.swap_remove(slot_idx);
+            let taken_handle = handle.take();
             let taken_sender = core::mem::take(sender);
             let d = self.port_mut(deliver_port).expect("validated above");
+            let dest_iocp = d.iocp.clone();
+            let dest_cb = d.callback.clone();
             d.sequence_no = d.sequence_no.wrapping_add(1);
             let seq = d.sequence_no;
             d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
@@ -909,7 +949,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                 expects_reply: false,
                 payload,
                 view,
-                handle,
+                handle: taken_handle,
                 extra_handles: Vec::new(),
                 sender: taken_sender,
             });
@@ -921,6 +961,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             });
         }
 
+        let taken_handle = handle.take();
         let taken_sender = core::mem::take(sender);
         let w = self.pending[slot_idx].waiter.take();
         self.pending[slot_idx].outcome = Some(ReplyOutcome::Replied(Message {
@@ -938,7 +979,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             expects_reply: false,
             payload,
             view,
-            handle,
+            handle: taken_handle,
             extra_handles: Vec::new(),
             sender: taken_sender,
         }));
@@ -1003,8 +1044,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
     /// listening connection port if sent from a `ClientComm`).
     ///
     /// When `expects_reply` is true, registers a pending reply slot with
-    /// `waiter` and returns its assigned [`MessageId`]. `waiter` and `sender`
-    /// are only consumed on `Ok`.
+    /// `waiter` and returns its assigned [`MessageId`]. `handle`, `waiter`, and
+    /// `sender` are only consumed on `Ok`.
     #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &mut self,
@@ -1016,12 +1057,12 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         message_context: usize,
         payload: Vec<u8>,
         view: Option<ViewTransfer>,
-        handle: Option<HandleTransfer>,
+        handle: &mut Option<H>,
         expects_reply: bool,
         waiter: &mut Option<W>,
         max_impersonation: u32,
         sender: &mut S,
-    ) -> Result<(MessageId, Wake<W>), AlpcError> {
+    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
         self.send_message_inner(
             sender_port,
             msg_type,
@@ -1055,12 +1096,12 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         message_context: usize,
         payload: Vec<u8>,
         view: Option<ViewTransfer>,
-        handle: Option<HandleTransfer>,
+        handle: &mut Option<H>,
         expects_reply: bool,
         waiter: &mut Option<W>,
         max_impersonation: u32,
         sender: &mut S,
-    ) -> Result<(MessageId, Wake<W>), AlpcError> {
+    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
         self.send_message_inner(
             sender_port,
             msg_type,
@@ -1090,13 +1131,13 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         message_context: usize,
         payload: Vec<u8>,
         view: Option<ViewTransfer>,
-        handle: Option<HandleTransfer>,
+        handle: &mut Option<H>,
         expects_reply: bool,
         waiter: &mut Option<W>,
         max_impersonation: u32,
         sender: &mut S,
         allow_connection_send: bool,
-    ) -> Result<(MessageId, Wake<W>), AlpcError> {
+    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
         let (dest_port, port_context, max_len, sender_imp) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             if p.disconnected {
@@ -1127,7 +1168,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             return Err(AlpcError::MessageTooLong);
         }
 
-        let (dest_iocp, dest_cb) = {
+        {
             let d = self.port(dest_port).ok_or(AlpcError::Disconnected)?;
             if d.disconnected {
                 return Err(AlpcError::Disconnected);
@@ -1137,8 +1178,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             {
                 return Err(AlpcError::QuotaExceeded);
             }
-            (d.iocp, d.callback)
-        };
+        }
 
         if expects_reply {
             self.pending
@@ -1155,6 +1195,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             LPC_DATAGRAM
         };
         let eff_imp = sender_imp.min(max_impersonation.min(3));
+        let taken_handle = handle.take();
         let taken_sender = core::mem::take(sender);
 
         if expects_reply {
@@ -1174,6 +1215,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         }
 
         let d = self.port_mut(dest_port).expect("validated above");
+        let dest_iocp = d.iocp.clone();
+        let dest_cb = d.callback.clone();
         d.sequence_no = d.sequence_no.wrapping_add(1);
         let seq = d.sequence_no;
         d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
@@ -1192,7 +1235,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             expects_reply,
             payload,
             view,
-            handle,
+            handle: taken_handle,
             extra_handles: Vec::new(),
             sender: taken_sender,
         });
@@ -1210,7 +1253,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Take the resolved outcome of a pending wait (`msg_id`), removing the
     /// slot if resolved. Returns `None` if still pending.
-    pub fn take_reply(&mut self, msg_id: MessageId) -> Option<ReplyOutcome<S>> {
+    pub fn take_reply(&mut self, msg_id: MessageId) -> Option<ReplyOutcome<S, H>> {
         let idx = self.pending.iter().position(|s| s.id == msg_id)?;
         self.pending[idx].outcome.as_ref()?;
         let slot = self.pending.swap_remove(idx);
@@ -1219,11 +1262,12 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Attach additional indirect handles (`ALPC_HANDLEFLG_DUPLICATE_INDIRECT`)
     /// to an already-enqueued inbox message or resolved pending reply.
+    /// `extra` is only consumed if the target message is found.
     pub fn set_message_extra_handles(
         &mut self,
         dest_port: Option<PortId>,
         msg_id: MessageId,
-        extra: Vec<HandleTransfer>,
+        extra: &mut Vec<H>,
     ) {
         if extra.is_empty() {
             return;
@@ -1232,20 +1276,23 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             && let Some(p) = self.port_mut(dp)
             && let Some(m) = p.inbox.iter_mut().rev().find(|m| m.id == msg_id)
         {
-            m.extra_handles = extra;
+            m.extra_handles = core::mem::take(extra);
             return;
         }
         if let Some(slot) = self.pending.iter_mut().find(|s| s.id == msg_id)
             && let Some(ReplyOutcome::Replied(ref mut m)) = slot.outcome
         {
-            m.extra_handles = extra;
+            m.extra_handles = core::mem::take(extra);
         }
     }
 
     /// Remove a pending slot on caller timeout (so late replies don't leak),
     /// returning both any resolved outcome and any unconsumed waiter handle so
     /// the caller can drop them outside the engine lock.
-    pub fn abandon_pending(&mut self, msg_id: MessageId) -> (Option<ReplyOutcome<S>>, Option<W>) {
+    pub fn abandon_pending(
+        &mut self,
+        msg_id: MessageId,
+    ) -> (Option<ReplyOutcome<S, H>>, Option<W>) {
         let Some(idx) = self.pending.iter().position(|s| s.id == msg_id) else {
             return (None, None);
         };
@@ -1264,7 +1311,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
         &mut self,
         caller_port: PortId,
         msg_id: MessageId,
-    ) -> Result<(Wake<W>, Vec<HandleTransfer>, Vec<S>), AlpcError> {
+    ) -> Result<(Wake<W, I, C>, Vec<H>, Vec<S>), AlpcError> {
         if self.port(caller_port).is_none() {
             return Err(AlpcError::InvalidPort);
         }
@@ -1339,7 +1386,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
     /// receive-only waiters blocked on this port or its disconnected peers, and
     /// notifies the server's connection port with `LPC_PORT_CLOSED` when a
     /// `ClientComm` disconnects.
-    pub fn disconnect(&mut self, port_id: PortId) -> Vec<Wake<W>> {
+    pub fn disconnect(&mut self, port_id: PortId) -> Vec<Wake<W, I, C>> {
         let mut wakes = Vec::new();
         let role = {
             let Some(p) = self.port_mut(port_id) else {
@@ -1392,8 +1439,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             if let Some(p) = self.port(wp) {
                 wakes.push(Wake {
                     port: Some(wp),
-                    iocp: p.iocp,
-                    callback: p.callback,
+                    iocp: p.iocp.clone(),
+                    callback: p.callback.clone(),
                     waiter: None,
                 });
             }
@@ -1426,8 +1473,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                 {
                     c.sequence_no = c.sequence_no.wrapping_add(1);
                     let seq = c.sequence_no;
-                    let iocp = c.iocp;
-                    let cb = c.callback;
+                    let iocp = c.iocp.clone();
+                    let cb = c.callback.clone();
                     c.inbox.push_back(Message {
                         id: msg_id,
                         msg_type: LPC_PORT_CLOSED,
@@ -1493,8 +1540,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                 if async_peer_wake && let Some(cp) = self.port(peer) {
                     wakes.push(Wake {
                         port: Some(peer),
-                        iocp: cp.iocp,
-                        callback: cp.callback,
+                        iocp: cp.iocp.clone(),
+                        callback: cp.callback.clone(),
                         waiter: None,
                     });
                 }
@@ -1547,8 +1594,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                     if let Some(p) = self.port(wp) {
                         wakes.push(Wake {
                             port: Some(wp),
-                            iocp: p.iocp,
-                            callback: p.callback,
+                            iocp: p.iocp.clone(),
+                            callback: p.callback.clone(),
                             waiter: None,
                         });
                     }
@@ -1563,7 +1610,7 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
     /// so the caller can retry with a larger buffer without losing the message).
     /// Returns `None` on success, or `Some(msg)` if `port_id` no
     /// longer exists.
-    pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S>) -> Option<Message<S>> {
+    pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S, H>) -> Option<Message<S, H>> {
         let Some(p) = self.port_mut(port_id) else {
             return Some(msg);
         };
@@ -1573,14 +1620,16 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
     }
 
     /// Permanently remove `port_id` from the engine (on object delete),
-    /// returning the port's metadata `P`, wake notifications, and any
-    /// unconsumed handles, senders, or waiters so the kernel can release all
-    /// object references outside the engine lock.
-    pub fn remove_port(&mut self, port_id: PortId) -> RemovedPort<P, S, W> {
+    /// returning the port's metadata `P`, wake notifications, IOCP/callback
+    /// targets, and any unconsumed handles, senders, or waiters so the kernel
+    /// can release all object references outside the engine lock.
+    pub fn remove_port(&mut self, port_id: PortId) -> RemovedPort<P, S, W, H, I, C> {
         let wakes = self.disconnect(port_id);
         let mut dropped_handles = Vec::new();
         let mut dropped_senders = Vec::new();
         let mut dropped_waiters = Vec::new();
+        let mut dropped_iocp = None;
+        let mut dropped_callback = None;
         let meta = if let Some(pos) = self.ports.iter().position(|p| p.id == port_id) {
             let mut removed = self.ports.swap_remove(pos);
             while let Some(msg) = removed.inbox.pop_front() {
@@ -1590,6 +1639,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
                 dropped_handles.extend(msg.extra_handles);
                 dropped_senders.push(msg.sender);
             }
+            dropped_iocp = removed.iocp.take();
+            dropped_callback = removed.callback.take();
             Some(removed.meta)
         } else {
             None
@@ -1630,6 +1681,8 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
             dropped_handles,
             dropped_senders,
             dropped_waiters,
+            dropped_iocp,
+            dropped_callback,
         }
     }
 }
@@ -1648,7 +1701,8 @@ mod tests {
     fn connect_accept_request_reply_and_disconnect_lifecycle() {
         let mut eng = TestEngine::new();
         let conn = eng.create_connection_port(0, 4096).unwrap();
-        eng.associate_iocp(conn, Some((0x1111, 0x2222))).unwrap();
+        eng.associate_iocp(conn, &mut Some((0x1111, 0x2222)))
+            .unwrap();
 
         // Client initiates connect with payload.
         let mut w_conn = Some(0xA000);
@@ -1713,7 +1767,7 @@ mod tests {
                 0,
                 b"ping".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut w_req,
                 SECURITY_IMPERSONATION,
@@ -1740,7 +1794,7 @@ mod tests {
                 8,
                 b"pong".to_vec(),
                 None,
-                None,
+                &mut None,
                 SECURITY_IMPERSONATION,
                 &mut (),
             )
@@ -1800,7 +1854,7 @@ mod tests {
                 0,
                 b"a".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x20),
                 SECURITY_IMPERSONATION,
@@ -1824,7 +1878,7 @@ mod tests {
                 0,
                 b"b".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x30),
                 SECURITY_IMPERSONATION,
@@ -1903,7 +1957,7 @@ mod tests {
             0,
             vec![0xAA; 40],
             None,
-            None,
+            &mut None,
             false,
             &mut None,
             SECURITY_IMPERSONATION,
@@ -1919,7 +1973,7 @@ mod tests {
             0,
             vec![0xBB; 40],
             None,
-            None,
+            &mut None,
             false,
             &mut None,
             SECURITY_IMPERSONATION,
@@ -1936,7 +1990,7 @@ mod tests {
                 0,
                 vec![0xCC; 1],
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -1955,7 +2009,7 @@ mod tests {
                 0,
                 vec![0xDD; 64],
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -1972,7 +2026,7 @@ mod tests {
             0,
             vec![0xEE; 60],
             None,
-            None,
+            &mut None,
             false,
             &mut None,
             SECURITY_IMPERSONATION,
@@ -2020,7 +2074,7 @@ mod tests {
                 0,
                 b"h1".to_vec(),
                 None,
-                Some(h1),
+                &mut Some(h1),
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2045,7 +2099,7 @@ mod tests {
                 0,
                 b"h2".to_vec(),
                 None,
-                Some(h2),
+                &mut Some(h2),
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2112,7 +2166,7 @@ mod tests {
                 0,
                 b"user".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut w_user,
                 SECURITY_IMPERSONATION,
@@ -2132,7 +2186,7 @@ mod tests {
                 0,
                 b"kmode".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(11),
                 SECURITY_IMPERSONATION,
@@ -2301,7 +2355,7 @@ mod tests {
                 0,
                 b"req".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x50),
                 SECURITY_IMPERSONATION,
@@ -2324,7 +2378,7 @@ mod tests {
                 8,
                 b"ok".to_vec(),
                 None,
-                Some(h_reply),
+                &mut Some(h_reply),
                 SECURITY_IMPERSONATION,
                 &mut (),
             )
@@ -2342,7 +2396,7 @@ mod tests {
                 0,
                 b"dg".to_vec(),
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2367,7 +2421,7 @@ mod tests {
                 0,
                 vec![0; 65],
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2387,7 +2441,7 @@ mod tests {
                 0,
                 b"cb1".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x60),
                 SECURITY_IMPERSONATION,
@@ -2411,7 +2465,7 @@ mod tests {
                 0,
                 b"cb2".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x70),
                 SECURITY_IMPERSONATION,
@@ -2430,7 +2484,7 @@ mod tests {
                 0,
                 b"x".to_vec(),
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2480,7 +2534,7 @@ mod tests {
                 0,
                 b"x".to_vec(),
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2519,7 +2573,7 @@ mod tests {
                 0,
                 b"hi".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0x88),
                 SECURITY_IMPERSONATION,
@@ -2593,7 +2647,7 @@ mod tests {
                 0,
                 b"secret".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut Some(0xA1),
                 SECURITY_IMPERSONATION,
@@ -2642,7 +2696,8 @@ mod tests {
             .unwrap();
         let srv = srv.unwrap();
         let _ = eng.take_reply(cmid);
-        eng.associate_iocp(client, Some((0x5555, 0x6666))).unwrap();
+        eng.associate_iocp(client, &mut Some((0x5555, 0x6666)))
+            .unwrap();
 
         // Client sends an async request (`expects_reply = true, waiter = None`)
         // with a per-message `MessageContext` and SecurityIdentification clamp.
@@ -2656,7 +2711,7 @@ mod tests {
                 0xABCD,
                 b"async-req".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut None,
                 1,
@@ -2679,7 +2734,7 @@ mod tests {
                 2,
                 b"async-rep".to_vec(),
                 None,
-                None,
+                &mut None,
                 SECURITY_IMPERSONATION,
                 &mut (),
             )
@@ -2699,7 +2754,7 @@ mod tests {
     fn callback_association_and_multi_handle_transfer_drain_on_cancel() {
         let mut eng = TestEngine::new();
         let conn = eng.create_connection_port(0, 1024).unwrap();
-        eng.associate_callback(conn, Some((0x7000, 0x8000)))
+        eng.associate_callback(conn, &mut Some((0x7000, 0x8000)))
             .unwrap();
         let (client, cmid, wake) = eng
             .begin_connect(
@@ -2746,14 +2801,14 @@ mod tests {
                 0,
                 b"mh".to_vec(),
                 None,
-                Some(h1),
+                &mut Some(h1),
                 true,
                 &mut Some(0x99),
                 SECURITY_IMPERSONATION,
                 &mut (),
             )
             .unwrap();
-        eng.set_message_extra_handles(wake_m.port, mid, vec![h2]);
+        eng.set_message_extra_handles(wake_m.port, mid, &mut vec![h2]);
         let (cw, drained, _) = eng.cancel_message(client, mid).unwrap();
         assert_eq!(cw.waiter, Some(0x99));
         assert_eq!(drained, vec![h1, h2]);
@@ -2783,7 +2838,8 @@ mod tests {
             .unwrap();
         let srv = srv.unwrap();
         let _ = eng.take_reply(cmid);
-        eng.associate_iocp(client, Some((0x1111, 0x2222))).unwrap();
+        eng.associate_iocp(client, &mut Some((0x1111, 0x2222)))
+            .unwrap();
 
         // Async request canceled before reply: pending slot must be reclaimed.
         let (m1, _) = eng
@@ -2796,7 +2852,7 @@ mod tests {
                 0,
                 b"c".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2820,7 +2876,7 @@ mod tests {
                 0,
                 b"d".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut None,
                 SECURITY_IMPERSONATION,
@@ -2895,7 +2951,7 @@ mod tests {
                 0,
                 b"leftover".to_vec(),
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 2,
@@ -2934,7 +2990,7 @@ mod tests {
                 0,
                 b"hello".to_vec(),
                 None,
-                None,
+                &mut None,
                 true,
                 &mut req_waiter,
                 2,
@@ -2987,7 +3043,7 @@ mod tests {
                 0,
                 b"x".to_vec(),
                 None,
-                None,
+                &mut None,
                 false,
                 &mut None,
                 2,
@@ -3102,7 +3158,7 @@ mod tests {
                         step,
                         vec![0xEF; plen],
                         None,
-                        None,
+                        &mut None,
                         expects,
                         &mut w,
                         (next() as u32) % 4,
@@ -3123,7 +3179,7 @@ mod tests {
                         2,
                         vec![0x55; plen],
                         None,
-                        None,
+                        &mut None,
                         (next() as u32) % 4,
                         &mut sender,
                     );
@@ -3178,5 +3234,165 @@ mod tests {
         for p in ports {
             let _ = eng.remove_port(p);
         }
+    }
+
+    #[test]
+    fn generic_owned_handles_and_targets_drop_outside_engine() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        struct DropToken {
+            drops: Rc<Cell<usize>>,
+        }
+        impl DropToken {
+            fn new(drops: &Rc<Cell<usize>>) -> Self {
+                Self {
+                    drops: Rc::clone(drops),
+                }
+            }
+        }
+        impl Clone for DropToken {
+            fn clone(&self) -> Self {
+                Self {
+                    drops: Rc::clone(&self.drops),
+                }
+            }
+        }
+        impl Drop for DropToken {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        struct OwnedHandle {
+            drops: Rc<Cell<usize>>,
+        }
+        impl Drop for OwnedHandle {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        type CustomEngine = Engine<(), (), (), OwnedHandle, DropToken, DropToken>;
+        let handle_drops = Rc::new(Cell::new(0));
+        let target_drops = Rc::new(Cell::new(0));
+
+        let mut eng = CustomEngine::new();
+        let conn = eng.create_connection_port(0, 64).unwrap();
+
+        // Associate IOCP and callback, then replace IOCP and verify old target
+        // is returned (not dropped inside `associate_iocp`).
+        let mut iocp1 = Some(DropToken::new(&target_drops));
+        assert!(eng.associate_iocp(conn, &mut iocp1).unwrap().is_none());
+        assert!(iocp1.is_none());
+        let mut iocp2 = Some(DropToken::new(&target_drops));
+        let prev_iocp = eng.associate_iocp(conn, &mut iocp2).unwrap();
+        assert!(prev_iocp.is_some());
+        assert_eq!(target_drops.get(), 0);
+        drop(prev_iocp);
+        assert_eq!(target_drops.get(), 1);
+
+        let mut cb1 = Some(DropToken::new(&target_drops));
+        assert!(eng.associate_callback(conn, &mut cb1).unwrap().is_none());
+
+        // Failed association on an invalid port must not consume or drop caller's target.
+        let mut unused_iocp = Some(DropToken::new(&target_drops));
+        assert_eq!(
+            eng.associate_iocp(PortId(9999), &mut unused_iocp).err(),
+            Some(AlpcError::InvalidPort)
+        );
+        assert!(unused_iocp.is_some());
+        assert_eq!(target_drops.get(), 1);
+        drop(unused_iocp);
+        assert_eq!(target_drops.get(), 2);
+
+        // Connect and accept so we can send owned handles.
+        let (client, cmsg, w_conn) = eng
+            .begin_connect(conn, 1, 1, vec![], None, &mut None, 0, 64, 2, &mut ())
+            .unwrap();
+        assert!(w_conn.iocp.is_some());
+        assert!(w_conn.callback.is_some());
+        drop(w_conn);
+        // Dropping the cloned wake targets drops 2 clones, leaving the port's originals live.
+        assert_eq!(target_drops.get(), 4);
+
+        let (srv_opt, _) = eng
+            .accept_connect(conn, cmsg, true, 0, vec![], None, 0, 64)
+            .unwrap();
+        let srv = srv_opt.unwrap();
+
+        // Failed send (oversized payload) must leave the owned handle unconsumed.
+        let mut failed_h = Some(OwnedHandle {
+            drops: Rc::clone(&handle_drops),
+        });
+        assert_eq!(
+            eng.send_message(
+                client,
+                0,
+                0,
+                1,
+                1,
+                0,
+                vec![0u8; 128],
+                None,
+                &mut failed_h,
+                false,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .err(),
+            Some(AlpcError::MessageTooLong)
+        );
+        assert!(failed_h.is_some());
+        assert_eq!(handle_drops.get(), 0);
+        drop(failed_h);
+        assert_eq!(handle_drops.get(), 1);
+
+        // Successful send + extra handle, then remove_port drains all owned values
+        // without dropping any inside `remove_port`.
+        let mut h1 = Some(OwnedHandle {
+            drops: Rc::clone(&handle_drops),
+        });
+        let (mid, wake) = eng
+            .send_message(
+                client,
+                0,
+                0,
+                1,
+                1,
+                0,
+                vec![1, 2, 3],
+                None,
+                &mut h1,
+                false,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        assert!(h1.is_none());
+        let mut extra = vec![OwnedHandle {
+            drops: Rc::clone(&handle_drops),
+        }];
+        eng.set_message_extra_handles(wake.port, mid, &mut extra);
+        assert!(extra.is_empty());
+        drop(wake);
+        assert_eq!(handle_drops.get(), 1);
+        assert_eq!(target_drops.get(), 6);
+
+        let removed = eng.remove_port(conn);
+        // Nothing dropped inside `remove_port`; caller drops outside the lock.
+        assert_eq!(removed.dropped_handles.len(), 2);
+        assert!(removed.dropped_iocp.is_some());
+        assert!(removed.dropped_callback.is_some());
+        assert_eq!(handle_drops.get(), 1);
+        assert_eq!(target_drops.get(), 6);
+        drop(removed);
+        assert_eq!(handle_drops.get(), 3);
+        assert_eq!(target_drops.get(), 8);
+
+        let _ = eng.remove_port(srv);
+        let _ = eng.remove_port(client);
     }
 }

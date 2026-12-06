@@ -10,7 +10,7 @@
 
 #![allow(non_snake_case)]
 
-use super::node::{self, State};
+use super::node::{self, Pdo, State};
 use super::notify;
 use crate::cm;
 use crate::ex::pushlock::{PassiveRank, PushLock};
@@ -153,14 +153,12 @@ pub unsafe extern "C" fn IoRegisterDeviceInterface(
 /// Called while holding `INTERFACES.lock()` (`PnpInterface < CmHive < Namespace`)
 /// so concurrent enable/disable/stop calls cannot reorder link creation and
 /// removal; driver notifications run after dropping `INTERFACES`.
-fn switch_link(link: &str, class: &[u8; 16], pdo: usize, on: bool) -> NTSTATUS {
+fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
     let wide: Vec<u16> = link.encode_utf16().collect();
     let (_, instance_key) = keys(class, link);
     let control = format!("{instance_key}\\Control");
     if on {
-        // SAFETY: the interface's device, which the tree holds.
-        let Some(target) = (unsafe { super::export::device_name(pdo as *mut DEVICE_OBJECT) })
-        else {
+        let Some(target) = super::export::device_name_of(pdo) else {
             // A device without a name cannot be linked to.
             return STATUS_INVALID_DEVICE_REQUEST;
         };
@@ -233,12 +231,17 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
                 STATUS_OBJECT_NAME_NOT_FOUND
             };
         }
-        let started = node::with(known.pdo, |node| node.state == State::Started).unwrap_or(false);
+        let node_state = node::with(known.pdo, |node| {
+            (node.state == State::Started, node.pdo_ref().clone())
+        });
+        let Some((started, pdo_ref)) = node_state else {
+            return STATUS_INVALID_DEVICE_REQUEST;
+        };
         if on && !started {
             known.waiting = true;
             return STATUS_SUCCESS;
         }
-        let status = switch_link(&known.link, &known.class, known.pdo, on);
+        let status = switch_link(&known.link, &known.class, &pdo_ref, on);
         if !nt_success(status) {
             return status;
         }
@@ -251,12 +254,13 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
 
 /// The device `pdo` has started: the interfaces its drivers enabled
 /// before that are enabled now.
-pub fn device_started(pdo: usize) {
+pub fn device_started(pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
     let arrivals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
         let mut arrivals = Vec::new();
         for known in interfaces.iter_mut() {
-            if known.pdo == pdo && known.waiting {
+            if known.pdo == pdo_addr && known.waiting {
                 known.waiting = false;
                 if nt_success(switch_link(&known.link, &known.class, pdo, true)) {
                     known.enabled = true;
@@ -274,13 +278,14 @@ pub fn device_started(pdo: usize) {
 /// The device `pdo` is not started any more, or is gone (`forgotten`):
 /// its interfaces are disabled, and for a device that is gone taken
 /// off the list with their records.
-pub fn device_stopped(pdo: usize, forgotten: bool) {
+pub fn device_stopped(pdo: &Pdo, forgotten: bool) {
+    let pdo_addr = pdo.addr();
     let removals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
         let mut removals = Vec::new();
         let mut i = 0;
         while i < interfaces.len() {
-            if interfaces[i].pdo != pdo {
+            if interfaces[i].pdo != pdo_addr {
                 i += 1;
                 continue;
             }

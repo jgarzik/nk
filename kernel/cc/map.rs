@@ -24,7 +24,7 @@ use nk_cc::mbcb::Mbcb;
 use nk_cc::uninit::{self, Outcome};
 use nk_ke::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::*;
-use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
+use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::status::*;
 
 /// The read-ahead granularity a private map starts with, minus one.
@@ -42,7 +42,7 @@ fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
 
 /// A fresh shared cache map for `sop`, being created, or null.
 fn new_scm(
-    sop: *mut SECTION_OBJECT_POINTERS,
+    sop: section::Sop,
     callbacks: *const CACHE_MANAGER_CALLBACKS,
     context: *mut c_void,
 ) -> *mut Scm {
@@ -254,8 +254,11 @@ unsafe fn initialize(
     if sizes.AllocationSize < 0 || sizes.FileSize < 0 || sizes.ValidDataLength < 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: per the contract.
-    let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
+    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
+    let Some(sop) = (unsafe { section::Sop::from_driver((*file).SectionObjectPointer.cast()) })
+    else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
     let fresh = new_scm(sop, callbacks, lazy_context);
     let spare = alloc_in_pool(new_pcm(file, core::ptr::null_mut()), TAG_PCM);
     let free_unused = |fresh: *mut Scm, spare: *mut Pcm| {
@@ -277,7 +280,7 @@ unsafe fn initialize(
         let mut m = MASTER.lock();
         // SAFETY: the file system's block; the field is the cache
         // manager's, under the lock.
-        let existing = unsafe { (*sop).SharedCacheMap }.cast::<Scm>();
+        let existing = unsafe { (*sop.as_ptr()).SharedCacheMap }.cast::<Scm>();
         // SAFETY: a map named by the pointer is live under the lock.
         match unsafe { existing.as_ref() } {
             None => {
@@ -289,7 +292,7 @@ unsafe fn initialize(
                 }
                 link(&mut m, s);
                 // SAFETY: as above.
-                unsafe { (*sop).SharedCacheMap = fresh.cast() };
+                unsafe { (*sop.as_ptr()).SharedCacheMap = fresh.cast() };
                 break (fresh, true);
             }
             Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
@@ -306,7 +309,9 @@ unsafe fn initialize(
         // pinned by our `refs` increment above.
         let scm = unsafe { &*scm_ptr };
         if created {
-            create(scm, file, sizes)
+            // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
+            let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) };
+            create(scm, file_ref, sizes)
         } else {
             extend_for(scm, sizes.AllocationSize as u64)
         }
@@ -382,11 +387,16 @@ unsafe fn initialize(
 }
 
 /// Make a fresh map's section and the rest, with no lock held.
-fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<(), NTSTATUS> {
-    // SAFETY: the caller's live file object.
-    let write_access = unsafe { (*file).WriteAccess } != 0;
+fn create(
+    scm: &Scm,
+    file: object::ObRef<FILE_OBJECT>,
+    sizes: &CC_FILE_SIZES,
+) -> Result<(), NTSTATUS> {
+    let raw_file = file.as_ptr();
+    // SAFETY: `file` owns a live `FILE_OBJECT`.
+    let write_access = unsafe { (*raw_file).WriteAccess } != 0;
     let size = nk_cc::first_section_size(sizes.AllocationSize as u64, write_access);
-    let section = section::create_cache_manager_section(file, size).map_err(|status| {
+    let section = section::create_cache_manager_section(&file, size).map_err(|status| {
         nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
             as NTSTATUS
     })?;
@@ -394,10 +404,10 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     // SAFETY: the map is ours until it is no longer being created.
     unsafe { *scm.section.get() = Some(section) };
     vacb::make_index(scm, size)?;
-    // SAFETY: the caller's live file object.
-    unsafe { object::reference(file.cast()) };
-    // SAFETY: `file` is the caller's live `FILE_OBJECT`.
-    let (flags2, stream) = unsafe { Scm::file_kind(file) };
+    let (flags2, stream) = Scm::file_kind(&file);
+    // Transfer `file`'s counted OB reference to `scm.file_object` (released on
+    // `abandon` or `delete`).
+    let _ = file.into_typed_raw();
     let mut flags = 0;
     if flags2 & FSRTL_FLAG2_DO_MODIFIED_WRITE == 0 && stream {
         section::disable_modified_write(scm.sop);
@@ -405,7 +415,7 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     }
     let waiters = {
         let mut m = MASTER.lock();
-        scm.file_object.set_release(&mut m, file);
+        scm.file_object.set_release(&mut m, raw_file);
         scm.section_size.set_release(&mut m, size);
         scm.file_size.set_release(&mut m, sizes.FileSize);
         scm.valid_data_length.set(&mut m, sizes.ValidDataLength);
@@ -434,7 +444,7 @@ unsafe fn abandon(scm_ptr: *mut Scm) {
             unlink(&mut m, scm);
             // SAFETY: the file system's block; the field is ours, under the
             // lock.
-            unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
+            unsafe { (*scm.sop.as_ptr()).SharedCacheMap = core::ptr::null_mut() };
             // SAFETY: queued waiters are live under `MASTER`.
             unsafe { m.take_waiters_for(scm.sop) }
         };
@@ -494,22 +504,27 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
     crate::ke::irql::expect_passive("CcUninitializeCacheMap");
     // SAFETY: per the contract.
     let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
-    // SAFETY: per the contract.
-    let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
+    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
+    let sop = unsafe { section::Sop::from_driver((*file).SectionObjectPointer.cast()) };
     let mut freed_pcm = core::ptr::null_mut();
     let outcome = loop {
         let mut m = MASTER.lock();
-        let scm = if sop.is_null() {
-            core::ptr::null_mut()
-        } else {
+        let scm = match sop {
+            None => core::ptr::null_mut(),
             // SAFETY: as in `initialize`; raw field read avoids `&SECTION_OBJECT_POINTERS`.
-            unsafe { (&raw const (*sop).SharedCacheMap).read().cast::<Scm>() }
+            Some(sop) => unsafe {
+                (&raw const (*sop.as_ptr()).SharedCacheMap)
+                    .read()
+                    .cast::<Scm>()
+            },
         };
         // SAFETY: as in `initialize`.
         match unsafe { scm.as_ref() } {
             None => break None,
             Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
-                wait_lifecycle(m, sop);
+                if let Some(sop) = sop {
+                    wait_lifecycle(m, sop);
+                }
                 continue;
             }
             Some(scm) => {
@@ -576,7 +591,7 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
     }
     let deleted = match outcome {
         None => {
-            if let Some(t) = truncate {
+            if let (Some(t), Some(sop)) = (truncate, sop) {
                 flush::purge_section(sop, Some((t as u64, 0)), false);
             }
             if !event.is_null() {
@@ -667,7 +682,7 @@ pub unsafe fn delete(scm_ptr: *mut Scm) {
         let (events, waiters) = {
             let mut m = MASTER.lock();
             // SAFETY: the file system's block; the field is ours.
-            unsafe { (*scm.sop).SharedCacheMap = core::ptr::null_mut() };
+            unsafe { (*scm.sop.as_ptr()).SharedCacheMap = core::ptr::null_mut() };
             (
                 scm.uninit_events.replace(&mut m, core::ptr::null_mut()),
                 // SAFETY: queued waiters are live under `MASTER`.

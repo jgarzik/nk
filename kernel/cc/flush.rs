@@ -10,12 +10,13 @@
 //! error fatal (a lost delayed write, logged). Write errors are returned
 //! in the status block, never raised.
 
-use super::{DIRTY, MASTER, Scm, dereference, reference, trace};
+use super::{DIRTY, MASTER, Scm, ScmRef, trace};
 use crate::fsrtl::acquire::CC_FLUSH;
 use crate::ke::seh;
 use crate::mm::{PAGE_SIZE, flush};
 use core::cell::Cell;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
 use nk_cc::mbcb::Run;
 use nk_ntabi::io::{IO_STATUS_BLOCK, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
@@ -46,85 +47,114 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-/// Publish an in-flight write range on `scm.inflight` under [`MASTER`].
+/// Scoped handle for a stack-pinned [`InFlight`] node linked onto `scm.inflight`.
 ///
-/// # Safety
-/// `node` lives on the caller's stack until [`finish_inflight`] unlinks it.
-unsafe fn register_inflight(scm: &Scm, node: *mut InFlight, start: u64, end: u64) {
-    let mut m = MASTER.lock();
-    let head = scm.inflight.read(&m);
-    // SAFETY: per the contract; guarded by `MASTER`.
-    unsafe {
-        (*node).start = start;
-        (*node).end = end;
-        (*node).next = head;
-    }
-    scm.inflight.set(&mut m, node);
+/// # Invariants
+/// `node` points to a live [`InFlight`] node currently linked on `scm.inflight`
+/// until consumed by [`Self::finish`] or [`Drop`].
+struct InFlightHold<'a> {
+    scm: &'a Scm,
+    node: NonNull<InFlight>,
 }
 
-/// Remove `node` from `scm.inflight` and wake any synchronous flushes
-/// waiting on an overlapping range, propagating `fatal` if the write
-/// failed fatally without redirtying.
-fn finish_inflight(scm: &Scm, node: *mut InFlight, fatal: Option<NTSTATUS>) {
-    let woken = {
+impl<'a> InFlightHold<'a> {
+    /// Publish an in-flight write range on `scm.inflight` under [`MASTER`].
+    ///
+    /// # Safety
+    /// `node` lives on the caller's stack until the returned `InFlightHold` is
+    /// finished or dropped.
+    unsafe fn register(scm: &'a Scm, node: *mut InFlight, start: u64, end: u64) -> Self {
         let mut m = MASTER.lock();
-        // SAFETY: `node` is on `scm.inflight`, guarded by `MASTER`.
-        let (start, end) = unsafe { ((*node).start, (*node).end) };
-        let mut cursor = scm.inflight.read(&m);
-        let mut prev: *mut InFlight = core::ptr::null_mut();
-        while !cursor.is_null() {
-            // SAFETY: nodes live on their writers' stacks until unlinked here.
-            let next = unsafe { (*cursor).next };
-            if cursor == node {
-                if prev.is_null() {
-                    scm.inflight.set(&mut m, next);
-                } else {
-                    // SAFETY: as above.
-                    unsafe { (*prev).next = next };
-                }
-                break;
-            }
-            prev = cursor;
-            cursor = next;
+        let head = scm.inflight.read(&m);
+        // SAFETY: per the contract; guarded by `MASTER`.
+        unsafe {
+            (*node).start = start;
+            (*node).end = end;
+            (*node).next = head;
         }
-        let mut woken: *mut FlushWaiter = core::ptr::null_mut();
-        let mut w = scm.flush_waiters.read(&m);
-        let mut w_prev: *mut FlushWaiter = core::ptr::null_mut();
+        scm.inflight.set(&mut m, node);
+        Self {
+            scm,
+            // SAFETY: caller guarantees `node` is a valid non-null stack pointer.
+            node: unsafe { NonNull::new_unchecked(node) },
+        }
+    }
+
+    fn unlink_and_wake(scm: &Scm, node: NonNull<InFlight>, fatal: Option<NTSTATUS>) {
+        let node_ptr = node.as_ptr();
+        let woken = {
+            let mut m = MASTER.lock();
+            // SAFETY: `node` is on `scm.inflight`, guarded by `MASTER`.
+            let (start, end) = unsafe { ((*node_ptr).start, (*node_ptr).end) };
+            let mut cursor = scm.inflight.read(&m);
+            let mut prev: *mut InFlight = core::ptr::null_mut();
+            while !cursor.is_null() {
+                // SAFETY: nodes live on their writers' stacks until unlinked here.
+                let next = unsafe { (*cursor).next };
+                if cursor == node_ptr {
+                    if prev.is_null() {
+                        scm.inflight.set(&mut m, next);
+                    } else {
+                        // SAFETY: as above.
+                        unsafe { (*prev).next = next };
+                    }
+                    break;
+                }
+                prev = cursor;
+                cursor = next;
+            }
+            let mut woken: *mut FlushWaiter = core::ptr::null_mut();
+            let mut w = scm.flush_waiters.read(&m);
+            let mut w_prev: *mut FlushWaiter = core::ptr::null_mut();
+            while !w.is_null() {
+                // SAFETY: waiters live on their sleepers' stacks until detached
+                // here and signalled.
+                unsafe {
+                    let next = (*w).next;
+                    if overlaps((*w).start, (*w).end, start, end) {
+                        if let Some(status) = fatal
+                            && !nt_error((*w).fatal.get())
+                        {
+                            (*w).fatal.set(status);
+                        }
+                        if w_prev.is_null() {
+                            scm.flush_waiters.set(&mut m, next);
+                        } else {
+                            (*w_prev).next = next;
+                        }
+                        (*w).next = woken;
+                        woken = w;
+                    } else {
+                        w_prev = w;
+                    }
+                    w = next;
+                }
+            }
+            woken
+        };
+        let mut w = woken;
         while !w.is_null() {
-            // SAFETY: waiters live on their sleepers' stacks until detached
-            // here and signalled.
+            // SAFETY: detached waiters live on their sleepers' stacks until
+            // signalled; read `next` before waking.
             unsafe {
                 let next = (*w).next;
-                if overlaps((*w).start, (*w).end, start, end) {
-                    if let Some(status) = fatal
-                        && !nt_error((*w).fatal.get())
-                    {
-                        (*w).fatal.set(status);
-                    }
-                    if w_prev.is_null() {
-                        scm.flush_waiters.set(&mut m, next);
-                    } else {
-                        (*w_prev).next = next;
-                    }
-                    (*w).next = woken;
-                    woken = w;
-                } else {
-                    w_prev = w;
-                }
+                crate::ke::wait::KeSetEvent((*w).event, 0, 0);
                 w = next;
             }
         }
-        woken
-    };
-    let mut w = woken;
-    while !w.is_null() {
-        // SAFETY: detached waiters live on their sleepers' stacks until
-        // signalled; read `next` before waking.
-        unsafe {
-            let next = (*w).next;
-            crate::ke::wait::KeSetEvent((*w).event, 0, 0);
-            w = next;
-        }
+    }
+
+    /// Unlink this node and wake overlapping synchronous flush waiters,
+    /// propagating `fatal` if the write failed fatally without redirtying.
+    fn finish(self, fatal: Option<NTSTATUS>) {
+        let this = ManuallyDrop::new(self);
+        Self::unlink_and_wake(this.scm, this.node, fatal);
+    }
+}
+
+impl Drop for InFlightHold<'_> {
+    fn drop(&mut self) {
+        Self::unlink_and_wake(self.scm, self.node, None);
     }
 }
 
@@ -219,22 +249,11 @@ fn keep_dirty(status: NTSTATUS) -> bool {
     nt_error(status) && !nk_mm::section::is_write_error_fatal(true, false, status)
 }
 
-/// Releases one `Scm` reference on normal return or SEH unwind.
-struct ScmRefGuard<'a>(&'a Scm);
-
-impl Drop for ScmRefGuard<'_> {
-    fn drop(&mut self) {
-        dereference(self.0);
-    }
-}
-
 /// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]
 /// on SEH unwind if `FlushToLsn` or `flush_section` raises.
 struct PinnedRunGuard<'a> {
-    scm: &'a Scm,
-    inflight: *mut InFlight,
+    inflight: Option<InFlightHold<'a>>,
     run: Option<super::pin::DirtyRun>,
-    armed: bool,
 }
 
 impl Drop for PinnedRunGuard<'_> {
@@ -242,10 +261,7 @@ impl Drop for PinnedRunGuard<'_> {
         if let Some(run) = self.run.take() {
             super::pin::finish_run(run, true);
         }
-        if self.armed {
-            self.armed = false;
-            finish_inflight(self.scm, self.inflight, None);
-        }
+        drop(self.inflight.take());
     }
 }
 
@@ -253,9 +269,8 @@ impl Drop for PinnedRunGuard<'_> {
 /// if `flush_section` raises.
 struct BitmapRunGuard<'a> {
     scm: &'a Scm,
-    inflight: *mut InFlight,
+    inflight: Option<InFlightHold<'a>>,
     run: Option<Run>,
-    armed: bool,
 }
 
 impl Drop for BitmapRunGuard<'_> {
@@ -263,10 +278,7 @@ impl Drop for BitmapRunGuard<'_> {
         if let Some(run) = self.run.take() {
             redirty(self.scm, run);
         }
-        if self.armed {
-            self.armed = false;
-            finish_inflight(self.scm, self.inflight, None);
-        }
+        drop(self.inflight.take());
     }
 }
 
@@ -275,8 +287,7 @@ impl Drop for BitmapRunGuard<'_> {
 /// lazy writer's). A range flush ends with a flush of the whole range, for
 /// pages dirtied through other mappings.
 pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> IO_STATUS_BLOCK {
-    reference(scm);
-    seh::drop_on_unwind(ScmRefGuard(scm), |_| {
+    seh::drop_on_unwind(ScmRef::from_live(scm), |_| {
         let mut result = IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
             Information: 0,
@@ -301,10 +312,12 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                     start: 0,
                     end: 0,
                 };
+                let mut hold = None;
                 let Some(run) =
                     super::pin::take_dirty_run(scm, from, end, RUN_PAGES * page, |s, e| {
                         // SAFETY: `inflight` stays on this stack until `PinnedRunGuard` unlinks it.
-                        unsafe { register_inflight(scm, &raw mut inflight, s, e) };
+                        hold =
+                            Some(unsafe { InFlightHold::register(scm, &raw mut inflight, s, e) });
                     })
                 else {
                     break;
@@ -315,10 +328,8 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                 from = run_offset + u64::from(run_length);
                 seh::drop_on_unwind(
                     PinnedRunGuard {
-                        scm,
-                        inflight: &raw mut inflight,
+                        inflight: hold,
                         run: Some(run),
-                        armed: true,
                     },
                     |g| {
                         // Write-ahead logging: ensure log records up to `max_lsn` hit
@@ -344,8 +355,9 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                         }
                         let fatal =
                             (nt_error(written.Status) && !redirty_run).then_some(written.Status);
-                        g.armed = false;
-                        finish_inflight(scm, g.inflight, fatal);
+                        if let Some(h) = g.inflight.take() {
+                            h.finish(fatal);
+                        }
                     },
                 );
             }
@@ -359,7 +371,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                     start: 0,
                     end: 0,
                 };
-                let Some(run) = scm.with_bcbs(|_, mbcb| {
+                let Some((run, hold)) = scm.with_bcbs(|_, mbcb| {
                     let run = if budget.is_some() {
                         mbcb.take_lazy_run(most)
                     } else {
@@ -369,15 +381,15 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                     // synchronous flush never observes the bitmap clean while this
                     // run has yet to reach disk.
                     // SAFETY: `inflight` stays on this stack until `BitmapRunGuard` unlinks it.
-                    unsafe {
-                        register_inflight(
+                    let hold = unsafe {
+                        InFlightHold::register(
                             scm,
                             &raw mut inflight,
                             run.page * page,
                             (run.page + run.pages) * page,
-                        );
-                    }
-                    Some(run)
+                        )
+                    };
+                    Some((run, hold))
                 }) else {
                     break;
                 };
@@ -389,9 +401,8 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                 seh::drop_on_unwind(
                     BitmapRunGuard {
                         scm,
-                        inflight: &raw mut inflight,
+                        inflight: Some(hold),
                         run: Some(run),
-                        armed: true,
                     },
                     |g| {
                         let written =
@@ -411,8 +422,9 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                         }
                         let fatal =
                             (nt_error(written.Status) && !redirty_run).then_some(written.Status);
-                        g.armed = false;
-                        finish_inflight(scm, g.inflight, fatal);
+                        if let Some(h) = g.inflight.take() {
+                            h.finish(fatal);
+                        }
                     },
                 );
             }
@@ -460,10 +472,20 @@ pub unsafe extern "C" fn CcFlushCache(
     length: u32,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per the contract.
-    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
-    // SAFETY: per caller contract.
-    let result = unsafe { flush_sop(sop, range) };
+    // SAFETY: per the contract, `sop` is live for this call and `offset` is readable when non-null.
+    let (sop, range) = unsafe {
+        (
+            crate::mm::section::Sop::from_driver(sop),
+            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
+        )
+    };
+    let result = match sop {
+        Some(sop) => flush_sop(sop, range),
+        None => IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        },
+    };
     if !iosb.is_null() {
         // SAFETY: per the contract.
         unsafe { iosb.write_unaligned(result) };
@@ -481,20 +503,30 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
     lsn: *const i64,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per caller contract.
-    let target_lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
-    if let Some(target_lsn) = target_lsn
-        && target_lsn != 0
-    {
-        // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-        if let Some(scm) = unsafe { super::acquire_map(sop) } {
-            seh::drop_on_unwind(ScmRefGuard(scm), |_| {
-                scm.flush_log_to_lsn(target_lsn);
-            });
+    // SAFETY: per caller contract, `sop` is live and `lsn` is readable when non-null.
+    let (sop, target_lsn) = unsafe {
+        (
+            crate::mm::section::Sop::from_driver(sop),
+            (!lsn.is_null()).then(|| lsn.read_unaligned()),
+        )
+    };
+    let result = match sop {
+        Some(sop) => {
+            if let Some(target_lsn) = target_lsn
+                && target_lsn != 0
+                && let Some(scm) = super::acquire_map(sop)
+            {
+                seh::drop_on_unwind(scm, |scm| {
+                    scm.as_ref().flush_log_to_lsn(target_lsn);
+                });
+            }
+            flush_sop(sop, None)
         }
-    }
-    // SAFETY: per caller contract.
-    let result = unsafe { flush_sop(sop, None) };
+        None => IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        },
+    };
     if !iosb.is_null() {
         // SAFETY: per caller contract.
         unsafe { iosb.write_unaligned(result) };
@@ -503,16 +535,9 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
 
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
-///
-/// # Safety
-/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-pub unsafe fn flush_sop(
-    sop: *mut SECTION_OBJECT_POINTERS,
-    range: Option<(u64, u32)>,
-) -> IO_STATUS_BLOCK {
-    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    match unsafe { super::acquire_map(sop) } {
-        Some(scm) => seh::drop_on_unwind(ScmRefGuard(scm), |_| flush_scm(scm, range, None)),
+pub fn flush_sop(sop: crate::mm::section::Sop, range: Option<(u64, u32)>) -> IO_STATUS_BLOCK {
+    match super::acquire_map(sop) {
+        Some(scm) => seh::drop_on_unwind(scm, |scm| flush_scm(scm.as_ref(), range, None)),
         None => flush::flush_section(sop, range, Some(CC_FLUSH)),
     }
 }

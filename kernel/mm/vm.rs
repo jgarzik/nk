@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
-use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
+use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
 use crate::arch;
 use crate::ke::thread;
 use crate::ob::{handle, object};
@@ -2588,9 +2588,10 @@ fn resolve_in_space(
         // Copy-on-Write break on write fault to a COW-marked valid page.
         if access == Access::Write && (raw & arch_pt.cow_bit()) != 0 {
             let old_pa = arch_pt.addr(raw);
-            let Some(new_pa) = alloc_frames(1) else {
+            let Some(new_frame) = OwnedFrame::alloc() else {
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             };
+            let new_pa = new_frame.pa();
             // SAFETY: both `old_pa` and `new_pa` are valid 4 KiB frames in the direct map.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -2602,8 +2603,6 @@ fn resolve_in_space(
             let old_mm = user_hw_to_mm(false, executable, true);
             let new_mm = mm_break_cow(old_mm);
             let Some((hw_prot, _)) = mm_to_user_hw(new_mm) else {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(new_pa, 1) };
                 return UserFault::AccessViolation;
             };
             if executable {
@@ -2612,13 +2611,12 @@ fn resolve_in_space(
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
             match inner.replace_pte_bbm(page, new_pte) {
                 Some((_, flushed)) => {
+                    new_frame.into_pa();
                     if !flushed {
                         arch::flush_tlb_page(page);
                     }
                 }
                 None => {
-                    // SAFETY: physical frames are unmapped and no longer referenced.
-                    unsafe { free_frames(new_pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
             }
@@ -2668,7 +2666,7 @@ fn resolve_in_space(
             }
             if mm_is_guard(mm_prot) {
                 let base_prot = mm_prot & !MM_PROT_GUARD;
-                let Some(pa) = alloc_frames(1) else {
+                let Some(frame) = OwnedFrame::alloc() else {
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 };
                 let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
@@ -2677,19 +2675,18 @@ fn resolve_in_space(
                     base_prot
                 };
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
-                    valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
+                    valid_user_pte_for_vad(frame.pa(), hw_prot, cow, vad.write_watch)
                 } else {
                     UserSwPte::Transition {
-                        pfn: pa / PAGE_SIZE as u64,
+                        pfn: frame.pfn(),
                         mm_prot: eff_prot,
                     }
                     .encode()
                 };
                 if inner.write_pte(page, new_entry).is_err() {
-                    // SAFETY: physical frames are unmapped and no longer referenced.
-                    unsafe { free_frames(pa, 1) };
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
+                frame.into_pa();
                 arch::mapping_sync();
                 if allow_stack_growth
                     && let Some(outcome) = try_grow_user_stack(page, vad, &mut inner)
@@ -2701,7 +2698,7 @@ fn resolve_in_space(
             if !access_allowed(mm_prot, access) {
                 return UserFault::AccessViolation;
             }
-            let Some(pa) = alloc_frames(1) else {
+            let Some(frame) = OwnedFrame::alloc() else {
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             };
             // Writing a demand-zero WRITECOPY page breaks CoW immediately.
@@ -2711,21 +2708,18 @@ fn resolve_in_space(
                 mm_prot
             };
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(pa, 1) };
                 return UserFault::AccessViolation;
             };
             let new_pte = valid_user_pte_for_vad(
-                pa,
+                frame.pa(),
                 hw_prot,
                 cow,
                 vad.write_watch && access != Access::Write,
             );
             if inner.write_pte(page, new_pte).is_err() {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
+            frame.into_pa();
             if access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
@@ -2760,13 +2754,11 @@ fn resolve_in_space(
             let _slot_pin = SlotPin(pf_index, page_offset);
             // Drop `space.lock()` before performing synchronous paging-file disk read.
             drop(inner);
-            let Some(pa) = alloc_frames(1) else {
+            let Some(frame) = OwnedFrame::alloc() else {
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             };
-            let st = super::pagefile::read_page(pf_index, page_offset, pa);
+            let st = super::pagefile::read_page(pf_index, page_offset, frame.pa());
             if nt_error(st) {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(st);
             }
             let mut inner = space.lock();
@@ -2774,8 +2766,6 @@ fn resolve_in_space(
             // `_slot_pin` keeps `(pf_index, page_offset)` allocated in the
             // bitmap, no newly swapped page can reuse it and cause an ABA match.
             if inner.read_pte(page) != raw {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(pa, 1) };
                 return UserFault::Resolved;
             }
             let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
@@ -2785,23 +2775,22 @@ fn resolve_in_space(
             };
             let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
                 valid_user_pte_for_vad(
-                    pa,
+                    frame.pa(),
                     hw_prot,
                     cow,
                     vad.write_watch && (is_guard || access != Access::Write),
                 )
             } else {
                 UserSwPte::Transition {
-                    pfn: pa / PAGE_SIZE as u64,
+                    pfn: frame.pfn(),
                     mm_prot: eff_prot,
                 }
                 .encode()
             };
             if inner.write_pte(page, new_entry).is_err() {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { free_frames(pa, 1) };
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
+            frame.into_pa();
             if !is_guard && access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }

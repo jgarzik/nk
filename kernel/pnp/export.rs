@@ -86,7 +86,7 @@ fn wide_bytes(text: &str) -> Vec<u8> {
 /// The value of a property of the device `found`, as the bytes
 /// `IoGetDeviceProperty` hands out. `None`: the device has no such
 /// property.
-pub(super) fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> Option<Vec<u8>> {
+pub(super) fn property(found: &Node, which: u32) -> Option<Vec<u8>> {
     let key = registry::enum_key(&found.instance);
     // A string of the device's key. Device installation writes a
     // description and a manufacturer as `@inf,%token%;text`.
@@ -120,8 +120,7 @@ pub(super) fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> 
         LOCATION_INFORMATION => string("LocationInformation"),
         PHYSICAL_DEVICE_OBJECT_NAME => {
             // A device without a name has an empty one, as on Windows.
-            // SAFETY: a live device object.
-            let name = unsafe { device_name(device) };
+            let name = device_name_of(found.pdo_ref());
             Some(name.map(|name| wide_bytes(&name)).unwrap_or_default())
         }
         BUS_TYPE_GUID => found.bus.map(|bus| bus.bus_type.to_vec()),
@@ -193,7 +192,7 @@ pub unsafe extern "C" fn IoGetDeviceProperty(
         if which > CONTAINER_ID || which == 4 {
             return STATUS_INVALID_PARAMETER_2;
         }
-        let Some(value) = property(&found, device, which) else {
+        let Some(value) = property(&found, which) else {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         };
         result_length.write_unaligned(value.len() as u32);
@@ -456,7 +455,7 @@ pub unsafe extern "C" fn IoGetDevicePropertyData(
         }
         let (stored, value) = match crate::cm::read(&property_key(&found, key), "") {
             Ok(set) => set,
-            Err(_) => match computed(&found, device, &*key) {
+            Err(_) => match computed(&found, &*key) {
                 Some(derived) => derived,
                 None => return STATUS_OBJECT_NAME_NOT_FOUND,
             },
@@ -494,11 +493,7 @@ const DEVPROP_TYPE_STRING: u32 = 0x12;
 /// `IoGetDeviceProperty` answers; `DEVPKEY_Device_Service`, the
 /// service's name (`partmgr.sys` asks it of the volume manager's
 /// device); and `DEVPKEY_Device_Parent`, the parent's instance path.
-pub(super) fn computed(
-    found: &Node,
-    device: *mut DEVICE_OBJECT,
-    key: &DEVPROPKEY,
-) -> Option<(u32, Vec<u8>)> {
+pub(super) fn computed(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
     match (key.fmtid, key.pid) {
         (DEVICE_CATEGORY, 10) => {
             let text = registry::string(&registry::enum_key(&found.instance), "ClassGUID")?;
@@ -511,8 +506,8 @@ pub(super) fn computed(
                 wide_bytes(database::service_name(&value)),
             ))
         }
-        (DEVICE_CATEGORY, 23) => Some((DEVPROP_TYPE_UINT32, property(found, device, BUS_NUMBER)?)),
-        (DEVICE_CATEGORY, 30) => Some((DEVPROP_TYPE_UINT32, property(found, device, ADDRESS)?)),
+        (DEVICE_CATEGORY, 23) => Some((DEVPROP_TYPE_UINT32, property(found, BUS_NUMBER)?)),
+        (DEVICE_CATEGORY, 30) => Some((DEVPROP_TYPE_UINT32, property(found, ADDRESS)?)),
         (RELATIONS_CATEGORY, 8) => {
             let parent = node::get(found.parent)?;
             Some((DEVPROP_TYPE_STRING, wide_bytes(&parent.instance)))
@@ -538,6 +533,12 @@ pub unsafe fn device_name(device: *mut DEVICE_OBJECT) -> Option<String> {
         crate::rtl::copy_unicode(&raw const (*info).Name)
     };
     (!name.is_empty()).then(|| format!("\\Device\\{}", String::from_utf16_lossy(&name)))
+}
+
+/// Safe wrapper over [`device_name`] for a referenced [`node::Pdo`].
+pub(super) fn device_name_of(pdo: &node::Pdo) -> Option<String> {
+    // SAFETY: `pdo` owns a live OB reference to its `DEVICE_OBJECT`.
+    unsafe { device_name(pdo.as_ptr()) }
 }
 
 /// The system's `CONFIGURATION_INFORMATION`: drivers' to read and

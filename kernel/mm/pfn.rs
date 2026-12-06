@@ -209,9 +209,9 @@ pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::st
         db.reference(pfn)
             .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
         if mark_dirty_if_proto {
-            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+            db.mark_modified(pfn);
         }
-        let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+        let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
         ca.locked_pages.update(&mut guard, |n| n + 1);
@@ -236,9 +236,9 @@ pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
             return false;
         }
         if mark_dirty_if_proto {
-            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+            db.mark_modified(pfn);
         }
-        let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+        let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
         ca.locked_pages.update(&mut guard, |n| n + 1);
@@ -315,7 +315,7 @@ pub unsafe fn unpin_frame(pfn: u64) {
             *f.db.get(pfn)
         };
         if e.has(nk_mm::pfn::flag::PROTOTYPE) {
-            let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+            let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
             // SAFETY: a pinned prototype frame keeps its subsection and control area live.
             let ca = unsafe { &*(*ss).ca };
             ca.locked_pages.update(&mut guard, |n| n.saturating_sub(1));
@@ -353,13 +353,7 @@ pub fn mark_modified_if_prototype(pfn: u64) {
         let mut guard = lock();
         let db = &mut frames(&mut guard).db;
         if pfn < db.len() && db.get(pfn).has(nk_mm::pfn::flag::PROTOTYPE) {
-            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
-            if db.get(pfn).location() == Location::Standby {
-                db.relist(pfn, false);
-                true
-            } else {
-                false
-            }
+            db.mark_modified_relist(pfn, false)
         } else {
             false
         }
@@ -382,7 +376,7 @@ pub fn is_pinned(pfn: u64) -> bool {
 pub fn state(pa: u64) -> (Location, u16, u32) {
     let mut guard = lock();
     let e = *frames(&mut guard).db.get(pa / PAGE_SIZE as u64);
-    (e.location(), e.ref_count, e.share_count)
+    (e.location(), e.ref_count(), e.share_count())
 }
 
 #[cfg(feature = "selftest")]

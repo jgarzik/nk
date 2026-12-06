@@ -28,7 +28,7 @@ const FAST_IO_MDL_WRITE_COMPLETE: usize = 0x98;
 
 /// Lock the pages of `[offset, offset + length)` of `scm`, view by view,
 /// into a chain of MDLs, after `prepare` made each view's part resident.
-/// On failure every MDL made is let go.
+/// On failure or SEH unwind every MDL made and the active view are let go.
 fn lock_range(
     scm: &Scm,
     offset: u64,
@@ -36,60 +36,56 @@ fn lock_range(
     operation: u32,
     prepare: impl Fn(usize, usize) -> Result<bool, NTSTATUS>,
 ) -> Result<*mut MDL, NTSTATUS> {
-    let mut chain: *mut MDL = core::ptr::null_mut();
-    let mut tail: *mut *mut MDL = &raw mut chain;
+    struct ChainGuard {
+        chain: *mut MDL,
+    }
+    impl Drop for ChainGuard {
+        fn drop(&mut self) {
+            if !self.chain.is_null() {
+                // SAFETY: every MDL in `self.chain` was allocated and locked by `lock_range`.
+                unsafe { release_chain(self.chain) };
+            }
+        }
+    }
     let (mut at, end) = (offset, offset.saturating_add(length));
-    let mut failed = None;
-    while at < end {
-        let v = match vacb::get_va(scm, at) {
-            Ok(v) => v,
-            Err(status) => {
-                failed = Some(status);
-                break;
-            }
-        };
-        let part = u64::from(v.left).min(end - at);
-        let r = prepare(v.va, part as usize).and_then(|_| {
-            // SAFETY: the view's pages, mapped while it is held.
-            let mdl =
-                unsafe { IoAllocateMdl(v.va as *mut _, part as u32, 0, 0, core::ptr::null_mut()) };
-            if mdl.is_null() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            // SAFETY: a fresh MDL of the view's pages.
-            match unsafe { probe_and_lock(mdl, KERNEL_MODE, operation) } {
-                Ok(()) => Ok(mdl),
-                Err(status) => {
-                    // SAFETY: ours, not locked.
-                    unsafe { IoFreeMdl(mdl) };
-                    Err(io_status(status))
-                }
-            }
-        });
-        vacb::free_va(v.vacb);
-        match r {
-            Ok(mdl) => {
+    seh::drop_on_unwind(
+        ChainGuard {
+            chain: core::ptr::null_mut(),
+        },
+        |guard| {
+            let mut tail: *mut *mut MDL = &raw mut guard.chain;
+            while at < end {
+                let v = vacb::get_va(scm, at)?;
+                let part = u64::from(v.left()).min(end - at);
+                let mdl = seh::drop_on_unwind(v, |v| {
+                    prepare(v.va(), part as usize)?;
+                    // SAFETY: the view's pages, mapped while it is held.
+                    let mdl = unsafe {
+                        IoAllocateMdl(v.va() as *mut _, part as u32, 0, 0, core::ptr::null_mut())
+                    };
+                    if mdl.is_null() {
+                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    }
+                    // SAFETY: a fresh MDL of the view's pages.
+                    match unsafe { probe_and_lock(mdl, KERNEL_MODE, operation) } {
+                        Ok(()) => Ok(mdl),
+                        Err(status) => {
+                            // SAFETY: ours, not locked.
+                            unsafe { IoFreeMdl(mdl) };
+                            Err(io_status(status))
+                        }
+                    }
+                })?;
                 // SAFETY: the chain's last link, ours.
                 unsafe {
                     *tail = mdl;
                     tail = &raw mut (*mdl).Next;
                 }
+                at += part;
             }
-            Err(status) => {
-                failed = Some(status);
-                break;
-            }
-        }
-        at += part;
-    }
-    match failed {
-        None => Ok(chain),
-        Some(status) => {
-            // SAFETY: the chain made here.
-            unsafe { release_chain(chain) };
-            Err(status)
-        }
-    }
+            Ok(core::mem::replace(&mut guard.chain, core::ptr::null_mut()))
+        },
+    )
 }
 
 /// Unlock and free every MDL of `chain`.
@@ -296,11 +292,11 @@ fn mark_modified(scm: &Scm, offset: u64, length: u32) {
             cache::set_section_range_modified(scm.sop, at, (end - at) as usize);
             return;
         };
-        let part = u64::from(v.left).min(end - at);
-        if cache::make_resident(v.va, part as usize, Resident::NoIo) == Ok(true) {
-            cache::set_range_modified(v.va, part as usize);
+        let part = u64::from(v.left()).min(end - at);
+        if cache::make_resident(v.va(), part as usize, Resident::NoIo) == Ok(true) {
+            cache::set_range_modified(v.va(), part as usize);
         }
-        vacb::free_va(v.vacb);
+        drop(v);
         at += part;
     }
 }

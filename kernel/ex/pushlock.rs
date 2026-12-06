@@ -121,6 +121,8 @@ pub enum PassiveRank {
     GenericCallDpc = 35,
     /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
     Firmware = 36,
+    /// Kernel loader library table and VA quarantine state (`ldr::LOADER::state`).
+    LdrState = 37,
 }
 
 impl PassiveRank {
@@ -162,6 +164,7 @@ impl PassiveRank {
             PassiveRank::FsRtlContext => 33,
             PassiveRank::GenericCallDpc => 34,
             PassiveRank::Firmware => 35,
+            PassiveRank::LdrState => 36,
         }
     }
 }
@@ -204,8 +207,9 @@ const _: () = {
         PassiveRank::FsRtlContext,
         PassiveRank::GenericCallDpc,
         PassiveRank::Firmware,
+        PassiveRank::LdrState,
     ];
-    assert!(ALL.len() == 36, "ALL must cover every PassiveRank variant");
+    assert!(ALL.len() == 37, "ALL must cover every PassiveRank variant");
     let mut i = 0;
     while i < ALL.len() {
         assert!(ALL[i].ordinal() == i, "PassiveRank::ALL out of sync");
@@ -613,6 +617,38 @@ impl<T> PushLock<T> {
     }
 }
 
+// SAFETY: holding `&WriteGuard<'_, T>` proves the `PushLock<T>` at `self.lock`
+// is held exclusively for the borrow lifetime.
+unsafe impl<T> nk_ke::LockGuard<T> for WriteGuard<'_, T> {
+    #[inline]
+    fn lock_id(&self) -> usize {
+        core::ptr::from_ref(self.lock).addr()
+    }
+}
+
+impl<T> WriteGuard<'_, T> {
+    /// Borrow a [`nk_ke::LockWitness`] proving this `PushLock<T>` instance is held.
+    #[inline]
+    pub fn witness(&self) -> nk_ke::LockWitness<'_, T> {
+        nk_ke::LockWitness::from_guard(self)
+    }
+
+    /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
+    /// can mutate the payload while passing the lock witness to weak upgrades.
+    #[inline]
+    pub fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+        let id = core::ptr::from_ref(self.lock).addr();
+        // SAFETY: exclusive hold prevents concurrent readers and writers for
+        // the returned borrow lifetime.
+        unsafe {
+            (
+                &mut *self.lock.value.get(),
+                nk_ke::LockWitness::from_raw_id(id),
+            )
+        }
+    }
+}
+
 impl<T> Deref for ReadGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -641,8 +677,7 @@ impl<T> Deref for WriteGuard<'_, T> {
 
 impl<T> DerefMut for WriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: exclusive hold prevents concurrent readers and writers.
-        unsafe { &mut *self.lock.value.get() }
+        self.split_mut().0
     }
 }
 

@@ -726,6 +726,89 @@ pub unsafe trait LockRead<L> {}
 /// for `L`.
 pub unsafe trait LockWrite<L>: LockRead<L> {}
 
+/// Implemented by lock guards (`SpinLock::Guard`, `PushLock::WriteGuard`) whose
+/// hold prevents any conflicting operation on the lock instance identified by
+/// [`LockGuard::lock_id`].
+///
+/// # Safety
+/// While `&self` is live, the lock instance identified by `self.lock_id()`
+/// (with payload/family `L`) must remain held by the calling thread/CPU, and
+/// `self.lock_id()` must uniquely identify that lock instance (its address).
+pub unsafe trait LockGuard<L> {
+    /// Non-zero identity (address) of the locked instance.
+    fn lock_id(&self) -> usize;
+}
+
+/// Zero-cost, `!Send` proof that a specific lock instance of family `L`
+/// (identified by `lock_id`) is currently held for lifetime `'g`.
+///
+/// Unlike borrowing `&Guard<'a, T>` directly, a `LockWitness` can be split out
+/// of a mutable lock guard alongside `&mut T` (via `split_mut`) so callers can
+/// mutate locked state while passing the witness to weak-upgrade helpers.
+///
+/// ```compile_fail
+/// use nk_ke::LockWitness;
+///
+/// struct LockA;
+/// struct LockB;
+///
+/// fn needs_a(_w: LockWitness<'_, LockA>) {}
+/// fn bad(w: LockWitness<'_, LockB>) {
+///     needs_a(w);
+/// }
+/// ```
+///
+/// # Invariants
+/// - `lock_id` is the non-zero address of a live lock instance of family `L`
+///   that remains held for the entirety of `'g`.
+pub struct LockWitness<'g, L> {
+    lock_id: usize,
+    _life_and_not_send: PhantomData<(&'g (), *mut ())>,
+    _lock: PhantomData<fn() -> L>,
+}
+
+impl<L> Copy for LockWitness<'_, L> {}
+
+impl<L> Clone for LockWitness<'_, L> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'g, L> LockWitness<'g, L> {
+    /// Mint a witness tied to the borrow of a live [`LockGuard<L>`].
+    #[inline]
+    pub fn from_guard<G: LockGuard<L>>(guard: &'g G) -> Self {
+        Self {
+            lock_id: guard.lock_id(),
+            _life_and_not_send: PhantomData,
+            _lock: PhantomData,
+        }
+    }
+
+    /// Construct a witness directly from a lock instance address when
+    /// splitting a mutable guard into `(&mut T, LockWitness<'_, T>)`.
+    ///
+    /// # Safety
+    /// The lock instance at `lock_id` (of family `L`) must remain held for the
+    /// entire lifetime `'g`.
+    #[inline]
+    pub unsafe fn from_raw_id(lock_id: usize) -> Self {
+        Self {
+            lock_id,
+            _life_and_not_send: PhantomData,
+            _lock: PhantomData,
+        }
+    }
+
+    /// Identity (address) of the held lock instance.
+    #[inline]
+    pub fn lock_id(self) -> usize {
+        self.lock_id
+    }
+}
+
 /// Data guarded by a singleton lock `L` that lives outside the lock's own
 /// payload (for example, fields inside a shared object guarded by a subsystem
 /// global lock such as `PFN_LOCK` or `cc::MASTER`).
@@ -2762,5 +2845,21 @@ mod tests {
         assert_eq!(s.pop(t1), Ok(0));
         assert_eq!(s.depth(), 0);
         assert_eq!(s.pop(t1), Err(Violation::NotHeld));
+    }
+
+    #[test]
+    fn lock_witness_carries_lock_id() {
+        struct DummyLock(usize);
+        // SAFETY: test-only mock lock guard carrying a fixed non-zero lock id.
+        unsafe impl LockGuard<DummyLock> for DummyLock {
+            fn lock_id(&self) -> usize {
+                self.0
+            }
+        }
+        let g = DummyLock(0xDEAD_BEE0);
+        let w = LockWitness::from_guard(&g);
+        let w2 = w;
+        assert_eq!(w.lock_id(), 0xDEAD_BEE0);
+        assert_eq!(w2.lock_id(), 0xDEAD_BEE0);
     }
 }

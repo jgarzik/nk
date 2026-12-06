@@ -24,10 +24,12 @@
 
 use super::cache::valid_entry;
 use super::pfn::{self, Guard, PfnLock};
-use super::section::{self, Subsection};
+use super::section::{self, Subsection, SubsectionHold};
 use super::{PAGE_SIZE, phys_to_virt, pool};
 use crate::io::paging;
 use crate::ke::wait;
+use crate::ob::object::Opaque;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use nk_ke::LockedCell;
 use nk_mm::pfn::flag;
@@ -127,9 +129,9 @@ pub fn page_fault(
 #[repr(C)]
 struct InPage {
     /// Signalled once the pages are settled, for the waiters.
-    event: KEVENT,
+    event: Opaque<KEVENT>,
     /// The paging request's own event.
-    io_event: KEVENT,
+    io_event: Opaque<KEVENT>,
     iosb: IO_STATUS_BLOCK,
     /// The reader's reference and each waiter's.
     // ATOMIC(lock): ReadInFlight shared reader and waiter reference count
@@ -140,27 +142,39 @@ struct InPage {
     pages: [u64; CLUSTER],
 }
 
-impl InPage {
-    fn new() -> *mut InPage {
+/// Owned reference to one [`InPage`] block (initial `refs == 1`, decremented
+/// and freed on [`Drop`]).
+///
+/// # Invariants
+/// `0` points to a live pool-allocated `InPage` block whose caller owns one
+/// count in `InPage::refs`.
+struct InPageOwned(NonNull<InPage>);
+
+impl InPageOwned {
+    fn new() -> Option<Self> {
         let block = pool::alloc_zeroed(size_of::<InPage>(), TAG_IN_PAGE).cast::<InPage>();
-        if !block.is_null() {
-            // SAFETY: a fresh block of the right size.
-            unsafe {
-                wait::KeInitializeEvent(&raw mut (*block).event, 0, 0);
-                wait::KeInitializeEvent(&raw mut (*block).io_event, 0, 0);
-            }
+        let nn = NonNull::new(block)?;
+        // SAFETY: `block` is a fresh zeroed `InPage` block not yet shared.
+        unsafe {
+            wait::KeInitializeEvent((*block).event.as_ptr(), 0, 0);
+            wait::KeInitializeEvent((*block).io_event.as_ptr(), 0, 0);
+            (*block).refs.store(1, Ordering::Relaxed);
         }
-        block
+        Some(Self(nn))
     }
 
-    /// Drop a reference; the last frees the block.
-    ///
-    /// # Safety
-    /// The caller holds a reference to the live block.
-    unsafe fn release(block: *mut InPage) {
-        // SAFETY: per the contract.
+    #[inline]
+    fn as_ptr(&self) -> *mut InPage {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for InPageOwned {
+    fn drop(&mut self) {
+        let block = self.0.as_ptr();
+        // SAFETY: `self` owns one count in `(*block).refs`.
         if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1
-            // SAFETY: pool block is uniquely owned and no longer referenced.
+            // SAFETY: last reference dropped; pool block is uniquely owned.
             && let Err(e) = unsafe { pool::free(block.cast()) }
         {
             crate::kd::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
@@ -184,10 +198,8 @@ enum ResolveTarget<'a> {
 /// Make page `index` of subsection `ss` resident as `mode` asks and, with
 /// `view` (the page-table entry of a mapped view of it), valid there.
 /// `Err` is the status of a read that failed.
-///
-/// The caller keeps `ss` alive: a view of it, or a hold like one.
 pub fn resolve(
-    ss: *mut Subsection,
+    ss: &SubsectionHold,
     index: usize,
     view: Option<&AtomicU64>,
     mode: Mode,
@@ -202,7 +214,7 @@ pub fn resolve(
 /// Make page `index` of subsection `ss` resident (`Mode::FaultIn`) and
 /// atomically take a PFN share count under the PFN lock before returning its
 /// PFN, preventing concurrent standby reclaim between resolution and sharing.
-pub fn resolve_and_share(ss: *mut Subsection, index: usize) -> Result<u64, NTSTATUS> {
+pub fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<u64, NTSTATUS> {
     let mut frame = 0u64;
     resolve_inner(
         ss,
@@ -214,12 +226,12 @@ pub fn resolve_and_share(ss: *mut Subsection, index: usize) -> Result<u64, NTSTA
 }
 
 fn resolve_inner(
-    ss: *mut Subsection,
+    ss: &SubsectionHold,
     index: usize,
     mut target: ResolveTarget<'_>,
     mode: Mode,
 ) -> Result<Got, NTSTATUS> {
-    let mut block: *mut InPage = core::ptr::null_mut();
+    let mut block: Option<InPageOwned> = None;
     let result = loop {
         let mut g = pfn::lock();
         let a = crate::arch::pt_arch();
@@ -228,8 +240,7 @@ fn resolve_inner(
         {
             break Ok(Got::Resident);
         }
-        // SAFETY: kept alive by the caller; the lock guards the PTEs.
-        let ss_ref = unsafe { &*ss };
+        let ss_ref = ss.as_ref();
         let proto = &ss_ref.protos[index];
         match Proto::decode(proto.read(&g)) {
             Proto::Valid(frame) => {
@@ -246,13 +257,16 @@ fn resolve_inner(
             Proto::Transition(frame) => {
                 let e = *pfn::frames(&mut g).db.get(frame);
                 if e.has(flag::READ_IN_PROGRESS) {
-                    let reading = e.io as *mut InPage;
-                    // SAFETY: the reader's reference keeps the block
-                    // while the frame says it is being read.
-                    unsafe { (*reading).refs.fetch_add(1, Ordering::AcqRel) };
+                    let reading = e.io() as *mut InPage;
+                    // SAFETY: the reader's reference keeps `reading` live while
+                    // `READ_IN_PROGRESS` is set under `pfn::lock()`; increment
+                    // `refs` and adopt into `InPageOwned`.
+                    let waiter_ref = unsafe {
+                        (*reading).refs.fetch_add(1, Ordering::AcqRel);
+                        InPageOwned(NonNull::new_unchecked(reading))
+                    };
                     drop(g);
-                    // SAFETY: the reference just taken.
-                    let status = unsafe { collided(reading) };
+                    let status = collided(waiter_ref);
                     if nt_error(status) {
                         break Err(status);
                     }
@@ -277,30 +291,25 @@ fn resolve_inner(
                     };
                     break zero_fill(&mut g, ss_ref, index, view);
                 }
-                Mode::FaultIn if block.is_null() => {
+                Mode::FaultIn if block.is_none() => {
                     drop(g);
-                    block = InPage::new();
-                    if block.is_null() {
+                    let Some(fresh) = InPageOwned::new() else {
                         break Err(STATUS_INSUFFICIENT_RESOURCES);
-                    }
+                    };
+                    block = Some(fresh);
                 }
                 Mode::FaultIn => {
-                    let taken = core::mem::replace(&mut block, core::ptr::null_mut());
+                    let taken = block.take().expect("InPageOwned allocated above");
                     break hard_fault(g, ss_ref, index, target, taken);
                 }
             },
             Proto::Zero | Proto::Pagefile { .. } => crate::kd::bugcheck(format_args!(
-                "mm: a prototype PTE of file subsection {ss:p} is empty or pagefile"
+                "mm: a prototype PTE of file subsection {:p} is empty or pagefile",
+                ss.as_ptr()
             )),
         }
     };
-    if !block.is_null() {
-        // SAFETY: allocated here and never shared: the only reference.
-        unsafe {
-            (*block).refs.store(1, Ordering::Relaxed);
-            InPage::release(block);
-        }
-    }
+    drop(block);
     section::reap();
     result
 }
@@ -327,24 +336,20 @@ fn map(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>, v: &AtomicU6
     crate::arch::mapping_sync();
 }
 
-/// Wait for a read in flight; returns its status.
-///
-/// # Safety
-/// The caller holds a reference to the live block, which this gives up.
-unsafe fn collided(block: *mut InPage) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        wait_for(&raw mut (*block).event);
-        let status = (*block).status.load(Ordering::Acquire);
-        InPage::release(block);
-        status
-    }
+/// Wait for a read in flight; returns its status and drops our reference.
+fn collided(block: InPageOwned) -> NTSTATUS {
+    let ptr = block.as_ptr();
+    // SAFETY: `block` owns a live reference in `InPage::refs`.
+    let event = unsafe { &(*ptr).event };
+    wait_for(event);
+    // SAFETY: `block` still owns its reference until dropped below.
+    unsafe { (*ptr).status.load(Ordering::Acquire) }
 }
 
-fn wait_for(event: *mut KEVENT) {
-    // SAFETY: a live event; an Executive, kernel-mode, non-alertable
-    // wait with no time-out.
-    unsafe { wait::wait(Some(event.cast()), None) as i32 };
+fn wait_for(event: &Opaque<KEVENT>) {
+    // SAFETY: `event` is a live initialized `KEVENT`; Executive, kernel-mode,
+    // non-alertable wait with no time-out.
+    unsafe { wait::wait(Some(event.as_ptr().cast()), None) as i32 };
 }
 
 /// Undo the system mapping a driver made of a paging request's MDL
@@ -383,12 +388,12 @@ fn zero_fill(
     unsafe { core::ptr::write_bytes(phys_to_virt(frame * PAGE_SIZE as u64), 0, PAGE_SIZE) };
     let proto = &ss.protos[index];
     let original = proto.read(g);
-    pfn::frames(g).db.allocate(
-        frame,
-        core::ptr::from_ref(proto).addr() as u64,
-        original,
-        false,
-    );
+    // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
+    // descriptor encodes `ss` and stays live while this frame is resident.
+    let backing = unsafe {
+        nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+    };
+    pfn::frames(g).db.allocate(frame, backing, false);
     proto.set(g, Proto::Valid(frame).encode());
     view.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
@@ -411,8 +416,9 @@ fn hard_fault(
     ss: &Subsection,
     index: usize,
     mut target: ResolveTarget<'_>,
-    block: *mut InPage,
+    block_owned: InPageOwned,
 ) -> Result<Got, NTSTATUS> {
+    let block = block_owned.as_ptr();
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
     let in_section = ((ca.size.read(&g) / PAGE_SIZE as u64).saturating_sub(ss.first_page) as usize)
@@ -433,14 +439,14 @@ fn hard_fault(
             break;
         };
         {
+            // SAFETY: `proto` is a live prototype PTE inside `ss`, whose
+            // `original` descriptor encodes `ss` and stays live while resident.
+            let backing = unsafe {
+                nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+            };
             let db = &mut pfn::frames(&mut g).db;
-            db.allocate(
-                frame,
-                core::ptr::from_ref(proto).addr() as u64,
-                original,
-                true,
-            );
-            db.get_mut(frame).io = block.addr() as u64;
+            db.allocate(frame, backing, true);
+            db.set_read_io(frame, block.addr() as u64);
         }
         proto.set(&mut g, Proto::Transition(frame).encode());
         // SAFETY: the block is this read's alone until the lock drops.
@@ -449,22 +455,20 @@ fn hard_fault(
     }
     if count == 0 {
         drop(g);
-        // SAFETY: allocated by the caller, shared with no one.
-        unsafe {
-            (*block).refs.store(1, Ordering::Relaxed);
-            InPage::release(block);
-        }
+        drop(block_owned);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     page_entered(&mut g, ss, count as u32);
-    let file = ca.file;
+    let file = ca
+        .file_ref()
+        .expect("file-backed hard_fault always has a FILE_OBJECT")
+        .as_ptr();
     let offset = (ss.first_page + index as u64) * PAGE_SIZE as u64;
     let bytes = count * PAGE_SIZE;
     let view_va = ss.view_va.read(&g);
     // SAFETY: the block is ours; its MDL describes the frames just
     // taken, which the read's reference keeps.
     unsafe {
-        (*block).refs.store(1, Ordering::Relaxed);
         let mdl = &raw mut (*block).mdl;
         (*mdl).Size = (size_of::<MDL>() + count * 8) as i16;
         (*mdl).MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
@@ -473,6 +477,9 @@ fn hard_fault(
     }
     drop(g);
     section::trace(format_args!("read {file:p} at {offset:#x}, {count} pages"));
+    // `block_owned` is intentionally not wrapped in `drop_on_unwind` across
+    // `paging::page_read`: an in-flight read IRP references `(*block).mdl`,
+    // `io_event`, and `iosb`, so freeing `block` on unwind would be a UAF.
     // SAFETY: the file is referenced by the control area; the MDL,
     // event and status block are the block's, which lives until the
     // event is signalled and seen.
@@ -481,11 +488,11 @@ fn hard_fault(
             file,
             &raw mut (*block).mdl,
             offset as i64,
-            &raw mut (*block).io_event,
+            (*block).io_event.as_ptr(),
             &raw mut (*block).iosb,
         );
         if sent == STATUS_PENDING {
-            wait_for(&raw mut (*block).io_event);
+            wait_for(&(*block).io_event);
         }
         unmap_system(&raw mut (*block).mdl);
         let iosb = (*block).iosb;
@@ -513,7 +520,7 @@ fn hard_fault(
         if nt_error(status) {
             let original = {
                 let db = &mut pfn::frames(&mut g).db;
-                db.get_mut(frame).flags |= flag::IN_PAGE_ERROR;
+                db.mark_in_page_error(frame);
                 match db.release(frame) {
                     Ok((_, original)) => original,
                     Err(e) => crate::kd::bugcheck(format_args!("mm: a failed read: {}", e.0)),
@@ -539,17 +546,17 @@ fn hard_fault(
             crate::kd::bugcheck(format_args!("mm: a read finished: {}", e.0));
         }
     }
-    // SAFETY: the block lives while this holds its reference.
+    // SAFETY: `block_owned` keeps `block` live until dropped below.
     unsafe {
         (*block).status.store(status, Ordering::Release);
     }
     drop(g);
-    // SAFETY: the block lives until `InPage::release` below; signal waiters
+    // SAFETY: `block_owned` keeps `block` live while signalling waiters
     // outside `pfn::lock()` to preserve dispatcher/PFN lock ordering.
     unsafe {
-        wait::KeSetEvent(&raw mut (*block).event, 0, 0);
-        InPage::release(block);
+        wait::KeSetEvent((*block).event.as_ptr(), 0, 0);
     }
+    drop(block_owned);
     if nt_error(status) {
         section::trace(format_args!(
             "read {file:p} at {offset:#x} failed: {status:#x}"

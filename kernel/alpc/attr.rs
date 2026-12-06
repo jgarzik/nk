@@ -3,18 +3,17 @@
 
 use super::{
     AlpcSection, DeliveredHandle, KernelMessage, MAX_ALPC_RESERVES, MAX_ALPC_SECTION_SIZE,
-    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, PAGE_READWRITE, SECTION_MAP_WRITE, STATE, SecCtx,
-    alpc_object_type_code, attach_delivered_handles, capture_current_sender, ref_port,
-    release_handle_transfer, release_handle_transfers,
+    MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, OwnedTransfer, PAGE_READWRITE, SECTION_MAP_WRITE, STATE,
+    SecCtx, alpc_object_type_code, attach_delivered_handles, capture_current_sender, ref_port,
 };
 use crate::mm::view;
+use crate::ob::handle;
 use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
 use crate::svc::capture::{self, Requestor, UserIn, UserInOut, UserOut, UserVa};
 use crate::svc::pod::FromBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_alpc::{HandleTransfer, PortId, ViewTransfer};
+use nk_alpc::{PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
@@ -22,8 +21,8 @@ use nk_ob::handles::Attributes;
 
 pub(super) struct CapturedSendAttrs {
     pub(super) view: Option<ViewTransfer>,
-    pub(super) handle: Option<HandleTransfer>,
-    pub(super) extra_handles: Vec<HandleTransfer>,
+    pub(super) handle: Option<OwnedTransfer>,
+    pub(super) extra_handles: Vec<OwnedTransfer>,
     pub(super) msg_ctx: usize,
     /// `(token_override, impersonation_level, from_security_context)`.
     /// When `from_security_context == true`, `impersonation_level` was already
@@ -120,7 +119,7 @@ pub(super) fn capture_send_attrs<'s>(
     let mut handle_tx = None;
     let mut extra_handles_tx = Vec::new();
     let capture_one_handle =
-        |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
+        |raw_handle: u64, hflags: u32, desired: u32| -> Result<OwnedTransfer, NTSTATUS> {
             let (obj, info) = handle::reference_for(raw_handle, None, 0, rq)?;
             let ty = obj.object_type();
             let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
@@ -136,8 +135,8 @@ pub(super) fn capture_send_attrs<'s>(
             // Always derive the receiver-visible `ObjectType` from the kernel
             // object's actual type rather than trusting the sender's attribute.
             let type_code = alpc_object_type_code(ty);
-            Ok(HandleTransfer {
-                object_body: obj.into_raw().expose_provenance(),
+            Ok(OwnedTransfer {
+                object: obj,
                 object_type: type_code,
                 granted_access: effective_access,
             })
@@ -161,31 +160,17 @@ pub(super) fn capture_send_attrs<'s>(
                     if entry.Handle == 0 {
                         continue;
                     }
-                    let ht = match capture_one_handle(
+                    let ht = capture_one_handle(
                         u64::from(entry.Handle),
                         entry.Flags | (h.Flags & !ALPC_HANDLEFLG_DUPLICATE_INDIRECT),
                         entry.DesiredAccess,
-                    ) {
-                        Ok(ht) => ht,
-                        Err(st) => {
-                            if let Some(ht0) = handle_tx {
-                                release_handle_transfer(ht0);
-                            }
-                            release_handle_transfers(extra_handles_tx);
-                            return Err(st);
-                        }
-                    };
+                    )?;
                     if handle_tx.is_none() {
                         handle_tx = Some(ht);
                     } else {
-                        if extra_handles_tx.try_reserve(1).is_err() {
-                            release_handle_transfer(ht);
-                            if let Some(ht0) = handle_tx {
-                                release_handle_transfer(ht0);
-                            }
-                            release_handle_transfers(extra_handles_tx);
-                            return Err(STATUS_INSUFFICIENT_RESOURCES);
-                        }
+                        extra_handles_tx
+                            .try_reserve(1)
+                            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
                         extra_handles_tx.push(ht);
                     }
                 }
@@ -203,16 +188,7 @@ pub(super) fn capture_send_attrs<'s>(
     if (valid & ALPC_MESSAGE_CONTEXT_ATTRIBUTE) != 0
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
     {
-        let c = match read_pod_at::<ALPC_CONTEXT_ATTR>(&bytes, off) {
-            Ok(c) => c,
-            Err(st) => {
-                if let Some(ht) = handle_tx {
-                    release_handle_transfer(ht);
-                }
-                release_handle_transfers(extra_handles_tx);
-                return Err(st);
-            }
-        };
+        let c = read_pod_at::<ALPC_CONTEXT_ATTR>(&bytes, off)?;
         msg_ctx = c.MessageContext.addr();
     }
 
@@ -226,19 +202,19 @@ pub(super) fn capture_send_attrs<'s>(
 }
 
 /// Populate `ReceiveMessageAttributes` in caller memory for a delivered message.
-/// Always consumes and releases any `HandleTransfer` reference on `msg` even if
-/// `attr` is null, does not request `HANDLE`, or fails to copy out.
+/// Always consumes any [`OwnedTransfer`] references on `msg` (dropping unused
+/// references automatically even if `attr` is null or copy-out fails).
 pub(super) fn write_recv_attrs(
     rq: &Requestor<'_>,
     receiving_port: PortId,
     attr: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
-    msg: &KernelMessage,
+    msg: &mut KernelMessage,
 ) -> Result<(), NTSTATUS> {
-    let mut pending_handles: Vec<HandleTransfer> = Vec::new();
-    if let Some(ht) = msg.handle {
+    let mut pending_handles: Vec<OwnedTransfer> = Vec::new();
+    if let Some(ht) = msg.handle.take() {
         pending_handles.push(ht);
     }
-    pending_handles.extend_from_slice(&msg.extra_handles);
+    pending_handles.extend(core::mem::take(&mut msg.extra_handles));
     let mut mapped_view: Option<AlpcPendingView> = None;
     let mut pending_delivered: Vec<(handle::PendingHandle, u32, u32)> = Vec::new();
     let res = (|| -> Result<(), NTSTATUS> {
@@ -285,15 +261,9 @@ pub(super) fn write_recv_attrs(
             if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_HANDLE_ATTRIBUTE) {
                 let kernel_handle = !rq.is_user();
                 for ht in to_open {
-                    if ht.object_body == 0 {
-                        continue;
-                    }
-                    let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
                     let access = ht.granted_access;
-                    // SAFETY: `ht.object_body` carries one reference transferred from sender.
-                    let obj = unsafe { object::ObRef::adopt(body) };
                     if let Ok(pending) = handle::PendingHandle::reserve_untyped(
-                        &obj,
+                        &ht.object,
                         access,
                         Attributes {
                             inherit: false,
@@ -315,8 +285,6 @@ pub(super) fn write_recv_attrs(
                     out.write_at(off, ha)?;
                     valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
                 }
-            } else {
-                release_handle_transfers(to_open);
             }
         }
 
@@ -324,7 +292,7 @@ pub(super) fn write_recv_attrs(
         out.write(hdr)?;
         Ok(())
     })();
-    release_handle_transfers(pending_handles);
+    drop(pending_handles);
     if res.is_err() {
         drop(pending_delivered);
         drop(mapped_view);

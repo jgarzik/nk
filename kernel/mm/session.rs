@@ -239,15 +239,11 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pd = {
         let e = pt_read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(e) {
-            let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
+            let f = crate::mm::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
-            match pt_cas_slot(pdpt, pdpt_idx, e, arch_pt.table(f)) {
-                Ok(()) => f,
-                Err(actual) => {
-                    // SAFETY: `f` lost the CAS and was never published.
-                    unsafe { crate::mm::free_frames(f, 1) };
-                    arch_pt.addr(actual)
-                }
+            match pt_cas_slot(pdpt, pdpt_idx, e, arch_pt.table(f.pa())) {
+                Ok(()) => f.into_pa(),
+                Err(actual) => arch_pt.addr(actual),
             }
         } else {
             arch_pt.addr(e)
@@ -256,15 +252,11 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pt = {
         let e = pt_read_slot(pd, pd_idx);
         if !arch_pt.present(e) {
-            let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
+            let f = crate::mm::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
-            match pt_cas_slot(pd, pd_idx, e, arch_pt.table(f)) {
-                Ok(()) => f,
-                Err(actual) => {
-                    // SAFETY: `f` lost the CAS and was never published.
-                    unsafe { crate::mm::free_frames(f, 1) };
-                    arch_pt.addr(actual)
-                }
+            match pt_cas_slot(pd, pd_idx, e, arch_pt.table(f.pa())) {
+                Ok(()) => f.into_pa(),
+                Err(actual) => arch_pt.addr(actual),
             }
         } else {
             arch_pt.addr(e)

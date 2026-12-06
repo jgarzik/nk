@@ -108,9 +108,12 @@ crate::define_right!(TransactionManager =>
 // `PushLock`/`SpinLock`; drivers never dereference `TransactionManager` directly.
 unsafe impl object::SafeBody for TransactionManager {}
 
+// SAFETY: `tm_deleted` acquires `TM_REGISTRY` and removes this TM before freeing.
+unsafe impl object::WeakGuarded<TmRegistry> for TransactionManager {}
+
 pub struct TmInner {
     pub recovered: bool,
-    pub rms: Vec<usize>,
+    pub rms: Vec<object::Weak<ResourceManager, TmInner>>,
     pub recovered_enlistments: Vec<RecoveredEnlistment>,
 }
 
@@ -141,6 +144,12 @@ crate::define_right!(ResourceManager =>
 // SAFETY: `ResourceManager` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for ResourceManager {}
 
+// SAFETY: `rm_deleted` acquires `TM_REGISTRY` and removes this RM before freeing.
+unsafe impl object::WeakGuarded<TmRegistry> for ResourceManager {}
+
+// SAFETY: `rm_deleted` acquires `rm.tm.state` and removes this RM before freeing.
+unsafe impl object::WeakGuarded<TmInner> for ResourceManager {}
+
 pub(super) struct RmInner {
     pub(super) callback: ke::seh::DriverFn<TmRmNotification>,
     pub(super) rm_key: usize,
@@ -148,8 +157,8 @@ pub(super) struct RmInner {
     pub(super) notifications: VecDeque<QueuedNotification>,
     /// Materialized recovery enlistments owned by this RM until the RM
     /// completes them (`TmCommitComplete`/`TmRollbackComplete`) or closes its
-    /// last handle (`rm_closed`). Each entry holds one OB reference.
-    pub(super) recovery_enlistments: Vec<usize>,
+    /// last handle (`rm_closed`).
+    pub(super) recovery_enlistments: Vec<object::ObRef<Enlistment>>,
 }
 
 /// Body of a `TX_TYPE` (`\ObjectTypes\TmTx`) object.
@@ -179,13 +188,17 @@ crate::define_right!(Transaction =>
 // SAFETY: `Transaction` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for Transaction {}
 
+// SAFETY: `tx_deleted` acquires `TM_REGISTRY` and removes this TX before freeing.
+unsafe impl object::WeakGuarded<TmRegistry> for Transaction {}
+
 pub(super) struct TxInner {
     pub(super) timeout: i64,
     pub(super) description: Vec<u16>,
     pub(super) machine: TransactionMachine,
-    /// Non-owning pointers to live `Enlistment` objects; each enlistment
-    /// holds an OB reference to `Transaction` and removes itself in `en_deleted`.
-    pub(super) enlistments: Vec<(u64, usize)>,
+    /// Lock-witnessed weak references to live `Enlistment` objects; each
+    /// enlistment holds an OB reference to `Transaction` and removes itself
+    /// in `en_deleted`.
+    pub(super) enlistments: Vec<(u64, object::Weak<Enlistment, TxInner>)>,
 }
 
 /// Mutable enlistment recovery payload and WAL persistence flag guarded by
@@ -233,6 +246,12 @@ crate::define_right!(Enlistment =>
 
 // SAFETY: `Enlistment` is `Send + Sync` (auto-checked by the compiler) and NK-private.
 unsafe impl object::SafeBody for Enlistment {}
+
+// SAFETY: `en_deleted` acquires `TM_REGISTRY` and removes this enlistment before freeing.
+unsafe impl object::WeakGuarded<TmRegistry> for Enlistment {}
+
+// SAFETY: `en_deleted` acquires `tx.state` and removes this enlistment before freeing.
+unsafe impl object::WeakGuarded<TxInner> for Enlistment {}
 
 impl TransactionManager {
     /// Return `true` when this TM is volatile or has completed initial recovery.
@@ -403,7 +422,11 @@ pub(super) fn create_rm(
             Ok(())
         },
     ))?;
-    rm.tm.state.lock().rms.push(rm.as_ptr().addr());
+    {
+        let mut st = rm.tm.state.lock();
+        let (inner, witness) = st.split_mut();
+        inner.rms.push(object::Weak::new(&rm, witness));
+    }
     Some(rm)
 }
 
@@ -476,9 +499,10 @@ pub(super) fn create_enlistment_handle(
 pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), NTSTATUS> {
     use alloc::collections::btree_map::Entry;
     let mut reg = TM_REGISTRY.lock();
-    match reg.tms.entry(guid_key(&tm.guid)) {
+    let (inner, witness) = reg.split_mut();
+    match inner.tms.entry(guid_key(&tm.guid)) {
         Entry::Vacant(v) => {
-            v.insert(tm.as_ptr().addr());
+            v.insert(object::Weak::new(tm, witness));
             Ok(())
         }
         Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
@@ -487,10 +511,12 @@ pub(super) fn register_tm(tm: &object::ObRef<TransactionManager>) -> Result<(), 
 
 pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTSTATUS> {
     use alloc::collections::btree_map::Entry;
+    let parent_tm = guid_key(&rm.tm.guid);
     let mut reg = TM_REGISTRY.lock();
-    match reg.rms.entry(guid_key(&rm.guid)) {
+    let (inner, witness) = reg.split_mut();
+    match inner.rms.entry(guid_key(&rm.guid)) {
         Entry::Vacant(v) => {
-            v.insert(rm.as_ptr().addr());
+            v.insert((object::Weak::new(rm, witness), parent_tm));
             Ok(())
         }
         Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
@@ -499,10 +525,12 @@ pub(super) fn register_rm(rm: &object::ObRef<ResourceManager>) -> Result<(), NTS
 
 pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATUS> {
     use alloc::collections::btree_map::Entry;
+    let parent_tm = tx.tm.as_ref().map(|t| guid_key(&t.guid));
     let mut reg = TM_REGISTRY.lock();
-    match reg.txs.entry(guid_key(&tx.guid)) {
+    let (inner, witness) = reg.split_mut();
+    match inner.txs.entry(guid_key(&tx.guid)) {
         Entry::Vacant(v) => {
-            v.insert(tx.as_ptr().addr());
+            v.insert((object::Weak::new(tx, witness), parent_tm));
             Ok(())
         }
         Entry::Occupied(_) => Err(STATUS_OBJECT_NAME_COLLISION),
@@ -511,66 +539,67 @@ pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATU
 
 pub(super) fn find_tm_by_guid(guid: &GUID) -> Option<object::ObRef<TransactionManager>> {
     let reg = TM_REGISTRY.lock();
-    let addr = *reg.tms.get(&guid_key(guid))?;
-    let p = core::ptr::with_exposed_provenance_mut::<TransactionManager>(addr);
-    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
-    unsafe { object::ObRef::try_new_typed(p) }
+    reg.tms.get(&guid_key(guid)).and_then(|w| {
+        // SAFETY: `w` resides in `TM_REGISTRY.tms` and is unlinked in
+        // `tm_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { w.upgrade(reg.witness()) }
+    })
 }
 
 pub(super) fn find_rm_by_guid(
     guid: &GUID,
     tm: &object::ObRef<TransactionManager>,
 ) -> Option<object::ObRef<ResourceManager>> {
-    let reg = TM_REGISTRY.lock();
-    let addr = *reg.rms.get(&guid_key(guid))?;
-    let p = core::ptr::with_exposed_provenance_mut::<ResourceManager>(addr);
-    // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `rm.tm` is immutable.
-    if unsafe { (*p).tm.as_ptr() } != tm.as_ptr() {
-        return None;
-    }
-    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
-    unsafe { object::ObRef::try_new_typed(p) }
+    let want_tm = guid_key(&tm.guid);
+    let candidate = {
+        let reg = TM_REGISTRY.lock();
+        let (weak, parent_tm) = reg.rms.get(&guid_key(guid))?;
+        if *parent_tm != want_tm {
+            return None;
+        }
+        // SAFETY: `weak` resides in `TM_REGISTRY.rms` and is unlinked in
+        // `rm_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { weak.upgrade(reg.witness()) }
+    };
+    candidate.filter(|rm_ref| rm_ref.tm.as_ptr() == tm.as_ptr())
 }
 
 pub(super) fn find_tx_by_guid(guid: &GUID) -> Option<object::ObRef<Transaction>> {
     let reg = TM_REGISTRY.lock();
-    let addr = *reg.txs.get(&guid_key(guid))?;
-    let p = core::ptr::with_exposed_provenance_mut::<Transaction>(addr);
-    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
-    unsafe { object::ObRef::try_new_typed(p) }
+    reg.txs.get(&guid_key(guid)).and_then(|(w, _)| {
+        // SAFETY: `w` resides in `TM_REGISTRY.txs` and is unlinked in
+        // `tx_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { w.upgrade(reg.witness()) }
+    })
 }
 
 pub(super) fn find_en_by_guid(
     guid: &GUID,
     rm: &object::ObRef<ResourceManager>,
 ) -> Option<object::ObRef<Enlistment>> {
-    let reg = TM_REGISTRY.lock();
-    let addr = *reg.ens.get(&guid_key(guid))?;
-    let p = core::ptr::with_exposed_provenance_mut::<Enlistment>(addr);
-    // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `en.rm` is immutable.
-    if unsafe { (*p).rm.as_ptr() } != rm.as_ptr() {
-        return None;
-    }
-    // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
-    unsafe { object::ObRef::try_new_typed(p) }
+    let want_rm = guid_key(&rm.guid);
+    let candidate = {
+        let reg = TM_REGISTRY.lock();
+        let (weak, parent_rm) = reg.ens.get(&guid_key(guid))?;
+        if *parent_rm != want_rm {
+            return None;
+        }
+        // SAFETY: `weak` resides in `TM_REGISTRY.ens` and is unlinked in
+        // `en_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { weak.upgrade(reg.witness()) }
+    };
+    candidate.filter(|en_ref| en_ref.rm.as_ptr() == rm.as_ptr())
 }
 
 pub(super) fn enumerate_tx_guids(
     tm_filter: Option<&object::ObRef<TransactionManager>>,
 ) -> Vec<[u8; 16]> {
+    let want_tm = tm_filter.map(|t| guid_key(&t.guid));
     let reg = TM_REGISTRY.lock();
     reg.txs
         .iter()
-        .filter(|&(_, &addr)| match tm_filter {
-            Some(tm_body) => {
-                let p = core::ptr::with_exposed_provenance::<Transaction>(addr);
-                // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
-                unsafe {
-                    (*p).tm
-                        .as_ref()
-                        .is_some_and(|t| t.as_ptr() == tm_body.as_ptr())
-                }
-            }
+        .filter(|&(_, &(_, parent_tm))| match want_tm {
+            Some(want) => parent_tm == Some(want),
             None => true,
         })
         .map(|(k, _)| *k)
@@ -582,27 +611,21 @@ pub(super) fn enumerate_tm_guids() -> Vec<[u8; 16]> {
 }
 
 pub(super) fn enumerate_rm_guids(tm_body: &object::ObRef<TransactionManager>) -> Vec<[u8; 16]> {
+    let want_tm = guid_key(&tm_body.guid);
     let reg = TM_REGISTRY.lock();
     reg.rms
         .iter()
-        .filter(|&(_, &addr)| {
-            let p = core::ptr::with_exposed_provenance::<ResourceManager>(addr);
-            // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
-            unsafe { (*p).tm.as_ptr() == tm_body.as_ptr() }
-        })
+        .filter(|&(_, &(_, parent_tm))| parent_tm == want_tm)
         .map(|(k, _)| *k)
         .collect()
 }
 
 pub(super) fn enumerate_en_guids(rm_body: &object::ObRef<ResourceManager>) -> Vec<[u8; 16]> {
+    let want_rm = guid_key(&rm_body.guid);
     let reg = TM_REGISTRY.lock();
     reg.ens
         .iter()
-        .filter(|&(_, &addr)| {
-            let p = core::ptr::with_exposed_provenance::<Enlistment>(addr);
-            // SAFETY: `TM_REGISTRY` keeps `p` alive; `rm` is immutable.
-            unsafe { (*p).rm.as_ptr() == rm_body.as_ptr() }
-        })
+        .filter(|&(_, &(_, parent_rm))| parent_rm == want_rm)
         .map(|(k, _)| *k)
         .collect()
 }
@@ -632,11 +655,14 @@ pub fn new_guid() -> GUID {
     g
 }
 
+type GuidKey = [u8; 16];
+type RegWeak<T> = object::Weak<T, TmRegistry>;
+
 struct TmRegistry {
-    tms: BTreeMap<[u8; 16], usize>,
-    rms: BTreeMap<[u8; 16], usize>,
-    txs: BTreeMap<[u8; 16], usize>,
-    ens: BTreeMap<[u8; 16], usize>,
+    tms: BTreeMap<GuidKey, RegWeak<TransactionManager>>,
+    rms: BTreeMap<GuidKey, (RegWeak<ResourceManager>, GuidKey)>,
+    txs: BTreeMap<GuidKey, (RegWeak<Transaction>, Option<GuidKey>)>,
+    ens: BTreeMap<GuidKey, (RegWeak<Enlistment>, GuidKey)>,
 }
 
 impl TmRegistry {
@@ -875,7 +901,11 @@ pub unsafe extern "C" fn tm_deleted(body: *mut c_void) {
     let key = unsafe { guid_key(&(*tm).guid) };
     {
         let mut reg = TM_REGISTRY.lock();
-        if reg.tms.get(&key).copied() == Some(body.addr()) {
+        if reg
+            .tms
+            .get(&key)
+            .is_some_and(|w| w.matches_addr(body.addr()))
+        {
             reg.tms.remove(&key);
             if reg.tms.is_empty() {
                 reg.tms.clear();
@@ -902,13 +932,9 @@ pub unsafe extern "C" fn rm_closed(
     }
     let rm = body.cast::<ResourceManager>();
     // SAFETY: `rm` is live while its close procedure runs.
-    let pending: Vec<usize> =
+    let pending: Vec<object::ObRef<Enlistment>> =
         unsafe { core::mem::take(&mut (*rm).state.lock().recovery_enlistments) };
-    for addr in pending {
-        let en = core::ptr::with_exposed_provenance_mut::<u8>(addr);
-        // SAFETY: each entry in `recovery_enlistments` holds one OB reference.
-        unsafe { object::dereference(en) };
-    }
+    drop(pending);
 }
 
 /// # Safety
@@ -919,7 +945,11 @@ pub unsafe extern "C" fn rm_deleted(body: *mut c_void) {
     let key = unsafe { guid_key(&(*rm).guid) };
     {
         let mut reg = TM_REGISTRY.lock();
-        if reg.rms.get(&key).copied() == Some(body.addr()) {
+        if reg
+            .rms
+            .get(&key)
+            .is_some_and(|(w, _)| w.matches_addr(body.addr()))
+        {
             reg.rms.remove(&key);
             if reg.rms.is_empty() {
                 reg.rms.clear();
@@ -927,7 +957,14 @@ pub unsafe extern "C" fn rm_deleted(body: *mut c_void) {
         }
     }
     // SAFETY: `rm` holds an `ObRef<TransactionManager>` until `drop_in_place(rm)` below.
-    unsafe { (&*rm).tm.state.lock().rms.retain(|&p| p != body.addr()) };
+    unsafe {
+        (&*rm)
+            .tm
+            .state
+            .lock()
+            .rms
+            .retain(|w| !w.matches_addr(body.addr()))
+    };
     // SAFETY: exclusive ownership at final reference drop; drops `rm.tm`.
     unsafe { core::ptr::drop_in_place(rm) };
 }
@@ -940,7 +977,11 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
     let key = unsafe { guid_key(&(*tx).guid) };
     {
         let mut reg = TM_REGISTRY.lock();
-        if reg.txs.get(&key).copied() == Some(body.addr()) {
+        if reg
+            .txs
+            .get(&key)
+            .is_some_and(|(w, _)| w.matches_addr(body.addr()))
+        {
             reg.txs.remove(&key);
             if reg.txs.is_empty() {
                 reg.txs.clear();
@@ -989,7 +1030,11 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     let (key, id) = unsafe { (guid_key(&(*en).guid), (*en).id.load(Ordering::Acquire)) };
     {
         let mut reg = TM_REGISTRY.lock();
-        if reg.ens.get(&key).copied() == Some(body.addr()) {
+        if reg
+            .ens
+            .get(&key)
+            .is_some_and(|(w, _)| w.matches_addr(body.addr()))
+        {
             reg.ens.remove(&key);
             if reg.ens.is_empty() {
                 reg.ens.clear();
@@ -1026,7 +1071,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
             // waiting for a destroyed enlistment.
             let actions = {
                 let mut st = tx_ref.state.lock();
-                st.enlistments.retain(|&(_, p)| p != body.addr());
+                st.enlistments.retain(|(_, w)| !w.matches_addr(body.addr()));
                 st.machine.remove_enlistment(id)
             };
             Some((tx_ref, actions))
@@ -1413,16 +1458,12 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         if (*en).tx.is_none() {
             let removed = {
                 let mut st = (&*en).rm.state.lock();
-                if let Some(pos) = st.recovery_enlistments.iter().position(|&p| p == en.addr()) {
-                    st.recovery_enlistments.swap_remove(pos);
-                    true
-                } else {
-                    false
-                }
+                st.recovery_enlistments
+                    .iter()
+                    .position(|r| r.as_ptr() == en)
+                    .map(|pos| st.recovery_enlistments.swap_remove(pos))
             };
-            if removed {
-                object::dereference(en.cast());
-            }
+            drop(removed);
         }
         maybe_compact_log(tm);
         STATUS_SUCCESS
@@ -1441,28 +1482,25 @@ unsafe fn forget_unnotified_enlistments(tx: *mut Transaction, outcome: Outcome) 
         Outcome::Aborted => TRANSACTION_NOTIFY_ROLLBACK,
         Outcome::Undetermined => return,
     };
-    let skipped: Vec<*mut Enlistment> = {
+    let candidates: Vec<object::ObRef<Enlistment>> = {
         // SAFETY: `tx` is live per caller contract.
         let inner = unsafe { (*tx).state.lock() };
+        let witness = inner.witness();
         let mut out = Vec::new();
-        for &(_, addr) in &inner.enlistments {
-            let en = core::ptr::with_exposed_provenance_mut::<Enlistment>(addr);
-            // SAFETY: `tx.state` prevents `en_deleted` from freeing `en` until unlinked.
-            if unsafe {
-                ((*en).notification_mask & needed) == 0
-                    && (*en).state.lock().persisted
-                    && object::try_reference(en.cast())
-            } {
-                out.push(en);
+        for (_, w) in &inner.enlistments {
+            // SAFETY: `w` resides in `tx.state.enlistments` and is unlinked in
+            // `en_deleted` under `tx.state` before freeing.
+            if let Some(en_ref) = unsafe { w.upgrade(witness) } {
+                out.push(en_ref);
             }
         }
         out
     };
-    for en in skipped {
-        // SAFETY: we hold a temporary OB reference to `en`.
-        let _ = unsafe { forget_enlistment(en) };
-        // SAFETY: drop temporary OB reference.
-        unsafe { object::dereference(en.cast()) };
+    for en_ref in candidates {
+        if (en_ref.notification_mask & needed) == 0 && en_ref.state.lock().persisted {
+            // SAFETY: `en_ref` keeps the enlistment live across `forget_enlistment`.
+            let _ = unsafe { forget_enlistment(en_ref.as_ptr()) };
+        }
     }
 }
 
@@ -1503,19 +1541,19 @@ unsafe fn dispatch_actions_inner(
     let targets: VecDeque<(object::ObRef<Enlistment>, u32)> = {
         // SAFETY: `tx` is live.
         let inner = unsafe { (*tx).state.lock() };
+        let witness = inner.witness();
         let mut out = VecDeque::new();
         let _ = out.try_reserve_exact(actions.len());
         for act in actions {
-            if let Some(&(_, addr)) = inner
+            if let Some((_, weak)) = inner
                 .enlistments
                 .iter()
-                .find(|&&(id, _)| id == act.enlistment_id)
+                .find(|(id, _)| *id == act.enlistment_id)
+                // SAFETY: `weak` resides in `tx.state.enlistments` and is
+                // unlinked in `en_deleted` under `tx.state` before freeing.
+                && let Some(en_ref) = unsafe { weak.upgrade(witness) }
             {
-                let en = core::ptr::with_exposed_provenance_mut::<Enlistment>(addr);
-                // SAFETY: `tx.state` prevents `en_deleted` from freeing `en` until unlinked.
-                if let Some(en_ref) = unsafe { object::ObRef::try_new_typed(en) } {
-                    out.push_back((en_ref, act.mask));
-                }
+                out.push_back((en_ref, act.mask));
             }
         }
         out
@@ -1883,7 +1921,6 @@ fn create_enlistment_inner(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let en = en_ref.as_ptr();
-    let body = en.cast::<u8>();
     if let Some(ref sd_bytes) = created_sd
         && !crate::ob::security::set_typed(&en_ref, sd_bytes)
     {
@@ -1932,10 +1969,13 @@ fn create_enlistment_inner(
     }
     let enroll_res = {
         let mut st = tx.state.lock();
-        match st.machine.enlist(notification_mask) {
+        let (inner, witness) = st.split_mut();
+        match inner.machine.enlist(notification_mask) {
             Ok(en_id) => {
                 en_ref.id.store(en_id, Ordering::Release);
-                st.enlistments.push((en_id, body.addr()));
+                inner
+                    .enlistments
+                    .push((en_id, object::Weak::new(&en_ref, witness)));
                 Ok(())
             }
             Err(e) => Err(e),
@@ -1951,10 +1991,12 @@ fn create_enlistment_inner(
     let open_res = (|| -> Result<handle::PendingHandle, NTSTATUS> {
         use alloc::collections::btree_map::Entry;
         {
+            let parent_rm = guid_key(&rm.guid);
             let mut reg = TM_REGISTRY.lock();
-            match reg.ens.entry(guid_key(&guid)) {
+            let (inner, witness) = reg.split_mut();
+            match inner.ens.entry(guid_key(&guid)) {
                 Entry::Vacant(v) => {
-                    v.insert(body.addr());
+                    v.insert((object::Weak::new(&en_ref, witness), parent_rm));
                 }
                 Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             }
@@ -2277,7 +2319,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     // `TmRollbackComplete` logs `Record::Forget` or `rm_closed` runs.
     let materialize = |rm_ref: &object::ObRef<ResourceManager>,
                        entry: &RecoveredEnlistment|
-     -> Result<*mut Enlistment, NTSTATUS> {
+     -> Result<object::ObRef<Enlistment>, NTSTATUS> {
         let g = guid_from_bytes(&entry.en_guid);
         let txg = guid_from_bytes(&entry.tx_guid);
         let en_ref = object::create_in_place(object::InitValue(Enlistment {
@@ -2307,13 +2349,14 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         if !unsafe { crate::se::assign_default_sd(en_ref.as_ptr().cast(), false) } {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        let body_addr = en_ref.as_ptr().addr();
+        let parent_rm = guid_key(&rm_ref.guid);
         {
             use alloc::collections::btree_map::Entry;
             let mut reg = TM_REGISTRY.lock();
-            match reg.ens.entry(entry.en_guid) {
+            let (inner, witness) = reg.split_mut();
+            match inner.ens.entry(entry.en_guid) {
                 Entry::Vacant(v) => {
-                    v.insert(body_addr);
+                    v.insert((object::Weak::new(&en_ref, witness), parent_rm));
                 }
                 Entry::Occupied(_) => {
                     drop(reg);
@@ -2326,8 +2369,13 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         // publication has succeeded; earlier failures leave the entry in
         // `RestorePending` so its drop releases the pin exactly once.
         en_ref.state.lock().persisted = true;
-        en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
-        Ok(en_ref.into_typed_raw())
+        en_ref
+            .rm
+            .state
+            .lock()
+            .recovery_enlistments
+            .push(en_ref.clone_ref());
+        Ok(en_ref)
     };
     let (cb, rm_key) = {
         let st = rm_ref.state.lock();
@@ -2351,11 +2399,11 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             ),
             |(rm_ref, pending, active_en, active_arg)| {
                 while let Some(entry) = pending.entries.front() {
-                    let en = match materialize(rm_ref, entry) {
+                    let en_ref = match materialize(rm_ref, entry) {
                         Ok(en) => en,
                         Err(st) => return st,
                     };
-                    // Pop immediately once materialized: `en` now owns its
+                    // Pop immediately once materialized: `en_ref` now owns its
                     // WAL pin and `rm.recovery_enlistments` entry.
                     let Some(entry) = pending.entries.pop_front() else {
                         break;
@@ -2370,12 +2418,10 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         Some(buf) if !buf.is_empty() => (buf.len() as u32, buf.as_mut_ptr().cast()),
                         _ => (0, core::ptr::null_mut()),
                     };
-                    // Hold a temporary reference across `cb` inside `drop_on_unwind`
-                    // so synchronous `TmCommitComplete`/`TmRollbackComplete` releasing
-                    // the RM's ownership reference cannot free `en` before `cb`
-                    // returns, and an unwinding callback still releases the ref.
-                    // SAFETY: `en` is live.
-                    let en_ref = unsafe { object::ObRef::new_typed(en) };
+                    // Keep our temporary reference alive inside `drop_on_unwind`
+                    // across `cb` so synchronous `TmCommitComplete`/`TmRollbackComplete`
+                    // releasing the RM's ownership reference cannot free `en` before
+                    // `cb` returns, and an unwinding callback still releases the ref.
                     let en_ptr = en_ref.as_ptr();
                     *active_en = Some(en_ref);
                     // SAFETY: invoke registered RM callback outside all locks via SEH.

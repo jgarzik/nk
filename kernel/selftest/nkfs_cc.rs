@@ -254,7 +254,8 @@ extern "C" fn map_raising(offset: usize) {
 fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
     let volume = Volume::new()?;
     let file = volume.file;
-    let sop = volume.sop();
+    let mm_sop = volume.sop();
+    let sop = mm_sop.as_ptr();
     initialize(file, true);
     // SAFETY: nkfs's file object and pointers.
     let (scm, pcm, data) = unsafe {
@@ -740,7 +741,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
     verdicts.push(("cc.uninitialize", uninit));
     copies(&volume, verdicts)?;
     // The file's pages go before the volume does.
-    flush::purge_section(sop, None, true);
+    flush::purge_section(mm_sop, None, true);
     drop(volume);
     Ok(())
 }
@@ -820,7 +821,8 @@ fn dirty_pages(file: *mut FILE_OBJECT) -> u64 {
 /// The copy, flush, size and MDL interfaces on a file cached for copying.
 fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> {
     let file = volume.file;
-    let sop = volume.sop();
+    let mm_sop = volume.sop();
+    let sop = mm_sop.as_ptr();
     initialize(file, false);
     nkfs::take_log();
 
@@ -1060,7 +1062,10 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let purged = unsafe { cc::size::CcPurgeCacheSection(sop, core::ptr::null(), 0, 0) };
         nkfs::take_log();
         let dirty = dirty_pages(file);
-        let gone = matches!(flush::page_of_file(sop, 0xA1000), flush::FilePage::Absent);
+        let gone = matches!(
+            flush::page_of_file(mm_sop, 0xA1000),
+            flush::FilePage::Absent
+        );
         if busy != 0 {
             Err("a purge succeeded with a view in use")
         } else if purged != 1 || !gone {
@@ -1255,7 +1260,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     verdicts.push(("cc.wait-twice", wait_twice()));
     verdicts.push(("cc.lifecycle-race", lifecycle_race(file, sop)));
     verdicts.push(("cc.pin-attribute-race", pin_attribute_race(file, sop)));
-    verdicts.push(("cc.flush-inflight", flush_inflight_test(file, sop)));
+    verdicts.push(("cc.flush-inflight", flush_inflight_test(file, mm_sop)));
     verdicts.push((
         "cc.copy-write-nowait-mixed",
         copy_write_nowait_mixed_test(file, sop),
@@ -1418,13 +1423,13 @@ fn copy_write_nowait_mixed_test(
 #[inline(never)]
 fn flush_inflight_test(
     file: *mut FILE_OBJECT,
-    sop: *mut SECTION_OBJECT_POINTERS,
+    sop: crate::mm::section::Sop,
 ) -> Result<(), &'static str> {
     use crate::ke::thread;
     use core::sync::atomic::{AtomicBool, AtomicI32};
 
     struct FlushTask {
-        sop: *mut SECTION_OBJECT_POINTERS,
+        sop: crate::mm::section::Sop,
         offset: Option<i64>,
         length: u32,
         direct_mm: bool,
@@ -1450,7 +1455,7 @@ fn flush_inflight_test(
                 core::ptr::null()
             };
             // SAFETY: live `sop`, stack `off_val` and `iosb`.
-            unsafe { cc::flush::CcFlushCache(t.sop, off_ptr, t.length, &raw mut iosb) };
+            unsafe { cc::flush::CcFlushCache(t.sop.as_ptr(), off_ptr, t.length, &raw mut iosb) };
             iosb.Status
         };
         t.status.store(status, Ordering::Release);
@@ -1575,7 +1580,7 @@ fn flush_inflight_test(
         }
     }
 
-    flush_all(sop);
+    flush_all(sop.as_ptr());
     nkfs::take_log();
     let zero = 0i64;
     // SAFETY: cached file.
@@ -1820,7 +1825,7 @@ fn fast_paths(volume: &Volume, verdicts: &mut Verdicts) {
     use crate::fsrtl::fastio;
     use nk_ntabi::cc::{FO_FILE_FAST_IO_READ, FO_FILE_MODIFIED};
     let file = volume.file;
-    let sop = volume.sop();
+    let sop = volume.sop().as_ptr();
     let fcb = volume.fcb();
     // SAFETY: nkfs's header, the test's.
     unsafe { (*fcb).header.Common.IsFastIoPossible = 1 };

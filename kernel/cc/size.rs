@@ -6,11 +6,12 @@
 use super::flush::{charge, flush_sop, set_dirty_in_mask};
 use super::vacb::{self, Busy};
 use super::{
-    MASTER, Scm, cache_manager_bugcheck, cached, dereference, flag, io_status, or_raise, pcm_of,
-    trace,
+    MASTER, Scm, cache_manager_bugcheck, cached, flag, io_status, or_raise, pcm_of, trace,
 };
 use crate::arch::seh::{Context, fourth_argument};
+use crate::ke::seh;
 use crate::mm::cache::{self, Resident};
+use crate::mm::section::Sop;
 use crate::mm::{PAGE_SIZE, flush};
 use nk_cc::VIEW_BYTES;
 use nk_ntabi::cc::CC_FILE_SIZES;
@@ -34,27 +35,20 @@ fn page_up(offset: u64) -> u64 {
 /// # Safety
 /// `file` is a live file object whose file system set its pointers.
 pub unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let sop = unsafe {
-        (*file)
-            .SectionObjectPointer
-            .cast::<SECTION_OBJECT_POINTERS>()
+    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
+    let Some(sop) = (unsafe { Sop::from_driver((*file).SectionObjectPointer.cast()) }) else {
+        return STATUS_SUCCESS;
     };
     let new_size = sizes.FileSize as u64;
-    if sop.is_null() {
-        return STATUS_SUCCESS;
-    }
     // Pin `SharedCacheMap` safely under `MASTER` (waiting out any concurrent
     // `BEING_CREATED` / `BEING_DELETED` lifecycle transition).
-    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    let Some(scm) = (unsafe { super::acquire_map(sop) }) else {
+    let Some(scm) = super::acquire_map(sop) else {
         if !flush::purge_section(sop, Some((page_up(new_size), 0)), false) {
             return STATUS_USER_MAPPED_FILE;
         }
         return STATUS_SUCCESS;
     };
-    let result = resize(scm, sizes);
-    super::dereference(scm);
+    let result = seh::drop_on_unwind(scm, |scm| resize(scm.as_ref(), sizes));
     trace(format_args!(
         "sizes {file:p}: allocation {:#x} file {:#x} valid {:#x}: {result:#x}",
         sizes.AllocationSize, sizes.FileSize, sizes.ValidDataLength
@@ -141,62 +135,54 @@ unsafe extern "C" fn nk_cc_set_file_sizes(
 }
 
 /// `CcPurgeCacheSection`'s work: `range` as the memory manager takes it.
-///
-/// # Safety
-/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-pub unsafe fn purge(
-    sop: *mut SECTION_OBJECT_POINTERS,
-    range: Option<(u64, u32)>,
-    uninitialize: bool,
-) -> bool {
-    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    let Some(scm) = (unsafe { super::acquire_map(sop.cast()) }) else {
+pub fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
+    let Some(scm) = super::acquire_map(sop) else {
         return flush::purge_section(sop, range, false);
     };
-    if uninitialize {
-        // Every file object caching the file stops caching it. Pin each
-        // `FILE_OBJECT` with `ObRef::try_new` under `MASTER` so a concurrent
-        // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
-        loop {
-            let file_ref = {
-                let m = MASTER.lock();
-                let mut cur = scm.first_private(&m);
-                let mut found = None;
-                while !cur.is_null() {
-                    // SAFETY: private maps on the list are live under `MASTER`.
-                    let p = unsafe { &*cur };
-                    let fo = p.file_object.read(&m);
-                    // SAFETY: `fo` is on the active private cache map list;
-                    // `try_new` safely rejects objects whose refcount hit 0.
-                    let pinned =
-                        // SAFETY: `fo` is pinned under `MAP_LOCK` and `try_new_typed` rejects count 0.
-                        unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
-                    if let Some(r) = pinned {
-                        found = Some(r);
-                        break;
+    seh::drop_on_unwind(scm, |scm_ref| {
+        let scm = scm_ref.as_ref();
+        if uninitialize {
+            // Every file object caching the file stops caching it. Pin each
+            // `FILE_OBJECT` with `ObRef::try_new` under `MASTER` so a concurrent
+            // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
+            loop {
+                let file_ref = {
+                    let m = MASTER.lock();
+                    let mut cur = scm.first_private(&m);
+                    let mut found = None;
+                    while !cur.is_null() {
+                        // SAFETY: private maps on the list are live under `MASTER`.
+                        let p = unsafe { &*cur };
+                        let fo = p.file_object.read(&m);
+                        // SAFETY: `fo` is pinned under `MASTER` and `try_new_typed` rejects count 0.
+                        let pinned =
+                            unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
+                        if let Some(r) = pinned {
+                            found = Some(r);
+                            break;
+                        }
+                        cur = p.next.read(&m);
                     }
-                    cur = p.next.read(&m);
-                }
-                found
-            };
-            let Some(file_ref) = file_ref else { break };
-            // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
-            unsafe {
-                super::map::CcUninitializeCacheMap(
-                    file_ref.as_ptr(),
-                    core::ptr::null(),
-                    core::ptr::null_mut(),
-                );
+                    found
+                };
+                let Some(file_ref) = file_ref else { break };
+                seh::drop_on_unwind(file_ref, |file_ref| {
+                    // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
+                    unsafe {
+                        super::map::CcUninitializeCacheMap(
+                            file_ref.as_ptr(),
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                        );
+                    }
+                });
             }
-            drop(file_ref);
         }
-    }
-    let offset = range.map_or(0, |(o, _)| o);
-    let end = match range {
-        Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
-        _ => u64::MAX,
-    };
-    let purged = (|| {
+        let offset = range.map_or(0, |(o, _)| o);
+        let end = match range {
+            Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
+            _ => u64::MAX,
+        };
         if range.is_none_or(|(_, len)| len == 0)
             && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o))
         {
@@ -235,9 +221,7 @@ pub unsafe fn purge(
             crate::ke::thread::yield_now();
         }
         false
-    })();
-    dereference(scm);
-    purged
+    })
 }
 
 /// `CcUnmapFileOffsetFromSystemCache`: best-effort unmap of idle system-cache
@@ -253,21 +237,19 @@ pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
     if file.is_null() || offset.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    let sop = unsafe { (*file).SectionObjectPointer };
-    if sop.is_null() {
+    // SAFETY: per caller contract, `file` and its `SectionObjectPointer` are live.
+    let Some(sop) = (unsafe { Sop::from_driver((*file).SectionObjectPointer.cast()) }) else {
         return;
-    }
+    };
     // Acquire a counted reference on the `SharedCacheMap` under `MASTER` so
     // a concurrent `CcUninitializeCacheMap` cannot free `scm` during unmap.
-    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    let Some(scm) = (unsafe { super::acquire_map(sop.cast()) }) else {
+    let Some(scm) = super::acquire_map(sop) else {
         return;
     };
     // SAFETY: per caller contract.
     let off = unsafe { offset.read_unaligned() as u64 };
-    let _ = vacb::unmap_views(scm, (off / VIEW_BYTES) as usize, Busy::Fail);
-    dereference(scm);
+    let _ = vacb::unmap_views(scm.as_ref(), (off / VIEW_BYTES) as usize, Busy::Fail);
+    drop(scm);
 }
 
 /// [`CcPurgeCacheSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccpurgecachesection):
@@ -288,10 +270,14 @@ pub unsafe extern "C" fn CcPurgeCacheSection(
     length: u32,
     flags: u32,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
-    // SAFETY: per caller contract.
-    let purged = unsafe { purge(sop, range, flags & 1 != 0) };
+    // SAFETY: per the contract, `sop` is live and `offset` is readable when non-null.
+    let (sop_opt, range) = unsafe {
+        (
+            Sop::from_driver(sop),
+            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
+        )
+    };
+    let purged = sop_opt.is_some_and(|s| purge(s, range, flags & 1 != 0));
     trace(format_args!("purge {sop:p} {range:x?}: {purged}"));
     u8::from(purged)
 }
@@ -310,14 +296,26 @@ pub unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
     iosb: *mut IO_STATUS_BLOCK,
     flags: u32,
 ) {
-    // SAFETY: per the contract.
-    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
-    // SAFETY: per caller contract.
-    let mut result = unsafe { flush_sop(sop, range) };
-    // SAFETY: per caller contract.
-    if !nt_error(result.Status) && flags & 1 == 0 && !unsafe { purge(sop, range, false) } {
-        result.Status = STATUS_CACHE_PAGE_LOCKED;
-    }
+    // SAFETY: per the contract, `sop` is live and `offset` is readable when non-null.
+    let (sop, range) = unsafe {
+        (
+            Sop::from_driver(sop),
+            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
+        )
+    };
+    let result = match sop {
+        Some(sop) => {
+            let mut res = flush_sop(sop, range);
+            if !nt_error(res.Status) && flags & 1 == 0 && !purge(sop, range, false) {
+                res.Status = STATUS_CACHE_PAGE_LOCKED;
+            }
+            res
+        }
+        None => IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        },
+    };
     if !iosb.is_null() {
         // SAFETY: per the contract.
         unsafe { iosb.write_unaligned(result) };
@@ -553,10 +551,10 @@ pub unsafe fn zero_data(
             let Some(v) = vacb::get_va_wait(scm, at, false)? else {
                 return Ok(false);
             };
-            let part = u64::from(v.left).min(end - at);
+            let part = u64::from(v.left()).min(end - at);
             let resident =
-                cache::make_resident(v.va, part as usize, Resident::NoIo).map_err(io_status);
-            vacb::free_va(v.vacb);
+                cache::make_resident(v.va(), part as usize, Resident::NoIo).map_err(io_status);
+            drop(v);
             if !resident? {
                 return Ok(false);
             }
@@ -568,26 +566,23 @@ pub unsafe fn zero_data(
         let Some(v) = vacb::get_va_wait(scm, at, wait)? else {
             return Ok(false);
         };
-        let part = u64::from(v.left).min(end - at);
+        let part = u64::from(v.left()).min(end - at);
         let mode = if !wait {
             Resident::NoIo
         } else {
             Resident::WillOverwrite
         };
         // Pages zeroed whole need no read; without waiting nothing is read.
-        let resident = cache::make_resident(v.va, part as usize, mode).map_err(io_status);
-        let r = match resident {
-            Ok(true) => match set_dirty_in_mask(scm, at, part) {
-                Ok(()) => {
-                    // SAFETY: the view's resident bytes.
-                    unsafe { core::ptr::write_bytes(v.va as *mut u8, 0, part as usize) };
-                    Ok(true)
-                }
-                Err(status) => Err(status),
-            },
-            other => other,
-        };
-        vacb::free_va(v.vacb);
+        let r: Result<bool, NTSTATUS> = seh::drop_on_unwind(v, |v| {
+            let resident = cache::make_resident(v.va(), part as usize, mode).map_err(io_status)?;
+            if !resident {
+                return Ok(false);
+            }
+            set_dirty_in_mask(scm, at, part)?;
+            // SAFETY: the view's resident bytes.
+            unsafe { core::ptr::write_bytes(v.va() as *mut u8, 0, part as usize) };
+            Ok(true)
+        });
         if !r? {
             return Ok(false);
         }

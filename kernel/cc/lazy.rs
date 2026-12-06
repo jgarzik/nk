@@ -23,20 +23,22 @@
 //! each other.
 
 use super::flush::flush_scm;
-use super::{DIRTY, MASTER, Scm, flag, map, trace};
+use super::{DIRTY, MASTER, Scm, ScmRef, flag, map, trace};
 use crate::ke::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use crate::ke::wait;
 use crate::mm::pool;
-use core::cell::{Cell, UnsafeCell};
+use crate::ob::object::{ObRef, Opaque};
+use core::cell::Cell;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use nk_cc::drain::{Attempt, DrainSummary, Outcome};
 use nk_cc::pages::{self, Scan};
 use nk_ke::BootOnce;
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::FILE_OBJECT;
-use nk_ntabi::ke::{KDPC, KEVENT, KTIMER, LIST_ENTRY};
+use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};
 use nk_ntabi::status::*;
 
 /// `CcFirstDelay` and `CcIdleDelay`, in 100 ns units, relative.
@@ -64,10 +66,10 @@ pub fn threshold() -> u64 {
 
 /// What a worker does with an item.
 pub enum Work {
-    WriteBehind(*const Scm),
+    WriteBehind(ScmRef),
     ReadAhead {
-        scm: *const Scm,
-        file: *mut FILE_OBJECT,
+        scm: ScmRef,
+        file: ObRef<FILE_OBJECT>,
         offset: u64,
         length: u32,
     },
@@ -77,6 +79,94 @@ pub enum Work {
 pub struct Entry {
     next: *mut Entry,
     work: Work,
+}
+
+/// Owned pool-allocated [`Entry`] ready to be pushed onto [`Queue`] or popped
+/// for execution.
+///
+/// # Invariants
+/// `0` points to a live, uniquely owned `TAG_WORK` pool allocation initialized
+/// with an [`Entry`] not currently linked on any queue.
+struct WorkEntry(NonNull<Entry>);
+
+impl WorkEntry {
+    fn new(work: Work) -> Result<Self, Work> {
+        let block = pool::alloc(size_of::<Entry>(), TAG_WORK).cast::<Entry>();
+        let Some(ptr) = NonNull::new(block) else {
+            return Err(work);
+        };
+        // SAFETY: `ptr` is a fresh `TAG_WORK` pool block of `size_of::<Entry>()`.
+        unsafe {
+            ptr.as_ptr().write(Entry {
+                next: core::ptr::null_mut(),
+                work,
+            });
+        }
+        Ok(Self(ptr))
+    }
+
+    fn into_raw(self) -> *mut Entry {
+        ManuallyDrop::new(self).0.as_ptr()
+    }
+
+    fn into_work(self) -> Work {
+        let ptr = ManuallyDrop::new(self).0.as_ptr();
+        // SAFETY: `ptr` is uniquely owned; move `work` out and free the backing block.
+        let work = unsafe { core::ptr::read(&raw const (*ptr).work) };
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        if let Err(e) = unsafe { pool::free(ptr.cast()) } {
+            crate::kd::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
+        }
+        work
+    }
+}
+
+impl Drop for WorkEntry {
+    fn drop(&mut self) {
+        // SAFETY: uniquely owned `TAG_WORK` entry never consumed.
+        unsafe { super::free_in_pool(self.0.as_ptr()) };
+    }
+}
+
+/// Detached list of [`Barrier`] waiters taken under [`DIRTY`] to wake outside it.
+struct BarrierList(*mut Barrier);
+
+impl BarrierList {
+    const EMPTY: Self = Self(core::ptr::null_mut());
+
+    fn wake(self) {
+        let mut node = self.0;
+        while !node.is_null() {
+            // SAFETY: each node stays live on its waiter's stack until its
+            // event is signalled; read `next` before signalling.
+            unsafe {
+                let next = (*node).next;
+                let event = (*node).event;
+                wait::KeSetEvent(event, 0, 0);
+                node = next;
+            }
+        }
+    }
+}
+
+/// Detached list of [`DrainWaiter`]s taken under [`DIRTY`] to wake outside it.
+struct DrainWaiterList(*mut DrainWaiter);
+
+impl DrainWaiterList {
+    fn wake(self, summary: DrainSummary) {
+        let mut node = self.0;
+        while !node.is_null() {
+            // SAFETY: each node stays live on its waiter's stack until its
+            // event is signalled; write summary and read `next` first.
+            unsafe {
+                let next = (*node).next;
+                (*node).summary.set(summary);
+                let event = (*node).event;
+                wait::KeSetEvent(event, 0, 0);
+                node = next;
+            }
+        }
+    }
 }
 
 /// A waiter in [`CcWaitForCurrentLazyWriterActivity`], living on the
@@ -169,7 +259,8 @@ impl Queue {
         }
     }
 
-    fn push(&mut self, e: *mut Entry) {
+    fn push(&mut self, entry: WorkEntry) {
+        let e = entry.into_raw();
         // SAFETY: an entry being queued is the queue's.
         unsafe { (*e).next = core::ptr::null_mut() };
         // SAFETY: as above.
@@ -180,16 +271,14 @@ impl Queue {
         self.tail = e;
     }
 
-    fn pop(&mut self) -> *mut Entry {
-        let e = self.head;
-        // SAFETY: a queued entry.
-        if let Some(entry) = unsafe { e.as_ref() } {
-            self.head = entry.next;
-            if self.head.is_null() {
-                self.tail = core::ptr::null_mut();
-            }
+    fn pop(&mut self) -> Option<WorkEntry> {
+        let ptr = NonNull::new(self.head)?;
+        // SAFETY: `ptr` is the live queued head entry under `DIRTY`.
+        self.head = unsafe { (*ptr.as_ptr()).next };
+        if self.head.is_null() {
+            self.tail = core::ptr::null_mut();
         }
-        e
+        Some(WorkEntry(ptr))
     }
 
     fn claim_slot(&mut self) -> Option<usize> {
@@ -209,29 +298,15 @@ unsafe impl Send for Queue {}
 
 /// The scan's timer, its DPC and the reusable executive work items.
 struct Statics {
-    timer: UnsafeCell<MaybeUninit<KTIMER>>,
-    dpc: UnsafeCell<MaybeUninit<KDPC>>,
-    items: [UnsafeCell<WORK_QUEUE_ITEM>; MAX_WORKERS],
+    timer: Opaque<KTIMER>,
+    dpc: Opaque<KDPC>,
+    items: [Opaque<WORK_QUEUE_ITEM>; MAX_WORKERS],
 }
 
-// SAFETY: the timer and DPC are dispatcher objects used through kernel
-// routines; each work item is owned exclusively by the slot bit in
-// `Queue::active_mask`.
-unsafe impl Sync for Statics {}
-
-const EMPTY_WORK_ITEM: WORK_QUEUE_ITEM = WORK_QUEUE_ITEM {
-    List: LIST_ENTRY {
-        Flink: core::ptr::null_mut(),
-        Blink: core::ptr::null_mut(),
-    },
-    WorkerRoutine: DriverFn::NULL,
-    Parameter: core::ptr::null_mut(),
-};
-
 static STATICS: Statics = Statics {
-    timer: UnsafeCell::new(MaybeUninit::uninit()),
-    dpc: UnsafeCell::new(MaybeUninit::uninit()),
-    items: [const { UnsafeCell::new(EMPTY_WORK_ITEM) }; MAX_WORKERS],
+    timer: Opaque::zeroed(),
+    dpc: Opaque::zeroed(),
+    items: [const { Opaque::zeroed() }; MAX_WORKERS],
 };
 
 /// Start the lazy writer: thresholds, timer and executive work-item
@@ -244,14 +319,14 @@ pub fn init() -> Result<(), &'static str> {
     DIRTY.lock().queue.limit = limit;
     // SAFETY: static storage nothing uses yet.
     unsafe {
-        crate::ke::timer::KeInitializeTimer(STATICS.timer.get().cast());
+        crate::ke::timer::KeInitializeTimer(STATICS.timer.as_ptr());
         crate::ke::dpc::KeInitializeDpc(
-            STATICS.dpc.get().cast(),
+            STATICS.dpc.as_ptr(),
             Some(scan_dpc),
             core::ptr::null_mut(),
         );
         for (slot, cell) in STATICS.items.iter().enumerate() {
-            let item = cell.get();
+            let item = cell.as_ptr();
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             (&raw mut (*item).WorkerRoutine).write(DriverFn::some(worker_item));
             (&raw mut (*item).Parameter).write(slot as *mut c_void);
@@ -274,36 +349,9 @@ fn wake() {
     if let Some(slot) = slot {
         // SAFETY: `slot` is exclusively owned by this claim until
         // `worker_item` clears its bit in `active_mask`.
-        unsafe { crate::ex::work::ExQueueWorkItem(STATICS.items[slot].get(), CRITICAL_WORK_QUEUE) };
-    }
-}
-
-/// Signal every barrier on `list`.
-fn signal_barriers(mut node: *mut Barrier) {
-    while !node.is_null() {
-        // SAFETY: each node stays live on its waiter's stack until its
-        // event is signalled; read `next` before signalling.
         unsafe {
-            let next = (*node).next;
-            let event = (*node).event;
-            wait::KeSetEvent(event, 0, 0);
-            node = next;
-        }
-    }
-}
-
-/// Signal every shutdown-drain waiter on `node` with `summary`.
-fn signal_drain_waiters(mut node: *mut DrainWaiter, summary: DrainSummary) {
-    while !node.is_null() {
-        // SAFETY: each node stays live on its waiter's stack until its
-        // event is signalled; write summary and read `next` first.
-        unsafe {
-            let next = (*node).next;
-            (*node).summary.set(summary);
-            let event = (*node).event;
-            wait::KeSetEvent(event, 0, 0);
-            node = next;
-        }
+            crate::ex::work::ExQueueWorkItem(STATICS.items[slot].as_ptr(), CRITICAL_WORK_QUEUE)
+        };
     }
 }
 
@@ -350,15 +398,15 @@ fn sync_timer() {
                 // SAFETY: the static timer and DPC, initialised at start.
                 unsafe {
                     crate::ke::timer::KeSetTimer(
-                        STATICS.timer.get().cast(),
+                        STATICS.timer.as_ptr(),
                         delay,
-                        STATICS.dpc.get().cast(),
+                        STATICS.dpc.as_ptr(),
                     )
                 };
             }
             None => {
                 // SAFETY: the static timer, initialised at start.
-                unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.get().cast()) };
+                unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.as_ptr()) };
             }
         }
         let mut d = DIRTY.lock();
@@ -396,19 +444,10 @@ unsafe extern "C" fn scan_dpc(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *
     wake();
 }
 
-/// Queue `work`; `Err` if the pool has no room for it.
-pub fn post(work: Work) -> Result<(), ()> {
-    let e = super::alloc_in_pool(
-        Entry {
-            next: core::ptr::null_mut(),
-            work,
-        },
-        TAG_WORK,
-    );
-    if e.is_null() {
-        return Err(());
-    }
-    DIRTY.lock().queue.push(e);
+/// Queue `work`; returns `Err(work)` if the pool has no room for it.
+pub fn post(work: Work) -> Result<(), Work> {
+    let entry = WorkEntry::new(work)?;
+    DIRTY.lock().queue.push(entry);
     wake();
     Ok(())
 }
@@ -426,30 +465,27 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
             let q = &mut d.queue;
             if core::mem::replace(&mut q.scan_pending, false) {
                 q.running += 1;
-                (true, core::ptr::null_mut(), core::ptr::null_mut(), None)
+                (true, None, BarrierList::EMPTY, None)
+            } else if let Some(e) = q.pop() {
+                q.running += 1;
+                (false, Some(e), BarrierList::EMPTY, None)
             } else {
-                let e = q.pop();
-                if !e.is_null() {
-                    q.running += 1;
-                    (false, e, core::ptr::null_mut(), None)
+                let idle = q.running == 0;
+                let done = if idle {
+                    BarrierList(core::mem::replace(&mut q.barriers, core::ptr::null_mut()))
                 } else {
-                    let idle = q.running == 0;
-                    let done = if idle {
-                        core::mem::replace(&mut q.barriers, core::ptr::null_mut())
-                    } else {
-                        core::ptr::null_mut()
-                    };
-                    let check_drain = (idle && q.drain_active && !q.drain_checking).then(|| {
-                        q.drain_checking = true;
-                        q.drain_gen
-                    });
-                    q.active_mask &= !(1u8 << slot);
-                    (false, core::ptr::null_mut(), done, check_drain)
-                }
+                    BarrierList::EMPTY
+                };
+                let check_drain = (idle && q.drain_active && !q.drain_checking).then(|| {
+                    q.drain_checking = true;
+                    q.drain_gen
+                });
+                q.active_mask &= !(1u8 << slot);
+                (false, None, done, check_drain)
             }
         };
-        if !scan && entry.is_null() {
-            signal_barriers(done);
+        if !scan && entry.is_none() {
+            done.wake();
             if let Some(drain_gen) = check_drain {
                 advance_shutdown_drain(drain_gen);
             }
@@ -457,15 +493,8 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
         }
         if scan {
             lazy_write_scan();
-        } else {
-            // SAFETY: an entry taken off the queue, now this worker's.
-            let work = unsafe { core::ptr::read(&raw const (*entry).work) };
-            // The entry's work was moved out: only its block is left.
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            if let Err(e) = unsafe { pool::free(entry.cast()) } {
-                crate::kd::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
-            }
-            run(work);
+        } else if let Some(entry) = entry {
+            run(entry.into_work());
         }
         let (done, check_drain) = {
             let mut d = DIRTY.lock();
@@ -473,9 +502,9 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
             q.running -= 1;
             let idle = q.running == 0 && !q.scan_pending && q.head.is_null();
             let done = if idle {
-                core::mem::replace(&mut q.barriers, core::ptr::null_mut())
+                BarrierList(core::mem::replace(&mut q.barriers, core::ptr::null_mut()))
             } else {
-                core::ptr::null_mut()
+                BarrierList::EMPTY
             };
             let check_drain = (idle && q.drain_active && !q.drain_checking).then(|| {
                 q.drain_checking = true;
@@ -483,7 +512,7 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
             });
             (done, check_drain)
         };
-        signal_barriers(done);
+        done.wake();
         if let Some(drain_gen) = check_drain {
             advance_shutdown_drain(drain_gen);
         }
@@ -492,22 +521,16 @@ unsafe extern "C" fn worker_item(parameter: *mut c_void) {
 
 fn run(work: Work) {
     match work {
-        Work::WriteBehind(scm) => {
-            // SAFETY: queued with a reference on the map.
-            unsafe { write_behind(scm) };
-        }
+        Work::WriteBehind(scm) => write_behind(scm),
         Work::ReadAhead {
             scm,
             file,
             offset,
             length,
         } => {
-            // SAFETY: queued with references on the map and the file.
-            let scm = unsafe { &*scm };
-            read_ahead(scm, offset, length);
-            super::dereference(scm);
-            // SAFETY: the reference the queuing took.
-            unsafe { crate::ob::object::dereference(file.cast()) };
+            crate::ke::seh::drop_on_unwind((scm, file), |(scm, _file)| {
+                read_ahead(scm.as_ref(), offset, length);
+            });
         }
     }
 }
@@ -554,8 +577,7 @@ fn lazy_write_scan() {
         clippy::disallowed_methods,
         reason = "fixed-size SCAN_ROOM scratch buffer on lazy-writer worker thread"
     )]
-    let mut chosen: alloc::vec::Vec<(*const Scm, u64, u64)> =
-        alloc::vec::Vec::with_capacity(SCAN_ROOM);
+    let mut chosen: alloc::vec::Vec<(ScmRef, u64, u64)> = alloc::vec::Vec::with_capacity(SCAN_ROOM);
     let mut more = false;
     {
         let mut m = MASTER.lock();
@@ -582,21 +604,19 @@ fn lazy_write_scan() {
             budget = budget.saturating_sub(share);
             let f = scm.flags.get(m) | flag::WRITE_QUEUED;
             scm.set_flags(m, f);
-            scm.refs.update(m, |r| r + 1);
-            chosen.push((scm, share, dirty));
+            chosen.push((ScmRef::from_locked(scm, m), share, dirty));
             more |= dirty > share;
             true
         });
     }
+    let chosen_len = chosen.len();
     let mut posted = 0usize;
-    for &(scm, share, dirty) in &chosen {
-        // SAFETY: referenced above.
-        let s = unsafe { &*scm };
-        set_share(s, share);
-        if post(Work::WriteBehind(scm)).is_err() {
+    for (scm_ref, share, dirty) in chosen {
+        set_share(scm_ref.as_ref(), share);
+        if let Err(Work::WriteBehind(scm_ref)) = post(Work::WriteBehind(scm_ref)) {
             if drain_gen != 0 && dirty != 0 {
                 record_drain_attempt(
-                    s,
+                    scm_ref.as_ref(),
                     drain_gen,
                     Attempt::Write {
                         dirty_before: dirty,
@@ -607,15 +627,14 @@ fn lazy_write_scan() {
                     0,
                 );
             }
-            unqueue(s);
+            unqueue(scm_ref);
             more = true;
         } else {
             posted += 1;
         }
     }
     trace(format_args!(
-        "scan: {total} dirty, {} maps queued",
-        chosen.len()
+        "scan: {total} dirty, {chosen_len} maps queued"
     ));
     super::throttle::post_deferred();
     let mut d = DIRTY.lock();
@@ -638,7 +657,7 @@ fn lazy_write_scan() {
         // `advance_shutdown_drain`, never delayed by `IDLE_DELAY`.
         q.scan_active = true;
         false
-    } else if more || !chosen.is_empty() {
+    } else if more || chosen_len != 0 {
         arm(q, IDLE_DELAY)
     } else {
         disarm(q)
@@ -657,11 +676,12 @@ fn set_share(scm: &Scm, share: u64) {
 }
 
 /// Take back a write-behind that could not be queued.
-fn unqueue(scm: &Scm) {
+fn unqueue(scm_ref: ScmRef) {
     let mut m = MASTER.lock();
+    let scm = scm_ref.as_ref();
     let f = scm.flags.get(&m) & !flag::WRITE_QUEUED;
     scm.set_flags(&mut m, f);
-    scm.refs.update(&mut m, |r| r - 1);
+    let _ = scm_ref.release_locked(&mut m);
 }
 
 /// Call an acquire callback of the file system's.
@@ -692,12 +712,12 @@ fn release(scm: &Scm, routine: DriverFn<nk_ntabi::cc::RELEASE_FROM_CC>) {
 /// write-behind attempt, logging a lost-delayed-write diagnostic on
 /// terminal failure without altering dirty bits.
 fn record_drain_attempt(scm: &Scm, drain_gen: u32, attempt: Attempt, pages_written: u64) {
-    let (outcome, file) = {
+    let outcome = {
         let mut m = MASTER.lock();
         let mut state = scm.drain.read(&m);
         let outcome = state.record(drain_gen, attempt);
         scm.drain.set(&mut m, state);
-        (outcome, scm.file_object.get(&m))
+        outcome
     };
     {
         let mut d = DIRTY.lock();
@@ -717,19 +737,14 @@ fn record_drain_attempt(scm: &Scm, drain_gen: u32, attempt: Attempt, pages_writt
         remaining_dirty,
     } = outcome
     {
-        log_lost_delayed_write(scm, file, status, remaining_dirty, attempts);
+        log_lost_delayed_write(scm, status, remaining_dirty, attempts);
     }
 }
 
 /// Log a lost-delayed-write diagnostic with file/volume identity,
 /// status, remaining dirty pages and attempt count.
-fn log_lost_delayed_write(
-    scm: &Scm,
-    file: *mut FILE_OBJECT,
-    status: NTSTATUS,
-    remaining_dirty: u64,
-    attempts: u8,
-) {
+fn log_lost_delayed_write(scm: &Scm, status: NTSTATUS, remaining_dirty: u64, attempts: u8) {
+    let file = scm.file_object.peek_acquire();
     let (device, vpb, name_len, name_buf) = if !file.is_null() {
         // SAFETY: `file` is referenced by `scm` until deletion and the
         // caller holds a reference on `scm`.
@@ -820,7 +835,10 @@ fn advance_shutdown_drain(drain_gen: u32) {
             let need_sync = disarm(q);
             q.drain_summary.remaining_dirty_pages = remaining_dirty;
             let summary = q.drain_summary;
-            let waiters = core::mem::replace(&mut q.drain_waiters, core::ptr::null_mut());
+            let waiters = DrainWaiterList(core::mem::replace(
+                &mut q.drain_waiters,
+                core::ptr::null_mut(),
+            ));
             (false, need_sync, Some((waiters, summary)))
         } else {
             (false, false, None)
@@ -833,19 +851,15 @@ fn advance_shutdown_drain(drain_gen: u32) {
         wake();
     }
     if let Some((waiters, summary)) = finished {
-        signal_drain_waiters(waiters, summary);
+        waiters.wake(summary);
     }
 }
 
 /// `CcWriteBehind`.
-///
-/// # Safety
-/// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
-/// `&Scm` reference may remain live across [`lazy_close`].
-unsafe fn write_behind(scm_ptr: *const Scm) {
-    let keep_going = {
-        // SAFETY: `scm_ptr` is pinned by the write-behind reference until `lazy_close`.
-        let scm = unsafe { &*scm_ptr };
+fn write_behind(scm_ref: ScmRef) {
+    let finished = crate::ke::seh::drop_on_unwind(Some(scm_ref), |slot| {
+        let scm_ptr = slot.as_ref().expect("ScmRef held").as_ptr();
+        let scm = slot.as_ref().expect("ScmRef held").as_ref();
         let drain_gen = {
             let d = DIRTY.lock();
             if d.queue.drain_active {
@@ -884,60 +898,54 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
                     );
                 }
                 // Not now: the next scan tries again (unless terminal for this drain).
-                unqueue(scm);
-                false
-            } else {
-                let share = scm.pages_to_write.peek_acquire();
-                let result = flush_scm(scm, None, Some(share.max(1)));
-                release(scm, rel_lazy);
-                trace(format_args!(
-                    "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
-                    result.Status, result.Information
-                ));
-                if drain_gen != 0 {
-                    let dirty_after = {
-                        let d = DIRTY.lock();
-                        scm.dirty_pages.get(&d)
-                    };
-                    let fatal = nt_error(result.Status)
-                        && nk_mm::section::is_write_error_fatal(true, false, result.Status);
-                    let pages_written =
-                        (result.Information as u64).div_ceil(crate::mm::PAGE_SIZE as u64);
-                    record_drain_attempt(
-                        scm,
-                        drain_gen,
-                        Attempt::Write {
-                            dirty_before,
-                            dirty_after,
-                            status: result.Status,
-                            fatal,
-                        },
-                        pages_written,
-                    );
+                if let Some(scm_ref) = slot.take() {
+                    unqueue(scm_ref);
                 }
-                true
+                return None;
             }
-        } else {
-            true
+            let share = scm.pages_to_write.peek_acquire();
+            let result = flush_scm(scm, None, Some(share.max(1)));
+            release(scm, rel_lazy);
+            trace(format_args!(
+                "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
+                result.Status, result.Information
+            ));
+            if drain_gen != 0 {
+                let dirty_after = {
+                    let d = DIRTY.lock();
+                    scm.dirty_pages.get(&d)
+                };
+                let fatal = nt_error(result.Status)
+                    && nk_mm::section::is_write_error_fatal(true, false, result.Status);
+                let pages_written =
+                    (result.Information as u64).div_ceil(crate::mm::PAGE_SIZE as u64);
+                record_drain_attempt(
+                    scm,
+                    drain_gen,
+                    Attempt::Write {
+                        dirty_before,
+                        dirty_after,
+                        status: result.Status,
+                        fatal,
+                    },
+                    pages_written,
+                );
+            }
         }
-    };
-    if !keep_going {
+        slot.take()
+    });
+    let Some(scm_ref) = finished else {
         return;
-    }
+    };
     super::throttle::post_deferred();
-    // SAFETY: all `&Scm` borrows ended above; we still own the queued reference.
-    unsafe { lazy_close(scm_ptr) };
+    lazy_close(scm_ref);
 }
 
 /// After a write-behind, which holds the queued reference on `scm` and
 /// gives it up here: delete the map if nobody has it open, nothing
 /// dirties it and no other work holds it, with its file taken
 /// exclusive.
-///
-/// # Safety
-/// `scm_ptr` is a live `Scm` holding the write-behind queued reference; no
-/// `&Scm` reference may remain live across `map::delete`.
-unsafe fn lazy_close(scm_ptr: *const Scm) {
+fn lazy_close(scm_ref: ScmRef) {
     // With the write-behind's own reference the only one.
     let closing = |m: &super::MasterGuard, scm: &Scm| {
         let d = DIRTY.lock();
@@ -946,55 +954,46 @@ unsafe fn lazy_close(scm_ptr: *const Scm) {
             && scm.dirty_pages.get(&d) == 0
             && scm.flags.get(m) & flag::BEING_DELETED == 0
     };
-    let file = {
-        // SAFETY: `scm_ptr` is pinned by our queued reference.
-        let scm = unsafe { &*scm_ptr };
+    let file_raw = {
         let mut m = MASTER.lock();
+        let scm = scm_ref.as_ref();
         let f = scm.flags.get(&m) & !flag::WRITE_QUEUED;
         scm.set_flags(&mut m, f);
         if !closing(&m, scm) {
-            scm.refs.update(&mut m, |r| r - 1);
+            let _ = scm_ref.release_locked(&mut m);
             return;
         }
         scm.file_object.get(&m)
     };
     // The map holds its file; one more reference keeps it past the
     // deletion until the file is given back.
-    // SAFETY: the map's file object, live while the map is.
-    unsafe { crate::ob::object::reference(file.cast()) };
-    // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
-    let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file) };
-    if nt_error(acq) {
-        {
-            // SAFETY: `scm_ptr` is still pinned by our queued reference.
-            let scm = unsafe { &*scm_ptr };
+    // SAFETY: the map's file object, live while `scm_ref` keeps the map alive.
+    let file = unsafe { ObRef::<FILE_OBJECT>::new_typed(file_raw) };
+    crate::ke::seh::drop_on_unwind((Some(scm_ref), file), |(scm_slot, file)| {
+        // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
+        let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file.as_ptr()) };
+        if nt_error(acq) {
+            return;
+        }
+        let (delete, scm_ptr) = {
             let mut m = MASTER.lock();
-            scm.refs.update(&mut m, |r| r - 1);
+            let scm_ref = scm_slot.take().expect("ScmRef held");
+            let now = closing(&m, scm_ref.as_ref());
+            let ptr = scm_ref.release_locked(&mut m);
+            if now {
+                // SAFETY: `ptr` stays live under `MASTER` until `map::delete`.
+                map::begin_delete(&mut m, unsafe { &*ptr });
+            }
+            (now, ptr)
+        };
+        if delete {
+            trace(format_args!("lazy close {scm_ptr:p}"));
+            // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
+            unsafe { map::delete(scm_ptr) };
         }
-        // SAFETY: the reference taken above.
-        unsafe { crate::ob::object::dereference(file.cast()) };
-        return;
-    }
-    let delete = {
-        // SAFETY: `scm_ptr` is still pinned by our queued reference until `refs` drops.
-        let scm = unsafe { &*scm_ptr };
-        let mut m = MASTER.lock();
-        let now = closing(&m, scm);
-        scm.refs.update(&mut m, |r| r - 1);
-        if now {
-            map::begin_delete(&mut m, scm);
-        }
-        now
-    };
-    if delete {
-        trace(format_args!("lazy close {scm_ptr:p}"));
-        // SAFETY: `begin_delete` detached `scm_ptr` and no `&Scm` reference is alive.
-        unsafe { map::delete(scm_ptr.cast_mut()) };
-    }
-    // SAFETY: matches `acquire_file_exclusive` above.
-    unsafe { crate::fsrtl::acquire::release_file(file) };
-    // SAFETY: the reference taken above.
-    unsafe { crate::ob::object::dereference(file.cast()) };
+        // SAFETY: matches `acquire_file_exclusive` above.
+        unsafe { crate::fsrtl::acquire::release_file(file.as_ptr()) };
+    });
 }
 
 /// Read ahead `length` bytes of `scm` at `offset`, between the file
@@ -1055,20 +1054,15 @@ pub unsafe fn schedule_read_ahead(
     if at >= scm.file_size.peek_acquire() as u64 {
         return;
     }
-    super::reference(scm);
-    // SAFETY: as above.
-    unsafe { crate::ob::object::reference(file.cast()) };
-    let queued = post(Work::ReadAhead {
-        scm,
-        file,
+    let scm_ref = ScmRef::from_live(scm);
+    // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
+    let file_ref = unsafe { ObRef::<FILE_OBJECT>::new_typed(file) };
+    let _ = post(Work::ReadAhead {
+        scm: scm_ref,
+        file: file_ref,
         offset: at,
         length: len.min(u64::from(u32::MAX)) as u32,
     });
-    if queued.is_err() {
-        super::dereference(scm);
-        // SAFETY: the reference just taken.
-        unsafe { crate::ob::object::dereference(file.cast()) };
-    }
 }
 
 /// [`CcWaitForCurrentLazyWriterActivity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccwaitforcurrentlazywriteractivity):

@@ -17,7 +17,7 @@
 
 use crate::hal::pci::{self, Function};
 use crate::io::{device, driver, irp};
-use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of};
+use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, registry};
 use alloc::format;
 use alloc::string::String;
@@ -827,7 +827,7 @@ unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
                 None => complete_unchanged(request),
             },
             IRP_MN_QUERY_DEVICE_RELATIONS if parameters[0] as u32 == TARGET_DEVICE_RELATION => {
-                answer(request, relations_of(&[device as usize]))
+                answer(request, relations_of_raw(&[device]))
             }
             IRP_MN_QUERY_INTERFACE => query_interface(request, parameters),
             IRP_MN_READ_CONFIG | IRP_MN_WRITE_CONFIG => {
@@ -905,13 +905,13 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
         if (*location).MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS
             && (*location).Parameters[0] as u32 == BUS_RELATIONS
         {
-            let child = CHILD.load(Ordering::Acquire) as usize;
+            let child = CHILD.load(Ordering::Acquire);
             let children = if PRESENT.load(Ordering::Acquire) {
                 &[child][..]
             } else {
                 &[]
             };
-            match relations_of(children) {
+            match relations_of_raw(children) {
                 0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                 list => {
                     (*request).IoStatus.Status = STATUS_SUCCESS;

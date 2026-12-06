@@ -511,6 +511,7 @@ pub struct Volume {
     device: *mut DEVICE_OBJECT,
     handle: u64,
     pub file: *mut FILE_OBJECT,
+    file_ref: Option<object::ObRef<FILE_OBJECT>>,
 }
 
 impl Volume {
@@ -595,13 +596,14 @@ impl Volume {
             device: device_object,
             handle: 0,
             file: core::ptr::null_mut(),
+            file_ref: None,
         };
         volume.handle = file::open(&OpenRequest::new(DEVICE))
             .map_err(|_| "the nkfs file did not open")?
             .0;
         let mut object: *mut c_void = core::ptr::null_mut();
         // SAFETY: a kernel handle just opened; the reference taken is
-        // the volume's until it is dropped.
+        // adopted into `volume.file_ref` until `Volume` is dropped.
         let status = unsafe {
             handle::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(volume.handle),
@@ -616,6 +618,8 @@ impl Volume {
             return Err("the nkfs file's handle names no object");
         }
         volume.file = object.cast();
+        // SAFETY: `ObReferenceObjectByHandle` returned a live `FILE_OBJECT` ref.
+        volume.file_ref = Some(unsafe { object::ObRef::<FILE_OBJECT>::adopt_typed(volume.file) });
         take_log();
         fail_read_at(None);
         Ok(volume)
@@ -739,10 +743,18 @@ impl Volume {
         unsafe { (*self.driver).FastIoDispatch = table.cast() };
     }
 
+    /// Owned reference to the volume's open `FILE_OBJECT`.
+    pub fn file_ref(&self) -> &object::ObRef<FILE_OBJECT> {
+        self.file_ref.as_ref().expect("live Volume owns file_ref")
+    }
+
     /// The file's section object pointers.
-    pub fn sop(&self) -> *mut SECTION_OBJECT_POINTERS {
-        // SAFETY: the file is open; nkfs set the pointer at create.
-        unsafe { (*self.file).SectionObjectPointer.cast() }
+    pub fn sop(&self) -> crate::mm::section::Sop {
+        // SAFETY: the file is open; nkfs set a live non-null pointer at create.
+        unsafe {
+            crate::mm::section::Sop::from_driver((*self.file).SectionObjectPointer.cast())
+                .expect("nkfs volume has SectionObjectPointer")
+        }
     }
 }
 
@@ -755,10 +767,7 @@ pub fn close_another(handle: u64, file: *mut FILE_OBJECT) {
 
 impl Drop for Volume {
     fn drop(&mut self) {
-        if !self.file.is_null() {
-            // SAFETY: the reference `new` took.
-            unsafe { object::dereference(self.file.cast()) };
-        }
+        drop(self.file_ref.take());
         if self.handle != 0 {
             file::close(self.handle);
         }
@@ -1023,9 +1032,12 @@ impl LargeVolume {
     }
 
     /// Section object pointers for `\Device\NkFsLarge`.
-    pub fn sop(&self) -> *mut SECTION_OBJECT_POINTERS {
+    pub fn sop(&self) -> crate::mm::section::Sop {
         // SAFETY: `self.state` is live until `Drop`.
-        unsafe { &raw mut (*self.state).fcb.sop }
+        unsafe {
+            crate::mm::section::Sop::from_driver(&raw mut (*self.state).fcb.sop)
+                .expect("LargeVolume has live SectionObjectPointers")
+        }
     }
 
     /// Return `(paging_reads, paging_writes, pages_written, corruptions)`.

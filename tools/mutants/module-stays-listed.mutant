@@ -2,5 +2,5 @@
 scenario: x86_64
 fails: ldr.module.driver
 file: kernel/ldr/mod.rs
-replace:     let module = MODULES.lock().remove(image.base);
+replace:     let module = drain_remove_module(image.base);
 with:     let module = MODULES.lock().containing(image.base);

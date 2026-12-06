@@ -38,9 +38,11 @@ use crate::arch::seh::Context;
 use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
 use crate::ke::spinlock::{Guard as SpinGuard, Rank, SpinLock};
 use crate::mm::pool;
-use crate::mm::section::SectionRef;
+use crate::mm::section::{SectionRef, Sop};
+use crate::ob::object::ObRef;
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
 use nk_cc::mbcb::Mbcb;
 use nk_cc::vacbidx::VacbIndex;
 use nk_ke::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
@@ -119,6 +121,22 @@ pub type DirtyPageRoutine = unsafe extern "C" fn(
     context2: *mut core::ffi::c_void,
 );
 
+/// Typed entry in [`Scm`]'s BCB list (`Scm::bcbs`).
+#[derive(Clone, Copy)]
+pub struct BcbSlot(NonNull<pin::Bcb>);
+
+impl BcbSlot {
+    #[inline]
+    pub(super) fn new(ptr: NonNull<pin::Bcb>) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(self) -> *mut pin::Bcb {
+        self.0.as_ptr()
+    }
+}
+
 /// A shared cache map: one per cached file.
 pub struct Scm {
     pub open_count: LockedCell<u32, CcMasterLock>,
@@ -150,7 +168,7 @@ pub struct Scm {
     pub query_log_flags: LockedCell<u32, CcMasterLock>,
     // Set while the map is being created, then fixed until it is
     // deleted.
-    pub sop: *mut SECTION_OBJECT_POINTERS,
+    pub sop: Sop,
     /// The file object the cache manager holds a reference on: the
     /// first that cached the file; published under [`MASTER`].
     pub file_object: PeekPtr<FILE_OBJECT, CcMasterLock>,
@@ -165,7 +183,7 @@ pub struct Scm {
     pub dirty_pages: PeekU64<CcDirtyLock>,
     /// Guards `bcbs` and `mbcb` (`PassiveRank::CcBcb`).
     bcb_lock: crate::ex::pushlock::RankedGuardedMutex,
-    bcbs: UnsafeCell<alloc::vec::Vec<*mut pin::Bcb>>,
+    bcbs: UnsafeCell<alloc::vec::Vec<BcbSlot>>,
     mbcb: UnsafeCell<Mbcb>,
     /// The first file object's private map lives here.
     pcm: Pcm,
@@ -176,7 +194,7 @@ pub struct Scm {
 /// `sop` to finish, living on the sleeper's stack until signalled.
 pub struct LifecycleWaiter {
     next: *mut LifecycleWaiter,
-    sop: *mut SECTION_OBJECT_POINTERS,
+    sop: Sop,
     event: *mut KEVENT,
 }
 
@@ -207,10 +225,7 @@ impl Master {
     ///
     /// # Safety
     /// Every waiter currently on `self.waiters` is still live.
-    pub unsafe fn take_waiters_for(
-        &mut self,
-        sop: *mut SECTION_OBJECT_POINTERS,
-    ) -> *mut LifecycleWaiter {
+    pub unsafe fn take_waiters_for(&mut self, sop: Sop) -> *mut LifecycleWaiter {
         let mut woken = core::ptr::null_mut();
         let mut cursor = &raw mut self.waiters;
         // SAFETY: per caller contract.
@@ -403,7 +418,7 @@ pub unsafe extern "C" fn CcGetDirtyPages(
 ) -> i64 {
     // Snapshot referenced `Scm`s matching `log_handle` under `MASTER` without
     // allocating from the pool (`Rank::Pool`) while holding `MASTER` (`Rank::CcMaster`).
-    let mut matching: alloc::vec::Vec<*const Scm> = alloc::vec::Vec::new();
+    let mut matching: alloc::vec::Vec<ScmRef> = alloc::vec::Vec::new();
     loop {
         let needed = {
             let mut m = MASTER.lock();
@@ -427,8 +442,7 @@ pub unsafe extern "C" fn CcGetDirtyPages(
                     if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
                         && scm.log_handle.read(&m) == log_handle
                     {
-                        scm.refs.update(&mut m, |r| r + 1);
-                        matching.push(cur.cast_const());
+                        matching.push(ScmRef::from_locked(scm, &mut m));
                     }
                     cur = scm.next.read(&m);
                 }
@@ -441,21 +455,6 @@ pub unsafe extern "C" fn CcGetDirtyPages(
             break;
         }
         matching.reserve(needed - matching.len());
-    }
-
-    /// Releases remaining `Scm` references if `PDIRTY_PAGE_ROUTINE` raises.
-    struct DirtyRefsGuard {
-        list: alloc::vec::Vec<*const Scm>,
-        next: usize,
-        entries: alloc::vec::Vec<(i64, u32, i64, i64)>,
-    }
-    impl Drop for DirtyRefsGuard {
-        fn drop(&mut self) {
-            for &scm_ptr in &self.list[self.next..] {
-                // SAFETY: each remaining entry holds an extra `refs` count from the snapshot above.
-                unsafe { dereference(&*scm_ptr) };
-            }
-        }
     }
 
     struct DirtyPageCall {
@@ -489,35 +488,27 @@ pub unsafe extern "C" fn CcGetDirtyPages(
     }
 
     seh::drop_on_unwind(
-        DirtyRefsGuard {
-            list: matching,
-            next: 0,
-            entries: alloc::vec::Vec::new(),
-        },
-        |state| {
+        (matching, alloc::vec::Vec::<(i64, u32, i64, i64)>::new()),
+        |(list, entries)| {
             let mut oldest_overall: i64 = 0;
-            while state.next < state.list.len() {
-                let scm_ptr = state.list[state.next];
-                // SAFETY: we hold an extra `refs` count on `scm_ptr`.
-                let scm = unsafe { &*scm_ptr };
+            for scm_ref in list.iter() {
+                let scm = scm_ref.as_ref();
                 let fo = scm.file_object.peek_acquire();
-                state.entries.clear();
+                entries.clear();
                 scm.with_bcbs(|bcbs, _| {
-                    for &bptr in bcbs.iter() {
+                    for &slot in bcbs.iter() {
                         // SAFETY: BCBs on list are live under `bcb_lock`.
-                        let b = unsafe { &*bptr };
+                        let b = unsafe { &*slot.as_ptr() };
                         let d = DIRTY.lock();
                         if b.dirty.get(&d) {
                             let old = b.oldest_lsn.read(&d);
                             let new = b.newest_lsn.read(&d);
                             drop(d);
-                            state
-                                .entries
-                                .push((b.file_offset as i64, b.byte_length, old, new));
+                            entries.push((b.file_offset as i64, b.byte_length, old, new));
                         }
                     }
                 });
-                for &(off, len, old_lsn, new_lsn) in &state.entries {
+                for &(off, len, old_lsn, new_lsn) in entries.iter() {
                     if old_lsn != 0 && (oldest_overall == 0 || old_lsn < oldest_overall) {
                         oldest_overall = old_lsn;
                     }
@@ -543,8 +534,6 @@ pub unsafe extern "C" fn CcGetDirtyPages(
                         }
                     }
                 }
-                state.next += 1;
-                dereference(scm);
             }
             oldest_overall
         },
@@ -657,24 +646,62 @@ pub unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
     unsafe { (*file).PrivateCacheMap.cast::<Pcm>().as_ref() }
 }
 
-/// Take a reference on `scm` for the cache manager's own work.
-pub fn reference(scm: &Scm) {
-    let mut m = MASTER.lock();
-    scm.refs.update(&mut m, |r| r + 1);
+/// Counted ownership handle for one `Scm::refs` increment.
+///
+/// # Invariants
+/// `0` points to a live [`Scm`] whose `refs >= 1` for the entire lifetime of
+/// this handle. Dropping decrements `refs` under [`MASTER`].
+pub struct ScmRef(NonNull<Scm>);
+
+impl ScmRef {
+    /// Take one counted reference on a live `scm` under [`MASTER`].
+    pub fn from_live(scm: &Scm) -> Self {
+        let mut m = MASTER.lock();
+        Self::from_locked(scm, &mut m)
+    }
+
+    /// Take one counted reference on `scm` while already holding [`MASTER`].
+    pub(super) fn from_locked(scm: &Scm, m: &mut MasterGuard) -> Self {
+        scm.refs.update(m, |r| r + 1);
+        Self(NonNull::from(scm))
+    }
+
+    /// Borrow the referenced [`Scm`].
+    #[inline]
+    pub fn as_ref(&self) -> &Scm {
+        // SAFETY: `self` owns one `Scm::refs` increment keeping `self.0` live.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// Raw pointer to the underlying [`Scm`].
+    #[inline]
+    pub fn as_ptr(&self) -> *mut Scm {
+        self.0.as_ptr()
+    }
+
+    /// Consume this handle and release its `refs` increment while already
+    /// holding [`MASTER`], returning the raw pointer (used by `lazy_close`
+    /// when handing off to `map::delete`).
+    pub(super) fn release_locked(self, m: &mut MasterGuard) -> *mut Scm {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` owns one `refs` increment until decremented here.
+        let scm = unsafe { this.0.as_ref() };
+        scm.refs.update(m, |r| r - 1);
+        this.0.as_ptr()
+    }
 }
 
-/// Give back a [`reference`].
-pub fn dereference(scm: &Scm) {
-    let mut m = MASTER.lock();
-    scm.refs.update(&mut m, |r| r - 1);
+impl Drop for ScmRef {
+    fn drop(&mut self) {
+        let mut m = MASTER.lock();
+        // SAFETY: `self` owns one `refs` increment until decremented here.
+        unsafe { self.0.as_ref() }.refs.update(&mut m, |r| r - 1);
+    }
 }
 
 /// Wait on [`MASTER`] for a `BEING_CREATED` or `BEING_DELETED` map on
 /// `sop` to finish its transition, dropping `m` while sleeping.
-pub fn wait_lifecycle(
-    mut m: crate::ke::spinlock::Guard<'_, Master>,
-    sop: *mut SECTION_OBJECT_POINTERS,
-) {
+pub fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: stack event, signalled before this function returns.
     unsafe { crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
@@ -690,29 +717,24 @@ pub fn wait_lifecycle(
     unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
 }
 
-/// Take a reference on the stable shared cache map attached to `sop`.
+/// Take a counted [`ScmRef`] on the stable shared cache map attached to `sop`.
 /// Waits (event-driven, holding neither `MASTER` nor a map reference) for
 /// any `BEING_CREATED` or `BEING_DELETED` transition to settle, then
 /// revalidates `(*sop).SharedCacheMap`. Returns `None` if no shared cache
 /// map remains.
-///
-/// # Safety
-/// `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-pub unsafe fn acquire_map(sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'static Scm> {
+pub fn acquire_map(sop: Sop) -> Option<ScmRef> {
     loop {
         let mut m = MASTER.lock();
-        // SAFETY: per the contract; the field is the cache manager's under `MASTER`.
-        let scm = unsafe { (*sop).SharedCacheMap }.cast::<Scm>();
+        // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS`; the field is the
+        // cache manager's under `MASTER`.
+        let scm = unsafe { (*sop.as_ptr()).SharedCacheMap }.cast::<Scm>();
         // SAFETY: a map the field names is live under `MASTER`.
         match unsafe { scm.as_ref() } {
             None => return None,
             Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
             }
-            Some(s) => {
-                s.refs.update(&mut m, |r| r + 1);
-                return Some(s);
-            }
+            Some(s) => return Some(ScmRef::from_locked(s, &mut m)),
         }
     }
 }
@@ -737,10 +759,7 @@ impl Scm {
 
     /// Run `f` on the BCB list and dirty bitmap, with the map's mutex
     /// held. At or below `APC_LEVEL`.
-    pub fn with_bcbs<R>(
-        &self,
-        f: impl FnOnce(&mut alloc::vec::Vec<*mut pin::Bcb>, &mut Mbcb) -> R,
-    ) -> R {
+    pub fn with_bcbs<R>(&self, f: impl FnOnce(&mut alloc::vec::Vec<BcbSlot>, &mut Mbcb) -> R) -> R {
         let _guard = self.bcb_lock.lock();
         // SAFETY: `bcb_lock` guards both; the references end with `f`.
         unsafe { f(&mut *self.bcbs.get(), &mut *self.mbcb.get()) }
@@ -753,14 +772,12 @@ impl Scm {
 
     /// The file object's FCB header's `Flags2` and whether it is a
     /// stream file object (`FsContext2` null).
-    ///
-    /// # Safety
-    /// `file` is a live `FILE_OBJECT` whose `FsContext` is null or a valid
-    /// `FSRTL_COMMON_FCB_HEADER`.
-    unsafe fn file_kind(file: *mut FILE_OBJECT) -> (u8, bool) {
-        // SAFETY: per caller contract.
+    fn file_kind(file: &ObRef<FILE_OBJECT>) -> (u8, bool) {
+        let raw = file.as_ptr();
+        // SAFETY: `file` owns a live `FILE_OBJECT` whose `FsContext` is null or
+        // a valid `FSRTL_COMMON_FCB_HEADER`.
         unsafe {
-            let header = (*file)
+            let header = (*raw)
                 .FsContext
                 .cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>();
             let flags2 = if header.is_null() {
@@ -768,7 +785,7 @@ impl Scm {
             } else {
                 (&raw const (*header).Flags2).read()
             };
-            (flags2, (*file).FsContext2.is_null())
+            (flags2, (*raw).FsContext2.is_null())
         }
     }
 }

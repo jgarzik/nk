@@ -7,7 +7,7 @@ use crate::mm::{PAGE_SIZE, flush, pfn, section};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
-use nk_ntabi::io::{IRP_MJ_READ, IRP_MJ_WRITE, IRP_PRIORITY_HINT_NORMAL, SECTION_OBJECT_POINTERS};
+use nk_ntabi::io::{IRP_MJ_READ, IRP_MJ_WRITE, IRP_PRIORITY_HINT_NORMAL};
 use nk_ntabi::status::*;
 
 pub static GROUPS: &[&Group] = &[&SECTION];
@@ -87,9 +87,9 @@ mod spin_once {
     }
 }
 
-fn data_section(sop: *mut SECTION_OBJECT_POINTERS) -> *mut core::ffi::c_void {
+fn data_section(sop: section::Sop) -> *mut core::ffi::c_void {
     // SAFETY: nkfs's file's block, live while the volume is.
-    unsafe { (*sop).DataSectionObject }
+    unsafe { (*sop.as_ptr()).DataSectionObject }
 }
 
 /// Whether the `len` bytes of the view at `va` hold the file's bytes at
@@ -125,9 +125,9 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     let sop = volume.sop();
 
     // A cache manager's section: rounded to 1 MiB, named by the file.
-    let s =
-        section::create_cache_manager_section(volume.file, 3 << 20).map_err(|_| "no section")?;
-    let again = section::create_cache_manager_section(volume.file, 1 << 20)
+    let s = section::create_cache_manager_section(volume.file_ref(), 3 << 20)
+        .map_err(|_| "no section")?;
+    let again = section::create_cache_manager_section(volume.file_ref(), 1 << 20)
         .map_err(|_| "no second section")?;
     let ca = data_section(sop);
     verdicts.push((
@@ -421,7 +421,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     cache::unmap_cache_view(&s, slot, false);
     let size = 0x1000i64;
     // SAFETY: the file's section object pointers and a size on this stack.
-    let truncatable = unsafe { flush::MmCanFileBeTruncated(sop, &raw const size) } != 0;
+    let truncatable = unsafe { flush::MmCanFileBeTruncated(sop.as_ptr(), &raw const size) } != 0;
     verdicts.push((
         "mm.section-truncate",
         if !truncatable || !flush::can_file_be_truncated(sop, None) {

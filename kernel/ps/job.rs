@@ -181,10 +181,14 @@ struct IocpBinding {
     key: usize,
 }
 
+// SAFETY: `on_process_exit` (invoked from `process::deleted` before freeing)
+// acquires `job.inner` and removes the member weak reference before returning.
+unsafe impl object::WeakGuarded<JobInner> for super::process::Process {}
+
 struct JobInner {
-    /// Raw `EPROCESS` pointers of live member processes (weak pointers; cleaned
-    /// up by [`on_process_exit`] before process teardown).
-    members: Vec<usize>,
+    /// Lock-witnessed weak references to live member processes (cleaned up by
+    /// [`on_process_exit`] before process teardown).
+    members: Vec<object::Weak<super::process::Process, JobInner>>,
     /// Member PIDs kept in sync for `JobObjectBasicProcessIdList`.
     member_pids: Vec<usize>,
     total_processes: u32,
@@ -268,34 +272,37 @@ impl Job {
             let mut max_addr = cursor;
             {
                 // Holding `inner` prevents `process::deleted` from freeing any
-                // member before `ObRef::try_new_typed` pins it.
+                // member before `Weak::upgrade` pins it.
                 let inner = self.inner.lock();
-                let mut chosen = [usize::MAX; CHUNK];
+                let witness = inner.witness();
+                let mut chosen: [usize; CHUNK] = [0; CHUNK];
                 let mut len = 0usize;
-                for &proc_addr in &inner.members {
+                for (idx, member) in inner.members.iter().enumerate() {
+                    let proc_addr = member.ptr_addr();
                     if proc_addr <= cursor {
                         continue;
                     }
-                    if len == CHUNK && proc_addr >= chosen[CHUNK - 1] {
+                    if len == CHUNK && proc_addr >= inner.members[chosen[CHUNK - 1]].ptr_addr() {
                         continue;
                     }
-                    let pos = chosen[..len].partition_point(|&a| a < proc_addr);
-                    if pos < len && chosen[pos] == proc_addr {
+                    let pos =
+                        chosen[..len].partition_point(|&i| inner.members[i].ptr_addr() < proc_addr);
+                    if pos < len && inner.members[chosen[pos]].ptr_addr() == proc_addr {
                         continue;
                     }
                     if len < CHUNK {
                         len += 1;
                     }
                     chosen.copy_within(pos..len - 1, pos + 1);
-                    chosen[pos] = proc_addr;
+                    chosen[pos] = idx;
                 }
-                for &proc_addr in &chosen[..len] {
-                    max_addr = proc_addr;
-                    let proc_ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(
-                        proc_addr,
-                    );
-                    // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
-                    if let Some(held) = unsafe { ObRef::try_new_typed(proc_ptr) } {
+                for &idx in &chosen[..len] {
+                    let member = &inner.members[idx];
+                    max_addr = member.ptr_addr();
+                    // SAFETY: `member` resides in `self.inner.members` under
+                    // this job's lock and is unlinked by `on_process_exit`
+                    // under `self.inner` before the process is freed.
+                    if let Some(held) = unsafe { member.upgrade(witness) } {
                         refs[nrefs] = Some(held);
                         nrefs += 1;
                     }
@@ -426,19 +433,19 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usiz
 
 /// Assign `proc` (`EPROCESS`) to `job` (`Job`). Used by both
 /// `NtAssignProcessToJobObject` and `NtCreateUserProcess` (`PS_ATTRIBUTE_JOB_LIST`).
-pub fn assign_process(job: &ObRef<Job>, proc: &super::process::Process) -> NTSTATUS {
+pub fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Process>) -> NTSTATUS {
     if proc.is_terminating() {
         return STATUS_PROCESS_IS_TERMINATING;
     }
     let pid = proc.pid() as usize;
-    let proc_exposed = core::ptr::from_ref(proc).expose_provenance();
 
     let mut dropped_job: Option<ObRef<Job>> = None;
     let outcome = {
         // Hold `inner` across CAS + member insertion so a racing `on_process_exit`
         // that takes `EPROCESS.Job` must wait until `proc` is inserted into
         // `inner.members` and will always find and remove it.
-        let mut inner = job.inner.lock();
+        let mut guard = job.inner.lock();
+        let (inner, witness) = guard.split_mut();
 
         // Install one reference on `job` owned by `EPROCESS.Job`; `try_assign_job`
         // re-checks `is_terminating` under `JOB_LINK_LOCK` so a concurrent exit
@@ -456,16 +463,16 @@ pub fn assign_process(job: &ObRef<Job>, proc: &super::process::Process) -> NTSTA
             } else {
                 // `on_process_exit` already took `EPROCESS.Job` and is waiting
                 // for `inner`; insert so `on_process_exit` removes us symmetrically.
-                inner.members.push(proc_exposed);
+                inner.members.push(object::Weak::new(proc, witness));
                 inner.member_pids.push(pid);
                 inner.total_processes = inner.total_processes.saturating_add(1);
                 Err(STATUS_PROCESS_IS_TERMINATING)
             }
         } else {
-            inner.members.push(proc_exposed);
+            inner.members.push(object::Weak::new(proc, witness));
             inner.member_pids.push(pid);
             inner.total_processes = inner.total_processes.saturating_add(1);
-            Ok(clone_iocp(&inner))
+            Ok(clone_iocp(inner))
         }
     };
     drop(dropped_job);
@@ -488,7 +495,7 @@ pub fn on_process_exit(proc: &super::process::Process) {
     let proc_addr = proc.addr();
     let (iocp, became_empty) = {
         let mut inner = job.inner.lock();
-        if let Some(pos) = inner.members.iter().position(|&a| a == proc_addr) {
+        if let Some(pos) = inner.members.iter().position(|w| w.ptr_addr() == proc_addr) {
             inner.members.swap_remove(pos);
             inner.member_pids.swap_remove(pos);
         }

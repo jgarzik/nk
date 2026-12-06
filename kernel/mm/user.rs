@@ -15,9 +15,9 @@
 //! and probe. So is the lowest 64 KiB for mapping, as on Windows: a null
 //! pointer with a small offset faults.
 
-use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
-use super::{alloc_frames, free_frames};
+use super::{OwnedFrame, free_frames};
+use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
 use nk_mm::pt::{MapError, Prot};
 
@@ -101,17 +101,17 @@ pub fn map_pages(va: u64, pages: usize) -> Result<(), UserError> {
     check(va, pages)?;
     for page in 0..pages {
         let at = va + (page * PAGE_SIZE) as u64;
-        let mapped = alloc_frames(1)
+        let mapped = OwnedFrame::alloc()
             .ok_or(UserError::NoMemory)
             .and_then(|frame| {
-                map::map(at, frame, 1, Prot::RW).map_err(|e| {
-                    // SAFETY: physical frames are unmapped and no longer referenced.
-                    unsafe { free_frames(frame, 1) };
-                    match e {
+                map::map(at, frame.pa(), 1, Prot::RW)
+                    .map(|()| {
+                        frame.into_pa();
+                    })
+                    .map_err(|e| match e {
                         MapError::AlreadyMapped => UserError::AlreadyMapped,
                         _ => UserError::NoMemory,
-                    }
-                })
+                    })
             });
         if let Err(e) = mapped {
             release(va, page);

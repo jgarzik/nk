@@ -9,9 +9,8 @@ use super::view::{self, UserSection};
 use super::writer;
 use super::{PAGE_SIZE, free_frames, pagefile, pfn, section};
 use crate::arch;
+use crate::ob::object::Opaque;
 use crate::ps::cid;
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pfn::{Location, flag};
 use nk_mm::protect::user_hw_to_mm;
@@ -46,19 +45,14 @@ fn try_age_pte(inner: &AddressSpaceInner, va: u64, pte: u64) -> bool {
 /// One page demoted from a user PTE back to `Prototype`, waiting for TLB
 /// shootdown before its PFN share count is released to Standby/Modified/ModifiedNoWrite.
 #[derive(Clone, Copy)]
-struct EvictEntry {
-    ca: *mut section::ControlArea,
+struct EvictEntry<'a> {
+    ca: Option<&'a section::CaRef>,
     page_idx: u64,
     pa: u64,
     dirty: bool,
 }
 
-struct TrimEvent(UnsafeCell<MaybeUninit<KEVENT>>);
-
-// SAFETY: initialized once in `init()` before starting the trimmer thread.
-unsafe impl Sync for TrimEvent {}
-
-static TRIM_EVENT: TrimEvent = TrimEvent(UnsafeCell::new(MaybeUninit::uninit()));
+static TRIM_EVENT: Opaque<KEVENT> = Opaque::zeroed();
 static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +64,7 @@ pub fn init() -> Result<(), &'static str> {
     }
     // SAFETY: static event initialized once before the thread runs.
     unsafe {
-        crate::ke::wait::KeInitializeEvent(TRIM_EVENT.0.get().cast(), 1, 0);
+        crate::ke::wait::KeInitializeEvent(TRIM_EVENT.as_ptr(), 1, 0);
     }
     crate::ke::thread::create(
         trimmer_thread,
@@ -102,14 +96,14 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     let mut flush_lo = u64::MAX;
     let mut flush_hi = 0u64;
     let mut batch = [EvictEntry {
-        ca: core::ptr::null_mut(),
+        ca: None,
         page_idx: 0,
         pa: 0,
         dirty: false,
     }; 64];
     let mut batch_len = 0usize;
 
-    let flush_batch = |batch: &[EvictEntry],
+    let flush_batch = |batch: &[EvictEntry<'_>],
                        batch_len: &mut usize,
                        flush_lo: &mut u64,
                        flush_hi: &mut u64,
@@ -123,8 +117,8 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         // TLB entries are now shot down across all CPUs; safe to move frames
         // to Standby/Modified/ModifiedNoWrite without risking stale-TLB writes.
         for entry in &batch[..*batch_len] {
-            // SAFETY: `inner` holds `space.lock()`, keeping each VAD's section
-            // and `ControlArea` alive, and TLBs were flushed above.
+            // SAFETY: TLBs were flushed above, so `entry.pa` is unmapped from the
+            // user PTE whose prototype share count is being released.
             *dirtied_any |=
                 unsafe { view::trim_proto_page(entry.ca, entry.page_idx, entry.pa, entry.dirty) };
         }
@@ -148,10 +142,9 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         };
         let track_dirty =
             matches!(sec_body.user_section(), Some(UserSection::DataFile(_))) && share_write;
-        let ca = view::section_backing_ca_ref(sec_body);
-        if ca.is_null() {
+        let Some(ca) = view::section_backing_ca_ref(sec_body) else {
             continue;
-        }
+        };
 
         let vad_copy = *vad;
         inner.walk_ptes(vad_copy.start, vad_copy.end, |va, slot| {
@@ -194,7 +187,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                 flush_lo = flush_lo.min(va);
                 flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                 batch[batch_len] = EvictEntry {
-                    ca,
+                    ca: Some(ca),
                     page_idx: (offset + (va - vad_copy.start)) / PAGE_SIZE as u64,
                     pa: old_pa,
                     dirty,
@@ -428,10 +421,9 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
-    #[derive(Clone, Copy)]
     struct PfSwapCand {
-        ca: *mut section::ControlArea,
-        ss: *mut section::Subsection,
+        ca: section::FlushHold,
+        ss: section::SubsectionHold,
         pg_idx: usize,
         pfn: u64,
         slot: Option<(u8, u32)>,
@@ -440,13 +432,8 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
     let mut swapped_total = 0usize;
     while swapped_total < target_pages {
         let want = (target_pages - swapped_total).min(pagefile::SWAP_WRITE_CLUSTER);
-        let mut cands = [PfSwapCand {
-            ca: core::ptr::null_mut(),
-            ss: core::ptr::null_mut(),
-            pg_idx: 0,
-            pfn: 0,
-            slot: None,
-        }; pagefile::SWAP_WRITE_CLUSTER];
+        let mut cands: [Option<PfSwapCand>; pagefile::SWAP_WRITE_CLUSTER] =
+            [const { None }; pagefile::SWAP_WRITE_CLUSTER];
         let mut ncands = 0usize;
 
         // Phase 1: gather unmapped `Pagefile` prototype frames under `pfn::lock()`.
@@ -465,9 +452,8 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 let (ss_ptr, pg_idx) = section::locate_proto(original, pte);
                 // SAFETY: resident prototype frame keeps `ss_ptr` and `ca` live.
                 let ss = unsafe { &*ss_ptr };
-                let ca_ptr = ss.ca;
                 // SAFETY: as above.
-                let ca = unsafe { &*ca_ptr };
+                let ca = unsafe { &*ss.ca };
                 let e = *pfn::frames(&mut g).db.get(head_pfn);
                 if !ca.is_pagefile(&g)
                     || e.has(flag::WRITE_IN_PROGRESS)
@@ -480,20 +466,19 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                if pfn::frames(&mut g).db.reference(head_pfn).is_err() {
+                if pfn::frames(&mut g).db.begin_write(head_pfn, false).is_err() {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                pfn::frames(&mut g).db.get_mut(head_pfn).flags |= flag::WRITE_IN_PROGRESS;
-                ca.flushes.update(&mut g, |f| f + 1);
-                ss.views.update(&mut g, |v| v + 1);
-                cands[ncands] = PfSwapCand {
-                    ca: ca_ptr,
-                    ss: ss_ptr,
+                let ca_hold = section::FlushHold::acquire_locked(ca, &mut g);
+                let ss_hold = section::SubsectionHold::from_locked(ss, &mut g);
+                cands[ncands] = Some(PfSwapCand {
+                    ca: ca_hold,
+                    ss: ss_hold,
                     pg_idx,
                     pfn: head_pfn,
                     slot: None,
-                };
+                });
                 ncands += 1;
             }
         }
@@ -511,12 +496,14 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
             };
             let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
             for k in 0..run_len {
-                pfns[k] = cands[off + k].pfn;
+                pfns[k] = cands[off + k].as_ref().map_or(0, |c| c.pfn);
             }
             let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
             if !nt_error(st) {
                 for k in 0..run_len {
-                    cands[off + k].slot = Some((pf_idx, first_page + k as u32));
+                    if let Some(c) = cands[off + k].as_mut() {
+                        c.slot = Some((pf_idx, first_page + k as u32));
+                    }
                 }
                 written_any = true;
             } else {
@@ -533,20 +520,20 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
         let mut n_unused = 0usize;
         {
             let mut g = pfn::lock();
-            for c in &cands[..ncands] {
-                // SAFETY: pinned by `ca.flushes` and `ss.views` until released below.
-                let ss = unsafe { &*c.ss };
-                // SAFETY: as above.
-                let ca = unsafe { &*c.ca };
+            for slot in &mut cands[..ncands] {
+                let Some(c) = slot.take() else {
+                    continue;
+                };
+                let ss = c.ss.as_ref();
                 let proto = &ss.protos[c.pg_idx];
                 let e_now = {
                     let db = &mut pfn::frames(&mut g).db;
-                    db.get_mut(c.pfn).flags &= !flag::WRITE_IN_PROGRESS;
+                    db.finish_write(c.pfn, false);
                     *db.get(c.pfn)
                 };
                 let can_evict = c.slot.is_some()
-                    && e_now.share_count == 0
-                    && e_now.ref_count == 1
+                    && e_now.share_count() == 0
+                    && e_now.ref_count() == 1
                     && matches!(
                         Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn
@@ -574,10 +561,8 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     unused_slots[n_unused] = slot;
                     n_unused += 1;
                 }
-                ss.views.update(&mut g, |v| v.saturating_sub(1));
-                ca.flushes.update(&mut g, |f| f.saturating_sub(1));
-                section::unused_subsection(&mut g, ss);
-                section::check(&mut g, ca);
+                c.ss.release_locked(&mut g);
+                c.ca.release_locked(&mut g);
             }
         }
         for &(pf_idx, pg_off) in &unused_slots[..n_unused] {
@@ -674,7 +659,7 @@ fn trimmer_thread(_arg: usize) {
         }
         // SAFETY: initialized in `init()`.
         unsafe {
-            crate::ke::wait::wait(Some(TRIM_EVENT.0.get().cast()), Some(-5_000_000));
+            crate::ke::wait::wait(Some(TRIM_EVENT.as_ptr().cast()), Some(-5_000_000));
         }
     }
 }

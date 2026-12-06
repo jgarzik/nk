@@ -55,8 +55,14 @@ impl Queue {
         }
     }
 
-    fn insert(&mut self, d: *mut Deferred, first: bool) {
-        // SAFETY: entries are the queue's while on it.
+    /// Link `d` onto the deferred-write queue.
+    ///
+    /// # Safety
+    /// `d` points to a live `Deferred` (either stack-pinned until unlinked/signalled
+    /// or uniquely owned pool memory) that stays valid until popped by
+    /// [`post_deferred`] or removed by [`Self::remove`].
+    unsafe fn insert(&mut self, d: *mut Deferred, first: bool) {
+        // SAFETY: per caller contract, `d` and existing queued entries are live.
         unsafe {
             if first || self.head.is_null() {
                 (*d).next = self.head;
@@ -225,7 +231,8 @@ pub unsafe extern "C" fn CcCanIWrite(
             }
         }
     }
-    DIRTY.lock().deferred.insert(&raw mut entry, retrying != 0);
+    // SAFETY: `entry` stays live on this stack frame until popped or removed by `DeferredEntryGuard`.
+    unsafe { DIRTY.lock().deferred.insert(&raw mut entry, retrying != 0) };
     seh::drop_on_unwind(
         DeferredEntryGuard {
             entry: &raw mut entry,
@@ -284,7 +291,8 @@ pub unsafe extern "C" fn CcDeferWrite(
         };
         return;
     }
-    DIRTY.lock().deferred.insert(e, retrying != 0);
+    // SAFETY: `e` is a uniquely owned pool-allocated `Deferred` handed to the queue.
+    unsafe { DIRTY.lock().deferred.insert(e, retrying != 0) };
     post_deferred();
     schedule_scan();
 }
