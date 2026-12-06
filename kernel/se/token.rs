@@ -62,6 +62,22 @@ static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usi
 /// reference counts under `Rank::Descriptors` (zero pool allocation under lock)
 /// and mutators drop replaced `Arc`s outside the lock.
 struct TokenDefaults {
+    /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
+    /// and `ps::session::set_process_session`.
+    session_id: u32,
+    /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
+    mandatory_policy: u32,
+    /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
+    ui_access: u32,
+    /// Mutable `TokenVirtualizationAllowed` flag.
+    virtualization_allowed: u32,
+    /// Mutable `TokenVirtualizationEnabled` flag.
+    virtualization_enabled: u32,
+    /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
+    origin: u64,
+    /// `TokenId` of the token this token was derived from (via duplicate,
+    /// filter, or LowBox creation), or `0` for root tokens.
+    parent_token_id: u64,
     owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
     default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
@@ -79,39 +95,16 @@ struct TokenDefaults {
 #[repr(C)]
 pub struct TokenBody {
     magic: u64,
-    /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
-    /// and `ps::session::set_process_session`.
-    // ATOMIC(debt(TokenBody::defaults)): mutable token session ID state
-    session_id: AtomicU32,
-    /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
-    // ATOMIC(debt(TokenBody::defaults)): mutable TOKEN_MANDATORY_POLICY security state
-    mandatory_policy: AtomicU32,
-    /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
-    // ATOMIC(debt(TokenBody::defaults)): mutable TokenUIAccess security state
-    ui_access: AtomicU32,
-    /// Mutable `TokenVirtualizationAllowed` flag.
-    // ATOMIC(debt(TokenBody::defaults)): mutable TokenVirtualizationAllowed security state
-    virtualization_allowed: AtomicU32,
-    /// Mutable `TokenVirtualizationEnabled` flag.
-    // ATOMIC(debt(TokenBody::defaults)): mutable TokenVirtualizationEnabled security state
-    virtualization_enabled: AtomicU32,
     /// Mutable integrity-level RID (`S-1-16-<rid>`), or `u32::MAX` if no
     /// mandatory label is present (`TokenIntegrityLevel`).
     // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonically lowered integrity RID updated via CAS
     integrity_rid: AtomicU32,
-    /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
-    // ATOMIC(debt(TokenBody::defaults)): mutable TOKEN_ORIGIN state
-    origin: AtomicU64,
-    /// `TokenId` of the token this token was derived from (via duplicate,
-    /// filter, or LowBox creation), or `0` for root tokens.
-    // ATOMIC(debt(TokenBody::defaults)): mutable parent TokenId state
-    parent_token_id: AtomicU64,
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): privilege bitmask updated atomically via CAS
     enabled_privileges: AtomicU64,
-    /// Mutable default owner/primary-group/DACL overrides and live per-group
-    /// attribute masks (`NtSetInformationToken`, `NtAdjustGroupsToken`).
+    /// Mutable token fields, default owner/primary-group/DACL overrides, and
+    /// live per-group attribute masks (`NtSetInformationToken`, `NtAdjustGroupsToken`).
     defaults: crate::ke::SpinLock<TokenDefaults>,
     token: Token,
 }
@@ -253,18 +246,18 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let group_attrs: alloc::vec::Vec<u32> = token.groups.iter().map(|g| g.attributes).collect();
     let held = object::create_typed(TokenBody {
         magic: MAGIC_REAL,
-        session_id: AtomicU32::new(initial_session),
-        mandatory_policy: AtomicU32::new(initial_mandatory),
-        ui_access: AtomicU32::new(initial_ui_access),
-        virtualization_allowed: AtomicU32::new(initial_virt_allowed),
-        virtualization_enabled: AtomicU32::new(initial_virt),
         integrity_rid: AtomicU32::new(initial_integrity),
-        origin: AtomicU64::new(initial_origin),
-        parent_token_id: AtomicU64::new(0),
         enabled_privileges: AtomicU64::new(enabled_mask),
         defaults: crate::ke::SpinLock::new(
             crate::ke::Rank::Descriptors,
             TokenDefaults {
+                session_id: initial_session,
+                mandatory_policy: initial_mandatory,
+                ui_access: initial_ui_access,
+                virtualization_allowed: initial_virt_allowed,
+                virtualization_enabled: initial_virt,
+                origin: initial_origin,
+                parent_token_id: 0,
                 owner: None,
                 primary_group: None,
                 default_dacl: None,
@@ -402,62 +395,61 @@ impl TokenBody {
         &self.token
     }
 
-    /// Atomically read this token's session ID.
+    /// Read this token's session ID.
     #[inline]
     pub fn session_id(&self) -> u32 {
-        self.session_id.load(Ordering::Acquire)
+        self.defaults.lock().session_id
     }
 
-    /// Atomically update this token's session ID (`TokenSessionId`).
+    /// Update this token's session ID (`TokenSessionId`).
     #[inline]
     pub fn set_session_id(&self, session_id: u32) {
-        self.session_id.store(session_id, Ordering::Release);
+        self.defaults.lock().session_id = session_id;
     }
 
-    /// Atomically update this token's mandatory policy (`TokenMandatoryPolicy`).
+    /// Update this token's mandatory policy (`TokenMandatoryPolicy`).
     #[inline]
     pub fn set_mandatory_policy(&self, policy: u32) {
-        self.mandatory_policy.store(policy, Ordering::Release);
+        self.defaults.lock().mandatory_policy = policy;
     }
 
-    /// Atomically update this token's UIAccess flag (`TokenUIAccess`).
+    /// Update this token's UIAccess flag (`TokenUIAccess`).
     #[inline]
     pub fn set_ui_access(&self, ui_access: u32) {
-        self.ui_access.store(ui_access, Ordering::Release);
+        self.defaults.lock().ui_access = ui_access;
     }
 
-    /// Atomically update this token's virtualization flag (`TokenVirtualizationEnabled`).
+    /// Update this token's virtualization flag (`TokenVirtualizationEnabled`).
     #[inline]
     pub fn set_virtualization_enabled(&self, enabled: u32) {
-        self.virtualization_enabled
-            .store(enabled, Ordering::Release);
+        self.defaults.lock().virtualization_enabled = enabled;
     }
 
-    /// Atomically update this token's `TokenVirtualizationAllowed` flag.
+    /// Update this token's `TokenVirtualizationAllowed` flag.
     #[inline]
     pub fn set_virtualization_allowed(&self, val: u32) {
-        self.virtualization_allowed.store(val, Ordering::Release);
+        self.defaults.lock().virtualization_allowed = val;
     }
 
-    /// Atomically update this token's originating logon session (`TokenOrigin`).
+    /// Update this token's originating logon session (`TokenOrigin`).
     #[inline]
     pub fn set_origin(&self, origin: u64) {
-        self.origin.store(origin, Ordering::Release);
+        self.defaults.lock().origin = origin;
     }
 
-    /// Atomically read this token's originating logon session (`TokenOrigin`).
+    /// Read this token's originating logon session (`TokenOrigin`).
     #[inline]
     pub fn origin(&self) -> u64 {
-        self.origin.load(Ordering::Acquire)
+        self.defaults.lock().origin
     }
 
     /// Record the parent `TokenId` and inherited `TokenOrigin` for a derived
     /// token (duplicated, filtered, or LowBox).
     pub fn set_parent(&self, parent_token_id: u64, origin: u64) {
-        self.parent_token_id
-            .store(parent_token_id, Ordering::Release);
+        let mut d = self.defaults.lock();
+        d.parent_token_id = parent_token_id;
         if origin != 0 {
-            self.origin.store(origin, Ordering::Release);
+            d.origin = origin;
         }
     }
 
@@ -471,12 +463,11 @@ impl TokenBody {
         if target.token.authentication_id == caller_auth {
             return true;
         }
-        let target_origin = target.origin.load(Ordering::Acquire);
-        if target_origin != 0 && target_origin == caller_auth {
+        let d = target.defaults.lock();
+        if d.origin != 0 && d.origin == caller_auth {
             return true;
         }
-        let target_parent = target.parent_token_id.load(Ordering::Acquire);
-        target_parent != 0 && target_parent == self.token.token_id
+        d.parent_token_id != 0 && d.parent_token_id == self.token.token_id
     }
 
     /// Read the authentication LUID (`AuthenticationId`) of this token.
@@ -576,17 +567,11 @@ impl TokenBody {
         drop(old);
     }
 
-    /// Build a cloned `Token` snapshot reflecting live atomic `session_id`,
+    /// Build a cloned `Token` snapshot reflecting live mutable defaults,
     /// `enabled_privileges`, `group_attrs`, `integrity_rid`, and default SD
     /// overrides.
     pub fn snapshot(&self) -> Token {
         let mut tok = self.token.clone();
-        tok.session_id = self.session_id.load(Ordering::Acquire);
-        tok.origin = self.origin.load(Ordering::Acquire);
-        tok.mandatory_policy = self.mandatory_policy.load(Ordering::Acquire);
-        tok.ui_access = self.ui_access.load(Ordering::Acquire);
-        tok.virtualization_allowed = self.virtualization_allowed.load(Ordering::Acquire);
-        tok.virtualization_enabled = self.virtualization_enabled.load(Ordering::Acquire);
         let mask = self.enabled_privileges.load(Ordering::Acquire);
         for p in &mut tok.privileges {
             if p.luid < 64 {
@@ -597,10 +582,16 @@ impl TokenBody {
                 }
             }
         }
-        // Copy live group attributes and clone only `Arc` handles under
-        // `Rank::Descriptors` (zero pool allocations under the spin lock).
+        // Copy live defaults, group attributes, and clone only `Arc` handles
+        // under `Rank::Descriptors` (zero pool allocations under the spin lock).
         let (ov_owner, ov_pg, ov_dacl) = {
             let d = self.defaults.lock();
+            tok.session_id = d.session_id;
+            tok.origin = d.origin;
+            tok.mandatory_policy = d.mandatory_policy;
+            tok.ui_access = d.ui_access;
+            tok.virtualization_allowed = d.virtualization_allowed;
+            tok.virtualization_enabled = d.virtualization_enabled;
             for (g, &attr) in tok.groups.iter_mut().zip(d.group_attrs.iter()) {
                 g.attributes = attr;
             }

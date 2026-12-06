@@ -70,6 +70,39 @@ pub unsafe fn thread_priorities(process: *const Process) -> u32 {
     }
 }
 
+/// Mutable per-process configuration queried and updated by
+/// `Nt{Query,Set}InformationProcess` and `Ps{Get,Set}ProcessPriorityClass`.
+pub struct ProcessConfig {
+    /// `ProcessPriorityClass`: low byte = Foreground (`0`/`1`), high byte = PriorityClass (`1..=6`, default `2`).
+    pub priority_class: u16,
+    /// `ProcessDefaultHardErrorMode` (class 12).
+    pub default_hard_error_mode: u32,
+    /// `ProcessBreakOnTermination` (class 29).
+    pub break_on_termination: u32,
+    /// `ProcessExecuteFlags` (class 34; defaults to DEP enabled + permanent `0x0A`).
+    pub execute_flags: u32,
+    /// `ProcessConsoleHostProcess` (class 49 / `0x31`).
+    pub console_host_process: u64,
+    /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
+    pub raise_on_invalid_handle_close: u32,
+    /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
+    pub mitigation_policies: [u64; super::user::MAX_MITIGATION_POLICIES],
+}
+
+impl ProcessConfig {
+    const fn new(console_host_process: u64) -> Self {
+        Self {
+            priority_class: 2u16 << 8,
+            default_hard_error_mode: 0,
+            break_on_termination: 0,
+            execute_flags: 0x0A,
+            console_host_process,
+            raise_on_invalid_handle_close: 0,
+            mitigation_policies: [0; super::user::MAX_MITIGATION_POLICIES],
+        }
+    }
+}
+
 /// NK's process object: Windows' `EPROCESS` at offset 0 so any `PEPROCESS`
 /// pointer drivers hold is directly a `*mut Process`, followed by NK's own
 /// process state.
@@ -100,10 +133,8 @@ pub struct Process {
     /// `PsReleaseProcessExitSynchronization`), drained during `mark_process_terminated`
     /// before closing handles or tearing down user mappings.
     exit_rundown: nk_ntabi::ex::EX_RUNDOWN_REF,
-    /// Process priority class (`PROCESS_PRIORITY_CLASS_*`; default `2` = Normal),
-    /// kept in sync with `UserProcessState.priority_class`.
-    // ATOMIC(debt(UserProcess)): process priority class duplicated beside UserProcess
-    priority_class: core::sync::atomic::AtomicU8,
+    /// Mutable per-process flags, priority class, and mitigation policies.
+    config: crate::ke::SpinLock<ProcessConfig>,
 }
 
 // SAFETY: every `PROCESS_TYPE` object is allocated with `size_of::<Process>()`
@@ -265,8 +296,10 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         crate::ex::rundown::ExInitializeRundownProtection(
             &raw mut (*process.cast::<Process>()).exit_rundown,
         );
-        (&raw mut (*process.cast::<Process>()).priority_class)
-            .write(core::sync::atomic::AtomicU8::new(2));
+        (&raw mut (*process.cast::<Process>()).config).write(crate::ke::SpinLock::new(
+            crate::ke::Rank::TableLeaf,
+            ProcessConfig::new(0),
+        ));
         // An `EX_FAST_REF`. Its count bits stay zero: NK hands out no
         // references in advance, every one is taken from the object.
         process
@@ -432,8 +465,10 @@ pub unsafe fn create_minimal_unpublished(
         crate::ex::rundown::ExInitializeRundownProtection(
             &raw mut (*process.cast::<Process>()).exit_rundown,
         );
-        (&raw mut (*process.cast::<Process>()).priority_class)
-            .write(core::sync::atomic::AtomicU8::new(2));
+        (&raw mut (*process.cast::<Process>()).config).write(crate::ke::SpinLock::new(
+            crate::ke::Rank::TableLeaf,
+            ProcessConfig::new(0),
+        ));
         process
             .add(layout::TOKEN)
             .cast::<*mut crate::se::token::TokenBody>()
@@ -1700,6 +1735,14 @@ pub extern "C" fn PsGetProcessDebugPort(_process: *mut Process) -> *mut c_void {
     core::ptr::null_mut()
 }
 
+impl Process {
+    /// Lock this process's mutable [`ProcessConfig`].
+    #[inline]
+    pub(super) fn lock_config(&self) -> crate::ke::spinlock::Guard<'_, ProcessConfig> {
+        self.config.lock()
+    }
+}
+
 /// `PsGetProcessPriorityClass`: return `process`'s stored priority class
 /// (`2` = Normal when null).
 ///
@@ -1710,11 +1753,10 @@ pub unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut Process) -> u8 
         return 2;
     }
     // SAFETY: per the contract.
-    unsafe { (*process).priority_class.load(Ordering::Acquire) }
+    unsafe { ((*process).config.lock().priority_class >> 8) as u8 }
 }
 
-/// `PsSetProcessPriorityClass`: store `priority_class` on `process` and mirror
-/// it into `UserProcessState.priority_class`.
+/// `PsSetProcessPriorityClass`: store `priority_class` on `process`.
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.
@@ -1724,16 +1766,8 @@ pub unsafe extern "C" fn PsSetProcessPriorityClass(process: *mut Process, priori
     }
     // SAFETY: per the contract.
     unsafe {
-        (*process)
-            .priority_class
-            .store(priority_class, Ordering::Release);
-        if let Some(st) = user_state(process) {
-            let _ = st
-                .priority_class
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                    Some((old & 0x00FF) | (u16::from(priority_class) << 8))
-                });
-        }
+        let mut cfg = (*process).config.lock();
+        cfg.priority_class = (cfg.priority_class & 0x00FF) | (u16::from(priority_class) << 8);
     }
 }
 

@@ -222,6 +222,8 @@ pub fn query_information_process(
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let proc_body = target.as_ptr();
+    // SAFETY: `target` keeps `proc_body` alive for the entire query.
+    let lock_cfg = || unsafe { (*proc_body).lock_config() };
     let proc_raw = proc_body.cast::<u8>();
     match class {
         PROCESS_BASIC_INFORMATION_CLASS => {
@@ -287,20 +289,12 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
-                s.default_hard_error_mode
-                    .load(core::sync::atomic::Ordering::Acquire)
-            });
+            let v = lock_cfg().default_hard_error_mode;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
-                s.break_on_termination
-                    .load(core::sync::atomic::Ordering::Acquire)
-            });
+            let v = lock_cfg().break_on_termination;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -326,22 +320,12 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let v = unsafe { process::user_state(proc_body) }.map_or(0x0Au32, |s| {
-                s.execute_flags.load(core::sync::atomic::Ordering::Acquire)
-            });
+            let v = lock_cfg().execute_flags;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
         PROCESS_PRIORITY_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let packed = unsafe {
-                if let Some(s) = process::user_state(proc_body) {
-                    s.priority_class.load(core::sync::atomic::Ordering::Acquire)
-                } else {
-                    u16::from(process::PsGetProcessPriorityClass(proc_body)) << 8
-                }
-            };
+            let packed = lock_cfg().priority_class;
             let val = packed.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -352,20 +336,12 @@ pub fn query_information_process(
             write_info_out(information.into_out(), length, return_length, &val)
         }
         49 => {
-            // SAFETY: `proc_body` is live.
-            let v = unsafe { process::user_state(proc_body) }.map_or(0u64, |s| {
-                s.console_host_process
-                    .load(core::sync::atomic::Ordering::Acquire)
-            });
+            let v = lock_cfg().console_host_process;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
         71 => {
-            // SAFETY: `proc_body` is live.
-            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
-                s.raise_on_invalid_handle_close
-                    .load(core::sync::atomic::Ordering::Acquire)
-            });
+            let v = lock_cfg().raise_on_invalid_handle_close;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -486,10 +462,7 @@ pub fn query_information_process(
             }
             let mut buf = [0u8; 64];
             buf[0..4].copy_from_slice(&policy_u32.to_le_bytes());
-            // SAFETY: `proc_body` is live.
-            let stored = unsafe { process::user_state(proc_body) }.map_or(0u64, |s| {
-                s.mitigation_policies[policy].load(core::sync::atomic::Ordering::Acquire)
-            });
+            let stored = lock_cfg().mitigation_policies[policy];
             let payload_len = (length as usize - 4).min(8);
             buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
             write_info_out(out_buf, length, return_length, &buf[..length as usize])
@@ -519,18 +492,15 @@ pub fn set_information_process(
         return Err(STATUS_ACCESS_VIOLATION);
     }
     let proc_body = target.as_ptr();
-    // SAFETY: `target` keeps `proc_body` alive.
-    let state = unsafe { process::user_state(proc_body) };
+    // SAFETY: `target` keeps `proc_body` alive for the entire update.
+    let lock_cfg = || unsafe { (*proc_body).lock_config() };
     match class {
         PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
             if length != 4 {
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let val = information.read::<u32>()?;
-            if let Some(s) = state {
-                s.default_hard_error_mode
-                    .store(val, core::sync::atomic::Ordering::Release);
-            }
+            lock_cfg().default_hard_error_mode = val;
             Ok(STATUS_SUCCESS)
         }
         PROCESS_PRIORITY_CLASS => {
@@ -550,14 +520,7 @@ pub fn set_information_process(
             {
                 return Err(STATUS_PRIVILEGE_NOT_HELD);
             }
-            // SAFETY: `proc_body` is live.
-            unsafe { process::PsSetProcessPriorityClass(proc_body, bytes[1]) };
-            if let Some(s) = state {
-                s.priority_class.store(
-                    u16::from_le_bytes(bytes),
-                    core::sync::atomic::Ordering::Release,
-                );
-            }
+            lock_cfg().priority_class = u16::from_le_bytes(bytes);
             Ok(STATUS_SUCCESS)
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
@@ -570,10 +533,7 @@ pub fn set_information_process(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let val = information.read::<u32>()?;
-            if let Some(s) = state {
-                s.break_on_termination
-                    .store(u32::from(val != 0), core::sync::atomic::Ordering::Release);
-            }
+            lock_cfg().break_on_termination = u32::from(val != 0);
             Ok(STATUS_SUCCESS)
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
@@ -595,22 +555,11 @@ pub fn set_information_process(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let val = information.read::<u32>()?;
-            if let Some(s) = state {
-                let updated = s.execute_flags.try_update(
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Acquire,
-                    |old| {
-                        if rq.is_user() && (old & MEM_EXECUTE_OPTION_PERMANENT) != 0 {
-                            None
-                        } else {
-                            Some(val)
-                        }
-                    },
-                );
-                if updated.is_err() {
-                    return Err(STATUS_ACCESS_DENIED);
-                }
+            let mut cfg = lock_cfg();
+            if rq.is_user() && (cfg.execute_flags & MEM_EXECUTE_OPTION_PERMANENT) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
             }
+            cfg.execute_flags = val;
             Ok(STATUS_SUCCESS)
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
@@ -627,22 +576,12 @@ pub fn set_information_process(
             let payload_len = (length as usize - 4).min(8);
             payload[..payload_len].copy_from_slice(&buf[4..4 + payload_len]);
             let new_val = u64::from_le_bytes(payload);
-            if let Some(s) = state {
-                let updated = s.mitigation_policies[policy].try_update(
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Acquire,
-                    |old| {
-                        if rq.is_user() && (old & !new_val) != 0 {
-                            None
-                        } else {
-                            Some(new_val)
-                        }
-                    },
-                );
-                if updated.is_err() {
-                    return Err(STATUS_ACCESS_DENIED);
-                }
+            let mut cfg = lock_cfg();
+            let old = cfg.mitigation_policies[policy];
+            if rq.is_user() && (old & !new_val) != 0 {
+                return Err(STATUS_ACCESS_DENIED);
             }
+            cfg.mitigation_policies[policy] = new_val;
             Ok(STATUS_SUCCESS)
         }
         5 => {
@@ -716,10 +655,7 @@ pub fn set_information_process(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let val = information.read::<u64>()?;
-            if let Some(s) = state {
-                s.console_host_process
-                    .store(val, core::sync::atomic::Ordering::Release);
-            }
+            lock_cfg().console_host_process = val;
             Ok(STATUS_SUCCESS)
         }
         54 => {
@@ -735,10 +671,7 @@ pub fn set_information_process(
                 return Err(STATUS_INFO_LENGTH_MISMATCH);
             }
             let val = information.read::<u32>()?;
-            if let Some(s) = state {
-                s.raise_on_invalid_handle_close
-                    .store(val, core::sync::atomic::Ordering::Release);
-            }
+            lock_cfg().raise_on_invalid_handle_close = val;
             Ok(STATUS_SUCCESS)
         }
         _ => Err(STATUS_NOT_IMPLEMENTED),

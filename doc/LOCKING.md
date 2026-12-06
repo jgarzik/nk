@@ -36,7 +36,7 @@ flowchart TB
     B1["Band 1 (Ranks 10–55, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: WorkerFactory(49) · Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> Pfn(120)"]
     B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
-    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
+    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> Clock(241) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
 
     P --> B1 --> B2 --> B3 --> B4
 ```

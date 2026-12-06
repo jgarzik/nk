@@ -45,9 +45,6 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 /// held at `HIGH_LEVEL`.
 pub struct Queue {
     list: SpinLock<Fifo>,
-    /// When the DPC now running began, in interrupt time; 0 when none is.
-    // ATOMIC(debt(OwnerCell)): per-CPU active DPC start timestamp read on clock tick
-    running_since: AtomicU64,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
     stack: nk_ke::BootOnce<u64>,
@@ -57,7 +54,6 @@ impl Queue {
     pub const fn new() -> Self {
         Self {
             list: SpinLock::new(Rank::DpcQueue, Fifo::new()),
-            running_since: AtomicU64::new(0),
             stack: nk_ke::BootOnce::new(),
         }
     }
@@ -124,7 +120,7 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
 /// is empty.
 fn run_queue(_: u32) {
     let queue = arch::percpu().dpcs();
-    if queue.running_since.load(Ordering::Relaxed) != 0 {
+    if super::percpu::PerCpu::dpc_running_since() != 0 {
         return;
     }
     let argument = core::ptr::from_ref(queue) as usize;
@@ -167,9 +163,7 @@ extern "C" fn drain(queue: usize) {
             crate::kd::verify(format_args!("a DPC with no routine was queued"));
             continue;
         }
-        queue
-            .running_since
-            .store(time::interrupt_time().max(1), Ordering::Relaxed);
+        super::percpu::PerCpu::set_dpc_running_since(time::interrupt_time().max(1));
         // SAFETY: calling the routine the driver registered, at
         // DISPATCH_LEVEL, with the arguments it queued. An exception
         // it lets out is unhandled: the search for a handler ends
@@ -181,7 +175,7 @@ extern "C" fn drain(queue: usize) {
                 &Guard::Base(Unhandled::KernelMode),
             )
         };
-        queue.running_since.store(0, Ordering::Relaxed);
+        super::percpu::PerCpu::set_dpc_running_since(0);
         let level = irql::current();
         if level != irql::DISPATCH_LEVEL {
             crate::kd::verify(format_args!("a DPC routine returned at IRQL {level}"));
@@ -193,7 +187,7 @@ extern "C" fn drain(queue: usize) {
 
 /// Whether a DPC routine is running on this processor.
 pub fn running() -> bool {
-    arch::percpu().dpcs().running_since.load(Ordering::Relaxed) != 0
+    super::percpu::PerCpu::dpc_running_since() != 0
 }
 
 /// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
@@ -206,7 +200,7 @@ pub extern "C" fn KeIsExecutingDpc() -> u8 {
 /// hint to a DPC whether it has consumed half its watchdog budget and
 /// should yield control back to the dispatcher.
 pub extern "C" fn KeShouldYieldProcessor() -> u8 {
-    let since = arch::percpu().dpcs().running_since.load(Ordering::Relaxed);
+    let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
     u8::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
 }
@@ -214,7 +208,7 @@ pub extern "C" fn KeShouldYieldProcessor() -> u8 {
 /// Called from the clock tick: stop the system if the DPC running on
 /// this processor has run too long.
 pub fn watchdog() {
-    let since = arch::percpu().dpcs().running_since.load(Ordering::Relaxed);
+    let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
     if since != 0 && time::interrupt_time().saturating_sub(since) > limit {
         crate::kd::bugcheck(format_args!(
@@ -310,12 +304,12 @@ static GENERIC_CALL_ACTIVE: core::sync::atomic::AtomicBool =
 
 fn drain_local_at_dispatch() {
     let queue = arch::percpu().dpcs();
-    let prev = queue.running_since.load(Ordering::Relaxed);
+    let prev = super::percpu::PerCpu::dpc_running_since();
     if prev == 0 {
         run_queue(0);
     } else {
         drain(core::ptr::from_ref(queue) as usize);
-        queue.running_since.store(prev, Ordering::Relaxed);
+        super::percpu::PerCpu::set_dpc_running_since(prev);
     }
 }
 
@@ -556,7 +550,7 @@ pub unsafe extern "C" fn KeQueryDpcWatchdogInformation(
     }
     let limit =
         (TIME_LIMIT.load(Ordering::Relaxed) / TIME_INCREMENT).min(u64::from(u32::MAX)) as u32;
-    let running = arch::percpu().dpcs().running_since.load(Ordering::Relaxed);
+    let running = super::percpu::PerCpu::dpc_running_since();
     let elapsed = if running != 0 {
         (time::interrupt_time().saturating_sub(running) / TIME_INCREMENT).min(u64::from(limit))
             as u32

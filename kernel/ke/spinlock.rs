@@ -145,6 +145,9 @@ pub enum Rank {
     WheaSources = 239,
     /// A processor's queue of deferred procedure calls (`ke::dpc`).
     DpcQueue = 240,
+    /// System wall-clock epoch (`ke::time::BOOT_TIME`): read and updated from
+    /// any IRQL up to `HIGH_LEVEL` / `IPI_LEVEL`.
+    Clock = 241,
     /// The bugcheck callback records drivers registered (`ke::bugcheck`):
     /// registered and taken back at any IRQL.
     BugCheckCallbacks = 242,
@@ -166,6 +169,7 @@ impl Rank {
             Rank::Console
             | Rank::Modules
             | Rank::BugCheckCallbacks
+            | Rank::Clock
             | Rank::DpcQueue
             | Rank::WheaSources
             | Rank::PciConfig => irql::HIGH_LEVEL,
@@ -224,9 +228,10 @@ impl Rank {
             Rank::PciConfig => 44,
             Rank::WheaSources => 45,
             Rank::DpcQueue => 46,
-            Rank::BugCheckCallbacks => 47,
-            Rank::Modules => 48,
-            Rank::Console => 49,
+            Rank::Clock => 47,
+            Rank::BugCheckCallbacks => 48,
+            Rank::Modules => 49,
+            Rank::Console => 50,
         }
     }
 }
@@ -283,11 +288,12 @@ const _: () = {
         Rank::PciConfig,
         Rank::WheaSources,
         Rank::DpcQueue,
+        Rank::Clock,
         Rank::BugCheckCallbacks,
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 50, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 51, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;

@@ -884,10 +884,6 @@ impl WorkerFactoryState {
     }
 }
 
-/// Sentinel stored in `Thread::worker_factory` once `on_thread_exit` has run
-/// so a concurrent `spawn_reserved_worker` sees the thread already exited.
-const WF_THREAD_EXITED: *mut c_void = core::ptr::without_provenance_mut(1);
-
 /// Body of a `WORKER_FACTORY_TYPE` object.
 pub struct WorkerFactory {
     iocp: ObRef<completion::IoCompletion>,
@@ -979,25 +975,9 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
                 }
             };
             let registered = if pushed {
-                let raw_wf = wf.clone().into_typed_raw().cast::<c_void>();
-                // SAFETY: `th_ref` keeps `th_ptr` alive; pairs with the
-                // `swap(WF_THREAD_EXITED)` in `on_thread_exit`. If CAS fails,
-                // `raw_wf` was never published and is adopted back and dropped.
-                let attached = unsafe {
-                    let ok = (*th_ptr)
-                        .worker_factory()
-                        .compare_exchange(
-                            core::ptr::null_mut(),
-                            raw_wf,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok();
-                    if !ok {
-                        drop(ObRef::<WorkerFactory>::adopt_typed(raw_wf.cast()));
-                    }
-                    ok
-                };
+                // SAFETY: `th_ref` keeps `th_ptr` alive; `bind_worker_factory`
+                // atomically checks against `on_thread_exit` under `Thread::meta`.
+                let attached = unsafe { (*th_ptr).bind_worker_factory(wf.clone()) };
                 if !attached {
                     let mut st = wf.state.lock();
                     if let Some(pos) = st.workers.iter().position(|w| w.thread_addr == th_addr) {
@@ -1085,17 +1065,10 @@ fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
 /// # Safety
 /// `thread` is the exiting running `Thread`.
 pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
-    // SAFETY: `thread` is the running thread; pairs with `compare_exchange` in
-    // `spawn_reserved_worker`, and any non-null non-sentinel value was produced
-    // by `ObRef::<WorkerFactory>::into_typed_raw()` and claimed exclusively here.
-    let wf_ref = unsafe {
-        let prev = (*thread)
-            .worker_factory()
-            .swap(WF_THREAD_EXITED, Ordering::AcqRel);
-        if prev.is_null() || prev == WF_THREAD_EXITED {
-            return;
-        }
-        ObRef::<WorkerFactory>::adopt_typed(prev.cast::<WorkerFactory>())
+    // SAFETY: `thread` is the running thread; pairs with `bind_worker_factory`
+    // under `Thread::meta`.
+    let Some(wf_ref) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
+        return;
     };
     let th_addr = thread.addr();
     {

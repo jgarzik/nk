@@ -12,7 +12,7 @@ use crate::ob::object::{self, ObRef};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_mm::protect::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE};
 use nk_mm::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
@@ -63,27 +63,6 @@ pub struct UserProcessState {
     /// draining so concurrent terminators wait without polling.
     thread_rundown_done: ObRef<nk_ntabi::ke::KEVENT>,
     pub cookie: u32,
-    /// `ProcessDefaultHardErrorMode` (class 12).
-    // ATOMIC(debt(ProcessLock)): ProcessDefaultHardErrorMode mutable process state
-    pub default_hard_error_mode: AtomicU32,
-    /// `ProcessPriorityClass` (class 18): low byte = Foreground, high byte = PriorityClass.
-    // ATOMIC(debt(Process)): ProcessPriorityClass duplicated beside Process.priority_class
-    pub priority_class: AtomicU16,
-    /// `ProcessBreakOnTermination` (class 29).
-    // ATOMIC(debt(ProcessLock)): ProcessBreakOnTermination mutable process state
-    pub break_on_termination: AtomicU32,
-    /// `ProcessExecuteFlags` (class 34; defaults to DEP enabled + permanent `0x0A`).
-    // ATOMIC(debt(ProcessLock)): ProcessExecuteFlags mutable process security state
-    pub execute_flags: AtomicU32,
-    /// `ProcessConsoleHostProcess` (class 49 / `0x31`).
-    // ATOMIC(debt(ProcessLock)): ProcessConsoleHostProcess mutable process state
-    pub console_host_process: AtomicU64,
-    /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
-    // ATOMIC(debt(ProcessLock)): ProcessRaiseUMExceptionOnInvalidHandleClose mutable process state
-    pub raise_on_invalid_handle_close: AtomicU32,
-    /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
-    // ATOMIC(debt(ProcessLock)): ProcessMitigationPolicy mutable process security state
-    pub mitigation_policies: [AtomicU64; MAX_MITIGATION_POLICIES],
 }
 
 impl UserProcessState {
@@ -133,13 +112,6 @@ impl UserProcessState {
             thread_rundown: crate::ex::rundown::Rundown::new(),
             thread_rundown_done,
             cookie: crate::ex::entropy::random_u32() | 1,
-            default_hard_error_mode: AtomicU32::new(0),
-            priority_class: AtomicU16::new(2u16 << 8),
-            break_on_termination: AtomicU32::new(0),
-            execute_flags: AtomicU32::new(0x0A),
-            console_host_process: AtomicU64::new(0),
-            raise_on_invalid_handle_close: AtomicU32::new(0),
-            mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
         })
     }
 }
@@ -594,18 +566,12 @@ pub unsafe fn create_process_with_params_as(
         thread_rundown: crate::ex::rundown::Rundown::new(),
         thread_rundown_done,
         cookie,
-        default_hard_error_mode: AtomicU32::new(0),
-        priority_class: AtomicU16::new(2u16 << 8), // Foreground=0, PriorityClass=NORMAL(2)
-        break_on_termination: AtomicU32::new(0),
-        execute_flags: AtomicU32::new(0x0A),
-        console_host_process: AtomicU64::new(parent_pid),
-        raise_on_invalid_handle_close: AtomicU32::new(0),
-        mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
     });
     // Transfer the `exe_sec` reference into `EPROCESS.SectionObject` (dropped in `process::deleted`).
     let sec_ptr = exe_sec.into_typed_raw().cast::<u8>();
     // SAFETY: `proc_body` is newly created and exclusively owned here.
     unsafe {
+        (*proc_body).lock_config().console_host_process = parent_pid;
         let proc_raw = proc_body.cast::<u8>();
         proc_raw.add(proc_layout::PEB).cast::<u64>().write(peb_va);
         proc_raw
