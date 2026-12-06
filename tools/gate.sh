@@ -15,10 +15,10 @@
 set -u
 cd "$(dirname "$0")/.."
 case "${1:-}" in
-fast)  steps="fmt-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
-batch) steps="fmt-check clippy clippy-arm fixtures test,boot-gate ledger-check-x86 unwind-check" ok=GATE-OK ;;
-arm)   steps="clippy-arm fixtures-arm test-arm,boot-arm ledger-check-arm unwind-check-arm" ok=GATE-ARM-OK ;;
-full)  steps="fmt-check clippy clippy-arm fixtures test,boot-full ledger-check unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
+fast)  steps="fmt-check unsafe-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
+batch) steps="fmt-check unsafe-check clippy clippy-arm fixtures test,boot-gate ledger-check-x86 unwind-check" ok=GATE-OK ;;
+arm)   steps="unsafe-check clippy-arm fixtures-arm test-arm,boot-arm ledger-check-arm unwind-check-arm" ok=GATE-ARM-OK ;;
+full)  steps="fmt-check unsafe-check clippy clippy-arm fixtures test,boot-full ledger-check unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
 *)     echo "usage: $0 fast|batch|arm|full" >&2; exit 2 ;;
 esac
 out=target/gate
