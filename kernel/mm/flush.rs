@@ -102,7 +102,7 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
             };
             let e = pfn::frames(g).db.get(frame);
             if e.has(flag::READ_IN_PROGRESS | flag::WRITE_IN_PROGRESS)
-                || e.ref_count > u16::from(e.share_count != 0)
+                || e.ref_count() > u16::from(e.share_count() != 0)
             {
                 return false;
             }
@@ -138,7 +138,7 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
                         arch::flush_tlb_page(va);
                         let db = &mut pfn::frames(g).db;
                         if a.present(old) && a.dirty(old) {
-                            db.get_mut(frame).flags |= flag::MODIFIED;
+                            db.mark_modified(frame);
                         }
                         if let Err(e) = db.unshare(frame, no_write, false) {
                             crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
@@ -410,7 +410,7 @@ fn gather(
                         entry.store(a.clean(e), Ordering::Release);
                         flush_lo = flush_lo.min(va);
                         flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                        pfn::frames(&mut g).db.get_mut(frame).flags |= flag::MODIFIED;
+                        pfn::frames(&mut g).db.mark_modified(frame);
                     }
                 }
                 Some(frame)
@@ -444,11 +444,9 @@ fn gather(
             }
             (Some(frame), Some(e)) if e.has(flag::MODIFIED) && !e.has(flag::READ_IN_PROGRESS) => {
                 let db = &mut pfn::frames(&mut g).db;
-                if let Err(e) = db.reference(frame) {
+                if let Err(e) = db.begin_write(frame, true) {
                     crate::kd::bugcheck(format_args!("mm: flushing a page: {}", e.0));
                 }
-                let entry = db.get_mut(frame);
-                entry.flags = entry.flags & !flag::MODIFIED | flag::WRITE_IN_PROGRESS;
                 if nframes == 0 {
                     start = j;
                 }
@@ -534,11 +532,7 @@ fn write(
         let no_write = unsafe { (*ca_ptr).no_write(&g) };
         for &frame in frames {
             let db = &mut pfn::frames(&mut g).db;
-            let e = db.get_mut(frame);
-            e.flags &= !flag::WRITE_IN_PROGRESS;
-            if nt_error(status) {
-                e.flags |= flag::MODIFIED;
-            }
+            db.finish_write(frame, nt_error(status));
             if let Err(e) = db.dereference(frame, no_write, false) {
                 crate::kd::bugcheck(format_args!("mm: a flush write finished: {}", e.0));
             }
@@ -765,7 +759,7 @@ pub fn page_of_file(sop: *mut SECTION_OBJECT_POINTERS, offset: u64) -> FilePage 
                 frame,
                 location: e.location(),
                 modified: e.has(flag::MODIFIED),
-                references: e.ref_count,
+                references: e.ref_count(),
             }
         }
         _ => FilePage::Absent,

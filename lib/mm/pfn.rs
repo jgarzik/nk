@@ -87,25 +87,70 @@ pub mod flag {
     pub const PROTOTYPE: u8 = 0x10;
 }
 
+/// Validated prototype-PTE identity stored in a prototype [`Pfn`] entry.
+///
+/// # Invariants
+/// `pte` is the valid kernel address of a live `Subsection` prototype PTE
+/// slot, and `original_pte` encodes the subsection descriptor matching that
+/// slot so `locate_proto(original_pte, pte)` resolves to a live `Subsection`
+/// and `ControlArea` for as long as the frame remains a prototype frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtoBacking {
+    pte: u64,
+    original_pte: u64,
+}
+
+impl ProtoBacking {
+    /// Construct a validated prototype backing descriptor.
+    ///
+    /// # Safety
+    /// `pte` must point to a live prototype PTE inside a `Subsection` that
+    /// outlives this PFN entry, and `original_pte` must encode that subsection.
+    #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "unsafe constructor gates prototype PTE address and descriptor validity"
+    )]
+    pub const unsafe fn new(pte: u64, original_pte: u64) -> Self {
+        Self { pte, original_pte }
+    }
+
+    /// Address of the owning prototype PTE slot.
+    #[inline]
+    pub const fn pte(self) -> u64 {
+        self.pte
+    }
+
+    /// Encoded original prototype PTE value restored when the frame leaves.
+    #[inline]
+    pub const fn original_pte(self) -> u64 {
+        self.original_pte
+    }
+}
+
 /// One frame's entry.
+///
+/// All fields are private so every state transition goes through [`PfnDb`]
+/// methods that preserve list-membership, refcount, and `ProtoBacking`
+/// invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Pfn {
     /// List links, while the frame is on a list.
-    pub flink: u32,
-    pub blink: u32,
+    flink: u32,
+    blink: u32,
     /// The address of the prototype PTE that owns the frame, for a page
     /// of a section; 0 for the kernel's frames.
-    pub pte: u64,
+    pte: u64,
     /// What the prototype PTE holds again once the frame leaves.
-    pub original_pte: u64,
+    original_pte: u64,
     /// The in-page or write block of the I/O in flight, while a flag
     /// says one is.
-    pub io: u64,
-    pub share_count: u32,
-    pub ref_count: u16,
+    io: u64,
+    share_count: u32,
+    ref_count: u16,
     location: u8,
-    pub flags: u8,
+    flags: u8,
 }
 
 impl Pfn {
@@ -138,6 +183,31 @@ impl Pfn {
 
     pub fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
+    }
+
+    #[inline]
+    pub const fn pte(&self) -> u64 {
+        self.pte
+    }
+
+    #[inline]
+    pub const fn original_pte(&self) -> u64 {
+        self.original_pte
+    }
+
+    #[inline]
+    pub const fn io(&self) -> u64 {
+        self.io
+    }
+
+    #[inline]
+    pub const fn share_count(&self) -> u32 {
+        self.share_count
+    }
+
+    #[inline]
+    pub const fn ref_count(&self) -> u16 {
+        self.ref_count
     }
 }
 
@@ -187,7 +257,7 @@ impl<'a> PfnDb<'a> {
         &self.entries[pfn as usize]
     }
 
-    pub fn get_mut(&mut self, pfn: u64) -> &mut Pfn {
+    fn get_mut(&mut self, pfn: u64) -> &mut Pfn {
         &mut self.entries[pfn as usize]
     }
 
@@ -334,15 +404,15 @@ impl<'a> PfnDb<'a> {
         }
     }
 
-    /// A free frame becomes a page of a section, owned by the prototype
-    /// PTE at `pte`, which held `original_pte`. With `reading`, a read
-    /// into it starts: it is in transition, referenced by the I/O. Else
-    /// it is mapped at once: active, with one valid mapping.
-    pub fn allocate(&mut self, pfn: u64, pte: u64, original_pte: u64, reading: bool) {
+    /// A free frame becomes a page of a section, owned by `backing`.
+    /// With `reading`, a read into it starts: it is in transition,
+    /// referenced by the I/O. Else it is mapped at once: active, with
+    /// one valid mapping.
+    pub fn allocate(&mut self, pfn: u64, backing: ProtoBacking, reading: bool) {
         let e = self.get_mut(pfn);
         *e = Pfn {
-            pte,
-            original_pte,
+            pte: backing.pte,
+            original_pte: backing.original_pte,
             ref_count: 1,
             flags: flag::PROTOTYPE,
             ..Pfn::at(Location::Active)
@@ -353,6 +423,68 @@ impl<'a> PfnDb<'a> {
         } else {
             e.share_count = 1;
         }
+    }
+
+    /// Mark an active or transition frame `MODIFIED`.
+    ///
+    /// Callers whose frame may be on `Location::Standby` must use
+    /// [`Self::mark_modified_relist`] so list invariants stay valid.
+    pub fn mark_modified(&mut self, pfn: u64) {
+        let e = self.get_mut(pfn);
+        debug_assert!(
+            e.location() != Location::Standby,
+            "mark_modified called on Standby frame without relist"
+        );
+        e.flags |= flag::MODIFIED;
+    }
+
+    /// Mark `pfn` `MODIFIED` and, if it currently resides on `Location::Standby`,
+    /// relist it onto `Modified` or `ModifiedNoWrite` per `no_write`. Returns
+    /// `true` if the frame was moved onto `Location::Modified`.
+    pub fn mark_modified_relist(&mut self, pfn: u64, no_write: bool) -> bool {
+        let was_standby = self.get(pfn).location() == Location::Standby;
+        self.get_mut(pfn).flags |= flag::MODIFIED;
+        if was_standby {
+            self.relist(pfn, no_write);
+            !no_write
+        } else {
+            false
+        }
+    }
+
+    /// Pin `pfn` for a write-back I/O and mark `WRITE_IN_PROGRESS` (optionally
+    /// clearing `MODIFIED` before the write begins).
+    pub fn begin_write(&mut self, pfn: u64, clear_modified: bool) -> Result<(), Illegal> {
+        self.reference(pfn)?;
+        let e = self.get_mut(pfn);
+        if clear_modified {
+            e.flags &= !flag::MODIFIED;
+        }
+        e.flags |= flag::WRITE_IN_PROGRESS;
+        Ok(())
+    }
+
+    /// Clear `WRITE_IN_PROGRESS` after write-back completes, restoring
+    /// `MODIFIED` if `restore_modified` is true (e.g. write failure).
+    pub fn finish_write(&mut self, pfn: u64, restore_modified: bool) {
+        let e = self.get_mut(pfn);
+        e.flags &= !flag::WRITE_IN_PROGRESS;
+        if restore_modified {
+            e.flags |= flag::MODIFIED;
+        }
+    }
+
+    /// Record the in-flight read block `io` on a `READ_IN_PROGRESS` frame.
+    pub fn set_read_io(&mut self, pfn: u64, io: u64) {
+        let e = self.get_mut(pfn);
+        debug_assert!(e.has(flag::READ_IN_PROGRESS));
+        e.io = io;
+    }
+
+    /// Record `IN_PAGE_ERROR` on a frame whose read failed so [`Self::release`]
+    /// may reclaim it.
+    pub fn mark_in_page_error(&mut self, pfn: u64) {
+        self.get_mut(pfn).flags |= flag::IN_PAGE_ERROR;
     }
 
     /// One more valid mapping of a section's frame. A frame on a list
@@ -601,6 +733,15 @@ impl<'a> PfnDb<'a> {
 mod tests {
     use super::*;
 
+    #[expect(
+        unsafe_code,
+        reason = "host tests use synthetic non-dereferenced addresses"
+    )]
+    fn backing(pte: u64, original_pte: u64) -> ProtoBacking {
+        // SAFETY: host unit tests never dereference `pte` or `original_pte`.
+        unsafe { ProtoBacking::new(pte, original_pte) }
+    }
+
     fn db(entries: &mut [Pfn]) -> PfnDb<'_> {
         entries.fill(Pfn::FREE);
         PfnDb::new(entries)
@@ -620,9 +761,9 @@ mod tests {
     fn a_mapped_page_goes_to_standby_when_its_last_mapping_goes() {
         let mut e = [Pfn::FREE; 8];
         let mut d = db(&mut e);
-        d.allocate(3, 0x1000, 0x400, false);
+        d.allocate(3, backing(0x1000, 0x400), false);
         assert_eq!(d.get(3).location(), Location::Active);
-        assert_eq!((d.get(3).share_count, d.get(3).ref_count), (1, 1));
+        assert_eq!((d.get(3).share_count(), d.get(3).ref_count()), (1, 1));
         assert_eq!(d.share(3), Ok(false));
         assert_eq!(d.unshare(3, false, false), Ok(Unshared::StillMapped));
         assert_eq!(
@@ -642,19 +783,19 @@ mod tests {
     fn an_unmapped_locked_page_enters_transition_until_unlocked() {
         let mut e = [Pfn::FREE; 8];
         let mut d = db(&mut e);
-        d.allocate(2, 0x1000, 0x400, false);
+        d.allocate(2, backing(0x1000, 0x400), false);
         // Simulate an MDL lock while mapped, then view eviction.
         d.reference(2).unwrap();
-        assert_eq!((d.get(2).share_count, d.get(2).ref_count), (1, 2));
+        assert_eq!((d.get(2).share_count(), d.get(2).ref_count()), (1, 2));
         assert_eq!(d.unshare(2, false, false), Ok(Unshared::Transition));
         assert_eq!(d.get(2).location(), Location::Transition);
-        assert_eq!((d.get(2).share_count, d.get(2).ref_count), (0, 1));
+        assert_eq!((d.get(2).share_count(), d.get(2).ref_count()), (0, 1));
         assert_eq!(d.count(Location::Standby), 0);
         d.check().unwrap();
         // Re-mapping while still locked brings it back to Active.
         assert_eq!(d.share(2), Ok(false));
         assert_eq!(d.get(2).location(), Location::Active);
-        assert_eq!((d.get(2).share_count, d.get(2).ref_count), (1, 2));
+        assert_eq!((d.get(2).share_count(), d.get(2).ref_count()), (1, 2));
         // Evicting again returns to Transition; unlocking lists it on Standby.
         assert_eq!(d.unshare(2, false, false), Ok(Unshared::Transition));
         assert_eq!(d.dereference(2, false, false), Ok(Some(Location::Standby)));
@@ -666,10 +807,10 @@ mod tests {
     fn a_dirty_page_goes_to_modified_or_modified_no_write() {
         let mut e = [Pfn::FREE; 8];
         let mut d = db(&mut e);
-        d.allocate(1, 0x1000, 0x400, false);
-        d.allocate(2, 0x1008, 0x400, false);
-        d.get_mut(1).flags |= flag::MODIFIED;
-        d.get_mut(2).flags |= flag::MODIFIED;
+        d.allocate(1, backing(0x1000, 0x400), false);
+        d.allocate(2, backing(0x1008, 0x400), false);
+        d.mark_modified(1);
+        d.mark_modified(2);
         assert_eq!(
             d.unshare(1, false, false),
             Ok(Unshared::Listed(Location::Modified))
@@ -680,9 +821,14 @@ mod tests {
         );
         d.check().unwrap();
         // Written: clean, and standby.
-        d.get_mut(1).flags &= !flag::MODIFIED;
-        d.relist(1, false);
+        d.begin_write(1, true).unwrap();
+        d.finish_write(1, false);
+        assert_eq!(d.dereference(1, false, false), Ok(Some(Location::Standby)));
         assert_eq!(d.get(1).location(), Location::Standby);
+        d.check().unwrap();
+        // Marking a standby page dirty via `mark_modified_relist` moves it to Modified.
+        assert!(d.mark_modified_relist(1, false));
+        assert_eq!(d.get(1).location(), Location::Modified);
         d.check().unwrap();
     }
 
@@ -690,12 +836,15 @@ mod tests {
     fn a_page_under_io_stays_off_the_lists_until_released() {
         let mut e = [Pfn::FREE; 8];
         let mut d = db(&mut e);
-        d.allocate(4, 0x2000, 0x400, true);
+        d.allocate(4, backing(0x2000, 0x400), true);
+        d.set_read_io(4, 0xDEAD_BEEF);
+        assert_eq!(d.get(4).io(), 0xDEAD_BEEF);
         assert_eq!(d.get(4).location(), Location::Transition);
         assert!(d.get(4).has(flag::READ_IN_PROGRESS));
         assert_eq!(d.share(4), Err(Illegal("a frame being read is mapped")));
         d.check().unwrap();
         d.read_done(4);
+        assert_eq!(d.get(4).io(), 0);
         // Read ahead of need: nothing maps it, so standby.
         assert_eq!(d.dereference(4, false, false), Ok(Some(Location::Standby)));
         // Locked while unmapped: off standby, and back when unlocked.
@@ -710,10 +859,10 @@ mod tests {
         let mut e = [Pfn::FREE; 8];
         let mut d = db(&mut e);
         for pfn in 1..=3 {
-            d.allocate(pfn, 0x1000 + pfn * 8, 0x400 + pfn, false);
+            d.allocate(pfn, backing(0x1000 + pfn * 8, 0x400 + pfn), false);
             d.unshare(pfn, false, false).unwrap();
         }
-        d.allocate(5, 0x5000, 0x405, false);
+        d.allocate(5, backing(0x5000, 0x405), false);
         d.unshare(5, false, true).unwrap();
         assert_eq!(order(&d, Location::Standby), [5, 1, 2, 3]);
         assert_eq!(d.reclaim(), Some((5, 0x5000, 0x405)));
@@ -737,7 +886,7 @@ mod tests {
         assert!(d.reference(6).is_err());
         assert!(d.release(6).is_err());
         d.kernel_free(6).unwrap();
-        d.allocate(2, 0x1000, 0x400, false);
+        d.allocate(2, backing(0x1000, 0x400), false);
         assert!(d.kernel_free(2).is_err());
         assert!(d.release(2).is_err(), "a mapped frame is in use");
         d.unshare(2, false, false).unwrap();
@@ -754,11 +903,11 @@ mod tests {
         assert!(!d.is_pinned(3));
         d.pin_kernel(3).unwrap();
         assert!(d.is_pinned(3));
-        assert_eq!(d.get(3).ref_count, 2);
+        assert_eq!(d.get(3).ref_count(), 2);
         // Owner frees while still pinned -> enters Transition, not Free.
         assert_eq!(d.kernel_free(3), Ok(false));
         assert_eq!(d.get(3).location(), Location::Transition);
-        assert_eq!(d.get(3).ref_count, 1);
+        assert_eq!(d.get(3).ref_count(), 1);
         assert!(d.is_pinned(3));
         // Double-free by owner is still caught!
         assert!(d.kernel_free(3).is_err());
@@ -777,7 +926,7 @@ mod tests {
         d.pin_kernel(1).unwrap();
         assert_eq!(d.unpin_kernel(1), Ok(false));
         assert_eq!(d.get(1).location(), Location::Active);
-        assert_eq!(d.get(1).ref_count, 1);
+        assert_eq!(d.get(1).ref_count(), 1);
         assert!(!d.is_pinned(1));
         assert_eq!(d.kernel_free(1), Ok(true));
         assert_eq!(*d.get(1), Pfn::FREE);
@@ -788,9 +937,9 @@ mod tests {
     fn a_failed_read_releases_its_frame() {
         let mut e = [Pfn::FREE; 4];
         let mut d = db(&mut e);
-        d.allocate(1, 0x1000, 0x400, true);
+        d.allocate(1, backing(0x1000, 0x400), true);
         assert!(d.release(1).is_err(), "a read in flight is not released");
-        d.get_mut(1).flags |= flag::IN_PAGE_ERROR;
+        d.mark_in_page_error(1);
         assert_eq!(d.release(1), Ok((0x1000, 0x400)));
         d.check().unwrap();
     }
@@ -799,7 +948,7 @@ mod tests {
     fn check_finds_a_broken_list() {
         let mut e = [Pfn::FREE; 4];
         let mut d = db(&mut e);
-        d.allocate(1, 0x1000, 0x400, false);
+        d.allocate(1, backing(0x1000, 0x400), false);
         d.unshare(1, false, false).unwrap();
         d.get_mut(1).flags |= flag::MODIFIED;
         assert!(d.check().is_err());
@@ -813,16 +962,16 @@ mod tests {
         let mut e = [Pfn::FREE; 6];
         let mut d = db(&mut e);
         assert_eq!(d.first_modified(), None);
-        d.allocate(2, 0x2000, 0x402, false);
-        d.allocate(4, 0x4000, 0x404, false);
-        d.get_mut(2).flags |= flag::MODIFIED;
-        d.get_mut(4).flags |= flag::MODIFIED;
+        d.allocate(2, backing(0x2000, 0x402), false);
+        d.allocate(4, backing(0x4000, 0x404), false);
+        d.mark_modified(2);
+        d.mark_modified(4);
         d.unshare(2, false, false).unwrap();
         d.unshare(4, false, false).unwrap();
         assert_eq!(d.first_modified(), Some((2, 0x2000, 0x402)));
-        d.reference(2).unwrap();
+        d.begin_write(2, true).unwrap();
         assert_eq!(d.first_modified(), Some((4, 0x4000, 0x404)));
-        d.get_mut(2).flags &= !flag::MODIFIED;
+        d.finish_write(2, false);
         assert_eq!(d.dereference(2, false, false), Ok(Some(Location::Standby)));
         d.check().unwrap();
     }
@@ -831,10 +980,10 @@ mod tests {
     fn share_refuses_u32_max_overflow() {
         let mut e = [Pfn::FREE; 4];
         let mut d = db(&mut e);
-        d.allocate(1, 0x1000, 0x400, false);
+        d.allocate(1, backing(0x1000, 0x400), false);
         d.get_mut(1).share_count = u32::MAX;
         assert_eq!(d.share(1), Err(Illegal("a frame's share count overflows")));
-        assert_eq!(d.get(1).share_count, u32::MAX);
+        assert_eq!(d.get(1).share_count(), u32::MAX);
         d.check().unwrap();
     }
 
@@ -843,8 +992,8 @@ mod tests {
         let mut e = [Pfn::FREE; 6];
         let mut d = db(&mut e);
         for pfn in [1u64, 2, 3] {
-            d.allocate(pfn, 0x1000 + pfn * 8, 0x400 + pfn, false);
-            d.get_mut(pfn).flags |= flag::MODIFIED;
+            d.allocate(pfn, backing(0x1000 + pfn * 8, 0x400 + pfn), false);
+            d.mark_modified(pfn);
             d.unshare(pfn, false, false).unwrap();
         }
         assert_eq!(order(&d, Location::Modified), [1, 2, 3]);

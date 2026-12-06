@@ -279,6 +279,87 @@ pub unsafe fn free_frames(pa: u64, count: usize) {
     pfn::give_back(&mut pfn::lock(), pa / PAGE_SIZE as u64, count as u64);
 }
 
+/// Uniquely owned single zeroed physical frame allocated from [`alloc_frames`].
+///
+/// Automatically returns the frame to the PFN database on [`Drop`] unless
+/// transferred via [`Self::into_pa`] when installed into a page table,
+/// prototype PTE, or driver structure.
+#[must_use = "dropping an OwnedFrame immediately frees the physical frame"]
+pub struct OwnedFrame {
+    pa: u64,
+}
+
+impl OwnedFrame {
+    /// Allocate one zeroed physical frame.
+    pub fn alloc() -> Option<Self> {
+        alloc_frames(1).map(|pa| Self { pa })
+    }
+
+    /// Page-aligned physical address of the owned frame.
+    #[inline]
+    pub const fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    /// Page frame number (`pa / PAGE_SIZE`).
+    #[inline]
+    pub const fn pfn(&self) -> u64 {
+        self.pa / PAGE_SIZE as u64
+    }
+
+    /// Disarm the guard and transfer ownership of the physical address.
+    #[inline]
+    pub fn into_pa(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.pa
+    }
+}
+
+impl Drop for OwnedFrame {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this single live frame from `alloc_frames(1)`.
+        unsafe { free_frames(self.pa, 1) };
+    }
+}
+
+/// Uniquely owned contiguous run of zeroed physical frames allocated from
+/// [`alloc_frames`].
+///
+/// Automatically returns the run to the PFN database on [`Drop`] unless
+/// transferred via [`Self::into_pa`].
+#[must_use = "dropping an OwnedFrames immediately frees the physical frames"]
+pub struct OwnedFrames {
+    pa: u64,
+    count: usize,
+}
+
+impl OwnedFrames {
+    /// Allocate `count` contiguous zeroed physical frames.
+    pub fn alloc(count: usize) -> Option<Self> {
+        alloc_frames(count).map(|pa| Self { pa, count })
+    }
+
+    /// Page-aligned physical address of the first frame in the run.
+    #[inline]
+    pub const fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    /// Disarm the guard and transfer ownership of the run's physical address.
+    #[inline]
+    pub fn into_pa(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.pa
+    }
+}
+
+impl Drop for OwnedFrames {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this live frame run from `alloc_frames`.
+        unsafe { free_frames(self.pa, self.count) };
+    }
+}
+
 /// The memory NK uses as RAM, in frames: how many there are, and the
 /// numbers of the lowest and the highest.
 pub fn physical_memory() -> (u64, u64, u64) {

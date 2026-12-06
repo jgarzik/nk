@@ -237,7 +237,7 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
             if a.present(e) {
                 let frame = a.addr(e) / PAGE_SIZE as u64;
                 if a.dirty(e) {
-                    db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                    db.mark_modified(frame);
                     dirty += 1;
                 }
                 if let Err(err) = db.reference(frame) {
@@ -417,7 +417,7 @@ pub unsafe fn lock_if_prototype(frame: u64) {
         }
         e
     };
-    let (ss, _) = section::locate_proto(e.original_pte, e.pte);
+    let (ss, _) = section::locate_proto(e.original_pte(), e.pte());
     // SAFETY: a resident prototype page keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
     ca.locked_pages.update(&mut g, |n| n + 1);
@@ -443,7 +443,7 @@ pub unsafe fn unlock_page(frame: u64) -> bool {
         }
         e
     };
-    let (ss, _) = section::locate_proto(e.original_pte, e.pte);
+    let (ss, _) = section::locate_proto(e.original_pte(), e.pte());
     // SAFETY: a page in memory keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
     ca.locked_pages.update(&mut g, |n| n - 1);
@@ -544,8 +544,7 @@ pub fn set_range_modified(va: usize, len: usize) -> bool {
         if a.present(e) {
             pfn::frames(&mut g)
                 .db
-                .get_mut(a.addr(e) / PAGE_SIZE as u64)
-                .flags |= nk_mm::pfn::flag::MODIFIED;
+                .mark_modified(a.addr(e) / PAGE_SIZE as u64);
             marked = true;
         }
     }
@@ -597,16 +596,13 @@ pub fn set_section_range_modified(
             for proto in &ss.protos[lo..hi] {
                 match Proto::decode(proto.read(&g)) {
                     Proto::Valid(frame) => {
-                        pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                        pfn::frames(&mut g).db.mark_modified(frame);
                         marked = true;
                     }
                     Proto::Transition(frame) => {
                         // Relist Standby -> Modified/ModifiedNoWrite so `PfnDb::check()`
                         // holds and the mapped page writer sees the dirty frame.
-                        let db = &mut pfn::frames(&mut g).db;
-                        db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-                        db.relist(frame, no_write);
-                        if !no_write {
+                        if pfn::frames(&mut g).db.mark_modified_relist(frame, no_write) {
                             kick_writer = true;
                         }
                         marked = true;
@@ -666,7 +662,7 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
                 let pfn = a.addr(e) / PAGE_SIZE as u64;
                 let db = &mut pfn::frames(&mut g).db;
                 if pfn < db.len() {
-                    db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+                    db.mark_modified(pfn);
                     marked = true;
                 }
             }

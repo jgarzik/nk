@@ -172,11 +172,9 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
                 {
                     break;
                 }
-                if db.reference(frame).is_err() {
+                if db.begin_write(frame, true).is_err() {
                     break;
                 }
-                let entry = db.get_mut(frame);
-                entry.flags = (entry.flags & !flag::MODIFIED) | flag::WRITE_IN_PROGRESS;
                 frames[nframes] = frame;
                 nframes += 1;
             }
@@ -259,11 +257,7 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
         let mut g = pfn::lock();
         for &frame in frames {
             let db = &mut pfn::frames(&mut g).db;
-            let e = db.get_mut(frame);
-            e.flags &= !flag::WRITE_IN_PROGRESS;
-            if nt_error(write_status) {
-                e.flags |= flag::MODIFIED;
-            }
+            db.finish_write(frame, nt_error(write_status));
             if let Err(err) = db.dereference(frame, no_write, false) {
                 crate::kd::bugcheck(format_args!("mm: mapped-page writer finished: {}", err.0));
             }

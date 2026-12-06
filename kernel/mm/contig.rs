@@ -126,24 +126,21 @@ pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_vo
         return core::ptr::null_mut();
     }
     let pages = number_of_bytes.div_ceil(PAGE_SIZE);
-    let Some(pa) = super::alloc_frames(pages) else {
+    let Some(frames) = super::OwnedFrames::alloc(pages) else {
         return core::ptr::null_mut();
     };
     let Some(va) = super::map::alloc_va(pages) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { super::free_frames(pa, pages) };
         return core::ptr::null_mut();
     };
-    if super::map::map(va, pa, pages, nk_mm::pt::Prot::DEVICE).is_err() {
+    if super::map::map(va, frames.pa(), pages, nk_mm::pt::Prot::DEVICE).is_err() {
         // SAFETY: freshly reserved VA that failed mapping.
         unsafe {
             super::map::unmap(va, pages);
             super::map::free_va(va, pages);
         }
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { super::free_frames(pa, pages) };
         return core::ptr::null_mut();
     }
+    frames.into_pa();
     va as *mut c_void
 }
 

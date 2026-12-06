@@ -953,12 +953,9 @@ fn load_image(
     let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
-    let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
-    let Some(base) = map::alloc_va(pages) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
-        return Err(LoadError::NoMemory);
-    };
+    let phys_owned = mm::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
+    let base = map::alloc_va(pages).ok_or(LoadError::NoMemory)?;
+    let phys = phys_owned.into_pa();
     let mut image = Image {
         base,
         size,
@@ -1153,7 +1150,7 @@ enum SessionPage {
 /// Per-session mapping record for a [`SessionImage`].
 struct SessionMapping {
     session_id: u32,
-    private_frames: Vec<u64>,
+    _private_frames: Vec<mm::OwnedFrame>,
 }
 
 /// Template and per-session mapping state for one session-space driver image.
@@ -1211,10 +1208,7 @@ pub fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
         let mapping = rec.mapped_sessions.swap_remove(pos);
         mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
         mm::session::flush_session_image_range(rec.base, rec.pages);
-        for pa in mapping.private_frames {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(pa, 1) };
-        }
+        drop(mapping);
     });
 }
 
@@ -1232,10 +1226,7 @@ pub fn on_session_exit(sess_id: u32, pdpt: u64) {
                 let mapping = rec.mapped_sessions.swap_remove(pos);
                 mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
                 mm::session::flush_session_image_range(rec.base, rec.pages);
-                for pa in mapping.private_frames {
-                    // SAFETY: physical frames are unmapped and no longer referenced.
-                    unsafe { mm::free_frames(pa, 1) };
-                }
+                drop(mapping);
             }
         }
     });
@@ -1284,28 +1275,22 @@ fn load_session_inner(
             if rec.mapped_sessions.iter().any(|m| m.session_id == sess_id) {
                 return Ok((img, true));
             }
-            let mut allocated_priv: Vec<u64> = Vec::new();
-            let rollback_priv = |mapped: usize, frames: Vec<u64>| {
-                mm::session::unmap_session_image_range(pdpt, rec.base, mapped);
-                for pa in frames {
-                    // SAFETY: physical frames are unmapped and no longer referenced.
-                    unsafe { mm::free_frames(pa, 1) };
-                }
-            };
+            let mut allocated_priv: Vec<mm::OwnedFrame> = Vec::new();
             for (i, page) in rec.template.iter().enumerate() {
                 let va = rec.base + (i * PAGE_SIZE) as u64;
                 match page {
                     SessionPage::Shared { pa, prot } => {
                         if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
-                            rollback_priv(i, allocated_priv);
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         }
                     }
                     SessionPage::Private { init, prot } => {
-                        let Some(new_pa) = mm::alloc_frames(1) else {
-                            rollback_priv(i, allocated_priv);
+                        let Some(new_frame) = mm::OwnedFrame::alloc() else {
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         };
+                        let new_pa = new_frame.pa();
                         // SAFETY: `new_pa` is a freshly allocated 4 KiB frame.
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -1315,11 +1300,10 @@ fn load_session_inner(
                             );
                         }
                         if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
-                            allocated_priv.push(new_pa);
-                            rollback_priv(i, allocated_priv);
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         }
-                        allocated_priv.push(new_pa);
+                        allocated_priv.push(new_frame);
                     }
                     SessionPage::Empty => {}
                 }
@@ -1327,7 +1311,7 @@ fn load_session_inner(
             mm::session::flush_session_image_range(rec.base, rec.pages);
             rec.mapped_sessions.push(SessionMapping {
                 session_id: sess_id,
-                private_frames: allocated_priv,
+                _private_frames: allocated_priv,
             });
             return Ok((img, false));
         }
@@ -1344,12 +1328,9 @@ fn load_session_inner(
     let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
-    let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
-    let Some(base) = mm::session::alloc_session_image_va(pages) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
-        return Err(LoadError::NoMemory);
-    };
+    let phys_owned = mm::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
+    let phys = phys_owned.pa();
+    let base = mm::session::alloc_session_image_va(pages).ok_or(LoadError::NoMemory)?;
     let entry = base + u64::from(h.entry_rva);
 
     // Build, relocate, and seed `__security_cookie` while the session template
@@ -1363,8 +1344,6 @@ fn load_session_inner(
             .and_then(|()| nk_pe::relocate(mem, &h, base))
         {
             mm::session::free_session_image_va(base, pages);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(phys, pages) };
             return Err(LoadError::Pe(e));
         }
         if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
@@ -1373,8 +1352,6 @@ fn load_session_inner(
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
         mm::session::free_session_image_va(base, pages);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::NoMemory);
     };
     let entered = Module::new(
@@ -1392,14 +1369,12 @@ fn load_session_inner(
     if !entered {
         unmap_view(view, pages);
         mm::session::free_session_image_va(base, pages);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
         return Err(LoadError::TooMany);
     }
 
     let mut held: Vec<u64> = Vec::new();
     let mut pending: Vec<PendingInit> = Vec::new();
-    let mut first_priv_frames: Vec<u64> = Vec::new();
+    let mut first_priv_frames: Vec<mm::OwnedFrame> = Vec::new();
     let built: Result<Vec<SessionPage>, LoadError> = (|| {
         let mut unusable = None;
         let resolver = |module: &[u8], sym: Symbol<'_>| {
@@ -1516,10 +1491,11 @@ fn load_session_inner(
                     use nk_pod::ByteSource;
                     let mut init = alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
                     let _ = img_rw.copy_at(i * PAGE_SIZE, &mut init);
-                    let Some(priv_pa) = mm::alloc_frames(1) else {
+                    let Some(priv_frame) = mm::OwnedFrame::alloc() else {
                         mm::session::unmap_session_image_range(pdpt, base, i);
                         return Err(LoadError::NoMemory);
                     };
+                    let priv_pa = priv_frame.pa();
                     // SAFETY: `priv_pa` is a freshly allocated 4 KiB frame.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -1528,7 +1504,7 @@ fn load_session_inner(
                             PAGE_SIZE,
                         );
                     }
-                    first_priv_frames.push(priv_pa);
+                    first_priv_frames.push(priv_frame);
                     template.push(SessionPage::Private { init, prot });
                     priv_pa
                 } else {
@@ -1552,15 +1528,10 @@ fn load_session_inner(
         Ok(t) => t,
         Err(e) => {
             rollback_pending(pending);
-            for pa in first_priv_frames {
-                // SAFETY: physical frames are unmapped and no longer referenced.
-                unsafe { mm::free_frames(pa, 1) };
-            }
+            drop(first_priv_frames);
             MODULES.lock().remove(base);
             unmap_view(view, pages);
             mm::session::free_session_image_va(base, pages);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(phys, pages) };
             for &lib in &held {
                 drop_importer(lib);
             }
@@ -1569,15 +1540,10 @@ fn load_session_inner(
     };
     if let Err(err) = commit_pending(pending) {
         mm::session::unmap_session_image_range(pdpt, base, pages);
-        for pa in first_priv_frames {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(pa, 1) };
-        }
+        drop(first_priv_frames);
         MODULES.lock().remove(base);
         unmap_view(view, pages);
         mm::session::free_session_image_va(base, pages);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
         for &lib in &held {
             drop_importer(lib);
         }
@@ -1586,6 +1552,7 @@ fn load_session_inner(
 
     mm::session::flush_session_image_range(base, pages);
     arch::sync_icache(mm::phys_to_virt(phys), pages * PAGE_SIZE);
+    phys_owned.into_pa();
     SESSION_IMAGES.lock().push(SessionImage {
         name: String::from(name),
         base,
@@ -1595,7 +1562,7 @@ fn load_session_inner(
         template,
         mapped_sessions: alloc::vec![SessionMapping {
             session_id: sess_id,
-            private_frames: first_priv_frames,
+            _private_frames: first_priv_frames,
         }],
         _libraries: held,
     });

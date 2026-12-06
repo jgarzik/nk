@@ -480,11 +480,10 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                if pfn::frames(&mut g).db.reference(head_pfn).is_err() {
+                if pfn::frames(&mut g).db.begin_write(head_pfn, false).is_err() {
                     pfn::frames(&mut g).db.rotate_modified_no_write(head_pfn);
                     continue;
                 }
-                pfn::frames(&mut g).db.get_mut(head_pfn).flags |= flag::WRITE_IN_PROGRESS;
                 ca.flushes.update(&mut g, |f| f + 1);
                 ss.views.update(&mut g, |v| v + 1);
                 cands[ncands] = PfSwapCand {
@@ -541,12 +540,12 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 let proto = &ss.protos[c.pg_idx];
                 let e_now = {
                     let db = &mut pfn::frames(&mut g).db;
-                    db.get_mut(c.pfn).flags &= !flag::WRITE_IN_PROGRESS;
+                    db.finish_write(c.pfn, false);
                     *db.get(c.pfn)
                 };
                 let can_evict = c.slot.is_some()
-                    && e_now.share_count == 0
-                    && e_now.ref_count == 1
+                    && e_now.share_count() == 0
+                    && e_now.ref_count() == 1
                     && matches!(
                         Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn

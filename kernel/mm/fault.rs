@@ -246,7 +246,7 @@ fn resolve_inner(
             Proto::Transition(frame) => {
                 let e = *pfn::frames(&mut g).db.get(frame);
                 if e.has(flag::READ_IN_PROGRESS) {
-                    let reading = e.io as *mut InPage;
+                    let reading = e.io() as *mut InPage;
                     // SAFETY: the reader's reference keeps the block
                     // while the frame says it is being read.
                     unsafe { (*reading).refs.fetch_add(1, Ordering::AcqRel) };
@@ -383,12 +383,12 @@ fn zero_fill(
     unsafe { core::ptr::write_bytes(phys_to_virt(frame * PAGE_SIZE as u64), 0, PAGE_SIZE) };
     let proto = &ss.protos[index];
     let original = proto.read(g);
-    pfn::frames(g).db.allocate(
-        frame,
-        core::ptr::from_ref(proto).addr() as u64,
-        original,
-        false,
-    );
+    // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
+    // descriptor encodes `ss` and stays live while this frame is resident.
+    let backing = unsafe {
+        nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+    };
+    pfn::frames(g).db.allocate(frame, backing, false);
     proto.set(g, Proto::Valid(frame).encode());
     view.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
@@ -433,14 +433,14 @@ fn hard_fault(
             break;
         };
         {
+            // SAFETY: `proto` is a live prototype PTE inside `ss`, whose
+            // `original` descriptor encodes `ss` and stays live while resident.
+            let backing = unsafe {
+                nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+            };
             let db = &mut pfn::frames(&mut g).db;
-            db.allocate(
-                frame,
-                core::ptr::from_ref(proto).addr() as u64,
-                original,
-                true,
-            );
-            db.get_mut(frame).io = block.addr() as u64;
+            db.allocate(frame, backing, true);
+            db.set_read_io(frame, block.addr() as u64);
         }
         proto.set(&mut g, Proto::Transition(frame).encode());
         // SAFETY: the block is this read's alone until the lock drops.
@@ -513,7 +513,7 @@ fn hard_fault(
         if nt_error(status) {
             let original = {
                 let db = &mut pfn::frames(&mut g).db;
-                db.get_mut(frame).flags |= flag::IN_PAGE_ERROR;
+                db.mark_in_page_error(frame);
                 match db.release(frame) {
                     Ok((_, original)) => original,
                     Err(e) => crate::kd::bugcheck(format_args!("mm: a failed read: {}", e.0)),

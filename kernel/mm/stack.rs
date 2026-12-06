@@ -9,7 +9,7 @@
 //! The top of a stack is a multiple of twice its size; see
 //! `nk_bootinfo::KERNEL_STACK_SIZE` for why.
 
-use super::{PAGE_SIZE, alloc_frames, free_frames, map};
+use super::{OwnedFrame, PAGE_SIZE, free_frames, map};
 use nk_bootinfo::KERNEL_STACK_SIZE;
 use nk_mm::pt::Prot;
 
@@ -41,11 +41,10 @@ pub fn alloc_sized(bytes: usize) -> Option<Stack> {
     };
     for page in 0..stack_pages {
         let va = stack.base + (page * PAGE_SIZE) as u64;
-        let mapped = alloc_frames(1).is_some_and(|frame| {
-            let ok = map::map(va, frame, 1, Prot::RW).is_ok();
-            if !ok {
-                // SAFETY: `frame` was just allocated and never mapped.
-                unsafe { free_frames(frame, 1) };
+        let mapped = OwnedFrame::alloc().is_some_and(|frame| {
+            let ok = map::map(va, frame.pa(), 1, Prot::RW).is_ok();
+            if ok {
+                frame.into_pa();
             }
             ok
         });
