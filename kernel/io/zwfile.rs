@@ -206,20 +206,19 @@ pub fn open_file(
 fn prepare_io_event(
     rq: &Requestor<'_>,
     event: Handle,
-) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
-    const EVENT_MODIFY_STATE: u32 = 0x0002;
+) -> Result<Option<crate::ob::object::ObRef<nk_ntabi::ke::KEVENT>>, NTSTATUS> {
     if event.is_null() {
         return Ok(None);
     }
     // Strip bit 0 (suppress-IOCP flag) when resolving the event handle.
-    let (ev, _) = crate::ob::handle::reference_for(
-        event.as_u64() & !1,
-        Some(&raw const crate::ob::object::EVENT_TYPE),
-        EVENT_MODIFY_STATE,
-        rq,
-    )?;
+    let ev =
+        crate::ob::handle::lookup::<nk_ntabi::ke::KEVENT, crate::ob::object::EventModifyState>(
+            Handle::from_u64(event.as_u64() & !1),
+            rq,
+        )?
+        .into_inner();
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
-    unsafe { crate::ke::wait::KeResetEvent(ev.body().cast()) };
+    unsafe { crate::ke::wait::KeResetEvent(ev.as_ptr()) };
     Ok(Some(ev))
 }
 
@@ -351,7 +350,7 @@ fn nt_transfer_file(
         io_status_block.write_iosb(iosb)?;
         if let Some(ev) = ev_ref.as_ref() {
             // SAFETY: `ev` holds a live reference to `KEVENT`.
-            unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+            unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
         }
         Ok(r.status)
     })
@@ -1061,7 +1060,7 @@ fn nt_control_file(
                 io_status_block.write_iosb(iosb)?;
                 if let Some(ev) = ev_ref.as_ref() {
                     // SAFETY: `ev` holds a live reference to `KEVENT`.
-                    unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+                    unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
                 }
                 Ok(log_ioctl_miss(r.status))
             }
@@ -1501,7 +1500,7 @@ fn nt_query_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
     Ok(r.status)
 }
@@ -1624,7 +1623,7 @@ fn nt_notify_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
     Ok(r.status)
 }
@@ -1818,21 +1817,15 @@ pub fn cancel_synchronous_io_file(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    const THREAD_TERMINATE: u32 = 0x0001;
-    let (thread_ref, _) = crate::ob::handle::reference_for(
-        thread_handle.as_u64(),
-        Some(&raw const crate::ob::object::THREAD_TYPE),
-        THREAD_TERMINATE,
-        rq,
-    )?;
+    let thread_ref = crate::ob::handle::lookup::<
+        crate::ke::thread::Thread,
+        crate::ke::thread::ThreadTerminate,
+    >(thread_handle, rq)?
+    .into_inner();
     let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `thread_ref` keeps the target `Thread` alive across cancellation.
-    let cancelled = unsafe {
-        super::irp::cancel_synchronous_irps(
-            thread_ref.body().cast::<crate::ke::thread::Thread>(),
-            iosb_filter,
-        )
-    };
+    let cancelled =
+        unsafe { super::irp::cancel_synchronous_irps(thread_ref.as_ptr(), iosb_filter) };
     let status = if cancelled > 0 {
         STATUS_SUCCESS
     } else {
@@ -1964,7 +1957,7 @@ pub fn lock_file(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
     }
     Ok(r.status)
 }

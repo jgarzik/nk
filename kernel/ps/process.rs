@@ -2267,7 +2267,7 @@ mod embedded_tests {
         // `NtCurrentProcess()` names it, and only as a process.
         let current = -1i64 as u64;
         match handle::reference(current, Some(&raw const object::PROCESS_TYPE)) {
-            Ok(body) if body.body() == proc_raw => {}
+            Ok(body) if body.addr() == proc_raw.addr() => {}
             Ok(_) => return Err("NtCurrentProcess names another object"),
             Err(_) => return Err("NtCurrentProcess names nothing"),
         }
@@ -2286,8 +2286,13 @@ mod embedded_tests {
                 .ok_or("F4: no memory for event 1")?;
             let ev2 = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
                 .ok_or("F4: no memory for event 2")?;
-            // SAFETY: newly created events held by `ObRef::adopt`.
-            let (ev1, ev2) = unsafe { (object::ObRef::adopt(ev1), object::ObRef::adopt(ev2)) };
+            // SAFETY: newly created events held by typed `ObRef<KEVENT>`.
+            let (ev1, ev2) = unsafe {
+                (
+                    object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev1.cast()),
+                    object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev2.cast()),
+                )
+            };
             // SAFETY: `system()` is live.
             let p1 = unsafe { create_minimal(b"test1.exe", process, false) }
                 .map_err(|_| "F4: could not create process 1")?;
@@ -2296,7 +2301,7 @@ mod embedded_tests {
             let h_inh = unsafe {
                 handle::open_in_reason(
                     p1.as_ptr(),
-                    ev1.body(),
+                    ev1.as_ptr().cast(),
                     0x3,
                     Attributes {
                         inherit: true,
@@ -2311,7 +2316,7 @@ mod embedded_tests {
             let h_priv = unsafe {
                 handle::open_in_reason(
                     p1.as_ptr(),
-                    ev2.body(),
+                    ev2.as_ptr().cast(),
                     0x3,
                     Attributes::default(),
                     false,
@@ -2332,7 +2337,7 @@ mod embedded_tests {
                 )
             }
             .map_err(|_| "F4: handle in P1 did not resolve in P1")?;
-            if found_p1.body() != ev1.body() {
+            if !found_p1.ptr_eq(&ev1) {
                 return Err("F4: handle in P1 resolved to wrong object");
             }
             drop(found_p1);
@@ -2351,7 +2356,7 @@ mod embedded_tests {
                 )
             }
             .map_err(|_| "F4: P2 did not inherit OBJ_INHERIT handle")?;
-            if found_p2.body() != ev1.body() {
+            if !found_p2.ptr_eq(&ev1) {
                 return Err("F4: P2 inherited handle points to wrong object");
             }
             drop(found_p2);
@@ -2371,7 +2376,7 @@ mod embedded_tests {
                 )
             }
             .map_err(|_| "F4: NtCurrentProcess failed in P2")?;
-            if cur_p2.body() != p2.as_ptr().cast() {
+            if !cur_p2.ptr_eq(&p2) {
                 return Err("F4: NtCurrentProcess in P2 did not return P2");
             }
             drop(cur_p2);

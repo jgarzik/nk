@@ -3317,19 +3317,17 @@ nk_harden_ss_end:
                     &crate::svc::capture::Requestor::user(),
                 )
                 .map_err(|_| "ref uport failed")?;
-                // SAFETY: `uport_ob` is live.
-                let no_access_port = unsafe {
-                    handle::open_with(
-                        uport_ob.body(),
+                let no_access_port = uport_ob
+                    .open_handle_with_reason(
                         0,
                         nk_ob::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
                         false,
+                        1,
                     )
-                }
-                .map_err(|_| "open zero-access port handle failed")?;
+                    .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
                     crate::svc::nt::NtAlpcDisconnectPort(
                         nk_ntabi::ob::Handle::from_u64(no_access_port),
@@ -3365,19 +3363,17 @@ nk_harden_ss_end:
                 let _ = handle::close(iocp_k.as_u64());
                 let iocp_ob = iocp_ob.map_err(|_| "ref iocp failed")?;
                 // Open user handle with only `IO_COMPLETION_QUERY_STATE` (0x1), no `MODIFY_STATE` (0x2).
-                // SAFETY: `iocp_ob` is live.
-                let ro_iocp = unsafe {
-                    handle::open_with(
-                        iocp_ob.body(),
+                let ro_iocp = iocp_ob
+                    .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
                         nk_ob::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
                         false,
+                        1,
                     )
-                }
-                .map_err(|_| "open query-only iocp handle failed")?;
+                    .map_err(|_| "open query-only iocp handle failed")?;
                 // SAFETY: mapped user memory within `ubuf`.
                 let assoc_ptr =
                     unsafe { ubuf.add(128).cast::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() };
@@ -6468,13 +6464,15 @@ nk_harden_ss_end:
             return Err("ZwCreateSection(SEC_RESERVE) failed");
         }
         let sec_obj = handle::reference(sec_h.as_u64(), Some(&raw const object::SECTION_TYPE))
-            .map_err(|_| "reference SEC_RESERVE section failed")?;
+            .map_err(|_| "reference SEC_RESERVE section failed")?
+            .downcast::<mm::section::Section>()
+            .map_err(|_| "SEC_RESERVE section wrong type")?;
         let mut view_base: *mut c_void = core::ptr::null_mut();
         let mut view_sz: usize = 0;
         // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
         let st = unsafe {
             mm::session::MmMapViewInSystemSpace(
-                sec_obj.body().cast(),
+                sec_obj.as_ptr().cast(),
                 &raw mut view_base,
                 &raw mut view_sz,
             )
@@ -6486,10 +6484,10 @@ nk_harden_ss_end:
         // Commit page 0 via `section_share_frame` then release our temporary share,
         // leaving page 0 committed in the section's backing table.
         // SAFETY: `sec_obj` pins the section object.
-        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body().cast(), 0) }
+        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.as_ptr(), 0) }
             .map_err(|_| "section_share_frame(0) failed")?;
         // SAFETY: `sec_obj` pins the section object.
-        unsafe { mm::view::section_unshare_frame(sec_obj.body().cast(), 0, committed_pa) };
+        unsafe { mm::view::section_unshare_frame(sec_obj.as_ptr(), 0, committed_pa) };
 
         let va0 = view_base.addr() as u64;
         let f1 = mm::session::fault_system_view(va0, false);
@@ -6587,11 +6585,13 @@ nk_harden_ss_end:
             return Err("ZwCreateSection(130 pages) failed");
         }
         let big_obj = handle::reference(big_h.as_u64(), Some(&raw const object::SECTION_TYPE))
-            .map_err(|_| "reference 130-page section failed")?;
+            .map_err(|_| "reference 130-page section failed")?
+            .downcast::<mm::section::Section>()
+            .map_err(|_| "130-page section wrong type")?;
         let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
         for i in 0..ROLLBACK_PAGES {
             // SAFETY: `big_obj` pins the section object.
-            let pa = unsafe { mm::view::section_share_frame(big_obj.body().cast(), i as u64) }
+            let pa = unsafe { mm::view::section_share_frame(big_obj.as_ptr(), i as u64) }
                 .map_err(|_| "section_share_frame(rollback) failed")?;
             mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
                 .map_err(|_| "map::map(rollback) failed")?;
@@ -6602,7 +6602,7 @@ nk_harden_ss_end:
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
-                big_obj.body().cast(),
+                big_obj.as_ptr(),
             );
         }
         drop(big_obj);

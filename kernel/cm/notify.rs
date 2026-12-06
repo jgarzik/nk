@@ -267,7 +267,7 @@ pub(crate) fn notify_change_key(
         let sync = SyncNotify::new();
         let watch = Watch {
             key: held.key().index(),
-            owner: held.body().addr(),
+            owner: held.owner_id(),
             filter,
             subtree: watch_tree != 0,
             what: Telling {
@@ -322,7 +322,7 @@ pub(crate) fn notify_change_key(
         .map_or(0, |p| p.expose_provenance());
     let watch = Watch {
         key: held.key().index(),
-        owner: held.body().addr(),
+        owner: held.owner_id(),
         filter,
         subtree: watch_tree != 0,
         what: Telling {

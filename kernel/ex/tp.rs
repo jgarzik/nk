@@ -261,13 +261,12 @@ pub(crate) fn associate_wait_completion_packet(
     )?
     .into_inner();
     let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, 0x0010_0000, rq)?;
-    // SAFETY: `target_ref` is a live object.
-    let target_ty = unsafe { object::type_of(target_ref.body()) };
+    let target_ty = target_ref.object_type();
     if !is_dispatcher_object(target_ty) {
         return Err(STATUS_OBJECT_TYPE_MISMATCH);
     }
 
-    let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
+    let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
     // `ObRef` or posting to IOCP) so `wait_block` is never mutated concurrently
@@ -359,24 +358,17 @@ pub(crate) fn cancel_wait_completion_packet(
     // associate can write `wait_block`, and drop all `ObRef`s AFTER `op_lock`.
     let (res, target_ref, dropped_iocp, dropped_target) = {
         let _op = wcp_ref.op_lock.lock();
-        let (target_body, snap_gen): (Option<*mut u8>, u64) = {
+        let (target_ref, snap_gen): (Option<ObRef>, u64) = {
             let guard = wcp_ref.state.lock();
             if !guard.associated {
                 return Err(STATUS_CANCELLED_WCP);
             }
-            let target = guard.target.as_ref().map(|t| {
-                // SAFETY: `t` is live while `guard` holds it; take a local ref.
-                unsafe { object::reference(t.body()) };
-                t.body()
-            });
-            (target, guard.generation)
+            (guard.target.clone(), guard.generation)
         };
-        let Some(target_ptr) = target_body else {
+        let Some(target_ref) = target_ref else {
             return Ok(STATUS_PENDING);
         };
-        // SAFETY: reference taken above.
-        let target_ref = unsafe { ObRef::adopt(target_ptr) };
-        let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
+        let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
         // SAFETY: `target_hdr` and `wcp_ref` are live; `op_lock` prevents concurrent associate.
         let unlinked = unsafe {
             let _lock = ObjectLock::take(target_hdr);

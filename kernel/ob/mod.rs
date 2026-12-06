@@ -131,6 +131,12 @@ pub fn leaf(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
+/// Safe wrapper around [`resolve_parent_dir`] accepting an optional [`ObRef`].
+pub fn resolve_parent_dir_ref(start: Option<&ObRef>, path: &[u16]) -> Option<ObRef> {
+    // SAFETY: `start` (when `Some`) owns a live OB reference.
+    unsafe { resolve_parent_dir(start.map(ObRef::body), path) }
+}
+
 /// Look up the parent object directory for a new object named `path` relative
 /// to `start`, for inheriting security descriptor ACEs at creation time.
 ///
@@ -948,7 +954,7 @@ pub unsafe fn open_by_name_with_state(
                 0,
                 &crate::svc::capture::Requestor::from_mode(prev_mode),
             )
-            .map(|(r, _)| (object::type_of(r.body()), r))
+            .map(|(r, _)| (r.object_type(), r))
         }?;
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
             lookup_with_access(
@@ -972,8 +978,7 @@ pub unsafe fn open_by_name_with_state(
         }
     };
 
-    // SAFETY: `found` holds a reference.
-    let found_ty = unsafe { object::type_of(found.body()) };
+    let found_ty = found.object_type();
     let parse = found_ty.parse_procedure();
     if parse.is_some() {
         let complete_buf = path.to_vec();
@@ -1088,12 +1093,10 @@ pub unsafe fn open_by_name_with_state(
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
-        if let Some(expected) = expected_type {
-            // SAFETY: `parsed` holds a reference.
-            let parsed_ty = unsafe { object::type_of(parsed.body()) };
-            if !core::ptr::eq(parsed_ty, expected) {
-                return Err(STATUS_OBJECT_TYPE_MISMATCH);
-            }
+        if let Some(expected) = expected_type
+            && !parsed.is(expected)
+        {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
         }
         let eff_desired = if parsed_remaining != 0 {
             parsed_remaining
@@ -1165,7 +1168,6 @@ fn check_namespace_create(
     if !mode.is_user() {
         return Ok(());
     }
-    let raw_mode = mode.as_i8();
     if permanent
         && !crate::se::access::single_privilege_check(
             nk_ntabi::se::LUID {
@@ -1213,8 +1215,7 @@ fn check_namespace_create(
         (visited_refs, parent_ref, exists)
     };
     for dir_ref in &visited_refs {
-        // SAFETY: `dir_ref` keeps directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, raw_mode, false) }?;
+        dir_ref.check_access(DIRECTORY_TRAVERSE, mode, false)?;
     }
     if !(open_if && already_exists) {
         let create_right = if is_directory {
@@ -1222,8 +1223,7 @@ fn check_namespace_create(
         } else {
             DIRECTORY_CREATE_OBJECT
         };
-        // SAFETY: `parent_ref` keeps parent directory alive outside `NAMESPACE`.
-        unsafe { check_access(parent_ref.body(), create_right, raw_mode, false) }?;
+        parent_ref.check_access(create_right, mode, false)?;
     }
     Ok(())
 }
@@ -1964,27 +1964,18 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
             // object always reports `ObOpenHandle (1)` even if it currently has
             // zero open handles (e.g. a permanent or kernel-referenced object).
-            // SAFETY: `found` holds a reference while inspecting `HandleCount`.
-            let existing = !parsed
-                || unsafe {
-                    object::handle_count(found.body()).load(core::sync::atomic::Ordering::Acquire)
-                        > 0
-                }
-                || parse_st == STATUS_OBJECT_NAME_EXISTS;
+            let existing =
+                !parsed || found.handle_count() > 0 || parse_st == STATUS_OBJECT_NAME_EXISTS;
             let open_reason = u32::from(existing);
-            // SAFETY: `found` holds a reference while opening the handle.
-            match unsafe {
-                handle::open_with_reason(
-                    found.body(),
-                    granted,
-                    nk_ob::handles::Attributes {
-                        inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
-                        protect_from_close: false,
-                    },
-                    kernel_handle,
-                    open_reason,
-                )
-            } {
+            match found.open_handle_with_reason(
+                granted,
+                nk_ob::handles::Attributes {
+                    inherit: (oa_attrs & 0x2/* OBJ_INHERIT */) != 0,
+                    protect_from_close: false,
+                },
+                kernel_handle,
+                open_reason,
+            ) {
                 Ok(h) => Ok((h, parse_st)),
                 Err(st) => Err(st),
             }

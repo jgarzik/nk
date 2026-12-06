@@ -3039,12 +3039,10 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 Some(&raw const crate::ob::object::EVENT_TYPE),
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
-                disc_signaled_before =
-                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+                disc_signaled_before = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
                 let _ = handle::close(connect_h);
                 // SAFETY: `ev_obj` is still held live.
-                disc_signaled_after =
-                    unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.body().cast()) };
+                disc_signaled_after = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
             } else {
                 let _ = handle::close(connect_h);
             }
@@ -3483,18 +3481,15 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         Some(&raw const crate::ob::object::TOKEN_TYPE),
     )
     .map_err(|_| "failed to reference LowBox token")?;
-    // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
-    if let Ok(h_ro) = unsafe {
-        handle::open_with(
-            low_ref.body(),
-            0x0008,
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            false,
-        )
-    } {
+    if let Ok(h_ro) = low_ref.open_handle_with_reason(
+        0x0008,
+        nk_ob::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        false,
+        1,
+    ) {
         let st_denied = with_user_previous_mode(|| {
             // SAFETY: access check runs before probing pointer.
             unsafe {

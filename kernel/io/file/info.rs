@@ -182,7 +182,7 @@ pub unsafe fn set_information_as(
             if !same_device {
                 return Err(IoError::Refused(STATUS_NOT_SAME_DEVICE));
             }
-            param2 = ob.body().addr() as u64;
+            param2 = ob.addr() as u64;
             target_guard = Some(ob);
         }
         captured_rename = Some(cap);

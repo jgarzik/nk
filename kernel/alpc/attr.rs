@@ -122,8 +122,7 @@ pub(super) fn capture_send_attrs<'s>(
     let capture_one_handle =
         |raw_handle: u64, hflags: u32, desired: u32| -> Result<HandleTransfer, NTSTATUS> {
             let (obj, info) = handle::reference_for(raw_handle, None, 0, rq)?;
-            // SAFETY: `obj` is a live referenced object.
-            let ty = unsafe { object::type_of(obj.body()) };
+            let ty = obj.object_type();
             let same_access = (hflags & ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS) != 0;
             let effective_access = if same_access || desired == 0 {
                 info.granted

@@ -681,8 +681,8 @@ impl Held {
         self.key
     }
 
-    fn body(&self) -> *mut u8 {
-        self.body.as_ptr().cast()
+    fn owner_id(&self) -> usize {
+        self.body.addr()
     }
 
     fn handle_tags(&self) -> u32 {
@@ -1771,12 +1771,11 @@ fn create_key_core(
         inherit: oa_attrs & 0x2 != 0,
         protect_from_close: false,
     };
-    if new && let Some(ref sd) = sd_for_handle {
-        // SAFETY: `body` is the newly created handle's `KEY_TYPE` wrapper;
-        // `HIVE` already holds `sd` for all concurrent/future opens.
-        if !unsafe { crate::ob::security::set(body.body(), sd) } {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
+    if new
+        && let Some(ref sd) = sd_for_handle
+        && !body.set_security(sd)
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let pending = handle::PendingHandle::reserve_untyped(&body, granted, attrs, kernel_handle)?;
     Ok((pending, if new { CREATED } else { OPENED }))

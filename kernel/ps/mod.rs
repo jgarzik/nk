@@ -344,22 +344,16 @@ pub unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTA
 /// Access check for opening a process or thread handle, honoring
 /// `SeDebugPrivilege` as Windows `PsOpenProcess` / `PsOpenThread` /
 /// `AlpcpOpenSenderProcess` do.
-///
-/// # Safety
-/// `body` must be a live `EPROCESS` or `ETHREAD`.
-pub unsafe fn check_process_or_thread_access(
-    body: *mut u8,
+pub fn check_process_or_thread_access<T>(
+    obj: &object::ObRef<T>,
     desired_access: u32,
     rq: &capture::Requestor<'_>,
 ) -> Result<u32, NTSTATUS> {
-    // SAFETY: per the contract.
-    match unsafe { crate::ob::check_access(body, desired_access, rq.mode().as_i8(), false) } {
+    match obj.check_access(desired_access, rq.mode(), false) {
         Ok(g) => Ok(g),
         Err(STATUS_ACCESS_DENIED) => {
             if crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
-                // SAFETY: per the contract.
-                let ty = unsafe { object::type_of(body) };
-                Ok(ty.resolve_access(desired_access))
+                Ok(obj.object_type().resolve_access(desired_access))
             } else {
                 Err(STATUS_ACCESS_DENIED)
             }
@@ -407,9 +401,7 @@ pub fn open_process(
     } else {
         cid::lookup_process(pid)?
     };
-    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
-    let granted =
-        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
+    let granted = check_process_or_thread_access(&target, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
     let pending = handle::PendingHandle::reserve_typed(
         &target,
@@ -455,9 +447,7 @@ pub fn open_thread(
             return Err(STATUS_INVALID_CID);
         }
     }
-    // SAFETY: `target` holds a live reference to the target `ETHREAD`.
-    let granted =
-        unsafe { check_process_or_thread_access(target.as_ptr().cast(), desired_access, rq) }?;
+    let granted = check_process_or_thread_access(&target, desired_access, rq)?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
     let pending = handle::PendingHandle::reserve_typed(
         &target,

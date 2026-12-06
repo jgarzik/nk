@@ -155,8 +155,8 @@ fn discover_volumes() -> Vec<String> {
         if let Ok((obj, rest)) = ob::lookup(None, &w)
             && rest.is_empty()
         {
-            // SAFETY: `obj` keeps the resolved volume `DEVICE_OBJECT` alive.
-            let canonical = unsafe { ob::query_name(obj.body()) }
+            let canonical = obj
+                .query_name()
                 .map(|u| String::from_utf16_lossy(&u))
                 .unwrap_or(link);
             push_unique(canonical);
@@ -167,7 +167,8 @@ fn discover_volumes() -> Vec<String> {
     //    (covers volmgr volumes and WinPE RAMDisk volumes regardless of index).
     if let Ok((dev_dir, rest)) = ob::lookup(None, &wide("\\Device"))
         && rest.is_empty()
-        && let Ok(entries) = ob::list_directory(dev_dir.body())
+        && let Ok(dev_dir) = dev_dir.downcast::<ob::object::DirectoryBody>()
+        && let Ok(entries) = dev_dir.list_entries()
     {
         for entry in entries {
             let name = String::from_utf16_lossy(&entry.name);

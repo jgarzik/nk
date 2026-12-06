@@ -344,7 +344,7 @@ fn mount() -> Result<(), &'static str> {
         // compared.
         crate::ob::lookup(None, &wide)
             .ok()
-            .map(|(body, rest)| (body.body(), rest.is_empty()))
+            .map(|(body, rest)| (body.addr(), rest.is_empty()))
     };
     let name = if style()? == PARTITION_STYLE_GPT {
         VOLUME_NAME_GPT

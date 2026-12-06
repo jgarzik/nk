@@ -26,11 +26,7 @@ fn device_checks() -> Result<(), &'static str> {
     // device.
     let (kind, characteristics, flags) = unsafe {
         let device = body.cast::<nk_ntabi::io::DEVICE_OBJECT>();
-        let fields = core::ptr::eq(
-            ob::object::type_of(body.body()),
-            &raw const ob::object::DEVICE_TYPE,
-        )
-        .then(|| {
+        let fields = body.is(&ob::object::DEVICE_TYPE).then(|| {
             (
                 (*device).DeviceType,
                 (*device).Characteristics,

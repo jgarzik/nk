@@ -960,9 +960,12 @@ mod embedded_tests {
         }
         let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&raw const object::JOB_TYPE));
         let _ = crate::ob::handle::close(job_h.as_u64());
-        let job_ob = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
+        let job_ob = jref
+            .map_err(|_| "PsGetJobSilo test failed to ref job")?
+            .downcast::<crate::ps::job::Job>()
+            .map_err(|_| "PsGetJobSilo test job ref wrong type")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
-        if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS
+        if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_SUCCESS
             || !silo.is_null()
         {
             return Err("PsGetJobSilo did not return host silo (null) for a live job");

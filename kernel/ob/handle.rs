@@ -418,6 +418,11 @@ mod selftest_api {
         unsafe { open_with(body, access, Attributes::default(), true) }
     }
 
+    /// Safe selftest wrapper around [`open`] taking a live [`ObRef`].
+    pub fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
+        obj.open_handle_with_reason(access, Attributes::default(), true, 1)
+    }
+
     /// The object a handle names, with a new reference for the caller, if
     /// it is of type `ty` (or of any type, given none). For kernel mode:
     /// the handle's access is not looked at.

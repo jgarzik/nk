@@ -355,7 +355,7 @@ enum ImageSource {
     Memory(Vec<u8>),
     File {
         /// Owns one `FILE_OBJECT` reference for on-demand paging reads.
-        file: object::ObRef,
+        file: object::ObRef<FILE_OBJECT>,
         file_size: u64,
     },
 }
@@ -473,7 +473,7 @@ impl ImageSource {
                 }
                 let avail = ((*file_size - file_off) as usize).min(dst.len());
                 // SAFETY: `file` holds a live `FILE_OBJECT` reference.
-                unsafe { paging_read_file_range(file.body().cast(), file_off, &mut dst[..avail]) }
+                unsafe { paging_read_file_range(file.as_ptr(), file_off, &mut dst[..avail]) }
             }
         }
     }
@@ -1190,7 +1190,7 @@ unsafe fn create_file_section_from_object(
         // back subsequent page faults directly from `file_obj`.
         let (hdr_buf, file_size) = unsafe { read_image_headers_object(file_obj) }?;
         // SAFETY: `file_obj` is a live `FILE_OBJECT`.
-        let file_ref = unsafe { object::ObRef::new(file_obj.cast()) };
+        let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file_obj) };
         let parsed = parse_image_backing_from_source(
             &fname,
             &hdr_buf,

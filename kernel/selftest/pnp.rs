@@ -1194,7 +1194,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
         };
         let linked = || {
             crate::ob::lookup(None, &wide_link)
-                .is_ok_and(|(body, rest)| body.body() == pdo.cast() && rest.is_empty())
+                .is_ok_and(|(body, rest)| body.addr() == pdo.addr() && rest.is_empty())
         };
         let checks = (|| {
             // Disabling answers success whatever came of it, as Windows'

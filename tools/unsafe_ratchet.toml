@@ -101,36 +101,36 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1115
-unsafe_stmts = 13835
+interior_unsafe_fn = 1113
+unsafe_stmts = 13806
 safe_fn_raw_ptr = 309
 unsafe_impl_send_sync = 83
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 827
+per_the_contract_interior = 824
 mode_lowering = 82
-dot_body = 77
+dot_body = 17
 provenance = 291
 ignored_user_params = 56
 atomics = 152
 seq_cst = 71
 
 [selftest]
-unsafe_stmts = 6298
+unsafe_stmts = 6292
 per_the_contract = 69
 provenance = 99
-dot_body = 17
+dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 51
+unsafe_stmts = 46
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 0
 mode_lowering = 0
-dot_body = 8
+dot_body = 0
 provenance = 21
 ignored_user_params = 5
 atomics = 0
@@ -160,7 +160,7 @@ missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 31
 mode_lowering = 0
-dot_body = 1
+dot_body = 0
 provenance = 0
 ignored_user_params = 0
 atomics = 3
@@ -168,14 +168,14 @@ seq_cst = 0
 
 [subsystems.cm]
 interior_unsafe_fn = 17
-unsafe_stmts = 124
+unsafe_stmts = 122
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 22
 mode_lowering = 4
-dot_body = 5
+dot_body = 0
 provenance = 6
 ignored_user_params = 1
 atomics = 2
@@ -198,14 +198,14 @@ seq_cst = 0
 
 [subsystems.ex]
 interior_unsafe_fn = 59
-unsafe_stmts = 855
+unsafe_stmts = 852
 safe_fn_raw_ptr = 23
 unsafe_impl_send_sync = 10
 missing_invariants = 0
 per_the_contract_safe = 31
 per_the_contract_interior = 82
 mode_lowering = 0
-dot_body = 5
+dot_body = 0
 provenance = 22
 ignored_user_params = 18
 atomics = 13
@@ -258,14 +258,14 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2934
+unsafe_stmts = 2933
 safe_fn_raw_ptr = 35
 unsafe_impl_send_sync = 9
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 168
 mode_lowering = 12
-dot_body = 11
+dot_body = 0
 provenance = 39
 ignored_user_params = 11
 atomics = 10
@@ -295,7 +295,7 @@ missing_invariants = 0
 per_the_contract_safe = 1
 per_the_contract_interior = 139
 mode_lowering = 10
-dot_body = 2
+dot_body = 0
 provenance = 10
 ignored_user_params = 0
 atomics = 36
@@ -303,14 +303,14 @@ seq_cst = 20
 
 [subsystems.ldr]
 interior_unsafe_fn = 4
-unsafe_stmts = 46
+unsafe_stmts = 45
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 1
 per_the_contract_interior = 2
 mode_lowering = 0
-dot_body = 1
+dot_body = 0
 provenance = 0
 ignored_user_params = 0
 atomics = 0
@@ -325,7 +325,7 @@ missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 39
 mode_lowering = 1
-dot_body = 1
+dot_body = 0
 provenance = 16
 ignored_user_params = 3
 atomics = 13
@@ -333,14 +333,14 @@ seq_cst = 0
 
 [subsystems.ob]
 interior_unsafe_fn = 83
-unsafe_stmts = 605
+unsafe_stmts = 598
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 13
 missing_invariants = 1
 per_the_contract_safe = 0
 per_the_contract_interior = 62
 mode_lowering = 24
-dot_body = 40
+dot_body = 17
 provenance = 0
 ignored_user_params = 0
 atomics = 4
@@ -377,15 +377,15 @@ atomics = 3
 seq_cst = 0
 
 [subsystems.ps]
-interior_unsafe_fn = 64
-unsafe_stmts = 811
+interior_unsafe_fn = 63
+unsafe_stmts = 806
 safe_fn_raw_ptr = 37
 unsafe_impl_send_sync = 3
 missing_invariants = 1
 per_the_contract_safe = 0
-per_the_contract_interior = 48
+per_the_contract_interior = 46
 mode_lowering = 6
-dot_body = 2
+dot_body = 0
 provenance = 62
 ignored_user_params = 0
 atomics = 12
@@ -422,15 +422,15 @@ atomics = 4
 seq_cst = 6
 
 [subsystems.se]
-interior_unsafe_fn = 43
-unsafe_stmts = 831
+interior_unsafe_fn = 42
+unsafe_stmts = 826
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 41
+per_the_contract_interior = 40
 mode_lowering = 20
-dot_body = 1
+dot_body = 0
 provenance = 3
 ignored_user_params = 7
 atomics = 3

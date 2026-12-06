@@ -2197,14 +2197,13 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
                 })
                 .and_then(|(link, _)| {
                     let t = thread_of(link);
-                    ob::object::try_reference(t.cast())
-                        .then_some(ob::object::ObRef::adopt(t.cast()))
+                    ob::object::ObRef::<Thread>::try_new_typed(t)
                 })
         }
     };
     if let Some(tref) = candidate {
         // SAFETY: `tref` holds a live reference to the `Thread`; no lock is held.
-        unsafe { boost_to_floor(tref.body().cast(), 15) };
+        unsafe { boost_to_floor(tref.as_ptr(), 15) };
     }
 }
 

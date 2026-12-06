@@ -118,7 +118,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
             // user-mode OB mutant (`ApcDisable == 0`) with `ObRef::try_new`
             // before dropping `MUTANT_LIST_LOCK` so `delete_mutant` on another
             // CPU cannot free the mutant before we take its `ObjectLock`.
-            let pinned: Option<ObRef> = {
+            let pinned: Option<ObRef<KMUTANT>> = {
                 let _g = MUTANT_LIST_LOCK.lock();
                 let entry = (*head).Flink;
                 if entry == head {
@@ -134,7 +134,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
                     ));
                 }
                 // User-mode mutants (`ApcDisable == 0`) are always `MUTANT_TYPE` OB objects.
-                match ObRef::try_new(mutant.cast::<u8>()) {
+                match ObRef::<KMUTANT>::try_new_typed(mutant) {
                     Some(mref) => Some(mref),
                     None => {
                         // Refcount already hit zero: `delete_mutant` is racing on
@@ -157,7 +157,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
             let Some(mref) = pinned else {
                 continue;
             };
-            let mutant = mref.body().cast::<KMUTANT>();
+            let mutant = mref.as_ptr();
             let header = mutant.cast::<DISPATCHER_HEADER>();
             let woken = {
                 let lock = ObjectLock::take(header);

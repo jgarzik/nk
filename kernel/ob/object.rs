@@ -1678,10 +1678,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
             Ok(found) => found,
             Err(st) => return st,
         };
-        // SAFETY: `obj` is a live referenced object.
-        let ty = unsafe { type_of(obj.body()) };
-        // SAFETY: `obj` is live of type `ty`.
-        let Some(disp) = (unsafe { super::event::waitable_dispatcher(obj.body(), ty) }) else {
+        let Some(disp) = obj.waitable_dispatcher() else {
             return STATUS_INVALID_HANDLE;
         };
         if wait_type == 0 && ptrs.contains(&disp) {
@@ -1784,7 +1781,7 @@ pub(crate) fn compare_objects(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, rq)?;
     let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, rq)?;
-    if a.body() == b.body() {
+    if a.ptr_eq(&b) {
         Ok(STATUS_SUCCESS)
     } else {
         Err(0xC000_01AC_u32 as i32) // STATUS_NOT_SAME_OBJECT
@@ -3280,26 +3277,14 @@ impl ObRef {
         }
     }
 
-    /// The object's body.
-    pub fn body(&self) -> *mut u8 {
+    /// The object's raw body pointer, confined to `kernel/ob`.
+    pub(in crate::ob) fn body(&self) -> *mut u8 {
         self.body
     }
 
     /// The object's body, as the structure it is.
     pub fn cast<T>(&self) -> *mut T {
         self.body.cast()
-    }
-
-    /// The object's [`ObjectType`].
-    pub fn object_type(&self) -> &'static ObjectType {
-        // SAFETY: the reference this owns keeps the object, and its
-        // header, alive.
-        unsafe { type_of(self.body) }
-    }
-
-    /// Whether the object is of the type `ty`.
-    pub fn is(&self, ty: &ObjectType) -> bool {
-        core::ptr::eq(self.object_type(), ty)
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]
@@ -3320,6 +3305,114 @@ impl ObRef {
     /// Hand the reference on: it is the caller's to give up.
     pub fn into_raw(self) -> *mut u8 {
         self.take_raw_body()
+    }
+}
+
+impl<T> ObRef<T> {
+    /// Opaque body address key (never dereferenced directly; used for identity
+    /// comparisons, tracking tables, and trace keys).
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.body.addr()
+    }
+
+    /// True if two references point to the same underlying OB object.
+    #[inline(always)]
+    pub fn ptr_eq<U>(&self, other: &ObRef<U>) -> bool {
+        core::ptr::eq(self.body, other.body)
+    }
+
+    /// The object's [`ObjectType`].
+    pub fn object_type(&self) -> &'static ObjectType {
+        // SAFETY: the reference this owns keeps the object, and its
+        // header, alive.
+        unsafe { type_of(self.body) }
+    }
+
+    /// Whether the object is of the type `ty`.
+    pub fn is(&self, ty: &ObjectType) -> bool {
+        core::ptr::eq(self.object_type(), ty)
+    }
+
+    /// Query the object's canonical NT namespace path, if it has one.
+    pub fn query_name(&self) -> Option<alloc::vec::Vec<u16>> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::query_name(self.body) }
+    }
+
+    /// Perform an OB access check against this object's security descriptor.
+    pub fn check_access(
+        &self,
+        desired: u32,
+        mode: crate::svc::capture::PreviousMode,
+        force_access_check: bool,
+    ) -> Result<u32, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::check_access(self.body, desired, mode.as_i8(), force_access_check) }
+    }
+
+    /// Replace this object's security descriptor with a self-relative copy of `sd`.
+    pub fn set_security(&self, sd: &[u8]) -> bool {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::set(self.body, sd) }
+    }
+
+    /// Query this object's security descriptor through `proc` (`SecurityProcedure`).
+    pub fn query_security_via_procedure(
+        &self,
+        proc: DriverFn<nk_ntabi::ob::OB_SECURITY_METHOD>,
+        security_information: u32,
+    ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::query_via_procedure(self.body, proc, security_information) }
+    }
+
+    /// Take a counted reference to this object's stored security descriptor.
+    pub fn reference_security(&self) -> *mut u8 {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::reference(self.body) }
+    }
+
+    /// Return the embedded `DISPATCHER_HEADER` (as `*mut c_void`) if this
+    /// object's type is waitable.
+    pub fn waitable_dispatcher(&self) -> Option<*mut c_void> {
+        let ty = self.object_type();
+        // SAFETY: `self` owns a live OB reference of `ty`.
+        unsafe { super::event::waitable_dispatcher(self.body, ty) }
+    }
+
+    /// Borrow a counted reference to this object's security descriptor, if set.
+    pub fn security_descriptor(&self) -> Option<super::security::SdRef> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::security::SdRef::get(self.body) }
+    }
+
+    /// Current OB handle count of this object.
+    pub fn handle_count(&self) -> i64 {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { handle_count(self.body) }.load(Ordering::Acquire)
+    }
+
+    /// Open a handle to this object with explicit attributes, table choice,
+    /// and open reason (`0 = ObCreateHandle`, `1 = ObOpenHandle`).
+    pub fn open_handle_with_reason(
+        &self,
+        access: u32,
+        attrs: nk_ob::handles::Attributes,
+        kernel_handle: bool,
+        open_reason: u32,
+    ) -> Result<u64, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::handle::open_with_reason(self.body, access, attrs, kernel_handle, open_reason)
+        }
+    }
+}
+
+impl ObRef<DirectoryBody> {
+    /// Snapshot the entries of this namespace directory object.
+    pub fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NTSTATUS> {
+        super::list_directory(self.body)
     }
 }
 
