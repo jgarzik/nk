@@ -138,6 +138,21 @@ Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>`
 
 **Enforcer:** `tools/unsafe_audit_gate.py` (`make unsafe-check` / `make gate-fast`) enforces `// ATOMIC(...)` tags, `protocol(<Heading>)` heading existence in `doc/LOCKING.md`, `abi` path restrictions, zero write-only private static atomics, `SeqCst` partner comments, and exact-equality ratchets (`atomics`, `atomics_debt`, `seq_cst`) in `tools/unsafe_ratchet.toml`.
 
+### Driver-Shared Words (`lib/ntabi`)
+
+Shared words in driver-visible `#[repr(C)]` structures (`lib/ntabi`) are typed directly by their concurrency contract so mixed plain/atomic access fails to compile — never turned into atomics wholesale:
+
+- **Typed as `Atomic*` in `lib/ntabi`:**
+  - *ABI interlocked/unsynchronised words:* `IRP.{CancelRoutine, Cancel}` (Dekker pair consolidated into `io::irp::install_cancel_routine` / `clear_cancel_routine` and `IoCancelIrp`), `SLIST_HEADER.{Alignment, Region}`, `SLIST_ENTRY.Next`, `KSPIN_LOCK`, `EX_SPIN_LOCK`, `EX_PUSH_LOCK`, `EX_RUNDOWN_REF`, `RTL_RUN_ONCE`, `FAST_MUTEX.{Count, Contention}`, `HalDispatchTable` slots.
+  - *NK lock/refcount words:* `OBJECT_HEADER.{PointerCount, HandleCount, Lock, TypeIndex, InfoMask, Flags, Reserved}`, `OBJECT_HEADER_NAME_INFO.{Directory, Reserved}`, `DISPATCHER_HEADER.{Type, TimerMiscFlags, SignalState}` (writes require `ObjectLock`; lockless peeks use `ke::object::read_signal`), `FILE_OBJECT.{Busy, Waiters}` (`io::file::FileObjectLock`), `IO_REMOVE_LOCK.{Removed, IoCount}`.
+  - *Publication/claim/counter words:* `FILE_OBJECT.CompletionContext`, `FILE_LOCK.LockInformation`, `KDPC.{Number, DpcData}`, `KAPC_STATE.{InProgressFlags, KernelApcPending, UserApcPendingAll}`, `DEVOBJ_EXTENSION.{StartIoCount, StartIoFlags}`, `KINTERRUPT.{ServiceCount, DispatchCount}`, `KENTROPY_TIMING_STATE.EntropyCount`.
+  - *Shared flag words without a single cross-driver lock:* `FILE_OBJECT.Flags`, `DEVICE_OBJECT.Flags`, `DRIVER_OBJECT.Flags` (NK reads atomically and mutates via `fetch_or`/`fetch_and`).
+- **Must stay plain behind their named lock or single owner (never `Atomic*`):**
+  - `IRP.CancelIrql`, `DEVICE_OBJECT.CurrentIrp` (`io::irp::CancelLock`).
+  - `DEVICE_OBJECT.{ReferenceCount, AttachedDevice}` (`io::device::DATABASE` / `Guard<'_, IoDatabase>`).
+  - `VPB.{Flags, ReferenceCount}` (`Rank::Vpb`), `KDEVICE_QUEUE.{DeviceListHead, Busy}` (`KDEVICE_QUEUE.Lock`), `KAPC.Inserted` (`Thread.apc` / `Rank::Apc`), `ERESOURCE` fields (`ERESOURCE.SpinLock`), `DISPATCHER_HEADER.WaitListHead` / `KMUTANT.OwnerThread` / `KSEMAPHORE.Limit` / `KQUEUE.*` (`ObjectLock`), `FILE_OBJECT.CurrentByteOffset` (`FileObjectLock`), `FILE_OBJECT.PrivateCacheMap` / `SECTION_OBJECT_POINTERS.*` (`cc::MASTER`), `FAST_MUTEX.{Owner, OldIrql}` (holder-only).
+  - Single-owner IRP/MDL fields: `IRP.{PendingReturned, IoStatus, CurrentLocation, MdlAddress, UserIosb, Flags}`, `IO_STACK_LOCATION.Control`, `MDL.{MdlFlags, MappedSystemVa}`.
+
 ---
 
 ## Driver-Owned Locks
