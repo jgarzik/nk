@@ -31,6 +31,20 @@ fn main() {
     );
 
     generate_service_table(&out);
+    generate_export_table(&out);
+}
+
+fn generate_export_table(out_dir: &std::path::Path) {
+    let manifest_dir = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    );
+    let defs_dir = manifest_dir.join("export").join("defs");
+    println!("cargo:rerun-if-changed={}", defs_dir.display());
+    let paths = nk_export::generate_from_dir(&defs_dir, &out_dir.join("export_table.rs"))
+        .unwrap_or_else(|e| panic!("failed to generate kernel export table: {e}"));
+    for path in paths {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 fn generate_service_table(out_dir: &std::path::Path) {

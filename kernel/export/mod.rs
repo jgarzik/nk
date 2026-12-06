@@ -35,17 +35,44 @@ impl State {
     }
 }
 
+/// Hardware SMAP/PAN policy of an exported symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SmapMode {
+    /// Entry arms SMAP/PAN (`clac` / `msr pan, #1`) and exit restores according
+    /// to exit IRQL.
+    Armed,
+    /// Preserves caller `AC`/`PAN` for byte/string leaves and low-level stubs.
+    Leaf,
+    /// Exported global data symbol.
+    Data,
+    /// Unimplemented trap stub.
+    Trap,
+}
+
 pub struct Export {
     module: &'static str,
     name: &'static str,
     addr: *const (),
     state: State,
+    #[allow(dead_code)]
+    smap: SmapMode,
 }
 
-// SAFETY: an `Export` is immutable and its pointer names a function.
+// SAFETY: an `Export` is immutable and its pointer names a function or static.
 unsafe impl Sync for Export {}
 
 const NT: &str = "ntoskrnl.exe";
+
+/// Verify a driver export's WDK maximum-IRQL contract during test boots.
+#[cfg(feature = "selftest")]
+pub(crate) fn check_irql(name: &str, max_irql: u8) {
+    let cur = crate::ke::irql::current();
+    if cur > max_irql {
+        crate::kd::verify(format_args!(
+            "{name}: called at IRQL {cur} (contract requires <= {max_irql})"
+        ));
+    }
+}
 
 macro_rules! export {
     ($state:ident, $path:path) => {
@@ -65,6 +92,7 @@ macro_rules! export {
             },
             addr: $path as *const (),
             state: State::$state,
+            smap: crate::export::SmapMode::Leaf,
         }
     };
 }
@@ -77,6 +105,7 @@ macro_rules! export_variable {
             name: $name,
             addr: $variable.address(),
             state: State::$state,
+            smap: crate::export::SmapMode::Data,
         }
     };
 }
@@ -90,46 +119,20 @@ macro_rules! export_entry {
             name: $name,
             addr: $entry as *const (),
             state: State::$state,
+            smap: crate::export::SmapMode::Leaf,
         }
-    };
-}
-
-/// A list of routines NK exports and does not implement: defines each
-/// (see `trap`: it takes whatever the driver passed, looks at none of
-/// it, and stops the system naming itself) and the list's `EXPORTS`.
-macro_rules! trap_list {
-    ($($name:ident),* $(,)?) => {
-        $(
-            #[doc = concat!("`", stringify!($name), "`: not implemented; stops the system.")]
-            pub extern "C" fn $name(a: usize, b: usize, c: usize, d: usize) -> ! {
-                crate::kd::bugcheck(format_args!(
-                    concat!(
-                        stringify!($name),
-                        ": NK does not implement this routine (called with {:#x}, {:#x}, {:#x}, {:#x})"
-                    ),
-                    a, b, c, d
-                ))
-            }
-        )*
-
-        pub(in crate::export) static EXPORTS: &[Export] = &[
-            $(
-                Export {
-                    module: NT,
-                    name: stringify!($name),
-                    addr: $name as *const (),
-                    state: State::Traps,
-                },
-            )*
-        ];
     };
 }
 
 mod list;
 
-/// Every export, list after list.
+include!(concat!(env!("OUT_DIR"), "/export_table.rs"));
+
+/// Every export, generated `.exp` table plus remaining legacy lists.
 fn all() -> impl Iterator<Item = &'static Export> {
-    list::ALL.iter().flat_map(|exports| exports.iter())
+    GENERATED_EXPORTS
+        .iter()
+        .chain(list::ALL.iter().flat_map(|exports| exports.iter()))
 }
 
 /// Sorted index of all kernel exports built once at boot by [`init`] for

@@ -7,7 +7,6 @@
 use super::Export;
 
 mod alpc;
-mod arch;
 mod cc;
 mod cm;
 mod etw;
@@ -17,23 +16,19 @@ mod hal;
 mod io;
 mod kd;
 mod ke;
-mod ldr;
 mod mm;
 mod ob;
-mod own;
 mod pnp;
 mod po;
 mod ps;
 mod rtl;
 mod se;
 mod tm;
-mod trap_io;
 mod whea;
 
-/// Every list.
+/// Every remaining legacy list (being migrated to `kernel/export/defs/*.exp`).
 pub(super) static ALL: &[&[Export]] = &[
     alpc::EXPORTS,
-    arch::EXPORTS,
     cc::EXPORTS,
     cm::EXPORTS,
     etw::EXPORTS,
@@ -43,16 +38,13 @@ pub(super) static ALL: &[&[Export]] = &[
     io::EXPORTS,
     kd::EXPORTS,
     ke::EXPORTS,
-    ldr::EXPORTS,
     mm::EXPORTS,
     ob::EXPORTS,
     pnp::EXPORTS,
     po::EXPORTS,
-    own::EXPORTS,
     ps::EXPORTS,
     rtl::EXPORTS,
     se::EXPORTS,
     tm::EXPORTS,
-    trap_io::EXPORTS,
     whea::EXPORTS,
 ];

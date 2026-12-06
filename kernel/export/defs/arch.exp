@@ -1,0 +1,9 @@
+# Exports entered through architecture assembly stubs (`kernel/arch`).
+
+impl leaf entry "__chkstk" => arch::nk_chkstk
+partial entry MmProbeAndLockPages => arch::seh::nk_entry_MmProbeAndLockPages
+impl entry ProbeForRead => arch::seh::nk_entry_ProbeForRead
+impl entry ProbeForWrite => arch::seh::nk_entry_ProbeForWrite
+impl entry ExRaiseStatus => arch::seh::nk_entry_ExRaiseStatus
+impl entry ExRaiseAccessViolation => arch::seh::nk_entry_ExRaiseAccessViolation
+impl entry ExRaiseDatatypeMisalignment => arch::seh::nk_entry_ExRaiseDatatypeMisalignment
