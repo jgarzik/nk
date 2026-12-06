@@ -7,7 +7,7 @@
 
 use super::print::characters;
 use crate::ke::seh::{self, Guard};
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::ke::{Rank, SpinLock};
 use nk_rtl::crt;
 
 /// [`_stricmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/stricmp-wcsicmp-mbsicmp-stricmp-l-wcsicmp-l-mbsicmp-l):
@@ -168,17 +168,14 @@ pub unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
 
 /// The seed of [`rand`]: one for the whole system, as the kernel's C
 /// runtime has no thread to keep one for.
-// ATOMIC(debt(CrtRandLock)): shared mutable kernel CRT rand() PRNG state
-static SEED: AtomicU32 = AtomicU32::new(1);
+static SEED: SpinLock<u32> = SpinLock::new(Rank::TableLeaf, 1);
 
 /// [`rand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rand).
 pub extern "C" fn rand() -> i32 {
-    let before = SEED
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |seed| {
-            Some(crt::rand(seed).0)
-        })
-        .unwrap_or_else(|seed| seed);
-    crt::rand(before).1
+    let mut seed = SEED.lock();
+    let (next, value) = crt::rand(*seed);
+    *seed = next;
+    value
 }
 
 /// [`_strtoui64`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strtoui64-wcstoui64-strtoui64-l-wcstoui64-l).

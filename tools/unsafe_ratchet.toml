@@ -112,7 +112,7 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1103
-unsafe_stmts = 13826
+unsafe_stmts = 13817
 safe_fn_raw_ptr = 321
 unsafe_impl_send_sync = 88
 missing_invariants = 20
@@ -122,8 +122,8 @@ mode_lowering = 82
 dot_body = 77
 provenance = 291
 ignored_user_params = 56
-atomics = 166
-atomics_debt = 14
+atomics = 154
+atomics_debt = 0
 seq_cst = 71
 
 [selftest]
@@ -176,8 +176,8 @@ mode_lowering = 0
 dot_body = 1
 provenance = 0
 ignored_user_params = 0
-atomics = 4
-atomics_debt = 1
+atomics = 3
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.cm]
@@ -192,8 +192,8 @@ mode_lowering = 4
 dot_body = 5
 provenance = 6
 ignored_user_params = 1
-atomics = 4
-atomics_debt = 2
+atomics = 2
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.etw]
@@ -224,8 +224,8 @@ mode_lowering = 0
 dot_body = 5
 provenance = 22
 ignored_user_params = 18
-atomics = 14
-atomics_debt = 1
+atomics = 13
+atomics_debt = 0
 seq_cst = 6
 
 [subsystems.export]
@@ -272,13 +272,13 @@ mode_lowering = 0
 dot_body = 0
 provenance = 2
 ignored_user_params = 0
-atomics = 5
-atomics_debt = 1
+atomics = 4
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2934
+unsafe_stmts = 2931
 safe_fn_raw_ptr = 38
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -288,8 +288,8 @@ mode_lowering = 12
 dot_body = 11
 provenance = 39
 ignored_user_params = 11
-atomics = 11
-atomics_debt = 3
+atomics = 10
+atomics_debt = 0
 seq_cst = 20
 
 [subsystems.kd]
@@ -342,7 +342,7 @@ seq_cst = 0
 
 [subsystems.mm]
 interior_unsafe_fn = 57
-unsafe_stmts = 619
+unsafe_stmts = 618
 safe_fn_raw_ptr = 56
 unsafe_impl_send_sync = 12
 missing_invariants = 0
@@ -352,8 +352,8 @@ mode_lowering = 1
 dot_body = 1
 provenance = 16
 ignored_user_params = 3
-atomics = 16
-atomics_debt = 3
+atomics = 13
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.ob]
@@ -448,8 +448,8 @@ mode_lowering = 0
 dot_body = 0
 provenance = 30
 ignored_user_params = 0
-atomics = 4
-atomics_debt = 1
+atomics = 3
+atomics_debt = 0
 seq_cst = 6
 
 [subsystems.se]
@@ -486,7 +486,7 @@ seq_cst = 0
 
 [subsystems.tm]
 interior_unsafe_fn = 13
-unsafe_stmts = 193
+unsafe_stmts = 188
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -496,8 +496,8 @@ mode_lowering = 1
 dot_body = 0
 provenance = 18
 ignored_user_params = 11
-atomics = 7
-atomics_debt = 2
+atomics = 5
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.whea]

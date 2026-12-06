@@ -132,13 +132,13 @@ struct Private {
     file_link: LIST_ENTRY,
     /// Thread whose intrusive `irp_list` (`IRP.ThreadListEntry`) currently
     /// contains this IRP, or null. Holds one OB reference on the thread until
-    /// unlinked in [`untrack_irp`].
-    // ATOMIC(debt(OwnerCell)): owning thread pointer for IRP list tracking
+    /// claimed and unlinked once in [`untrack_irp_keep_thread`].
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): single-claim CAS/swap tracking owning thread OB ref
     tracked_thread: AtomicPtr<ke::thread::Thread>,
     /// `FILE_OBJECT` whose intrusive `IrpList` (`file_link`) currently
     /// contains this IRP, or null. Holds one OB reference on the file object
-    /// until unlinked in [`untrack_irp`].
-    // ATOMIC(debt(OwnerCell)): owning FILE_OBJECT pointer for IRP list tracking
+    /// until claimed and unlinked once in [`untrack_irp_keep_thread`].
+    // ATOMIC(protocol(Lock-Free Publication and Claims)): single-claim CAS/swap tracking owning file OB ref
     tracked_file: AtomicPtr<FILE_OBJECT>,
     /// Caller's `IO_STATUS_BLOCK` address (for `NtCancelIoFileEx` and
     /// `NtCancelSynchronousIoFile` filtering).

@@ -74,20 +74,9 @@ fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
 static MOUNTS: PushLock<Vec<MountedHive>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
-/// Monotonic counter incremented under `HIVE.lock()` on every hive mutation.
-// ATOMIC(debt(cm::HIVE)): monotonic write sequence incremented under cm::HIVE
-static HIVE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_INITIALIZED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
-
-/// Record that a mutation occurred under `HIVE.lock()` before releasing `HIVE`
-/// so concurrent `NtFlushKey` / `NtUnloadKey2` calls never skip flushing a
-/// mutation whose [`mark_dirty`] has not yet acquired [`MOUNTS`].
-#[inline]
-pub(super) fn bump_write_seq() {
-    HIVE_WRITE_SEQ.fetch_add(1, Ordering::Release);
-}
 
 fn require_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     if crate::se::access::has_privilege_id(luid, rq) {
@@ -354,7 +343,7 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
             };
             match hive.create(ctrl_key, &wide("hivelist")) {
                 Ok((k, _)) => {
-                    bump_write_seq();
+                    hive.bump_write_seq();
                     k
                 }
                 Err(_) => return,
@@ -371,11 +360,11 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
             }
             bytes.extend_from_slice(&0u16.to_le_bytes());
             let _ = hive.set_value(key, &vname, REG_SZ, &bytes);
-            bump_write_seq();
+            hive.bump_write_seq();
         }
         None => {
             if hive.delete_value(key, &vname).is_ok() {
-                bump_write_seq();
+                hive.bump_write_seq();
             }
         }
     }
@@ -508,7 +497,7 @@ fn load_hive_internal(
         let graft_write_seq = {
             let mut hive = HIVE.lock();
             hive.graft(target, &staged, staged_root).map_err(status)?;
-            HIVE_WRITE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+            hive.bump_write_seq()
         };
         let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
         // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
@@ -565,7 +554,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
     let meta = {
         let mounts = MOUNTS.read();
         let hive = HIVE.read();
-        let cur_write_seq = HIVE_WRITE_SEQ.load(Ordering::Acquire);
+        let cur_write_seq = hive.write_seq();
         let mount = mounts
             .iter()
             .filter(|m| hive.is_descendant(m.root, key))
@@ -595,7 +584,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
     // the exact `HIVE_WRITE_SEQ` corresponding to `new_image`.
     let (new_image, ser_write_seq) = {
         let hive = HIVE.read();
-        let seq = HIVE_WRITE_SEQ.load(Ordering::Acquire);
+        let seq = hive.write_seq();
         match save::save(&hive, root, new_seq) {
             Ok(bytes) => (bytes, seq),
             Err(e) => return Err(save_err(e)),
@@ -732,7 +721,7 @@ pub(crate) fn initialize_registry(
                                                 "cm: failed to graft recovered SYSTEM hive: {e:?}"
                                             );
                                         } else {
-                                            bump_write_seq();
+                                            hive.bump_write_seq();
                                         }
                                     }
                                     Err(st) => {
@@ -976,11 +965,11 @@ pub(crate) fn unload_key2(
         for _ in 0..MAX_UNLOAD_RETRIES {
             let flushed_seq = flush_mount_locked(key)?;
             let mut hive = HIVE.lock();
-            if HIVE_WRITE_SEQ.load(Ordering::Acquire) != flushed_seq {
+            if hive.write_seq() != flushed_seq {
                 continue;
             }
             hive.remove_subtree(key, force).map_err(status)?;
-            bump_write_seq();
+            hive.bump_write_seq();
             removed = true;
             break;
         }

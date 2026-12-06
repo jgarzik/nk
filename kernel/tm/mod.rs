@@ -12,7 +12,7 @@ use crate::ob::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
@@ -78,8 +78,6 @@ pub struct TransactionManager {
     pub volatile: bool,
     // ATOMIC(stat): KTM transaction manager virtual clock counter
     pub virtual_clock: AtomicI64,
-    // ATOMIC(debt(TmLog)): WAL append offset serialized by log_lock
-    pub log_offset: AtomicU64,
     /// Number of in-flight / unforgotten persisted enlistments (both newly
     /// created and drained into `TmRecoverResourceManager`) pinning the WAL
     /// against premature compaction in [`maybe_compact_log`].
@@ -88,7 +86,8 @@ pub struct TransactionManager {
     pub log_file_name: Vec<u16>,
     /// Private kernel-table handle to the WAL file, authorized at TM creation.
     pub(super) log_file: Option<crate::io::file::KernelFile>,
-    pub log_lock: crate::ex::pushlock::PushLock<()>,
+    /// WAL append lock owning the durable append byte offset (`log_offset`).
+    pub log_lock: crate::ex::pushlock::PushLock<u64>,
     pub state: SpinLock<TmInner>,
 }
 
@@ -189,6 +188,13 @@ pub(super) struct TxInner {
     pub(super) enlistments: Vec<(u64, usize)>,
 }
 
+/// Mutable enlistment recovery payload and WAL persistence flag guarded by
+/// `Enlistment::state` (`Rank::TmEnlistment`).
+pub(super) struct EnlistmentState {
+    pub(super) persisted: bool,
+    pub(super) recovery_info: Vec<u8>,
+}
+
 /// Body of an `EN_TYPE` (`\ObjectTypes\TmEn`) object.
 #[repr(C)]
 pub struct Enlistment {
@@ -204,14 +210,12 @@ pub struct Enlistment {
     pub(super) enlistment_key: AtomicUsize,
     // ATOMIC(lock): KTM enlistment key reference count
     pub(super) key_refs: AtomicU32,
-    // ATOMIC(debt(TmLog)): WAL persistence flag guarded by log_lock
-    pub(super) persisted: AtomicBool,
     /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx.is_none()`),
     /// so `TmRequestOutcomeEnlistment` / `NtRecoverEnlistment` never dereference
     /// a null transaction pointer.
     pub(super) recovered_outcome: Outcome,
     pub(super) recovered_vclock: i64,
-    pub(super) recovery_info: SpinLock<Vec<u8>>,
+    pub(super) state: SpinLock<EnlistmentState>,
 }
 
 // SAFETY: `EN_TYPE` bodies are `Enlistment` initialized before publication.
@@ -354,14 +358,10 @@ pub(super) fn create_tm(
         guid,
         volatile,
         virtual_clock: AtomicI64::new(0),
-        log_offset: AtomicU64::new(0),
         persisted_pins: AtomicUsize::new(0),
         log_file_name,
         log_file,
-        log_lock: crate::ex::pushlock::PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::TmLog,
-            (),
-        ),
+        log_lock: crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::TmLog, 0),
         state: SpinLock::new(
             Rank::TmManager,
             TmInner {
@@ -996,7 +996,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     // cannot be pinned against compaction forever.
     // SAFETY: `en`, `en.tx`, and `en.rm` are live until `drop_in_place(en)` below.
     let pending_dispatch = unsafe {
-        if (*en).persisted.swap(false, Ordering::AcqRel) {
+        if core::mem::replace(&mut (*en).state.lock().persisted, false) {
             let en_ref = &*en;
             let tm = match en_ref.tx.as_ref() {
                 Some(tx) => tx
@@ -1065,6 +1065,7 @@ pub(crate) unsafe fn is_tm_online(tm: *mut TransactionManager) -> bool {
 /// IRQL is `PASSIVE_LEVEL`, and the caller holds `(*tm).log_lock`.
 unsafe fn persist_record_locked(
     tm: *mut TransactionManager,
+    log_offset: &mut u64,
     file: &crate::io::file::KernelFile,
     record: &Record,
 ) -> Result<(), NTSTATUS> {
@@ -1073,8 +1074,7 @@ unsafe fn persist_record_locked(
         return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
     }
     let frame = log::encode_record(record);
-    // SAFETY: `tm` is live and `log_lock` serializes all updates to `log_offset`.
-    let off = unsafe { (*tm).log_offset.load(Ordering::Acquire) };
+    let off = *log_offset;
     let Some(end) = off.checked_add(frame.len() as u64) else {
         return Err(STATUS_LOG_FULL);
     };
@@ -1095,8 +1095,7 @@ unsafe fn persist_record_locked(
     };
     flush_res?;
     // Advance `log_offset` only after both write and flush succeeded durably.
-    // SAFETY: `tm` is live and `log_lock` is held.
-    unsafe { (*tm).log_offset.store(end, Ordering::Release) };
+    *log_offset = end;
     Ok(())
 }
 
@@ -1134,9 +1133,9 @@ pub(crate) unsafe fn persist_record(
     // underlying filesystem driver stack releases the lock cleanly.
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let log_guard = unsafe { (*tm).log_lock.lock() };
-    ke::seh::drop_on_unwind(log_guard, |_| {
+    ke::seh::drop_on_unwind(log_guard, |log_offset| {
         // SAFETY: `log_lock` is held and `file` is owned by `tm` for its lifetime.
-        unsafe { persist_record_locked(tm, file, record) }
+        unsafe { persist_record_locked(tm, log_offset, file, record) }
     })
 }
 
@@ -1173,28 +1172,28 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
             }
             // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
             let log_guard = unsafe { (*tm).log_lock.lock() };
-            return ke::seh::drop_on_unwind((log_guard, bytes), |(_, bytes)| {
+            return ke::seh::drop_on_unwind((log_guard, bytes), |(log_offset, bytes)| {
                 // SAFETY: `en` is live.
-                if unsafe { (*en).persisted.load(Ordering::Acquire) } {
+                if unsafe { (*en).state.lock().persisted } {
                     let rec = Record::RecoveryInfo {
                         // SAFETY: `en` is live.
                         en_guid: guid_key(unsafe { &(*en).guid }),
                         recovery_info: bytes.clone(),
                     };
                     // SAFETY: `log_lock` is held.
-                    if let Err(st) = unsafe { persist_record_locked(tm, h, &rec) } {
+                    if let Err(st) = unsafe { persist_record_locked(tm, log_offset, h, &rec) } {
                         return st;
                     }
                 }
                 // SAFETY: `en` is live; updating `recovery_info` under `log_lock`
                 // keeps memory and WAL record order identical.
-                unsafe { *(*en).recovery_info.lock() = core::mem::take(bytes) };
+                unsafe { (*en).state.lock().recovery_info = core::mem::take(bytes) };
                 STATUS_SUCCESS
             });
         }
     }
     // SAFETY: `en` is live.
-    unsafe { *(*en).recovery_info.lock() = bytes };
+    unsafe { (*en).state.lock().recovery_info = bytes };
     STATUS_SUCCESS
 }
 
@@ -1227,7 +1226,7 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     let log_guard = unsafe { (*tm).log_lock.lock() };
     ke::seh::drop_on_unwind(
         (log_guard, Vec::new(), alloc::vec![0u8; 4096]),
-        |(_, data, chunk)| {
+        |(log_offset, data, chunk)| {
             // SAFETY: `tm` is live.
             if unsafe { (*tm).state.lock().recovered } {
                 return STATUS_SUCCESS;
@@ -1269,9 +1268,9 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
                 );
                 final_offset = outcome.next_offset;
             }
+            **log_offset = final_offset;
             // SAFETY: `tm` is live.
             unsafe {
-                (*tm).log_offset.store(final_offset, Ordering::Release);
                 let _ = (*tm)
                     .virtual_clock
                     .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
@@ -1294,18 +1293,21 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
         return;
     }
     // SAFETY: per the contract.
-    let Some((h, cur_offset)) = (unsafe {
-        let cur = (*tm).log_offset.load(Ordering::Acquire);
-        if (*tm).volatile || cur < (MAX_LOG_BYTES / 2) as u64 {
+    let Some(h) = (unsafe {
+        if (*tm).volatile || *(*tm).log_lock.read() < (MAX_LOG_BYTES / 2) as u64 {
             return;
         }
-        (*tm).log_file.as_ref().map(|f| (f, cur))
+        (*tm).log_file.as_ref()
     }) else {
         return;
     };
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let log_guard = unsafe { (*tm).log_lock.lock() };
-    ke::seh::drop_on_unwind(log_guard, |_| {
+    ke::seh::drop_on_unwind(log_guard, |log_offset| {
+        let cur_offset = **log_offset;
+        if cur_offset < (MAX_LOG_BYTES / 2) as u64 {
+            return;
+        }
         // Re-check under `log_lock` that there are no pending recovered enlistments
         // or in-flight/live persisted enlistments pinning this TM's WAL.
         // SAFETY: `tm` is live.
@@ -1331,13 +1333,7 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
             || matches!(h.flush(), Ok(r) if nt_success(r.status)),
         );
         if outcome.truncated {
-            // SAFETY: `log_lock` serializes `log_offset`; truncation already
-            // shortened the open file to `outcome.next_offset` (0).
-            unsafe {
-                (*tm)
-                    .log_offset
-                    .store(outcome.next_offset, Ordering::Release)
-            };
+            **log_offset = outcome.next_offset;
         }
     });
 }
@@ -1350,7 +1346,7 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
 unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
     // SAFETY: `en` is live per caller contract.
     unsafe {
-        if !(*en).persisted.load(Ordering::Acquire) {
+        if !(*en).state.lock().persisted {
             return STATUS_SUCCESS;
         }
         let en_ref = &*en;
@@ -1366,7 +1362,7 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         } else {
             (*tm).log_file.as_ref()
         }) else {
-            (*en).persisted.store(false, Ordering::Release);
+            (*en).state.lock().persisted = false;
             return STATUS_SUCCESS;
         };
         if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
@@ -1376,19 +1372,20 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         // `log_lock` so a failed Forget never transiently clears `persisted`
         // for a concurrent caller (`NtSetInformationEnlistment` or retry).
         let log_guard = (*tm).log_lock.lock();
-        let persisted_cleared = match ke::seh::drop_on_unwind(log_guard, |_| {
-            if !(*en).persisted.load(Ordering::Acquire) {
+        let persisted_cleared = match ke::seh::drop_on_unwind(log_guard, |log_offset| {
+            if !(*en).state.lock().persisted {
                 Ok(false)
             } else {
                 match persist_record_locked(
                     tm,
+                    log_offset,
                     h,
                     &Record::Forget {
                         en_guid: guid_key(&(*en).guid),
                     },
                 ) {
                     Ok(()) => {
-                        (*en).persisted.store(false, Ordering::Release);
+                        (*en).state.lock().persisted = false;
                         Ok(true)
                     }
                     Err(st) => Err(st),
@@ -1448,7 +1445,7 @@ unsafe fn forget_unnotified_enlistments(tx: *mut Transaction, outcome: Outcome) 
             // SAFETY: `tx.state` prevents `en_deleted` from freeing `en` until unlinked.
             if unsafe {
                 ((*en).notification_mask & needed) == 0
-                    && (*en).persisted.load(Ordering::Acquire)
+                    && (*en).state.lock().persisted
                     && object::try_reference(en.cast())
             } {
                 out.push(en);
@@ -1868,10 +1865,15 @@ fn create_enlistment_inner(
         create_options,
         enlistment_key: AtomicUsize::new(enlistment_key_addr),
         key_refs: AtomicU32::new(1),
-        persisted: AtomicBool::new(false),
         recovered_outcome: Outcome::Undetermined,
         recovered_vclock: 0,
-        recovery_info: SpinLock::new(Rank::TmEnlistment, Vec::new()),
+        state: SpinLock::new(
+            Rank::TmEnlistment,
+            EnlistmentState {
+                persisted: false,
+                recovery_info: Vec::new(),
+            },
+        ),
     }) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -1903,7 +1905,7 @@ fn create_enlistment_inner(
                 },
             ) {
                 Ok(()) => {
-                    en_ref.persisted.store(true, Ordering::Release);
+                    en_ref.state.lock().persisted = true;
                     STATUS_SUCCESS
                 }
                 Err(st) => {
@@ -2283,10 +2285,15 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             create_options: 0,
             enlistment_key: AtomicUsize::new(0),
             key_refs: AtomicU32::new(1),
-            persisted: AtomicBool::new(false),
             recovered_outcome: entry.outcome,
             recovered_vclock: entry.virtual_clock,
-            recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
+            state: SpinLock::new(
+                Rank::TmEnlistment,
+                EnlistmentState {
+                    persisted: false,
+                    recovery_info: entry.recovery_info.clone(),
+                },
+            ),
         })
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
@@ -2313,7 +2320,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         // Only transfer the WAL `persisted_pins` ownership onto `en_ref` once
         // publication has succeeded; earlier failures leave the entry in
         // `RestorePending` so its drop releases the pin exactly once.
-        en_ref.persisted.store(true, Ordering::Release);
+        en_ref.state.lock().persisted = true;
         en_ref.rm.state.lock().recovery_enlistments.push(body_addr);
         Ok(en_ref.into_typed_raw())
     };
