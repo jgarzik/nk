@@ -99,11 +99,14 @@ pub(crate) fn runtime_services() -> RuntimeTable {
     if table == 0 {
         return RuntimeTable::default();
     }
+    let Some(rt_ptr) = crate::mm::try_phys_to_virt(table) else {
+        return RuntimeTable::default();
+    };
     // SAFETY: firmware's runtime services table, reachable via the HHDM direct
     // map regardless of the calling thread's active user CR3; header_size and
     // revision are checked before reading each slot.
     unsafe {
-        let rt = crate::mm::phys_to_virt(table).cast::<RuntimeServices>();
+        let rt = rt_ptr.cast::<RuntimeServices>();
         let header_size = (&raw const (*rt).hdr.header_size).read() as usize;
         let revision = (&raw const (*rt).hdr.revision).read();
         let has = |offset: usize| offset + size_of::<usize>() <= header_size;
@@ -219,11 +222,13 @@ fn acpi_pm1_power_off() {
                     }
                 }
                 nk_acpi::RegisterSpace::Memory(pa) => {
-                    // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
-                    unsafe {
-                        let ptr = crate::mm::phys_to_virt(pa).cast::<u16>();
-                        let cur = ptr.read_volatile();
-                        ptr.write_volatile((cur & !SLP_TYP_MASK) | sleep_bits);
+                    if let Some(base) = crate::mm::try_phys_to_virt(pa) {
+                        // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
+                        unsafe {
+                            let ptr = base.cast::<u16>();
+                            let cur = ptr.read_volatile();
+                            ptr.write_volatile((cur & !SLP_TYP_MASK) | sleep_bits);
+                        }
                     }
                 }
             }
