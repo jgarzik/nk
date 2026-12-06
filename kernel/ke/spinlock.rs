@@ -120,6 +120,10 @@ pub enum Rank {
     InterruptRouting = 219,
     /// The registrations of every callback object (`ex::callback`).
     Callbacks = 220,
+    /// Arm64 GIC private-interrupt enablement and redistributor table
+    /// (`arch::aarch64::gic::PRIVATE_STATE`), inner to `InterruptConnect` and
+    /// `InterruptRouting`.
+    GicPrivate = 221,
     /// A processor's ready queues (`ke::thread`).
     Ready = 222,
     /// A processor's table of pending timers (`ke::timer`).
@@ -218,20 +222,21 @@ impl Rank {
             Rank::Uuid => 34,
             Rank::InterruptRouting => 35,
             Rank::Callbacks => 36,
-            Rank::Ready => 37,
-            Rank::TimerTable => 38,
-            Rank::Descriptors => 39,
-            Rank::Silo => 40,
-            Rank::Impersonation => 41,
-            Rank::ObjectHeader => 42,
-            Rank::MutantList => 43,
-            Rank::PciConfig => 44,
-            Rank::WheaSources => 45,
-            Rank::DpcQueue => 46,
-            Rank::Clock => 47,
-            Rank::BugCheckCallbacks => 48,
-            Rank::Modules => 49,
-            Rank::Console => 50,
+            Rank::GicPrivate => 37,
+            Rank::Ready => 38,
+            Rank::TimerTable => 39,
+            Rank::Descriptors => 40,
+            Rank::Silo => 41,
+            Rank::Impersonation => 42,
+            Rank::ObjectHeader => 43,
+            Rank::MutantList => 44,
+            Rank::PciConfig => 45,
+            Rank::WheaSources => 46,
+            Rank::DpcQueue => 47,
+            Rank::Clock => 48,
+            Rank::BugCheckCallbacks => 49,
+            Rank::Modules => 50,
+            Rank::Console => 51,
         }
     }
 }
@@ -278,6 +283,7 @@ const _: () = {
         Rank::Uuid,
         Rank::InterruptRouting,
         Rank::Callbacks,
+        Rank::GicPrivate,
         Rank::Ready,
         Rank::TimerTable,
         Rank::Descriptors,
@@ -293,7 +299,7 @@ const _: () = {
         Rank::Modules,
         Rank::Console,
     ];
-    assert!(ALL.len() == 51, "ALL must cover every Rank variant");
+    assert!(ALL.len() == 52, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;

@@ -74,8 +74,19 @@ const _: () = assert!(size_of::<BadIoAddress>() == 0x18);
 /// # Safety
 /// `data` points to four bytes, readable and writable.
 pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mut u32) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { super::pci::aml_port_access(read, port, size, data) }
+    let is_read = read != 0;
+    let mut value = if is_read {
+        0
+    } else {
+        // SAFETY: per the contract, `data` points to four readable/writable bytes.
+        unsafe { data.read_unaligned() }
+    };
+    let status = super::pci::aml_port_access(is_read, port, size, &mut value);
+    if is_read && status == STATUS_SUCCESS {
+        // SAFETY: per the contract.
+        unsafe { data.write_unaligned(value) };
+    }
+    status
 }
 
 /// The routine in the slot.

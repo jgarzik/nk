@@ -134,6 +134,24 @@ struct Obcb {
     bcbs: Vec<(*mut Bcb, AtomicBool)>,
 }
 
+/// Commit a `CcPinMappedData` promotion of `ob` under `ob.holds_resource`,
+/// returning `true` if this caller won the promotion or `false` if another
+/// thread already promoted `ob` (in which case the caller must release its
+/// duplicate child `ERESOURCE` acquisitions).
+fn try_commit_obcb_promotion(ob: &Obcb, is_remapped: bool) -> bool {
+    let mut held = ob.holds_resource.lock();
+    if *held {
+        return false;
+    }
+    if !is_remapped {
+        for item in &ob.bcbs {
+            item.1.store(true, Ordering::Release);
+        }
+    }
+    *held = true;
+    true
+}
+
 /// Follow any `CcRemapBcb` parent chain to the root `Obcb` that owns the
 /// child BCB list and contiguous VA mapping.
 fn obcb_root(mut ob: &Obcb) -> &Obcb {
@@ -846,21 +864,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                         return 0;
                     }
                 }
-                let won = {
-                    let mut held = ob.holds_resource.lock();
-                    if *held {
-                        false
-                    } else {
-                        if !is_remapped {
-                            for item in targets {
-                                item.1.store(true, Ordering::Release);
-                            }
-                        }
-                        *held = true;
-                        true
-                    }
-                };
-                if !won {
+                if !try_commit_obcb_promotion(ob, is_remapped) {
                     // Another thread promoted this `Obcb` while we were
                     // acquiring child resources; release our duplicate holds
                     // so `CcUnpinData` never leaks a shared acquisition.

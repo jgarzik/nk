@@ -325,18 +325,13 @@ pub fn space(function: Function) -> u32 {
 
 /// Copy `len` bytes of `function`'s configuration space, from `offset`,
 /// to `to`, register by register. Caller holds [`CONFIG`].
-///
-/// # Safety
-/// `to` is valid for `len` bytes of writes, and `offset + len` lies in
-/// the mechanism's space.
-unsafe fn copy_out_locked(m: Mechanism, function: Function, offset: u32, len: u32, to: *mut u8) {
+fn copy_out_locked_slice(m: Mechanism, function: Function, offset: u32, to: &mut [u8]) {
+    let len = to.len() as u32;
     for piece in pci::pieces(offset, len) {
         let value = m.get(function, piece).to_le_bytes();
-        // SAFETY: the piece lies in the `len` bytes per the contract.
-        unsafe {
-            to.add((piece.offset - offset) as usize)
-                .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
-        }
+        let start = (piece.offset - offset) as usize;
+        let width = usize::from(piece.width);
+        to[start..start + width].copy_from_slice(&value[..width]);
     }
 }
 
@@ -348,24 +343,25 @@ unsafe fn copy_out_locked(m: Mechanism, function: Function, offset: u32, len: u3
 /// the mechanism's space.
 unsafe fn copy_out(m: Mechanism, function: Function, offset: u32, len: u32, to: *mut u8) {
     let _held = CONFIG.lock();
-    // SAFETY: per caller contract; `CONFIG` is held.
-    unsafe { copy_out_locked(m, function, offset, len, to) };
-}
-
-/// Copy `len` bytes from `from` to `function`'s configuration space at
-/// `offset`, register by register. Caller holds [`CONFIG`].
-///
-/// # Safety
-/// `from` is valid for `len` bytes of reads, and `offset + len` lies in
-/// the mechanism's space.
-unsafe fn copy_in_locked(m: Mechanism, function: Function, offset: u32, len: u32, from: *const u8) {
     for piece in pci::pieces(offset, len) {
-        let mut value = [0u8; 4];
+        let value = m.get(function, piece).to_le_bytes();
         // SAFETY: the piece lies in the `len` bytes per the contract.
         unsafe {
-            from.add((piece.offset - offset) as usize)
-                .copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width));
+            to.add((piece.offset - offset) as usize)
+                .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
         }
+    }
+}
+
+/// Copy `from` to `function`'s configuration space at `offset`, register by
+/// register. Caller holds [`CONFIG`].
+fn copy_in_locked_slice(m: Mechanism, function: Function, offset: u32, from: &[u8]) {
+    let len = from.len() as u32;
+    for piece in pci::pieces(offset, len) {
+        let mut value = [0u8; 4];
+        let start = (piece.offset - offset) as usize;
+        let width = usize::from(piece.width);
+        value[..width].copy_from_slice(&from[start..start + width]);
         m.put(function, piece, u32::from_le_bytes(value));
     }
 }
@@ -378,35 +374,36 @@ unsafe fn copy_in_locked(m: Mechanism, function: Function, offset: u32, len: u32
 /// the mechanism's space.
 unsafe fn copy_in(m: Mechanism, function: Function, offset: u32, len: u32, from: *const u8) {
     let _held = CONFIG.lock();
-    // SAFETY: per caller contract; `CONFIG` is held.
-    unsafe { copy_in_locked(m, function, offset, len, from) };
+    for piece in pci::pieces(offset, len) {
+        let mut value = [0u8; 4];
+        // SAFETY: the piece lies in the `len` bytes per the contract.
+        unsafe {
+            from.add((piece.offset - offset) as usize)
+                .copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width));
+        }
+        m.put(function, piece, u32::from_le_bytes(value));
+    }
 }
 
 /// Carry out an AML access to legacy PCI configuration ports `0xCF8..=0xCFF`
 /// under [`CONFIG`] (`Rank::PciConfig`, `HIGH_LEVEL`), keeping the CF8
 /// address latch and CFC data access serialized with every other PCI
 /// configuration access at any IRQL.
-///
-/// # Safety
-/// `data` points to four bytes, readable and writable.
-pub(super) unsafe fn aml_port_access(
-    read: u8,
+pub(super) fn aml_port_access(
+    read: bool,
     port: u32,
     size: u32,
-    data: *mut u32,
+    value: &mut u32,
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::status::{STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
     const ADDRESS: u32 = 0xCF8;
     const DATA: u32 = 0xCFC;
     let mut latched = CONFIG.lock();
     if port == ADDRESS {
-        if read != 0 {
-            let value = latched.unwrap_or(0);
-            // SAFETY: the caller's four bytes.
-            unsafe { data.write_unaligned(value) };
+        if read {
+            *value = latched.unwrap_or(0);
         } else {
-            // SAFETY: the caller's four bytes.
-            *latched = Some(unsafe { data.read_unaligned() });
+            *latched = Some(*value);
         }
         return STATUS_SUCCESS;
     }
@@ -423,22 +420,18 @@ pub(super) unsafe fn aml_port_access(
         function: (address >> 8 & 7) as u8,
     };
     let offset = (address & 0xFC) + (port - DATA);
-    let mut bytes = [0u8; 4];
-    let part = &mut bytes[..size as usize];
-    // SAFETY: the caller's four bytes; `CONFIG` is already held by `latched`.
-    unsafe {
-        if read != 0 {
-            if let Some(m) = mechanism(function) {
-                let len = pci::within(offset, part.len() as u32, m.space());
-                copy_out_locked(m, function, offset, len, part.as_mut_ptr());
-            }
-            data.write_unaligned(u32::from_le_bytes(bytes));
-        } else {
-            part.copy_from_slice(&data.read_unaligned().to_le_bytes()[..size as usize]);
-            if let Some(m) = mechanism(function) {
-                let len = pci::within(offset, part.len() as u32, m.space());
-                copy_in_locked(m, function, offset, len, part.as_ptr());
-            }
+    if read {
+        let mut bytes = [0u8; 4];
+        if let Some(m) = mechanism(function) {
+            let len = pci::within(offset, size, m.space()) as usize;
+            copy_out_locked_slice(m, function, offset, &mut bytes[..len]);
+        }
+        *value = u32::from_le_bytes(bytes);
+    } else {
+        let bytes = value.to_le_bytes();
+        if let Some(m) = mechanism(function) {
+            let len = pci::within(offset, size, m.space()) as usize;
+            copy_in_locked_slice(m, function, offset, &bytes[..len]);
         }
     }
     STATUS_SUCCESS
