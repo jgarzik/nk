@@ -426,9 +426,7 @@ pub(crate) fn query_symbolic_link_object(
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
     if bytes_len > 0 {
-        // SAFETY: `target` is valid UTF-16 code units.
-        let src = unsafe { core::slice::from_raw_parts(target.as_ptr().cast::<u8>(), bytes_len) };
-        buf_out.copy_from_slice(src)?;
+        buf_out.copy_from_slice(nk_pod::as_bytes_slice(&target))?;
     }
     if usize::from(out_us.MaximumLength) >= bytes_len + 2 {
         let _ = buf_out.write_slice_at(bytes_len, &[0u8; 2]);

@@ -380,14 +380,7 @@ pub(crate) fn wait_for_multiple_objects(
     }
     let timeout_val = timeout.read_opt()?;
     let mut raw_handles = [Handle::NULL; MAX_WAIT];
-    // SAFETY: `Handle` is a transparent `u64` / pointer wrapper with no padding.
-    let dst_bytes = unsafe {
-        core::slice::from_raw_parts_mut(
-            raw_handles.as_mut_ptr().cast::<u8>(),
-            n * size_of::<Handle>(),
-        )
-    };
-    handles.copy_to_slice(dst_bytes)?;
+    handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut raw_handles[..n]))?;
     let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };

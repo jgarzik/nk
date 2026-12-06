@@ -440,11 +440,17 @@ unsafe fn paging_read_file_range(
             } else {
                 iosb.Information.min(PAGE_SIZE)
             };
-            // SAFETY: `scratch_pa` is a live 4 KiB frame in the direct map.
-            let src = unsafe { core::slice::from_raw_parts(phys_to_virt(scratch_pa), PAGE_SIZE) };
-            for i in 0..chunk {
-                let idx = in_page + i;
-                dst[done + i] = if idx < valid_bytes { src[idx] } else { 0 };
+            let copy_len = valid_bytes.saturating_sub(in_page).min(chunk);
+            if copy_len > 0 {
+                // SAFETY: `scratch_pa` is a live 4 KiB frame in the direct map.
+                if let Some(src) = unsafe {
+                    crate::foreign::ForeignSlice::from_raw(phys_to_virt(scratch_pa), PAGE_SIZE)
+                } {
+                    let _ = src.copy_elements_at(in_page, &mut dst[done..done + copy_len]);
+                }
+            }
+            if copy_len < chunk {
+                dst[done + copy_len..done + chunk].fill(0);
             }
             done += chunk;
         }

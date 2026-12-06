@@ -38,7 +38,7 @@ use crate::mm::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
-use nk_ob::descriptors::{Entry, Released, Store, hash};
+use nk_ob::descriptors::{Entry, Released, Store, hash_iter};
 
 /// Pool tag of stored security descriptors, Windows' own for them.
 const TAG: u32 = u32::from_le_bytes(*b"ObSc");
@@ -69,9 +69,10 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
     // function's alone until the store has it.
     unsafe {
         let copy = Entry::descriptor(block);
-        copy.copy_from_nonoverlapping(descriptor, length);
-        let bytes = core::slice::from_raw_parts(copy, length);
-        block.write(Entry::new(hash(bytes), length, bias as isize));
+        crate::arch::bytes::copy(copy, descriptor, length);
+        let h = crate::foreign::ForeignSlice::from_raw(copy, length)
+            .map_or_else(|| hash_iter([]), |v| hash_iter(v.iter()));
+        block.write(Entry::new(h, length, bias as isize));
         let stored = STORE.lock().log(block, bias);
         if stored != block {
             let freed = pool::free(block.cast());

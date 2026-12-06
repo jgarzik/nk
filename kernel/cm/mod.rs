@@ -824,22 +824,28 @@ pub unsafe extern "C" fn parse_key(
     }
     // SAFETY: per the contract; `parse_object` is a live `KEY_TYPE` object
     // whose body is its `KeyId` index.
-    let (start_key, remaining, ctx) = unsafe {
+    let (start_key, remaining_owned, ctx) = unsafe {
         let start_key = KeyId::from_index(parse_object.cast::<usize>().read());
-        let remaining = if remaining_name.is_null() || (*remaining_name).Length == 0 {
-            &[][..]
+        let remaining_owned = if remaining_name.is_null() || (*remaining_name).Length == 0 {
+            alloc::vec::Vec::new()
         } else {
-            core::slice::from_raw_parts(
-                (*remaining_name).Buffer,
-                usize::from((*remaining_name).Length) / 2,
-            )
+            let len = usize::from((*remaining_name).Length) / 2;
+            let Some(view) = crate::foreign::ForeignSlice::from_raw((*remaining_name).Buffer, len)
+            else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            let Some(vec) = view.try_to_vec() else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            vec
         };
         (
             start_key,
-            remaining,
+            remaining_owned,
             &mut *context.cast::<KeyParseContext<'_>>(),
         )
     };
+    let remaining = remaining_owned.as_slice();
     if let Some(asked) = ctx.asked.as_mut() {
         asked.clear();
         asked.extend_from_slice(remaining);

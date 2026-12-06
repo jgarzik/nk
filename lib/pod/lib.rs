@@ -84,6 +84,17 @@ pub fn as_bytes_slice<T: IntoBytes>(slice: &[T]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) }
 }
 
+/// View a contiguous mutable Rust slice of [`Pod`] values as a mutable byte
+/// slice. Safe because `T: Pod` guarantees zero padding bytes on reads and
+/// accepts any bit pattern written into the byte slice.
+#[inline]
+pub fn as_bytes_slice_mut<T: Pod>(slice: &mut [T]) -> &mut [u8] {
+    let byte_len = core::mem::size_of_val(slice);
+    // SAFETY: `slice` is a valid uniquely borrowed Rust slice of `T: Pod`, so
+    // all `byte_len` bytes are initialized, writable, and accept any bit pattern.
+    unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), byte_len) }
+}
+
 /// Read-only index-based view of a byte sequence.
 ///
 /// Pure parsers and validators in `lib/` accept `&impl ByteSource` so host
@@ -1270,8 +1281,11 @@ mod tests {
         assert_eq!((got.LowPart, got.HighPart), (7, -3));
         assert!(!buf.as_mut_slice().write_pod(12, &luid));
 
-        let pair = [0x0102u16, 0x0304u16];
+        let mut pair = [0x0102u16, 0x0304u16];
         assert_eq!(as_bytes_slice(&pair), &[0x02, 0x01, 0x04, 0x03]);
         assert!(as_bytes_slice::<u32>(&[]).is_empty());
+        as_bytes_slice_mut(&mut pair)[0] = 0xAA;
+        assert_eq!(pair[0], 0x01AA);
+        assert!(as_bytes_slice_mut::<u32>(&mut []).is_empty());
     }
 }

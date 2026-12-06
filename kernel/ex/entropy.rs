@@ -165,9 +165,18 @@ pub fn seed_csprng(info: &BootInfo) {
         let head = crate::mm::phys_to_virt(info.entropy).cast::<u8>();
         // SAFETY: `info.entropy` is the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
         // page in the direct map, read-only here prior to `ex::entropy::query`/`wipe`.
-        let slice =
-            unsafe { core::slice::from_raw_parts(head, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE) };
-        rng.mix(slice);
+        if let Some(view) = unsafe {
+            crate::foreign::ForeignSlice::from_raw(head, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE)
+        } {
+            let mut chunk = [0u8; 64];
+            let mut off = 0usize;
+            while off < view.len() {
+                let take = (view.len() - off).min(chunk.len());
+                let _ = view.copy_elements_at(off, &mut chunk[..take]);
+                rng.mix(&chunk[..take]);
+                off += take;
+            }
+        }
     }
 }
 

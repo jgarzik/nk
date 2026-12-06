@@ -1001,7 +1001,8 @@ unsafe fn parse_sid_hash(
                 }
                 continue;
             }
-            let sid_bytes = core::slice::from_raw_parts(entry.Sid.cast::<u8>(), len).to_vec();
+            let sid_bytes = crate::foreign::ForeignSlice::from_raw(entry.Sid.cast::<u8>(), len)
+                .and_then(|v| v.try_to_vec())?;
             let sa = SidAndAttributes {
                 sid: sid_bytes,
                 attributes: entry.Attributes,
@@ -1622,13 +1623,16 @@ pub unsafe extern "C" fn SeLocateProcessImageName(
     {
         path.image_path.clone()
     } else {
+        let mut raw = [0u8; nk_ntabi::process::IMAGE_FILE_NAME_LEN];
         // SAFETY: `process` is a live `EPROCESS` per contract.
-        let raw = unsafe {
-            core::slice::from_raw_parts(
+        if let Some(view) = unsafe {
+            crate::foreign::ForeignSlice::from_raw(
                 process.cast::<u8>().add(nk_ntabi::process::IMAGE_FILE_NAME),
                 nk_ntabi::process::IMAGE_FILE_NAME_LEN,
             )
-        };
+        } {
+            let _ = view.copy_elements_at(0, &mut raw);
+        }
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         raw[..end].iter().map(|&b| u16::from(b)).collect()
     };
