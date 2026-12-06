@@ -74,13 +74,16 @@ impl TableMem for Tables {
 struct Identity;
 
 impl nk_acpi::PhysMem for Identity {
-    fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
+    fn read(&self, addr: u64, dst: &mut [u8]) -> bool {
         if addr == 0 {
-            return None;
+            return false;
         }
         // SAFETY: firmware identity-maps the ACPI tables it advertises, and
         // nk-acpi bounds every length it asks for.
-        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
     }
 }
 
@@ -489,7 +492,15 @@ fn build_tables(
 }
 
 fn serial() -> Serial {
-    let spcr = nk_acpi::find_table(&Identity, efi::rsdp(), b"SPCR").and_then(nk_acpi::spcr);
+    let mut spcr_buf = [0u8; 256];
+    let spcr = nk_acpi::find_table(&Identity, efi::rsdp(), b"SPCR").and_then(|t| {
+        if t.len > spcr_buf.len()
+            || !<Identity as nk_acpi::PhysMem>::read(&Identity, t.addr, &mut spcr_buf[..t.len])
+        {
+            return None;
+        }
+        nk_acpi::spcr(&spcr_buf[..t.len])
+    });
     spcr.and_then(|s| Serial::from_spcr(s.mmio, s.interface, s.address))
         .unwrap_or(arch::DEFAULT_SERIAL)
 }
@@ -560,7 +571,15 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
             // SAFETY: module buffer came from `alloc_pages` and is read-only here.
             unsafe { efi::page_slice(m.phys, m.size as usize) as &[u8] }
         });
-    let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0");
+    let mut oem0_buf = [0u8; 256];
+    let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0").and_then(|t| {
+        if t.len > oem0_buf.len()
+            || !<Identity as nk_acpi::PhysMem>::read(&Identity, t.addr, &mut oem0_buf[..t.len])
+        {
+            return None;
+        }
+        Some(&oem0_buf[..t.len])
+    });
     info.entropy = entropy::gather(hive, oem0, started)?;
     drop(root_dir);
 

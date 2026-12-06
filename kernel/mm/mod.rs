@@ -28,7 +28,7 @@ pub mod vm;
 pub mod writer;
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion, regions};
+use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
 use nk_ke::BootOnce;
 use nk_mm::frames::{Layout, LayoutError, Within};
 
@@ -168,9 +168,11 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
     // SAFETY: the loader left `len` bytes of memory map at `phys` in
     // loader-reserved memory, reachable through the direct map and never
     // written again.
-    let map =
-        unsafe { core::slice::from_raw_parts(phys_to_virt(bm.mmap_phys), bm.mmap_len as usize) };
-    regions(map, bm.mmap_desc_size as usize)
+    let map: crate::foreign::ForeignSlice<'static, u8> = unsafe {
+        crate::foreign::ForeignSlice::from_raw(phys_to_virt(bm.mmap_phys), bm.mmap_len as usize)
+    }
+    .unwrap_or_else(crate::foreign::ForeignSlice::empty);
+    nk_bootinfo::regions_source(map, bm.mmap_desc_size as usize)
 }
 
 /// The memory firmware's runtime services use, code and data: what the

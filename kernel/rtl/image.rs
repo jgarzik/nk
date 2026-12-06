@@ -112,13 +112,13 @@ pub unsafe extern "C" fn RtlFindExportedRoutineByName(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    let name = unsafe {
-        let mut len = 0usize;
-        while len < 512 && routine_name.add(len).read() != 0 {
-            len += 1;
-        }
-        core::slice::from_raw_parts(routine_name, len)
-    };
+    let len = unsafe { crate::arch::bytes::scan8(routine_name, 0, 512) };
+    let mut name_buf = [0u8; 512];
+    // SAFETY: `len <= 512` bytes precede the NUL terminator.
+    if let Some(view) = unsafe { crate::foreign::ForeignSlice::from_raw(routine_name, len) } {
+        let _ = view.copy_elements_at(0, &mut name_buf[..len]);
+    }
+    let name = &name_buf[..len];
     let base = dll_base.addr() as u64;
     let found = ldr::with_module_view(base, |module, image| {
         if module.base != base {

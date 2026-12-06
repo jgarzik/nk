@@ -944,8 +944,15 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
     if !(8..=68).contains(&sid_len) {
         return STATUS_INVALID_SID;
     }
-    // SAFETY: `sid` has `sid_len` readable bytes.
-    let sid_slice = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+    let mut sid_buf = [0u8; 68];
+    // SAFETY: `sid` has `sid_len` readable bytes (`8..=68` checked above).
+    let Some(sid_view) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(sid.cast::<u8>(), sid_len) })
+    else {
+        return STATUS_INVALID_SID;
+    };
+    let _ = sid_view.copy_elements_at(0, &mut sid_buf[..sid_len]);
+    let sid_slice = &sid_buf[..sid_len];
     let member = if !token_handle.is_null() {
         let tok_ref = match crate::ob::handle::lookup::<token::TokenBody, crate::ob::handle::NoAccess>(
             nk_ntabi::ob::Handle::from_raw(token_handle),
@@ -1345,8 +1352,10 @@ pub unsafe extern "C" fn RtlOwnerAcesPresent(acl: *const u8) -> u8 {
                 && ace_type <= 3
                 && ace_size >= 8 + OWNER_RIGHTS_SID.len()
             {
-                let sid = core::slice::from_raw_parts(acl.add(off + 8), OWNER_RIGHTS_SID.len());
-                if sid == OWNER_RIGHTS_SID {
+                use nk_pod::ByteSource;
+                if crate::foreign::ForeignSlice::from_raw(acl.add(off + 8), OWNER_RIGHTS_SID.len())
+                    .is_some_and(|v| v.eq_at(0, &OWNER_RIGHTS_SID))
+                {
                     return 1;
                 }
             }
@@ -1393,8 +1402,13 @@ pub unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
         if parts.write_relative(&mut canonical).is_err() {
             return 0;
         }
-        let cur_bytes = core::slice::from_raw_parts(cur.cast::<u8>(), sd_length as usize);
-        let changed = cur_bytes != canonical.as_slice();
+        use nk_pod::ByteSource;
+        let Some(cur_view) =
+            crate::foreign::ForeignSlice::from_raw(cur.cast::<u8>(), sd_length as usize)
+        else {
+            return 0;
+        };
+        let changed = cur_view.len() != canonical.len() || !cur_view.eq_at(0, &canonical);
         if check_only != 0 {
             return u8::from(changed);
         }
@@ -1461,26 +1475,34 @@ pub unsafe extern "C" fn RtlReplaceSidInSd(
         if old_len == 0 || old_len != new_len {
             return STATUS_INVALID_PARAMETER;
         }
-        let old_slice = core::slice::from_raw_parts(old_sid.cast::<u8>(), old_len);
-        let new_slice = core::slice::from_raw_parts(new_sid.cast::<u8>(), new_len);
+        let Some(old_view) = crate::foreign::ForeignSlice::from_raw(old_sid.cast::<u8>(), old_len)
+        else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Some(new_view) = crate::foreign::ForeignSlice::from_raw(new_sid.cast::<u8>(), new_len)
+        else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let mut new_buf = [0u8; nk_se::SID_MAX_SIZE];
+        if new_len > new_buf.len() || !new_view.copy_elements_at(0, &mut new_buf[..new_len]) {
+            return STATUS_INVALID_PARAMETER;
+        }
         let (control, [owner, group, sacl, dacl]) = parts_of(sd.cast());
         let mut changes = 0u32;
         if !owner.is_null()
             && RtlLengthSid(owner.cast_mut().cast()) as usize == old_len
-            && core::slice::from_raw_parts(owner, old_len) == old_slice
+            && crate::foreign::ForeignSlice::from_raw(owner, old_len)
+                .is_some_and(|v| v.eq_foreign(old_view))
         {
-            owner
-                .cast_mut()
-                .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+            crate::arch::bytes::copy(owner.cast_mut(), new_buf.as_ptr(), new_len);
             changes += 1;
         }
         if !group.is_null()
             && RtlLengthSid(group.cast_mut().cast()) as usize == old_len
-            && core::slice::from_raw_parts(group, old_len) == old_slice
+            && crate::foreign::ForeignSlice::from_raw(group, old_len)
+                .is_some_and(|v| v.eq_foreign(old_view))
         {
-            group
-                .cast_mut()
-                .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+            crate::arch::bytes::copy(group.cast_mut(), new_buf.as_ptr(), new_len);
             changes += 1;
         }
         for acl in [sacl, dacl] {
@@ -1501,10 +1523,10 @@ pub unsafe extern "C" fn RtlReplaceSidInSd(
                 }
                 if ace_type <= 3 && ace_size >= 8 + old_len {
                     let sid_ptr = acl.add(off + 8);
-                    if core::slice::from_raw_parts(sid_ptr, old_len) == old_slice {
-                        sid_ptr
-                            .cast_mut()
-                            .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+                    if crate::foreign::ForeignSlice::from_raw(sid_ptr, old_len)
+                        .is_some_and(|v| v.eq_foreign(old_view))
+                    {
+                        crate::arch::bytes::copy(sid_ptr.cast_mut(), new_buf.as_ptr(), new_len);
                         changes += 1;
                     }
                 }
@@ -1529,8 +1551,13 @@ impl Copies {
         }
         // SAFETY: the block is fresh, `needed` bytes long, and the
         // kernel's own until it is returned.
-        let written =
-            parts.write_relative(unsafe { core::slice::from_raw_parts_mut(block, needed) });
+        let Some(mut dst) = (unsafe { crate::foreign::ForeignSliceMut::from_raw(block, needed) })
+        else {
+            // SAFETY: fresh pool block just allocated above.
+            let _ = unsafe { pool::free(block) };
+            return None;
+        };
+        let written = parts.write_relative_to(&mut dst);
         debug_assert_eq!(written, Ok(needed));
         Some(block)
     }

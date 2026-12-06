@@ -675,6 +675,122 @@ pub enum Bind {
     Own,
 }
 
+/// Copy a NUL-terminated ASCII string at `rva` from any [`nk_pod::ByteSource`]
+/// into `buf`, returning its byte length (excluding NUL).
+pub fn read_cstr_at(
+    image: &(impl nk_pod::ByteSource + ?Sized),
+    rva: u32,
+    buf: &mut [u8],
+) -> Result<usize, PeError> {
+    let start = rva as usize;
+    if start >= image.len() {
+        return Err(PeError::OutOfBounds);
+    }
+    let mut len = 0usize;
+    while start + len < image.len() {
+        let b = image.get_u8(start + len).ok_or(PeError::OutOfBounds)?;
+        if b == 0 {
+            return Ok(len);
+        }
+        if len < buf.len() {
+            buf[len] = b;
+        }
+        len += 1;
+    }
+    Err(PeError::OutOfBounds)
+}
+
+/// Fill the import address table of a mapped image through a
+/// [`nk_pod::ByteSource`] + [`nk_pod::ByteSink`] view without forming
+/// `&mut [u8]` over frames already mapped into a published read-only view.
+pub fn bind_imports_foreign<M: nk_pod::ByteSource + nk_pod::ByteSink>(
+    image: &mut M,
+    h: &Headers,
+    loaded_base: u64,
+    mut resolve: impl FnMut(&[u8], Symbol<'_>) -> Option<Bind>,
+) -> Result<(), PeError> {
+    let mut dll_buf = [0u8; 256];
+    let mut sym_buf = [0u8; 512];
+    for bind in [false, true] {
+        let Some(mut cur) = ImportCursor::new(h) else {
+            return Ok(());
+        };
+        loop {
+            let lookup = image.get_u32_le(cur.desc).ok_or(PeError::OutOfBounds)?;
+            let dll_rva = image
+                .get_u32_le(cur.desc.checked_add(12).ok_or(PeError::OutOfBounds)?)
+                .ok_or(PeError::OutOfBounds)?;
+            let iat = image
+                .get_u32_le(cur.desc.checked_add(16).ok_or(PeError::OutOfBounds)?)
+                .ok_or(PeError::OutOfBounds)?;
+            if dll_rva == 0 {
+                break;
+            }
+            let names = if lookup != 0 { lookup } else { iat } as usize;
+            let thunk_off = cur
+                .index
+                .checked_mul(8)
+                .and_then(|o| names.checked_add(o))
+                .ok_or(PeError::OutOfBounds)?;
+            let thunk = image.get_u64_le(thunk_off).ok_or(PeError::OutOfBounds)?;
+            if thunk == 0 {
+                cur.desc = cur
+                    .desc
+                    .checked_add(IMPORT_DESC_SIZE)
+                    .ok_or(PeError::OutOfBounds)?;
+                cur.index = 0;
+                continue;
+            }
+            let slot = cur
+                .index
+                .checked_mul(8)
+                .and_then(|o| u32::try_from(o).ok())
+                .and_then(|o| iat.checked_add(o))
+                .ok_or(PeError::OutOfBounds)?;
+            cur.index += 1;
+
+            let dll_len = read_cstr_at(image, dll_rva, &mut dll_buf)?;
+            let dll = &dll_buf[..dll_len.min(dll_buf.len())];
+            let (sym, name_rva, ordinal) = if thunk & ORDINAL_FLAG != 0 {
+                let ord = thunk as u16;
+                (Symbol::Ordinal(ord), 0u32, ord)
+            } else {
+                let rva = u32::try_from(thunk + 2).map_err(|_| PeError::OutOfBounds)?;
+                let sym_len = read_cstr_at(image, rva, &mut sym_buf)?;
+                (
+                    Symbol::Name(&sym_buf[..sym_len.min(sym_buf.len())]),
+                    rva,
+                    0u16,
+                )
+            };
+            let err = || PeError::Unresolved {
+                dll_rva,
+                name_rva,
+                ordinal,
+            };
+            match resolve(dll, sym).ok_or_else(err)? {
+                Bind::Address(addr) => {
+                    if bind && !image.put_u64_le(slot as usize, addr) {
+                        return Err(PeError::OutOfBounds);
+                    }
+                }
+                Bind::Own => {
+                    let own = image
+                        .get_u64_le(slot as usize)
+                        .ok_or(PeError::OutOfBounds)?;
+                    let inside = own
+                        .checked_sub(loaded_base)
+                        .is_some_and(|rva| rva < u64::from(h.size_of_image));
+                    if own == thunk || !inside {
+                        return Err(err());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fill the import address table of a mapped image that has been
 /// relocated to `loaded_base`. `resolve(dll, symbol)` says what to bind,
 /// or `None`; the first `None` aborts with [`PeError::Unresolved`]

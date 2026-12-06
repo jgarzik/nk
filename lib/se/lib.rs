@@ -267,6 +267,14 @@ impl Parts<'_> {
         self.write_ordered(out, false)
     }
 
+    /// Write the self-relative form into any [`nk_pod::ByteSink`].
+    pub fn write_relative_to(
+        &self,
+        out: &mut (impl nk_pod::ByteSink + ?Sized),
+    ) -> Result<usize, usize> {
+        self.write_ordered(out, false)
+    }
+
     /// Write the self-relative form into `out` as a query of an
     /// object's security lays it out (`SeQuerySecurityDescriptorInfo`):
     /// the header, then owner, group, DACL and SACL. `Err` with the
@@ -276,14 +284,21 @@ impl Parts<'_> {
     }
 
     /// The self-relative form, the SIDs before the lists or after.
-    fn write_ordered(&self, out: &mut [u8], sids_first: bool) -> Result<usize, usize> {
+    fn write_ordered(
+        &self,
+        out: &mut (impl nk_pod::ByteSink + ?Sized),
+        sids_first: bool,
+    ) -> Result<usize, usize> {
         let total = self.relative_length();
-        let Some(out) = out.get_mut(..total) else {
+        if out.cap() < total {
             return Err(total);
-        };
-        out.fill(0);
-        out[0] = SECURITY_DESCRIPTOR_REVISION;
-        out[2..4].copy_from_slice(&(self.control | SE_SELF_RELATIVE).to_le_bytes());
+        }
+        if !out.fill_at(0, total, 0)
+            || !out.put_u8(0, SECURITY_DESCRIPTOR_REVISION)
+            || !out.put_u16_le(2, self.control | SE_SELF_RELATIVE)
+        {
+            return Err(total);
+        }
         let mut at = RELATIVE_HEADER;
         // (the part, where in the header its offset goes)
         let (owner, group) = ((self.owner, 4), (self.group, 8));
@@ -295,8 +310,9 @@ impl Parts<'_> {
         };
         for (part, field) in order {
             if let Some(part) = part {
-                out[at..at + part.len()].copy_from_slice(part);
-                out[field..field + 4].copy_from_slice(&(at as u32).to_le_bytes());
+                if !out.put_at(at, part) || !out.put_u32_le(field, at as u32) {
+                    return Err(total);
+                }
                 at += aligned(part.len());
             }
         }

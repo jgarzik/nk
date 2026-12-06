@@ -139,8 +139,11 @@ pub unsafe extern "C" fn strstr(haystack: *const u8, needle: *const u8) -> *mut 
 /// # Safety
 /// `string` is NUL-terminated or at least `max` characters long.
 pub unsafe extern "C" fn strnlen(string: *const u8, max: usize) -> usize {
-    // SAFETY: per the contract; the string is not read past `max`.
-    crt::strnlen(unsafe { characters(string) }, max)
+    if string.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract; the string is not read past NUL or `max`.
+    unsafe { crate::arch::bytes::scan8(string, 0, max) }
 }
 
 /// [`isspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l),
@@ -659,13 +662,8 @@ pub unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
     if s.is_null() {
         return 0;
     }
-    for i in 0..maxlen {
-        // SAFETY: per the contract.
-        if unsafe { s.add(i).read_unaligned() } == 0 {
-            return i;
-        }
-    }
-    maxlen
+    // SAFETY: per the contract; stops at NUL or `maxlen`.
+    unsafe { crate::arch::bytes::scan16(s, 0, maxlen) }
 }
 
 /// [`_wtoi`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atoi-atoi-l-wtoi-wtoi-l):
@@ -979,17 +977,14 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
     if s.is_null() {
         return 0;
     }
-    let mut len = 0usize;
-    while len < 64 {
-        // SAFETY: caller guarantees NUL-terminated string.
-        if unsafe { s.add(len).read() } == 0 {
-            break;
-        }
-        len += 1;
+    // SAFETY: caller guarantees NUL-terminated string.
+    let len = unsafe { crate::arch::bytes::scan8(s, 0, 64) };
+    let mut buf = [0u8; 64];
+    // SAFETY: `len <= 64` bytes precede the NUL terminator.
+    if let Some(view) = unsafe { crate::foreign::ForeignSlice::from_raw(s, len) } {
+        let _ = view.copy_elements_at(0, &mut buf[..len]);
     }
-    // SAFETY: `len` bytes precede the NUL terminator.
-    let slice = unsafe { core::slice::from_raw_parts(s, len) };
-    nk_rtl::crt::parse_atol(slice)
+    nk_rtl::crt::parse_atol(&buf[..len])
 }
 
 /// `atoi`: parse a NUL-terminated ASCII decimal integer.
@@ -1211,18 +1206,17 @@ pub unsafe extern "C" fn memchr(
     character: i32,
     count: usize,
 ) -> *mut core::ffi::c_void {
-    if buf.is_null() {
+    if buf.is_null() || count == 0 {
         return core::ptr::null_mut();
     }
-    let needle = character as u8;
     let bytes = buf.cast::<u8>();
-    for i in 0..count {
-        // SAFETY: per caller contract.
-        if unsafe { bytes.add(i).read() } == needle {
-            return bytes.wrapping_add(i).cast_mut().cast();
-        }
+    // SAFETY: per caller contract; stops at the first match or `count`.
+    let idx = unsafe { crate::arch::bytes::scan8(bytes, character as u8, count) };
+    if idx < count {
+        bytes.wrapping_add(idx).cast_mut().cast()
+    } else {
+        core::ptr::null_mut()
     }
-    core::ptr::null_mut()
 }
 
 /// [`memcpy_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcpy-s-wmemcpy-s):
@@ -1245,17 +1239,17 @@ pub unsafe extern "C" fn memcpy_s(
     }
     if src.is_null() {
         // SAFETY: `dest` is non-null with capacity `dest_size`.
-        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        unsafe { crate::arch::bytes::fill(dest.cast::<u8>(), 0, dest_size) };
         return crt::EINVAL;
     }
     if dest_size < count {
         // SAFETY: `dest` is non-null with capacity `dest_size`.
-        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        unsafe { crate::arch::bytes::fill(dest.cast::<u8>(), 0, dest_size) };
         return crt::ERANGE;
     }
     // SAFETY: non-overlapping buffers validated above.
     unsafe {
-        core::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), count);
+        crate::arch::bytes::copy(dest.cast::<u8>(), src.cast::<u8>(), count);
     }
     0
 }

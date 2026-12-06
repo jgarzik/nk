@@ -199,18 +199,12 @@ pub fn power_off_or_halt() -> ! {
 fn acpi_pm1_power_off() {
     const SLP_TYP_MASK: u16 = 0x7 << 10;
     const SLP_EN: u16 = 1 << 13;
-    let Some(fadt) = platform::acpi_table(b"FACP", None, None) else {
+    let Some(s5) = platform::acpi_s5() else {
         return;
     };
-    let Some(dsdt) = platform::acpi_table(b"DSDT", None, None) else {
-        return;
-    };
-    let Some((typa, typb)) = nk_acpi::s5_sleep_type(dsdt) else {
-        return;
-    };
-    let regs = nk_acpi::pm_registers(fadt);
-    // regs[3] = PM1a_CNT, regs[4] = PM1b_CNT.
-    for (reg, typ) in [(regs[3], typa), (regs[4], typb)] {
+    let (typa, typb) = s5.slp_typ;
+    // pm1_cnt[0] = PM1a_CNT, pm1_cnt[1] = PM1b_CNT.
+    for (reg, typ) in [(s5.pm1_cnt[0], typa), (s5.pm1_cnt[1], typb)] {
         if let Some(r) = reg {
             let sleep_bits = ((u16::from(typ) & 0x7) << 10) | SLP_EN;
             match r.space {

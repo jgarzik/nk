@@ -22,6 +22,7 @@ name = "nk-bootinfo"
 version = "0.10.0"
 dependencies = [
  "nk-ntabi",
+ "nk-pod",
 ]
 
 [[package]]
@@ -61,6 +62,7 @@ dependencies = [
 name = "nk-fsrtl"
 version = "0.10.0"
 dependencies = [
+ "nk-pod",
  "nk-rtl",
 ]
 
@@ -77,6 +79,7 @@ name = "nk-io"
 version = "0.10.0"
 dependencies = [
  "nk-fsrtl",
+ "nk-pod",
 ]
 
 [[package]]
@@ -121,6 +124,9 @@ version = "0.10.0"
 [[package]]
 name = "nk-pe"
 version = "0.10.0"
+dependencies = [
+ "nk-pod",
+]
 
 [[package]]
 name = "nk-pnp"
@@ -149,11 +155,15 @@ name = "nk-rtl"
 version = "0.10.0"
 dependencies = [
  "nk-ntabi",
+ "nk-pod",
 ]
 
 [[package]]
 name = "nk-se"
 version = "0.10.0"
+dependencies = [
+ "nk-pod",
+]
 
 [[package]]
 name = "nk-selftest"

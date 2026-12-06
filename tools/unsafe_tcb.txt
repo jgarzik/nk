@@ -8,6 +8,7 @@ kernel/alpc/mod.rs
 kernel/alpc/msg.rs
 kernel/alpc/port.rs
 kernel/arch/aarch64/atomic.rs
+kernel/arch/aarch64/bytes.rs
 kernel/arch/aarch64/chkstk.rs
 kernel/arch/aarch64/clock.rs
 kernel/arch/aarch64/cpu.rs
@@ -25,6 +26,7 @@ kernel/arch/aarch64/user.rs
 kernel/arch/aarch64/variadic.rs
 kernel/arch/x86_64/apic.rs
 kernel/arch/x86_64/atomic.rs
+kernel/arch/x86_64/bytes.rs
 kernel/arch/x86_64/chkstk.rs
 kernel/arch/x86_64/clock.rs
 kernel/arch/x86_64/cpu.rs
@@ -82,6 +84,7 @@ kernel/ex/vsl.rs
 kernel/ex/wnf.rs
 kernel/ex/work.rs
 kernel/export/mod.rs
+kernel/foreign.rs
 kernel/fsrtl/acquire.rs
 kernel/fsrtl/context.rs
 kernel/fsrtl/device.rs

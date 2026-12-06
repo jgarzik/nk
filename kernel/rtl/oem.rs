@@ -399,17 +399,21 @@ pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
         return STATUS_INVALID_PARAMETER;
     }
     let src = if utf8_bytes == 0 {
-        &[][..]
+        crate::foreign::ForeignSlice::empty()
     } else {
         // SAFETY: per the contract.
-        unsafe { core::slice::from_raw_parts(utf8_src, utf8_bytes as usize) }
+        let Some(view) =
+            (unsafe { crate::foreign::ForeignSlice::from_raw(utf8_src, utf8_bytes as usize) })
+        else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        view
     };
     let max_units = (unicode_max_bytes / 2) as usize;
     let mut written_units = 0usize;
     let mut needed_units = 0usize;
     let mut overflow = false;
     let mut some_not_mapped = false;
-    let mut i = 0usize;
     let mut emit_char = |ch: char| {
         let mut pair = [0u16; 2];
         let enc = ch.encode_utf16(&mut pair);
@@ -426,28 +430,55 @@ pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
             }
         }
     };
-    while i < src.len() {
-        match core::str::from_utf8(&src[i..]) {
-            Ok(valid) => {
-                for ch in valid.chars() {
-                    emit_char(ch);
-                }
-                break;
-            }
-            Err(err) => {
-                let good = err.valid_up_to();
-                if good > 0 {
-                    // SAFETY: `valid_up_to` guarantees a valid UTF-8 prefix.
-                    let valid = unsafe { core::str::from_utf8_unchecked(&src[i..i + good]) };
+    let mut chunk = [0u8; 64];
+    let mut carry = 0usize;
+    let mut off = 0usize;
+    while off < src.len() || carry > 0 {
+        let take = (src.len() - off).min(chunk.len() - carry);
+        if take > 0 {
+            let _ = src.copy_elements_at(off, &mut chunk[carry..carry + take]);
+            off += take;
+        }
+        let filled = carry + take;
+        let at_eof = off == src.len();
+        let mut pos = 0usize;
+        carry = 0;
+        while pos < filled {
+            match core::str::from_utf8(&chunk[pos..filled]) {
+                Ok(valid) => {
                     for ch in valid.chars() {
                         emit_char(ch);
                     }
-                    i += good;
+                    pos = filled;
                 }
-                some_not_mapped = true;
-                let bad = err.error_len().unwrap_or(src.len() - i).max(1);
-                i += bad;
-                emit_char('\u{FFFD}');
+                Err(err) => {
+                    let good = err.valid_up_to();
+                    if good > 0 {
+                        if let Ok(valid) = core::str::from_utf8(&chunk[pos..pos + good]) {
+                            for ch in valid.chars() {
+                                emit_char(ch);
+                            }
+                        }
+                        pos += good;
+                    }
+                    match err.error_len() {
+                        Some(bad) => {
+                            some_not_mapped = true;
+                            pos += bad.max(1);
+                            emit_char('\u{FFFD}');
+                        }
+                        None if !at_eof => {
+                            carry = filled - pos;
+                            chunk.copy_within(pos..filled, 0);
+                            break;
+                        }
+                        None => {
+                            some_not_mapped = true;
+                            pos = filled;
+                            emit_char('\u{FFFD}');
+                        }
+                    }
+                }
             }
         }
     }

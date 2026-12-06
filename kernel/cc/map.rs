@@ -493,15 +493,18 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
 ) -> u8 {
     crate::ke::irql::expect_passive("CcUninitializeCacheMap");
     // SAFETY: per the contract.
-    let truncate = unsafe { truncate.as_ref() }.copied();
+    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
     // SAFETY: per the contract.
     let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
     let mut freed_pcm = core::ptr::null_mut();
     let outcome = loop {
         let mut m = MASTER.lock();
-        // SAFETY: as in `initialize`.
-        let scm = unsafe { sop.as_ref() }
-            .map_or(core::ptr::null_mut(), |s| s.SharedCacheMap.cast::<Scm>());
+        let scm = if sop.is_null() {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: as in `initialize`; raw field read avoids `&SECTION_OBJECT_POINTERS`.
+            unsafe { (&raw const (*sop).SharedCacheMap).read().cast::<Scm>() }
+        };
         // SAFETY: as in `initialize`.
         match unsafe { scm.as_ref() } {
             None => break None,

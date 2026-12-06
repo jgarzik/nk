@@ -74,9 +74,9 @@ pub fn controller_mmio_ranges(
 }
 
 /// Read it from the ACPI tables `find` returns.
-pub fn firmware<'a>(find: impl Fn(&[u8; 4]) -> Option<&'a [u8]>) -> Firmware {
+pub fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
     Firmware {
-        pm_timer: find(b"FACP").and_then(nk_acpi::pm_timer),
-        hpet: find(b"HPET").and_then(nk_acpi::hpet),
+        pm_timer: find(b"FACP").and_then(|t| nk_acpi::pm_timer(&t)),
+        hpet: find(b"HPET").and_then(|t| nk_acpi::hpet(&t)),
     }
 }

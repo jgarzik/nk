@@ -11,6 +11,8 @@
 //! - `8 + EaNameLength`: NUL terminator (`0`)
 //! - `9 + EaNameLength..9 + EaNameLength + EaValueLength`: opaque EA value
 
+use nk_pod::ByteSource;
+
 /// Minimum bytes in a single `FILE_FULL_EA_INFORMATION` entry (header + NUL).
 const MIN_ENTRY_LEN: usize = 9;
 
@@ -18,7 +20,7 @@ const MIN_ENTRY_LEN: usize = 9;
 /// every entry is well-formed and fits inside `buf`, or `Err(offset)` naming
 /// the byte offset of the first malformed entry (matching Windows
 /// `IoCheckEaBufferValidity` / `STATUS_EA_LIST_INCONSISTENT`).
-pub fn validate_full_ea_list(buf: &[u8]) -> Result<(), usize> {
+pub fn validate_full_ea_list(buf: &(impl ByteSource + ?Sized)) -> Result<(), usize> {
     if buf.len() < MIN_ENTRY_LEN {
         return Err(0);
     }
@@ -28,14 +30,9 @@ pub fn validate_full_ea_list(buf: &[u8]) -> Result<(), usize> {
         if rem < MIN_ENTRY_LEN {
             return Err(offset);
         }
-        let next = u32::from_le_bytes([
-            buf[offset],
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-        ]) as usize;
-        let name_len = usize::from(buf[offset + 5]);
-        let val_len = usize::from(u16::from_le_bytes([buf[offset + 6], buf[offset + 7]]));
+        let next = buf.get_u32_le(offset).ok_or(offset)? as usize;
+        let name_len = usize::from(buf.get_u8(offset + 5).ok_or(offset)?);
+        let val_len = usize::from(buf.get_u16_le(offset + 6).ok_or(offset)?);
         let entry_len = 8usize
             .checked_add(name_len)
             .and_then(|v| v.checked_add(1))
@@ -45,7 +42,7 @@ pub fn validate_full_ea_list(buf: &[u8]) -> Result<(), usize> {
             return Err(offset);
         }
         // `EaName` must be NUL-terminated at `offset + 8 + name_len`.
-        if buf[offset + 8 + name_len] != 0 {
+        if buf.get_u8(offset + 8 + name_len) != Some(0) {
             return Err(offset);
         }
         if next == 0 {
@@ -80,7 +77,7 @@ mod tests {
     #[test]
     fn valid_afd_open_packet_single_entry() {
         let pkt = pack_entry(0, 0, b"AfdOpenPacketXX", &[0u8; 40]);
-        assert_eq!(validate_full_ea_list(&pkt), Ok(()));
+        assert_eq!(validate_full_ea_list(pkt.as_slice()), Ok(()));
     }
 
     #[test]
@@ -92,7 +89,7 @@ mod tests {
         e1[0..4].copy_from_slice(&next.to_le_bytes());
         let e2 = pack_entry(0, 0, b"Second", b"xyz123");
         e1.extend_from_slice(&e2);
-        assert_eq!(validate_full_ea_list(&e1), Ok(()));
+        assert_eq!(validate_full_ea_list(e1.as_slice()), Ok(()));
     }
 
     #[test]
@@ -102,25 +99,25 @@ mod tests {
         // Missing NUL terminator
         let mut bad_nul = pack_entry(0, 0, b"Afd", b"12");
         bad_nul[8 + 3] = b'X';
-        assert_eq!(validate_full_ea_list(&bad_nul), Err(0));
+        assert_eq!(validate_full_ea_list(bad_nul.as_slice()), Err(0));
 
         // Truncated value
         let mut trunc = pack_entry(0, 0, b"Afd", b"1234");
         trunc.pop();
-        assert_eq!(validate_full_ea_list(&trunc), Err(0));
+        assert_eq!(validate_full_ea_list(trunc.as_slice()), Err(0));
 
         // Unaligned NextEntryOffset
         let mut unaligned = pack_entry(13, 0, b"A", b"1");
         unaligned.resize(32, 0);
-        assert_eq!(validate_full_ea_list(&unaligned), Err(0));
+        assert_eq!(validate_full_ea_list(unaligned.as_slice()), Err(0));
 
         // NextEntryOffset smaller than entry length
         let mut small_next = pack_entry(8, 0, b"AfdOpen", b"1234");
         small_next.resize(64, 0);
-        assert_eq!(validate_full_ea_list(&small_next), Err(0));
+        assert_eq!(validate_full_ea_list(small_next.as_slice()), Err(0));
 
         // NextEntryOffset pointing past end
         let oob = pack_entry(64, 0, b"Afd", b"1");
-        assert_eq!(validate_full_ea_list(&oob), Err(0));
+        assert_eq!(validate_full_ea_list(oob.as_slice()), Err(0));
     }
 }

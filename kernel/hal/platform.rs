@@ -7,7 +7,7 @@
 use crate::arch::platform::{self as arch_platform, Controllers};
 use crate::mm;
 use nk_acpi::{CensusError, PhysMem};
-use nk_bootinfo::{BootInfo, described};
+use nk_bootinfo::BootInfo;
 use nk_ke::BootOnce;
 
 /// One processor group, as on Windows: at most 64 logical processors.
@@ -54,6 +54,33 @@ pub fn boot_info() -> Option<&'static BootInfo> {
     BOOT.try_get().copied()
 }
 
+/// Cached ACPI S5 soft-off registers (`PM1a_CNT`, `PM1b_CNT`) and sleep type
+/// values (`SLP_TYPa`, `SLP_TYPb`) extracted once from FADT/DSDT during boot
+/// so power-off needs no allocation or ACPI table walks at arbitrary IRQL.
+#[derive(Clone, Copy)]
+pub struct AcpiS5 {
+    pub pm1_cnt: [Option<nk_acpi::PmRegister>; 2],
+    pub slp_typ: (u8, u8),
+}
+
+static ACPI_S5: BootOnce<Option<AcpiS5>> = BootOnce::new();
+
+/// Return the cached ACPI S5 soft-off descriptor, if FADT/DSDT provided one.
+pub fn acpi_s5() -> Option<AcpiS5> {
+    ACPI_S5.try_get().copied().flatten()
+}
+
+/// Read-only foreign view over the loader's UEFI memory map.
+fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
+    // SAFETY: the loader left the UEFI memory map in direct-mapped reserved memory.
+    unsafe {
+        crate::foreign::ForeignSlice::from_raw(
+            mm::phys_to_virt(info.mmap_phys),
+            info.mmap_len as usize,
+        )
+    }
+}
+
 /// Raw pointer to `length` bytes of memory the firmware described at physical
 /// address `at` in the kernel's direct map.
 ///
@@ -64,11 +91,9 @@ pub fn boot_info() -> Option<&'static BootInfo> {
 /// (such as FACS) only through volatile/atomic raw pointer operations.
 pub unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
     let info = boot_info()?;
-    // SAFETY: the loader left the UEFI memory map in direct-mapped reserved memory.
-    let map = unsafe {
-        core::slice::from_raw_parts(mm::phys_to_virt(info.mmap_phys), info.mmap_len as usize)
-    };
-    described(map, info.mmap_desc_size as usize, at, length as u64).then(|| mm::phys_to_virt(at))
+    let map = mmap_view(info)?;
+    nk_bootinfo::described_source(&map, info.mmap_desc_size as usize, at, length as u64)
+        .then(|| mm::phys_to_virt(at))
 }
 
 /// The physical address of the firmware's root ACPI table.
@@ -78,37 +103,44 @@ pub fn acpi_root() -> Option<u64> {
 }
 
 /// Every ACPI table a HAL hands an ACPI driver that asks for all of
-/// them (`nk_acpi::all_tables`), each the firmware's own memory.
-pub fn acpi_tables() -> impl Iterator<Item = &'static [u8]> {
+/// them (`nk_acpi::all_tables`), as validated physical spans.
+pub fn acpi_table_spans() -> impl Iterator<Item = nk_acpi::TableRef> {
     boot_info().into_iter().flat_map(|info| {
-        // The tables are collected while the map of physical memory is
-        // borrowed, and outlive it: firmware memory in the direct map.
         let memory = DirectMap(info);
-        let tables: alloc::vec::Vec<(*const u8, usize)> = nk_acpi::all_tables(&memory, info.rsdp)
-            .map(|table| (table.as_ptr(), table.len()))
-            .collect();
-        tables.into_iter().map(|(at, length)| {
-            // SAFETY: as in `acpi_table`.
-            unsafe { core::slice::from_raw_parts(at, length) }
-        })
+        let tables: alloc::vec::Vec<nk_acpi::TableRef> =
+            nk_acpi::all_tables(&memory, info.rsdp).collect();
+        tables.into_iter()
     })
 }
 
-/// The firmware's ACPI table of the signature `signature`, as a HAL
-/// answers an ACPI driver's request for it (`nk_acpi::lookup`). The
-/// table is the firmware's own memory, which nothing reuses.
+/// Validated physical span of the firmware ACPI table matching `signature`
+/// (and optional OEM IDs), without forming `&'static [u8]` over firmware memory.
+pub fn acpi_table_span(
+    signature: &[u8; 4],
+    oem_id: Option<&[u8; 6]>,
+    oem_table_id: Option<&[u8; 8]>,
+) -> Option<nk_acpi::TableRef> {
+    let info = boot_info()?;
+    nk_acpi::lookup(&DirectMap(info), info.rsdp, signature, oem_id, oem_table_id)
+}
+
+/// Owned copy of the firmware ACPI table matching `signature` (and optional
+/// OEM IDs) for safe in-kernel parsing without `&'static [u8]` over firmware RAM.
 pub fn acpi_table(
     signature: &[u8; 4],
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
-) -> Option<&'static [u8]> {
-    let info = boot_info()?;
-    let memory = DirectMap(info);
-    let table = nk_acpi::lookup(&memory, info.rsdp, signature, oem_id, oem_table_id)?;
-    // SAFETY: `DirectMap` hands out firmware memory in the direct map,
-    // mapped and unchanged for the life of the kernel; the slice's
-    // lifetime was tied to the local `DirectMap` only.
-    Some(unsafe { core::slice::from_raw_parts(table.as_ptr(), table.len()) })
+) -> Option<alloc::vec::Vec<u8>> {
+    let span = acpi_table_span(signature, oem_id, oem_table_id)?;
+    copy_table(span)
+}
+
+/// Copy a validated firmware ACPI table into an owned kernel `Vec<u8>`.
+fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: `DirectMap` already verified `[span.addr, span.addr + span.len)`
+    // lies within a mapped firmware region.
+    unsafe { crate::foreign::ForeignSlice::from_raw(mm::phys_to_virt(span.addr), span.len) }?
+        .try_to_vec()
 }
 
 /// Machine-wide reserved physical `(start, length)` ranges collected from UEFI
@@ -124,12 +156,10 @@ pub struct ReservedPhysicalRanges {
 pub fn reserved_physical_ranges() -> ReservedPhysicalRanges {
     let mut ram = alloc::vec::Vec::new();
     let mut mmio = alloc::vec::Vec::new();
-    if let Some(info) = boot_info() {
-        // SAFETY: loader left the UEFI memory map in direct-mapped reserved memory.
-        let map = unsafe {
-            core::slice::from_raw_parts(mm::phys_to_virt(info.mmap_phys), info.mmap_len as usize)
-        };
-        for r in nk_bootinfo::regions(map, info.mmap_desc_size as usize) {
+    if let Some(info) = boot_info()
+        && let Some(map) = mmap_view(info)
+    {
+        for r in nk_bootinfo::regions_source(&map, info.mmap_desc_size as usize) {
             let len = r.pages.saturating_mul(4096);
             if len == 0 {
                 continue;
@@ -167,20 +197,25 @@ pub fn get() -> &'static Platform {
 struct DirectMap<'a>(&'a BootInfo);
 
 impl PhysMem for DirectMap<'_> {
-    fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        // SAFETY: the loader left the memory map in reserved memory that
-        // the direct map covers.
-        let map = unsafe {
-            core::slice::from_raw_parts(
-                mm::phys_to_virt(self.0.mmap_phys),
-                self.0.mmap_len as usize,
-            )
+    fn read(&self, addr: u64, dst: &mut [u8]) -> bool {
+        let Some(map) = mmap_view(self.0) else {
+            return false;
         };
-        described(map, self.0.mmap_desc_size as usize, addr, len as u64).then(|| {
-            // SAFETY: the range lies in one mapped firmware region, and
-            // firmware does not change its tables after boot services.
-            unsafe { core::slice::from_raw_parts(mm::phys_to_virt(addr), len) }
-        })
+        if !nk_bootinfo::described_source(
+            &map,
+            self.0.mmap_desc_size as usize,
+            addr,
+            dst.len() as u64,
+        ) {
+            return false;
+        }
+        // SAFETY: the range lies within a mapped firmware region in the direct map.
+        let Some(view) =
+            (unsafe { crate::foreign::ForeignSlice::from_raw(mm::phys_to_virt(addr), dst.len()) })
+        else {
+            return false;
+        };
+        view.copy_elements_at(0, dst)
     }
 }
 
@@ -188,8 +223,9 @@ impl PhysMem for DirectMap<'_> {
 pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     let mem = DirectMap(info);
-    let table = nk_acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
-    let madt = nk_acpi::madt(table).ok_or("the ACPI MADT is malformed")?;
+    let madt_ref = nk_acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
+    let madt_bytes = copy_table(madt_ref).ok_or("no memory for ACPI MADT")?;
+    let madt = nk_acpi::madt(&madt_bytes).ok_or("the ACPI MADT is malformed")?;
 
     let mut cpus = [Cpu { hw_id: 0, uid: 0 }; MAX_CPUS];
     let listed = madt.entries().filter_map(|e| arch_platform::usable_cpu(&e));
@@ -204,17 +240,32 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
         kprintln!("hal: more than {MAX_CPUS} processors; the rest stay off");
     }
     let mut ecam = [None; MAX_ECAM];
-    if let Some(table) = nk_acpi::find_table(&mem, info.rsdp, b"MCFG") {
-        for (slot, entry) in ecam.iter_mut().zip(nk_acpi::mcfg(table)) {
+    if let Some(mcfg_ref) = nk_acpi::find_table(&mem, info.rsdp, b"MCFG")
+        && let Some(mcfg_bytes) = copy_table(mcfg_ref)
+    {
+        for (slot, entry) in ecam.iter_mut().zip(nk_acpi::mcfg(&mcfg_bytes)) {
             *slot = Some(entry);
         }
     }
+    let s5 = nk_acpi::lookup(&mem, info.rsdp, b"FACP", None, None)
+        .and_then(copy_table)
+        .and_then(|fadt| {
+            let dsdt =
+                nk_acpi::lookup(&mem, info.rsdp, b"DSDT", None, None).and_then(copy_table)?;
+            let slp_typ = nk_acpi::s5_sleep_type(&dsdt)?;
+            let regs = nk_acpi::pm_registers(&fadt);
+            Some(AcpiS5 {
+                pm1_cnt: [regs[3], regs[4]],
+                slp_typ,
+            })
+        });
+    let _ = ACPI_S5.try_init(s5);
     let platform = PLATFORM.init(Platform {
         cpus,
         ncpus: n,
         controllers: Controllers::from_madt(&madt),
         firmware: arch_platform::firmware(|signature| {
-            nk_acpi::find_table(&mem, info.rsdp, signature)
+            nk_acpi::find_table(&mem, info.rsdp, signature).and_then(copy_table)
         }),
         ecam,
     });

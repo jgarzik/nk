@@ -875,10 +875,7 @@ pub(crate) fn query_system_information(
                         (STATUS_INVALID_PARAMETER, 0)
                     } else {
                         let copy_res = if byte_len > 0 {
-                            // SAFETY: `units` holds `byte_len` valid initialized bytes.
-                            let bytes = unsafe {
-                                core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), byte_len)
-                            };
+                            let bytes = nk_pod::as_bytes_slice(&units);
                             // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
                             // (validated against `max_len >= byte_len` above).
                             unsafe {

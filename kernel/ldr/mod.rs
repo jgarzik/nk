@@ -971,17 +971,24 @@ fn load_image(
         shared: false,
     };
 
-    // Build the image through the direct map, which is always writable;
-    // the driver's own view gets each section's real protection.
-    // SAFETY: the frames were just allocated for this image and nothing
-    // else references them until they are mapped below.
-    let mem = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
-    if let Err(e) = pe
-        .map_into(mem)
-        .and_then(|()| nk_pe::relocate(mem, &h, base))
+    // Build, relocate, and seed `__security_cookie` through the direct map
+    // while the frames are exclusively owned and not yet mapped into any
+    // published view.
     {
-        release(&image, false);
-        return Err(LoadError::Pe(e));
+        // SAFETY: the frames were just allocated for this image and nothing
+        // else references them until `map_view` below.
+        let mem =
+            unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+        if let Err(e) = pe
+            .map_into(mem)
+            .and_then(|()| nk_pe::relocate(mem, &h, base))
+        {
+            release(&image, false);
+            return Err(LoadError::Pe(e));
+        }
+        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
+            mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
+        }
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
         release(&image, false);
@@ -1070,7 +1077,15 @@ fn load_image(
                 }
             }
         };
-        let bound = nk_pe::bind_imports(mem, &h, base, resolver);
+        // SAFETY: `phys` holds `pages * PAGE_SIZE` direct-mapped bytes for this
+        // image; `ForeignSliceMut` binds IAT slots without forming `&mut [u8]`
+        // over frames already mapped in `view`.
+        let Some(mut img_rw) = (unsafe {
+            crate::foreign::ForeignSliceMut::from_raw(mm::phys_to_virt(phys), pages * PAGE_SIZE)
+        }) else {
+            return Err(LoadError::NoMemory);
+        };
+        let bound = nk_pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
         bound.map_err(|e| match (e, unusable) {
             (PeError::Unresolved { .. }, Some(unusable)) => unusable,
             (
@@ -1080,18 +1095,23 @@ fn load_image(
                     ordinal,
                 },
                 None,
-            ) => LoadError::Unresolved {
-                module: nk_pe::cstr_at(mem, dll_rva).map(lossy).unwrap_or_default(),
-                symbol: match nk_pe::cstr_at(mem, name_rva) {
-                    Ok(name) if name_rva != 0 => lossy(name),
-                    _ => alloc::format!("#{ordinal}"),
-                },
-            },
+            ) => {
+                let mut dll_buf = [0u8; 256];
+                let mut sym_buf = [0u8; 512];
+                let module = nk_pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
+                    .map(|n| lossy(&dll_buf[..n.min(dll_buf.len())]))
+                    .unwrap_or_default();
+                let symbol = if name_rva != 0 {
+                    nk_pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
+                        .map(|n| lossy(&sym_buf[..n.min(sym_buf.len())]))
+                        .unwrap_or_else(|_| alloc::format!("#{ordinal}"))
+                } else {
+                    alloc::format!("#{ordinal}")
+                };
+                LoadError::Unresolved { module, symbol }
+            }
             (other, _) => LoadError::Pe(other),
         })?;
-        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
-            mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
-        }
         for rva in (0..h.size_of_image).step_by(PAGE_SIZE) {
             if let Some(flags) = pe.page_flags(rva) {
                 let prot = Prot {
@@ -1112,7 +1132,7 @@ fn load_image(
         unmap_view(view, pages);
         return Err(e);
     }
-    arch::sync_icache(mem.as_ptr(), mem.len());
+    arch::sync_icache(mm::phys_to_virt(phys), pages * PAGE_SIZE);
     Ok(image)
 }
 
@@ -1334,16 +1354,24 @@ fn load_session_inner(
     };
     let entry = base + u64::from(h.entry_rva);
 
-    // SAFETY: freshly allocated frames for the initial session template.
-    let mem = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
-    if let Err(e) = pe
-        .map_into(mem)
-        .and_then(|()| nk_pe::relocate(mem, &h, base))
+    // Build, relocate, and seed `__security_cookie` while the session template
+    // frames are exclusively owned and not yet mapped into `view`.
     {
-        mm::session::free_session_image_va(base, pages);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(phys, pages) };
-        return Err(LoadError::Pe(e));
+        // SAFETY: freshly allocated frames for the initial session template.
+        let mem =
+            unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+        if let Err(e) = pe
+            .map_into(mem)
+            .and_then(|()| nk_pe::relocate(mem, &h, base))
+        {
+            mm::session::free_session_image_va(base, pages);
+            // SAFETY: physical frames are unmapped and no longer referenced.
+            unsafe { mm::free_frames(phys, pages) };
+            return Err(LoadError::Pe(e));
+        }
+        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
+            mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
+        }
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
         mm::session::free_session_image_va(base, pages);
@@ -1437,7 +1465,15 @@ fn load_session_inner(
                 }
             }
         };
-        let bound = nk_pe::bind_imports(mem, &h, base, resolver);
+        // SAFETY: `phys` holds `pages * PAGE_SIZE` direct-mapped bytes for this
+        // session template; `ForeignSliceMut` avoids `&mut [u8]` over frames
+        // already mapped in `view`.
+        let Some(mut img_rw) = (unsafe {
+            crate::foreign::ForeignSliceMut::from_raw(mm::phys_to_virt(phys), pages * PAGE_SIZE)
+        }) else {
+            return Err(LoadError::NoMemory);
+        };
+        let bound = nk_pe::bind_imports_foreign(&mut img_rw, &h, base, resolver);
         bound.map_err(|e| match (e, unusable) {
             (PeError::Unresolved { .. }, Some(unusable)) => unusable,
             (
@@ -1447,18 +1483,23 @@ fn load_session_inner(
                     ordinal,
                 },
                 None,
-            ) => LoadError::Unresolved {
-                module: nk_pe::cstr_at(mem, dll_rva).map(lossy).unwrap_or_default(),
-                symbol: match nk_pe::cstr_at(mem, name_rva) {
-                    Ok(n) if name_rva != 0 => lossy(n),
-                    _ => alloc::format!("#{ordinal}"),
-                },
-            },
+            ) => {
+                let mut dll_buf = [0u8; 256];
+                let mut sym_buf = [0u8; 512];
+                let module = nk_pe::read_cstr_at(&img_rw, dll_rva, &mut dll_buf)
+                    .map(|n| lossy(&dll_buf[..n.min(dll_buf.len())]))
+                    .unwrap_or_default();
+                let symbol = if name_rva != 0 {
+                    nk_pe::read_cstr_at(&img_rw, name_rva, &mut sym_buf)
+                        .map(|n| lossy(&sym_buf[..n.min(sym_buf.len())]))
+                        .unwrap_or_else(|_| alloc::format!("#{ordinal}"))
+                } else {
+                    alloc::format!("#{ordinal}")
+                };
+                LoadError::Unresolved { module, symbol }
+            }
             (other, _) => LoadError::Pe(other),
         })?;
-        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
-            mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
-        }
 
         let Ok(mut template) = crate::rt::try_vec_with_capacity(pages) else {
             return Err(LoadError::NoMemory);
@@ -1474,8 +1515,9 @@ fn load_session_inner(
                 };
                 let pa = phys + u64::from(rva);
                 let map_pa = if prot.write {
+                    use nk_pod::ByteSource;
                     let mut init = alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
-                    init.copy_from_slice(&mem[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+                    let _ = img_rw.copy_at(i * PAGE_SIZE, &mut init);
                     let Some(priv_pa) = mm::alloc_frames(1) else {
                         mm::session::unmap_session_image_range(pdpt, base, i);
                         return Err(LoadError::NoMemory);
@@ -1545,7 +1587,7 @@ fn load_session_inner(
     }
 
     mm::session::flush_session_image_range(base, pages);
-    arch::sync_icache(mem.as_ptr(), mem.len());
+    arch::sync_icache(mm::phys_to_virt(phys), pages * PAGE_SIZE);
     SESSION_IMAGES.lock().push(SessionImage {
         name: String::from(name),
         base,

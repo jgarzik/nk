@@ -58,12 +58,8 @@ pub unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: *const 
     let (length, maximum) = if source.is_null() {
         (0, 0)
     } else {
-        let mut chars = 0;
-        // SAFETY: the caller guarantees a terminator, and every byte
-        // before it is readable.
-        while chars < counted::INIT_STRING_SCAN && unsafe { source.add(chars).read() } != 0 {
-            chars += 1;
-        }
+        // SAFETY: the caller guarantees a terminator, and every byte before it is readable.
+        let chars = unsafe { crate::arch::bytes::scan8(source, 0, counted::INIT_STRING_SCAN) };
         counted::init_string_lengths(chars)
     };
     // SAFETY: the caller guarantees `destination` is writable.

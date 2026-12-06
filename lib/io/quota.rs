@@ -7,6 +7,8 @@
 //! - `8..40`: `ChangeTime`, `QuotaUsed`, `QuotaThreshold`, `QuotaLimit` (`4 * i64`)
 //! - `40..40 + SidLength`: valid Windows `SID` (revision == 1, `SubAuthorityCount <= 15`)
 
+use nk_pod::ByteSource;
+
 /// Minimum bytes in a `FILE_QUOTA_INFORMATION` entry (`0x28` header + `0x0C` min SID).
 const MIN_QUOTA_ENTRY: usize = 0x34;
 /// Offset of `Sid` inside `FILE_QUOTA_INFORMATION`.
@@ -26,7 +28,10 @@ pub enum QuotaError {
 }
 
 /// Validate a packed `FILE_QUOTA_INFORMATION` buffer.
-pub fn validate_quota_list(buf: &[u8], base_aligned_8: bool) -> Result<(), QuotaError> {
+pub fn validate_quota_list(
+    buf: &(impl ByteSource + ?Sized),
+    base_aligned_8: bool,
+) -> Result<(), QuotaError> {
     if buf.len() > i32::MAX as usize {
         return Err(QuotaError::LengthTooLarge);
     }
@@ -39,8 +44,13 @@ pub fn validate_quota_list(buf: &[u8], base_aligned_8: bool) -> Result<(), Quota
         if rem < MIN_QUOTA_ENTRY {
             return Err(QuotaError::Inconsistent(offset));
         }
-        let sid_rev = buf[offset + SID_OFFSET];
-        let sub_auth = usize::from(buf[offset + SID_OFFSET + 1]);
+        let sid_rev = buf
+            .get_u8(offset + SID_OFFSET)
+            .ok_or(QuotaError::Inconsistent(offset))?;
+        let sub_auth = usize::from(
+            buf.get_u8(offset + SID_OFFSET + 1)
+                .ok_or(QuotaError::Inconsistent(offset))?,
+        );
         if sid_rev != 1 || sub_auth > MAX_SUB_AUTHORITIES {
             return Err(QuotaError::Inconsistent(offset));
         }
@@ -49,21 +59,15 @@ pub fn validate_quota_list(buf: &[u8], base_aligned_8: bool) -> Result<(), Quota
         if rem < entry_len {
             return Err(QuotaError::Inconsistent(offset));
         }
-        let declared_sid_len = u32::from_le_bytes([
-            buf[offset + 4],
-            buf[offset + 5],
-            buf[offset + 6],
-            buf[offset + 7],
-        ]) as usize;
+        let declared_sid_len = buf
+            .get_u32_le(offset + 4)
+            .ok_or(QuotaError::Inconsistent(offset))? as usize;
         if declared_sid_len != actual_sid_len {
             return Err(QuotaError::Inconsistent(offset));
         }
-        let next = u32::from_le_bytes([
-            buf[offset],
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-        ]);
+        let next = buf
+            .get_u32_le(offset)
+            .ok_or(QuotaError::Inconsistent(offset))?;
         if next == 0 {
             return Ok(());
         }
@@ -101,7 +105,7 @@ mod tests {
     #[test]
     fn valid_single_and_chained_quota_entries() {
         let single = pack_quota(0, &[18]);
-        assert_eq!(validate_quota_list(&single, true), Ok(()));
+        assert_eq!(validate_quota_list(single.as_slice(), true), Ok(()));
 
         let mut e1 = pack_quota(0, &[18]);
         let pad = (8 - (e1.len() % 8)) % 8;
@@ -110,14 +114,14 @@ mod tests {
         e1[0..4].copy_from_slice(&next.to_le_bytes());
         let e2 = pack_quota(0, &[32, 544]);
         e1.extend_from_slice(&e2);
-        assert_eq!(validate_quota_list(&e1, true), Ok(()));
+        assert_eq!(validate_quota_list(e1.as_slice(), true), Ok(()));
     }
 
     #[test]
     fn rejects_misaligned_bad_sid_and_bad_next() {
         let good = pack_quota(0, &[18]);
         assert_eq!(
-            validate_quota_list(&good, false),
+            validate_quota_list(good.as_slice(), false),
             Err(QuotaError::Misaligned)
         );
         assert_eq!(
@@ -128,21 +132,21 @@ mod tests {
         let mut bad_rev = good.clone();
         bad_rev[SID_OFFSET] = 2;
         assert_eq!(
-            validate_quota_list(&bad_rev, true),
+            validate_quota_list(bad_rev.as_slice(), true),
             Err(QuotaError::Inconsistent(0))
         );
 
         let mut bad_sid_len = good.clone();
         bad_sid_len[4..8].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(
-            validate_quota_list(&bad_sid_len, true),
+            validate_quota_list(bad_sid_len.as_slice(), true),
             Err(QuotaError::Inconsistent(0))
         );
 
         let mut unaligned_next = pack_quota(0x34, &[18]);
         unaligned_next.resize(0x80, 0);
         assert_eq!(
-            validate_quota_list(&unaligned_next, true),
+            validate_quota_list(unaligned_next.as_slice(), true),
             Err(QuotaError::Inconsistent(0))
         );
     }

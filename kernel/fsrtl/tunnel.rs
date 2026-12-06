@@ -131,14 +131,14 @@ pub unsafe extern "C" fn FsRtlAddToTunnelCache(
     }
     // SAFETY: per the contract.
     unsafe {
+        let Some(data_view) = crate::foreign::ForeignSlice::from_raw(data, data_length as usize)
+        else {
+            return;
+        };
         let (Some(short), Some(long), Some(data)) = (
             copied(Wide::of(short).units()),
             copied(Wide::of(long).units()),
-            copied(
-                core::slice::from_raw_parts(data, data_length as usize)
-                    .iter()
-                    .copied(),
-            ),
+            data_view.try_to_vec(),
         ) else {
             return;
         };

@@ -241,12 +241,14 @@ unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     }
 }
 
-/// Obtain a mutable slice over the IRP's writable output buffer (`SystemBuffer`,
-/// or `UserBuffer` for kernel-mode callers without a `SystemBuffer`).
+/// Obtain a mutable foreign byte view over the IRP's writable output buffer
+/// (`SystemBuffer`, MDL mapping, or `UserBuffer` for kernel-mode callers).
 ///
 /// # Safety
 /// `irp_ptr` is a live directory-control IRP owned by the caller.
-unsafe fn irp_output_slice<'a>(irp_ptr: *mut IRP) -> Option<&'a mut [u8]> {
+unsafe fn irp_output_view<'a>(
+    irp_ptr: *mut IRP,
+) -> Option<crate::foreign::ForeignSliceMut<'a, u8>> {
     // SAFETY: per caller contract.
     unsafe {
         let loc = (*irp_ptr).CurrentStackLocation;
@@ -277,11 +279,7 @@ unsafe fn irp_output_slice<'a>(irp_ptr: *mut IRP) -> Option<&'a mut [u8]> {
         } else {
             core::ptr::null_mut()
         };
-        if buf.is_null() {
-            None
-        } else {
-            Some(core::slice::from_raw_parts_mut(buf, len))
-        }
+        crate::foreign::ForeignSliceMut::from_raw(buf, len)
     }
 }
 
@@ -523,14 +521,14 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                     });
                 } else if node.buffer.has_pending() {
                     if node.ignore_buffer || node.buffer.is_overflowed() {
-                        let _ = node.buffer.drain_into(&mut []);
+                        node.buffer.clear();
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
                             status: STATUS_NOTIFY_ENUM_DIR,
                             information: 0,
                         });
-                    } else if let Some(dst) = irp_output_slice(notify_irp) {
-                        match node.buffer.drain_into(dst) {
+                    } else if let Some(mut dst) = irp_output_view(notify_irp) {
+                        match node.buffer.drain_into(&mut dst) {
                             Some(n) => {
                                 immediate = Some(NotifyCompletion {
                                     irp: notify_irp,
@@ -547,7 +545,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                             }
                         }
                     } else {
-                        let _ = node.buffer.drain_into(&mut []);
+                        node.buffer.clear();
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
                             status: STATUS_NOTIFY_ENUM_DIR,
@@ -778,6 +776,17 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
         return;
     }
 
+    /// Snapshot of one matching watch collected before invoking driver callbacks
+    /// so no `&mut NotifyChange` reference is held across a recursive callback.
+    struct NotifyCandidate {
+        watch_id: u64,
+        fs_context: *mut c_void,
+        subject_context: *mut c_void,
+        traverse_callback: *const c_void,
+        filter_callback: *const c_void,
+        rel: Vec<u16>,
+    }
+
     /// Releases `REAL_NOTIFY_SYNC` and drops owned buffers if a driver
     /// traverse/filter callback raises.
     struct NotifyReportGuard {
@@ -785,7 +794,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
         completions: Vec<NotifyCompletion>,
         target: Vec<u16>,
         stream: Vec<u16>,
-        rel: Option<Vec<u16>>,
+        candidates: Vec<NotifyCandidate>,
     }
     impl Drop for NotifyReportGuard {
         fn drop(&mut self) {
@@ -808,20 +817,21 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
             completions: Vec::new(),
             target,
             stream,
-            rel: None,
+            candidates: Vec::new(),
         },
         |g| {
+            // Phase 1: snapshot matching watches under `notify_sync` with no
+            // driver callbacks invoked while borrowing any `NotifyChange`.
             // SAFETY: holding `notify_sync`.
             unsafe {
                 let mut cur = (*notify_list).Flink;
                 while !cur.is_null() && cur != notify_list {
                     let next = (*cur).Flink;
-                    let node = &mut *cur.cast::<NotifyChange>();
-
+                    let node = &*cur.cast::<NotifyChange>();
                     if !node.cleanup_seen
                         && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
                     {
-                        g.rel = if node.full_dir_name.is_empty() && !g.target.is_empty() {
+                        let rel = if node.full_dir_name.is_empty() && !g.target.is_empty() {
                             Some(g.target.clone())
                         } else {
                             let stream_opt = (!g.stream.is_empty()).then_some(g.stream.as_slice());
@@ -832,33 +842,71 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                                 stream_opt,
                             )
                         };
-                        if g.rel.is_some() {
-                            let mut allow = true;
-                            if !node.traverse_callback.is_null() && !target_context.is_null() {
-                                allow = (seh::call(
-                                    node.traverse_callback.addr(),
-                                    [
-                                        node.fs_context.addr(),
-                                        target_context.addr(),
-                                        node.subject_context.addr(),
-                                        0,
-                                    ],
-                                    &Guard::Nothing,
-                                ) as u8)
-                                    != 0;
-                            }
-                            if allow && !node.filter_callback.is_null() && !filter_context.is_null()
-                            {
-                                allow = (seh::call(
-                                    node.filter_callback.addr(),
-                                    [node.fs_context.addr(), filter_context.addr(), 0, 0],
-                                    &Guard::Nothing,
-                                ) as u8)
-                                    != 0;
-                            }
-                            if let Some(rel) = g.rel.take()
-                                && allow
-                            {
+                        if let Some(rel) = rel {
+                            g.candidates.push(NotifyCandidate {
+                                watch_id: node.watch_id,
+                                fs_context: node.fs_context,
+                                subject_context: node.subject_context,
+                                traverse_callback: node.traverse_callback,
+                                filter_callback: node.filter_callback,
+                                rel,
+                            });
+                        }
+                    }
+                    cur = next;
+                }
+            }
+
+            // Phase 2: evaluate callbacks with no `&mut NotifyChange` alive,
+            // then re-locate each watch by `watch_id` before mutating it.
+            let mut idx = 0usize;
+            while idx < g.candidates.len() {
+                let (watch_id, fs_context, subject_context, traverse_cb, filter_cb) = {
+                    let c = &g.candidates[idx];
+                    (
+                        c.watch_id,
+                        c.fs_context,
+                        c.subject_context,
+                        c.traverse_callback,
+                        c.filter_callback,
+                    )
+                };
+                let mut allow = true;
+                // SAFETY: driver callbacks invoked via `seh::call` with `NotifyReportGuard` active.
+                unsafe {
+                    if !traverse_cb.is_null() && !target_context.is_null() {
+                        allow = (seh::call(
+                            traverse_cb.addr(),
+                            [
+                                fs_context.addr(),
+                                target_context.addr(),
+                                subject_context.addr(),
+                                0,
+                            ],
+                            &Guard::Nothing,
+                        ) as u8)
+                            != 0;
+                    }
+                    if allow && !filter_cb.is_null() && !filter_context.is_null() {
+                        allow = (seh::call(
+                            filter_cb.addr(),
+                            [fs_context.addr(), filter_context.addr(), 0, 0],
+                            &Guard::Nothing,
+                        ) as u8)
+                            != 0;
+                    }
+                }
+                if allow {
+                    let rel = core::mem::take(&mut g.candidates[idx].rel);
+                    // SAFETY: still holding `notify_sync`; re-find watch by `watch_id`
+                    // in case a recursive callback mutated `notify_list`.
+                    unsafe {
+                        let mut cur = (*notify_list).Flink;
+                        while !cur.is_null() && cur != notify_list {
+                            let node_ptr = cur.cast::<NotifyChange>();
+                            let next = (*cur).Flink;
+                            if (*node_ptr).watch_id == watch_id && !(*node_ptr).cleanup_seen {
+                                let node = &mut *node_ptr;
                                 if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
                                     if node.ignore_buffer {
                                         g.completions.push(NotifyCompletion {
@@ -866,8 +914,8 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                                             status: STATUS_NOTIFY_ENUM_DIR,
                                             information: 0,
                                         });
-                                    } else if let Some(dst) = irp_output_slice(irp_ptr) {
-                                        match NotifyBuffer::pack_single(dst, action, &rel) {
+                                    } else if let Some(mut dst) = irp_output_view(irp_ptr) {
+                                        match NotifyBuffer::pack_single(&mut dst, action, &rel) {
                                             Some(n) => g.completions.push(NotifyCompletion {
                                                 irp: irp_ptr,
                                                 status: STATUS_SUCCESS,
@@ -891,11 +939,13 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                                 } else {
                                     let _ = node.buffer.push_record(action, &rel);
                                 }
+                                break;
                             }
+                            cur = next;
                         }
                     }
-                    cur = next;
                 }
+                idx += 1;
             }
             core::mem::take(&mut g.completions)
         },

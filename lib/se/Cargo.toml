@@ -10,5 +10,8 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 
+[dependencies]
+nk-pod = { path = "../pod" }
+
 [lints]
 workspace = true

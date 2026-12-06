@@ -42,12 +42,12 @@ fn acpi_bios() -> Option<Vec<u8>> {
     // SAFETY: the loader left the memory map in reserved memory that
     // the direct map covers and nothing writes.
     let map = unsafe {
-        core::slice::from_raw_parts(
+        crate::foreign::ForeignSlice::from_raw(
             crate::mm::phys_to_virt(info.mmap_phys),
             info.mmap_len as usize,
         )
-    };
-    let regions = || nk_bootinfo::regions(map, info.mmap_desc_size as usize);
+    }?;
+    let regions = || nk_bootinfo::regions_source(&map, info.mmap_desc_size as usize);
     let mut ranges = Vec::new();
     ranges.try_reserve_exact(regions().count()).ok()?;
     ranges.extend(regions().map(|region| Range {

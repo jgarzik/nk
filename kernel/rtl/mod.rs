@@ -82,21 +82,12 @@ pub unsafe extern "C" fn RtlInitUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const u16,
 ) {
-    let mut chars = 0;
-    if !source.is_null() {
-        // The scan stops at the longest length the function can report.
-        while chars < nk_rtl::MAX_INIT_LENGTH / 2 {
-            // SAFETY: the caller guarantees a terminator, and every unit
-            // before it is readable.
-            if unsafe { source.add(chars).read_unaligned() } == 0 {
-                break;
-            }
-            chars += 1;
-        }
-    }
     let (length, maximum) = if source.is_null() {
         (0, 0)
     } else {
+        // The scan stops at the longest length the function can report.
+        // SAFETY: the caller guarantees a terminator, and every unit before it is readable.
+        let chars = unsafe { crate::arch::bytes::scan16(source, 0, nk_rtl::MAX_INIT_LENGTH / 2) };
         nk_rtl::init_unicode_lengths(chars)
     };
     // SAFETY: the caller guarantees `destination` is writable.
@@ -620,9 +611,13 @@ pub unsafe extern "C" fn RtlGenerateClass5Guid(
     buf.extend_from_slice(&ns.Data3.to_be_bytes());
     buf.extend_from_slice(&ns.Data4);
     if input_len > 0 {
+        let n = input_len as usize;
         // SAFETY: per the contract.
-        let slice = unsafe { core::slice::from_raw_parts(input, input_len as usize) };
-        buf.extend_from_slice(slice);
+        let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(input, n) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        buf.resize(16 + n, 0);
+        let _ = view.copy_elements_at(0, &mut buf[16..]);
     }
     let digest = sha1(&buf);
     let data1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -666,22 +661,20 @@ pub unsafe extern "C" fn RtlInitUnicodeStringEx(
         }
         return STATUS_SUCCESS;
     }
-    let mut chars = 0usize;
-    while chars <= 0x7FFE {
+    // Scan up to 0x7FFF units so any NUL at index <= 0x7FFE is found.
+    // SAFETY: per the contract.
+    let chars = unsafe { crate::arch::bytes::scan16(source, 0, 0x7FFF) };
+    if chars <= 0x7FFE {
+        let len = (chars * 2) as u16;
         // SAFETY: per the contract.
-        if unsafe { source.add(chars).read_unaligned() } == 0 {
-            let len = (chars * 2) as u16;
-            // SAFETY: per the contract.
-            unsafe {
-                destination.write_unaligned(UNICODE_STRING {
-                    Length: len,
-                    MaximumLength: len + 2,
-                    Buffer: source.cast_mut(),
-                });
-            }
-            return STATUS_SUCCESS;
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: len,
+                MaximumLength: len + 2,
+                Buffer: source.cast_mut(),
+            });
         }
-        chars += 1;
+        return STATUS_SUCCESS;
     }
     nk_ntabi::status::STATUS_NAME_TOO_LONG
 }
@@ -933,8 +926,8 @@ pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
     }
     // SAFETY: per the contract.
     unsafe {
-        core::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), length)
-    };
+        crate::arch::bytes::copy(destination.cast::<u8>(), source.cast::<u8>(), length);
+    }
     crate::arch::store_barrier();
 }
 
@@ -948,8 +941,10 @@ pub unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u
         return initial_crc;
     }
     // SAFETY: per the contract.
-    let slice = unsafe { core::slice::from_raw_parts(buffer, size) };
-    nk_rtl::crc::crc64(slice, initial_crc)
+    let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(buffer, size) }) else {
+        return initial_crc;
+    };
+    nk_rtl::crc::crc64(&view, initial_crc)
 }
 
 /// [`RtlCopyString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcopystring):
@@ -1186,7 +1181,7 @@ pub unsafe extern "C" fn RtlFillNonVolatileMemory(
     }
     if size > 0 && !nv_destination.is_null() {
         // SAFETY: per the contract.
-        unsafe { core::ptr::write_bytes(nv_destination.cast::<u8>(), value, size) };
+        unsafe { crate::arch::bytes::fill(nv_destination.cast::<u8>(), value, size) };
         crate::arch::store_barrier();
     }
     STATUS_SUCCESS

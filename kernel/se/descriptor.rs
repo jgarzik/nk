@@ -292,22 +292,33 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
 /// # Safety
 /// `sd` is readable for `length` bytes when non-null.
 pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+    use nk_pod::ByteSource;
     if sd.is_null() || length < 20 {
         return 0;
     }
     // SAFETY: per the contract, `sd` is readable for `length` bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(sd.cast::<u8>(), length as usize) };
-    if bytes[0] != nk_se::SECURITY_DESCRIPTOR_REVISION {
+    let Some(bytes) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(sd.cast::<u8>(), length as usize) })
+    else {
+        return 0;
+    };
+    if bytes.get_u8(0) != Some(nk_se::SECURITY_DESCRIPTOR_REVISION) {
         return 0;
     }
-    let control = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let Some(control) = bytes.get_u16_le(2) else {
+        return 0;
+    };
     if control & nk_se::SE_SELF_RELATIVE == 0 {
         return 0;
     }
-    let owner_off = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let group_off = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let sacl_off = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-    let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let (Some(owner_off), Some(group_off), Some(sacl_off), Some(dacl_off)) = (
+        bytes.get_u32_le(4).map(|v| v as usize),
+        bytes.get_u32_le(8).map(|v| v as usize),
+        bytes.get_u32_le(12).map(|v| v as usize),
+        bytes.get_u32_le(16).map(|v| v as usize),
+    ) else {
+        return 0;
+    };
     // Windows SeValidSecurityDescriptor requires both Owner and Group to be present and 4-byte aligned.
     if owner_off == 0 || group_off == 0 {
         return 0;
@@ -316,8 +327,12 @@ pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_voi
         if off < 20 || off & 3 != 0 || off + 8 > bytes.len() {
             return false;
         }
-        let rev = bytes[off];
-        let sub_count = usize::from(bytes[off + 1]);
+        let Some(rev) = bytes.get_u8(off) else {
+            return false;
+        };
+        let Some(sub_count) = bytes.get_u8(off + 1).map(usize::from) else {
+            return false;
+        };
         rev == 1 && sub_count <= 15 && off + 8 + sub_count * 4 <= bytes.len()
     };
     let valid_acl = |off: usize| -> bool {
@@ -327,20 +342,27 @@ pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_voi
         if off < 20 || off & 3 != 0 || off + 8 > bytes.len() {
             return false;
         }
-        let rev = bytes[off];
-        let acl_size = usize::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
-        let ace_count = usize::from(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]));
+        let Some(rev) = bytes.get_u8(off) else {
+            return false;
+        };
+        let Some(acl_size) = bytes.get_u16_le(off + 2).map(usize::from) else {
+            return false;
+        };
+        let Some(ace_count) = bytes.get_u16_le(off + 4).map(usize::from) else {
+            return false;
+        };
         if !(rev == 2 || rev == 4) || acl_size < 8 || off + acl_size > bytes.len() {
             return false;
         }
-        let acl = &bytes[off..off + acl_size];
         let mut pos = 8usize;
         for _ in 0..ace_count {
-            if pos + 4 > acl.len() {
+            if pos + 4 > acl_size {
                 return false;
             }
-            let ace_size = usize::from(u16::from_le_bytes([acl[pos + 2], acl[pos + 3]]));
-            if ace_size < 4 || pos + ace_size > acl.len() {
+            let Some(ace_size) = bytes.get_u16_le(off + pos + 2).map(usize::from) else {
+                return false;
+            };
+            if ace_size < 4 || pos + ace_size > acl_size {
                 return false;
             }
             pos += ace_size;

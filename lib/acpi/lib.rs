@@ -8,10 +8,24 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-/// Read access to physical memory.
+/// Read access to physical memory without forming Rust slice references over
+/// firmware-owned memory.
 pub trait PhysMem {
-    /// `len` bytes at physical address `addr`, or `None` if unreachable.
-    fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]>;
+    /// Copy `dst.len()` bytes starting at physical address `addr` into `dst`.
+    /// Returns `false` if `[addr, addr + dst.len())` is unreachable.
+    fn read(&self, addr: u64, dst: &mut [u8]) -> bool;
+}
+
+/// A validated ACPI table in physical memory (header length and ACPI byte
+/// checksum already verified).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRef {
+    pub addr: u64,
+    pub len: usize,
+    pub signature: [u8; 4],
+    pub oem_id: [u8; 6],
+    pub oem_table_id: [u8; 8],
+    pub revision: u8,
 }
 
 const SDT_HEADER: usize = 36;
@@ -31,33 +45,77 @@ fn checksum_ok(bytes: &[u8]) -> bool {
     bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
 }
 
-/// The whole table at `addr`, header included, with length and checksum verified.
-fn table(mem: &impl PhysMem, addr: u64) -> Option<&[u8]> {
-    let len = u32_at(mem.bytes(addr, SDT_HEADER)?, 4)? as usize;
+/// Verify the ACPI byte checksum of `[addr, addr + len)` in 64-byte chunks.
+fn checksum_phys_ok(mem: &impl PhysMem, addr: u64, len: usize) -> bool {
+    let mut sum = 0u8;
+    let mut off = 0usize;
+    let mut chunk = [0u8; 64];
+    while off < len {
+        let take = (len - off).min(chunk.len());
+        let Some(at) = addr.checked_add(off as u64) else {
+            return false;
+        };
+        if !mem.read(at, &mut chunk[..take]) {
+            return false;
+        }
+        for &b in &chunk[..take] {
+            sum = sum.wrapping_add(b);
+        }
+        off += take;
+    }
+    sum == 0
+}
+
+/// The validated table reference at `addr`, with length and checksum verified.
+fn table_ref(mem: &impl PhysMem, addr: u64) -> Option<TableRef> {
+    let mut hdr = [0u8; SDT_HEADER];
+    if !mem.read(addr, &mut hdr) {
+        return None;
+    }
+    let len = u32_at(&hdr, 4)? as usize;
     if !(SDT_HEADER..=MAX_TABLE).contains(&len) {
         return None;
     }
-    let bytes = mem.bytes(addr, len)?;
-    checksum_ok(bytes).then_some(bytes)
+    if !checksum_phys_ok(mem, addr, len) {
+        return None;
+    }
+    let mut signature = [0u8; 4];
+    signature.copy_from_slice(&hdr[0..4]);
+    let mut oem_id = [0u8; 6];
+    oem_id.copy_from_slice(&hdr[10..16]);
+    let mut oem_table_id = [0u8; 8];
+    oem_table_id.copy_from_slice(&hdr[16..24]);
+    Some(TableRef {
+        addr,
+        len,
+        signature,
+        oem_id,
+        oem_table_id,
+        revision: hdr[SDT_REVISION],
+    })
 }
 
 /// Validate RSDP signature and checksum(s), returning `(xsdt_addr, rsdt_addr)`.
 fn parse_rsdp(mem: &impl PhysMem, rsdp: u64) -> Option<(u64, u64)> {
-    let r20 = mem.bytes(rsdp, 20)?;
-    if &r20[..8] != b"RSD PTR " || !checksum_ok(r20) {
+    let mut r20 = [0u8; 20];
+    if !mem.read(rsdp, &mut r20) {
         return None;
     }
-    let rsdt = u64::from(u32_at(r20, 16)?);
+    if &r20[..8] != b"RSD PTR " || !checksum_ok(&r20) {
+        return None;
+    }
+    let rsdt = u64::from(u32_at(&r20, 16)?);
     let xsdt = if r20[15] >= 2 {
-        if let Some(r36) = mem.bytes(rsdp, 36) {
-            let ext_len = u32_at(r36, 20).unwrap_or(0) as usize;
+        let mut r36 = [0u8; 36];
+        if mem.read(rsdp, &mut r36) {
+            let ext_len = u32_at(&r36, 20).unwrap_or(0) as usize;
             let check_len = if (36..=256).contains(&ext_len) {
                 ext_len
             } else {
                 36
             };
-            if mem.bytes(rsdp, check_len).is_some_and(checksum_ok) {
-                u64_at(r36, 24).unwrap_or(0)
+            if checksum_phys_ok(mem, rsdp, check_len) {
+                u64_at(&r36, 24).unwrap_or(0)
             } else {
                 0
             }
@@ -72,15 +130,15 @@ fn parse_rsdp(mem: &impl PhysMem, rsdp: u64) -> Option<(u64, u64)> {
 
 /// The root table the RSDP at `rsdp` names, and the width of its
 /// entries: the XSDT when valid, falling back to the RSDT.
-fn root(mem: &impl PhysMem, rsdp: u64) -> Option<(&[u8], usize)> {
+fn root(mem: &impl PhysMem, rsdp: u64) -> Option<(TableRef, usize)> {
     let (xsdt, rsdt) = parse_rsdp(mem, rsdp)?;
     if xsdt != 0
-        && let Some(t) = table(mem, xsdt)
+        && let Some(t) = table_ref(mem, xsdt)
     {
         return Some((t, 8));
     }
     if rsdt != 0 {
-        return Some((table(mem, rsdt)?, 4));
+        return Some((table_ref(mem, rsdt)?, 4));
     }
     None
 }
@@ -89,7 +147,7 @@ fn root(mem: &impl PhysMem, rsdp: u64) -> Option<(&[u8], usize)> {
 /// RSDT's. `None` without a usable RSDP.
 pub fn root_address(mem: &impl PhysMem, rsdp: u64) -> Option<u64> {
     let (xsdt, rsdt) = parse_rsdp(mem, rsdp)?;
-    if xsdt != 0 && table(mem, xsdt).is_some() {
+    if xsdt != 0 && table_ref(mem, xsdt).is_some() {
         return Some(xsdt);
     }
     if rsdt != 0 {
@@ -159,31 +217,42 @@ pub fn s5_sleep_type(aml: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// The tables the root table lists, in its order.
-fn listed(mem: &impl PhysMem, rsdp: u64) -> impl Iterator<Item = &[u8]> {
+fn listed<'a>(mem: &'a impl PhysMem, rsdp: u64) -> impl Iterator<Item = TableRef> + 'a {
     root(mem, rsdp).into_iter().flat_map(move |(root, width)| {
-        root[SDT_HEADER..].chunks_exact(width).filter_map(move |e| {
+        let count = root.len.saturating_sub(SDT_HEADER) / width;
+        (0..count).filter_map(move |i| {
+            let entry_addr = root.addr.checked_add((SDT_HEADER + i * width) as u64)?;
             let addr = if width == 8 {
-                u64_at(e, 0)?
+                let mut buf = [0u8; 8];
+                if !mem.read(entry_addr, &mut buf) {
+                    return None;
+                }
+                u64::from_le_bytes(buf)
             } else {
-                u64::from(u32_at(e, 0)?)
+                let mut buf = [0u8; 4];
+                if !mem.read(entry_addr, &mut buf) {
+                    return None;
+                }
+                u64::from(u32::from_le_bytes(buf))
             };
-            table(mem, addr)
+            table_ref(mem, addr)
         })
     })
 }
 
 /// Find the table with signature `sig` (for example `b"SPCR"`), starting
 /// from the RSDP. Uses the XSDT when present, else the RSDT.
-pub fn find_table<'a>(mem: &'a impl PhysMem, rsdp: u64, sig: &[u8; 4]) -> Option<&'a [u8]> {
-    listed(mem, rsdp).find(|t| &t[..4] == sig)
+pub fn find_table(mem: &impl PhysMem, rsdp: u64, sig: &[u8; 4]) -> Option<TableRef> {
+    listed(mem, rsdp).find(|t| &t.signature == sig)
 }
 
 /// The tables a HAL hands an ACPI driver that asks for all of them:
 /// those the root table lists, in its order, but for the ones the
 /// driver gets by other means, which Windows' HAL leaves out: the root
 /// tables themselves, the DSDT and the FACS.
-pub fn all_tables(mem: &impl PhysMem, rsdp: u64) -> impl Iterator<Item = &[u8]> {
-    listed(mem, rsdp).filter(|table| !matches!(&table[..4], b"DSDT" | b"RSDT" | b"XSDT" | b"FACS"))
+pub fn all_tables<'a>(mem: &'a impl PhysMem, rsdp: u64) -> impl Iterator<Item = TableRef> + 'a {
+    listed(mem, rsdp)
+        .filter(|table| !matches!(&table.signature, b"DSDT" | b"RSDT" | b"XSDT" | b"FACS"))
 }
 
 /// Where a register of ACPI's fixed hardware is.
@@ -319,33 +388,45 @@ const FADT_X_DSDT: usize = 140;
 ///   zero, else by the 32-bit one;
 /// - any other: the first listed table of that signature whose OEM id
 ///   and OEM table id are the ones given, where they are given.
-pub fn lookup<'a>(
-    mem: &'a impl PhysMem,
+pub fn lookup(
+    mem: &impl PhysMem,
     rsdp: u64,
     sig: &[u8; 4],
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
-) -> Option<&'a [u8]> {
+) -> Option<TableRef> {
     match sig {
         b"RSDT" | b"XSDT" => root(mem, rsdp).map(|(root, _)| root),
         b"DSDT" => {
             let fadt = find_table(mem, rsdp, b"FACP")?;
-            let wide = if fadt[SDT_REVISION] >= 3 {
-                u64_at(fadt, FADT_X_DSDT).unwrap_or(0)
+            let wide = if fadt.revision >= 3 && fadt.len >= FADT_X_DSDT + 8 {
+                let mut buf = [0u8; 8];
+                if mem.read(fadt.addr.checked_add(FADT_X_DSDT as u64)?, &mut buf) {
+                    u64::from_le_bytes(buf)
+                } else {
+                    0
+                }
             } else {
                 0
             };
             let at = if wide != 0 {
                 wide
             } else {
-                u64::from(u32_at(fadt, FADT_DSDT)?)
+                if fadt.len < FADT_DSDT + 4 {
+                    return None;
+                }
+                let mut buf = [0u8; 4];
+                if !mem.read(fadt.addr.checked_add(FADT_DSDT as u64)?, &mut buf) {
+                    return None;
+                }
+                u64::from(u32::from_le_bytes(buf))
             };
-            table(mem, at).filter(|t| &t[..4] == b"DSDT")
+            table_ref(mem, at).filter(|t| &t.signature == b"DSDT")
         }
         _ => listed(mem, rsdp).find(|t| {
-            &t[..4] == sig
-                && oem_id.is_none_or(|id| &t[10..16] == id)
-                && oem_table_id.is_none_or(|id| &t[16..24] == id)
+            &t.signature == sig
+                && oem_id.is_none_or(|id| &t.oem_id == id)
+                && oem_table_id.is_none_or(|id| &t.oem_table_id == id)
         }),
     }
 }
@@ -816,10 +897,28 @@ mod tests {
     struct Fake(Vec<u8>);
 
     impl PhysMem for Fake {
-        fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
-            let off = usize::try_from(addr.checked_sub(0x1000)?).ok()?;
-            self.0.get(off..off.checked_add(len)?)
+        fn read(&self, addr: u64, dst: &mut [u8]) -> bool {
+            let Some(off) = addr
+                .checked_sub(0x1000)
+                .and_then(|o| usize::try_from(o).ok())
+            else {
+                return false;
+            };
+            let Some(end) = off.checked_add(dst.len()) else {
+                return false;
+            };
+            let Some(src) = self.0.get(off..end) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
         }
+    }
+
+    fn read_ref(mem: &impl PhysMem, t: TableRef) -> Vec<u8> {
+        let mut out = vec![0u8; t.len];
+        assert!(mem.read(t.addr, &mut out));
+        out
     }
 
     fn fix_checksum(bytes: &mut [u8], slot: usize) {
@@ -925,8 +1024,9 @@ mod tests {
                 ],
             );
             let t = find_table(&fw, 0x1000, b"SPCR").expect("SPCR");
+            let bytes = read_ref(&fw, t);
             assert_eq!(
-                spcr(t),
+                spcr(&bytes),
                 Some(Spcr {
                     interface: 3,
                     mmio: true,
@@ -965,16 +1065,21 @@ mod tests {
             fw.0[0x800..][..dsdt.len()].copy_from_slice(&dsdt);
 
             assert_eq!(root_address(&fw, 0x1000), Some(0x1100));
-            let all: Vec<&[u8]> = all_tables(&fw, 0x1000).map(|t| &t[..4]).collect();
-            assert_eq!(all, [&b"FACP"[..], b"SSDT", b"SSDT"]);
+            let all: Vec<[u8; 4]> = all_tables(&fw, 0x1000).map(|t| t.signature).collect();
+            assert_eq!(all, [*b"FACP", *b"SSDT", *b"SSDT"]);
             let find = |sig, id, table| lookup(&fw, 0x1000, sig, id, table);
-            let name: &[u8] = if xsdt { b"XSDT" } else { b"RSDT" };
-            assert_eq!(&find(b"RSDT", None, None).unwrap()[..4], name);
-            assert_eq!(&find(b"XSDT", None, None).unwrap()[..4], name);
-            assert_eq!(find(b"DSDT", None, None).unwrap(), &dsdt[..]);
-            assert_eq!(&find(b"SSDT", None, None).unwrap()[16..24], b"FIRST   ");
+            let name: &[u8; 4] = if xsdt { b"XSDT" } else { b"RSDT" };
+            assert_eq!(&find(b"RSDT", None, None).unwrap().signature, name);
+            assert_eq!(&find(b"XSDT", None, None).unwrap().signature, name);
+            assert_eq!(read_ref(&fw, find(b"DSDT", None, None).unwrap()), dsdt);
             assert_eq!(
-                &find(b"SSDT", Some(b"NKNKNK"), Some(b"SECOND  ")).unwrap()[16..24],
+                &find(b"SSDT", None, None).unwrap().oem_table_id,
+                b"FIRST   "
+            );
+            assert_eq!(
+                &find(b"SSDT", Some(b"NKNKNK"), Some(b"SECOND  "))
+                    .unwrap()
+                    .oem_table_id,
                 b"SECOND  "
             );
             assert!(find(b"SSDT", Some(b"OTHER "), None).is_none());
@@ -1166,11 +1271,11 @@ mod tests {
         }
         // The header alone is a table, if an empty one.
         length(&mut fw, SDT_HEADER as u32);
-        assert_eq!(find_table(&fw, 0x1000, b"SPCR").map(<[u8]>::len), Some(36));
+        assert_eq!(find_table(&fw, 0x1000, b"SPCR").map(|t| t.len), Some(36));
         // Up to the bound, and not a byte past it.
         length(&mut fw, MAX_TABLE as u32);
         assert_eq!(
-            find_table(&fw, 0x1000, b"SPCR").map(<[u8]>::len),
+            find_table(&fw, 0x1000, b"SPCR").map(|t| t.len),
             Some(MAX_TABLE)
         );
         for long in [MAX_TABLE as u32 + 1, u32::MAX] {

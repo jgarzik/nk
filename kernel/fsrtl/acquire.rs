@@ -190,18 +190,22 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
 /// `header` is null or a file's FCB header.
 unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     use crate::ex::resource::*;
-    // SAFETY: per the contract.
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; raw field reads avoid `&FSRTL_COMMON_FCB_HEADER`.
     unsafe {
-        let Some(h) = header.as_ref() else { return };
-        if !h.Resource.is_null() {
-            if ExIsResourceAcquiredSharedLite(h.Resource) != 0 {
-                ExAcquireResourceSharedLite(h.Resource, 1);
+        let resource = (&raw const (*header).Resource).read();
+        if !resource.is_null() {
+            if ExIsResourceAcquiredSharedLite(resource) != 0 {
+                ExAcquireResourceSharedLite(resource, 1);
             } else {
-                ExAcquireResourceExclusiveLite(h.Resource, 1);
+                ExAcquireResourceExclusiveLite(resource, 1);
             }
         }
-        if !h.PagingIoResource.is_null() {
-            ExAcquireResourceSharedLite(h.PagingIoResource, 1);
+        let paging = (&raw const (*header).PagingIoResource).read();
+        if !paging.is_null() {
+            ExAcquireResourceSharedLite(paging, 1);
         }
     }
 }
@@ -212,14 +216,18 @@ unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// The thread took them as [`take_for_flush`] does.
 unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     use crate::ex::resource::ExReleaseResourceLite;
-    // SAFETY: per the contract.
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; raw field reads avoid `&FSRTL_COMMON_FCB_HEADER`.
     unsafe {
-        let Some(h) = header.as_ref() else { return };
-        if !h.PagingIoResource.is_null() {
-            ExReleaseResourceLite(h.PagingIoResource);
+        let paging = (&raw const (*header).PagingIoResource).read();
+        if !paging.is_null() {
+            ExReleaseResourceLite(paging);
         }
-        if !h.Resource.is_null() {
-            ExReleaseResourceLite(h.Resource);
+        let resource = (&raw const (*header).Resource).read();
+        if !resource.is_null() {
+            ExReleaseResourceLite(resource);
         }
     }
 }
@@ -229,12 +237,14 @@ unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// # Safety
 /// As [`take_for_flush`].
 unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    // SAFETY: per the contract.
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; raw field read avoids `&FSRTL_COMMON_FCB_HEADER`.
     unsafe {
-        if let Some(h) = header.as_ref()
-            && !h.Resource.is_null()
-        {
-            crate::ex::resource::ExAcquireResourceExclusiveLite(h.Resource, 1);
+        let resource = (&raw const (*header).Resource).read();
+        if !resource.is_null() {
+            crate::ex::resource::ExAcquireResourceExclusiveLite(resource, 1);
         }
     }
 }
@@ -244,12 +254,14 @@ unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// # Safety
 /// The thread holds the main resource.
 unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    // SAFETY: per the contract.
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; raw field read avoids `&FSRTL_COMMON_FCB_HEADER`.
     unsafe {
-        if let Some(h) = header.as_ref()
-            && !h.Resource.is_null()
-        {
-            crate::ex::resource::ExReleaseResourceLite(h.Resource);
+        let resource = (&raw const (*header).Resource).read();
+        if !resource.is_null() {
+            crate::ex::resource::ExReleaseResourceLite(resource);
         }
     }
 }
@@ -441,11 +453,13 @@ pub unsafe fn acquire_for_mod_write(
                 ) as i32;
             }
             if status == STATUS_INVALID_DEVICE_REQUEST {
-                if let Some(h) = (*file).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>().as_ref() {
-                    let res = if !h.PagingIoResource.is_null() {
-                        h.PagingIoResource
+                let header = (*file).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>();
+                if !header.is_null() {
+                    let paging = (&raw const (*header).PagingIoResource).read();
+                    let res = if !paging.is_null() {
+                        paging
                     } else {
-                        h.Resource
+                        (&raw const (*header).Resource).read()
                     };
                     if !res.is_null() {
                         ExAcquireResourceSharedLite(res, 1);

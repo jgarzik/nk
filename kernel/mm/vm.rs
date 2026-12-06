@@ -1640,13 +1640,7 @@ pub(crate) fn query_virtual_memory(
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             wide.push(0);
-            // SAFETY: `wide` is a live `Vec<u16>` of initialized UTF-16 code units.
-            let wide_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    wide.as_ptr().cast::<u8>(),
-                    core::mem::size_of_val(wide.as_slice()),
-                )
-            };
+            let wide_bytes = nk_pod::as_bytes_slice(&wide);
             if out
                 .write_slice_at(size_of::<nk_ntabi::io::UNICODE_STRING>(), wide_bytes)
                 .is_err()

@@ -46,13 +46,17 @@ points to the design document that holds the mechanism.
 
 5. **Foreign memory has no references.** Memory a driver, Ring 3, another
    process, or firmware can mutate concurrently is never accessed through `&T`,
-   `&mut T`, or Rust slices (`&[T]` / `&mut [T]`). Access uses owned copies via
-   `Pod` / fallible capture, fault-protected copy leaves (`mm::user::copy`),
-   field-by-field raw-pointer access (`&raw const` / `&raw mut` / `Opaque<T>`),
-   or typed raw / `NonNull` intrusive pointers. Single shared words follow the
-   shared-word access policy (atomic vs lock-guarded, never mixed).
-   - *Enforcer:* `lib/ntabi` field types and `tools/unsafe_audit_gate.py`;
-     `doc/LOCKING.md`.
+   `&mut T`, or Rust slices (`&[T]` / `&mut [T]`). Access uses four forms:
+   owned copies via `Pod` / fallible capture, raw views (`ForeignSlice<'a, T>` /
+   `ForeignSliceMut<'a, T>` in `kernel/foreign.rs`, passing `nk_pod::{ByteSource,
+   ByteSink}` into pure `lib/` code), assembly byte leaves (`arch::bytes::{copy,
+   move_, fill, compare, scan8, scan16}` for kernel-foreign bulk ops;
+   `arch::seh::fault_copy` / `mm::user` for fault-protected Ring 3 access), or
+   typed raw / `NonNull` intrusive pointers (`&raw const` / `&raw mut` /
+   `Opaque<T>`). Single shared words follow the shared-word access policy
+   (atomic vs lock-guarded, never mixed).
+   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` field
+     types, and `doc/LOCKING.md`.
 
 6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
    driver function pointers and raw `transmute`s into `extern "C" fn` are

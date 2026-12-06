@@ -19,8 +19,14 @@ pub const BUCKETS: usize = 256;
 
 /// A hash of a descriptor's bytes (FNV-1a). Equal bytes, equal hash.
 pub fn hash(descriptor: &[u8]) -> u64 {
-    descriptor.iter().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3)
+    hash_iter(descriptor.iter().copied())
+}
+
+/// FNV-1a 64-bit hash over any byte iterator (avoids forming `&[u8]` over
+/// foreign or freshly populated pool buffers).
+pub fn hash_iter(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
     })
 }
 

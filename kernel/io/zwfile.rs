@@ -54,7 +54,7 @@ fn create_file_inner(
             return Err(STATUS_EA_TOO_LARGE);
         }
         let raw = ea_buffer.capture_bytes(ea_length as usize)?;
-        if let Err((status, _)) = file::validate_ea_buffer(&raw) {
+        if let Err((status, _)) = file::validate_ea_buffer(raw.as_slice()) {
             return Err(status);
         }
         Some(raw)
@@ -981,9 +981,15 @@ fn nt_control_file(
             let us = unsafe { (&raw const (*d).DriverName).read() };
             if !us.Buffer.is_null() && us.Length > 0 {
                 // SAFETY: `Buffer` holds `Length / 2` UTF-16 code units.
-                let units =
-                    unsafe { core::slice::from_raw_parts(us.Buffer, usize::from(us.Length) / 2) };
-                alloc::string::String::from_utf16_lossy(units)
+                if let Some(units) = unsafe {
+                    crate::foreign::ForeignSlice::from_raw(us.Buffer, usize::from(us.Length) / 2)
+                } {
+                    char::decode_utf16(units.iter())
+                        .map(|c| c.unwrap_or('\u{FFFD}'))
+                        .collect()
+                } else {
+                    alloc::string::String::new()
+                }
             } else {
                 alloc::string::String::new()
             }
@@ -2053,7 +2059,7 @@ pub fn set_ea_file(
         return Err(STATUS_EA_TOO_LARGE);
     }
     let captured = buffer.capture_bytes(length as usize)?;
-    if let Err((status, err_off)) = file::validate_ea_buffer(&captured) {
+    if let Err((status, err_off)) = file::validate_ea_buffer(captured.as_slice()) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: err_off,
@@ -2135,7 +2141,7 @@ pub fn set_quota_information_file(
     }
     let aligned8 = (buffer.addr() & 7) == 0;
     let captured = buffer.capture_bytes(length as usize)?;
-    if let Err((status, off)) = file::validate_quota_buffer(&captured, aligned8) {
+    if let Err((status, off)) = file::validate_quota_buffer(captured.as_slice(), aligned8) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: off,

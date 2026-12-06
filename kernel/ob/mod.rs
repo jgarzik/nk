@@ -2464,10 +2464,14 @@ mod embedded_tests {
             let name = (&raw const (*info).Name).read();
             let text = if name.Buffer.is_null() {
                 alloc::string::String::new()
+            } else if let Some(units) =
+                crate::foreign::ForeignSlice::from_raw(name.Buffer, usize::from(name.Length) / 2)
+            {
+                char::decode_utf16(units.iter())
+                    .map(|c| c.unwrap_or('\u{FFFD}'))
+                    .collect()
             } else {
-                let characters =
-                    core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2);
-                alloc::string::String::from_utf16_lossy(characters)
+                alloc::string::String::new()
             };
             Some((
                 (*info)

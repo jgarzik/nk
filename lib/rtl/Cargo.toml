@@ -12,6 +12,7 @@ path = "lib.rs"
 
 [dependencies]
 nk-ntabi = { path = "../ntabi" }
+nk-pod = { path = "../pod" }
 
 [lints]
 workspace = true

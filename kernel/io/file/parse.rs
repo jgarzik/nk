@@ -177,16 +177,22 @@ pub unsafe extern "C" fn parse_device(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let remainder = unsafe {
+    let remainder_owned = unsafe {
         if remaining_name.is_null() || (*remaining_name).Length == 0 {
-            &[][..]
+            alloc::vec::Vec::new()
         } else {
-            core::slice::from_raw_parts(
-                (*remaining_name).Buffer,
-                usize::from((*remaining_name).Length) / 2,
-            )
+            let len = usize::from((*remaining_name).Length) / 2;
+            let Some(view) = crate::foreign::ForeignSlice::from_raw((*remaining_name).Buffer, len)
+            else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            let Some(vec) = view.try_to_vec() else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            vec
         }
     };
+    let remainder = remainder_owned.as_slice();
     // Verify `context` against the current thread's active `OpenPacket` table
     // rather than trusting magic bytes in foreign memory.
     let is_pkt = is_active_open_packet(context);
