@@ -726,9 +726,9 @@ pub unsafe trait LockRead<L> {}
 /// for `L`.
 pub unsafe trait LockWrite<L>: LockRead<L> {}
 
-/// Implemented by lock guards (`SpinLock::Guard`, `PushLock::ReadGuard`,
-/// `PushLock::WriteGuard`) whose hold prevents any conflicting operation on
-/// the lock instance identified by [`LockGuard::lock_id`].
+/// Implemented by lock guards (`SpinLock::Guard`, `PushLock::WriteGuard`) whose
+/// hold prevents any conflicting operation on the lock instance identified by
+/// [`LockGuard::lock_id`].
 ///
 /// # Safety
 /// While `&self` is live, the lock instance identified by `self.lock_id()`

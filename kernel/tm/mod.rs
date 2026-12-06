@@ -539,9 +539,11 @@ pub(super) fn register_tx(tx: &object::ObRef<Transaction>) -> Result<(), NTSTATU
 
 pub(super) fn find_tm_by_guid(guid: &GUID) -> Option<object::ObRef<TransactionManager>> {
     let reg = TM_REGISTRY.lock();
-    reg.tms
-        .get(&guid_key(guid))
-        .and_then(|w| w.upgrade(reg.witness()))
+    reg.tms.get(&guid_key(guid)).and_then(|w| {
+        // SAFETY: `w` resides in `TM_REGISTRY.tms` and is unlinked in
+        // `tm_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { w.upgrade(reg.witness()) }
+    })
 }
 
 pub(super) fn find_rm_by_guid(
@@ -555,16 +557,20 @@ pub(super) fn find_rm_by_guid(
         if *parent_tm != want_tm {
             return None;
         }
-        weak.upgrade(reg.witness())
+        // SAFETY: `weak` resides in `TM_REGISTRY.rms` and is unlinked in
+        // `rm_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { weak.upgrade(reg.witness()) }
     };
     candidate.filter(|rm_ref| rm_ref.tm.as_ptr() == tm.as_ptr())
 }
 
 pub(super) fn find_tx_by_guid(guid: &GUID) -> Option<object::ObRef<Transaction>> {
     let reg = TM_REGISTRY.lock();
-    reg.txs
-        .get(&guid_key(guid))
-        .and_then(|(w, _)| w.upgrade(reg.witness()))
+    reg.txs.get(&guid_key(guid)).and_then(|(w, _)| {
+        // SAFETY: `w` resides in `TM_REGISTRY.txs` and is unlinked in
+        // `tx_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { w.upgrade(reg.witness()) }
+    })
 }
 
 pub(super) fn find_en_by_guid(
@@ -578,7 +584,9 @@ pub(super) fn find_en_by_guid(
         if *parent_rm != want_rm {
             return None;
         }
-        weak.upgrade(reg.witness())
+        // SAFETY: `weak` resides in `TM_REGISTRY.ens` and is unlinked in
+        // `en_deleted` under `TM_REGISTRY` before freeing.
+        unsafe { weak.upgrade(reg.witness()) }
     };
     candidate.filter(|en_ref| en_ref.rm.as_ptr() == rm.as_ptr())
 }
@@ -1063,8 +1071,7 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
             // waiting for a destroyed enlistment.
             let actions = {
                 let mut st = tx_ref.state.lock();
-                st.enlistments
-                    .retain(|&(_, w)| !w.matches_addr(body.addr()));
+                st.enlistments.retain(|(_, w)| !w.matches_addr(body.addr()));
                 st.machine.remove_enlistment(id)
             };
             Some((tx_ref, actions))
@@ -1480,8 +1487,10 @@ unsafe fn forget_unnotified_enlistments(tx: *mut Transaction, outcome: Outcome) 
         let inner = unsafe { (*tx).state.lock() };
         let witness = inner.witness();
         let mut out = Vec::new();
-        for &(_, w) in &inner.enlistments {
-            if let Some(en_ref) = w.upgrade(witness) {
+        for (_, w) in &inner.enlistments {
+            // SAFETY: `w` resides in `tx.state.enlistments` and is unlinked in
+            // `en_deleted` under `tx.state` before freeing.
+            if let Some(en_ref) = unsafe { w.upgrade(witness) } {
                 out.push(en_ref);
             }
         }
@@ -1536,11 +1545,13 @@ unsafe fn dispatch_actions_inner(
         let mut out = VecDeque::new();
         let _ = out.try_reserve_exact(actions.len());
         for act in actions {
-            if let Some(&(_, weak)) = inner
+            if let Some((_, weak)) = inner
                 .enlistments
                 .iter()
-                .find(|&&(id, _)| id == act.enlistment_id)
-                && let Some(en_ref) = weak.upgrade(witness)
+                .find(|(id, _)| *id == act.enlistment_id)
+                // SAFETY: `weak` resides in `tx.state.enlistments` and is
+                // unlinked in `en_deleted` under `tx.state` before freeing.
+                && let Some(en_ref) = unsafe { weak.upgrade(witness) }
             {
                 out.push_back((en_ref, act.mask));
             }

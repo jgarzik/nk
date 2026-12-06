@@ -337,7 +337,9 @@ fn resolve(va: u64, mode: Mode) -> Result<Got, NTSTATUS> {
         };
         section::SubsectionHold::from_locked(ss_ref, &mut g)
     };
-    fault::resolve(&hold, index, Some(entry(va)), mode)
+    crate::ke::seh::drop_on_unwind(hold, |hold| {
+        fault::resolve(hold, index, Some(entry(va)), mode)
+    })
 }
 
 /// What the trap handler asks of a fault on `va` by an `access` made
@@ -690,13 +692,15 @@ pub fn prefetch_for_cc(
         let index = (at / SUBSECTION_BYTES) as usize;
         let ss = section::SubsectionHold::acquire(s.ca(), index)?;
         let stop = end.min((index as u64 + 1) * SUBSECTION_BYTES);
-        let mut result = Ok(());
-        while at < stop && result.is_ok() {
-            let page = ((at % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
-            result = fault::resolve(&ss, page, None, Mode::FaultIn).map(|_| ());
-            at += PAGE_SIZE as u64;
-        }
-        drop(ss);
+        let result = crate::ke::seh::drop_on_unwind(ss, |ss| {
+            let mut result = Ok(());
+            while at < stop && result.is_ok() {
+                let page = ((at % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
+                result = fault::resolve(ss, page, None, Mode::FaultIn).map(|_| ());
+                at += PAGE_SIZE as u64;
+            }
+            result
+        });
         if let Err(status) = result {
             return Ok(Prefetch(status));
         }

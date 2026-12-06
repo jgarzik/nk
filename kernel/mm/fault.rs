@@ -477,6 +477,9 @@ fn hard_fault(
     }
     drop(g);
     section::trace(format_args!("read {file:p} at {offset:#x}, {count} pages"));
+    // `block_owned` is intentionally not wrapped in `drop_on_unwind` across
+    // `paging::page_read`: an in-flight read IRP references `(*block).mdl`,
+    // `io_event`, and `iosb`, so freeing `block` on unwind would be a UAF.
     // SAFETY: the file is referenced by the control area; the MDL,
     // event and status block are the block's, which lives until the
     // event is signalled and seen.

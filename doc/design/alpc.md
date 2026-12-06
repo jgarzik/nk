@@ -6,7 +6,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 `alpc` implements Windows 10's Advanced Local Procedure Call (ALPC) and legacy LPC IPC subsystem (`ALPC_PORT_TYPE`, `\ObjectTypes\ALPC Port`), providing all 23 `NtAlpc*` and 6 legacy `Nt*Port` system calls plus the 15 `ZwAlpc*` kernel exports used by `smss.exe` (`\SmApiPort`), `csrss.exe` (`\Sessions\<n>\Windows\ApiPort`), `winlogon.exe`, `fontdrvhost.exe`, and `msrpc.sys`.
 
-- **Pure logic (`lib/alpc/lib.rs`):** generic `Engine<P, S, W, H, I, C>` state machine modeling connection ports, 1:1 server/client communication port pairs, `MessageId` reply slots, cancellation, and disconnect signaling. The kernel instantiates `Engine` with typed `ObRef` / `ob::Weak` handles (`Section`, `Process`, `Wait`, `Handle`, `Iocp`, `Context`) so object lifetimes and cross-process transfers are enforced by the type system without `usize` pointer reconstruction.
+- **Pure logic (`lib/alpc/lib.rs`):** generic `Engine<P, S, W, H, I, C>` state machine modeling connection ports, 1:1 server/client communication port pairs, `MessageId` reply slots, cancellation, and disconnect signaling. The kernel instantiates `Engine` with typed `ObRef` / `ob::Weak` handles (`PortMeta`, `Sender`, `Waiter`, `Handle`, `Iocp`, `Callback`) so object lifetimes and cross-process transfers are enforced by the type system without `usize` pointer reconstruction.
 - **Kernel glue (`kernel/alpc/mod.rs`):** `ALPC_PORT_TYPE` objects, per-port wait events, IOCP binding (`AlpcAssociateCompletionPortInformation` for `ntdll!TpAllocAlpcCompletion`), shared section-view transfers, handle duplication across processes, and security-context capture.
 
 ---

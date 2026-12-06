@@ -895,6 +895,9 @@ fn release_driver_object(object: ObRef<DRIVER_OBJECT>) {
 pub(super) struct UnloadClaim {
     object: ObRef<DRIVER_OBJECT>,
     routine: DriverFn<DRIVER_UNLOAD>,
+    image_base: u64,
+    image_shared: bool,
+    ldr_claimed: bool,
     disarmed: bool,
 }
 
@@ -904,11 +907,16 @@ impl Drop for UnloadClaim {
             return;
         }
         let target = self.object.as_ptr();
-        let mut drivers = DRIVERS.lock();
-        if let Some(record) = drivers.iter_mut().find(|r| r.object.as_ptr() == target) {
-            record.unloading = false;
+        {
+            let mut drivers = DRIVERS.lock();
+            if let Some(record) = drivers.iter_mut().find(|r| r.object.as_ptr() == target) {
+                record.unloading = false;
+            }
         }
-        // `self.object` drops after `DRIVERS` is released.
+        if self.ldr_claimed {
+            ldr::cancel_unload_at(self.image_base, self.image_shared);
+        }
+        // `self.object` drops after `DRIVERS` and `LOADER` locks are released.
     }
 }
 
@@ -919,7 +927,7 @@ impl Drop for UnloadClaim {
 pub(super) fn claim_unload(name: &str) -> Result<UnloadClaim, &'static str> {
     irql::expect_passive("unloading a driver");
     let needle: Vec<u16> = name.encode_utf16().collect();
-    let (claim, base, shared) = {
+    let mut claim = {
         let mut drivers = DRIVERS.lock();
         let Some(record) = drivers.iter_mut().find(|r| {
             r.ready && {
@@ -941,20 +949,20 @@ pub(super) fn claim_unload(name: &str) -> Result<UnloadClaim, &'static str> {
             return Err("driver has no unload routine");
         }
         record.unloading = true;
-        (
-            UnloadClaim {
-                object: record.object.clone(),
-                routine,
-                disarmed: false,
-            },
-            record.image_base,
-            record.image_shared,
-        )
+        UnloadClaim {
+            object: record.object.clone(),
+            routine,
+            image_base: record.image_base,
+            image_shared: record.image_shared,
+            ldr_claimed: false,
+            disarmed: false,
+        }
     };
-    if !ldr::begin_unload_at(base, shared) {
+    if !ldr::begin_unload_at(claim.image_base, claim.image_shared) {
         // Dropping `claim` resets `record.unloading = false` under `DRIVERS`.
         return Err("driver still has active importers");
     }
+    claim.ldr_claimed = true;
     Ok(claim)
 }
 

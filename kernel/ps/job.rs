@@ -275,33 +275,34 @@ impl Job {
                 // member before `Weak::upgrade` pins it.
                 let inner = self.inner.lock();
                 let witness = inner.witness();
-                let mut chosen: [Option<object::Weak<super::process::Process, JobInner>>; CHUNK] =
-                    [None; CHUNK];
+                let mut chosen: [usize; CHUNK] = [0; CHUNK];
                 let mut len = 0usize;
-                for &member in &inner.members {
+                for (idx, member) in inner.members.iter().enumerate() {
                     let proc_addr = member.ptr_addr();
                     if proc_addr <= cursor {
                         continue;
                     }
-                    if len == CHUNK
-                        && chosen[CHUNK - 1].is_some_and(|last| proc_addr >= last.ptr_addr())
-                    {
+                    if len == CHUNK && proc_addr >= inner.members[chosen[CHUNK - 1]].ptr_addr() {
                         continue;
                     }
-                    let pos = chosen[..len]
-                        .partition_point(|slot| slot.is_some_and(|w| w.ptr_addr() < proc_addr));
-                    if pos < len && chosen[pos].is_some_and(|w| w.ptr_addr() == proc_addr) {
+                    let pos =
+                        chosen[..len].partition_point(|&i| inner.members[i].ptr_addr() < proc_addr);
+                    if pos < len && inner.members[chosen[pos]].ptr_addr() == proc_addr {
                         continue;
                     }
                     if len < CHUNK {
                         len += 1;
                     }
                     chosen.copy_within(pos..len - 1, pos + 1);
-                    chosen[pos] = Some(member);
+                    chosen[pos] = idx;
                 }
-                for member in chosen[..len].iter().flatten() {
+                for &idx in &chosen[..len] {
+                    let member = &inner.members[idx];
                     max_addr = member.ptr_addr();
-                    if let Some(held) = member.upgrade(witness) {
+                    // SAFETY: `member` resides in `self.inner.members` under
+                    // this job's lock and is unlinked by `on_process_exit`
+                    // under `self.inner` before the process is freed.
+                    if let Some(held) = unsafe { member.upgrade(witness) } {
                         refs[nrefs] = Some(held);
                         nrefs += 1;
                     }

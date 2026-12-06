@@ -3554,10 +3554,9 @@ pub unsafe trait WeakGuarded<L>: TypedBody {}
 /// - `ptr` is a non-null pointer to an OB object of `T::TYPE` minted from a
 ///   live [`ObRef<T>`] under the lock instance `lock_id`.
 /// - By [`WeakGuarded<L>`], `T::TYPE`'s delete procedure acquires lock
-///   `lock_id` and removes this weak entry before freeing `ptr`. Holding a
-///   [`nk_ke::LockWitness<'_, L>`] whose `lock_id()` equals `self.lock_id`
-///   therefore guarantees `ptr` has not been freed and makes
-///   [`Weak::upgrade`] safe.
+///   `lock_id` and removes/drops this weak entry from its registry before
+///   freeing `ptr`. `Weak` is deliberately non-`Copy` and non-`Clone` so an
+///   entry cannot be casually duplicated out of its guarded registry.
 pub struct Weak<T: TypedBody, L> {
     ptr: core::ptr::NonNull<T>,
     lock_id: usize,
@@ -3565,19 +3564,11 @@ pub struct Weak<T: TypedBody, L> {
 }
 
 // SAFETY: `Weak<T, L>` never dereferences `ptr` without a matching
-// `LockWitness<'_, L>`, and `ObRef::try_new_typed` uses atomic refcount CAS.
+// `LockWitness<'_, L>` in `unsafe fn upgrade`, and `ObRef::try_new_typed`
+// uses atomic refcount CAS.
 unsafe impl<T: TypedBody, L> Send for Weak<T, L> {}
 // SAFETY: as above.
 unsafe impl<T: TypedBody, L> Sync for Weak<T, L> {}
-
-impl<T: TypedBody, L> Copy for Weak<T, L> {}
-
-impl<T: TypedBody, L> Clone for Weak<T, L> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
 
 impl<T: TypedBody, L> PartialEq for Weak<T, L> {
     #[inline]
@@ -3606,15 +3597,22 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
     ///
     /// Callers must drop any returned `ObRef<T>` only **after** releasing the
     /// lock if `T`'s delete procedure acquires that same lock.
+    ///
+    /// # Safety
+    /// - `self` must have been minted for the exact lock instance whose
+    ///   `T::TYPE` delete procedure acquires `lock_id` and unlinks it (not a
+    ///   foreign per-instance lock of the same family `L`).
+    /// - `self` must still reside in that unlinked registry (never removed and
+    ///   retained across a lock release) under the current hold of `witness`.
     #[inline]
-    pub fn upgrade(&self, witness: nk_ke::LockWitness<'_, L>) -> Option<ObRef<T>> {
+    pub unsafe fn upgrade(&self, witness: nk_ke::LockWitness<'_, L>) -> Option<ObRef<T>> {
         assert_eq!(
             self.lock_id,
             witness.lock_id(),
             "ob::Weak::upgrade called with witness from a different lock instance"
         );
-        // SAFETY: `WeakGuarded<L>` guarantees `T::TYPE`'s delete procedure
-        // acquires lock `self.lock_id` before freeing `self.ptr`; `witness`
+        // SAFETY: caller guarantees `self` resides in the registry unlinked by
+        // `T::TYPE`'s delete procedure under lock `self.lock_id`; `witness`
         // proves that exact lock is held now, so `self.ptr` is still allocated.
         unsafe { ObRef::try_new_typed(self.ptr.as_ptr()) }
     }

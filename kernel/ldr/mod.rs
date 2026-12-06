@@ -130,7 +130,13 @@ fn drain_remove_module(base: u64) -> Option<Module> {
     loop {
         match MODULES.lock().try_remove_for_unmap(base)? {
             Ok(module) => return Some(module),
-            Err(()) => crate::ke::thread::yield_now(),
+            Err(()) => {
+                // Sleep briefly rather than `yield_now()` so a higher-priority
+                // unloader cannot starve a lower-priority `ModuleView` holder
+                // on a single-CPU system.
+                // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
+                unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+            }
         }
     }
 }
@@ -1662,6 +1668,15 @@ pub fn begin_unload_at(base: u64, shared: bool) -> bool {
         return true;
     }
     serialised(|| MODULES.lock().begin_unload(base))
+}
+
+/// Undo [`begin_unload_at`] if an unload claim is aborted before unmapping so
+/// future importers may bind to the module again.
+pub fn cancel_unload_at(base: u64, shared: bool) {
+    if shared {
+        return;
+    }
+    serialised(|| MODULES.lock().cancel_unload(base));
 }
 
 /// Unmap an image and free its memory, consuming ownership of `image` so it

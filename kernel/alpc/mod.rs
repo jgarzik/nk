@@ -773,8 +773,8 @@ impl AlpcState {
         }
     }
 
-    pub(super) fn port_body(&self, id: PortId) -> Option<object::Weak<AlpcPort, AlpcState>> {
-        self.engine.port_meta(id)?.body
+    pub(super) fn port_body(&self, id: PortId) -> Option<&object::Weak<AlpcPort, AlpcState>> {
+        self.engine.port_meta(id)?.body.as_ref()
     }
 
     pub(super) fn set_port_body(&mut self, id: PortId, body: object::Weak<AlpcPort, AlpcState>) {
@@ -818,9 +818,12 @@ impl ReadyWake {
         wake: KernelWake,
     ) -> Self {
         let witness = st.witness();
-        let port = wake
-            .port
-            .and_then(|pid| st.port_body(pid)?.upgrade(witness));
+        let port = wake.port.and_then(|pid| {
+            let body = st.port_body(pid)?;
+            // SAFETY: `body` lives in `STATE`'s port metadata table and is
+            // unlinked in `port::deleted` under `STATE` before freeing.
+            unsafe { body.upgrade(witness) }
+        });
         Self {
             port,
             iocp: wake.iocp,

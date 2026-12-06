@@ -233,44 +233,52 @@ pub fn flush_section(
         };
         res
     };
-    let Some(file) = ca_hold.as_ref().file_ref() else {
-        return result;
-    };
+    struct CacheActiveGuard {
+        thread: *mut u8,
+        was: u8,
+    }
+    impl Drop for CacheActiveGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the current thread's own ETHREAD byte.
+            unsafe { self.thread.add(CACHE_MANAGER_ACTIVE).write(self.was) };
+        }
+    }
     let thread = crate::ke::pcr::current_thread();
     // SAFETY: the current thread's own ETHREAD byte.
     let was = unsafe { thread.add(CACHE_MANAGER_ACTIVE).replace(1) };
-    // SAFETY: `file` is pinned by `ca_hold` for the duration of this flush.
-    let status = acquire.map_or(STATUS_SUCCESS, |a| unsafe { (a.acquire)(file.as_ptr()) });
-    if nt_error(status) {
-        result.Status = status;
-    } else {
-        let Some(mut block) = WriteMdl::alloc() else {
-            result.Status = STATUS_INSUFFICIENT_RESOURCES;
+    let active = CacheActiveGuard { thread, was };
+    // Wrap `FlushHold` and `CacheActiveGuard` in `drop_on_unwind` so a driver
+    // SEH unwind out of acquire/flush/release releases `ca.flushes` and
+    // restores `CACHE_MANAGER_ACTIVE`. `WriteMdl` intentionally stays uncovered
+    // across `flush_subsection` because an in-flight paging write IRP points to
+    // its MDL and must not see a freed buffer if a driver raises mid-I/O.
+    crate::ke::seh::drop_on_unwind((ca_hold, active), |(ca_hold, _active)| {
+        let Some(file) = ca_hold.as_ref().file_ref() else {
+            return;
+        };
+        // SAFETY: `file` is pinned by `ca_hold` for the duration of this flush.
+        let status = acquire.map_or(STATUS_SUCCESS, |a| unsafe { (a.acquire)(file.as_ptr()) });
+        if nt_error(status) {
+            result.Status = status;
+        } else {
+            let Some(mut block) = WriteMdl::alloc() else {
+                result.Status = STATUS_INSUFFICIENT_RESOURCES;
+                if let Some(a) = acquire {
+                    // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
+                    unsafe { (a.release)(file.as_ptr()) };
+                }
+                return;
+            };
+            for (i, lo, hi) in runs(range, size) {
+                flush_subsection(ca_hold, file, i, lo, hi, &mut block, &mut result);
+            }
+            drop(block);
             if let Some(a) = acquire {
                 // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
                 unsafe { (a.release)(file.as_ptr()) };
             }
-            // SAFETY: as above.
-            unsafe { thread.add(CACHE_MANAGER_ACTIVE).write(was) };
-            drop(ca_hold);
-            section::trace(format_args!(
-                "flush {sop:p} {range:x?}: {:#x}, {:#x} bytes",
-                result.Status, result.Information
-            ));
-            return result;
-        };
-        for (i, lo, hi) in runs(range, size) {
-            flush_subsection(&ca_hold, file, i, lo, hi, &mut block, &mut result);
         }
-        drop(block);
-        if let Some(a) = acquire {
-            // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
-            unsafe { (a.release)(file.as_ptr()) };
-        }
-    }
-    // SAFETY: as above.
-    unsafe { thread.add(CACHE_MANAGER_ACTIVE).write(was) };
-    drop(ca_hold);
+    });
     section::trace(format_args!(
         "flush {sop:p} {range:x?}: {:#x}, {:#x} bytes",
         result.Status, result.Information
@@ -346,48 +354,52 @@ fn flush_subsection(
         };
         hold
     };
-    let first_page = ss_hold.as_ref().first_page;
-    let (mut j, mut alone_until) = (lo, lo);
-    while j < hi {
-        let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
-        let mut event = MaybeUninit::<KEVENT>::uninit();
-        let mut waiter = FlushWaiter {
-            next: core::ptr::null_mut(),
-            event: event.as_mut_ptr(),
-        };
-        let (start, view_va, frames_buf, nframes) =
-            match gather(&ss_hold, j, hi, most, &mut event, &mut waiter) {
-                Gathered::Run {
-                    start,
-                    view_va,
-                    frames,
-                    len,
-                } => (start, view_va, frames, len),
-                Gathered::Busy(at) => {
-                    // Another write of the page is in flight: wait until it
-                    // clears `WRITE_IN_PROGRESS` and signals `event`.
-                    // SAFETY: `gather` initialised `event` and linked `waiter`
-                    // under the PFN lock before releasing it.
-                    unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
-                    j = at;
-                    continue;
-                }
-                Gathered::Clean => break,
+    let ss_hold = crate::ke::seh::drop_on_unwind(Some(ss_hold), |slot| {
+        let ss_hold = slot.as_ref().expect("SubsectionHold held");
+        let first_page = ss_hold.as_ref().first_page;
+        let (mut j, mut alone_until) = (lo, lo);
+        while j < hi {
+            let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
+            let mut event = MaybeUninit::<KEVENT>::uninit();
+            let mut waiter = FlushWaiter {
+                next: core::ptr::null_mut(),
+                event: event.as_mut_ptr(),
             };
-        let frames = &frames_buf[..nframes];
-        let status = write(ca, file, first_page, view_va, start, frames, mdl);
-        let bytes = (frames.len() * PAGE_SIZE) as u64;
-        if !nt_error(status) {
-            result.Information += bytes as usize;
-        } else if frames.len() > 1 && rule::is_retry_status(status, bytes) {
-            alone_until = start + frames.len();
-            j = start;
-            continue;
-        } else if !nt_error(result.Status) {
-            result.Status = status;
+            let (start, view_va, frames_buf, nframes) =
+                match gather(ss_hold, j, hi, most, &mut event, &mut waiter) {
+                    Gathered::Run {
+                        start,
+                        view_va,
+                        frames,
+                        len,
+                    } => (start, view_va, frames, len),
+                    Gathered::Busy(at) => {
+                        // Another write of the page is in flight: wait until it
+                        // clears `WRITE_IN_PROGRESS` and signals `event`.
+                        // SAFETY: `gather` initialised `event` and linked `waiter`
+                        // under the PFN lock before releasing it.
+                        unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+                        j = at;
+                        continue;
+                    }
+                    Gathered::Clean => break,
+                };
+            let frames = &frames_buf[..nframes];
+            let status = write(ca, file, first_page, view_va, start, frames, mdl);
+            let bytes = (frames.len() * PAGE_SIZE) as u64;
+            if !nt_error(status) {
+                result.Information += bytes as usize;
+            } else if frames.len() > 1 && rule::is_retry_status(status, bytes) {
+                alone_until = start + frames.len();
+                j = start;
+                continue;
+            } else if !nt_error(result.Status) {
+                result.Status = status;
+            }
+            j = start + frames.len();
         }
-        j = start + frames.len();
-    }
+        slot.take().expect("SubsectionHold held")
+    });
     let mut g = pfn::lock();
     ss_hold.release_locked(&mut g);
 }
