@@ -14,8 +14,8 @@ use super::{inb, outb};
 use crate::hal::platform;
 use crate::ke::interrupt;
 use crate::mm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nk_hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
+use nk_ke::BootOnce;
 
 /// `(vector, IRQL)` pairs the interrupt self-test uses. The IRQL of a
 /// vector is its upper four bits.
@@ -59,15 +59,17 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_X2APIC: u64 = 1 << 10;
 const MSR_X2APIC_SELF_IPI: u32 = 0x83F;
 
-/// Whether this machine's processors run in x2APIC mode.
-// ATOMIC(debt(BootOnce)): x2APIC mode flag set once during APIC init
-static X2APIC: AtomicBool = AtomicBool::new(false);
+/// How this machine reaches its local APIC registers: x2APIC MSRs or
+/// direct-mapped xAPIC MMIO.
+#[derive(Clone, Copy)]
+enum Mode {
+    X2Apic,
+    XApic(u64),
+}
+
+static MODE: BootOnce<Mode> = BootOnce::new();
 /// The APIC timer's counts per second, at the divisor NK uses.
-// ATOMIC(debt(BootOnce)): calibrated APIC timer frequency set once at boot
-static TIMER_HZ: AtomicU64 = AtomicU64::new(0);
-/// Address of the memory-mapped registers, in the direct map.
-// ATOMIC(debt(BootOnce)): xAPIC MMIO direct-map base set once at boot
-static MMIO: AtomicU64 = AtomicU64::new(0);
+static TIMER_HZ: BootOnce<u64> = BootOnce::new();
 
 fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
@@ -115,22 +117,22 @@ fn wrmsr_ordered(msr: u32, value: u64) {
 }
 
 fn read(reg: u32) -> u32 {
-    if X2APIC.load(Ordering::Relaxed) {
-        rdmsr(x2apic_msr(reg)) as u32
-    } else {
-        // SAFETY: `MMIO` is the APIC register page in the direct map;
-        // device registers are read with volatile accesses.
-        unsafe { ((MMIO.load(Ordering::Relaxed) + u64::from(reg)) as *const u32).read_volatile() }
+    match *MODE.get() {
+        Mode::X2Apic => rdmsr(x2apic_msr(reg)) as u32,
+        Mode::XApic(mmio) => {
+            // SAFETY: `mmio` is the APIC register page in the direct map;
+            // device registers are read with volatile accesses.
+            unsafe { ((mmio + u64::from(reg)) as *const u32).read_volatile() }
+        }
     }
 }
 
 fn write(reg: u32, value: u32) {
-    if X2APIC.load(Ordering::Relaxed) {
-        wrmsr(x2apic_msr(reg), u64::from(value));
-    } else {
-        // SAFETY: as `read`.
-        unsafe {
-            ((MMIO.load(Ordering::Relaxed) + u64::from(reg)) as *mut u32).write_volatile(value)
+    match *MODE.get() {
+        Mode::X2Apic => wrmsr(x2apic_msr(reg), u64::from(value)),
+        Mode::XApic(mmio) => {
+            // SAFETY: as `read`.
+            unsafe { ((mmio + u64::from(reg)) as *mut u32).write_volatile(value) }
         }
     }
 }
@@ -145,10 +147,7 @@ pub fn init() -> Result<(), &'static str> {
     outb(0xA1, 0xFF);
     super::ioapic::init();
 
-    MMIO.store(
-        mm::phys_to_virt(platform.controllers.local_apic) as u64,
-        Ordering::Relaxed,
-    );
+    let mmio = mm::phys_to_virt(platform.controllers.local_apic) as u64;
     let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
     let has_x2apic = leaf1.ecx & (1 << 21) != 0;
     let hypervisor = leaf1.ecx & (1 << 31) != 0;
@@ -157,7 +156,11 @@ pub fn init() -> Result<(), &'static str> {
     // On bare metal without DMAR/interrupt-remapping, stay in xAPIC unless
     // firmware already enabled x2APIC or an APIC ID >= 255 requires it.
     let use_x2apic = has_x2apic && (bios_x2apic || hypervisor || needs_x2apic);
-    X2APIC.store(use_x2apic, Ordering::Relaxed);
+    MODE.init(if use_x2apic {
+        Mode::X2Apic
+    } else {
+        Mode::XApic(mmio)
+    });
     init_cpu();
     kprintln!(
         "hal: local APIC in {} mode",
@@ -172,7 +175,7 @@ pub fn init() -> Result<(), &'static str> {
 /// Bring up the local APIC of the processor running this code.
 pub fn init_cpu() {
     let mut base = rdmsr(MSR_APIC_BASE) | APIC_BASE_ENABLE;
-    if X2APIC.load(Ordering::Relaxed) {
+    if matches!(*MODE.get(), Mode::X2Apic) {
         base |= APIC_BASE_X2APIC;
     }
     wrmsr(MSR_APIC_BASE, base);
@@ -197,7 +200,7 @@ pub fn init_cpu() {
 /// example `KeInsertQueueDpc`) cannot land between them and overwrite
 /// `REG_ICR_HIGH`.
 fn command(target: u32, command: u32) {
-    if X2APIC.load(Ordering::Relaxed) {
+    if matches!(*MODE.get(), Mode::X2Apic) {
         wrmsr_ordered(
             x2apic_msr(REG_ICR_LOW),
             u64::from(target) << 32 | u64::from(command),
@@ -248,7 +251,7 @@ pub fn interrupt_enable(vector: u32, level: u8) {
 
 /// Ask this processor's APIC to interrupt it on `vector`.
 pub fn self_interrupt(vector: u32) {
-    if X2APIC.load(Ordering::Relaxed) {
+    if matches!(*MODE.get(), Mode::X2Apic) {
         wrmsr_ordered(MSR_X2APIC_SELF_IPI, u64::from(vector));
     } else {
         let saved = interrupts_off();
@@ -336,13 +339,13 @@ pub fn timer_elapsed() -> u32 {
 
 /// Record the timer's measured rate, in counts per second.
 pub fn set_timer_rate(hz: u64) {
-    TIMER_HZ.store(hz, Ordering::Relaxed);
+    TIMER_HZ.init(hz);
 }
 
 /// Interrupt on `vector` every `period` ticks of a counter that runs at
 /// `frequency` ticks per second.
 pub fn timer_periodic(vector: u32, period: u64, frequency: u64) {
-    let counts = timer_counts(period, TIMER_HZ.load(Ordering::Relaxed), frequency);
+    let counts = timer_counts(period, *TIMER_HZ.get(), frequency);
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_LVT_TIMER, LVT_PERIODIC | vector);
     write(REG_TIMER_INITIAL, counts);

@@ -118,8 +118,7 @@ fn uses_resource(scm: &Scm) -> bool {
 #[repr(C)]
 struct Obcb {
     node_type: u16,
-    // ATOMIC(debt(Scm.bcb_lock)): tracks BCB resource ownership across pin/unpin
-    holds_resource: AtomicBool,
+    holds_resource: crate::ke::SpinLock<bool>,
     // ATOMIC(lock): pin reference count gating BCB unpin and resource release
     ref_count: AtomicU32,
     scm: *const Scm,
@@ -236,7 +235,7 @@ fn pin_multi_view(
     let obcb = alloc_in_pool(
         Obcb {
             node_type: OBCB_NODE,
-            holds_resource: AtomicBool::new(holds_resource),
+            holds_resource: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, holds_resource),
             ref_count: AtomicU32::new(1),
             scm,
             parent: core::ptr::null_mut(),
@@ -306,7 +305,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
     // `release_resources = false`) so repinned `Obcb`s do not deadlock when
     // `CcUnpinRepinnedBcb(..., write_through=1)` acquires exclusive resources.
     unsafe {
-        if release_resources && (*obcb_ptr).holds_resource.load(Ordering::Acquire) {
+        if release_resources && *(*obcb_ptr).holds_resource.lock() {
             if !(*obcb_ptr).bcbs.is_empty() {
                 for (b, took_res) in &(*obcb_ptr).bcbs {
                     if took_res.load(Ordering::Acquire) {
@@ -812,7 +811,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             // mapped while acquiring every child BCB's `ERESOURCE`.
             // Use shared `&Obcb` + atomic fields to avoid `&mut` aliasing UB.
             let ob = obcb_of(old_handle);
-            if ob.holds_resource.load(Ordering::Acquire) {
+            if *ob.holds_resource.lock() {
                 return 1;
             }
             if uses_resource(scm) {
@@ -850,7 +849,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                         targets[i].1.store(true, Ordering::Release);
                     }
                 }
-                ob.holds_resource.store(true, Ordering::Release);
+                *ob.holds_resource.lock() = true;
             }
             return 1;
         }
@@ -1160,7 +1159,7 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
             let clone = alloc_in_pool(
                 Obcb {
                     node_type: OBCB_NODE,
-                    holds_resource: AtomicBool::new(false),
+                    holds_resource: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, false),
                     ref_count: AtomicU32::new(1),
                     scm,
                     parent: parent_ptr,

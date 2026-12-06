@@ -25,8 +25,7 @@ use super::pfn::{self, Guard, PfnLock};
 use super::{PAGE_SIZE, pool};
 use crate::ob::object::{self, ObRef, SECTION_TYPE};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ke::{LockedCell, PeekPtr};
+use nk_ke::{LockedCell, PeekPtr, PeekU64};
 use nk_mm::pte::Proto;
 use nk_mm::section::{self as rule, SUBSECTION_PAGES, flag};
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
@@ -106,8 +105,7 @@ pub struct ImageControlArea {
 pub struct Section {
     ca: *mut ControlArea,
     ica: *mut ImageControlArea,
-    // ATOMIC(debt(Rank::Pfn)): section byte size duplicated beside ControlArea/Section
-    size: AtomicU64,
+    size: PeekU64<PfnLock>,
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }
 
@@ -153,14 +151,15 @@ impl Section {
 
     /// Current byte size of this section.
     pub(super) fn size(&self) -> u64 {
-        self.size.load(Ordering::Acquire)
+        self.size.peek_acquire()
     }
 
-    /// Grow this section's recorded byte size.
+    /// Grow this section's recorded byte size under `pfn::lock()`.
     pub(super) fn grow_size(&self, new_size: u64) -> u64 {
-        self.size
-            .fetch_max(new_size, Ordering::AcqRel)
-            .max(new_size)
+        let mut g = pfn::lock();
+        let next = self.size.get(&g).max(new_size);
+        self.size.set_release(&mut g, next);
+        next
     }
 }
 
@@ -170,7 +169,7 @@ pub struct SectionRef(ObRef<Section>);
 impl SectionRef {
     /// The section's size in bytes.
     pub fn size(&self) -> u64 {
-        self.0.size.load(Ordering::Relaxed)
+        self.0.size.peek_acquire()
     }
 
     pub(super) fn ca(&self) -> *mut ControlArea {
@@ -538,7 +537,7 @@ pub fn create_cache_manager_section(
     let Some(section) = object::create_typed(Section {
         ca,
         ica: core::ptr::null_mut(),
-        size: AtomicU64::new(size),
+        size: PeekU64::new(size),
         ext: None,
     }) else {
         {
@@ -579,7 +578,7 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
     let Some(section) = object::create_typed(Section {
         ca,
         ica: core::ptr::null_mut(),
-        size: AtomicU64::new(size),
+        size: PeekU64::new(size),
         ext: None,
     }) else {
         let mut g = pfn::lock();
@@ -609,7 +608,7 @@ pub(super) unsafe fn create_user_section(
     let val = Section {
         ca,
         ica,
-        size: AtomicU64::new(size),
+        size: PeekU64::new(size),
         ext: Some(alloc::boxed::Box::new(ext)),
     };
     match leaf_name {
@@ -839,7 +838,7 @@ pub fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
 /// `body` points to a live `SECTION_TYPE` object.
 pub(super) unsafe fn section_size(body: *const Section) -> u64 {
     // SAFETY: per the contract.
-    unsafe { (*body).size.load(Ordering::Acquire) }
+    unsafe { (*body).size.peek_acquire() }
 }
 
 /// `MmExtendSection` as the cache manager calls it
@@ -877,9 +876,7 @@ pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
     }
     // SAFETY: `s` pins `s.ca()`.
     let _ = unsafe { extend_control_area(s.ca(), size)? };
-    // SAFETY: the reference keeps the body; the size only grows.
-    unsafe { (*s.0.as_ptr()).size.fetch_max(size, Ordering::Relaxed) };
-    Ok(s.size())
+    Ok(s.0.grow_size(size))
 }
 
 /// `MmDisableModifiedWriteOfSection`: the page writers never write the

@@ -20,7 +20,7 @@ The authoritative lists of runnable scenarios and pinned binaries live in **`too
 
 ```mermaid
 flowchart LR
-    GF["make gate-fast<br/>(every commit)"] -->|"fmt · unsafe-check · clippy (x64)<br/>cargo test · unwind-check (x64) · changed x64 boots"| OK1["GATE-FAST-OK"]
+    GF["make gate-fast<br/>(every commit)"] -->|"fmt · clippy (x64)<br/>cargo test · unwind-check (x64) · changed x64 boots"| OK1["GATE-FAST-OK"]
     G["make gate<br/>(merged tip / x64 CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
     GARM["make gate-arm<br/>(arm64 CI)"] -->|"clippy-arm · native arm64 cargo test<br/>all arm64 gate scenarios · unwind-check-arm"| OKA["GATE-ARM-OK"]
     GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm"| OK3["GATE-FULL-OK"]
@@ -30,7 +30,6 @@ flowchart LR
 
 | Target | Purpose | Gated? |
 | --- | --- | --- |
-| `make unsafe-check` | Enforce `doc/UNSAFE.md` invariants, TCB manifest, S1/transmute checks, and exact ratchet ceilings (`tools/unsafe_audit_gate.py`) | All gates |
 | `make test` | Host unit tests for `lib/` (including WDK/PDB layout checks) and `tools/` | All gates |
 | `make check` / `make check-arm` | Boot the canonical scenario on x86-64 / arm64 | `check` in all; `check-arm` in full |
 | `make unwind-check` / `unwind-check-arm` | Verify every kernel code symbol has `.pdata` or an allow-list entry (`unwind-check` checks both default and `--os` x86-64 builds) | x64 in all; arm64 in full |

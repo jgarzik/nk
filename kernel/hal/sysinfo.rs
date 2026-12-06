@@ -9,8 +9,8 @@
 #![allow(non_snake_case)]
 
 use super::dispatch::{HalDispatchTable, public_slot};
+use crate::ke::{Rank, SpinLock};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
@@ -64,10 +64,8 @@ struct BadIoAddress {
 
 const _: () = assert!(size_of::<BadIoAddress>() == 0x18);
 
-/// The configuration address AML last wrote to port 0xCF8, and above
-/// bit 32 whether it has written one.
-// ATOMIC(debt(Rank::PciConfig)): CF8 PCI config address half of two-step AML address/data protocol
-static AML_PCI_ADDRESS: AtomicU64 = AtomicU64::new(0);
+/// The configuration address AML last wrote to port 0xCF8, if any.
+static AML_PCI_ADDRESS: SpinLock<Option<u32>> = SpinLock::new(Rank::TableLeaf, None);
 
 /// The handler of the PCI configuration ports in the list: AML's
 /// accesses to 0xCF8 to 0xCFF are not made on the ports, which belong
@@ -83,26 +81,22 @@ pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mu
     const DATA: u32 = 0xCFC;
     if port == ADDRESS {
         if read != 0 {
-            let latched = AML_PCI_ADDRESS.load(Ordering::Acquire);
-            let value = if latched >> 32 != 0 {
-                latched as u32
-            } else {
-                0
-            };
+            let value = AML_PCI_ADDRESS.lock().unwrap_or(0);
             // SAFETY: the caller's four bytes.
             unsafe { data.write_unaligned(value) };
         } else {
             // SAFETY: the caller's.
             let address = unsafe { data.read_unaligned() };
-            AML_PCI_ADDRESS.store(1 << 32 | u64::from(address), Ordering::Release);
+            *AML_PCI_ADDRESS.lock() = Some(address);
         }
         return STATUS_SUCCESS;
     }
-    let latched = AML_PCI_ADDRESS.load(Ordering::Acquire);
-    if !(DATA..DATA + 4).contains(&port) || latched >> 32 == 0 || size == 0 || size > 4 {
+    let Some(address) = *AML_PCI_ADDRESS.lock() else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    if !(DATA..DATA + 4).contains(&port) || size == 0 || size > 4 {
         return STATUS_UNSUCCESSFUL;
     }
-    let address = latched as u32;
     let function = super::pci::Function {
         segment: 0,
         bus: (address >> 16) as u8,

@@ -30,6 +30,17 @@ use core::ops::Deref;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
+/// Zero-sized lock tag for fields guarded by [`SESSIONS`].
+struct SessionsLock;
+
+/// Sealed witness proving [`SESSIONS`] is exclusively held.
+struct SessionsGuard(());
+
+// SAFETY: `SessionsGuard` is only constructed while holding `SESSIONS.lock()`.
+unsafe impl nk_ke::LockRead<SessionsLock> for SessionsGuard {}
+// SAFETY: as above.
+unsafe impl nk_ke::LockWrite<SessionsLock> for SessionsGuard {}
+
 /// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
 /// followed by NK's canonical per-session state (PDPT, views, Win32k shadow
 /// tables, Win32k callout pointer, and session-space region heaps).
@@ -43,8 +54,8 @@ pub struct Session {
     pub flags: u32,
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
-    // ATOMIC(debt(ps::SESSIONS)): member process count mutated under SESSIONS lock
-    process_refs: AtomicU32,
+    /// Member process count mutated exclusively under [`SESSIONS`].
+    process_refs: nk_ke::LockedCell<u32, SessionsLock>,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
     pub pdpt: u64,
@@ -192,10 +203,11 @@ pub fn set_console_foreground_pid(pid: u64) {
 /// before the caller publishes `EPROCESS.Session`.
 fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS> {
     let mut table = SESSIONS.lock();
+    let mut w = SessionsGuard(());
     if let Some(&(_, ptr)) = table.iter().find(|&&(id, _)| id == session_id) {
         let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
         // SAFETY: `raw` is live while `SESSIONS` is locked.
-        unsafe { (*raw).process_refs.fetch_add(1, Ordering::AcqRel) };
+        unsafe { (*raw).process_refs.update(&mut w, |n| n + 1) };
         return Ok(raw);
     }
     if table.try_reserve(1).is_err() {
@@ -208,7 +220,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
         reference_count: AtomicU32::new(1),
         flags: 0,
         session_id,
-        process_refs: AtomicU32::new(1),
+        process_refs: nk_ke::LockedCell::new(1),
         pdpt,
         views: PushLock::ranked(
             crate::ex::pushlock::PassiveRank::SessionViews,
@@ -239,12 +251,12 @@ unsafe fn release_session_for_process(sess: *mut Session) {
     }
     let detached: Option<*mut Session> = {
         let mut table = SESSIONS.lock();
+        let mut w = SessionsGuard(());
         // SAFETY: `sess` is kept alive by our `process_refs` count until decremented here.
         let (sid, prev) = unsafe {
-            (
-                (*sess).session_id,
-                (*sess).process_refs.fetch_sub(1, Ordering::AcqRel),
-            )
+            let prev = *(*sess).process_refs.get(&w);
+            (*sess).process_refs.set(&mut w, prev - 1);
+            ((*sess).session_id, prev)
         };
         if sid != 0 && prev == 1 {
             let addr = sess.addr();

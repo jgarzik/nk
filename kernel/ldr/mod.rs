@@ -25,8 +25,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
+use nk_ke::BootOnce;
 use nk_mm::pt::Prot;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
@@ -36,16 +36,14 @@ use nk_pe::{Bind, Pe, PeError, Symbol};
 
 /// The loader's hand-off block, for the files it read from the boot
 /// volume.
-// ATOMIC(debt(BootOnce)): loader BootInfo pointer set once at init
-static BOOT: AtomicPtr<BootInfo> = AtomicPtr::new(core::ptr::null_mut());
+static BOOT: BootOnce<&'static BootInfo> = BootOnce::new();
 
 /// The name Windows' own module list gives the kernel image.
 const KERNEL_NAME: &[u8] = b"ntoskrnl.exe";
 
 /// A frame of zeros, mapped wherever an image's view has nothing to
 /// show. Never written.
-// ATOMIC(debt(BootOnce)): shared zero-filled physical frame allocated once at init
-static ZERO_FRAME: AtomicU64 = AtomicU64::new(0);
+static ZERO_FRAME: BootOnce<u64> = BootOnce::new();
 
 /// Map the view of an image of `pages` pages laid out in the frames at
 /// `phys`: a second mapping of the whole image, read-only, through which
@@ -64,7 +62,7 @@ fn map_view(phys: u64, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Opti
         let frame = if constant {
             phys + u64::from(rva)
         } else {
-            ZERO_FRAME.load(Ordering::Relaxed)
+            *ZERO_FRAME.get()
         };
         if map::map(view + u64::from(rva), frame, 1, Prot::RO).is_err() {
             unmap_view(view, pages);
@@ -97,11 +95,11 @@ pub unsafe fn view<'a>(module: &Module) -> &'a [u8] {
 /// Remember where the boot files are, and enter the kernel's own image
 /// in the table of loaded images.
 pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
-    BOOT.store(core::ptr::from_ref(info).cast_mut(), Ordering::Release);
+    BOOT.init(info);
     // SAFETY: static storage for a mutex nothing has yet.
     unsafe { LOADER.mutex.init() };
     let zero = mm::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
-    ZERO_FRAME.store(zero, Ordering::Relaxed);
+    ZERO_FRAME.init(zero);
     // SAFETY: the loader laid the kernel image out in `kernel_size`
     // bytes at `kernel_phys`, whose first page holds its headers.
     let first = unsafe {
@@ -139,9 +137,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
 /// with others boots as if they had not been provided.
 /// Return the immutable hand-off [`BootInfo`] recorded by [`init`], if any.
 fn boot_info() -> Option<&'static BootInfo> {
-    // SAFETY: null, or the hand-off block `init` was given, which lives
-    // for ever and is never written.
-    unsafe { BOOT.load(Ordering::Acquire).as_ref() }
+    BOOT.try_get().copied()
 }
 
 pub fn boot_file(name: &str) -> Option<&'static [u8]> {

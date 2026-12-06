@@ -98,8 +98,7 @@ pub fn set_shared_console_foreground_pid(pid: u64) {
 }
 
 /// Wall-clock time at the epoch, 100 ns units since 1601 (mutable via `NtSetSystemTime`).
-// ATOMIC(debt(TimeLock)): wall-clock boot epoch mutated by NtSetSystemTime
-static BOOT_TIME: AtomicU64 = AtomicU64::new(0);
+static BOOT_TIME: super::SpinLock<u64> = super::SpinLock::new(super::Rank::Clock, 0);
 
 /// The counter's ticks per second.
 pub fn frequency() -> u64 {
@@ -122,7 +121,7 @@ pub fn system_time() -> u64 {
 
 /// The wall clock when interrupt time was zero.
 pub fn boot_time() -> u64 {
-    BOOT_TIME.load(Ordering::Relaxed)
+    *BOOT_TIME.lock()
 }
 
 /// Spin for at least `micros` microseconds.
@@ -166,13 +165,14 @@ fn publish(offset: usize, value: u64) {
 fn update() {
     let now = interrupt_time();
     publish(SHARED_INTERRUPT_TIME, now);
-    // Mask interrupts across `BOOT_TIME.load` + `publish(SHARED_SYSTEM_TIME)`
-    // so `NtSetSystemTime`'s CPU-0 IPI cannot land between them and have this
-    // tick overwrite the newly set system time with the old `BOOT_TIME`.
-    let saved = arch::interrupts_off();
-    let sys = BOOT_TIME.load(Ordering::Acquire).wrapping_add(now);
-    publish(SHARED_SYSTEM_TIME, sys);
-    arch::interrupts_restore(saved);
+    // Hold `BOOT_TIME` at `HIGH_LEVEL` across the read + `publish(SHARED_SYSTEM_TIME)`
+    // so `NtSetSystemTime`'s CPU-0 IPI cannot interleave and have this tick
+    // overwrite the newly set system time with the old `BOOT_TIME`.
+    {
+        let boot = BOOT_TIME.lock();
+        let sys = boot.wrapping_add(now);
+        publish(SHARED_SYSTEM_TIME, sys);
+    }
     publish(SHARED_TICK_COUNT, ticks_in(now));
 }
 
@@ -185,7 +185,7 @@ fn tick(_: u32) {
     if super::pcr::current_processor() == 0 {
         update();
     }
-    arch::clock_next();
+    arch::clock_next(CLOCK.get().period);
 }
 
 /// Start the clock interrupt on the processor running this code.
@@ -202,7 +202,7 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     }
     let epoch = arch::counter();
     let period = micros_to_counter(TIME_INCREMENT / 10, frequency);
-    BOOT_TIME.store(info.boot_time, Ordering::Relaxed);
+    *BOOT_TIME.lock() = info.boot_time;
 
     let frame = mm::alloc_frames(1).ok_or("no memory for the shared data page")?;
     mm::map::map(SHARED_DATA, frame, 1, Prot::RW).map_err(|_| "cannot map the shared data page")?;
@@ -501,7 +501,8 @@ pub(crate) fn set_system_time(
             // waits for `ipi::call` to complete before returning.
             let wanted = unsafe { *(arg as *const u64) };
             let elapsed = interrupt_time();
-            BOOT_TIME.store(wanted.saturating_sub(elapsed), Ordering::Release);
+            let mut boot = BOOT_TIME.lock();
+            *boot = wanted.saturating_sub(elapsed);
             publish(SHARED_SYSTEM_TIME, wanted);
         },
         core::ptr::from_ref(&target).addr(),
@@ -740,7 +741,7 @@ mod embedded_tests {
                 stall(2_000);
                 continue;
             }
-            if system - interrupt != BOOT_TIME.load(Ordering::Relaxed) {
+            if system - interrupt != boot_time() {
                 wrong = "system time is not boot time plus interrupt time";
                 stall(2_000);
                 continue;

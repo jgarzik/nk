@@ -12,7 +12,7 @@
 
 use super::{apic, cpu, trap};
 use crate::hal::platform;
-use crate::ke::{smp, time};
+use crate::ke::{Rank, SpinLock, smp, time};
 use crate::mm;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -22,9 +22,9 @@ use nk_mm::pt::Prot;
 /// Preferred physical address for the start-up trampoline; if unavailable in
 /// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB.
 const PREFERRED_TRAMPOLINE: u64 = 0x8000;
-/// Chosen physical address of the start-up trampoline page (set in `prepare`).
-// ATOMIC(debt(BootOnce)): AP startup trampoline physical address set once in prepare
-static TRAMPOLINE_PA: AtomicU64 = AtomicU64::new(0);
+/// Chosen physical address of the start-up trampoline page (set in `prepare`,
+/// cleared and unmapped in `finish`).
+static TRAMPOLINE_PA: SpinLock<Option<u64>> = SpinLock::new(Rank::TableLeaf, None);
 /// BSP TSC snapshot recorded right before each AP start for cross-CPU TSC skew
 /// diagnostics.
 // ATOMIC(stat): diagnostic BSP TSC snapshot for AP skew reporting
@@ -199,7 +199,7 @@ pub fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     // address, so that address must be mapped to itself.
     mm::map::map(trampoline, trampoline, 1, Prot::RWX)
         .map_err(|_| "cannot map the start-up trampoline")?;
-    TRAMPOLINE_PA.store(trampoline, Ordering::Release);
+    *TRAMPOLINE_PA.lock() = Some(trampoline);
     // SAFETY: the page is free low memory in the direct map, and the
     // blob between the two symbols is smaller than a page.
     unsafe {
@@ -231,8 +231,8 @@ pub fn prepare(info: &BootInfo) -> Result<(), &'static str> {
 
 /// Every processor is running: the trampoline's low mapping goes.
 pub fn finish() {
-    let trampoline = TRAMPOLINE_PA.swap(0, Ordering::AcqRel);
-    if trampoline != 0 {
+    let trampoline = TRAMPOLINE_PA.lock().take();
+    if let Some(trampoline) = trampoline {
         // SAFETY: every processor has left the trampoline for good.
         unsafe { mm::map::unmap(trampoline, 1) };
     }
@@ -242,8 +242,7 @@ pub fn finish() {
 ///
 /// # Safety
 /// `field` is one of the trampoline's data symbols and `prepare` succeeded.
-unsafe fn patch(field: *const u8, value: u64) {
-    let trampoline = TRAMPOLINE_PA.load(Ordering::Acquire);
+unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
     // SAFETY: the symbol lies inside the blob copied to the trampoline
     // page, at the same offset there.
     unsafe {
@@ -258,16 +257,23 @@ unsafe fn patch(field: *const u8, value: u64) {
 /// ending at `stack_top`. Returns at once; the processor reports in by
 /// itself.
 pub fn start(number: usize, apic_id: u64, stack_top: u64) {
-    let trampoline = TRAMPOLINE_PA.load(Ordering::Acquire);
+    let trampoline = TRAMPOLINE_PA
+        .lock()
+        .expect("AP startup trampoline not prepared");
     // SAFETY: the four symbols are the trampoline's data words.
     unsafe {
-        patch(&raw const nk_ap_cr3, super::kernel_address_space());
-        patch(&raw const nk_ap_stack, stack_top);
         patch(
+            trampoline,
+            &raw const nk_ap_cr3,
+            super::kernel_address_space(),
+        );
+        patch(trampoline, &raw const nk_ap_stack, stack_top);
+        patch(
+            trampoline,
             &raw const nk_ap_entry,
             (entry as extern "C" fn(u64) -> !) as *const () as usize as u64,
         );
-        patch(&raw const nk_ap_argument, number as u64);
+        patch(trampoline, &raw const nk_ap_argument, number as u64);
     }
     BSP_START_TSC.store(super::counter(), Ordering::Release);
     // The sequence Intel specifies: INIT, a pause, then SIPI (skipping the

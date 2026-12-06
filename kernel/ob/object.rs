@@ -27,7 +27,7 @@ use crate::ke::seh::{DriverCall, DriverFn, DriverSig, Guard, Unhandled};
 use crate::mm::pool;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::LIST_ENTRY;
@@ -294,16 +294,14 @@ pub struct TypeProcedures {
 const STATIC_TYPE_COUNT: usize = TYPES.len();
 
 /// Per-static-type `own_front` prefix sizes indexed by `Index - FIRST_TYPE_INDEX`.
-// ATOMIC(debt(BootOnce)): static object-type prefix sizes initialized once in ob::init
-static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
-    [const { AtomicUsize::new(0) }; STATIC_TYPE_COUNT];
+static OWN_FRONT: [nk_ke::BootOnce<usize>; STATIC_TYPE_COUNT] =
+    [const { nk_ke::BootOnce::new() }; STATIC_TYPE_COUNT];
 
 /// Per-static-type NK-private marker indexed by `Index - FIRST_TYPE_INDEX`.
 /// Built-in [`SafeBody`] types are marked NK-private so `ObCreateObject` refuses
 /// foreign drivers allocating arbitrary-size zeroed bodies for them.
-// ATOMIC(debt(BootOnce)): static NK-private object-type flags initialized once in ob::init
-static NK_PRIVATE: [core::sync::atomic::AtomicBool; STATIC_TYPE_COUNT] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; STATIC_TYPE_COUNT];
+static NK_PRIVATE: [nk_ke::BootOnce<()>; STATIC_TYPE_COUNT] =
+    [const { nk_ke::BootOnce::new() }; STATIC_TYPE_COUNT];
 
 const _: () = assert!(OWN_FRONT.len() == TYPES.len());
 const _: () = assert!(NK_PRIVATE.len() == TYPES.len());
@@ -314,7 +312,7 @@ impl ObjectType {
     pub(crate) fn mark_nk_private(&self) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = NK_PRIVATE.get(idx) {
-            slot.store(true, Ordering::Release);
+            let _ = slot.try_init(());
         }
     }
 
@@ -323,7 +321,7 @@ impl ObjectType {
     pub fn is_nk_private(&self) -> bool {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = NK_PRIVATE.get(idx)
-            && slot.load(Ordering::Acquire)
+            && slot.is_initialized()
         {
             return true;
         }
@@ -361,7 +359,7 @@ impl ObjectType {
     pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = OWN_FRONT.get(idx) {
-            slot.store(procs.own_front, Ordering::Release);
+            let _ = slot.try_init(procs.own_front);
         }
         // SAFETY: per caller contract, single-threaded early boot before any
         // concurrent access to `self.0`.
@@ -396,7 +394,8 @@ impl ObjectType {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         OWN_FRONT
             .get(idx)
-            .map_or(0, |slot| slot.load(Ordering::Acquire))
+            .and_then(|slot| slot.try_get().copied())
+            .unwrap_or(0)
     }
 
     /// Whether the type's delete procedure must run at `PASSIVE_LEVEL`.
@@ -1052,20 +1051,30 @@ pub unsafe extern "C" fn ObCreateObjectType(
     STATUS_SUCCESS
 }
 
-/// What hides type indices in object headers. Chosen once, before the
-/// first object is made.
-// ATOMIC(debt(BootOnce)): 8-bit object-header type cookie initialized once in ob::init
-static COOKIE: AtomicU8 = AtomicU8::new(0);
-/// Full 64-bit per-boot CSPRNG cookie used to authenticate live `OBJECT_HEADER`
-/// blocks lock-free in [`verified_block_of_type`] without acquiring `POOL.lock()`.
-// ATOMIC(debt(BootOnce)): 64-bit object-header integrity cookie initialized once in ob::init
-static HEADER_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Per-boot object-header obfuscation and authentication cookies. Chosen once,
+/// before the first object is made.
+#[derive(Clone, Copy)]
+struct Cookies {
+    /// 8-bit cookie hiding type indices in `OBJECT_HEADER.TypeIndex`.
+    type_cookie: u8,
+    /// Full 64-bit per-boot CSPRNG cookie authenticating live `OBJECT_HEADER`
+    /// blocks lock-free in [`verified_block_of_type`] without acquiring `POOL.lock()`.
+    header_cookie: u64,
+}
+
+static COOKIES: nk_ke::BootOnce<Cookies> = nk_ke::BootOnce::new();
+
+#[inline]
+fn type_cookie() -> u8 {
+    COOKIES.try_get().map_or(0, |c| c.type_cookie)
+}
 
 /// Compute the non-zero 32-bit authentication tag stored in
 /// `OBJECT_HEADER.Reserved` for a live OB-allocated object at `header_addr`.
 #[inline]
 fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
-    let mix = HEADER_COOKIE.load(Ordering::Relaxed)
+    let cookie = COOKIES.try_get().map_or(0, |c| c.header_cookie);
+    let mix = cookie
         ^ header_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (u64::from(type_idx).wrapping_mul(0xBF58_476D_1CE4_E5B9));
     ((mix ^ (mix >> 32)) as u32) | 1
@@ -1074,8 +1083,10 @@ fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
 /// Choose the cookie from `seed` and initialize the deferred-deletion DPC.
 /// Called once, before any object exists.
 pub fn init(seed: u64) {
-    HEADER_COOKIE.store(seed, Ordering::Relaxed);
-    COOKIE.store((seed ^ seed >> 8 ^ seed >> 16) as u8, Ordering::Relaxed);
+    COOKIES.init(Cookies {
+        type_cookie: (seed ^ seed >> 8 ^ seed >> 16) as u8,
+        header_cookie: seed,
+    });
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
         crate::ke::dpc::KeInitializeDpc(
@@ -1969,12 +1980,7 @@ pub(crate) unsafe fn verified_block_of_type(
     // `delete_procedure` returns and before `pool::free()`.
     if ptr_count < 0
         || tag != header_tag(hdr.addr() as u64, expected_idx)
-        || raw_type
-            != type_index(
-                expected_idx,
-                COOKIE.load(Ordering::Relaxed),
-                hdr.addr() as u64,
-            )
+        || raw_type != type_index(expected_idx, type_cookie(), hdr.addr() as u64)
     {
         return None;
     }
@@ -2051,7 +2057,7 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
         let header = block.add(front).cast::<OBJECT_HEADER>();
         (*header).PointerCount.store(1, Ordering::Relaxed);
         (*header).TypeIndex.store(
-            type_index(ty.index(), COOKIE.load(Ordering::Relaxed), header as u64),
+            type_index(ty.index(), type_cookie(), header as u64),
             Ordering::Relaxed,
         );
         if named {
@@ -2228,7 +2234,7 @@ pub unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
     let header = header(body);
     // SAFETY: per the contract; the byte was written by `create`.
     let stored = unsafe { (*header).TypeIndex.load(Ordering::Relaxed) };
-    let index = type_index(stored, COOKIE.load(Ordering::Relaxed), header as u64);
+    let index = type_index(stored, type_cookie(), header as u64);
     match type_at(index) {
         Some(ty) => ty,
         None => {
@@ -3787,7 +3793,7 @@ mod embedded_tests {
                 None => verdict = Err("no memory"),
             }
         }
-        let cookie = COOKIE.load(Ordering::Relaxed);
+        let cookie = type_cookie();
         let stored = bodies.map(|body| {
             if body.is_null() {
                 return None;

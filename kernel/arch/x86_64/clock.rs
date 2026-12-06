@@ -269,4 +269,4 @@ pub fn start(period: u64, frequency: u64) {
 }
 
 /// Nothing to do: the APIC timer reloads itself.
-pub fn next() {}
+pub fn next(_period: u64) {}

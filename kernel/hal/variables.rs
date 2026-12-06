@@ -23,7 +23,6 @@ use crate::ex::pushlock::PushLock;
 use crate::svc::capture;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::Ordering;
 use nk_hal::variables::{self as rules, NAME_UNITS, Variables};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::status::*;
@@ -37,7 +36,7 @@ static FIRMWARE: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRan
 /// every routine here is `STATUS_NOT_IMPLEMENTED`, as on a machine
 /// Windows did not start from UEFI.
 fn has_firmware() -> bool {
-    EFI_RUNTIME.load(Ordering::Relaxed) != 0
+    EFI_RUNTIME.try_get().copied().unwrap_or(0) != 0
 }
 
 /// Lock `FIRMWARE` (for `hal::power_off_or_halt` / `reset_or_halt` when called

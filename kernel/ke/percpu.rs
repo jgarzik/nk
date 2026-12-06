@@ -42,6 +42,9 @@ pub struct PerCpu {
     /// Baseline of `nk_spin_guards` covered by the innermost enclosing SEH
     /// `Guard::Base` / `Guard::Undo` frame.
     nk_spin_covered: OwnerCell<u32, ThisCpu>,
+    /// Interrupt-time timestamp when the DPC currently executing on this CPU
+    /// began (`0` when no DPC is active); read by the local clock watchdog.
+    dpc_running_since: OwnerCell<u64, ThisCpu>,
 }
 
 // SAFETY: a processor only touches the non-atomic part of its own
@@ -61,6 +64,7 @@ impl PerCpu {
             entropy: Timing::new(),
             nk_spin_guards: OwnerCell::new(0),
             nk_spin_covered: OwnerCell::new(0),
+            dpc_running_since: OwnerCell::new(0),
         }
     }
 
@@ -163,5 +167,21 @@ impl PerCpu {
     pub fn swap_spin_guard_covered(val: u32) -> u32 {
         let irq = arch::InterruptsOff::new();
         arch::percpu().nk_spin_covered.replace(&irq, val)
+    }
+
+    /// Interrupt-time timestamp when the DPC currently executing on this CPU
+    /// began, or `0` when no DPC is active.
+    #[inline]
+    pub fn dpc_running_since() -> u64 {
+        let irq = arch::InterruptsOff::new();
+        arch::percpu().dpc_running_since.get(&irq)
+    }
+
+    /// Record the start timestamp (or `0` on completion) of the DPC executing
+    /// on this CPU.
+    #[inline]
+    pub fn set_dpc_running_since(since: u64) {
+        let irq = arch::InterruptsOff::new();
+        arch::percpu().dpc_running_since.set(&irq, since);
     }
 }

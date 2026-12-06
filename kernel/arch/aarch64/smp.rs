@@ -12,9 +12,9 @@ use crate::hal::platform;
 use crate::ke::smp;
 use crate::mm::{self, map::Tables};
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU64, Ordering};
 use nk_acpi::Psci;
 use nk_bootinfo::BootInfo;
+use nk_ke::BootOnce;
 use nk_mm::pt::{self, Prot};
 
 /// PSCI `CPU_ON`, 64-bit calling convention.
@@ -81,12 +81,14 @@ unsafe extern "C" {
     static nk_ap_stub_len: u64;
 }
 
-/// Physical address of the stub.
-// ATOMIC(debt(BootOnce)): AP bootstrap stub physical address set once in prepare
-static STUB: AtomicU64 = AtomicU64::new(0);
-/// Physical address of the parameter frame.
-// ATOMIC(debt(BootOnce)): AP bootstrap parameter frame physical address set once
-static PARAMETERS: AtomicU64 = AtomicU64::new(0);
+/// Physical addresses of the AP bootstrap stub and parameter frame.
+#[derive(Clone, Copy)]
+struct Bootstrap {
+    stub: u64,
+    parameters: u64,
+}
+
+static BOOTSTRAP: BootOnce<Bootstrap> = BootOnce::new();
 
 /// The physical address behind kernel address `va`, as the processor
 /// translates it.
@@ -150,8 +152,7 @@ pub fn prepare(_: &BootInfo) -> Result<(), &'static str> {
                 number: 0,
             });
     }
-    STUB.store(stub, Ordering::Relaxed);
-    PARAMETERS.store(parameters, Ordering::Relaxed);
+    BOOTSTRAP.init(Bootstrap { stub, parameters });
     Ok(())
 }
 
@@ -191,8 +192,8 @@ pub unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
         .firmware
         .psci
         .ok_or("firmware offers no PSCI to start processors with")?;
-    let parameters = PARAMETERS.load(Ordering::Relaxed);
-    let block = mm::phys_to_virt(parameters).cast::<Parameters>();
+    let boot = *BOOTSTRAP.get();
+    let block = mm::phys_to_virt(boot.parameters).cast::<Parameters>();
     // SAFETY: no processor is reading the block: starts are one at a
     // time, and the previous one has reported in. The starting processor
     // reads it with its caches off, so the lines written are pushed out
@@ -206,7 +207,7 @@ pub unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
         asm!("dsb sy", options(nostack));
     }
     let target = platform::get().cpus()[number].hw_id;
-    match cpu_on(conduit, target, STUB.load(Ordering::Relaxed), parameters) {
+    match cpu_on(conduit, target, boot.stub, boot.parameters) {
         0 => Ok(()),
         -2 => Err("firmware: CPU_ON invalid parameters"),
         -4 => Err("firmware: the processor is already on"),

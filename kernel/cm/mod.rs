@@ -129,8 +129,52 @@ unsafe extern "C" fn key_security_procedure(
     }
 }
 
-static HIVE: PushLock<Hive> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmHive, Hive::new());
+/// Registry hive paired with its monotonic mutation sequence number under
+/// [`HIVE`], so every increment and snapshot is compile-time verified to hold
+/// `PassiveRank::CmHive`.
+pub(super) struct HiveState {
+    hive: Hive,
+    write_seq: u64,
+}
+
+impl HiveState {
+    const fn new() -> Self {
+        Self {
+            hive: Hive::new(),
+            write_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_seq(&self) -> u64 {
+        self.write_seq
+    }
+
+    #[inline]
+    pub(super) fn bump_write_seq(&mut self) -> u64 {
+        self.write_seq = self.write_seq.wrapping_add(1);
+        self.write_seq
+    }
+}
+
+impl core::ops::Deref for HiveState {
+    type Target = Hive;
+
+    #[inline]
+    fn deref(&self) -> &Hive {
+        &self.hive
+    }
+}
+
+impl core::ops::DerefMut for HiveState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Hive {
+        &mut self.hive
+    }
+}
+
+static HIVE: PushLock<HiveState> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmHive, HiveState::new());
 
 /// Persist a self-relative security descriptor directly on the registry key
 /// node in [`HIVE`] so subsequent opens observe it, `remove_subtree`/`delete`
@@ -146,7 +190,7 @@ pub(crate) unsafe fn set_key_security(body: *mut u8, bytes: &[u8]) -> NTSTATUS {
         let mut hive = HIVE.lock();
         let res = hive.set_security(key, bytes);
         if res.is_ok() {
-            hive::bump_write_seq();
+            hive.bump_write_seq();
         }
         res
     };
@@ -462,24 +506,26 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
     })
 }
 
-/// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
-/// `SYSTEM` stays in memory rather than flushing back to disk.
-// ATOMIC(debt(BootOnce)): WinPE MiniNT mode flag set once at boot
-static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Boot-time registry mode flags set once in [`init`].
+#[derive(Clone, Copy)]
+struct BootPolicy {
+    /// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
+    /// `SYSTEM` stays in memory rather than flushing back to disk.
+    winpe: bool,
+    /// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
+    /// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
+    /// matching Windows 10's default (`1`) on real Windows/WinPE hives.
+    ob_case_insensitive: bool,
+}
 
-/// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
-/// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
-/// matching Windows 10's default (`1`) on real Windows/WinPE hives.
-// ATOMIC(debt(BootOnce)): ObCaseInsensitive policy loaded once from registry at boot
-static OB_CASE_INSENSITIVE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static BOOT_POLICY: nk_ke::BootOnce<BootPolicy> = nk_ke::BootOnce::new();
 
 pub fn is_winpe() -> bool {
-    WINPE_MODE.load(core::sync::atomic::Ordering::Acquire)
+    BOOT_POLICY.try_get().is_some_and(|p| p.winpe)
 }
 
 pub fn ob_case_insensitive() -> bool {
-    OB_CASE_INSENSITIVE.load(core::sync::atomic::Ordering::Acquire)
+    BOOT_POLICY.try_get().is_some_and(|p| p.ob_case_insensitive)
 }
 
 /// Make the registry, from the SYSTEM hive and the registry overlay
@@ -489,7 +535,6 @@ pub fn ob_case_insensitive() -> bool {
 pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let winpe = info.is_winpe();
-    WINPE_MODE.store(winpe, core::sync::atomic::Ordering::Release);
     let file = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE);
     let laid = match crate::ldr::boot_file(nk_bootinfo::OVERLAY_MODULE) {
         Some(text) => overlay(text)?,
@@ -512,7 +557,10 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
             Ok((_, REG_DWORD, &[a, b, c, d])) => u32::from_le_bytes([a, b, c, d]) != 0,
             _ => info.is_flat(),
         };
-        OB_CASE_INSENSITIVE.store(ob_ci, core::sync::atomic::Ordering::Release);
+        BOOT_POLICY.init(BootPolicy {
+            winpe,
+            ob_case_insensitive: ob_ci,
+        });
         // The key object made below counts as an open of the root.
         hive.opened(root);
         root
@@ -580,15 +628,14 @@ fn status(error: Error) -> NTSTATUS {
 #[repr(C)]
 pub struct KeyBody {
     pub index: usize,
-    // ATOMIC(debt(cm::HIVE)): mutable per-key handle tag bitmask state
-    pub handle_tags: core::sync::atomic::AtomicU32,
+    pub handle_tags: crate::ke::SpinLock<u32>,
 }
 
 impl KeyBody {
     const fn new(index: usize) -> Self {
         Self {
             index,
-            handle_tags: core::sync::atomic::AtomicU32::new(0),
+            handle_tags: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, 0),
         }
     }
 }
@@ -598,7 +645,7 @@ unsafe impl object::TypedBody for KeyBody {
     const TYPE: &'static object::ObjectType = &object::KEY_TYPE;
 }
 
-// SAFETY: `KeyBody` is NK-private with immutable `index` and atomic `handle_tags`.
+// SAFETY: `KeyBody` is NK-private with immutable `index` and spinlock-guarded `handle_tags`.
 unsafe impl object::SafeBody for KeyBody {}
 
 /// A key found through its key object, and the reference to that
@@ -628,15 +675,11 @@ impl Held {
     }
 
     fn handle_tags(&self) -> u32 {
-        self.body
-            .handle_tags
-            .load(core::sync::atomic::Ordering::Acquire)
+        *self.body.handle_tags.lock()
     }
 
     fn set_handle_tags(&self, tags: u32) {
-        self.body
-            .handle_tags
-            .store(tags, core::sync::atomic::Ordering::Release);
+        *self.body.handle_tags.lock() = tags;
     }
 }
 
@@ -923,7 +966,7 @@ pub fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> 
     }
     let set = (!values.is_empty()).then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     if new || !values.is_empty() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if new || !values.is_empty() {
@@ -1129,7 +1172,7 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
     let dirty_parent = deleted.ok();
     let met = dirty_parent.map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     if dirty_parent.is_some() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if let Some(parent) = dirty_parent {
@@ -1159,7 +1202,7 @@ pub fn delete_value(path: &str, name: &str) {
             Some((key, notify::changed(&hive, key, CHANGE_LAST_SET)))
         });
     if changed_key.is_some() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if let Some((key, met)) = changed_key {
@@ -1188,7 +1231,7 @@ pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTA
         .ok()
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     if deleted.is_ok() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if let Ok(parent) = deleted {
@@ -1583,7 +1626,7 @@ fn create_below_id(
     hive.opened(key);
     let met = new.then(|| new_key_seen(&hive, key));
     if new {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if new {
@@ -1606,7 +1649,7 @@ fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     if set.is_ok() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if set.is_ok() {
@@ -1632,7 +1675,7 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     if deleted.is_ok() {
-        hive::bump_write_seq();
+        hive.bump_write_seq();
     }
     drop(hive);
     if deleted.is_ok() {
@@ -2036,7 +2079,7 @@ pub(crate) fn set_information_key(
                 let mut hive = HIVE.lock();
                 let res = hive.set_last_write(held.key(), raw);
                 if res.is_ok() {
-                    hive::bump_write_seq();
+                    hive.bump_write_seq();
                 }
                 res
             };

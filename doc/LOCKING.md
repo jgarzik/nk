@@ -36,7 +36,7 @@ flowchart TB
     B1["Band 1 (Ranks 10–55, DISPATCH_LEVEL)<br/>Dispatcher: QueueAttach(10) -> DispatcherObject(11) [ObjectLock]<br/>Ordered pairs/chains: ThreadIrps(20) -> FileIrps(21) · TmRegistry(22) -> TmFreeze(23) -> TmManager(24) -> TmResourceManager(25) -> TmTransaction(26) -> TmEnlistment(27)<br/>· PnpNotifyRegistrations(28) -> PnpNotifyQueue(29) · WaitCompletion(30)<br/>Non-nesting leaf tier: TableLeaf(40) (orthogonal subsystem tables; two TableLeaf locks NEVER nest)<br/>Inner infra: WorkerFactory(49) · Vpb(50) -> IoDatabase(51) · IoCompletion(52) · Mappings(53) -> MappingsReserved(54) -> IoRanges(55)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool(100) -> CcMaster(101) -> CcVacbs(102) -> CcDirty(103) -> AddressSpace(110) -> Pfn(120)"]
     B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>Ipi(200) -> WorkQueue(210) -> Entropy(211) -> InterruptConnect(212) -> PushLock(215) -> PushLockAddr(216) -> Apc(217)<br/>-> Uuid(218) -> InterruptRouting(219) -> Callbacks(220) -> Ready(222) -> TimerTable(230)<br/>-> Descriptors(232) -> Silo(233) -> Impersonation(234) -> ObjectHeader(235) -> MutantList(236)"]
-    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
+    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig(238) -> WheaSources(239) -> DpcQueue(240) -> Clock(241) -> BugCheckCallbacks(242) -> Modules(245) -> Console(250)"]
 
     P --> B1 --> B2 --> B3 --> B4
 ```
@@ -105,7 +105,7 @@ Cross-CPU broadcasts, bugcheck freezes, and synchronous DPC/IPI barriers coordin
 ### Lock-Free Publication and Claims
 Single-word CAS claims, monotonic state transitions, and publish-once/acquire-read handoffs where lifetime is guaranteed by object references, rundown protection, or static storage:
 - **Timers, DPCs, and entropy (`kernel/ex/timer.rs`, `kernel/ke/timer.rs`, `kernel/ke/entropy.rs`):** `ExTimer` `state`/`retiring` use `SeqCst` fences pairing with `TIMER_PENDING` clear; `ke::timer` publishes per-bucket `earliest` deadlines for ISR fast-path checks; `ke::entropy` uses a tri-state `gate` (`GATE_IDLE`/`GATE_QUEUED`/`GATE_RUNNING`) and `claimed`/`routine` registration slots callable at any IRQL.
-- **Runtime registration & cache tables (`kernel/ex/extension.rs`, `kernel/mm/cache.rs`, `kernel/ob/object.rs`, `kernel/ke/interrupt.rs`):** `ExRegisterExtension` pairs `table` with `rundown`; `mm::cache` publishes page-table physical addresses in `TABLES` via CAS (`Release`/`Acquire`); `ob::object` publishes dynamic driver object types in `MADE` and static type metadata; `ke::interrupt` publishes ISR vector handlers in `HANDLERS`.
+- **Runtime registration & cache tables (`kernel/ex/extension.rs`, `kernel/mm/cache.rs`, `kernel/ob/object.rs`, `kernel/ke/interrupt.rs`, `kernel/arch/aarch64/gic.rs`):** `ExRegisterExtension` pairs `table` with `rundown`; `mm::cache` publishes page-table physical addresses in `TABLES` via CAS (`Release`/`Acquire`); `ob::object` publishes dynamic driver object types in `MADE` and static type metadata; `ke::interrupt` publishes ISR vector handlers in `HANDLERS`, and arm64 `gic` mirrors it with `LEVELS` and `ENABLED` (published before enabling delivery and read lock-free in the ISR and AP bring-up).
 - **Object & thread/process lifecycle claims (`kernel/ps/`, `kernel/se/token.rs`, `kernel/io/`, `kernel/ex/tp.rs`, `kernel/tm/mod.rs`, `kernel/mm/fault.rs`, `kernel/cm/notify.rs`):** `ps::user` `active_threads`/`exit_finalized` (paired with `Rundown`), `ps::process` `win32_callout_state` / `session_id_plus_one`, `ps::session` `win32_callout`, `ps::win32::GLOBAL_WIN32_CALLOUT`, `se::token` CAS-updated privilege/integrity masks, `io::irp` `live_refs`/`tracked_*`, `io::file` `device_hint`/`txn_parameters`, `ex::tp` `WaitCompletionPacket` `wake_link`/`wait_gen`, `mm::fault` `ReadInFlight` `refs`/`status`, `tm` `enlistment_key`/`key_refs`/`persisted_pins`, `cm::notify` completion `status`, and `rtl::persist::NO_MAP`.
 
 ### Architecture Memory Barriers
@@ -127,16 +127,13 @@ Allowed classes:
 - **`lock`:** the word implements a lock, reference count, or rundown primitive.
 - **`protocol(<Heading>)`:** a written lock-free publication, handoff, or SMP protocol with explicit lifetime protection; `<Heading>` must match a Markdown heading in this document (`doc/LOCKING.md`).
 - **`stat`:** a counter, monotonic ID generator, or read-mostly boot/diagnostic knob whose staleness is harmless (never mutable object or protocol state).
-- **`debt(<target>)`:** transitional tag for an unmigrated atomic that should move to `BootOnce`, `OwnerCell`, `LockedCell`, or a named lock; tracked as a strictly decreasing ratchet (`atomics_debt`) in `tools/unsafe_ratchet.toml`.
 
-Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>`. Private static atomics in production code must have at least one reader (zero write-only statics).
+Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>` or `nk_ke::BootOncePtr<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>` / `PushLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>` / `nk_ke::PeekPtr<T, L>`.
 
 **Memory-ordering rule:**
 - Use `Relaxed` for accesses guarded by a lock (naming the lock) or harmless `stat` counters.
 - Use `Release`/`Acquire` for publication or handoff (naming the pairing reader/writer).
 - Use `SeqCst` only for a store-load (Dekker) ordering pair or an explicit WDK/ISA full-barrier ABI contract, with a nearby comment stating the partner (`// SeqCst: pairs with ...` or `// SeqCst: WDK full-barrier ABI ...`).
-
-**Enforcer:** `tools/unsafe_audit_gate.py` (`make unsafe-check` / `make gate-fast`) enforces `// ATOMIC(...)` tags, `protocol(<Heading>)` heading existence in `doc/LOCKING.md`, `abi` path restrictions, zero write-only private static atomics, `SeqCst` partner comments, and exact-equality ratchets (`atomics`, `atomics_debt`, `seq_cst`) in `tools/unsafe_ratchet.toml`.
 
 ### Driver-Shared Words (`lib/ntabi`)
 

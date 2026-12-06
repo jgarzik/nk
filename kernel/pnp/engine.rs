@@ -113,8 +113,7 @@ static ENGINE: Engine = Engine {
 
 /// Set once every boot-start driver has had its turn: from then on a
 /// device's driver is loaded when the device needs it.
-// ATOMIC(debt(BootOnce)): one-shot flag set when boot-start drivers finish loading
-static BOOT_DRIVERS_LOADED: AtomicBool = AtomicBool::new(false);
+static BOOT_DRIVERS_LOADED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 /// Number of device nodes in `State::SurpriseRemoved` waiting for open handles
 /// to close before `IRP_MN_REMOVE_DEVICE` can be delivered.
@@ -350,7 +349,7 @@ fn requery(pdo: usize) {
 /// Every boot-start driver has had its turn: from now on a driver is
 /// loaded when a device needs it.
 pub fn boot_drivers_loaded() {
-    BOOT_DRIVERS_LOADED.store(true, Ordering::Release);
+    let _ = BOOT_DRIVERS_LOADED.try_init(());
     settle();
 }
 
@@ -998,10 +997,10 @@ fn add_drivers(pdo: usize) -> bool {
             None => match service::image(&name) {
                 Ok(file)
                     if crate::ldr::boot_file(&file).is_some()
-                        || (BOOT_DRIVERS_LOADED.load(Ordering::Acquire)
+                        || (BOOT_DRIVERS_LOADED.is_initialized()
                             && crate::ldr::read_driver_image_bytes(&file).is_some()) =>
                 {
-                    if !BOOT_DRIVERS_LOADED.load(Ordering::Acquire) {
+                    if !BOOT_DRIVERS_LOADED.is_initialized() {
                         // Its turn among the boot-start drivers has
                         // not come: the device waits.
                         return false;

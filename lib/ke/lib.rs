@@ -1217,6 +1217,85 @@ impl<T> Drop for BootOnce<T> {
     }
 }
 
+/// Write-once, read-forever non-null raw pointer cell for permanent kernel
+/// objects or pool allocations published once at boot or on first use.
+///
+/// Unlike [`BootOnce<T>`], this type stores a raw `*mut T` (preserving pointer
+/// provenance without requiring `T: Send + Sync` or integer casts) and performs
+/// a single wait-free `compare_exchange` from null to `ptr`, so a racing loser
+/// immediately receives the winning pointer from [`try_init`](Self::try_init).
+///
+/// # Invariants
+/// - Transitions at most once from null to a non-null `*mut T` with `AcqRel`.
+/// - Every read uses `Acquire`, establishing happens-before with the publisher.
+pub struct BootOncePtr<T> {
+    ptr: AtomicPtr<T>,
+}
+
+impl<T> BootOncePtr<T> {
+    /// Create an uninitialized (null) `BootOncePtr<T>`.
+    pub const fn new() -> Self {
+        Self {
+            ptr: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+
+    /// Publish non-null `ptr` once. Returns `Ok(ptr)` if this call published
+    /// it, or `Err(existing)` with the already-published non-null pointer if
+    /// another caller initialized it first.
+    ///
+    /// Panics if `ptr` is null.
+    pub fn try_init(&self, ptr: *mut T) -> Result<*mut T, *mut T> {
+        assert!(
+            !ptr.is_null(),
+            "BootOncePtr cannot be initialized with null"
+        );
+        match self.ptr.compare_exchange(
+            core::ptr::null_mut(),
+            ptr,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(ptr),
+            Err(existing) => Err(existing),
+        }
+    }
+
+    /// Publish non-null `ptr` once, panicking if already initialized or null.
+    pub fn init(&self, ptr: *mut T) -> *mut T {
+        match self.try_init(ptr) {
+            Ok(p) => p,
+            Err(_) => panic!("BootOncePtr initialized more than once"),
+        }
+    }
+
+    /// Return `Some(ptr)` if initialized, or `None` before publication.
+    #[inline]
+    pub fn try_get(&self) -> Option<*mut T> {
+        let p = self.ptr.load(Ordering::Acquire);
+        (!p.is_null()).then_some(p)
+    }
+
+    /// Return the published pointer, or null before publication.
+    #[inline]
+    pub fn get_or_null(&self) -> *mut T {
+        self.ptr.load(Ordering::Acquire)
+    }
+
+    /// Return the published non-null pointer, panicking if uninitialized.
+    #[inline]
+    pub fn get(&self) -> *mut T {
+        self.try_get()
+            .expect("BootOncePtr read before initialization")
+    }
+}
+
+impl<T> Default for BootOncePtr<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Witness proving exclusive ownership of a single-CPU or single-thread
 /// context `W` (for example, current CPU with interrupts disabled, or the
 /// currently executing thread accessing its own private fields).
@@ -2024,6 +2103,36 @@ mod tests {
         assert_eq!(got, 99);
         assert_eq!(bo.get(), &99);
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn boot_once_ptr_lifecycle() {
+        let mut a = 1u32;
+        let mut b = 2u32;
+        let cell: BootOncePtr<u32> = BootOncePtr::new();
+        assert_eq!(cell.try_get(), None);
+        assert!(cell.get_or_null().is_null());
+        assert_eq!(cell.try_init(&raw mut a), Ok(&raw mut a));
+        assert_eq!(cell.try_get(), Some(&raw mut a));
+        assert_eq!(cell.get(), &raw mut a);
+        assert_eq!(cell.get_or_null(), &raw mut a);
+        assert_eq!(cell.try_init(&raw mut b), Err(&raw mut a));
+    }
+
+    #[test]
+    #[should_panic(expected = "null")]
+    fn boot_once_ptr_rejects_null() {
+        let cell: BootOncePtr<u32> = BootOncePtr::new();
+        let _ = cell.try_init(core::ptr::null_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "more than once")]
+    fn boot_once_ptr_double_init_panics() {
+        let mut a = 1u32;
+        let cell: BootOncePtr<u32> = BootOncePtr::new();
+        cell.init(&raw mut a);
+        cell.init(&raw mut a);
     }
 
     fn entries(n: usize) -> Vec<ListEntry> {

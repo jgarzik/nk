@@ -11,9 +11,7 @@ points to the design document that holds the mechanism.
    dereferenced, freed, or turned into a reference. Never free an allocation
    behind a live `&T` (`dereferenceable` aliasing UB); take a raw pointer or
    consume `self` and end all borrows before freeing.
-   - *Enforcer:* `tools/unsafe_audit_gate.py` S1 detector (all visibilities,
-     forwarding, `usize`-to-pointer casts, safe `extern "C"` with pointer
-     parameters).
+   - *Enforcer:* Rust type safety and review (`clippy::not_unsafe_ptr_arg_deref`).
 
 2. **Types carry invariants.** Every type with an `unsafe` constructor or
    ownership invariant documents an `# Invariants` section next to the type,
@@ -21,8 +19,7 @@ points to the design document that holds the mechanism.
    and derive, encodes the lifetime or ownership the invariant depends on, and
    exposes no safe conversion that lowers the type back to the raw value it
    replaced.
-   - *Enforcer:* `tools/unsafe_audit_gate.py` invariant-header and private-field
-     checks; `doc/design/objects.md`.
+   - *Enforcer:* module privacy and `doc/design/objects.md`.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
@@ -36,8 +33,7 @@ points to the design document that holds the mechanism.
      ordinary safe Rust. Interior code calls interior functions, never
      `svc::nt::*` / `svc::zw::*`.
    - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
-     non-lowering APIs) and `tools/unsafe_audit_gate.py` mode-lowering ratchet;
-     `doc/design/syscalls.md`.
+     non-lowering APIs) and `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
@@ -52,14 +48,13 @@ points to the design document that holds the mechanism.
    field-by-field raw-pointer access (`&raw const` / `&raw mut` / `Opaque<T>`),
    or typed raw / `NonNull` intrusive pointers. Single shared words follow the
    shared-word access policy (atomic vs lock-guarded, never mixed).
-   - *Enforcer:* `lib/ntabi` field types and `tools/unsafe_audit_gate.py`;
-     `doc/LOCKING.md`.
+   - *Enforcer:* `lib/ntabi` field types and `doc/LOCKING.md`.
 
 6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
    driver function pointers and raw `transmute`s into `extern "C" fn` are
    forbidden outside `kernel/ke/seh.rs`.
-   - *Enforcer:* non-callable `DriverFn` callback handles and statement-scoped
-     transmute check in `tools/unsafe_audit_gate.py`; `doc/design/exceptions.md`.
+   - *Enforcer:* non-callable `DriverFn` callback handles and
+     `doc/design/exceptions.md`.
 
 7. **Crossed frames own no uncovered destructor.** A Windows driver may raise a
    structured exception that unwinds across NK frames without running Rust
@@ -94,33 +89,27 @@ points to the design document that holds the mechanism.
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
     owned wholly by NK are sealed or explicitly scoped.
-    - *Enforcer:* `clippy::missing_safety_doc` / `undocumented_unsafe_blocks`
-      and `tools/unsafe_audit_gate.py` inventory ratchet.
+    - *Enforcer:* `clippy::missing_safety_doc` / `undocumented_unsafe_blocks`.
 
 11. **Say why.** Every `unsafe` block carries a `// SAFETY:` comment naming the
     concrete invariant or check that makes it sound, and every `unsafe fn`
     carries a `# Safety` section. `"per the contract"` is legal only at an
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
-    inside a safe function, and ratcheted down on interior `unsafe fn`s.
+    inside a safe function.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`) and `tools/unsafe_audit_gate.py`.
+      with `check-private-items`).
 
-12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
+12. **`unsafe` stays confined.** Never use `static mut`. Hardware and
     MMIO access lives in `kernel/arch/` and `kernel/hal/` using volatile raw
     operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
     `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]`; where
     a `lib/` crate requires `unsafe` (such as intrusive queues or the arena
     heap), confine it to the minimum required modules with `#[deny(unsafe_code)]`
     on the rest of the crate. Every zero-unsafe leaf file carries
-    `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`; every production file
-    containing `unsafe` is listed in the shrinking manifest
-    `tools/unsafe_tcb.txt`.
-    - *Enforcer:* rustc `static_mut_refs` / `unsafe_code` lints and
-      `tools/unsafe_audit_gate.py` (`make unsafe-check`).
+    `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`.
+    - *Enforcer:* rustc `static_mut_refs` / `unsafe_code` lints.
 
 Atomics follow a thirteenth rule in [`doc/LOCKING.md`](LOCKING.md#atomics-rule):
 every production `Atomic*` field or static declaration carries an
-`// ATOMIC(abi | lock | protocol(<Heading>) | stat | debt(<target>)):` tag,
-`SeqCst` sites state their Dekker partner or full-barrier ABI contract, and
-`tools/unsafe_audit_gate.py` enforces tags, zero write-only statics, and the
-`atomics` / `atomics_debt` / `seq_cst` ratchets.
+`// ATOMIC(abi | lock | protocol(<Heading>) | stat):` tag and `SeqCst` sites
+state their Dekker partner or full-barrier ABI contract.

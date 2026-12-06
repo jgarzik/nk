@@ -54,17 +54,17 @@ const START_TIMEOUT: u64 = 5 * 10_000_000;
 
 /// The lowest address of the stack each processor started on, which
 /// becomes its idle thread's.
-// ATOMIC(debt(BootOnce)): per-CPU initial idle stack base published at CPU bring-up
-static STACKS: [AtomicU64; platform::MAX_CPUS] = [const { AtomicU64::new(0) }; platform::MAX_CPUS];
+static STACKS: [nk_ke::BootOnce<u64>; platform::MAX_CPUS] =
+    [const { nk_ke::BootOnce::new() }; platform::MAX_CPUS];
 
 /// Record the stack processor `number` starts on.
 pub fn set_stack(number: usize, stack: Stack) {
-    STACKS[number].store(stack.base, Ordering::Release);
+    STACKS[number].init(stack.base);
 }
 
 /// The stack processor `number` started on.
 pub fn stack_of(number: usize) -> Stack {
-    let base = STACKS[number].load(Ordering::Acquire);
+    let base = STACKS[number].try_get().copied().unwrap_or(0);
     Stack {
         base,
         top: base + nk_bootinfo::KERNEL_STACK_SIZE,

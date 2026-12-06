@@ -18,7 +18,7 @@ use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, User
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use nk_mm::protect::{
     MEM_LARGE_PAGES, MEM_TOP_DOWN, MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_WRITECOPY,
     MM_PROT_NOACCESS, MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_EXECUTE,
@@ -59,11 +59,9 @@ pub(super) struct PagefileBacking {
     /// Standalone backing `ControlArea` (`flags = NO_MODIFIED_WRITING`,
     /// `file == null`, `sop == null`).
     ca: *mut ControlArea,
-    // ATOMIC(debt(Rank::Pfn)): section maximum size duplicated beside ControlArea
-    max_size: AtomicU64,
+    max_size: nk_ke::PeekU64<pfn::PfnLock>,
     /// Global commit pages charged by this section (`0` for `SEC_RESERVE`).
-    // ATOMIC(debt(Rank::Pfn)): section commit charge updated under section extension
-    committed_charge: AtomicU64,
+    committed_charge: nk_ke::LockedCell<u64, pfn::PfnLock>,
     protect: u32,
     alloc_attrs: u32,
 }
@@ -79,7 +77,7 @@ impl PagefileBacking {
     /// returns `Ok(None)` if the page has not been committed yet; pages swapped
     /// to disk (`Proto::Pagefile`) are transparently paged back in.
     fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<u64>, NTSTATUS> {
-        if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.load(Ordering::Acquire) {
+        if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.peek_acquire() {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
@@ -189,15 +187,15 @@ impl PagefileBacking {
                                 proto.set(&mut g, Proto::Valid(frame).encode());
                                 ss.resident.update(&mut g, |r| r + 1);
                                 ca.pfn_refs.update(&mut g, |r| r + 1);
+                                if charge_on_commit {
+                                    self.committed_charge.update(&mut g, |c| c + 1);
+                                }
                                 true
                             } else {
                                 false
                             }
                         };
                         if won {
-                            if charge_on_commit {
-                                self.committed_charge.fetch_add(1, Ordering::AcqRel);
-                            }
                             return Ok(Some(pa));
                         }
                         if charge_on_commit {
@@ -282,7 +280,7 @@ impl PagefileBacking {
 impl Drop for PagefileBacking {
     fn drop(&mut self) {
         section::purge_backing_control_area(self.ca);
-        let charge = self.committed_charge.swap(0, Ordering::Relaxed);
+        let charge = core::mem::replace(self.committed_charge.get_mut_unshared(), 0);
         super::uncharge_commit(charge);
     }
 }
@@ -942,8 +940,8 @@ pub fn create_pagefile_section_from_bytes(
     };
     let backing = Arc::new(PagefileBacking {
         ca,
-        max_size: AtomicU64::new(size),
-        committed_charge: AtomicU64::new(npages),
+        max_size: nk_ke::PeekU64::new(size),
+        committed_charge: nk_ke::LockedCell::new(npages),
         protect,
         alloc_attrs: SEC_COMMIT,
     });
@@ -1016,8 +1014,8 @@ fn create_pagefile_section_named(
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
     let backing = Arc::new(PagefileBacking {
         ca,
-        max_size: AtomicU64::new(size),
-        committed_charge: AtomicU64::new(charge),
+        max_size: nk_ke::PeekU64::new(size),
+        committed_charge: nk_ke::LockedCell::new(charge),
         protect,
         alloc_attrs,
     });
@@ -2403,7 +2401,7 @@ pub fn fault_mapped_page(
                 return UserFault::AccessViolation;
             }
             let file_off = offset + (page - vad.start);
-            if file_off >= pf.max_size.load(Ordering::Acquire) {
+            if file_off >= pf.max_size.peek_acquire() {
                 return UserFault::AccessViolation;
             }
             let idx = file_off / PAGE_SIZE as u64;
@@ -3464,38 +3462,34 @@ pub(crate) fn extend_section(
             if new_aligned > USER_PROBE_VA {
                 return Err(STATUS_SECTION_TOO_BIG);
             }
-            let mut cur = pf.max_size.load(Ordering::Acquire);
-            loop {
+            let grown = {
+                let mut g = pfn::lock();
+                let cur = pf.max_size.get(&g);
                 if new_aligned <= cur {
-                    break cur;
-                }
-                let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
-                    let dp = (new_aligned - cur) / PAGE_SIZE as u64;
-                    if !super::try_charge_commit(dp) {
-                        return Err(STATUS_COMMITMENT_LIMIT);
-                    }
-                    dp
+                    Err(cur)
                 } else {
-                    0
-                };
-                match pf.max_size.compare_exchange_weak(
-                    cur,
-                    new_aligned,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        if delta_pages != 0 {
-                            pf.committed_charge.fetch_add(delta_pages, Ordering::AcqRel);
+                    let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
+                        let dp = (new_aligned - cur) / PAGE_SIZE as u64;
+                        if !super::try_charge_commit(dp) {
+                            return Err(STATUS_COMMITMENT_LIMIT);
                         }
-                        section::grow_backing_size(pf.ca, new_aligned);
-                        break sec_ob.grow_size(new_aligned);
+                        dp
+                    } else {
+                        0
+                    };
+                    pf.max_size.set_release(&mut g, new_aligned);
+                    if delta_pages != 0 {
+                        pf.committed_charge.update(&mut g, |c| c + delta_pages);
                     }
-                    Err(actual) => {
-                        super::uncharge_commit(delta_pages);
-                        cur = actual;
-                    }
+                    Ok(())
                 }
+            };
+            match grown {
+                Ok(()) => {
+                    section::grow_backing_size(pf.ca, new_aligned);
+                    sec_ob.grow_size(new_aligned)
+                }
+                Err(cur) => cur,
             }
         }
         UserSection::DataFile(df) => {
@@ -3580,7 +3574,7 @@ pub(super) unsafe fn section_info(section_body: *const section::Section) -> Opti
     let user_sec = unsafe { section::user_section(section_body) }?;
     match user_sec {
         UserSection::Pagefile(pf) => Some((
-            pf.max_size.load(Ordering::Acquire),
+            pf.max_size.peek_acquire(),
             (pf.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::DataFile(df) => Some((
@@ -3613,7 +3607,7 @@ pub(super) unsafe fn section_is_page_committed(
     if (pf.alloc_attrs & SEC_RESERVE) == 0 {
         return true;
     }
-    if page_index.saturating_mul(PAGE_SIZE as u64) >= pf.max_size.load(Ordering::Acquire) {
+    if page_index.saturating_mul(PAGE_SIZE as u64) >= pf.max_size.peek_acquire() {
         return false;
     }
     let ss_idx = (page_index / SUBSECTION_PAGES as u64) as usize;

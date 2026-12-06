@@ -8,7 +8,7 @@ use super::pfn::{self, PfnLock};
 use super::section;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ke::PeekU64;
 use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
@@ -41,10 +41,8 @@ static EVENTS: Events = Events {
     wake: UnsafeCell::new(MaybeUninit::uninit()),
     progress: UnsafeCell::new(MaybeUninit::uninit()),
 };
-// ATOMIC(debt(BootOnce)): one-shot modified-page writer startup latch
-static STARTED: AtomicBool = AtomicBool::new(false);
-// ATOMIC(debt(BootOnce)): one-shot modified-page writer ready latch
-static READY: AtomicBool = AtomicBool::new(false);
+static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static READY: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 // ATOMIC(stat): cumulative modified-page writer cluster counter
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative modified-page writer page counter
@@ -53,7 +51,7 @@ static IN_FLIGHT_CLUSTERS: PeekU64<PfnLock> = PeekU64::new(0);
 
 /// Start the mapped-page writer system thread. Called once during boot after `cc::init`.
 pub fn init() -> Result<(), &'static str> {
-    if STARTED.swap(true, Ordering::AcqRel) {
+    if STARTED.try_init(()).is_err() {
         return Ok(());
     }
     // SAFETY: static events initialized once before `READY` is published and
@@ -62,7 +60,7 @@ pub fn init() -> Result<(), &'static str> {
         crate::ke::wait::KeInitializeEvent(EVENTS.wake.get().cast(), 1, 0); // SynchronizationEvent
         crate::ke::wait::KeInitializeEvent(EVENTS.progress.get().cast(), 1, 0);
     }
-    READY.store(true, Ordering::Release);
+    READY.init(());
     crate::ke::thread::create(
         writer_thread,
         0,
@@ -74,7 +72,7 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Wake the mapped-page writer to flush pending `Location::Modified` pages.
 pub fn kick() {
-    if READY.load(Ordering::Acquire) {
+    if READY.is_initialized() {
         // SAFETY: initialized before `READY` was published.
         unsafe { crate::ke::wait::KeSetEvent(EVENTS.wake.get().cast(), 0, 0) };
     }
@@ -83,7 +81,7 @@ pub fn kick() {
 /// Wait up to `timeout_100ns` (negative relative 100ns units) for the writer to
 /// complete at least one cluster writeback.
 pub fn wait_progress(timeout_100ns: i64) {
-    if !READY.load(Ordering::Acquire) {
+    if !READY.is_initialized() {
         return;
     }
     // SAFETY: initialized before `READY` was published.
@@ -103,7 +101,7 @@ pub fn stats() -> (u64, u64) {
 
 /// Flush every currently `Location::Modified` frame synchronously (called at shutdown).
 pub fn flush_all() {
-    if !STARTED.load(Ordering::Acquire) {
+    if !STARTED.is_initialized() {
         return;
     }
     for _ in 0..256 {

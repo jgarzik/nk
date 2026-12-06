@@ -10,7 +10,7 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::{AtomicI64, Ordering};
+use nk_ke::BootOnce;
 
 /// The key a configured time zone lives in.
 const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";
@@ -18,8 +18,7 @@ const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneIn
 const TICKS_PER_MINUTE: i64 = 600_000_000;
 
 /// Active time-zone bias in 100 ns units (`LocalTime = SystemTime - BIAS`).
-// ATOMIC(debt(TimeZoneLock)): mutable system time-zone bias updated by NtSetSystemInformation
-static BIAS_100NS: AtomicI64 = AtomicI64::new(0);
+static BIAS_100NS: BootOnce<i64> = BootOnce::new();
 
 fn read_bias_minutes(name: &str) -> Option<i32> {
     let (kind, data) = crate::cm::read(TIME_ZONE, name).ok()?;
@@ -36,7 +35,7 @@ pub fn init() {
         .or_else(|| read_bias_minutes("Bias"))
         .unwrap_or(0);
     let bias = i64::from(minutes).saturating_mul(TICKS_PER_MINUTE);
-    BIAS_100NS.store(bias, Ordering::Release);
+    BIAS_100NS.init(bias);
     crate::ke::time::set_time_zone_bias(bias);
     if minutes != 0 {
         kprintln!("ex: time zone bias = {minutes} min");
@@ -49,7 +48,7 @@ pub fn init() {
 /// # Safety
 /// `system` is readable and `local` writable.
 pub unsafe extern "C" fn ExSystemTimeToLocalTime(system: *const i64, local: *mut i64) {
-    let bias = BIAS_100NS.load(Ordering::Acquire);
+    let bias = BIAS_100NS.try_get().copied().unwrap_or(0);
     // SAFETY: per the contract.
     unsafe {
         let utc = system.read_unaligned();
@@ -63,7 +62,7 @@ pub unsafe extern "C" fn ExSystemTimeToLocalTime(system: *const i64, local: *mut
 /// # Safety
 /// `local` is readable and `system` writable.
 pub unsafe extern "C" fn ExLocalTimeToSystemTime(local: *const i64, system: *mut i64) {
-    let bias = BIAS_100NS.load(Ordering::Acquire);
+    let bias = BIAS_100NS.try_get().copied().unwrap_or(0);
     // SAFETY: per the contract.
     unsafe {
         let loc = local.read_unaligned();

@@ -98,9 +98,8 @@ const SYSTEM: [&str; 3] = [
 
 /// Pointers to the permanent system callback objects created by [`init`],
 /// scanned by the driver unload sweep.
-// ATOMIC(debt(BootOnce)): permanent system callback object pointers set once in init
-static SYSTEM_OBJECTS: [core::sync::atomic::AtomicPtr<Callback>; SYSTEM.len()] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; SYSTEM.len()];
+static SYSTEM_OBJECTS: [nk_ke::BootOncePtr<Callback>; SYSTEM.len()] =
+    [const { nk_ke::BootOncePtr::new() }; SYSTEM.len()];
 
 fn wide(text: &str) -> alloc::vec::Vec<u16> {
     text.encode_utf16().collect()
@@ -160,7 +159,7 @@ pub fn init() -> Result<(), &'static str> {
     for (slot, name) in SYSTEM_OBJECTS.iter().zip(SYSTEM) {
         let body = create_permanent(&wide(name), true)
             .map_err(|_| "cannot make the system's callback objects")?;
-        slot.store(body, core::sync::atomic::Ordering::Release);
+        slot.init(body);
     }
     Ok(())
 }
@@ -171,10 +170,9 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
     let _lock = LOCK.lock();
     for slot in &SYSTEM_OBJECTS {
-        let cb = slot.load(core::sync::atomic::Ordering::Acquire);
-        if cb.is_null() {
+        let Some(cb) = slot.try_get() else {
             continue;
-        }
+        };
         // SAFETY: `cb` is a permanent system `Callback` object; `LOCK` guards
         // its `registrations` list.
         unsafe {

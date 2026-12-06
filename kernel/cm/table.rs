@@ -472,7 +472,7 @@ unsafe fn act(
                     })
                     .map_err(status);
                 if deleted.is_ok() {
-                    super::hive::bump_write_seq();
+                    hive.bump_write_seq();
                 }
                 drop(hive);
                 if let Ok(key) = deleted {

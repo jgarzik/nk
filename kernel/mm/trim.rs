@@ -12,7 +12,7 @@ use crate::arch;
 use crate::ps::{cid, process};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pfn::{Location, flag};
 use nk_mm::protect::user_hw_to_mm;
 use nk_mm::pt::Arch;
@@ -59,14 +59,13 @@ struct TrimEvent(UnsafeCell<MaybeUninit<KEVENT>>);
 unsafe impl Sync for TrimEvent {}
 
 static TRIM_EVENT: TrimEvent = TrimEvent(UnsafeCell::new(MaybeUninit::uninit()));
-// ATOMIC(debt(BootOnce)): one-shot working-set trimmer startup latch
-static STARTED: AtomicBool = AtomicBool::new(false);
+static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Start the working-set trimmer system thread. Called once during boot.
 pub fn init() -> Result<(), &'static str> {
-    if STARTED.swap(true, Ordering::AcqRel) {
+    if STARTED.try_init(()).is_err() {
         return Ok(());
     }
     // SAFETY: static event initialized once before the thread runs.

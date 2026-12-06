@@ -8,7 +8,8 @@
 
 #![allow(non_snake_case)]
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use crate::ke::{Rank, SpinLock};
+use core::sync::atomic::Ordering;
 use nk_ntabi::io::DRIVER_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
@@ -22,17 +23,9 @@ const DRVO_PRIORITY_CALLBACK: u32 = 0x200;
 /// How many routines there can be, as on Windows.
 const ROUTINES: usize = 8;
 
-/// A registered routine slot: its driver, or null when free.
-struct Routine {
-    // ATOMIC(debt(io::DATABASE)): registered priority-hint slot driver pointer
-    driver: AtomicPtr<DRIVER_OBJECT>,
-}
-
-static REGISTERED: [Routine; ROUTINES] = [const {
-    Routine {
-        driver: AtomicPtr::new(core::ptr::null_mut()),
-    }
-}; ROUTINES];
+/// Registered priority-hint callback driver addresses (`0` = free slot),
+/// serialized by a non-nesting Band 1 leaf spinlock.
+static REGISTERED: SpinLock<[usize; ROUTINES]> = SpinLock::new(Rank::TableLeaf, [0; ROUTINES]);
 
 /// `IoRegisterPriorityCallback` (undocumented): register `routine` as
 /// `driver`'s. A driver that has one already is
@@ -45,22 +38,18 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
     driver: *mut DRIVER_OBJECT,
     _routine: usize,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; a driver registers from its own entry
-    // point or unload path, one at a time.
-    unsafe {
-        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK != 0 {
-            return STATUS_ALREADY_REGISTERED;
-        }
-        for place in &REGISTERED {
-            let free = core::ptr::null_mut();
-            if place
-                .driver
-                .compare_exchange(free, driver, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                super::driver::set_driver_flags(driver, DRVO_PRIORITY_CALLBACK);
-                return STATUS_SUCCESS;
-            }
+    let key = driver.addr();
+    let mut table = REGISTERED.lock();
+    // SAFETY: per the contract; `driver` is a live driver object.
+    if unsafe { (*driver).Flags.load(Ordering::Acquire) } & DRVO_PRIORITY_CALLBACK != 0 {
+        return STATUS_ALREADY_REGISTERED;
+    }
+    for slot in table.iter_mut() {
+        if *slot == 0 {
+            *slot = key;
+            // SAFETY: per the contract.
+            unsafe { super::driver::set_driver_flags(driver, DRVO_PRIORITY_CALLBACK) };
+            return STATUS_SUCCESS;
         }
     }
     STATUS_INVALID_PARAMETER
@@ -72,18 +61,19 @@ pub unsafe extern "C" fn IoRegisterPriorityCallback(
 /// # Safety
 /// `driver` is a live driver object.
 pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT) {
+    let key = driver.addr();
+    let mut table = REGISTERED.lock();
     // SAFETY: per the contract.
-    unsafe {
-        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK == 0 {
-            return;
-        }
-        for place in &REGISTERED {
-            if place.driver.load(Ordering::Acquire) == driver {
-                place.driver.store(core::ptr::null_mut(), Ordering::Release);
-            }
-        }
-        super::driver::clear_driver_flags(driver, DRVO_PRIORITY_CALLBACK);
+    if unsafe { (*driver).Flags.load(Ordering::Acquire) } & DRVO_PRIORITY_CALLBACK == 0 {
+        return;
     }
+    for slot in table.iter_mut() {
+        if *slot == key {
+            *slot = 0;
+        }
+    }
+    // SAFETY: per the contract.
+    unsafe { super::driver::clear_driver_flags(driver, DRVO_PRIORITY_CALLBACK) };
 }
 
 /// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
@@ -279,9 +269,7 @@ pub unsafe fn test(driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
         }
         IoUnregisterPriorityCallback(driver);
         if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK != 0
-            || REGISTERED
-                .iter()
-                .any(|place| place.driver.load(Ordering::Acquire) == driver)
+            || REGISTERED.lock().iter().any(|&slot| slot == driver.addr())
         {
             return Err("a driver's routine was not taken back");
         }

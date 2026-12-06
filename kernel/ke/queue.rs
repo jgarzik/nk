@@ -18,12 +18,26 @@ use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ke::{KQUEUE, LIST_ENTRY, QUEUE_OBJECT};
 use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_TIMEOUT, STATUS_USER_APC};
 
+/// Zero-sized lock tag for fields guarded by [`QUEUE_ATTACH_LOCK`].
+pub(super) struct QueueAttachLock;
+
+/// Private payload inside [`QUEUE_ATTACH_LOCK`] so only holders of its
+/// [`super::spinlock::Guard`] can present a [`nk_ke::LockWrite<QueueAttachLock>`].
+pub(super) struct QueueAttachState(());
+
+// SAFETY: holding `QUEUE_ATTACH_LOCK`'s guard provides exclusive access to all
+// `QueueAttachLock`-guarded `Thread::queue` transitions.
+unsafe impl nk_ke::LockRead<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+// SAFETY: as above.
+unsafe impl nk_ke::LockWrite<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+
 /// Serializes `Thread::queue` / `KQUEUE.ThreadListHead` transitions between
 /// [`KeRemoveQueue`], [`thread_exit`], and [`KeRundownQueue`]. Always taken
 /// before a queue's [`ObjectLock`] and never held across `woken.ready()` or
 /// blocking waits, guaranteeing `KeRundownQueue` cannot return while another
 /// processor is still accessing the queue in `release_active_slot_locked`.
-static QUEUE_ATTACH_LOCK: SpinLock<()> = SpinLock::new(Rank::QueueAttach, ());
+static QUEUE_ATTACH_LOCK: SpinLock<QueueAttachState> =
+    SpinLock::new(Rank::QueueAttach, QueueAttachState(()));
 
 /// Flag stored in `KQUEUE.Header.TimerMiscFlags` once [`KeRundownQueue`] has
 /// run down the queue; waiting and subsequent [`KeRemoveQueue`] callers receive
@@ -91,11 +105,11 @@ pub(super) fn thread_exit() {
         return;
     }
     let woken = {
-        let _attach = QUEUE_ATTACH_LOCK.lock();
+        let mut attach = QUEUE_ATTACH_LOCK.lock();
         let q = thread::active_queue();
         if !q.is_null() {
             // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
-            unsafe { thread::set_active_queue(core::ptr::null_mut()) };
+            unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
             // SAFETY: `QUEUE_ATTACH_LOCK` prevents `KeRundownQueue(q)` from
             // completing while we hold it, so `q` is guaranteed live.
             unsafe { release_active_slot_locked(q) }
@@ -275,11 +289,11 @@ pub unsafe extern "C" fn KeRemoveQueue(
     let initial_q = thread::active_queue();
     if !initial_q.is_null() && initial_q != queue {
         let prev_woken = {
-            let _attach = QUEUE_ATTACH_LOCK.lock();
+            let mut attach = QUEUE_ATTACH_LOCK.lock();
             let prev_q = thread::active_queue();
             if !prev_q.is_null() && prev_q != queue {
                 // SAFETY: clearing active queue association under `QUEUE_ATTACH_LOCK`.
-                unsafe { thread::set_active_queue(core::ptr::null_mut()) };
+                unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
                 // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
                 unsafe { release_active_slot_locked(prev_q) }
             } else {
@@ -297,13 +311,13 @@ pub unsafe extern "C" fn KeRemoveQueue(
         }
         // SAFETY: `queue` is live per caller contract.
         let (step, woken) = unsafe {
-            let _attach = QUEUE_ATTACH_LOCK.lock();
+            let mut attach = QUEUE_ATTACH_LOCK.lock();
             let header = &raw mut (*queue).Header;
             let lock = ObjectLock::take(header);
             if thread::active_queue() == queue {
                 unlink_if_linked(thread::queue_link_ptr());
                 (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
-                thread::set_active_queue(core::ptr::null_mut());
+                thread::set_active_queue(&mut attach, core::ptr::null_mut());
             }
             if is_rundown(queue) {
                 (Step::Abandoned, object::Woken::none())
@@ -314,7 +328,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
                 lock.sub_signal_state(1);
                 (*queue).CurrentCount = (*queue).CurrentCount.saturating_add(1);
                 push_tail(&raw mut (*queue).ThreadListHead, thread::queue_link_ptr());
-                thread::set_active_queue(queue);
+                thread::set_active_queue(&mut attach, queue);
                 (Step::Entry(e), object::Woken::none())
             } else {
                 (Step::Wait, object::Woken::none())
@@ -383,7 +397,7 @@ pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
 pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
     // SAFETY: per caller contract.
     let (first, woken) = unsafe {
-        let _attach = QUEUE_ATTACH_LOCK.lock();
+        let mut attach = QUEUE_ATTACH_LOCK.lock();
         let header = &raw mut (*queue).Header;
         let lock = ObjectLock::take(header);
         (*queue)
@@ -395,7 +409,7 @@ pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
         let threads = &raw mut (*queue).ThreadListHead;
         while !is_empty(threads) {
             let link = pop_head(threads);
-            thread::clear_queue_from_link(link);
+            thread::clear_queue_from_link(&mut attach, link);
         }
         (*queue).CurrentCount = 0;
         let woken = object::abandon_all(header, STATUS_ABANDONED_WAIT_0 as u32);
