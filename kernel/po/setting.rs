@@ -80,7 +80,7 @@ unsafe extern "C" fn tell(_: *mut c_void) {
         if let Some(waiter) = waiter {
             // SAFETY: the event in the frame of the thread that waits
             // to unregister, which stays until it is set.
-            unsafe { ke::wait::KeSetEvent(waiter as *mut KEVENT, 0, 0) };
+            unsafe { ke::wait::set_event_raw(waiter as *mut KEVENT, 0) };
         }
     }
 }
@@ -149,7 +149,9 @@ pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTA
     // SAFETY: as said.
     let mut returned: KEVENT = unsafe { core::mem::zeroed() };
     // SAFETY: a local nothing waits on yet.
-    unsafe { ke::wait::KeInitializeEvent(&raw mut returned, 0, 0) };
+    unsafe {
+        ke::wait::init_event_raw(&raw mut returned, crate::ke::EventKind::Notification, false)
+    };
     let thread = ke::pcr::current_thread().addr();
     let outcome =
         POWER

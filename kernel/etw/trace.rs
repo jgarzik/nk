@@ -323,7 +323,7 @@ pub fn init() {
 fn signal_events(events: Vec<ObRef<KEVENT>>) {
     for ev in events {
         // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body starts with `KEVENT`.
-        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
     }
 }
 
@@ -1555,7 +1555,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
         // SAFETY: `ev` is a live `EVENT_TYPE`.
-        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
     }
 }
 

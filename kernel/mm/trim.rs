@@ -9,7 +9,6 @@ use super::view::{self, UserSection};
 use super::writer;
 use super::{PAGE_SIZE, free_frames, pagefile, pfn, section};
 use crate::arch;
-use crate::ob::object::Opaque;
 use crate::ps::cid;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pfn::{Location, flag};
@@ -17,7 +16,6 @@ use nk_mm::protect::user_hw_to_mm;
 use nk_mm::pt::Arch;
 use nk_mm::pte::{Proto, UserSwPte};
 use nk_mm::vad::VadKind;
-use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::nt_error;
 
 /// Low-water threshold (`free + standby` frames) that triggers active trimming.
@@ -52,7 +50,7 @@ struct EvictEntry<'a> {
     dirty: bool,
 }
 
-static TRIM_EVENT: Opaque<KEVENT> = Opaque::zeroed();
+static TRIM_EVENT: crate::ke::StaticEvent = crate::ke::StaticEvent::new();
 static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -62,10 +60,7 @@ pub fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
-    // SAFETY: static event initialized once before the thread runs.
-    unsafe {
-        crate::ke::wait::KeInitializeEvent(TRIM_EVENT.as_ptr(), 1, 0);
-    }
+    let _ = TRIM_EVENT.init(crate::ke::EventKind::Synchronization, false);
     crate::ke::thread::create(
         trimmer_thread,
         0,
@@ -657,9 +652,6 @@ fn trimmer_thread(_arg: usize) {
         if pfn::modified_count() >= 64 {
             writer::kick();
         }
-        // SAFETY: initialized in `init()`.
-        unsafe {
-            crate::ke::wait::wait(Some(TRIM_EVENT.as_ptr().cast()), Some(-5_000_000));
-        }
+        TRIM_EVENT.get().wait(Some(-5_000_000));
     }
 }

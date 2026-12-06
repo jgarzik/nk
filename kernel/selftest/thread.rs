@@ -481,7 +481,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     let mut changes = 0;
     TRACE.store(0, Ordering::Relaxed);
     // SAFETY: static storage nothing waits on.
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 0, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Notification, false) };
 
     // Waiting: the new priority is the one it wakes with, here above
     // this thread's, so it runs before the setting of the event
@@ -492,7 +492,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     let was = set(waiting, NORMAL_PRIORITY + 4);
     let not_yet = TRACE.load(Ordering::Acquire);
     // SAFETY: a static, initialised event.
-    unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
     let woke = TRACE.load(Ordering::Acquire);
     changes += 1;
 
@@ -528,7 +528,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
                 core::hint::spin_loop();
             };
             // SAFETY: `OTHER` is an initialised static synchronisation event.
-            unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+            unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
             let after = current_quantum();
             if arch::percpu().ticks() == t0 {
                 QUANTUM_AFTER.store(u32::from(after), Ordering::Release);
@@ -542,7 +542,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
     }
     QUANTUM_AFTER.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on (SynchronizationEvent = 1).
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
     let saved_prio = set(current(), NORMAL_PRIORITY + 2);
     let refilled = create_referenced(spend_then_signal, 0, NORMAL_PRIORITY + 1, 1 << me)?;
     for _ in 0..8 {
@@ -769,7 +769,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
     PARKED.store(0, Ordering::Release);
     AWAKE.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on; a synchronization event.
-    unsafe { wait::KeInitializeEvent(OTHER.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
     let running = create_referenced(runner, 0, NORMAL_PRIORITY, 1 << there)?;
     let pushing = create_referenced(pusher, running as usize, PUSHER, 1 << there)?;
     let set = |new: u8| {
@@ -788,7 +788,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
         // little later each round, and over a wider span every so
         // often, the raise meets that moment.
         // SAFETY: a static, initialised event.
-        unsafe { wait::KeSetEvent(OTHER.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(OTHER.ptr(), 0) };
         for _ in 0..(round % 128) << (round / 128 % 7) {
             core::hint::spin_loop();
         }
@@ -818,7 +818,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
     // SAFETY: a static, initialised event; threads this test holds
     // references to, which it gives up here.
     unsafe {
-        wait::KeSetEvent(OTHER.ptr(), 0, 0);
+        wait::set_event_raw(OTHER.ptr(), 0);
         for thread in [pushing, running] {
             wait::wait(Some(thread.cast()), None);
             ob::object::dereference(thread.cast());

@@ -545,7 +545,7 @@ fn recovery_proof() -> Result<(), &'static str> {
         unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
         file::close(ctx.handle);
         // SAFETY: `done` is an initialized notification event owned by caller.
-        unsafe { crate::ke::wait::KeSetEvent(&raw mut ctx.done, 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(&raw mut ctx.done, 0) };
     }
     let mut ctx = CloseCtx {
         // SAFETY: `WORK_QUEUE_ITEM` is an all-zero-valid C struct initialized below.
@@ -555,7 +555,13 @@ fn recovery_proof() -> Result<(), &'static str> {
         done: unsafe { core::mem::zeroed() },
     };
     // SAFETY: `ctx.done` is valid stack storage until waited on below.
-    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.done, 0, 0) };
+    unsafe {
+        crate::ke::wait::init_event_raw(
+            &raw mut ctx.done,
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     ctx.item.WorkerRoutine = crate::ke::seh::DriverFn::some(close_later);
     ctx.item.Parameter = (&raw mut ctx).cast();
     // SAFETY: `ctx` remains pinned on stack until `ctx.done` is signaled.

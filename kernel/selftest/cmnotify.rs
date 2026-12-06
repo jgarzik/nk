@@ -44,7 +44,7 @@ static RUNS: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" fn told(event: *mut c_void) {
     RUNS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: the test passes its event.
-    unsafe { wait::KeSetEvent(event.cast(), 0, 0) };
+    unsafe { wait::set_event_raw(event.cast(), 0) };
 }
 
 /// Open or create the key `path`, relative to `root` unless that is
@@ -132,7 +132,7 @@ impl Watcher {
         // SAFETY: the watcher's own blocks, which live until it is
         // dropped, after it was told or its watch ended.
         unsafe {
-            wait::KeInitializeEvent(self.event, 0, 0);
+            wait::init_event_raw(self.event, crate::ke::EventKind::Notification, false);
             self.item.write(WORK_QUEUE_ITEM {
                 List: core::mem::zeroed(),
                 WorkerRoutine: crate::ke::seh::DriverFn::some(told),

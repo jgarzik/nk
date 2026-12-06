@@ -1156,7 +1156,11 @@ mod x64 {
                 };
                 // SAFETY: `dev` is live; local event/iosb/buffer.
                 let built = unsafe {
-                    crate::ke::wait::KeInitializeEvent(ev_k.as_mut_ptr(), 0, 0);
+                    crate::ke::wait::init_event_raw(
+                        ev_k.as_mut_ptr(),
+                        crate::ke::EventKind::Notification,
+                        false,
+                    );
                     crate::io::build::IoBuildDeviceIoControlRequest(
                         0x0022_2000, // METHOD_BUFFERED
                         dev,
@@ -2723,7 +2727,7 @@ nk_harden_ss_end:
                 .ok_or("OOM event")?;
             // SAFETY: freshly created event object.
             unsafe {
-                wait::KeInitializeEvent(body.cast(), 0, 0);
+                wait::init_event_raw(body.cast(), crate::ke::EventKind::Notification, false);
                 let h = handle::open_in_reason(
                     parent,
                     body,

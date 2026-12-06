@@ -157,7 +157,7 @@ unsafe extern "C" fn work_ex(object: *mut c_void, context: *mut c_void, item: *m
             COUNTED.store(count as usize, Ordering::Release);
         }
         RUNS.fetch_add(1, Ordering::AcqRel);
-        wait::KeSetEvent(RAN.ptr(), 0, 0);
+        wait::set_event_raw(RAN.ptr(), 0);
     }
 }
 
@@ -177,7 +177,7 @@ unsafe extern "C" fn work_plain(device: *mut DEVICE_OBJECT, context: *mut c_void
 unsafe fn run_ex(object: *mut c_void, context: usize) -> bool {
     // SAFETY: per the contract; static storage for the event.
     unsafe {
-        wait::KeInitializeEvent(RAN.ptr(), 0, 0);
+        wait::init_event_raw(RAN.ptr(), crate::ke::EventKind::Notification, false);
         work::IoQueueWorkItemEx(ITEM.ptr(), Some(work_ex), 1, context as *mut c_void);
         wait::wait(Some(RAN.ptr().cast()), None);
     }
@@ -242,7 +242,7 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                 }
                 // The older call, on the same item: nothing is handed
                 // in the item's place.
-                wait::KeInitializeEvent(RAN.ptr(), 0, 0);
+                wait::init_event_raw(RAN.ptr(), crate::ke::EventKind::Notification, false);
                 work::IoQueueWorkItem(item, Some(work_plain), 1, 0x2000 as *mut c_void);
                 wait::wait(Some(RAN.ptr().cast()), None);
                 if HANDED[1].load(Ordering::Acquire) != 0x2000

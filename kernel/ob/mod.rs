@@ -1552,7 +1552,15 @@ fn create_event_with_sd_inner(
     // SAFETY: fresh storage of an event's size, initialised before
     // anything else can see it; adopt creation reference into `ObRef`.
     let created = unsafe {
-        crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state);
+        crate::ke::wait::init_event_raw(
+            body.cast(),
+            if (event_type) == 0 {
+                crate::ke::EventKind::Notification
+            } else {
+                crate::ke::EventKind::Synchronization
+            },
+            (initial_state) != 0,
+        );
         if exclusive {
             object::set_exclusive(body, crate::ps::process::current_process_seq());
         }
@@ -2880,7 +2888,11 @@ mod embedded_tests {
                         ) else {
                             return Err("openif-pin test: create_named 1 failed");
                         };
-                        crate::ke::wait::KeInitializeEvent(raw1.cast(), 0, 0);
+                        crate::ke::wait::init_event_raw(
+                            raw1.cast(),
+                            crate::ke::EventKind::Notification,
+                            false,
+                        );
                         let Ok(None) = insert_named_ref(
                             None,
                             &p_ins,
@@ -2907,7 +2919,11 @@ mod embedded_tests {
                             let _ = handle::close(h_ins);
                             return Err("openif-pin test: create_named 2 failed");
                         };
-                        crate::ke::wait::KeInitializeEvent(raw2.cast(), 0, 0);
+                        crate::ke::wait::init_event_raw(
+                            raw2.cast(),
+                            crate::ke::EventKind::Notification,
+                            false,
+                        );
                         let Ok(Some(ins_pin)) = insert_named_ref(
                             None,
                             &p_ins,

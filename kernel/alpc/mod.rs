@@ -221,13 +221,13 @@ impl AlpcPort {
     /// Signal this port's readiness event.
     pub(super) fn signal_ready(&self) {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
     }
 
     /// Clear this port's readiness event.
     pub(super) fn clear_ready(&self) {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeClearEvent(self.ready.as_ptr()) };
+        unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
     }
 
     /// Wait on this port's readiness event with optional deadline and alertability.

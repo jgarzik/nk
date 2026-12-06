@@ -142,7 +142,7 @@ impl BarrierList {
             unsafe {
                 let next = (*node).next;
                 let event = (*node).event;
-                wait::KeSetEvent(event, 0, 0);
+                wait::set_event_raw(event, 0);
                 node = next;
             }
         }
@@ -162,7 +162,7 @@ impl DrainWaiterList {
                 let next = (*node).next;
                 (*node).summary.set(summary);
                 let event = (*node).event;
-                wait::KeSetEvent(event, 0, 0);
+                wait::set_event_raw(event, 0);
                 node = next;
             }
         }
@@ -1072,7 +1072,13 @@ pub extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
     crate::ke::irql::expect_passive("CcWaitForCurrentLazyWriterActivity");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
-    unsafe { wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+    unsafe {
+        wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     let mut barrier = Barrier {
         next: core::ptr::null_mut(),
         event: event.as_mut_ptr(),
@@ -1103,7 +1109,13 @@ pub fn drain_dirty_for_shutdown() -> DrainSummary {
     crate::ke::irql::expect_passive("shutdown_flush");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
-    unsafe { wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+    unsafe {
+        wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     let mut waiter = DrainWaiter {
         next: core::ptr::null_mut(),
         event: event.as_mut_ptr(),

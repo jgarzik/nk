@@ -1216,7 +1216,7 @@ mod embedded_tests {
         SEEN_CPU.store(super::super::pcr::current_processor(), Ordering::Relaxed);
         if !context.is_null() {
             // SAFETY: per the contract.
-            unsafe { super::super::wait::KeSetEvent(context.cast(), 0, 0) };
+            unsafe { super::super::wait::set_event_raw(context.cast(), 0) };
         }
         RUNS.fetch_add(1, Ordering::Release);
     }
@@ -1284,7 +1284,11 @@ mod embedded_tests {
         // SAFETY: static storage for an event nothing waits on; then static
         // storage for a `KDPC`, not queued.
         unsafe {
-            super::super::wait::KeInitializeEvent(WAKE.ptr(), 0, 0);
+            super::super::wait::init_event_raw(
+                WAKE.ptr(),
+                crate::ke::EventKind::Notification,
+                false,
+            );
             KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast());
         }
         super::super::thread::create(

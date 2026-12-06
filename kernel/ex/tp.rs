@@ -896,7 +896,7 @@ impl WorkerFactory {
     /// Signal the factory's synchronization wake event outside `self.state`.
     fn signal_wake(&self) {
         // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
-        unsafe { crate::ke::wait::KeSetEvent(self.wake.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(self.wake.as_ptr(), 0) };
     }
 }
 

@@ -311,7 +311,7 @@ impl FlushWaiters {
             // read `next` before waking.
             unsafe {
                 let next = (*head).next;
-                crate::ke::wait::KeSetEvent((*head).event, 0, 0);
+                crate::ke::wait::set_event_raw((*head).event, 0);
                 head = next;
             }
         }
@@ -469,7 +469,11 @@ fn gather(
                     // SAFETY: `event` and `waiter` live on the caller's stack
                     // until signalled after `WRITE_IN_PROGRESS` clears.
                     unsafe {
-                        crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+                        crate::ke::wait::init_event_raw(
+                            event.as_mut_ptr(),
+                            crate::ke::EventKind::Notification,
+                            false,
+                        );
                         enqueue_flush_waiter(&mut g, core::ptr::from_mut(waiter));
                     }
                     drop(g);
@@ -554,7 +558,11 @@ fn write(
         for (k, &frame) in frames.iter().enumerate() {
             pages.add(k).write(frame);
         }
-        crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         let sent = crate::io::paging::synchronous_page_write(
             file_ptr,
             mdl,

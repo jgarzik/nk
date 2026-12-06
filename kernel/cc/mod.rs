@@ -256,7 +256,7 @@ pub unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
         // SAFETY: per caller contract; read `next` before waking.
         unsafe {
             let next = (*head).next;
-            crate::ke::wait::KeSetEvent((*head).event, 0, 0);
+            crate::ke::wait::set_event_raw((*head).event, 0);
             head = next;
         }
     }
@@ -704,7 +704,13 @@ impl Drop for ScmRef {
 pub fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: stack event, signalled before this function returns.
-    unsafe { crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+    unsafe {
+        crate::ke::wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     let mut waiter = LifecycleWaiter {
         next: core::ptr::null_mut(),
         sop,

@@ -43,26 +43,20 @@ const FX_NO_DIRECTED_TRANSITION: usize = 0x910;
 /// The longest idle timeout the pinned kernel records.
 const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
-/// Heap-pinned notification `KEVENT` for a component's at-rest waiter.
+/// Heap-pinned notification [`ke::Event`] for a component's at-rest waiter.
 /// Kept outside `&mut Part` via `Arc<RestEvent>` so dispatcher wait-list writes
 /// never alias a live `&mut Fx` / `&mut Part` under [`POWER`].
-struct RestEvent(crate::ob::object::Opaque<KEVENT>);
+struct RestEvent(core::pin::Pin<alloc::boxed::Box<ke::Event>>);
 
 impl RestEvent {
     fn new_signaled() -> alloc::sync::Arc<Self> {
-        let ev = alloc::sync::Arc::new(Self(crate::ob::object::Opaque::new(
-            // SAFETY: all-zero `KEVENT` is initialized immediately below via
-            // `KeInitializeEvent` before any waiter or signaler sees it.
-            unsafe { core::mem::zeroed() },
-        )));
-        // SAFETY: `Arc` pins the `Opaque<KEVENT>` on the heap; initialized once
-        // as a signaled notification event before returning.
-        unsafe { ke::wait::KeInitializeEvent(ev.0.as_ptr(), 0, 1) };
-        ev
+        let ev = ke::Event::try_boxed(ke::EventKind::Notification, true)
+            .expect("po::fx: RestEvent allocation");
+        alloc::sync::Arc::new(Self(ev))
     }
 
-    fn as_ptr(&self) -> *mut KEVENT {
-        self.0.as_ptr()
+    fn event(&self) -> core::pin::Pin<&ke::Event> {
+        self.0.as_ref()
     }
 }
 
@@ -210,8 +204,7 @@ fn rest_event_if_ready(part: &Part) -> Option<alloc::sync::Arc<RestEvent>> {
 /// Signal a component's rest event outside [`POWER`].
 fn signal_rest(event: Option<alloc::sync::Arc<RestEvent>>) {
     if let Some(ev) = event {
-        // SAFETY: `ev` owns an initialized, heap-pinned `Opaque<KEVENT>`.
-        unsafe { ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        ev.event().set();
     }
 }
 
@@ -344,18 +337,16 @@ unsafe fn await_rest(fx_ptr: FxPtr, index: u32) {
         }
         // Clear `rest` outside `POWER` (`DispatcherObject` precedes `TableLeaf`),
         // then re-check `at_rest` under `POWER` so a concurrent signal is never lost.
-        // SAFETY: `rest` owns an initialized, heap-pinned `Opaque<KEVENT>`.
-        unsafe { ke::wait::KeClearEvent(rest.as_ptr()) };
+        rest.event().clear();
         // SAFETY: per the contract.
         let now_at_rest =
             unsafe { locked(fx_ptr, |_, fx| fx.parts[index as usize].state.at_rest()) };
         if now_at_rest {
-            // SAFETY: re-signal in case another waiter is sleeping on `rest`.
-            unsafe { ke::wait::KeSetEvent(rest.as_ptr(), 0, 0) };
+            // Re-signal in case another waiter is sleeping on `rest`.
+            rest.event().set();
             return;
         }
-        // SAFETY: `rest` owns an initialized, heap-pinned `Opaque<KEVENT>`.
-        unsafe { ke::wait::wait(Some(rest.as_ptr().cast()), None) };
+        rest.event().wait(None);
     }
 }
 
@@ -635,10 +626,8 @@ unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
 /// `pdo` is a live device object, the bottom of its stack. Called at
 /// `PASSIVE_LEVEL`.
 pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
-    // SAFETY: an all-zero event is a valid value; initialized below.
-    let mut quiet: KEVENT = unsafe { core::mem::zeroed() };
-    // SAFETY: local event not yet visible to any other thread.
-    unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
+    let quiet_slot = core::pin::pin!(ke::EventSlot::new());
+    let quiet = quiet_slot.init(ke::EventKind::Notification, false);
     let (claimed, old_fx, old_work) = {
         let mut power = POWER.lock();
         // SAFETY: per the contract; under `POWER`.
@@ -654,7 +643,7 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
                     .flatten()
                 {
                     let (wait, old_fx, old_work) =
-                        unlink_locked(&mut power, fx_ptr, &raw mut quiet);
+                        unlink_locked(&mut power, fx_ptr, quiet.as_kevent_ptr());
                     (Some((fx_ptr, wait)), old_fx, old_work)
                 } else {
                     (None, Vec::new(), Vec::new())
@@ -665,7 +654,7 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
     drop((old_fx, old_work));
     if let Some((fx_ptr, wait)) = claimed {
         // SAFETY: `fx_ptr` was atomically claimed and unlinked under `POWER`.
-        unsafe { finish_unregister(fx_ptr, wait, &raw mut quiet) };
+        unsafe { finish_unregister(fx_ptr, wait, quiet.as_kevent_ptr()) };
     }
 }
 
@@ -805,24 +794,21 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
 /// `handle` is a registered device no thread of its driver is using.
 /// Called at `PASSIVE_LEVEL`.
 unsafe fn unregister(handle: *mut c_void) {
-    // An all-zero event is a valid value; it is initialised before
-    // anything can see it.
-    // SAFETY: as said.
-    let mut quiet: KEVENT = unsafe { core::mem::zeroed() };
-    // SAFETY: a local nothing waits on yet.
-    unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
+    let quiet_slot = core::pin::pin!(ke::EventSlot::new());
+    let quiet = quiet_slot.init(ke::EventKind::Notification, false);
     let (fx_ptr, wait, old_fx, old_work) = with(
         "PoFxUnregisterDevice",
         handle.addr(),
         |power, fx_ptr, _fx| {
             // SAFETY: `with` holds `POWER` and verified `fx_ptr` is live in `power.fx`.
-            let (wait, old_fx, old_work) = unsafe { unlink_locked(power, fx_ptr, &raw mut quiet) };
+            let (wait, old_fx, old_work) =
+                unsafe { unlink_locked(power, fx_ptr, quiet.as_kevent_ptr()) };
             (fx_ptr, wait, old_fx, old_work)
         },
     );
     drop((old_fx, old_work));
     // SAFETY: `fx_ptr` was unlinked under `POWER` above.
-    unsafe { finish_unregister(fx_ptr, wait, &raw mut quiet) };
+    unsafe { finish_unregister(fx_ptr, wait, quiet.as_kevent_ptr()) };
 }
 
 /// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state
@@ -946,8 +932,8 @@ impl Drop for ServingPin {
             })
         };
         if !leaving.is_null() {
-            // SAFETY: stack `KEVENT` of thread waiting in `finish_unregister`.
-            unsafe { ke::wait::KeSetEvent(leaving, 0, 0) };
+            // SAFETY: stack `EventSlot` of thread waiting in `finish_unregister`.
+            unsafe { ke::wait::set_event_raw(leaving, 0) };
         }
     }
 }

@@ -1538,14 +1538,14 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     unsafe extern "C" fn overflow_cb(ctx: *mut c_void, ev: *mut KEVENT) {
         OVERFLOW_SEEN.fetch_add(ctx.addr() as u32, Ordering::AcqRel);
         // SAFETY: caller's stack event stays live until signalled.
-        unsafe { wait::KeSetEvent(ev, 1, 0) };
+        unsafe { wait::set_event_raw(ev, 1) };
     }
     let mut ev1 = MaybeUninit::<KEVENT>::zeroed();
     let mut ev2 = MaybeUninit::<KEVENT>::zeroed();
     // SAFETY: stack events waited on before returning.
     unsafe {
-        wait::KeInitializeEvent(ev1.as_mut_ptr(), 0, 0);
-        wait::KeInitializeEvent(ev2.as_mut_ptr(), 0, 0);
+        wait::init_event_raw(ev1.as_mut_ptr(), crate::ke::EventKind::Notification, false);
+        wait::init_event_raw(ev2.as_mut_ptr(), crate::ke::EventKind::Notification, false);
         crate::fsrtl::overflow::FsRtlPostStackOverflow(
             core::ptr::without_provenance_mut(1),
             ev1.as_mut_ptr(),

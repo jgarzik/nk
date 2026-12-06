@@ -627,7 +627,7 @@ impl Drop for FileObjectLock {
             // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
             (*self.file).Busy.store(0, Ordering::SeqCst);
             if (*self.file).Waiters.load(Ordering::SeqCst) > 0 {
-                ke::wait::KeSetEvent(&raw mut (*self.file).Lock, 0, 0);
+                ke::wait::set_event_raw(&raw mut (*self.file).Lock, 0);
             }
         }
     }
@@ -667,8 +667,16 @@ unsafe fn create_stream_file_object(
             FO_STREAM_FILE | FO_HANDLE_CREATED,
             core::sync::atomic::Ordering::Relaxed,
         );
-        ke::wait::KeInitializeEvent(&raw mut (*stream).Lock, 1, 0);
-        ke::wait::KeInitializeEvent(&raw mut (*stream).Event, 0, 0);
+        ke::wait::init_event_raw(
+            &raw mut (*stream).Lock,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
+        ke::wait::init_event_raw(
+            &raw mut (*stream).Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
         (*stream).IrpList.Flink = &raw mut (*stream).IrpList;
         (*stream).IrpList.Blink = &raw mut (*stream).IrpList;
         if !lite {

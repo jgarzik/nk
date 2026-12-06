@@ -322,7 +322,7 @@ fn waker(_: usize) {
         thread::yield_now();
     }
     // SAFETY: as in `sleeper`.
-    unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
     SET.store(true, Ordering::Release);
 }
 
@@ -338,7 +338,7 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
     WOKEN.store(false, Ordering::Release);
     SET.store(false, Ordering::Release);
     // SAFETY: static storage, used by this test's threads only.
-    unsafe { wait::KeInitializeEvent(EVENT.ptr(), 1, 0) };
+    unsafe { wait::init_event_raw(EVENT.ptr(), crate::ke::EventKind::Synchronization, false) };
     // Above this thread: it runs at once, as far as its wait.
     thread::create(sleeper, 0, thread::NORMAL_PRIORITY + 4, 1 << me).map_err(|_| "no thread")?;
     let alone = other == me;
@@ -348,7 +348,7 @@ fn wake_at_dispatch() -> Result<(), &'static str> {
     let early = irql::at(irql::DISPATCH_LEVEL, || {
         if alone {
             // SAFETY: as in `sleeper`.
-            unsafe { wait::KeSetEvent(EVENT.ptr(), 0, 0) };
+            unsafe { wait::set_event_raw(EVENT.ptr(), 0) };
         } else {
             GO.store(true, Ordering::Release);
             while !SET.load(Ordering::Acquire) {
@@ -1495,7 +1495,11 @@ fn cancel_file_open() -> Result<(), &'static str> {
 
         let mut fo = core::mem::zeroed::<FILE_OBJECT>();
         fo.DeviceObject = lower;
-        crate::ke::wait::KeInitializeEvent(&raw mut fo.Event, 0, 0);
+        crate::ke::wait::init_event_raw(
+            &raw mut fo.Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
 
         IoCancelFileOpen(lower, &raw mut fo);
 
@@ -2149,7 +2153,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     let ev =
         crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>()).ok_or("create event failed")?;
     // SAFETY: `ev` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::KeInitializeEvent(ev.cast(), 0, 1) };
+    unsafe { wait::init_event_raw(ev.cast(), crate::ke::EventKind::Notification, true) };
     // SAFETY: `ev` is a live `KEVENT` object.
     let h = unsafe { handle::open(ev, 0x001F_0003) }.map_err(|_| {
         // SAFETY: release creator reference on error.
@@ -2182,7 +2186,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     let ev2 = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>())
         .ok_or("create event2 failed")?;
     // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::KeInitializeEvent(ev2.cast(), 0, 1) };
+    unsafe { wait::init_event_raw(ev2.cast(), crate::ke::EventKind::Notification, true) };
     // SAFETY: `ev2` is a live `KEVENT` object.
     let kh = unsafe {
         handle::open_with(
@@ -3039,10 +3043,12 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 Some(&raw const crate::ob::object::EVENT_TYPE),
             ) {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
-                disc_signaled_before = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
+                disc_signaled_before =
+                    unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
                 let _ = handle::close(connect_h);
                 // SAFETY: `ev_obj` is still held live.
-                disc_signaled_after = unsafe { crate::ke::wait::KeReadStateEvent(ev_obj.cast()) };
+                disc_signaled_after =
+                    unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
             } else {
                 let _ = handle::close(connect_h);
             }
@@ -3190,7 +3196,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         // under `Rank::Ipi (200)` or at `IPI_LEVEL (14)`.
         // SAFETY: `c.ev` is an initialized `KEVENT`.
         unsafe {
-            crate::ke::wait::KeSetEvent((&raw const c.ev).cast_mut(), 0, 0);
+            crate::ke::wait::set_event_raw((&raw const c.ev).cast_mut(), 0);
             KeSignalCallDpcDone(arg1);
         }
     }
@@ -3200,7 +3206,9 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         ev: unsafe { core::mem::zeroed() },
     };
     // SAFETY: local `KEVENT`.
-    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.ev, 0, 0) };
+    unsafe {
+        crate::ke::wait::init_event_raw(&raw mut ctx.ev, crate::ke::EventKind::Notification, false)
+    };
     let old = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: valid DPC callback and pinned context.
     unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
@@ -3770,7 +3778,13 @@ fn ob_audit() -> Result<(), &'static str> {
     let null_sd_evt = object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
         .ok_or("failed to create null-SD event")?;
     // SAFETY: fresh event body.
-    unsafe { crate::ke::wait::KeInitializeEvent(null_sd_evt.cast(), 0, 0) };
+    unsafe {
+        crate::ke::wait::init_event_raw(
+            null_sd_evt.cast(),
+            crate::ke::EventKind::Notification,
+            false,
+        )
+    };
     // SAFETY: `null_sd_evt` is a live event object.
     let h_ro = unsafe {
         handle::open_with(
@@ -3948,7 +3962,11 @@ fn io_audit() -> Result<(), &'static str> {
     unsafe {
         crate::io::device::reference(dev);
         (*fo.cast::<FILE_OBJECT>()).DeviceObject = dev;
-        crate::ke::wait::KeInitializeEvent(&raw mut (*fo.cast::<FILE_OBJECT>()).Event, 0, 0);
+        crate::ke::wait::init_event_raw(
+            &raw mut (*fo.cast::<FILE_OBJECT>()).Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
     }
     let h_sync_only =
         // SAFETY: `fo` is a live `FILE_OBJECT`.
@@ -4079,7 +4097,11 @@ fn io_audit() -> Result<(), &'static str> {
     };
     // SAFETY: local stack event and IOSB remain live across synchronous `IoCallDriver`.
     let (sync_st, ev_state_in_guard) = unsafe {
-        crate::ke::wait::KeInitializeEvent(sync_ev.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            sync_ev.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         crate::ke::apc::KeEnterGuardedRegion();
         let req = crate::io::build::IoBuildDeviceIoControlRequest(
             0x0022_0000,
@@ -4096,7 +4118,7 @@ fn io_audit() -> Result<(), &'static str> {
             (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
         } else {
             let st = irp::IofCallDriver(dev, req);
-            let ev_st = crate::ke::wait::KeReadStateEvent(sync_ev.as_mut_ptr());
+            let ev_st = crate::ke::wait::read_state_event_raw(sync_ev.as_mut_ptr());
             (st, ev_st)
         };
         crate::ke::apc::KeLeaveGuardedRegion();

@@ -725,6 +725,19 @@ impl Event {
         unsafe { set_event_raw(self.raw.as_ptr(), increment) }
     }
 
+    /// Reset this event to non-signaled, returning the previous state.
+    #[inline]
+    pub fn reset(self: core::pin::Pin<&Self>) -> i32 {
+        // SAFETY: `self` is a pinned, initialized `Event`.
+        unsafe { reset_event_raw(self.raw.as_ptr()) }
+    }
+
+    /// Clear this event to non-signaled.
+    #[inline]
+    pub fn clear(self: core::pin::Pin<&Self>) {
+        let _ = self.reset();
+    }
+
     /// Wait for this event (non-alertable kernel-mode wait) with optional
     /// relative/absolute NT timeout.
     #[inline]
@@ -864,19 +877,40 @@ impl StaticEvent {
             unsafe { init_event_raw(self.raw.as_ptr(), kind, signaled) };
         });
         assert!(ran, "ke::StaticEvent initialized more than once");
-        // SAFETY: `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>`, and
-        // `self.raw` is `'static` and initialized.
-        unsafe { core::pin::Pin::new_unchecked(&*(self.raw.as_ptr().cast::<Event>())) }
+        self.get()
+    }
+
+    /// Lazily initialize a `'static` event on first use and return its
+    /// `Pin<&'static Event>` handle (safe under concurrent first callers).
+    pub fn get_or_init(
+        &'static self,
+        kind: EventKind,
+        signaled: bool,
+    ) -> core::pin::Pin<&'static Event> {
+        self.init.get_or_init(|| {
+            // SAFETY: `'static` storage is permanently pinned; `BootOnce`
+            // serializes the single initializing caller.
+            unsafe { init_event_raw(self.raw.as_ptr(), kind, signaled) };
+        });
+        self.get()
+    }
+
+    /// Borrow an already-initialized `'static` event, or `None` if [`init`](Self::init)
+    /// has not yet completed.
+    #[inline]
+    pub fn try_get(&'static self) -> Option<core::pin::Pin<&'static Event>> {
+        self.init.try_get()?;
+        // SAFETY: `BootOnce::try_get()` proved initialization completed with
+        // `Acquire` synchronization and `'static` storage is pinned.
+        Some(unsafe { core::pin::Pin::new_unchecked(&*(self.raw.as_ptr().cast::<Event>())) })
     }
 
     /// Borrow an already-initialized `'static` event, bugchecking if called
     /// before [`init`](Self::init).
     #[inline]
     pub fn get(&'static self) -> core::pin::Pin<&'static Event> {
-        self.init.get();
-        // SAFETY: `BootOnce::get()` proved initialization completed with
-        // `Acquire` synchronization and `'static` storage is pinned.
-        unsafe { core::pin::Pin::new_unchecked(&*(self.raw.as_ptr().cast::<Event>())) }
+        self.try_get()
+            .expect("ke::StaticEvent::get called before init")
     }
 }
 
@@ -982,13 +1016,16 @@ pub unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
 ///
 /// # Safety
 /// `event` points to writable storage for a `KEVENT`.
+#[deprecated(
+    note = "use ke::Event / EventSlot / StaticEvent for NK events or ke::wait::init_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
     let kind = if kind == 0 {
         EventKind::Notification
     } else {
         EventKind::Synchronization
     };
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to writable `KEVENT` storage.
     unsafe { init_event_raw(event, kind, state != 0) };
 }
 
@@ -998,8 +1035,11 @@ pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state:
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::set / set_with_boost for NK events or ke::wait::set_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { set_event_raw(event, increment) }
 }
 
@@ -1009,8 +1049,9 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(note = "use ke::wait::pulse_event_raw for driver/OB KEVENT pointers")]
 pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { pulse_event_raw(event, increment) }
 }
 
@@ -1019,8 +1060,11 @@ pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait:
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::reset for NK events or ke::wait::reset_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { reset_event_raw(event) }
 }
 
@@ -1029,8 +1073,11 @@ pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::clear for NK events or ke::wait::clear_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { clear_event_raw(event) };
 }
 
@@ -1038,8 +1085,11 @@ pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
+#[deprecated(
+    note = "use ke::Event::is_signaled for NK events or ke::wait::read_state_event_raw for driver KEVENT pointers"
+)]
 pub unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { read_state_event_raw(event) }
 }
 
@@ -1245,6 +1295,7 @@ pub unsafe extern "C" fn KeDelayExecutionThread(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)] // Exercises the exported Ke*Event C ABI directly.
 mod embedded_tests {
     use super::*;
 

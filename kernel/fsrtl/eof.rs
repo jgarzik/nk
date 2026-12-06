@@ -189,7 +189,11 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
         let wptr = waiter.as_mut_ptr();
         // SAFETY: stack-owned `EofWaiter` stays alive until signalled and unlinked.
         unsafe {
-            wait::KeInitializeEvent(&raw mut (*wptr).event, 0, 0);
+            wait::init_event_raw(
+                &raw mut (*wptr).event,
+                crate::ke::EventKind::Notification,
+                false,
+            );
             let head = &raw mut (*eof).wait_list;
             let blink = (*head).Blink;
             (*wptr).entry.Flink = head;
@@ -263,7 +267,7 @@ pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *m
     }
     if !wake_event.is_null() {
         // SAFETY: unlinked waiter is still waiting on its stack `KEVENT`.
-        unsafe { wait::KeSetEvent(wake_event, 1, 0) };
+        unsafe { wait::set_event_raw(wake_event, 1) };
     }
 }
 

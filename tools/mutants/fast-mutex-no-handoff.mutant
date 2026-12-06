@@ -5,4 +5,4 @@ scenario: x86_64
 # never finishes: the boot is killed for taking too long.
 fails: scenario
 file: kernel/ke/mutex.rs
-remove:             wait::KeSetEvent(&raw mut (*mutex).Event, 0, 0);
+remove:             wait::set_event_raw(&raw mut (*mutex).Event, 0);

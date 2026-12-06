@@ -717,7 +717,7 @@ mod embedded_tests {
         }
         DONE.fetch_add(1, Ordering::AcqRel);
         // SAFETY: a static, initialised event.
-        unsafe { wait::KeSetEvent(FINISHED.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(FINISHED.ptr(), 0) };
     }
 
     /// An I/O work item's routine is given its device and context, the item
@@ -731,7 +731,9 @@ mod embedded_tests {
         };
         reset();
         // SAFETY: static storage for an event nothing waits on.
-        unsafe { wait::KeInitializeEvent(FINISHED.ptr(), 1, 0) };
+        unsafe {
+            wait::init_event_raw(FINISHED.ptr(), crate::ke::EventKind::Synchronization, false)
+        };
         let before = references();
         // SAFETY: the caller's device is live; the item is queued only
         // while it is on no queue.
@@ -844,7 +846,7 @@ mod embedded_tests {
         unsafe extern "C" fn extra(_: *mut c_void) {
             PEAK_WORKERS.store(QUEUE[1].state.lock().pool.workers(), Ordering::Release);
             // SAFETY: static notification event, initialised before queueing.
-            unsafe { wait::KeSetEvent(EXTRA_RAN.ptr(), 0, 0) };
+            unsafe { wait::set_event_raw(EXTRA_RAN.ptr(), 0) };
         }
 
         let before_threads = thread::count();
@@ -855,8 +857,12 @@ mod embedded_tests {
         PEAK_WORKERS.store(0, Ordering::Relaxed);
         // SAFETY: static notification events, not waited on yet.
         unsafe {
-            wait::KeInitializeEvent(BLOCK_RELEASE.ptr(), 0, 0);
-            wait::KeInitializeEvent(EXTRA_RAN.ptr(), 0, 0);
+            wait::init_event_raw(
+                BLOCK_RELEASE.ptr(),
+                crate::ke::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(EXTRA_RAN.ptr(), crate::ke::EventKind::Notification, false);
         }
         for slot in &DYN_ITEMS[..blockers] {
             // SAFETY: static work item off any queue.
@@ -872,7 +878,7 @@ mod embedded_tests {
         while (ENTERED.load(Ordering::Acquire) as usize) < blockers {
             if time::interrupt_time() > deadline {
                 // SAFETY: release any workers already blocked before returning.
-                unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
+                unsafe { wait::set_event_raw(BLOCK_RELEASE.ptr(), 0) };
                 return Err("base workers did not all start the blocking items");
             }
             // SAFETY: no object is involved.
@@ -892,7 +898,7 @@ mod embedded_tests {
         let peak_workers = PEAK_WORKERS.load(Ordering::Acquire) as usize;
         // Release the blockers and wait for them to finish before returning.
         // SAFETY: static event.
-        unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(BLOCK_RELEASE.ptr(), 0) };
         let deadline = time::interrupt_time() + 50_000_000;
         while (BLOCK_DONE.load(Ordering::Acquire) as usize) < blockers {
             if time::interrupt_time() > deadline {

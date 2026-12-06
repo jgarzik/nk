@@ -307,13 +307,13 @@ const EVENT_MODIFY_STATE: u32 = 0x2;
 /// Signal a live [`KEVENT`] held by an [`ObRef`], returning its previous state.
 pub(crate) fn signal_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
     // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.
-    unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) }
+    unsafe { wait::set_event_raw(ev.as_ptr(), 0) }
 }
 
 /// Reset a live [`KEVENT`] held by an [`ObRef`], returning its previous state.
 pub(crate) fn reset_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
     // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.
-    unsafe { wait::KeResetEvent(ev.as_ptr()) }
+    unsafe { wait::reset_event_raw(ev.as_ptr()) }
 }
 
 /// Block indefinitely at `<= APC_LEVEL` until the live [`KEVENT`] held by
@@ -360,7 +360,7 @@ pub(crate) fn set_event_boost_priority<'s>(
 pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
-    unsafe { wait::KeClearEvent(held.as_ptr()) };
+    unsafe { wait::clear_event_raw(held.as_ptr()) };
     Ok(STATUS_SUCCESS)
 }
 
@@ -916,7 +916,7 @@ pub(crate) fn signal_and_wait_for_single_object(
             return Err(STATUS_ACCESS_DENIED);
         }
         // SAFETY: `sig` is a `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(sig.cast(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(sig.cast(), 0) };
     } else if core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE) {
         if rq.is_user() && (info.granted & SEMAPHORE_MODIFY_STATE) == 0 {
             return Err(STATUS_ACCESS_DENIED);
@@ -1189,10 +1189,10 @@ mod embedded_tests {
         // SAFETY: the event, referenced above until the end of the block.
         let notification = unsafe {
             let signalled = wait_on(event, 0, Some(0));
-            wait::KeResetEvent(body.cast());
+            wait::reset_event_raw(body.cast());
             let reset = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(20))];
             let waited = time::interrupt_time() - asked;
-            wait::KeSetEvent(body.cast(), 0, 0);
+            wait::set_event_raw(body.cast(), 0);
             let set = [wait_on(event, 0, None), wait_on(event, 0, None)];
             object::dereference(body.cast());
             (signalled, reset, waited >= 200_000, set)

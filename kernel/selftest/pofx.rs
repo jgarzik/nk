@@ -102,7 +102,7 @@ fn await_logged(count: usize) {
         // SAFETY: the event the callbacks set, initialised by the test.
         unsafe {
             wait::wait(Some(TOLD.ptr().cast()), None);
-            wait::KeClearEvent(TOLD.ptr());
+            wait::clear_event_raw(TOLD.ptr());
         }
     }
 }
@@ -117,7 +117,7 @@ unsafe extern "C" fn active_condition(context: *mut c_void, component: u32) {
         super::except::raise(super::except::CODE as usize);
     }
     // SAFETY: the test's event.
-    unsafe { wait::KeSetEvent(TOLD.ptr(), 0, 0) };
+    unsafe { wait::set_event_raw(TOLD.ptr(), 0) };
 }
 
 extern "C" fn activate_component_0(_: usize) {
@@ -138,7 +138,7 @@ unsafe extern "C" fn idle_condition(context: *mut c_void, component: u32) {
             let handle = core::ptr::without_provenance_mut(HANDLE.load(Ordering::Acquire));
             fx::PoFxCompleteIdleCondition(handle, component);
         }
-        wait::KeSetEvent(TOLD.ptr(), 0, 0);
+        wait::set_event_raw(TOLD.ptr(), 0);
     }
 }
 
@@ -285,7 +285,7 @@ fn start_test() {
     COMPLETES.store(1, Ordering::Release);
     logged();
     // SAFETY: static storage for an event nothing waits on.
-    unsafe { wait::KeInitializeEvent(TOLD.ptr(), 0, 0) };
+    unsafe { wait::init_event_raw(TOLD.ptr(), crate::ke::EventKind::Notification, false) };
 }
 
 /// A device is registered only once the Plug and Play manager has

@@ -854,7 +854,7 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
                 }
                 (&raw mut (*me).lock).write(lock);
                 (&raw mut (*me).access).write(access);
-                wait::KeInitializeEvent(event, 1, 0);
+                wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
                 queue.push(me);
             }
             wait::wait(Some(event.cast()), None);
@@ -897,7 +897,7 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
             // set: its link is read first.
             unsafe {
                 let next = (*woken).next;
-                wait::KeSetEvent(&raw mut (*woken).event, 0, 0);
+                wait::set_event_raw(&raw mut (*woken).event, 0);
                 woken = next;
             }
         }
@@ -1567,7 +1567,7 @@ mod embedded_tests {
         // initialised by zeroing it.
         unsafe {
             LOCK.ptr().write(EX_PUSH_LOCK::new(0));
-            wait::KeInitializeEvent(GO.ptr(), 0, 0);
+            wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false);
         }
         ASKED.store(0, Ordering::Release);
         INSIDE.store(0, Ordering::Release);
@@ -1605,7 +1605,7 @@ mod embedded_tests {
     /// Let the helpers go and wait for them to end.
     fn finish(threads_before: u32) -> Result<(), &'static str> {
         // SAFETY: the static event.
-        unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(GO.ptr(), 0) };
         stress::ended(threads_before);
         if lock_word() != 0 {
             return Err("the lock was not left free");

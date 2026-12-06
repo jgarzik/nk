@@ -275,14 +275,14 @@ impl ResourceManager {
 
     /// Signal this RM's notification event.
     pub fn signal_notify(&self) {
-        // SAFETY: `notify_event` was initialized by `KeInitializeEvent` in `create_rm`.
-        unsafe { ke::wait::KeSetEvent(self.notify_event.as_ptr(), 0, 0) };
+        // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
+        unsafe { ke::wait::set_event_raw(self.notify_event.as_ptr(), 0) };
     }
 
     /// Reset this RM's notification event.
     pub fn reset_notify(&self) {
-        // SAFETY: `notify_event` was initialized by `KeInitializeEvent` in `create_rm`.
-        unsafe { ke::wait::KeResetEvent(self.notify_event.as_ptr()) };
+        // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
+        unsafe { ke::wait::reset_event_raw(self.notify_event.as_ptr()) };
     }
 
     /// Wait on this RM's notification event with optional timeout and mode.
@@ -695,20 +695,17 @@ static FREEZERS: SpinLock<Vec<FreezeHold>> = SpinLock::new(Rank::TmFreeze, Vec::
 
 /// Global `NotificationEvent` woken when `FREEZERS` becomes empty, initialized
 /// once during boot by [`init`] so freezing never allocates from the pool.
-static FREEZE_EVENT: nk_ke::BootOnce<object::ObRef<KEVENT>> = nk_ke::BootOnce::new();
+static FREEZE_EVENT: ke::StaticEvent = ke::StaticEvent::new();
 
 /// Initialize KTM's global freeze notification event (initially signaled).
 pub fn init() -> Result<(), &'static str> {
-    let ev = crate::ob::create_notification_event_ref()
-        .ok_or("cannot allocate KTM freeze notification event")?;
-    crate::ob::event::signal_event_ref(&ev);
-    let _ = FREEZE_EVENT.try_init(ev);
+    let _ = FREEZE_EVENT.get_or_init(ke::EventKind::Notification, true);
     Ok(())
 }
 
 /// Return the global KTM freeze notification event.
-fn freeze_event() -> *mut KEVENT {
-    FREEZE_EVENT.get().as_ptr()
+fn freeze_event() -> core::pin::Pin<&'static ke::Event> {
+    FREEZE_EVENT.get()
 }
 
 /// Prune expired freeze holds and return the earliest remaining expiry deadline
@@ -759,11 +756,9 @@ pub fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
         prune_freezers(&mut list, now).is_some()
     };
     if still_frozen {
-        // SAFETY: `ev` is a permanently live `NotificationEvent`.
-        unsafe { ke::wait::KeResetEvent(ev) };
+        ev.reset();
         if FREEZERS.lock().is_empty() {
-            // SAFETY: thaw raced right before our reset; re-signal to prevent lost wakeup.
-            unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+            ev.set();
         }
     }
 }
@@ -794,9 +789,7 @@ pub fn thaw_transactions() -> NTSTATUS {
         }
     };
     if became_empty {
-        let ev = freeze_event();
-        // SAFETY: `ev` is a permanently live `NotificationEvent`.
-        unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+        freeze_event().set();
     }
     status
 }
@@ -818,7 +811,7 @@ pub fn on_process_exit(pid: usize) {
         had && empty
     };
     if became_empty && let Some(ev) = FREEZE_EVENT.try_get() {
-        crate::ob::event::signal_event_ref(ev);
+        ev.set();
     }
 }
 
@@ -835,19 +828,16 @@ pub fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
             return STATUS_SUCCESS;
         };
         let ev = freeze_event();
-        // SAFETY: `ev` is a permanently live `NotificationEvent`.
-        unsafe { ke::wait::KeResetEvent(ev) };
+        ev.reset();
         if prune_freezers(&mut FREEZERS.lock(), ke::time::system_time()).is_none() {
-            // SAFETY: thaw/expiry raced right before reset; restore signaled state.
-            unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+            ev.set();
             return STATUS_SUCCESS;
         }
         let timeout = (expiry != u64::MAX).then(|| {
             let rem = expiry.saturating_sub(ke::time::system_time()).max(1);
             -(rem.min(i64::MAX as u64) as i64)
         });
-        // SAFETY: wait on the freeze gate until `thaw_transactions` or expiry.
-        let wst = unsafe { ke::wait::wait_as(Some(ev.cast()), timeout, mode, false) };
+        let wst = ev.wait_as(timeout, mode, false);
         if wst != 0 && wst as NTSTATUS != STATUS_TIMEOUT {
             return wst as NTSTATUS;
         }
@@ -1533,7 +1523,7 @@ unsafe fn dispatch_actions_inner(
                 unsafe { forget_unnotified_enlistments(tx, outcome) };
             }
             // SAFETY: `done_event` lives in `tx`.
-            unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
+            unsafe { ke::wait::set_event_raw((*tx).done_event.as_ptr(), 0) };
         }
         return STATUS_SUCCESS;
     }
@@ -1621,7 +1611,7 @@ unsafe fn dispatch_actions_inner(
                 };
                 if finished {
                     // SAFETY: `done_event` lives in `tx`.
-                    unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
+                    unsafe { ke::wait::set_event_raw((*tx).done_event.as_ptr(), 0) };
                 }
             }
             // If WAL `Commit` failed after RMs were already prepared, deliver
@@ -1671,7 +1661,7 @@ unsafe fn dispatch_actions_inner(
     };
     if finished {
         // SAFETY: `done_event` lives in `tx`.
-        unsafe { ke::wait::KeSetEvent((*tx).done_event.as_ptr(), 0, 0) };
+        unsafe { ke::wait::set_event_raw((*tx).done_event.as_ptr(), 0) };
     }
     ke::seh::drop_on_unwind(targets, |targets| {
         while let Some((en_ptr, mask)) = targets.front().map(|(en, mask)| (en.as_ptr(), *mask)) {
@@ -1821,7 +1811,7 @@ unsafe fn deliver_enlistment_notification(en: *mut Enlistment, mask: u32, vclock
         };
     } else {
         // SAFETY: wake any thread polling `NtGetNotificationResourceManager`.
-        unsafe { ke::wait::KeSetEvent((*rm).notify_event.as_ptr(), 0, 0) };
+        unsafe { ke::wait::set_event_raw((*rm).notify_event.as_ptr(), 0) };
     }
 }
 
@@ -2509,7 +2499,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         }
         if notify {
             // SAFETY: signal RM notification event for polling callers.
-            unsafe { ke::wait::KeSetEvent(rm_ref.notify_event.as_ptr(), 0, 0) };
+            unsafe { ke::wait::set_event_raw(rm_ref.notify_event.as_ptr(), 0) };
         }
         first_err.unwrap_or(STATUS_SUCCESS)
     }

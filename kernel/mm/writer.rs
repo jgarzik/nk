@@ -6,7 +6,6 @@
 use super::PAGE_SIZE;
 use super::pfn::{self, PfnLock};
 use super::section::{self, FlushHold, SubsectionHold};
-use crate::ob::object::Opaque;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ke::PeekU64;
@@ -14,7 +13,6 @@ use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{IO_STATUS_BLOCK, MDL, MDL_PAGES_LOCKED};
-use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
 const WRITE_CLUSTER: usize = 16;
@@ -29,16 +27,15 @@ struct WriterMdl {
 }
 
 struct Events {
-    wake: Opaque<KEVENT>,
-    progress: Opaque<KEVENT>,
+    wake: crate::ke::StaticEvent,
+    progress: crate::ke::StaticEvent,
 }
 
 static EVENTS: Events = Events {
-    wake: Opaque::zeroed(),
-    progress: Opaque::zeroed(),
+    wake: crate::ke::StaticEvent::new(),
+    progress: crate::ke::StaticEvent::new(),
 };
 static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
-static READY: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 // ATOMIC(stat): cumulative modified-page writer cluster counter
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative modified-page writer page counter
@@ -50,13 +47,12 @@ pub fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
-    // SAFETY: static events initialized once before `READY` is published and
-    // before the writer thread starts.
-    unsafe {
-        crate::ke::wait::KeInitializeEvent(EVENTS.wake.as_ptr(), 1, 0); // SynchronizationEvent
-        crate::ke::wait::KeInitializeEvent(EVENTS.progress.as_ptr(), 1, 0);
-    }
-    READY.init(());
+    let _ = EVENTS
+        .wake
+        .init(crate::ke::EventKind::Synchronization, false);
+    let _ = EVENTS
+        .progress
+        .init(crate::ke::EventKind::Synchronization, false);
     crate::ke::thread::create(
         writer_thread,
         0,
@@ -68,21 +64,16 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Wake the mapped-page writer to flush pending `Location::Modified` pages.
 pub fn kick() {
-    if READY.is_initialized() {
-        // SAFETY: initialized before `READY` was published.
-        unsafe { crate::ke::wait::KeSetEvent(EVENTS.wake.as_ptr(), 0, 0) };
+    if let Some(ev) = EVENTS.wake.try_get() {
+        ev.set();
     }
 }
 
 /// Wait up to `timeout_100ns` (negative relative 100ns units) for the writer to
 /// complete at least one cluster writeback.
 pub fn wait_progress(timeout_100ns: i64) {
-    if !READY.is_initialized() {
-        return;
-    }
-    // SAFETY: initialized before `READY` was published.
-    unsafe {
-        crate::ke::wait::wait(Some(EVENTS.progress.as_ptr().cast()), Some(timeout_100ns));
+    if let Some(ev) = EVENTS.progress.try_get() {
+        ev.wait(Some(timeout_100ns));
     }
 }
 
@@ -213,14 +204,15 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                 match unsafe { crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) } {
                     Err(st) => st,
                     Ok(resource) => {
-                        let mut event = MaybeUninit::<KEVENT>::zeroed();
+                        let event_slot = core::pin::pin!(crate::ke::EventSlot::new());
+                        let event = event_slot.init(crate::ke::EventKind::Notification, false);
                         let mut iosb = IO_STATUS_BLOCK {
                             Status: STATUS_PENDING,
                             Information: 0,
                         };
                         // SAFETY: `mdl` belongs exclusively to this writer thread and holds up to
                         // `WRITE_CLUSTER` PFNs; each frame in `frames` is pinned by `db.begin_write`.
-                        let st = unsafe {
+                        let sent = unsafe {
                             core::ptr::write_bytes(
                                 mdl.cast::<u8>(),
                                 0,
@@ -234,21 +226,21 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                             for (k, &frame) in frames.iter().enumerate() {
                                 pages.add(k).write(frame);
                             }
-                            crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
-                            let sent = crate::io::paging::synchronous_page_write(
+                            crate::io::paging::synchronous_page_write(
                                 file,
                                 mdl,
                                 offset as i64,
-                                event.as_mut_ptr(),
+                                event.as_kevent_ptr(),
                                 &raw mut iosb,
                                 0,
-                            );
-                            if sent == STATUS_PENDING {
-                                crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
-                            }
-                            super::fault::unmap_system(mdl);
-                            iosb.Status
+                            )
                         };
+                        if sent == STATUS_PENDING {
+                            event.wait(None);
+                        }
+                        // SAFETY: `mdl` is no longer in flight after synchronous write completion.
+                        unsafe { super::fault::unmap_system(mdl) };
+                        let st = iosb.Status;
                         // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
                         unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
                         st
@@ -283,8 +275,7 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
             };
             waiters.wake();
             section::reap();
-            // SAFETY: initialized in `init()`.
-            unsafe { crate::ke::wait::KeSetEvent(EVENTS.progress.as_ptr(), 0, 0) };
+            EVENTS.progress.get().set();
             if nt_error(write_status) {
                 ClusterOutcome::Failed
             } else {
@@ -329,9 +320,6 @@ fn writer_thread(_arg: usize) {
         } else {
             -2_500_000 // periodic 250 ms sweep
         };
-        // SAFETY: initialized in `init()`.
-        unsafe {
-            crate::ke::wait::wait(Some(EVENTS.wake.as_ptr().cast()), Some(timeout_100ns));
-        }
+        EVENTS.wake.get().wait(Some(timeout_100ns));
     }
 }

@@ -454,8 +454,16 @@ pub unsafe extern "C" fn parse_device(
                 core::sync::atomic::Ordering::Relaxed,
             );
         }
-        ke::wait::KeInitializeEvent(&raw mut (*file).Lock, 1, 0);
-        ke::wait::KeInitializeEvent(&raw mut (*file).Event, 0, 0);
+        ke::wait::init_event_raw(
+            &raw mut (*file).Lock,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
+        ke::wait::init_event_raw(
+            &raw mut (*file).Event,
+            crate::ke::EventKind::Notification,
+            false,
+        );
         (*file).IrpList.Flink = &raw mut (*file).IrpList;
         (*file).IrpList.Blink = &raw mut (*file).IrpList;
         se::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
@@ -1351,7 +1359,7 @@ unsafe extern "C" fn cancel_open_complete(
 ) -> NTSTATUS {
     if !context.is_null() {
         // SAFETY: per the contract.
-        unsafe { ke::wait::KeSetEvent(context.cast(), 0, 0) };
+        unsafe { ke::wait::set_event_raw(context.cast(), 0) };
     }
     STATUS_MORE_PROCESSING_REQUIRED
 }
@@ -1374,7 +1382,7 @@ unsafe fn send_direct_close_irp(
             return;
         }
         let mut done = core::mem::zeroed::<KEVENT>();
-        ke::wait::KeInitializeEvent(&raw mut done, 0, 0);
+        ke::wait::init_event_raw(&raw mut done, crate::ke::EventKind::Notification, false);
         (*req).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
         (*req).OriginalFileObject = file_object;
         super::irp::bind_current_thread(req);
@@ -1422,7 +1430,7 @@ pub unsafe extern "C" fn IoCancelFileOpen(
         }
         send_direct_close_irp(device_object, file_object, IRP_MJ_CLEANUP);
         send_direct_close_irp(device_object, file_object, IRP_MJ_CLOSE);
-        ke::wait::KeResetEvent(&raw mut (*file_object).Event);
+        ke::wait::reset_event_raw(&raw mut (*file_object).Event);
         set_file_flags(file_object, FO_FILE_OPEN_CANCELLED);
     }
 }

@@ -368,7 +368,11 @@ unsafe fn paging_io_sync(
         }
         crate::io::mdl::MmBuildMdlForNonPagedPool(mdl);
         let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
-        crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+        crate::ke::wait::init_event_raw(
+            event.as_mut_ptr(),
+            crate::ke::EventKind::Notification,
+            false,
+        );
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,

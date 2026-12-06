@@ -534,7 +534,7 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
         if count(mutex).fetch_add(1, Ordering::AcqRel) != 0 {
             // Someone waits: the mutex passes to one of them, held.
-            wait::KeSetEvent(&raw mut (*mutex).Event, 0, 0);
+            wait::set_event_raw(&raw mut (*mutex).Event, 0);
         }
     }
 }
@@ -635,7 +635,11 @@ pub unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
         (*mutex).Count.store(1, Ordering::Relaxed);
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
         (*mutex).Contention.store(0, Ordering::Relaxed);
-        wait::KeInitializeEvent(&raw mut (*mutex).Event, 1, 0);
+        wait::init_event_raw(
+            &raw mut (*mutex).Event,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
         (&raw mut (*mutex).OldIrql).write(0);
     }
 }
@@ -710,7 +714,11 @@ mod embedded_tests {
             (*fast).Count.store(1, Ordering::Relaxed);
             (&raw mut (*fast).Owner).write(core::ptr::null_mut());
             (*fast).Contention.store(0, Ordering::Relaxed);
-            wait::KeInitializeEvent(&raw mut (*fast).Event, 1, 0);
+            wait::init_event_raw(
+                &raw mut (*fast).Event,
+                crate::ke::EventKind::Synchronization,
+                false,
+            );
         }
     }
 

@@ -447,7 +447,11 @@ impl Stream {
             (*head).Flink = head;
             (*head).Blink = head;
             (*fast_mutex).Count.store(1, Ordering::Relaxed);
-            crate::ke::wait::KeInitializeEvent(&raw mut (*fast_mutex).Event, 1, 0);
+            crate::ke::wait::init_event_raw(
+                &raw mut (*fast_mutex).Event,
+                crate::ke::EventKind::Synchronization,
+                false,
+            );
             (*header).FastMutex = fast_mutex;
         }
         Ok(Self { header })

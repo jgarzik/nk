@@ -142,7 +142,7 @@ static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 fn signal_events(events: Vec<ObRef<KEVENT>>) {
     for ev in events {
         // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
-        unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
     }
 }
 
@@ -332,7 +332,7 @@ pub fn on_process_exit(pid: u64) {
                 break;
             };
             // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
-            unsafe { wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+            unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
         }
     }
 }

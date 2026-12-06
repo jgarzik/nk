@@ -1001,7 +1001,7 @@ pub(crate) fn unload_key_ex(
         && let Ok(ev) = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event, rq)
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
-        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     Ok(st)
 }

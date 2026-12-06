@@ -1189,7 +1189,9 @@ mod embedded_tests {
             WAITED.store(status, Ordering::Release);
         }
         // SAFETY: static storage for an event.
-        unsafe { super::super::wait::KeInitializeEvent(GO.ptr(), 0, 0) };
+        unsafe {
+            super::super::wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false)
+        };
         WAITED.store(u32::MAX, Ordering::Relaxed);
         READY.store(false, Ordering::Relaxed);
         let before = thread::count();
@@ -1218,7 +1220,7 @@ mod embedded_tests {
         let still = WAITED.load(Ordering::Acquire);
         // SAFETY: a static, initialised event; `target` owns a live thread reference.
         unsafe {
-            super::super::wait::KeSetEvent(GO.ptr(), 0, 0);
+            super::super::wait::set_event_raw(GO.ptr(), 0);
             super::super::wait::wait(Some(target.as_ptr().cast()), None);
         }
         drop(target);

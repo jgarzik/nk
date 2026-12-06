@@ -218,7 +218,7 @@ fn prepare_io_event(
         )?
         .into_inner();
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
-    unsafe { crate::ke::wait::KeResetEvent(ev.as_ptr()) };
+    unsafe { crate::ke::wait::reset_event_raw(ev.as_ptr()) };
     Ok(Some(ev))
 }
 
@@ -350,7 +350,7 @@ fn nt_transfer_file(
         io_status_block.write_iosb(iosb)?;
         if let Some(ev) = ev_ref.as_ref() {
             // SAFETY: `ev` holds a live reference to `KEVENT`.
-            unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+            unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
         }
         Ok(r.status)
     })
@@ -1060,7 +1060,7 @@ fn nt_control_file(
                 io_status_block.write_iosb(iosb)?;
                 if let Some(ev) = ev_ref.as_ref() {
                     // SAFETY: `ev` holds a live reference to `KEVENT`.
-                    unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+                    unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
                 }
                 Ok(log_ioctl_miss(r.status))
             }
@@ -1500,7 +1500,7 @@ fn nt_query_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     Ok(r.status)
 }
@@ -1623,7 +1623,7 @@ fn nt_notify_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     Ok(r.status)
 }
@@ -1957,7 +1957,7 @@ pub fn lock_file(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.as_ptr(), 0, 0) };
+        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     Ok(r.status)
 }

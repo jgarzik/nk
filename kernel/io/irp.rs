@@ -1723,7 +1723,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             }
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
-            ke::wait::KeSetEvent(file_event, boost, 0);
+            ke::wait::set_event_raw(file_event, boost);
         }
         if !sync_error_async
             && !event.is_null()
@@ -1731,7 +1731,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         {
             // Last: from here a requestor that keeps its IRP may free
             // it, and one that does not may let go of the event.
-            ke::wait::KeSetEvent(event, boost, 0);
+            ke::wait::set_event_raw(event, boost);
         }
         if !tracked_thread_ref.is_null() {
             crate::ob::object::dereference(tracked_thread_ref);
@@ -1768,7 +1768,7 @@ unsafe fn complete_paging(irp: *mut IRP) -> bool {
         let event = (*irp).UserEvent;
         (*irp).MdlAddress = core::ptr::null_mut();
         free(irp);
-        ke::wait::KeSetEvent(event, 0, 0);
+        ke::wait::set_event_raw(event, 0);
     }
     true
 }

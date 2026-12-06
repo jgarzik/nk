@@ -95,7 +95,7 @@ fn release_ex(word: &AtomicUsize, count: u32) {
                 unsafe {
                     if (*block).count.fetch_sub(count as usize, Ordering::AcqRel) == count as usize
                     {
-                        wait::KeSetEvent(&raw mut (*block).event, 0, 0);
+                        wait::set_event_raw(&raw mut (*block).event, 0);
                     }
                 }
                 return;
@@ -115,7 +115,11 @@ fn block(storage: &mut MaybeUninit<Block>) -> *mut Block {
     // anything can find it.
     unsafe {
         (&raw mut (*block).count).write(AtomicUsize::new(0));
-        wait::KeInitializeEvent(&raw mut (*block).event, 1, 0);
+        wait::init_event_raw(
+            &raw mut (*block).event,
+            crate::ke::EventKind::Synchronization,
+            false,
+        );
     }
     block
 }

@@ -317,7 +317,7 @@ impl Job {
             }
         }
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
     }
 }
 

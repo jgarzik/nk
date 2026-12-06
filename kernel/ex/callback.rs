@@ -342,7 +342,7 @@ pub unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Regist
                 }
                 // The frame stays until the last call under way sets
                 // the event.
-                wait::KeInitializeEvent(event, 1, 0);
+                wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
                 (&raw mut (*registration).leaving).write(event);
             }
             wait::wait(Some(event.cast()), None);
@@ -385,7 +385,7 @@ unsafe fn abandoned(registration: *mut c_void) {
             called(registration.cast())
         };
         if !waiter.is_null() {
-            wait::KeSetEvent(waiter, 0, 0);
+            wait::set_event_raw(waiter, 0);
         }
     }
 }
@@ -424,7 +424,7 @@ pub unsafe extern "C" fn ExNotifyCallback(
                 drop(lock);
                 let prev_owed = core::mem::replace(&mut owed, core::ptr::null_mut());
                 if !prev_owed.is_null() {
-                    wait::KeSetEvent(prev_owed, 0, 0);
+                    wait::set_event_raw(prev_owed, 0);
                 }
                 // The driver's routine, with no lock held. If it does
                 // not return, the registration is counted off all the
@@ -444,7 +444,7 @@ pub unsafe extern "C" fn ExNotifyCallback(
         }
         drop(lock);
         if !owed.is_null() {
-            wait::KeSetEvent(owed, 0, 0);
+            wait::set_event_raw(owed, 0);
         }
     }
 }

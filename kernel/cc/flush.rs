@@ -138,7 +138,7 @@ impl<'a> InFlightHold<'a> {
             // signalled; read `next` before waking.
             unsafe {
                 let next = (*w).next;
-                crate::ke::wait::KeSetEvent((*w).event, 0, 0);
+                crate::ke::wait::set_event_raw((*w).event, 0);
                 w = next;
             }
         }
@@ -189,7 +189,11 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
             let next_waiter = scm.flush_waiters.read(&m);
             // SAFETY: stack event and waiter, signalled before we return.
             unsafe {
-                crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+                crate::ke::wait::init_event_raw(
+                    event.as_mut_ptr(),
+                    crate::ke::EventKind::Notification,
+                    false,
+                );
                 waiter.next = next_waiter;
             }
             scm.flush_waiters.set(&mut m, &raw mut waiter);

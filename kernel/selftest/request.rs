@@ -67,7 +67,13 @@ impl Sender {
             Information: usize::MAX,
         };
         // SAFETY: the sender's own event, which nothing waits on.
-        unsafe { wait::KeInitializeEvent(&raw mut self.event, 0, 0) };
+        unsafe {
+            wait::init_event_raw(
+                &raw mut self.event,
+                crate::ke::EventKind::Notification,
+                false,
+            )
+        };
         (&raw mut self.event, &raw mut self.status_block)
     }
 
@@ -90,7 +96,7 @@ impl Sender {
             let pended = status == STATUS_PENDING;
             if pended {
                 wait::wait(Some((&raw mut self.event).cast()), None);
-            } else if wait::KeReadStateEvent(&raw mut self.event) == 0 {
+            } else if wait::read_state_event_raw(&raw mut self.event) == 0 {
                 return Err("a built request completed without its event being set");
             }
             let block = (&raw const self.status_block).read_volatile();
@@ -556,7 +562,7 @@ fn cancel_built() -> Result<u32, &'static str> {
         if irp::IofCallDriver(top.device(), request) != STATUS_PENDING {
             return Err("the bus driver did not hold the request");
         }
-        if wait::KeReadStateEvent(event) != 0 {
+        if wait::read_state_event_raw(event) != 0 {
             return Err("a held request's event is set");
         }
         if irp::IoCancelIrp(request) == 0 {

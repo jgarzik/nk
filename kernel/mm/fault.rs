@@ -156,8 +156,16 @@ impl InPageOwned {
         let nn = NonNull::new(block)?;
         // SAFETY: `block` is a fresh zeroed `InPage` block not yet shared.
         unsafe {
-            wait::KeInitializeEvent((*block).event.as_ptr(), 0, 0);
-            wait::KeInitializeEvent((*block).io_event.as_ptr(), 0, 0);
+            wait::init_event_raw(
+                (*block).event.as_ptr(),
+                crate::ke::EventKind::Notification,
+                false,
+            );
+            wait::init_event_raw(
+                (*block).io_event.as_ptr(),
+                crate::ke::EventKind::Notification,
+                false,
+            );
             (*block).refs.store(1, Ordering::Relaxed);
         }
         Some(Self(nn))
@@ -554,7 +562,7 @@ fn hard_fault(
     // SAFETY: `block_owned` keeps `block` live while signalling waiters
     // outside `pfn::lock()` to preserve dispatcher/PFN lock ordering.
     unsafe {
-        wait::KeSetEvent((*block).event.as_ptr(), 0, 0);
+        wait::set_event_raw((*block).event.as_ptr(), 0);
     }
     drop(block_owned);
     if nt_error(status) {
