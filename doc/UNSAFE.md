@@ -11,8 +11,11 @@ points to the design document that holds the mechanism.
    dereferenced, freed, or turned into a reference. Never free an allocation
    behind a live `&T` (`dereferenceable` aliasing UB); take a raw pointer or
    consume `self` and end all borrows before freeing.
-   - *Enforcer:* Rust type safety, `clippy::not_unsafe_ptr_arg_deref`, and the
-     widened S1-shape detector (`s1_allowlist`) in `tools/unsafe_audit_gate.py`.
+   - *Enforcer:* Rust type safety, `clippy::not_unsafe_ptr_arg_deref`, build-time
+     `.exp` export validation in `lib/export` (`kernel/build.rs`, rejecting
+     unannotated `safe` exports with raw pointer parameters unless marked
+     `unsafe` or explicit `safe_key`), and the widened S1-shape detector
+     (`s1_allowlist`) in `tools/unsafe_audit_gate.py`.
 
 2. **Types carry invariants.** Every type with an `unsafe` constructor or
    ownership invariant documents an `# Invariants` section next to the type,
@@ -30,13 +33,19 @@ points to the design document that holds the mechanism.
      integer.
    - **Drivers (`ASSUMED`):** discharged at the `extern "C"` export by naming
      the WDK contract clause; carried inward as typed raw handles or `ObRef<T>`,
-     never `&T` over driver-writable memory.
+     never `&T` over driver-writable memory. Generated export thunks arm
+     SMAP/PAN on entry (`arch::smap_enter` / `arch::smap_exit`, SMAP Stage 2)
+     except for explicit `leaf` CRT/RTL routines, and assert declared WDK IRQL
+     ceilings under `selftest`.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
      ordinary safe Rust. Interior code calls interior functions, never
-     `svc::nt::*` / `svc::zw::*`.
+     `svc::nt::*` / `svc::zw::*` or separated export shims.
    - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
+     private `kernel/export/shims.rs`, `#![deny(deprecated)]` on separated
+     export shims with `#[allow(deprecated)]` restricted to generated thunks,
      non-lowering APIs), `tools/unsafe_audit_gate.py` (`mode_lowering` /
-     `ignored_user_params` ratchets), and `doc/design/syscalls.md`.
+     `ignored_user_params` ratchets), `doc/design/image.md`, and
+     `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
