@@ -576,10 +576,13 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
         kprintln!("cm: registry overlay of {} keys and values", laid.len());
     }
     let path: Vec<u16> = "\\Registry".encode_utf16().collect();
-    let body = object::create_named_typed(crate::ob::leaf(&path), KeyBody::new(root.index()))
-        .ok_or(NO_MEMORY)?
-        .into_typed_raw()
-        .cast::<u8>();
+    let body = object::create_named_in_place(
+        crate::ob::leaf(&path),
+        object::InitValue(KeyBody::new(root.index())),
+    )
+    .ok_or(NO_MEMORY)?
+    .into_typed_raw()
+    .cast::<u8>();
     // SAFETY: a fresh named key object made to be called `Registry`; it keeps
     // its name and its reference for ever.
     let named = unsafe { crate::ob::insert(&path, body) };
@@ -893,7 +896,8 @@ pub unsafe extern "C" fn parse_key(
         hive.opened(key);
         (key, existing_sd)
     };
-    let Some(created) = object::create_typed(KeyBody::new(key.index())) else {
+    let Some(created) = object::create_in_place(object::InitValue(KeyBody::new(key.index())))
+    else {
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;
     };

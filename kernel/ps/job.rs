@@ -220,36 +220,39 @@ unsafe impl object::SafeBody for Job {}
 impl Job {
     /// Allocate and initialize a new `Job` body (named or unnamed).
     fn create(name: &[u16], creator_sid: u32) -> Option<ObRef<Self>> {
-        let init = Self {
-            // SAFETY: `KEVENT` is POD and initialized immediately below.
-            ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            // SAFETY: `ERESOURCE` is POD and initialized immediately below.
-            job_lock: object::Opaque::new(unsafe { core::mem::zeroed() }),
-            session_id: creator_sid,
-            inner: PushLock::ranked(
-                crate::ex::pushlock::PassiveRank::Job,
-                JobInner {
-                    members: Vec::new(),
-                    member_pids: Vec::new(),
-                    total_processes: 0,
-                    terminated_processes: 0,
-                    extended_limits: JobExtendedLimits::default(),
-                    ui_restrictions: 0,
-                    iocp: None,
-                },
-            ),
-        };
-        let held = if name.is_empty() {
-            object::create_typed(init)?
+        let init = object::InitPinned::new(
+            Self {
+                ready: object::Opaque::zeroed(),
+                job_lock: object::Opaque::zeroed(),
+                session_id: creator_sid,
+                inner: PushLock::ranked(
+                    crate::ex::pushlock::PassiveRank::Job,
+                    JobInner {
+                        members: Vec::new(),
+                        member_pids: Vec::new(),
+                        total_processes: 0,
+                        terminated_processes: 0,
+                        extended_limits: JobExtendedLimits::default(),
+                        ui_restrictions: 0,
+                        iocp: None,
+                    },
+                ),
+            },
+            |placed| {
+                placed.init_event(|j| &j.ready, 0 /* NotificationEvent */, 0);
+                let st = placed.init_resource(|j| &j.job_lock);
+                if st != STATUS_SUCCESS {
+                    return Err(st);
+                }
+                Ok(())
+            },
+        );
+        let res = if name.is_empty() {
+            object::try_create_in_place(init)
         } else {
-            object::create_named_typed(ob::leaf(name), init)?
+            object::try_create_named_in_place(ob::leaf(name), init)
         };
-        // SAFETY: `held.ready` and `held.job_lock` are freshly allocated and unshared.
-        unsafe {
-            wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
-            let _ = crate::ex::resource::ExInitializeResourceLite(held.job_lock.as_ptr());
-        }
-        Some(held)
+        res.ok().flatten()
     }
 
     /// Terminate every still-live member `EPROCESS` in `self` using fixed

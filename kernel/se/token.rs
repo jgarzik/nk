@@ -247,7 +247,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
         }
     }
     let group_attrs: alloc::vec::Vec<u32> = token.groups.iter().map(|g| g.attributes).collect();
-    let held = object::create_typed(TokenBody {
+    let held = object::create_in_place(object::InitValue(TokenBody {
         magic: MAGIC_REAL,
         integrity_rid: AtomicU32::new(initial_integrity),
         enabled_privileges: AtomicU64::new(enabled_mask),
@@ -270,7 +270,7 @@ pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
             },
         ),
         token,
-    })?;
+    }))?;
     let tid = held.token.token_id;
     if tid != 0 {
         TOKEN_REGISTRY.lock().insert(tid, held.as_ptr().addr());

@@ -3074,12 +3074,13 @@ pub enum Untyped {}
 /// `Opaque`.
 ///
 /// # Safety
-/// `Self` is a foreign-ABI C struct or raw byte prefix whose storage is accessed
+/// `Self` is a foreign-ABI C struct or raw byte prefix whose all-zero bit
+/// pattern is a valid uninitialized/initial state and whose storage is accessed
 /// solely via raw pointers under driver-ABI / explicit synchronization rules
 /// (never via Rust `&Self` / `&mut Self` references).
 pub unsafe trait ForeignAbi: 'static {}
 
-// SAFETY: driver-visible Windows ABI dispatcher, lock, list, and work-item structs.
+// SAFETY: driver-visible Windows ABI dispatcher, lock, list, rundown, and work-item structs.
 unsafe impl ForeignAbi for nk_ntabi::ke::KEVENT {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ke::KWAIT_BLOCK {}
@@ -3091,6 +3092,8 @@ unsafe impl ForeignAbi for nk_ntabi::ke::LIST_ENTRY {}
 unsafe impl ForeignAbi for nk_ntabi::ex::WORK_QUEUE_ITEM {}
 // SAFETY: as above.
 unsafe impl ForeignAbi for nk_ntabi::ex::ERESOURCE {}
+// SAFETY: as above.
+unsafe impl ForeignAbi for nk_ntabi::ex::EX_RUNDOWN_REF {}
 // SAFETY: plain byte array prefix (e.g. embedded EPROCESS/ETHREAD/KPCR bytes).
 unsafe impl<const N: usize> ForeignAbi for [u8; N] {}
 
@@ -3131,6 +3134,15 @@ impl<T> Opaque<T> {
     #[inline(always)]
     pub const fn as_ptr(&self) -> *mut T {
         self.inner.get()
+    }
+}
+
+impl<T: ForeignAbi> Opaque<T> {
+    /// Construct a zeroed `Opaque<T>` placeholder for in-place initialization
+    /// inside [`InitSlot::write_pinned`].
+    pub fn zeroed() -> Self {
+        // SAFETY: `ForeignAbi` guarantees all-zero bit patterns are valid for `T`.
+        Self::new(unsafe { core::mem::zeroed() })
     }
 }
 
@@ -3532,123 +3544,289 @@ impl<T: SafeBody> Kind<T> {
     }
 }
 
+/// Exclusive pre-publication handle to a [`SafeBody`] already placed at its
+/// final pinned OB address inside [`InitSlot::write_pinned`].
+///
+/// Because the OB header authentication tag is not published until `write_pinned`
+/// returns `Ok`, no other thread can observe this body yet; address-sensitive
+/// `Opaque<C>` initializers therefore cannot race with or clobber a live object.
+pub struct Pinned<'a, T: SafeBody> {
+    inner: &'a T,
+}
+
+impl<'a, T: SafeBody> Pinned<'a, T> {
+    /// Borrow the placed body at its final pinned OB address.
+    #[inline(always)]
+    pub fn get(&self) -> &T {
+        self.inner
+    }
+
+    fn field_ptr<U>(&self, field: &Opaque<U>) -> *mut U {
+        let base = core::ptr::from_ref(self.inner).addr();
+        let ptr = field.as_ptr();
+        let addr = ptr.addr();
+        assert!(
+            addr >= base && addr.saturating_add(size_of::<U>()) <= base + size_of::<T>(),
+            "Pinned::init_* field must reside inside the unpublished SafeBody slot"
+        );
+        ptr
+    }
+
+    /// Initialize an embedded `Opaque<KEVENT>` at its final pinned OB address.
+    pub fn init_event(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::KEVENT>,
+        kind: u32,
+        state: u8,
+    ) {
+        let ev = self.field_ptr(field(self.inner));
+        // SAFETY: `ev` lies inside the unpublished, pinned OB slot.
+        unsafe { crate::ke::wait::KeInitializeEvent(ev, kind, state) };
+    }
+
+    /// Initialize an embedded `Opaque<LIST_ENTRY>` as an empty self-linked list
+    /// head at its final pinned OB address.
+    pub fn init_list_head(&self, field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::LIST_ENTRY>) {
+        let head = self.field_ptr(field(self.inner));
+        // SAFETY: `head` lies inside the unpublished, pinned OB slot.
+        unsafe {
+            head.write(nk_ntabi::ke::LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            });
+        }
+    }
+
+    /// Initialize an embedded `Opaque<ERESOURCE>` at its final pinned OB address.
+    pub fn init_resource(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ex::ERESOURCE>,
+    ) -> NTSTATUS {
+        let res = self.field_ptr(field(self.inner));
+        // SAFETY: `res` lies inside the unpublished, pinned OB slot; assert it
+        // has not already been linked into the global resource list.
+        unsafe {
+            assert!(
+                (*res).SystemResourcesList.Flink.is_null(),
+                "Pinned::init_resource called twice on the same ERESOURCE"
+            );
+            crate::ex::resource::ExInitializeResourceLite(res)
+        }
+    }
+
+    /// Initialize an embedded `Opaque<KTIMER2>` at its final pinned OB address.
+    pub fn init_timer2(
+        &self,
+        field: impl FnOnce(&T) -> &Opaque<nk_ntabi::ke::KTIMER2>,
+        attrs: u32,
+    ) {
+        let t = self.field_ptr(field(self.inner));
+        // SAFETY: `t` lies inside the unpublished, pinned OB slot.
+        unsafe {
+            crate::ke::timer2::KeInitializeTimer2(
+                t,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                attrs,
+            );
+        }
+    }
+}
+
+/// Uninitialized pinned OB body slot passed to [`ObInit::init`].
+pub struct InitSlot<'a, T: SafeBody> {
+    slot: &'a mut core::mem::MaybeUninit<T>,
+}
+
+/// Witness proving `T` has been fully initialized in place inside its OB slot
+/// before the header authentication tag is published.
+pub struct Initialized<'a, T: SafeBody> {
+    _marker: core::marker::PhantomData<&'a mut T>,
+}
+
+impl<'a, T: SafeBody> InitSlot<'a, T> {
+    /// Write a pure-Rust `Unpin` body directly into the OB slot.
+    ///
+    /// Bodies carrying [`Opaque<C>`] (`!Unpin`) cannot call this method and
+    /// must use [`Self::write_pinned`] so self-referential C fields are
+    /// initialized at their final pinned address.
+    pub fn write(self, value: T) -> Initialized<'a, T>
+    where
+        T: Unpin,
+    {
+        self.slot.write(value);
+        Initialized {
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Place `value` (with zeroed/unlinked [`Opaque<C>`] placeholders) at its
+    /// final pinned OB address, then invoke `pin_init` before the OB header
+    /// authentication tag is published.
+    ///
+    /// If `pin_init` returns `Err(e)`, the placed `T` is dropped before the
+    /// unpublished OB block is freed.
+    pub fn write_pinned<E>(
+        self,
+        value: T,
+        pin_init: impl FnOnce(Pinned<'_, T>) -> Result<(), E>,
+    ) -> Result<Initialized<'a, T>, E> {
+        let placed: &T = self.slot.write(value);
+        match pin_init(Pinned { inner: placed }) {
+            Ok(()) => Ok(Initialized {
+                _marker: core::marker::PhantomData,
+            }),
+            Err(err) => {
+                // SAFETY: `self.slot.write(value)` initialized `self.slot` above.
+                unsafe { self.slot.assume_init_drop() };
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Safe in-place initializer for a [`SafeBody`] object body `T`.
+pub trait ObInit<T: SafeBody>: Sized {
+    type Error;
+
+    /// Construct `T` directly inside `slot` at its final pinned OB address.
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, Self::Error>;
+}
+
+/// Infallible [`ObInit`] adapter for pure-Rust `Unpin` bodies.
+///
+/// Rejects `!Unpin` (`Opaque`-bearing) bodies at compile time.
+pub struct InitValue<T: SafeBody + Unpin>(pub T);
+
+impl<T: SafeBody + Unpin> ObInit<T> for InitValue<T> {
+    type Error = core::convert::Infallible;
+
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, Self::Error> {
+        Ok(slot.write(self.0))
+    }
+}
+
+/// In-place [`ObInit`] adapter for pinned (`Opaque`-bearing) bodies: places
+/// `value` at its final OB address, then runs `pin_init` before publishing the
+/// header authentication tag.
+pub struct InitPinned<T: SafeBody, F, E> {
+    value: T,
+    pin_init: F,
+    _err: core::marker::PhantomData<fn() -> E>,
+}
+
+impl<T: SafeBody, F, E> InitPinned<T, F, E>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), E>,
+{
+    /// Construct a fallible pinned initializer.
+    pub fn new(value: T, pin_init: F) -> Self {
+        Self {
+            value,
+            pin_init,
+            _err: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: SafeBody, F> InitPinned<T, F, core::convert::Infallible>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), core::convert::Infallible>,
+{
+    /// Construct an infallible pinned initializer.
+    pub fn infallible(value: T, pin_init: F) -> Self {
+        Self::new(value, pin_init)
+    }
+}
+
+impl<T: SafeBody, F, E> ObInit<T> for InitPinned<T, F, E>
+where
+    F: FnOnce(Pinned<'_, T>) -> Result<(), E>,
+{
+    type Error = E;
+
+    fn init<'a>(self, slot: InitSlot<'a, T>) -> Result<Initialized<'a, T>, E> {
+        slot.write_pinned(self.value, self.pin_init)
+    }
+}
+
+fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
+    name: Option<&[u16]>,
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    const {
+        assert!(
+            core::mem::align_of::<T>() <= 16,
+            "OB pool allocations are 16-byte aligned"
+        );
+    }
+    debug_assert!(
+        T::TYPE.is_safe_body(),
+        "SafeBody type must be registered via Kind<T>::register before creation"
+    );
+    let Some(body) = allocate(T::TYPE, size_of::<T>(), name, false) else {
+        return Ok(None);
+    };
+    let slot_ptr = body.cast::<core::mem::MaybeUninit<T>>();
+    // SAFETY: `allocate` returned a fresh, unshared, 16-byte-aligned block of
+    // `size_of::<T>()` bytes at its final pinned address.
+    let slot = unsafe { &mut *slot_ptr };
+    let init_res = init.init(InitSlot { slot });
+    match init_res {
+        Ok(_) => {
+            // SAFETY: `Initialized` proves `slot_ptr` now holds a valid `T`;
+            // publish the header authentication tag only after body init.
+            unsafe {
+                let hdr = header(body);
+                (*hdr)
+                    .Reserved
+                    .store(header_tag(hdr as u64, T::TYPE.index()), Ordering::Release);
+                Ok(Some(ObRef::adopt_typed(body.cast::<T>())))
+            }
+        }
+        Err(err) => {
+            // SAFETY: `body` was never published and `InitSlot` dropped any
+            // placed value before returning `Err`; free without calling
+            // `DeleteProcedure`.
+            unsafe { free_uninitialized(body) };
+            Err(err)
+        }
+    }
+}
+
 /// Allocate an unnamed `T::TYPE` object and initialize its body in place via
-/// `init` BEFORE publishing the header authentication tag and [`ObRef<T>`].
-///
-/// If `init` returns `Err(e)`, the unpublished OB block is freed without
-/// invoking `DeleteProcedure` on the uninitialized/partially-initialized
-/// storage.
-///
-/// # Safety
-/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
-/// initialized `T`.
-pub unsafe fn create_typed_with<T: SafeBody, E>(
-    init: impl FnOnce(*mut T) -> Result<(), E>,
-) -> Result<Option<ObRef<T>>, E> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    debug_assert!(
-        T::TYPE.is_safe_body(),
-        "SafeBody type must be registered via Kind<T>::register before creation"
-    );
-    let Some(body) = allocate(T::TYPE, size_of::<T>(), None, false) else {
-        return Ok(None);
-    };
-    let slot = body.cast::<T>();
-    match init(slot) {
-        Ok(()) => {
-            // SAFETY: caller contract guarantees `slot` holds a valid `T`;
-            // publish the header authentication tag only after body init.
-            unsafe {
-                let hdr = header(body);
-                (*hdr)
-                    .Reserved
-                    .store(header_tag(hdr as u64, T::TYPE.index()), Ordering::Release);
-                Ok(Some(ObRef::adopt_typed(slot)))
-            }
-        }
-        Err(err) => {
-            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
-            unsafe { free_uninitialized(body) };
-            Err(err)
-        }
-    }
+/// `init` before publishing the header authentication tag and [`ObRef<T>`].
+pub fn try_create_in_place<T: SafeBody, I: ObInit<T>>(
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    create_in_place_opt(None, init)
 }
 
-/// Like [`create_typed_with`], for a named `T::TYPE` object.
-///
-/// # Safety
-/// When `init(slot)` returns `Ok(())`, `slot` must point to a valid, fully
-/// initialized `T`.
-pub unsafe fn create_named_typed_with<T: SafeBody, E>(
+/// Like [`try_create_in_place`], for a named `T::TYPE` object.
+pub fn try_create_named_in_place<T: SafeBody, I: ObInit<T>>(
     name: &[u16],
-    init: impl FnOnce(*mut T) -> Result<(), E>,
-) -> Result<Option<ObRef<T>>, E> {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= 16,
-            "OB pool allocations are 16-byte aligned"
-        );
-    }
-    debug_assert!(
-        T::TYPE.is_safe_body(),
-        "SafeBody type must be registered via Kind<T>::register before creation"
-    );
-    let Some(body) = allocate(T::TYPE, size_of::<T>(), Some(name), false) else {
-        return Ok(None);
-    };
-    let slot = body.cast::<T>();
-    match init(slot) {
-        Ok(()) => {
-            // SAFETY: caller contract guarantees `slot` holds a valid `T`;
-            // publish the header authentication tag only after body init.
-            unsafe {
-                let hdr = header(body);
-                (*hdr)
-                    .Reserved
-                    .store(header_tag(hdr as u64, T::TYPE.index()), Ordering::Release);
-                Ok(Some(ObRef::adopt_typed(slot)))
-            }
-        }
-        Err(err) => {
-            // SAFETY: `body` was never published; free without calling `DeleteProcedure`.
-            unsafe { free_uninitialized(body) };
-            Err(err)
-        }
-    }
+    init: I,
+) -> Result<Option<ObRef<T>>, I::Error> {
+    create_in_place_opt(Some(name), init)
 }
 
-/// Allocate and initialize an OB object for a [`SafeBody`] type `T`, returning
-/// an owned [`ObRef<T>`].
-pub fn create_typed<T: SafeBody>(value: T) -> Option<ObRef<T>> {
-    // SAFETY: writing `value` initializes `slot` with a valid `T`.
-    match unsafe {
-        create_typed_with(|slot: *mut T| -> Result<(), core::convert::Infallible> {
-            slot.write(value);
-            Ok(())
-        })
-    } {
+/// Allocate an unnamed `T::TYPE` object using an infallible [`ObInit`]
+/// initializer (such as [`InitValue`] for `Unpin` bodies or
+/// [`InitPinned::infallible`] for pinned bodies).
+pub fn create_in_place<T: SafeBody, I: ObInit<T, Error = core::convert::Infallible>>(
+    init: I,
+) -> Option<ObRef<T>> {
+    match try_create_in_place(init) {
         Ok(r) => r,
     }
 }
 
-/// Allocate a named `T::TYPE` object, write `value` into its body, and return
-/// a typed [`ObRef<T>`] owning the initial reference.
-pub fn create_named_typed<T: SafeBody>(name: &[u16], value: T) -> Option<ObRef<T>> {
-    // SAFETY: writing `value` initializes `slot` with a valid `T`.
-    match unsafe {
-        create_named_typed_with(
-            name,
-            |slot: *mut T| -> Result<(), core::convert::Infallible> {
-                slot.write(value);
-                Ok(())
-            },
-        )
-    } {
+/// Like [`create_in_place`], for a named `T::TYPE` object.
+pub fn create_named_in_place<T: SafeBody, I: ObInit<T, Error = core::convert::Infallible>>(
+    name: &[u16],
+    init: I,
+) -> Option<ObRef<T>> {
+    match try_create_named_in_place(name, init) {
         Ok(r) => r,
     }
 }

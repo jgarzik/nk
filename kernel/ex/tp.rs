@@ -195,28 +195,35 @@ pub(crate) fn create_wait_completion_packet(
 ) -> Result<NTSTATUS, NTSTATUS> {
     let oa = object_attributes.capture_oa()?;
     let attrs = oa.map_or(0, |a| a.attributes());
-    // SAFETY: `KWAIT_BLOCK` is a plain C struct; zeroed storage is valid before setting `BlockState`.
-    let mut wb: KWAIT_BLOCK = unsafe { core::mem::zeroed() };
-    wb.BlockState = WAIT_BLOCK_INACTIVE;
-    let Some(held) = object::create_typed(WaitCompletionPacket {
-        wait_block: object::Opaque::new(wb),
-        wake_link: AtomicPtr::new(core::ptr::null_mut()),
-        wait_gen: AtomicU64::new(0),
-        op_lock: PushLock::ranked(crate::ex::pushlock::PassiveRank::WcpOp, ()),
-        state: SpinLock::new(
-            Rank::WaitCompletion,
-            WcpPayload {
-                associated: false,
-                generation: 0,
-                iocp: None,
-                target: None,
-                key: 0,
-                apc_context: 0,
-                io_status: 0,
-                io_info: 0,
-            },
-        ),
-    }) else {
+    let Some(held) = object::create_in_place(object::InitPinned::infallible(
+        WaitCompletionPacket {
+            wait_block: object::Opaque::zeroed(),
+            wake_link: AtomicPtr::new(core::ptr::null_mut()),
+            wait_gen: AtomicU64::new(0),
+            op_lock: PushLock::ranked(crate::ex::pushlock::PassiveRank::WcpOp, ()),
+            state: SpinLock::new(
+                Rank::WaitCompletion,
+                WcpPayload {
+                    associated: false,
+                    generation: 0,
+                    iocp: None,
+                    target: None,
+                    key: 0,
+                    apc_context: 0,
+                    io_status: 0,
+                    io_info: 0,
+                },
+            ),
+        },
+        |placed| {
+            // SAFETY: `wait_block` lies inside the unpublished, pinned OB slot.
+            unsafe {
+                (&raw mut (*placed.get().wait_block.as_ptr()).BlockState)
+                    .write(WAIT_BLOCK_INACTIVE);
+            }
+            Ok(())
+        },
+    )) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
@@ -433,24 +440,19 @@ unsafe impl object::SafeBody for UserTimer2 {}
 impl UserTimer2 {
     /// Allocate and initialize a `TIMER_TYPE` object, unnamed or named `leaf`.
     fn create(leaf: Option<&[u16]>, t2_attrs: u32) -> Option<ObRef<Self>> {
-        let val = Self {
-            // SAFETY: `KTIMER2` is a plain C struct initialized immediately below.
-            timer: object::Opaque::new(unsafe { core::mem::zeroed() }),
-        };
-        let obj = match leaf {
-            Some(l) => object::create_named_typed(l, val),
-            None => object::create_typed(val),
-        }?;
-        // SAFETY: `obj.timer` is fresh storage for `KTIMER2`.
-        unsafe {
-            timer2::KeInitializeTimer2(
-                obj.timer.as_ptr(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                t2_attrs,
-            );
+        let init = object::InitPinned::infallible(
+            Self {
+                timer: object::Opaque::zeroed(),
+            },
+            |placed| {
+                placed.init_timer2(|t| &t.timer, t2_attrs);
+                Ok(())
+            },
+        );
+        match leaf {
+            Some(l) => object::create_named_in_place(l, init),
+            None => object::create_in_place(init),
         }
-        Some(obj)
     }
 }
 
@@ -1194,50 +1196,46 @@ pub(crate) fn create_worker_factory(
         crate::ps::process::ProcessCreateThread,
     >(process_handle, rq)?
     .into_inner();
-    // SAFETY: `KEVENT` and `WORK_QUEUE_ITEM` are plain C structs initialized below.
-    let (wake_zero, work_zero) = unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
-    let Some(held) = object::create_typed(WorkerFactory {
-        iocp,
-        process,
-        start_routine: start_routine.addr() as u64,
-        start_param: start_param.addr() as u64,
-        stack_reserve: stack_reserve as u64,
-        stack_commit: stack_commit as u64,
-        state: SpinLock::new(
-            Rank::WorkerFactory,
-            WorkerFactoryState {
-                timeout: -300_000_000, // 30s default idle timeout
-                min_threads: 0,
-                max_threads: if max_thread_count == 0 {
-                    64
-                } else {
-                    max_thread_count.clamp(1, MAX_WORKER_FACTORY_THREADS)
+    let Some(held) = object::create_in_place(object::InitPinned::infallible(
+        WorkerFactory {
+            iocp,
+            process,
+            start_routine: start_routine.addr() as u64,
+            start_param: start_param.addr() as u64,
+            stack_reserve: stack_reserve as u64,
+            stack_commit: stack_commit as u64,
+            state: SpinLock::new(
+                Rank::WorkerFactory,
+                WorkerFactoryState {
+                    timeout: -300_000_000, // 30s default idle timeout
+                    min_threads: 0,
+                    max_threads: if max_thread_count == 0 {
+                        64
+                    } else {
+                        max_thread_count.clamp(1, MAX_WORKER_FACTORY_THREADS)
+                    },
+                    spawning: 0,
+                    workers: Vec::new(),
+                    external_waiters: 0,
+                    release_count: 0,
+                    pending_workers: 0,
+                    binding_count: 0,
+                    shutdown: false,
+                    paused: false,
+                    create_queued: false,
+                    last_thread_creation_status: STATUS_SUCCESS,
                 },
-                spawning: 0,
-                workers: Vec::new(),
-                external_waiters: 0,
-                release_count: 0,
-                pending_workers: 0,
-                binding_count: 0,
-                shutdown: false,
-                paused: false,
-                create_queued: false,
-                last_thread_creation_status: STATUS_SUCCESS,
-            },
-        ),
-        wake: object::Opaque::new(wake_zero),
-        create_work: object::Opaque::new(work_zero),
-    }) else {
+            ),
+            wake: object::Opaque::zeroed(),
+            create_work: object::Opaque::zeroed(),
+        },
+        |placed| {
+            placed.init_event(|wf| &wf.wake, 1 /* SynchronizationEvent */, 0);
+            Ok(())
+        },
+    )) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    // SAFETY: `held.wake` is fresh storage for `KEVENT`.
-    unsafe {
-        crate::ke::wait::KeInitializeEvent(
-            held.wake.as_ptr(),
-            1, /* SynchronizationEvent */
-            0,
-        );
-    }
     let attrs = oa.map_or(0, |a| a.attributes());
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
     let pending = handle::PendingHandle::reserve_typed(

@@ -787,11 +787,11 @@ fn handle_realtime_connect(
         crate::ex::pushlock::PassiveRank::EtwDelivery,
         false,
     ));
-    let Some(obj_ref) = object::create_typed(EtwConsumerObject {
+    let Some(obj_ref) = object::create_in_place(object::InitValue(EtwConsumerObject {
         consumer_id,
         owner_pid: pid,
         delivery: Arc::clone(&delivery),
-    }) else {
+    })) else {
         drop((disconnect_event, data_available_event));
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -1038,7 +1038,7 @@ fn handle_register_um_guid(
     let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
 
-    let Some(obj_ref) = object::create_typed(EtwRegObject { reg_id }) else {
+    let Some(obj_ref) = object::create_in_place(object::InitValue(EtwRegObject { reg_id })) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
 

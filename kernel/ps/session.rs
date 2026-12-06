@@ -583,9 +583,11 @@ pub(crate) fn open_session(
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::ob::resolve_namespace_root(root, false, rq)?;
             let leaf = crate::ob::leaf(&wide);
-            let obj =
-                crate::ob::object::create_named_typed(leaf, SessionObject { session_id: sid })
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let obj = crate::ob::object::create_named_in_place(
+                leaf,
+                crate::ob::object::InitValue(SessionObject { session_id: sid }),
+            )
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
             // creates the `\KernelObjects\Session*` entry on demand.
             let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };

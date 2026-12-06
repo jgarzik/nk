@@ -432,7 +432,8 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(obj) = ob::object::create_typed(WmiGuidBlock::new(name)) else {
+    let Some(obj) = ob::object::create_in_place(ob::object::InitValue(WmiGuidBlock::new(name)))
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: per the contract; transfers the initial creation reference to the caller.

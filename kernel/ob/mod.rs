@@ -196,7 +196,7 @@ pub fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::se::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::se::base_named_objects_sd().ok_or(NO_MEMORY)?;
-    let root = object::create_typed(object::DirectoryBody::zeroed())
+    let root = object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
         .ok_or(NO_MEMORY)?
         .into_typed_raw()
         .cast::<u8>();
@@ -213,10 +213,13 @@ pub fn init() -> Result<(), &'static str> {
         let path: Vec<u16> = core::iter::once(u16::from(b'\\'))
             .chain(name.iter().copied())
             .collect();
-        let body = object::create_named_typed(&name, object::DirectoryBody::zeroed())
-            .ok_or(NO_MEMORY)?
-            .into_typed_raw()
-            .cast::<u8>();
+        let body = object::create_named_in_place(
+            &name,
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
+        .ok_or(NO_MEMORY)?
+        .into_typed_raw()
+        .cast::<u8>();
         let sd = if dir_name == "BaseNamedObjects" {
             &bno_sd
         } else {
@@ -246,10 +249,13 @@ pub fn init() -> Result<(), &'static str> {
     {
         let leaf_name = wide("Filters");
         let path = wide("\\FileSystem\\Filters");
-        let body = object::create_named_typed(&leaf_name, object::DirectoryBody::zeroed())
-            .ok_or(NO_MEMORY)?
-            .into_typed_raw()
-            .cast::<u8>();
+        let body = object::create_named_in_place(
+            &leaf_name,
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
+        .ok_or(NO_MEMORY)?
+        .into_typed_raw()
+        .cast::<u8>();
         // SAFETY: `body` is a fresh directory object.
         if !unsafe { security::set(body, &public_sd) } {
             return Err(NO_MEMORY);
@@ -1247,9 +1253,12 @@ fn create_directory_with_sd_inner(
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
     check_namespace_create(start, path, true, permanent, open_if, mode)?;
     let created = if path.is_empty() {
-        object::create_typed(object::DirectoryBody::zeroed())
+        object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
     } else {
-        object::create_named_typed(leaf(path), object::DirectoryBody::zeroed())
+        object::create_named_in_place(
+            leaf(path),
+            object::InitValue(object::DirectoryBody::zeroed()),
+        )
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let body = created.as_ptr().cast::<u8>();

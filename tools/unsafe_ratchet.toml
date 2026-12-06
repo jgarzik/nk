@@ -101,8 +101,8 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1117
-unsafe_stmts = 13855
+interior_unsafe_fn = 1115
+unsafe_stmts = 13835
 safe_fn_raw_ptr = 309
 unsafe_impl_send_sync = 83
 missing_invariants = 20
@@ -123,7 +123,7 @@ dot_body = 17
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 53
+unsafe_stmts = 51
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -198,7 +198,7 @@ seq_cst = 0
 
 [subsystems.ex]
 interior_unsafe_fn = 59
-unsafe_stmts = 863
+unsafe_stmts = 855
 safe_fn_raw_ptr = 23
 unsafe_impl_send_sync = 10
 missing_invariants = 0
@@ -258,7 +258,7 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2936
+unsafe_stmts = 2934
 safe_fn_raw_ptr = 35
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -332,7 +332,7 @@ atomics = 13
 seq_cst = 0
 
 [subsystems.ob]
-interior_unsafe_fn = 85
+interior_unsafe_fn = 83
 unsafe_stmts = 605
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 13
@@ -378,7 +378,7 @@ seq_cst = 0
 
 [subsystems.ps]
 interior_unsafe_fn = 64
-unsafe_stmts = 815
+unsafe_stmts = 811
 safe_fn_raw_ptr = 37
 unsafe_impl_send_sync = 3
 missing_invariants = 1
@@ -453,7 +453,7 @@ seq_cst = 0
 
 [subsystems.tm]
 interior_unsafe_fn = 13
-unsafe_stmts = 188
+unsafe_stmts = 184
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0

@@ -2106,8 +2106,9 @@ pub(crate) fn open_partition(
     let kernel_h = object_attributes
         .capture_oa()?
         .is_some_and(|oa| oa.attributes() & 0x200 != 0);
-    let Some(part) = crate::ob::object::create_typed(crate::ob::object::PartitionBody::zeroed())
-    else {
+    let Some(part) = crate::ob::object::create_in_place(crate::ob::object::InitValue(
+        crate::ob::object::PartitionBody::zeroed(),
+    )) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let pending = crate::ob::handle::PendingHandle::reserve_typed(

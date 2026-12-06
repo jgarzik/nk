@@ -354,7 +354,7 @@ pub(super) fn create_tm(
     volatile: bool,
     log_file: Option<crate::io::file::KernelFile>,
 ) -> Option<object::ObRef<TransactionManager>> {
-    object::create_typed(TransactionManager {
+    object::create_in_place(object::InitValue(TransactionManager {
         guid,
         volatile,
         virtual_clock: AtomicI64::new(0),
@@ -370,7 +370,7 @@ pub(super) fn create_tm(
                 recovered_enlistments: Vec::new(),
             },
         ),
-    })
+    }))
 }
 
 /// Allocate and initialize a new `ResourceManager` linked to `tm`.
@@ -380,26 +380,29 @@ pub(super) fn create_rm(
     create_options: u32,
     description: Vec<u16>,
 ) -> Option<object::ObRef<ResourceManager>> {
-    let rm = object::create_typed(ResourceManager {
-        guid,
-        tm: tm_ref,
-        create_options,
-        description,
-        // SAFETY: `KEVENT` is POD and initialized by `KeInitializeEvent` below.
-        notify_event: object::Opaque::new(unsafe { core::mem::zeroed() }),
-        state: SpinLock::new(
-            Rank::TmResourceManager,
-            RmInner {
-                callback: ke::seh::DriverFn::new(None),
-                rm_key: 0,
-                recovered: false,
-                notifications: VecDeque::new(),
-                recovery_enlistments: Vec::new(),
-            },
-        ),
-    })?;
-    // SAFETY: freshly created `notify_event` inside `rm`.
-    unsafe { ke::wait::KeInitializeEvent(rm.notify_event.as_ptr(), 0, 0) };
+    let rm = object::create_in_place(object::InitPinned::infallible(
+        ResourceManager {
+            guid,
+            tm: tm_ref,
+            create_options,
+            description,
+            notify_event: object::Opaque::zeroed(),
+            state: SpinLock::new(
+                Rank::TmResourceManager,
+                RmInner {
+                    callback: ke::seh::DriverFn::new(None),
+                    rm_key: 0,
+                    recovered: false,
+                    notifications: VecDeque::new(),
+                    recovery_enlistments: Vec::new(),
+                },
+            ),
+        },
+        |placed| {
+            placed.init_event(|r| &r.notify_event, 0, 0);
+            Ok(())
+        },
+    ))?;
     rm.tm.state.lock().rms.push(rm.as_ptr().addr());
     Some(rm)
 }
@@ -413,26 +416,28 @@ pub(super) fn create_tx(
     timeout: i64,
     description: Vec<u16>,
 ) -> Option<object::ObRef<Transaction>> {
-    let tx = object::create_typed(Transaction {
-        guid,
-        tm: tm_ref,
-        isolation_level,
-        isolation_flags,
-        // SAFETY: `KEVENT` is POD and initialized by `KeInitializeEvent` below.
-        done_event: object::Opaque::new(unsafe { core::mem::zeroed() }),
-        state: SpinLock::new(
-            Rank::TmTransaction,
-            TxInner {
-                timeout,
-                description,
-                machine: TransactionMachine::new(),
-                enlistments: Vec::new(),
-            },
-        ),
-    })?;
-    // SAFETY: freshly created `done_event` inside `tx`.
-    unsafe { ke::wait::KeInitializeEvent(tx.done_event.as_ptr(), 0, 0) };
-    Some(tx)
+    object::create_in_place(object::InitPinned::infallible(
+        Transaction {
+            guid,
+            tm: tm_ref,
+            isolation_level,
+            isolation_flags,
+            done_event: object::Opaque::zeroed(),
+            state: SpinLock::new(
+                Rank::TmTransaction,
+                TxInner {
+                    timeout,
+                    description,
+                    machine: TransactionMachine::new(),
+                    enlistments: Vec::new(),
+                },
+            ),
+        },
+        |placed| {
+            placed.init_event(|t| &t.done_event, 0, 0);
+            Ok(())
+        },
+    ))
 }
 
 /// Safe helper for `tm::syscalls::create_enlistment` using an already-captured
@@ -1855,7 +1860,7 @@ fn create_enlistment_inner(
         return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
     }
     let guid = new_guid();
-    let Some(en_ref) = object::create_typed(Enlistment {
+    let Some(en_ref) = object::create_in_place(object::InitValue(Enlistment {
         guid,
         tx_guid: tx.guid,
         rm: rm.clone(),
@@ -1874,7 +1879,7 @@ fn create_enlistment_inner(
                 recovery_info: Vec::new(),
             },
         ),
-    }) else {
+    })) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let en = en_ref.as_ptr();
@@ -2275,7 +2280,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
      -> Result<*mut Enlistment, NTSTATUS> {
         let g = guid_from_bytes(&entry.en_guid);
         let txg = guid_from_bytes(&entry.tx_guid);
-        let en_ref = object::create_typed(Enlistment {
+        let en_ref = object::create_in_place(object::InitValue(Enlistment {
             guid: g,
             tx_guid: txg,
             rm: rm_ref.clone(),
@@ -2294,7 +2299,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                     recovery_info: entry.recovery_info.clone(),
                 },
             ),
-        })
+        }))
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
         // on pool exhaustion instead of exposing an unlabeled enlistment.

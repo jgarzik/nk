@@ -2114,8 +2114,10 @@ fn ob_partition_type() -> Result<(), &'static str> {
     use crate::ob::object::{
         self, PARTITION_TYPE, PartitionBody, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE,
     };
-    let part = object::create_typed(PartitionBody::zeroed()).ok_or("create partition failed")?;
-    let wmi = object::create_typed(WmiGuidBlock::new([0; 16])).ok_or("create wmi guid failed")?;
+    let part = object::create_in_place(object::InitValue(PartitionBody::zeroed()))
+        .ok_or("create partition failed")?;
+    let wmi = object::create_in_place(object::InitValue(WmiGuidBlock::new([0; 16])))
+        .ok_or("create wmi guid failed")?;
     // SAFETY: both `part` and `wmi` are live objects owned by `ObRef`.
     let (part_ty, wmi_ty) = unsafe {
         (

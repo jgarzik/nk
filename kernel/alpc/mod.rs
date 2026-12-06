@@ -920,23 +920,27 @@ pub(super) fn alloc_port_object(
         .unwrap_or_else(|| nk_se::token::Token::system().user.sid);
     let sid_len = sid_src.len().min(nk_se::SID_MAX_SIZE);
     owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
-    let init = AlpcPort {
-        // SAFETY: `KEVENT` is POD and initialized immediately below.
-        ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
-        id: port_id,
-        owner_pid: pid,
-        owner_sid_len: u8::try_from(sid_len).unwrap_or(0),
-        owner_sid,
-        creator_token,
-    };
+    let init = object::InitPinned::infallible(
+        AlpcPort {
+            ready: object::Opaque::zeroed(),
+            id: port_id,
+            owner_pid: pid,
+            owner_sid_len: u8::try_from(sid_len).unwrap_or(0),
+            owner_sid,
+            creator_token,
+        },
+        |placed| {
+            placed.init_event(|p| &p.ready, 0 /* NotificationEvent */, 0);
+            Ok(())
+        },
+    );
     let held = match leaf_name {
-        Some(n) if !n.is_empty() => object::create_named_typed(n, init),
-        _ => object::create_typed(init),
+        Some(n) if !n.is_empty() => object::create_named_in_place(n, init),
+        _ => object::create_in_place(init),
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: `held.ready` is freshly allocated and unshared; `held` is a live `AlpcPort`.
+    // SAFETY: `held` is a live `AlpcPort`.
     unsafe {
-        wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
         // Assign default SD from the creator's effective token.
         let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
     }
