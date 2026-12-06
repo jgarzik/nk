@@ -122,8 +122,20 @@ nk_with_caller_context:
     mrs x10, fpsr
     str w9, [x17, #0x310]
     str w10, [x17, #0x314]
+    adrp x10, NK_PAN_ENABLED
+    ldrb w10, [x10, :lo12:NK_PAN_ENABLED]
+    cbz w10, 4f
+    .inst 0xd500419f
+4:
     mov x3, x17
     blr x16
+    adrp x10, NK_PAN_ENABLED
+    ldrb w10, [x10, :lo12:NK_PAN_ENABLED]
+    cbz w10, 5f
+    ldr w9, [sp, #20]
+    tbnz w9, #22, 5f
+    .inst 0xd500409f
+5:
     .seh_startepilogue
     ldp x29, x30, [sp]
     .seh_save_fplr 0

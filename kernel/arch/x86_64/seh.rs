@@ -110,8 +110,18 @@ nk_with_caller_context:
     movups xmmword ptr [r10 + 0x280], xmm14
     movups xmmword ptr [r10 + 0x290], xmm15
     mov r9, r10
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 3f
+    clac
+3:
     call rax
     nop
+    test byte ptr [rip + NK_SMAP_ENABLED], 1
+    jz 4f
+    test dword ptr [rsp + 0x4F0], 0x40000
+    jz 4f
+    stac
+4:
     add rsp, 0x4F8
     ret
     .seh_endproc

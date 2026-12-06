@@ -729,3 +729,49 @@ pub const DMA_NEEDS_UNCACHED_COMMON: bool = false;
 /// Architecture cache maintenance for DMA transfers (no-op on cache-coherent x86-64).
 #[inline]
 pub fn dma_cache_sync_va(_start: *const u8, _len: usize, _write_to_device: bool) {}
+
+/// Arm hardware SMAP (`clac`) on entry to an NK kernel export from a driver
+/// and return the caller's saved `AC` and entry-IRQL state.
+#[inline(always)]
+pub fn smap_enter() -> super::SmapSaved {
+    let entered_at_dispatch = irql() >= 2;
+    if !xstate::has_smap() {
+        return super::SmapSaved::new(false, entered_at_dispatch);
+    }
+    let rflags: u64;
+    // SAFETY: `CR4.SMAP` is active; reading `RFLAGS` and clearing `AC` (`clac`)
+    // arms supervisor user-page access prevention for NK code.
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {}",
+            "clac",
+            out(reg) rflags,
+            options(nomem),
+        );
+    }
+    super::SmapSaved::new((rflags & (1 << 18)) != 0, entered_at_dispatch)
+}
+
+/// Restore hardware SMAP (`RFLAGS.AC`) on exit from an armed NK kernel export
+/// back to its caller.
+///
+/// At `DISPATCH_LEVEL` and above, SMAP remains armed (`AC = 0`). Below
+/// `DISPATCH_LEVEL`, `AC = 1` is restored when the caller entered with user
+/// access open or lowered IRQL from `>= DISPATCH_LEVEL` back below it.
+#[inline(always)]
+pub fn smap_exit(saved: super::SmapSaved) {
+    if !xstate::has_smap() {
+        return;
+    }
+    if irql() >= 2 {
+        return;
+    }
+    if saved.was_open() || saved.entered_at_dispatch() {
+        // SAFETY: `CR4.SMAP` is active and we are returning to a driver caller
+        // below `DISPATCH_LEVEL`.
+        unsafe {
+            core::arch::asm!("stac", options(nomem, nostack));
+        }
+    }
+}
