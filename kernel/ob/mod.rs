@@ -2024,7 +2024,10 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
         }
         // SAFETY: `info` is valid for named objects.
         let (dir, comp) = unsafe {
-            let dir = (&raw const (*info).Directory).read().cast::<u8>();
+            let dir = (*info)
+                .Directory
+                .load(core::sync::atomic::Ordering::Acquire)
+                .cast::<u8>();
             let comp = crate::rtl::copy_unicode(&raw const (*info).Name);
             (dir, comp)
         };
@@ -2449,7 +2452,12 @@ mod embedded_tests {
         // header begins.
         unsafe {
             let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
-            if (*header).InfoMask & OB_INFOMASK_NAME == 0 {
+            if (*header)
+                .InfoMask
+                .load(core::sync::atomic::Ordering::Relaxed)
+                & OB_INFOMASK_NAME
+                == 0
+            {
                 return None;
             }
             let info = header.cast::<OBJECT_HEADER_NAME_INFO>().sub(1);
@@ -2461,7 +2469,14 @@ mod embedded_tests {
                     core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2);
                 alloc::string::String::from_utf16_lossy(characters)
             };
-            Some(((*info).Directory.cast(), text, (*info).ReferenceCount))
+            Some((
+                (*info)
+                    .Directory
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .cast(),
+                text,
+                (*info).ReferenceCount,
+            ))
         }
     }
 
