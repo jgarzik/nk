@@ -50,8 +50,7 @@ pub struct Queue {
     running_since: AtomicU64,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
-    // ATOMIC(debt(BootOnce)): per-CPU DPC stack base set once before CPU bring-up
-    stack: AtomicU64,
+    stack: nk_ke::BootOnce<u64>,
 }
 
 impl Queue {
@@ -59,13 +58,13 @@ impl Queue {
         Self {
             list: SpinLock::new(Rank::DpcQueue, Fifo::new()),
             running_since: AtomicU64::new(0),
-            stack: AtomicU64::new(0),
+            stack: nk_ke::BootOnce::new(),
         }
     }
 
     /// The stack this processor's DPC routines run on.
     pub fn stack(&self) -> Stack {
-        let base = self.stack.load(Ordering::Acquire);
+        let base = self.stack.try_get().copied().unwrap_or(0);
         Stack {
             base,
             top: base + nk_bootinfo::KERNEL_STACK_SIZE,
@@ -80,7 +79,7 @@ pub fn prepare_cpu(number: usize) -> Result<(), &'static str> {
         .ok_or("a processor without state cannot have a DPC stack")?
         .dpcs();
     let stack = stack::alloc().ok_or("no memory for a processor's DPC stack")?;
-    queue.stack.store(stack.base, Ordering::Release);
+    queue.stack.init(stack.base);
     Ok(())
 }
 

@@ -20,17 +20,17 @@ use super::{device, driver, irp, share};
 use crate::ex::pushlock::PushLock;
 use crate::ob::object;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use nk_ke::{BootOnce, BootOncePtr};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
 /// RAW's driver object.
-// ATOMIC(debt(BootOnce)): RAW filesystem driver object set once at init
-static DRIVER: AtomicPtr<DRIVER_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+static DRIVER: BootOncePtr<DRIVER_OBJECT> = BootOncePtr::new();
 /// RAW's control devices: disk, CD-ROM, tape.
-// ATOMIC(debt(BootOnce)): RAW control device objects set once at init
-static CONTROL: [AtomicPtr<DEVICE_OBJECT>; 3] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; 3];
+static CONTROL: [BootOncePtr<DEVICE_OBJECT>; 3] = [const { BootOncePtr::new() }; 3];
+/// One-shot shutdown latch so RAW's control devices are unregistered and
+/// deleted at most once.
+static SHUTDOWN: BootOnce<()> = BootOnce::new();
 
 /// What a RAW volume device keeps: the block it is mounted for, the device
 /// its requests go to, share-access counts, open count, and volume lock state.
@@ -88,7 +88,7 @@ pub fn init() -> Result<(), &'static str> {
         }
     })
     .map_err(|_| "RAW's driver object could not be made")?;
-    DRIVER.store(made, Ordering::Release);
+    DRIVER.init(made);
     for (slot, (name, device_type)) in CONTROL.iter().zip([
         ("\\Device\\RawDisk", FILE_DEVICE_DISK_FILE_SYSTEM),
         ("\\Device\\RawCdRom", FILE_DEVICE_CD_ROM_FILE_SYSTEM),
@@ -114,7 +114,7 @@ pub fn init() -> Result<(), &'static str> {
             )) {
                 return Err("a RAW control device could not be made");
             }
-            slot.store(control, Ordering::Release);
+            slot.init(control);
             super::fs::IoRegisterFileSystem(control);
         }
     }
@@ -127,7 +127,7 @@ pub fn init() -> Result<(), &'static str> {
 /// `volume` is a live device.
 pub unsafe fn owns(volume: *mut DEVICE_OBJECT) -> bool {
     // SAFETY: per the contract.
-    unsafe { (*volume).DriverObject == DRIVER.load(Ordering::Acquire) }
+    unsafe { (*volume).DriverObject == DRIVER.get_or_null() }
 }
 
 /// `IRP_MJ_FILE_SYSTEM_CONTROL`. To a control device: `IRP_MN_MOUNT_VOLUME`,
@@ -144,7 +144,7 @@ unsafe extern "C" fn file_system_control(
     // SAFETY: the request's location is valid per the dispatch contract.
     unsafe {
         let location = (*request).CurrentStackLocation;
-        let control = CONTROL.iter().any(|c| c.load(Ordering::Acquire) == device);
+        let control = CONTROL.iter().any(|c| c.get_or_null() == device);
         if control {
             if (*location).MinorFunction != IRP_MN_MOUNT_VOLUME {
                 return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -239,7 +239,7 @@ pub unsafe fn mount(
         };
         let mut volume = core::ptr::null_mut();
         let status = device::IoCreateDevice(
-            DRIVER.load(Ordering::Acquire),
+            DRIVER.get_or_null(),
             size_of::<Vcb>() as u32,
             core::ptr::null(),
             device_type,
@@ -607,13 +607,15 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
 /// # Safety
 /// `_device` is RAW's and `request` a request sent to it.
 unsafe extern "C" fn shutdown(_device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: RAW's own control devices, made at boot.
+    // SAFETY: RAW's own control devices, made at boot; `SHUTDOWN` ensures they
+    // are unregistered and deleted at most once.
     unsafe {
-        for control in &CONTROL {
-            let control = control.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            if !control.is_null() {
-                super::fs::IoUnregisterFileSystem(control);
-                device::IoDeleteDevice(control);
+        if SHUTDOWN.try_init(()).is_ok() {
+            for control in &CONTROL {
+                if let Some(control) = control.try_get() {
+                    super::fs::IoUnregisterFileSystem(control);
+                    device::IoDeleteDevice(control);
+                }
             }
         }
         complete(request, STATUS_SUCCESS, 0)

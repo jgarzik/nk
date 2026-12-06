@@ -30,9 +30,10 @@ use crate::mm::pool;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use nk_cc::drain::{Attempt, DrainSummary, Outcome};
 use nk_cc::pages::{self, Scan};
+use nk_ke::BootOnce;
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::ke::{KDPC, KEVENT, KTIMER, LIST_ENTRY};
@@ -49,13 +50,16 @@ const MAX_WORKERS: usize = 8;
 const TAG_WORK: u32 = u32::from_le_bytes(*b"CcWk");
 
 /// The dirty-page threshold and target (`nk_cc::pages::thresholds`).
-// ATOMIC(debt(BootOnce)): dirty-page writeback threshold computed once at cc::init
-static THRESHOLD: AtomicU64 = AtomicU64::new(0);
-// ATOMIC(debt(BootOnce)): dirty-page writeback target computed once at cc::init
-static TARGET: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy)]
+struct DirtyLimits {
+    threshold: u64,
+    target: u64,
+}
+
+static LIMITS: BootOnce<DirtyLimits> = BootOnce::new();
 
 pub fn threshold() -> u64 {
-    THRESHOLD.load(Ordering::Relaxed)
+    LIMITS.try_get().map_or(0, |l| l.threshold)
 }
 
 /// What a worker does with an item.
@@ -235,8 +239,7 @@ static STATICS: Statics = Statics {
 /// its own are created.
 pub fn init() -> Result<(), &'static str> {
     let (threshold, target) = pages::thresholds(crate::mm::physical_memory().0);
-    THRESHOLD.store(threshold, Ordering::Relaxed);
-    TARGET.store(target, Ordering::Relaxed);
+    LIMITS.init(DirtyLimits { threshold, target });
     let limit = (2 + crate::ke::smp::online_count() / 4).min(MAX_WORKERS);
     DIRTY.lock().queue.limit = limit;
     // SAFETY: static storage nothing uses yet.
@@ -543,7 +546,7 @@ fn lazy_write_scan() {
         dirty: total,
         pending: super::throttle::pending_pages(),
         threshold: threshold(),
-        target: TARGET.load(Ordering::Relaxed),
+        target: LIMITS.try_get().map_or(0, |l| l.target),
         low_memory: available < pages::LOW_AVAILABLE_PAGES,
         everything,
     });

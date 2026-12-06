@@ -11,7 +11,7 @@ use crate::svc::capture::Requestor;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use nk_ke::BootOnce;
 use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_PORT_CLOSED, LPC_REQUEST, PORT_MESSAGE};
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::status::*;
@@ -36,8 +36,7 @@ const fn zero_port_message() -> PORT_MESSAGE {
 }
 
 /// Kernel handle to the permanent `\PowerPort` ALPC connection port.
-// ATOMIC(debt(BootOnce)): permanent PowerPort ALPC handle set once at init
-static POWER_PORT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static POWER_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
 
 /// Create permanent `\PowerPort` and spawn its kernel ALPC listener thread.
 pub fn init() -> Result<(), &'static str> {
@@ -53,7 +52,7 @@ pub fn init() -> Result<(), &'static str> {
     ) else {
         return Err("cannot create \\PowerPort");
     };
-    POWER_PORT_HANDLE.store(port_h.as_usize(), Ordering::Release);
+    POWER_PORT_HANDLE.init(port_h.as_usize());
 
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
@@ -84,7 +83,7 @@ pub fn init() -> Result<(), &'static str> {
 /// # Safety
 /// Must be spawned by [`init`] after `POWER_PORT_HANDLE` is initialized.
 unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
-    let port_h = nk_ntabi::ob::Handle::from_usize(POWER_PORT_HANDLE.load(Ordering::Acquire));
+    let port_h = nk_ntabi::ob::Handle::from_usize(*POWER_PORT_HANDLE.get());
     // SAFETY: dedicated kernel-mode system thread servicing `\PowerPort`.
     let rq = unsafe { Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;

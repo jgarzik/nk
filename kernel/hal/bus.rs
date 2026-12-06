@@ -14,7 +14,7 @@ use crate::arch;
 use crate::io::{device, driver, irp};
 use crate::mm::pool;
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use nk_ke::BootOncePtr;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
@@ -54,15 +54,13 @@ struct Extension {
 }
 
 /// The physical device the HAL reported, and its child.
-// ATOMIC(debt(BootOnce)): HAL-reported PDO published once at boot
-static REPORTED: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
-// ATOMIC(debt(BootOnce)): HAL bus child device published once at boot
-static CHILD: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+static REPORTED: BootOncePtr<DEVICE_OBJECT> = BootOncePtr::new();
+static CHILD: BootOncePtr<DEVICE_OBJECT> = BootOncePtr::new();
 
 /// Whether `pdo` is the device the HAL reported: its child's interrupt
 /// resources are vectors as they stand, not lines to translate.
 pub fn is_hal_device(pdo: usize) -> bool {
-    pdo != 0 && pdo == REPORTED.load(Ordering::Acquire) as usize
+    pdo != 0 && pdo == REPORTED.get_or_null() as usize
 }
 
 /// The requirements of the ACPI driver's device: one exclusive
@@ -207,7 +205,7 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             },
             IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
                 TARGET_DEVICE_RELATION => {
-                    let own = CHILD.load(Ordering::Acquire) as usize;
+                    let own = CHILD.get_or_null() as usize;
                     complete_with(request, relations_of(&[own]))
                 }
                 _ => complete_unchanged(request),
@@ -239,7 +237,7 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
         let parameters = (*location).Parameters;
         match ((*location).MinorFunction, parameters[0] as u32) {
             (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
-                let child = CHILD.load(Ordering::Acquire) as usize;
+                let child = CHILD.get_or_null() as usize;
                 match relations_of(&[child]) {
                     0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
                     list => {
@@ -369,7 +367,7 @@ pub fn init() -> Result<(), &'static str> {
         device::clear_device_flags(function, DO_DEVICE_INITIALIZING);
         device::clear_device_flags(child, DO_DEVICE_INITIALIZING);
     }
-    REPORTED.store(reported, Ordering::Release);
-    CHILD.store(child, Ordering::Release);
+    REPORTED.init(reported);
+    CHILD.init(child);
     Ok(())
 }

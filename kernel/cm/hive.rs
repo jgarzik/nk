@@ -17,7 +17,7 @@ use crate::svc::capture::{CapturedObjectAttributes, Requestor, Unsupported, User
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_cm::log::{self, LogError};
 use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
 use nk_cm::save::{self, SaveError};
@@ -79,8 +79,7 @@ static MOUNTS: PushLock<Vec<MountedHive>> =
 static HIVE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
-// ATOMIC(debt(BootOnce)): one-shot flag set when registry hives finish initializing
-static REGISTRY_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static REGISTRY_INITIALIZED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 /// Record that a mutation occurred under `HIVE.lock()` before releasing `HIVE`
 /// so concurrent `NtFlushKey` / `NtUnloadKey2` calls never skip flushing a
@@ -664,18 +663,16 @@ fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
-// ATOMIC(debt(BootOnce)): one-shot flag set when DRIVERS hive finishes loading
-static DRIVERS_HIVE_LOADED: AtomicBool = AtomicBool::new(false);
+static DRIVERS_HIVE_LOADED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 /// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
 /// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
 /// USB xHCI, e1000) before user mode starts.
 pub fn load_drivers_hive() {
-    if DRIVERS_HIVE_LOADED.swap(true, Ordering::AcqRel) {
+    if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
         return;
     }
-    if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
-        DRIVERS_HIVE_LOADED.store(false, Ordering::Release);
+    if DRIVERS_HIVE_LOADED.try_init(()).is_err() {
         return;
     }
     // SAFETY: boot-time kernel load of `\SystemRoot\System32\Config\DRIVERS`.
@@ -699,7 +696,7 @@ pub(crate) fn initialize_registry(
     _rq: &Requestor<'_>,
     _boot_condition: u16,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    if REGISTRY_INITIALIZED.swap(true, Ordering::AcqRel) {
+    if REGISTRY_INITIALIZED.try_init(()).is_err() {
         return Ok(STATUS_SUCCESS);
     }
 

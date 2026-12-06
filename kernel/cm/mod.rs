@@ -462,24 +462,26 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
     })
 }
 
-/// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
-/// `SYSTEM` stays in memory rather than flushing back to disk.
-// ATOMIC(debt(BootOnce)): WinPE MiniNT mode flag set once at boot
-static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Boot-time registry mode flags set once in [`init`].
+#[derive(Clone, Copy)]
+struct BootPolicy {
+    /// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
+    /// `SYSTEM` stays in memory rather than flushing back to disk.
+    winpe: bool,
+    /// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
+    /// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
+    /// matching Windows 10's default (`1`) on real Windows/WinPE hives.
+    ob_case_insensitive: bool,
+}
 
-/// Windows' `ObCaseInsensitive` policy (`Control\Session Manager\kernel\ObCaseInsensitive`):
-/// forces case-insensitive file opens (clearing `SL_CASE_SENSITIVE`) when enabled,
-/// matching Windows 10's default (`1`) on real Windows/WinPE hives.
-// ATOMIC(debt(BootOnce)): ObCaseInsensitive policy loaded once from registry at boot
-static OB_CASE_INSENSITIVE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static BOOT_POLICY: nk_ke::BootOnce<BootPolicy> = nk_ke::BootOnce::new();
 
 pub fn is_winpe() -> bool {
-    WINPE_MODE.load(core::sync::atomic::Ordering::Acquire)
+    BOOT_POLICY.try_get().is_some_and(|p| p.winpe)
 }
 
 pub fn ob_case_insensitive() -> bool {
-    OB_CASE_INSENSITIVE.load(core::sync::atomic::Ordering::Acquire)
+    BOOT_POLICY.try_get().is_some_and(|p| p.ob_case_insensitive)
 }
 
 /// Make the registry, from the SYSTEM hive and the registry overlay
@@ -489,7 +491,6 @@ pub fn ob_case_insensitive() -> bool {
 pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let winpe = info.is_winpe();
-    WINPE_MODE.store(winpe, core::sync::atomic::Ordering::Release);
     let file = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE);
     let laid = match crate::ldr::boot_file(nk_bootinfo::OVERLAY_MODULE) {
         Some(text) => overlay(text)?,
@@ -512,7 +513,10 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
             Ok((_, REG_DWORD, &[a, b, c, d])) => u32::from_le_bytes([a, b, c, d]) != 0,
             _ => info.is_flat(),
         };
-        OB_CASE_INSENSITIVE.store(ob_ci, core::sync::atomic::Ordering::Release);
+        BOOT_POLICY.init(BootPolicy {
+            winpe,
+            ob_case_insensitive: ob_ci,
+        });
         // The key object made below counts as an open of the root.
         hive.opened(root);
         root

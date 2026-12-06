@@ -116,17 +116,15 @@ mod test {
 mod tm;
 mod whea;
 
-use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::BootInfo;
 pub(crate) use nk_pod::impl_pod_struct;
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
-// ATOMIC(debt(BootOnce)): OS-boot mode flag set once at kernel entry
-static OS_BOOT: AtomicBool = AtomicBool::new(false);
+static OS_BOOT: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 pub fn os_boot_active() -> bool {
-    OS_BOOT.load(Ordering::Acquire)
+    OS_BOOT.is_initialized()
 }
 
 /// Kernel entry point, named in `build.rs`.
@@ -330,7 +328,7 @@ fn system_thread(info: usize) {
 /// through `ensure_system_root`), and stay up until `NtShutdownSystem` or the
 /// initial session manager exits.
 fn run_os_boot(info: &BootInfo) -> ! {
-    OS_BOOT.store(true, Ordering::Release);
+    let _ = OS_BOOT.try_init(());
     let init_path = info
         .cmdline()
         .split_ascii_whitespace()

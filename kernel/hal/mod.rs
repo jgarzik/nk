@@ -19,12 +19,11 @@ pub mod x86bios;
 
 use crate::arch;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
+use nk_ke::BootOnce;
 
 /// Physical address of the UEFI runtime services table, or 0.
-// ATOMIC(debt(BootOnce)): UEFI runtime services physical address set once at boot
-static EFI_RUNTIME: AtomicU64 = AtomicU64::new(0);
+static EFI_RUNTIME: BootOnce<u64> = BootOnce::new();
 
 const RESET_COLD: u32 = 0;
 const RESET_SHUTDOWN: u32 = 2;
@@ -96,7 +95,7 @@ pub(crate) struct RuntimeTable {
 /// Read the available typed function-pointer slots from the UEFI runtime
 /// services table, checking `header_size` and `revision` for each slot.
 pub(crate) fn runtime_services() -> RuntimeTable {
-    let table = EFI_RUNTIME.load(Ordering::Relaxed);
+    let table = EFI_RUNTIME.try_get().copied().unwrap_or(0);
     if table == 0 {
         return RuntimeTable::default();
     }
@@ -133,7 +132,7 @@ pub(crate) fn runtime_services() -> RuntimeTable {
 }
 
 pub fn init(info: &BootInfo) {
-    EFI_RUNTIME.store(info.efi_runtime, Ordering::Relaxed);
+    EFI_RUNTIME.init(info.efi_runtime);
     acpi::init();
     interrupt::init();
     pci::provide();

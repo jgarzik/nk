@@ -1167,20 +1167,20 @@ pub unsafe extern "C" fn SeTokenFromAccessInformation(
 
 /// The anonymous logon's token (`Token::anonymous`): made once at
 /// boot, as on Windows, and kept for ever.
-// ATOMIC(debt(BootOnce)): permanent anonymous logon token pointer set once at boot
-static ANONYMOUS: core::sync::atomic::AtomicPtr<TokenBody> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ANONYMOUS: nk_ke::BootOnce<object::ObRef<TokenBody>> = nk_ke::BootOnce::new();
 
 /// Make the anonymous logon's token. Called once, before any driver.
 pub fn init() -> Result<(), &'static str> {
     let token = create(Token::anonymous()).ok_or("no memory for the anonymous token")?;
-    ANONYMOUS.store(token.into_typed_raw(), Ordering::Release);
+    ANONYMOUS.init(token);
     Ok(())
 }
 
 /// The anonymous logon's token: an object that is never freed.
 pub fn anonymous() -> *mut TokenBody {
-    ANONYMOUS.load(Ordering::Acquire)
+    ANONYMOUS
+        .try_get()
+        .map_or(core::ptr::null_mut(), |r| r.as_ptr())
 }
 
 /// The two tokens of a subject context: the client's (null when the

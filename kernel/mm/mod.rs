@@ -29,17 +29,32 @@ pub mod writer;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion, regions};
+use nk_ke::BootOnce;
 use nk_mm::frames::{Layout, LayoutError, Within};
 
 pub const PAGE_SIZE: usize = 4096;
-// ATOMIC(debt(BootOnce)): direct-map base offset set once at mm::init
-static HHDM: AtomicU64 = AtomicU64::new(0);
-/// Where RAM ends, once `init` has run.
-// ATOMIC(debt(BootOnce)): physical RAM upper bound set once at mm::init
-static RAM_TOP: AtomicU64 = AtomicU64::new(0);
-/// Usable conventional RAM frames tracked by the commit-limit calculation.
-// ATOMIC(debt(BootOnce)): total conventional RAM frames set once at mm::init
-static TOTAL_USABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Direct-map base offset and firmware memory map descriptor published once at
+/// `mm::init`.
+#[derive(Clone, Copy)]
+struct BootMap {
+    hhdm: u64,
+    mmap_phys: u64,
+    mmap_len: u64,
+    mmap_desc_size: u64,
+}
+
+static BOOT_MAP: BootOnce<BootMap> = BootOnce::new();
+
+/// Physical RAM upper bound and usable conventional RAM frame count computed
+/// once at `mm::init`.
+#[derive(Clone, Copy)]
+struct RamLimits {
+    ram_top: u64,
+    total_usable_frames: u64,
+}
+
+static RAM_LIMITS: BootOnce<RamLimits> = BootOnce::new();
 /// System-wide virtual commit charge in 4 KiB pages (private user allocations
 /// and committed pagefile sections).
 // ATOMIC(protocol(Lock-Free Publication and Claims)): system-wide commit charge updated atomically via CAS against limit
@@ -47,14 +62,12 @@ static GLOBAL_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Usable physical RAM frames recorded at boot.
 pub fn total_usable_frames() -> u64 {
-    TOTAL_USABLE_FRAMES.load(Ordering::Relaxed)
+    RAM_LIMITS.try_get().map_or(0, |r| r.total_usable_frames)
 }
 
 /// System-wide commit limit in 4 KiB pages (`usable RAM + active pagefiles`).
 pub fn commit_limit() -> u64 {
-    TOTAL_USABLE_FRAMES
-        .load(Ordering::Relaxed)
-        .saturating_add(pagefile::total_pages())
+    total_usable_frames().saturating_add(pagefile::total_pages())
 }
 
 /// Current system-wide committed page count.
@@ -112,12 +125,12 @@ pub fn uncharge_commit(pages: u64) {
 
 /// The direct-map address of physical address `pa`.
 pub fn phys_to_virt(pa: u64) -> *mut u8 {
-    (HHDM.load(Ordering::Relaxed) + pa) as *mut u8
+    (BOOT_MAP.get().hhdm + pa) as *mut u8
 }
 
 /// The physical address behind a direct-map pointer.
 pub fn direct_to_phys(ptr: *const u8) -> u64 {
-    ptr as u64 - HHDM.load(Ordering::Relaxed)
+    ptr as u64 - BOOT_MAP.get().hhdm
 }
 
 /// Lock-free range check: whether `[addr, addr + len)` lies entirely within
@@ -125,34 +138,34 @@ pub fn direct_to_phys(ptr: *const u8) -> u64 {
 /// kernel stacks, driver images, user space, and guard pages).
 #[inline]
 pub fn is_direct_ram(addr: usize, len: usize) -> bool {
-    let hhdm = HHDM.load(Ordering::Relaxed);
-    let ram_top = RAM_TOP.load(Ordering::Relaxed);
-    if hhdm == 0 || ram_top == 0 {
+    let Some(map) = BOOT_MAP.try_get() else {
+        return false;
+    };
+    let Some(ram) = RAM_LIMITS.try_get() else {
+        return false;
+    };
+    if map.hhdm == 0 || ram.ram_top == 0 {
         return false;
     }
     let a = addr as u64;
     let Some(end) = a.checked_add(len as u64) else {
         return false;
     };
-    let Some(limit) = hhdm.checked_add(ram_top) else {
+    let Some(limit) = map.hhdm.checked_add(ram.ram_top) else {
         return false;
     };
-    a >= hhdm && end <= limit
+    a >= map.hhdm && end <= limit
 }
-
-/// Where the loader left firmware's memory map: physical address, bytes,
-/// and bytes per descriptor.
-// ATOMIC(debt(BootOnce)): firmware memory map descriptor set once at mm::init
-static MEMORY_MAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The regions of firmware's memory map, once `init` has run.
 fn memory_map() -> impl Iterator<Item = MemRegion> {
-    let [phys, len, desc_size] = [0, 1, 2].map(|i| MEMORY_MAP[i].load(Ordering::Relaxed));
+    let bm = *BOOT_MAP.get();
     // SAFETY: the loader left `len` bytes of memory map at `phys` in
     // loader-reserved memory, reachable through the direct map and never
     // written again.
-    let map = unsafe { core::slice::from_raw_parts(phys_to_virt(phys), len as usize) };
-    regions(map, desc_size as usize)
+    let map =
+        unsafe { core::slice::from_raw_parts(phys_to_virt(bm.mmap_phys), bm.mmap_len as usize) };
+    regions(map, bm.mmap_desc_size as usize)
 }
 
 /// The memory firmware's runtime services use, code and data: what the
@@ -168,18 +181,17 @@ pub fn firmware_regions() -> impl Iterator<Item = (MemRegion, FirmwareUse)> {
 /// Set up the frame allocator and the page-frame-number database from
 /// the firmware memory map.
 pub fn init(info: &BootInfo) -> Result<(), &'static str> {
-    HHDM.store(info.hhdm_base, Ordering::Relaxed);
-    for (slot, value) in MEMORY_MAP
-        .iter()
-        .zip([info.mmap_phys, info.mmap_len, info.mmap_desc_size])
-    {
-        slot.store(value, Ordering::Relaxed);
-    }
+    BOOT_MAP.init(BootMap {
+        hhdm: info.hhdm_base,
+        mmap_phys: info.mmap_phys,
+        mmap_len: info.mmap_len,
+        mmap_desc_size: info.mmap_desc_size,
+    });
     let ram_top = memory_map()
         .filter(|r| r.is_ram() || r.is_firmware_mem())
         .map(|r| r.end())
-        .max();
-    RAM_TOP.store(ram_top.unwrap_or(0), Ordering::Relaxed);
+        .max()
+        .unwrap_or(0);
     let usable = || {
         memory_map()
             .filter(|r| r.kind == EFI_CONVENTIONAL)
@@ -196,7 +208,10 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         core::slice::from_raw_parts_mut(phys_to_virt(layout.home).cast::<u64>(), layout.words)
     };
     let bitmap = layout.build(bits, usable());
-    TOTAL_USABLE_FRAMES.store(bitmap.free_frames(), Ordering::Relaxed);
+    RAM_LIMITS.init(RamLimits {
+        ram_top,
+        total_usable_frames: bitmap.free_frames(),
+    });
     pfn::init(bitmap, layout.nframes)
 }
 
@@ -244,7 +259,7 @@ pub fn is_ram(pa: u64, bytes: u64) -> bool {
 /// How much physical memory, from address zero, the direct map holds
 /// for certain: up to where RAM ends.
 pub fn direct_map_bytes() -> u64 {
-    RAM_TOP.load(Ordering::Relaxed)
+    RAM_LIMITS.try_get().map_or(0, |r| r.ram_top)
 }
 
 /// Return frames from `alloc_frames`. A double free is a kernel bug.

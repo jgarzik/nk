@@ -12,7 +12,7 @@
 use super::dispatch::{HalAcpiDispatchTable, HalDispatchTable, acpi_slot, public_slot};
 use super::platform;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use nk_ke::BootOncePtr;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// `HalDispatchTable.HalInitPowerManagement`: take the ACPI driver's
@@ -69,8 +69,7 @@ pub unsafe extern "C" fn HalAcpiGetTable(
 
 /// What `HalAcpiGetAllTables` returns: a count, padded to a pointer,
 /// and then that many pointers to tables. Made once, and kept.
-// ATOMIC(debt(BootOnce)): cached HalAcpiGetAllTables blob published once
-static ALL_TABLES: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ALL_TABLES: BootOncePtr<c_void> = BootOncePtr::new();
 
 /// Pool tag of the list of tables.
 const TAG: u32 = u32::from_le_bytes(*b"NkAt");
@@ -82,8 +81,7 @@ const TAG: u32 = u32::from_le_bytes(*b"NkAt");
 /// without memory for it. As with [`HalAcpiGetTable`], the tables are
 /// the firmware's own.
 pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
-    let made = ALL_TABLES.load(Ordering::Acquire);
-    if !made.is_null() {
+    if let Some(made) = ALL_TABLES.try_get() {
         return made;
     }
     let count = platform::acpi_tables().count();
@@ -98,13 +96,8 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
             list.add(1 + n).write(table.as_ptr() as u64);
         }
     }
-    match ALL_TABLES.compare_exchange(
-        core::ptr::null_mut(),
-        list.cast(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => list.cast(),
+    match ALL_TABLES.try_init(list.cast()) {
+        Ok(made) => made,
         Err(first) => {
             // Another caller made it meanwhile: theirs is the list.
             // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -118,10 +111,9 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
 /// The pool block [`HalAcpiGetAllTables`] keeps, for the accounting of
 /// what tests leave behind: (blocks, bytes).
 pub fn storage() -> (usize, usize) {
-    let list = ALL_TABLES.load(Ordering::Acquire);
-    if list.is_null() {
+    let Some(list) = ALL_TABLES.try_get() else {
         return (0, 0);
-    }
+    };
     // SAFETY: the block starts with its count.
     let count = unsafe { list.cast::<u32>().read() } as usize;
     (1, 8 + count * 8)

@@ -15,7 +15,6 @@ use alloc::collections::VecDeque;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
 use nk_ntabi::ke::KEVENT;
 
 /// `PFSRTL_STACK_OVERFLOW_ROUTINE`.
@@ -66,8 +65,7 @@ impl OverflowQueue {
 
 static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
 static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
-// ATOMIC(debt(BootOnce)): one-shot flag for overflow worker pool startup
-static STARTED: AtomicBool = AtomicBool::new(false);
+static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 fn worker_loop(queue_idx: usize) {
     let queue = if queue_idx == 0 {
@@ -96,7 +94,7 @@ fn worker_loop(queue_idx: usize) {
 
 /// Start the two dedicated stack-overflow worker threads during kernel boot.
 pub fn init() -> Result<(), &'static str> {
-    if STARTED.swap(true, Ordering::AcqRel) {
+    if STARTED.try_init(()).is_err() {
         return Ok(());
     }
     NORMAL_QUEUE.init_event();

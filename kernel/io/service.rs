@@ -36,8 +36,7 @@ pub extern "C" fn IoCreateArcName(_device: *mut nk_ntabi::io::DEVICE_OBJECT) -> 
 
 /// Whether the boot-start and system-start drivers have all been
 /// started: Windows' second phase of initialisation has begun.
-// ATOMIC(debt(BootOnce)): one-shot flag set once boot/system drivers finish starting
-static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 
 /// Bytes of `BOOTDISK_INFORMATION_LITE` before its entries: the number
 /// of entries.
@@ -53,7 +52,7 @@ const BOOT_DISK_HEADER: usize = 4;
 /// `information` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn IoGetBootDiskInformationLite(information: *mut *mut u8) -> NTSTATUS {
-    if STARTED.load(core::sync::atomic::Ordering::Acquire) {
+    if STARTED.is_initialized() {
         return STATUS_TOO_LATE;
     }
     let block = crate::mm::pool::alloc(BOOT_DISK_HEADER, u32::from_le_bytes(*b"IoBd"));
@@ -289,7 +288,7 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
     }
     // NK has started: the third of the points where Windows calls the
     // other reinitialisation routines.
-    STARTED.store(true, core::sync::atomic::Ordering::Release);
+    let _ = STARTED.try_init(());
     driver::reinitialize_drivers();
     // Nothing started from here on may have the loader's entropy: Windows
     // wipes it at this point if no driver asked for it.

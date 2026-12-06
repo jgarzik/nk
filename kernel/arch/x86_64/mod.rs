@@ -244,8 +244,7 @@ pub fn mm_init(_info: &BootInfo) {}
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
 /// slot (`256..512`).
-// ATOMIC(debt(BootOnce)): kernel root PML4 physical address set once at boot
-static SYSTEM_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SYSTEM_CR3: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
@@ -263,7 +262,7 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     use nk_mm::pt::{self, Arch, Prot, TableMem};
 
     let root = pt_root();
-    SYSTEM_CR3.store(root, core::sync::atomic::Ordering::Release);
+    SYSTEM_CR3.init(root);
     let arch_pt = pt_arch();
     let mut tables = Tables;
     for slot in 0..256 {
@@ -309,7 +308,7 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
 
 /// Physical address of the System process's root page table.
 pub fn kernel_address_space() -> u64 {
-    SYSTEM_CR3.load(core::sync::atomic::Ordering::Acquire)
+    *SYSTEM_CR3.get()
 }
 
 /// Physical address of the active address space's root page table (`CR3`).

@@ -82,7 +82,6 @@ pub use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
 pub use trap::{breakpoint, breakpoints, fp_trap_test};
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, Serial};
 
 pub const NAME: &str = "aarch64";
@@ -182,23 +181,20 @@ pub unsafe fn cpu_init() {
 }
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
-// ATOMIC(debt(BootOnce)): MAIR normal-memory index set once at boot
-static MAIR_NORMAL: AtomicU8 = AtomicU8::new(0);
-// ATOMIC(debt(BootOnce)): MAIR write-combining index set once at boot
-static MAIR_WC: AtomicU8 = AtomicU8::new(0);
-// ATOMIC(debt(BootOnce)): MAIR device-memory index set once at boot
-static MAIR_DEVICE: AtomicU8 = AtomicU8::new(0);
+static PT_ARCH: nk_ke::BootOnce<nk_mm::pt::Aarch64> = nk_ke::BootOnce::new();
 
 pub fn mm_init(info: &BootInfo) {
-    MAIR_NORMAL.store(info.mair_normal, Ordering::Relaxed);
-    MAIR_DEVICE.store(info.mair_device, Ordering::Relaxed);
     let mair: u64;
     // SAFETY: reading `MAIR_EL1` has no side effects.
     unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack)) };
-    let wc = nk_mm::pt::Aarch64::from_mair(mair)
+    let mair_wc = nk_mm::pt::Aarch64::from_mair(mair)
         .map(|a| a.mair_wc)
         .unwrap_or(info.mair_device);
-    MAIR_WC.store(wc, Ordering::Relaxed);
+    PT_ARCH.init(nk_mm::pt::Aarch64 {
+        mair_normal: info.mair_normal,
+        mair_wc,
+        mair_device: info.mair_device,
+    });
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
@@ -209,8 +205,7 @@ const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 
 /// Physical address of the root of the low half's tables, once built.
-// ATOMIC(debt(BootOnce)): low-half identity page-table root set once at boot
-static LOW_ROOT: AtomicU64 = AtomicU64::new(0);
+static LOW_ROOT: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
 
 /// Build NK's own low half and leave firmware's: a table holding only
 /// the regions firmware's runtime services use, each at its physical
@@ -227,7 +222,7 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     use nk_mm::pt::{self, Prot, TableMem};
 
     let root = Tables.alloc_table().ok_or("no memory for the low half")?;
-    LOW_ROOT.store(root, Ordering::Release);
+    LOW_ROOT.init(root);
     let arch_pt = pt_arch();
     for (region, used_as) in crate::mm::firmware_regions() {
         let prot = match used_as {
@@ -255,7 +250,7 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
 
 /// Physical address of the System process's low-half (`TTBR0_EL1`) root table.
 pub fn kernel_address_space() -> u64 {
-    LOW_ROOT.load(Ordering::Acquire)
+    *LOW_ROOT.get()
 }
 
 /// Physical address of the active low-half (`TTBR0_EL1`) root page table.
@@ -323,7 +318,7 @@ pub fn adopt_low_half() {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
-            root = in(reg) LOW_ROOT.load(Ordering::Acquire),
+            root = in(reg) *LOW_ROOT.get(),
             tcr = out(reg) _,
             mask = in(reg) TCR_T0_MASK,
             low = in(reg) TCR_T0,
@@ -606,10 +601,11 @@ pub fn invalidate_all_caches() {
 
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::Aarch64 {
+    let a = PT_ARCH.get();
     nk_mm::pt::Aarch64 {
-        mair_normal: MAIR_NORMAL.load(Ordering::Relaxed),
-        mair_wc: MAIR_WC.load(Ordering::Relaxed),
-        mair_device: MAIR_DEVICE.load(Ordering::Relaxed),
+        mair_normal: a.mair_normal,
+        mair_wc: a.mair_wc,
+        mair_device: a.mair_device,
     }
 }
 

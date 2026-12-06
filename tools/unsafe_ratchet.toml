@@ -112,7 +112,7 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1103
-unsafe_stmts = 13840
+unsafe_stmts = 13835
 safe_fn_raw_ptr = 321
 unsafe_impl_send_sync = 88
 missing_invariants = 20
@@ -122,8 +122,8 @@ mode_lowering = 82
 dot_body = 77
 provenance = 292
 ignored_user_params = 56
-atomics = 247
-atomics_debt = 97
+atomics = 194
+atomics_debt = 42
 seq_cst = 71
 
 [selftest]
@@ -160,8 +160,8 @@ mode_lowering = 4
 dot_body = 0
 provenance = 10
 ignored_user_params = 0
-atomics = 25
-atomics_debt = 17
+atomics = 10
+atomics_debt = 0
 seq_cst = 2
 
 [subsystems.cc]
@@ -176,8 +176,8 @@ mode_lowering = 0
 dot_body = 1
 provenance = 0
 ignored_user_params = 0
-atomics = 6
-atomics_debt = 3
+atomics = 4
+atomics_debt = 1
 seq_cst = 0
 
 [subsystems.cm]
@@ -192,8 +192,8 @@ mode_lowering = 4
 dot_body = 5
 provenance = 6
 ignored_user_params = 1
-atomics = 8
-atomics_debt = 6
+atomics = 4
+atomics_debt = 2
 seq_cst = 0
 
 [subsystems.etw]
@@ -224,8 +224,8 @@ mode_lowering = 0
 dot_body = 5
 provenance = 23
 ignored_user_params = 18
-atomics = 15
-atomics_debt = 2
+atomics = 14
+atomics_debt = 1
 seq_cst = 6
 
 [subsystems.export]
@@ -256,13 +256,13 @@ mode_lowering = 0
 dot_body = 0
 provenance = 8
 ignored_user_params = 0
-atomics = 6
-atomics_debt = 1
+atomics = 5
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 32
-unsafe_stmts = 514
+unsafe_stmts = 511
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -272,13 +272,13 @@ mode_lowering = 0
 dot_body = 0
 provenance = 2
 ignored_user_params = 0
-atomics = 11
-atomics_debt = 7
+atomics = 5
+atomics_debt = 1
 seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2935
+unsafe_stmts = 2934
 safe_fn_raw_ptr = 38
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -288,8 +288,8 @@ mode_lowering = 12
 dot_body = 11
 provenance = 39
 ignored_user_params = 11
-atomics = 14
-atomics_debt = 6
+atomics = 11
+atomics_debt = 3
 seq_cst = 20
 
 [subsystems.kd]
@@ -320,13 +320,13 @@ mode_lowering = 10
 dot_body = 2
 provenance = 10
 ignored_user_params = 0
-atomics = 51
-atomics_debt = 14
+atomics = 49
+atomics_debt = 12
 seq_cst = 20
 
 [subsystems.ldr]
 interior_unsafe_fn = 4
-unsafe_stmts = 45
+unsafe_stmts = 44
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -336,8 +336,8 @@ mode_lowering = 0
 dot_body = 1
 provenance = 0
 ignored_user_params = 0
-atomics = 2
-atomics_debt = 2
+atomics = 0
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.mm]
@@ -352,8 +352,8 @@ mode_lowering = 1
 dot_body = 1
 provenance = 16
 ignored_user_params = 3
-atomics = 23
-atomics_debt = 10
+atomics = 16
+atomics_debt = 3
 seq_cst = 0
 
 [subsystems.ob]
@@ -368,8 +368,8 @@ mode_lowering = 24
 dot_body = 40
 provenance = 0
 ignored_user_params = 0
-atomics = 8
-atomics_debt = 4
+atomics = 4
+atomics_debt = 0
 seq_cst = 14
 
 [subsystems.pnp]
@@ -384,8 +384,8 @@ mode_lowering = 0
 dot_body = 0
 provenance = 18
 ignored_user_params = 0
-atomics = 7
-atomics_debt = 3
+atomics = 4
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.po]
@@ -400,8 +400,8 @@ mode_lowering = 0
 dot_body = 0
 provenance = 6
 ignored_user_params = 0
-atomics = 4
-atomics_debt = 1
+atomics = 3
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.ps]
@@ -432,8 +432,8 @@ mode_lowering = 0
 dot_body = 0
 provenance = 0
 ignored_user_params = 0
-atomics = 1
-atomics_debt = 1
+atomics = 0
+atomics_debt = 0
 seq_cst = 0
 
 [subsystems.rtl]
@@ -464,8 +464,8 @@ mode_lowering = 20
 dot_body = 1
 provenance = 3
 ignored_user_params = 7
-atomics = 11
-atomics_debt = 8
+atomics = 10
+atomics_debt = 7
 seq_cst = 0
 
 [subsystems.svc]

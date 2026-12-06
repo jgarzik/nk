@@ -6,10 +6,9 @@
 
 use crate::arch::platform::{self as arch_platform, Controllers};
 use crate::mm;
-use alloc::boxed::Box;
-use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_acpi::{CensusError, PhysMem};
 use nk_bootinfo::{BootInfo, described};
+use nk_ke::BootOnce;
 
 /// One processor group, as on Windows: at most 64 logical processors.
 pub const MAX_CPUS: usize = 64;
@@ -44,19 +43,15 @@ impl Platform {
     }
 }
 
-// ATOMIC(debt(BootOnce)): Platform description pointer set once at boot
-static PLATFORM: AtomicPtr<Platform> = AtomicPtr::new(core::ptr::null_mut());
+static PLATFORM: BootOnce<Platform> = BootOnce::new();
 
 /// The loader's hand-off block, which says where the firmware's tables
 /// are and which memory is firmware's.
-// ATOMIC(debt(BootOnce)): BootInfo handoff pointer set once at boot
-static BOOT: AtomicPtr<BootInfo> = AtomicPtr::new(core::ptr::null_mut());
+static BOOT: BootOnce<&'static BootInfo> = BootOnce::new();
 
 /// The loader's hand-off block, once [`init`] has it.
 pub fn boot_info() -> Option<&'static BootInfo> {
-    // SAFETY: null, or the hand-off block `init` was given, which lives
-    // for ever and is never written.
-    unsafe { BOOT.load(Ordering::Acquire).as_ref() }
+    BOOT.try_get().copied()
 }
 
 /// Raw pointer to `length` bytes of memory the firmware described at physical
@@ -107,9 +102,7 @@ pub fn acpi_table(
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
 ) -> Option<&'static [u8]> {
-    // SAFETY: null, or the hand-off block `init` was given, which lives
-    // for ever and is never written.
-    let info: &'static BootInfo = unsafe { BOOT.load(Ordering::Acquire).as_ref() }?;
+    let info = boot_info()?;
     let memory = DirectMap(info);
     let table = nk_acpi::lookup(&memory, info.rsdp, signature, oem_id, oem_table_id)?;
     // SAFETY: `DirectMap` hands out firmware memory in the direct map,
@@ -166,11 +159,7 @@ pub fn reserved_physical_ranges() -> ReservedPhysicalRanges {
 
 /// The platform description. Panics before [`init`].
 pub fn get() -> &'static Platform {
-    let p = PLATFORM.load(Ordering::Acquire);
-    assert!(!p.is_null(), "platform description used before hal init");
-    // SAFETY: `init` stored a leaked, fully initialised `Platform` that is
-    // never written again.
-    unsafe { &*p }
+    PLATFORM.get()
 }
 
 /// Firmware tables through the direct map. Only addresses inside a region
@@ -197,7 +186,7 @@ impl PhysMem for DirectMap<'_> {
 
 /// Read the MADT and record the processors and interrupt controllers.
 pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
-    BOOT.store(core::ptr::from_ref(info).cast_mut(), Ordering::Release);
+    BOOT.init(info);
     let mem = DirectMap(info);
     let table = nk_acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
     let madt = nk_acpi::madt(table).ok_or("the ACPI MADT is malformed")?;
@@ -220,7 +209,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
             *slot = Some(entry);
         }
     }
-    let platform = Box::leak(Box::new(Platform {
+    let platform = PLATFORM.init(Platform {
         cpus,
         ncpus: n,
         controllers: Controllers::from_madt(&madt),
@@ -228,9 +217,8 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
             nk_acpi::find_table(&mem, info.rsdp, signature)
         }),
         ecam,
-    }));
+    });
     kprintln!("hal: {n} processors; {}", platform.controllers);
-    PLATFORM.store(platform, Ordering::Release);
     super::pm::init();
     Ok(())
 }

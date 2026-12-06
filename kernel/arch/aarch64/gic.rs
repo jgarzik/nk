@@ -15,10 +15,11 @@ use crate::ke::interrupt;
 use crate::ke::irql::HIGH_LEVEL;
 use crate::mm;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use nk_hal::arm::{
     acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
 };
+use nk_ke::BootOnce;
 
 #[cfg(feature = "selftest")]
 /// `(interrupt id, IRQL)` pairs the interrupt self-test uses: software
@@ -66,30 +67,33 @@ const SGI_ICENABLER0: usize = GICR_FRAME + 0x180;
 const SGI_IPRIORITYR: usize = GICR_FRAME + 0x400;
 
 /// Each processor's redistributor, in the direct map.
-// ATOMIC(debt(BootOnce)): GIC redistributor base addresses set once at boot
-static REDISTRIBUTORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static REDISTRIBUTORS: [BootOnce<u64>; MAX_CPUS] = [const { BootOnce::new() }; MAX_CPUS];
 /// The private interrupts NK has enabled; each processor enables them.
-// ATOMIC(debt(BootOnce)): private interrupt enable mask published at boot
+// ATOMIC(protocol(Lock-Free Publication and Claims)): private interrupt enable mask published for AP bring-up and interrupt registration
 static ENABLED: AtomicU32 = AtomicU32::new(0);
 /// IRQL of each interrupt that has been enabled, by interrupt id.
-// ATOMIC(debt(BootOnce)): per-INTID IRQL table populated during interrupt registration
+// ATOMIC(protocol(Lock-Free Publication and Claims)): per-INTID IRQL lookup table published before enabling delivery and read lock-free in ISR
 static LEVELS: [AtomicU8; INTERRUPTS] = [const { AtomicU8::new(0) }; INTERRUPTS];
 /// Interrupt ids from here up are not interrupts.
 const INTERRUPTS: usize = 1020;
+
 /// The distributor, in the direct map, and how many interrupts it has.
-// ATOMIC(debt(BootOnce)): GIC distributor MMIO base set once at boot
-static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
-// ATOMIC(debt(BootOnce)): GIC interrupt line count set once at boot
-static LINES: AtomicU32 = AtomicU32::new(0);
+#[derive(Clone, Copy)]
+struct Distributor {
+    base: u64,
+    lines: u32,
+}
+
+static DISTRIBUTOR: BootOnce<Distributor> = BootOnce::new();
 
 /// The distributor's registers.
 pub(super) fn distributor() -> u64 {
-    DISTRIBUTOR.load(Ordering::Relaxed)
+    DISTRIBUTOR.get().base
 }
 
 /// How many interrupt ids the distributor has, private ones included.
 pub(super) fn lines() -> u32 {
-    LINES.load(Ordering::Relaxed)
+    DISTRIBUTOR.get().lines
 }
 
 pub(super) fn read32(base: u64, offset: usize) -> u32 {
@@ -174,8 +178,10 @@ pub fn init() -> Result<(), &'static str> {
     // Firmware may have left device interrupts enabled; nothing here
     // handles them yet.
     let lines = distributor_lines(read32(distributor, GICD_TYPER)).min(INTERRUPTS as u32);
-    DISTRIBUTOR.store(distributor, Ordering::Relaxed);
-    LINES.store(lines, Ordering::Relaxed);
+    DISTRIBUTOR.init(Distributor {
+        base: distributor,
+        lines,
+    });
     for word in 1..lines.div_ceil(32) {
         write32(distributor, GICD_ICENABLER + 4 * word as usize, u32::MAX);
     }
@@ -243,7 +249,7 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
     for vector in (0..PRIVATE).filter(|v| enabled & 1 << v != 0) {
         enable_on(redistributor, vector);
     }
-    REDISTRIBUTORS[number].store(redistributor, Ordering::Release);
+    REDISTRIBUTORS[number].init(redistributor);
     Ok(())
 }
 
@@ -273,9 +279,8 @@ pub fn interrupt_enable(vector: u32, level: u8) {
     }
     ENABLED.fetch_or(1 << vector, Ordering::AcqRel);
     for redistributor in &REDISTRIBUTORS {
-        match redistributor.load(Ordering::Acquire) {
-            0 => {}
-            base => enable_on(base, vector),
+        if let Some(&base) = redistributor.try_get() {
+            enable_on(base, vector);
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::hal::platform;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use nk_ke::BootOnce;
 
 /// IRQL of the clock interrupt: Windows' CLOCK_LEVEL.
 const CLOCK_LEVEL: u8 = 13;
@@ -15,8 +15,7 @@ const VIRTUAL_TIMER_PPI: u32 = 27;
 pub const CLOCK: (u32, u8) = (VIRTUAL_TIMER_PPI, CLOCK_LEVEL);
 
 /// Counter ticks between clock interrupts.
-// ATOMIC(debt(BootOnce)): boot-calibrated timer period set once in clock::init
-static PERIOD: AtomicU64 = AtomicU64::new(0);
+static PERIOD: BootOnce<u64> = BootOnce::new();
 
 /// The counter's frequency, as the processor reports it.
 pub fn calibrate() -> Result<u64, &'static str> {
@@ -50,14 +49,14 @@ fn arm(due: u64) {
 
 /// Start the clock interrupt, every `period` counter ticks.
 pub fn start(period: u64, _frequency: u64) {
-    PERIOD.store(period, Ordering::Relaxed);
+    PERIOD.init(period);
     arm(super::counter() + period);
 }
 
 /// The clock interrupt was taken: set the next one
 /// (`nk_hal::arm::next_tick`).
 pub fn next() {
-    let period = PERIOD.load(Ordering::Relaxed);
+    let period = *PERIOD.get();
     let now = super::counter();
     let last: u64;
     // SAFETY: reading this processor's timer compare value: when the
