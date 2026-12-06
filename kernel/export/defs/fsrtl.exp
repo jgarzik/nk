@@ -150,7 +150,7 @@ impl unsafe FsRtlOplockKeysEqual(*mut core::ffi::c_void, *mut core::ffi::c_void)
 impl unsafe FsRtlNotifyFilterChangeDirectory(*mut core::ffi::c_void, *mut nk_ntabi::ke::LIST_ENTRY, *mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, u8, u8, u32, *mut nk_ntabi::io::IRP, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void) => fsrtl::notify::FsRtlNotifyFilterChangeDirectory
 impl unsafe FsRtlCancellableWaitForSingleObject(*mut core::ffi::c_void, *const i64, *mut nk_ntabi::io::IRP) -> nk_ntabi::status::NTSTATUS => fsrtl::FsRtlCancellableWaitForSingleObject
 impl unsafe FsRtlCancellableWaitForMultipleObjects(u32, *const *mut core::ffi::c_void, u32, *const i64, *mut nk_ntabi::ke::KWAIT_BLOCK, *mut nk_ntabi::io::IRP) -> nk_ntabi::status::NTSTATUS => fsrtl::FsRtlCancellableWaitForMultipleObjects
-impl unsafe FsRtlIsPagingFile(*mut nk_ntabi::io::FILE_OBJECT) -> u8 => fsrtl::FsRtlIsPagingFile
+impl unsafe FsRtlIsPagingFile(*mut nk_ntabi::io::FILE_OBJECT) -> u32 => fsrtl::FsRtlIsPagingFile
 impl safe FsRtlIsMobileOS() -> u8 => fsrtl::FsRtlIsMobileOS
 impl safe FsRtlIsNonEmptyDirectoryReparsePointAllowed(u32) -> u8 => fsrtl::FsRtlIsNonEmptyDirectoryReparsePointAllowed
 impl safe_key FsRtlSetDriverBacking(*mut nk_ntabi::io::DRIVER_OBJECT, u32) -> nk_ntabi::status::NTSTATUS => fsrtl::FsRtlSetDriverBacking

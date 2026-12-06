@@ -364,9 +364,9 @@ pub unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
 ///
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn FsRtlIsPagingFile(file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u8 {
+pub unsafe extern "C" fn FsRtlIsPagingFile(file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u32 {
     // SAFETY: per caller contract.
-    u8::from(unsafe { crate::mm::pagefile::is_paging_file(file_object) })
+    u32::from(unsafe { crate::mm::pagefile::is_paging_file(file_object) })
 }
 
 /// `FsRtlIsMobileOS`: NK is not Windows Mobile / Phone OS.

@@ -13,7 +13,7 @@ impl unsafe KeDeregisterBugCheckReasonCallback(*mut nk_ntabi::ke::KBUGCHECK_REAS
 impl unsafe KeRegisterBugCheckCallback(*mut nk_ntabi::ke::KBUGCHECK_CALLBACK_RECORD, Option<nk_ntabi::ke::KBUGCHECK_CALLBACK_ROUTINE>, *mut core::ffi::c_void, u32, *mut u8) -> u8 => ke::bugcheck::KeRegisterBugCheckCallback
 impl unsafe KeGenericCallDpc(Option<nk_ntabi::ke::KDEFERRED_ROUTINE>, *mut core::ffi::c_void) => ke::dpc::KeGenericCallDpc
 impl unsafe KeSignalCallDpcDone(*mut core::ffi::c_void) => ke::dpc::KeSignalCallDpcDone
-impl unsafe KeSignalCallDpcSynchronize(*mut core::ffi::c_void) -> u8 => ke::dpc::KeSignalCallDpcSynchronize
+impl unsafe KeSignalCallDpcSynchronize(*mut core::ffi::c_void) -> u32 => ke::dpc::KeSignalCallDpcSynchronize
 impl safe KeAllocateCalloutStack(u8) -> *mut core::ffi::c_void => ke::expand::KeAllocateCalloutStack
 impl unsafe KeAllocateCalloutStackEx(u32, u8, usize, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ke::expand::KeAllocateCalloutStackEx
 impl unsafe KeFreeCalloutStack(*mut core::ffi::c_void) => ke::expand::KeFreeCalloutStack
@@ -48,8 +48,8 @@ impl unsafe KeReleaseSpinLockFromDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) => ke::
 impl unsafe KeReadStateTimer(*mut nk_ntabi::ke::KTIMER) -> u8 => ke::timer::KeReadStateTimer
 impl <=DISPATCH unsafe KeSetEvent(*mut nk_ntabi::ke::KEVENT, i32, u8) -> i32 => ke::wait::KeSetEvent
 impl <=DISPATCH unsafe KePulseEvent(*mut nk_ntabi::ke::KEVENT, i32, u8) -> i32 => ke::wait::KePulseEvent
-impl safe KeIsExecutingDpc() -> u8 => ke::dpc::KeIsExecutingDpc
-impl safe KeShouldYieldProcessor() -> u8 => ke::dpc::KeShouldYieldProcessor
+impl safe KeIsExecutingDpc() -> u32 => ke::dpc::KeIsExecutingDpc
+impl safe KeShouldYieldProcessor() -> u32 => ke::dpc::KeShouldYieldProcessor
 impl unsafe KeTestSpinLock(*mut nk_ntabi::ke::KSPIN_LOCK) -> u8 => ke::kspin::KeTestSpinLock
 impl unsafe KeQuerySystemTimePrecise(*mut i64) => ke::time::KeQuerySystemTimePrecise
 impl unsafe KeRemoveQueueDpc(*mut nk_ntabi::ke::KDPC) -> u8 => ke::dpc::KeRemoveQueueDpc

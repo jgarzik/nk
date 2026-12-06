@@ -652,6 +652,8 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
                     "        let target: {unsafe_kw}extern \"{abi_str}\" fn({params_types}){ret_sig} = crate::{target};"
                 )
                 .unwrap();
+                writeln!(code, "        #[cfg(feature = \"unwind_audit\")]").unwrap();
+                writeln!(code, "        let target = core::hint::black_box(target);").unwrap();
                 if *smap == SmapMode::Armed {
                     if diverges {
                         writeln!(code, "        let _ = crate::arch::smap_enter();").unwrap();

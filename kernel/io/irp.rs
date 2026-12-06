@@ -2307,44 +2307,50 @@ pub unsafe fn clear_cancel_routine(irp: *mut IRP) -> bool {
 /// # Safety
 /// `irp` is a live IRP that will not be freed during the call.
 pub unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
-    let lock = CancelLock::acquire();
-    // SAFETY: per the contract.
+    let call_target = {
+        let lock = CancelLock::acquire();
+        // SAFETY: per the contract.
+        unsafe {
+            // The flag, then the routine; whoever makes a request
+            // cancellable installs the routine, then reads the flag. Both
+            // orders must be seen by both sides: sequentially consistent
+            // operations (`doc/design/io.md`).
+            // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
+            (*irp).Cancel.store(1, Ordering::SeqCst);
+            // Taken out in one step: the driver takes it out the same way
+            // when it means to complete the request itself.
+            let routine = (*irp)
+                .CancelRoutine
+                .swap(core::ptr::null_mut(), Ordering::SeqCst);
+            if routine.is_null() {
+                drop(lock);
+                return 0;
+            }
+            if (*irp).CurrentLocation > (*irp).StackCount + 1 {
+                kd::bugcheck(format_args!(
+                    "0x00000048 CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} was completed with its \
+                     cancel routine still set"
+                ));
+            }
+            (*irp).CancelIrql = lock.into_raw_irql();
+            // The cancel lock and the IRQL it raised are the routine's to
+            // give back; nothing else is held across it. Avoid reading past the
+            // stack location array if `CurrentLocation == StackCount + 1`.
+            let device = if (*irp).CurrentLocation <= (*irp).StackCount {
+                (*(*irp).CurrentStackLocation).DeviceObject
+            } else {
+                core::ptr::null_mut()
+            };
+            (routine.addr(), device.addr())
+        }
+    };
+    // SAFETY: per the contract; `CancelLock` was transferred via `CancelIrql` above.
     unsafe {
-        // The flag, then the routine; whoever makes a request
-        // cancellable installs the routine, then reads the flag. Both
-        // orders must be seen by both sides: sequentially consistent
-        // operations (`doc/design/io.md`).
-        // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
-        (*irp).Cancel.store(1, Ordering::SeqCst);
-        // Taken out in one step: the driver takes it out the same way
-        // when it means to complete the request itself.
-        let routine = (*irp)
-            .CancelRoutine
-            .swap(core::ptr::null_mut(), Ordering::SeqCst);
-        if routine.is_null() {
-            drop(lock);
-            return 0;
-        }
-        if (*irp).CurrentLocation > (*irp).StackCount + 1 {
-            kd::bugcheck(format_args!(
-                "0x00000048 CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} was completed with its \
-                 cancel routine still set"
-            ));
-        }
-        (*irp).CancelIrql = lock.into_raw_irql();
-        // The cancel lock and the IRQL it raised are the routine's to
-        // give back; nothing else is held across it. Avoid reading past the
-        // stack location array if `CurrentLocation == StackCount + 1`.
-        let device = if (*irp).CurrentLocation <= (*irp).StackCount {
-            (*(*irp).CurrentStackLocation).DeviceObject
-        } else {
-            core::ptr::null_mut()
-        };
         seh::call(
-            routine.addr(),
-            [device.addr(), irp.addr(), 0, 0],
+            call_target.0,
+            [call_target.1, irp.addr(), 0, 0],
             &Guard::Nothing,
         );
-        1
     }
+    1
 }

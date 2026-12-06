@@ -169,47 +169,64 @@ pub unsafe extern "C" fn IoStartPacket(
             undo: lower,
             context: core::ptr::without_provenance_mut(usize::from(old)),
         };
-        let cancel_lock = if let Some(cancel) = cancel {
-            let lock = irp::CancelLock::acquire();
-            // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
-            (*request)
-                .CancelRoutine
-                .store(cancel as *mut c_void, Ordering::Relaxed);
-            Some(lock)
-        } else {
-            None
-        };
-        let key = (!key.is_null()).then(|| key.read_unaligned());
-        if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
-            if let Some(lock) = cancel_lock {
-                lock.set_current_irp(device, request);
-                if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+        enum Action {
+            None,
+            Start,
+            Cancel(DRIVER_CANCEL),
+        }
+        let action = {
+            let cancel_lock = if let Some(cancel) = cancel {
+                let lock = irp::CancelLock::acquire();
+                // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
+                (*request)
+                    .CancelRoutine
+                    .store(cancel as *mut c_void, Ordering::Relaxed);
+                Some(lock)
+            } else {
+                None
+            };
+            let key = (!key.is_null()).then(|| key.read_unaligned());
+            if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
+                if let Some(lock) = cancel_lock {
+                    lock.set_current_irp(device, request);
+                    if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+                        (*request)
+                            .CancelRoutine
+                            .store(core::ptr::null_mut(), Ordering::Relaxed);
+                    }
+                    drop(lock);
+                } else {
+                    (*device).CurrentIrp = request;
+                }
+                Action::Start
+            } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
+                // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
+                if (*request).Cancel.load(Ordering::Relaxed) != 0 {
+                    // Cancelled before it was queued: the routine is
+                    // entered as `IoCancelIrp` enters it, the cancel lock
+                    // its to release.
                     (*request)
                         .CancelRoutine
                         .store(core::ptr::null_mut(), Ordering::Relaxed);
+                    (*request).CancelIrql = lock.into_raw_irql();
+                    Action::Cancel(cancel)
+                } else {
+                    drop(lock);
+                    Action::None
                 }
-                drop(lock);
             } else {
-                (*device).CurrentIrp = request;
+                Action::None
             }
-            start(device, request, &guard);
-        } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
-            // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
-            if (*request).Cancel.load(Ordering::Relaxed) != 0 {
-                // Cancelled before it was queued: the routine is
-                // entered as `IoCancelIrp` enters it, the cancel lock
-                // its to release.
-                (*request)
-                    .CancelRoutine
-                    .store(core::ptr::null_mut(), Ordering::Relaxed);
-                (*request).CancelIrql = lock.into_raw_irql();
+        };
+        match action {
+            Action::None => {}
+            Action::Start => start(device, request, &guard),
+            Action::Cancel(cancel) => {
                 seh::call(
                     cancel as *const () as usize,
                     [device.addr(), request.addr(), 0, 0],
                     &guard,
                 );
-            } else {
-                drop(lock);
             }
         }
         irql::lower(old);

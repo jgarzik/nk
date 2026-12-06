@@ -192,17 +192,17 @@ pub fn running() -> bool {
 
 /// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
 /// `TRUE` if the current processor is executing a DPC routine.
-pub extern "C" fn KeIsExecutingDpc() -> u8 {
-    u8::from(running())
+pub extern "C" fn KeIsExecutingDpc() -> u32 {
+    u32::from(running())
 }
 
 /// [`KeShouldYieldProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keshouldyieldprocessor):
 /// hint to a DPC whether it has consumed half its watchdog budget and
 /// should yield control back to the dispatcher.
-pub extern "C" fn KeShouldYieldProcessor() -> u8 {
+pub extern "C" fn KeShouldYieldProcessor() -> u32 {
     let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
-    u8::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
+    u32::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
 }
 
 /// Called from the clock tick: stop the system if the DPC running on
@@ -514,7 +514,7 @@ pub unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
 /// # Safety
 /// `system_argument2` is the `SystemArgument2` passed to a `KeGenericCallDpc`
 /// routine.
-pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u8 {
+pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u32 {
     if system_argument2.is_null() {
         return 1;
     }

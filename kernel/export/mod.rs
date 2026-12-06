@@ -9,9 +9,6 @@
 //! corpus imports them, not to fill out the Windows export list.
 
 use crate::rtl;
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use nk_ke::BootOnce;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -102,92 +99,11 @@ pub(crate) fn check_irql(name: &str, max_irql: u8) {
     }
 }
 
-macro_rules! export {
-    ($state:ident, $path:path) => {
-        Export {
-            module: NT,
-            name: {
-                // The symbol is the last path segment.
-                let full = stringify!($path).as_bytes();
-                let mut start = full.len();
-                while start > 0 && full[start - 1] != b':' {
-                    start -= 1;
-                }
-                match core::str::from_utf8(full.split_at(start).1) {
-                    Ok(name) => name,
-                    Err(_) => panic!("non-UTF-8 export name"),
-                }
-            },
-            addr: $path as *const (),
-            state: State::$state,
-            smap: crate::export::SmapMode::Leaf,
-        }
-    };
-}
-
-/// A variable, not a function: the import is bound to its address.
-macro_rules! export_variable {
-    ($state:ident, $name:literal, $variable:path) => {
-        Export {
-            module: NT,
-            name: $name,
-            addr: $variable.address(),
-            state: State::$state,
-            smap: crate::export::SmapMode::Data,
-        }
-    };
-}
-
-/// A function entered through an assembly stub, exported under the
-/// name drivers import, which is not the stub's.
-macro_rules! export_entry {
-    ($state:ident, $name:literal, $entry:path) => {
-        Export {
-            module: NT,
-            name: $name,
-            addr: $entry as *const (),
-            state: State::$state,
-            smap: crate::export::SmapMode::Leaf,
-        }
-    };
-}
-
-mod list;
-
 include!(concat!(env!("OUT_DIR"), "/export_table.rs"));
 
-/// Every export, generated `.exp` table plus remaining legacy lists.
-fn all() -> impl Iterator<Item = &'static Export> {
-    GENERATED_EXPORTS
-        .iter()
-        .chain(list::ALL.iter().flat_map(|exports| exports.iter()))
-}
-
-/// Sorted index of all kernel exports built once at boot by [`init`] for
-/// O(log N) binary-search resolution.
-static SORTED: BootOnce<Box<[&'static Export]>> = BootOnce::new();
-
-/// Build the sorted export index once at boot and verify there are no
-/// duplicate export names across `kernel/export/list/*.rs`.
-pub fn init() -> Result<(), &'static str> {
-    if SORTED.is_initialized() {
-        return Ok(());
-    }
-    let count = all().count();
-    let mut entries: Vec<&'static Export> = Vec::new();
-    entries
-        .try_reserve_exact(count)
-        .map_err(|_| "no memory for kernel export index")?;
-    entries.extend(all());
-    entries.sort_unstable_by_key(|e| e.name.as_bytes());
-    for pair in entries.windows(2) {
-        if pair[0].name == pair[1].name {
-            kprintln!("export: duplicate kernel export name: {}", pair[0].name);
-            return Err("duplicate kernel export name");
-        }
-    }
-    let _ = SORTED.try_init(entries.into_boxed_slice());
-    Ok(())
+/// Every kernel export (sorted by symbol name at compile time by `nk-export`).
+fn all() -> core::slice::Iter<'static, Export> {
+    GENERATED_EXPORTS.iter()
 }
 
 /// The address a driver's import of `module!name` binds to.
@@ -199,15 +115,10 @@ pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
     if !is_kernel(module) {
         return None;
     }
-    if let Some(sorted) = SORTED.try_get() {
-        return sorted
-            .binary_search_by_key(&name, |e| e.name.as_bytes())
-            .ok()
-            .map(|i| sorted[i].addr as u64);
-    }
-    all()
-        .find(|e| e.name.as_bytes() == name)
-        .map(|e| e.addr as u64)
+    GENERATED_EXPORTS
+        .binary_search_by_key(&name, |e| e.name.as_bytes())
+        .ok()
+        .map(|i| GENERATED_EXPORTS[i].addr as u64)
 }
 
 /// The routines Microsoft's kernel exports by number alone that a
