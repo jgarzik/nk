@@ -613,6 +613,38 @@ impl<T> PushLock<T> {
     }
 }
 
+// SAFETY: holding `&WriteGuard<'_, T>` proves the `PushLock<T>` at `self.lock`
+// is held exclusively for the borrow lifetime.
+unsafe impl<T> nk_ke::LockGuard<T> for WriteGuard<'_, T> {
+    #[inline]
+    fn lock_id(&self) -> usize {
+        core::ptr::from_ref(self.lock).addr()
+    }
+}
+
+impl<T> WriteGuard<'_, T> {
+    /// Borrow a [`nk_ke::LockWitness`] proving this `PushLock<T>` instance is held.
+    #[inline]
+    pub fn witness(&self) -> nk_ke::LockWitness<'_, T> {
+        nk_ke::LockWitness::from_guard(self)
+    }
+
+    /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
+    /// can mutate the payload while passing the lock witness to weak upgrades.
+    #[inline]
+    pub fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+        let id = core::ptr::from_ref(self.lock).addr();
+        // SAFETY: exclusive hold prevents concurrent readers and writers for
+        // the returned borrow lifetime.
+        unsafe {
+            (
+                &mut *self.lock.value.get(),
+                nk_ke::LockWitness::from_raw_id(id),
+            )
+        }
+    }
+}
+
 impl<T> Deref for ReadGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -641,8 +673,7 @@ impl<T> Deref for WriteGuard<'_, T> {
 
 impl<T> DerefMut for WriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: exclusive hold prevents concurrent readers and writers.
-        unsafe { &mut *self.lock.value.get() }
+        self.split_mut().0
     }
 }
 

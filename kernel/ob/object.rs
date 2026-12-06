@@ -3174,21 +3174,21 @@ pub struct ObRef<T = Untyped> {
     _marker: core::marker::PhantomData<*const T>,
 }
 
-// SAFETY: `ObRef<Untyped>` owns an atomic OB reference count; the body is only
-// reachable via `downcast` (which verifies `T::TYPE`) or `unsafe` raw access,
-// and final deletion defers to a PASSIVE_LEVEL worker when needed.
-unsafe impl Send for ObRef<Untyped> {}
-// SAFETY: as above; `&ObRef<Untyped>` exposes only pointer identity and atomic ref ops.
-unsafe impl Sync for ObRef<Untyped> {}
+mod ob_ref_sealed {
+    pub trait ObRefBody {}
+    impl ObRefBody for super::Untyped {}
+    impl<T: super::TypedBody> ObRefBody for T {}
+}
 
-// SAFETY: `ObRef<T>` owns an atomic OB reference count. For `T: SafeBody`,
-// `SafeBody: Send + Sync` guarantees both cross-thread `&T` (`Deref`) and
-// dropping `T` on any thread are sound. For non-`SafeBody` `TypedBody` types
-// (driver-visible C structs), `ObRef<T>` does not implement `Deref` and only
-// exposes raw `*mut T` plus atomic refcount operations.
-unsafe impl<T: TypedBody> Send for ObRef<T> {}
+// SAFETY: `ObRef<T>` owns an atomic OB reference count. For `Untyped` and
+// non-`SafeBody` `TypedBody` types (driver-visible C structs), `ObRef` does not
+// implement `Deref` and exposes only pointer identity, `downcast` (checking
+// `T::TYPE`), and atomic refcount operations. For `T: SafeBody`, `SafeBody:
+// Send + Sync` guarantees both cross-thread `&T` (`Deref`) and dropping `T` on
+// any thread are sound; final deletion defers to PASSIVE_LEVEL when needed.
+unsafe impl<T: ob_ref_sealed::ObRefBody> Send for ObRef<T> {}
 // SAFETY: as above.
-unsafe impl<T: TypedBody> Sync for ObRef<T> {}
+unsafe impl<T: ob_ref_sealed::ObRefBody> Sync for ObRef<T> {}
 
 /// Associates a Rust body type `Self` with its single OB [`ObjectType`].
 ///
@@ -3528,6 +3528,105 @@ impl<T> ObRef<T> {
 impl<T> Clone for ObRef<T> {
     fn clone(&self) -> Self {
         self.clone_ref()
+    }
+}
+
+/// Declares that `Self`'s OB delete procedure acquires the lock guarding `L`
+/// and unlinks/drops every [`Weak<Self, L>`] before freeing `Self`.
+///
+/// # Safety
+/// Implementors must guarantee that for any [`Weak<Self, L>`] minted under a
+/// [`nk_ke::LockWitness<'_, L>`] with identity `lock_id`, `Self::TYPE`'s delete
+/// procedure acquires that exact lock instance (`lock_id`) and removes/drops
+/// the weak entry before returning (preventing the object's pool block from
+/// being freed while any holder possesses a witness for `lock_id`).
+pub unsafe trait WeakGuarded<L>: TypedBody {}
+
+/// Non-owning weak reference to an OB object of type `T`, guarded against
+/// use-after-free by lock family `L` (and verified against the exact lock
+/// instance `lock_id`).
+///
+/// # Invariants
+/// - `ptr` is a non-null pointer to an OB object of `T::TYPE` minted from a
+///   live [`ObRef<T>`] under the lock instance `lock_id`.
+/// - By [`WeakGuarded<L>`], `T::TYPE`'s delete procedure acquires lock
+///   `lock_id` and removes this weak entry before freeing `ptr`. Holding a
+///   [`nk_ke::LockWitness<'_, L>`] whose `lock_id()` equals `self.lock_id`
+///   therefore guarantees `ptr` has not been freed and makes
+///   [`Weak::upgrade`] safe.
+pub struct Weak<T: TypedBody, L> {
+    ptr: core::ptr::NonNull<T>,
+    lock_id: usize,
+    _marker: core::marker::PhantomData<fn() -> L>,
+}
+
+// SAFETY: `Weak<T, L>` never dereferences `ptr` without a matching
+// `LockWitness<'_, L>`, and `ObRef::try_new_typed` uses atomic refcount CAS.
+unsafe impl<T: TypedBody, L> Send for Weak<T, L> {}
+// SAFETY: as above.
+unsafe impl<T: TypedBody, L> Sync for Weak<T, L> {}
+
+impl<T: TypedBody, L> Copy for Weak<T, L> {}
+
+impl<T: TypedBody, L> Clone for Weak<T, L> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: TypedBody, L> PartialEq for Weak<T, L> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr && self.lock_id == other.lock_id
+    }
+}
+
+impl<T: TypedBody, L> Eq for Weak<T, L> {}
+
+impl<T: WeakGuarded<L>, L> Weak<T, L> {
+    /// Mint a weak reference to `obj` bound to the lock instance held by `witness`.
+    #[inline]
+    pub fn new(obj: &ObRef<T>, witness: nk_ke::LockWitness<'_, L>) -> Self {
+        let ptr = core::ptr::NonNull::new(obj.as_ptr()).expect("ObRef body is non-null");
+        Self {
+            ptr,
+            lock_id: witness.lock_id(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Attempt to upgrade to a strong [`ObRef<T>`] while holding the guarding
+    /// lock instance proved by `witness`. Returns `None` if teardown already
+    /// dropped `PointerCount` to 0.
+    ///
+    /// Callers must drop any returned `ObRef<T>` only **after** releasing the
+    /// lock if `T`'s delete procedure acquires that same lock.
+    #[inline]
+    pub fn upgrade(&self, witness: nk_ke::LockWitness<'_, L>) -> Option<ObRef<T>> {
+        assert_eq!(
+            self.lock_id,
+            witness.lock_id(),
+            "ob::Weak::upgrade called with witness from a different lock instance"
+        );
+        // SAFETY: `WeakGuarded<L>` guarantees `T::TYPE`'s delete procedure
+        // acquires lock `self.lock_id` before freeing `self.ptr`; `witness`
+        // proves that exact lock is held now, so `self.ptr` is still allocated.
+        unsafe { ObRef::try_new_typed(self.ptr.as_ptr()) }
+    }
+}
+
+impl<T: TypedBody, L> Weak<T, L> {
+    /// Numeric address of the target object body (opaque key for sorting/lookup).
+    #[inline]
+    pub fn ptr_addr(&self) -> usize {
+        self.ptr.addr().get()
+    }
+
+    /// True if this weak reference names the object body at `addr`.
+    #[inline]
+    pub fn matches_addr(&self, addr: usize) -> bool {
+        self.ptr_addr() == addr
     }
 }
 

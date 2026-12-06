@@ -1794,12 +1794,10 @@ pub(super) fn make_temporary_ref<T: object::TypedBody>(obj: &ObRef<T>) {
 }
 
 /// Mark a named object permanent under `NAMESPACE.lock()`.
-///
-/// # Safety
-/// `body` is a live referenced object.
-pub unsafe fn make_permanent(body: *mut u8) {
+pub fn make_permanent(held: &ObRef) {
     let _ns = NAMESPACE.lock();
-    // SAFETY: per the contract; `NAMESPACE` serializes name presence and permanence.
+    let body = held.body();
+    // SAFETY: `held` keeps `body` alive; `NAMESPACE` serializes name presence and permanence.
     unsafe {
         if object::has_name(body) {
             object::set_permanent(body, true);

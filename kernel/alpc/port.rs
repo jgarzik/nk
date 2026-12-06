@@ -33,8 +33,10 @@ use nk_ntabi::status::*;
 fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
     let should_signal = {
         let mut st = STATE.lock();
-        st.set_port_body(port_id, obj.as_ptr());
-        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id)
+        let (state, witness) = st.split_mut();
+        let weak = crate::ob::object::Weak::new(obj, witness);
+        state.set_port_body(port_id, weak);
+        state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
     if should_signal {
         obj.signal_ready();

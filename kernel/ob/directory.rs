@@ -261,8 +261,7 @@ pub(crate) fn make_permanent_object(
         return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
     }
     let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq)?;
-    // SAFETY: `held` keeps `body` alive.
-    unsafe { super::make_permanent(held.body()) };
+    super::make_permanent(&held);
     Ok(STATUS_SUCCESS)
 }
 

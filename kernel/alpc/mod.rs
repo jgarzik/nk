@@ -208,6 +208,10 @@ crate::define_right!(AlpcPort =>
 // immutable after initialization.
 unsafe impl object::SafeBody for AlpcPort {}
 
+// SAFETY: `AlpcPort::deleted` acquires `STATE` and removes `port_id` (dropping
+// its `PortMeta` and weak reference) before freeing the `AlpcPort` body.
+unsafe impl object::WeakGuarded<AlpcState> for AlpcPort {}
+
 impl AlpcPort {
     /// Signal this port's readiness event.
     pub(super) fn signal_ready(&self) {
@@ -261,9 +265,9 @@ pub(super) struct SecCtx {
 /// (sections, security contexts, IOCP, callback) drops outside `STATE.lock()`.
 #[derive(Default)]
 pub(super) struct PortMeta {
-    /// Exposed address of the live `AlpcPort` body (0 until `alloc_port_object`
-    /// attaches it, cleared when removed in `deleted`).
-    pub(super) body: usize,
+    /// Lock-witnessed weak reference to the live `AlpcPort` body (`None` until
+    /// `bind_port_body` attaches it, dropped when removed in `deleted`).
+    pub(super) body: Option<object::Weak<AlpcPort, AlpcState>>,
     /// Owned reference to the associated `IO_COMPLETION_TYPE` object, if any.
     pub(super) iocp_ref: Option<ObRef>,
     /// Owned reference to the associated `CALLBACK_TYPE` object, if any.
@@ -762,14 +766,13 @@ impl AlpcState {
         }
     }
 
-    pub(super) fn port_body(&self, id: PortId) -> Option<*mut AlpcPort> {
-        let addr = self.engine.port_meta(id)?.body;
-        (addr != 0).then(|| core::ptr::with_exposed_provenance_mut(addr))
+    pub(super) fn port_body(&self, id: PortId) -> Option<object::Weak<AlpcPort, AlpcState>> {
+        self.engine.port_meta(id)?.body
     }
 
-    pub(super) fn set_port_body(&mut self, id: PortId, body: *mut AlpcPort) {
+    pub(super) fn set_port_body(&mut self, id: PortId, body: object::Weak<AlpcPort, AlpcState>) {
         if let Some(meta) = self.engine.port_meta_mut(id) {
-            meta.body = body.expose_provenance();
+            meta.body = Some(body);
         }
     }
 }
@@ -803,12 +806,14 @@ pub(super) struct ReadyWake {
 }
 
 impl ReadyWake {
-    pub(super) fn prepare(st: &AlpcState, wake: KernelWake) -> Self {
-        let port = wake.port.and_then(|pid| {
-            let ptr = st.port_body(pid)?;
-            // SAFETY: `ptr` is live while `STATE` is held (removed in `deleted`).
-            unsafe { ObRef::<AlpcPort>::try_new_typed(ptr) }
-        });
+    pub(super) fn prepare(
+        st: &crate::ex::pushlock::WriteGuard<'_, AlpcState>,
+        wake: KernelWake,
+    ) -> Self {
+        let witness = st.witness();
+        let port = wake
+            .port
+            .and_then(|pid| st.port_body(pid)?.upgrade(witness));
         let iocp = wake.iocp.and_then(|(body, key)| {
             if body == 0 {
                 return None;
