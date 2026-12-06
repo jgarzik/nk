@@ -1076,7 +1076,7 @@ pub fn set_clean(b: &Bcb) -> (bool, i64, i64) {
 /// `bcb` is a handle from a pin (`Bcb` or `Obcb`); `lsn` null or readable.
 pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64) {
     // SAFETY: per caller contract.
-    let lsn = unsafe { lsn.as_ref().copied() };
+    let lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {

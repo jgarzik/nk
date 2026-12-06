@@ -396,13 +396,18 @@ pub unsafe extern "C" fn IoSetInformation(
 
 /// Shared `FILE_FULL_EA_INFORMATION` buffer validation used by both
 /// `IoCheckEaBufferValidity` and `NtCreateFile` / `NtSetEaFile`.
-pub fn validate_ea_buffer(buf: &[u8]) -> Result<(), (NTSTATUS, usize)> {
+pub fn validate_ea_buffer(
+    buf: &(impl nk_pod::ByteSource + ?Sized),
+) -> Result<(), (NTSTATUS, usize)> {
     nk_io::ea::validate_full_ea_list(buf).map_err(|off| (STATUS_EA_LIST_INCONSISTENT, off))
 }
 
 /// Shared `FILE_QUOTA_INFORMATION` buffer validation used by both
 /// `IoCheckQuotaBufferValidity` and `NtSetQuotaInformationFile`.
-pub fn validate_quota_buffer(buf: &[u8], aligned_8: bool) -> Result<(), (NTSTATUS, usize)> {
+pub fn validate_quota_buffer(
+    buf: &(impl nk_pod::ByteSource + ?Sized),
+    aligned_8: bool,
+) -> Result<(), (NTSTATUS, usize)> {
     nk_io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
         nk_io::quota::QuotaError::LengthTooLarge => (STATUS_EA_LIST_INCONSISTENT, 0),
         nk_io::quota::QuotaError::Misaligned => (STATUS_DATATYPE_MISALIGNMENT, 0),
@@ -430,8 +435,16 @@ pub unsafe extern "C" fn IoCheckEaBufferValidity(
         return STATUS_EA_LIST_INCONSISTENT;
     }
     // SAFETY: per caller contract.
-    let buf = unsafe { core::slice::from_raw_parts(ea_buffer, ea_length as usize) };
-    match validate_ea_buffer(buf) {
+    let Some(buf) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(ea_buffer, ea_length as usize) })
+    else {
+        if !error_offset.is_null() {
+            // SAFETY: per the contract.
+            unsafe { error_offset.write_unaligned(0) };
+        }
+        return STATUS_EA_LIST_INCONSISTENT;
+    };
+    match validate_ea_buffer(&buf) {
         Ok(()) => STATUS_SUCCESS,
         Err((status, off)) => {
             if !error_offset.is_null() {
@@ -471,8 +484,16 @@ pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
     }
     let aligned_8 = (quota_buffer.addr() & 7) == 0;
     // SAFETY: per caller contract.
-    let buf = unsafe { core::slice::from_raw_parts(quota_buffer, quota_length as usize) };
-    match validate_quota_buffer(buf, aligned_8) {
+    let Some(buf) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(quota_buffer, quota_length as usize) })
+    else {
+        if !error_offset.is_null() {
+            // SAFETY: per the contract.
+            unsafe { error_offset.write_unaligned(0) };
+        }
+        return STATUS_QUOTA_LIST_INCONSISTENT;
+    };
+    match validate_quota_buffer(&buf, aligned_8) {
         Ok(()) => STATUS_SUCCESS,
         Err((status, off)) => {
             if !error_offset.is_null() {

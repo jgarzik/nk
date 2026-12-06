@@ -977,17 +977,14 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
     if s.is_null() {
         return 0;
     }
-    let mut len = 0usize;
-    while len < 64 {
-        // SAFETY: caller guarantees NUL-terminated string.
-        if unsafe { s.add(len).read() } == 0 {
-            break;
-        }
-        len += 1;
+    // SAFETY: caller guarantees NUL-terminated string.
+    let len = unsafe { crate::arch::bytes::scan8(s, 0, 64) };
+    let mut buf = [0u8; 64];
+    // SAFETY: `len <= 64` bytes precede the NUL terminator.
+    if let Some(view) = unsafe { crate::foreign::ForeignSlice::from_raw(s, len) } {
+        let _ = view.copy_elements_at(0, &mut buf[..len]);
     }
-    // SAFETY: `len` bytes precede the NUL terminator.
-    let slice = unsafe { core::slice::from_raw_parts(s, len) };
-    nk_rtl::crt::parse_atol(slice)
+    nk_rtl::crt::parse_atol(&buf[..len])
 }
 
 /// `atoi`: parse a NUL-terminated ASCII decimal integer.

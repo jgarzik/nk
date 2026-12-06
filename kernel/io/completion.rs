@@ -69,11 +69,7 @@ impl FileIoCompletionInformation {
     /// `_pad`) is an initialized field with no implicit padding.
     #[inline]
     pub fn as_bytes_slice(entries: &[Self]) -> &[u8] {
-        let len = core::mem::size_of_val(entries);
-        // SAFETY: `FileIoCompletionInformation` has explicit `_pad` covering all
-        // 32 bytes (checked by the const assertions above), so there are no
-        // uninitialized padding bytes.
-        unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), len) }
+        nk_pod::as_bytes_slice(entries)
     }
 }
 

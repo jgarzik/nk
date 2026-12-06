@@ -573,11 +573,13 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: per the contract.
-    let (data, section_type) = unsafe {
-        (
-            core::slice::from_raw_parts(report.data, report.data_length as usize),
-            report.section_type.read_unaligned(),
-        )
+    let (data_view, section_type) = unsafe {
+        let Some(view) =
+            crate::foreign::ForeignSlice::from_raw(report.data, report.data_length as usize)
+        else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        (view, report.section_type.read_unaligned())
     };
     let mut name = [0u8; 19];
     let mut name_length = 0;
@@ -596,7 +598,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
             "whea: hardware error from source {}: severity {}, record {record_id:#x} ({} data bytes), section {:08x}-{:04x}-{:04x}, device {:?}",
             report.id,
             report.severity,
-            data.len(),
+            data_view.len(),
             section_type.Data1,
             section_type.Data2,
             section_type.Data3,
@@ -615,12 +617,15 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
         }
         return STATUS_SUCCESS;
     }
+    let Some(data) = data_view.try_to_vec() else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let Some(record) = nk_whea::device_driver_record(&Report {
         driver: &driver,
         severity: report.severity,
         section_type,
         device_name: &name[..name_length],
-        data,
+        data: &data,
         system_time: time::system_time(),
         record_id,
     }) else {

@@ -753,16 +753,17 @@ fn log_lost_delayed_write(
     let mut used = 0usize;
     if !name_buf.is_null() && name_len != 0 {
         // SAFETY: `FileName.Buffer` holds `name_len` UTF-16 code units.
-        let units = unsafe { core::slice::from_raw_parts(name_buf, name_len) };
-        for ch in char::decode_utf16(units.iter().copied()) {
-            let c = ch.unwrap_or('?');
-            let mut enc = [0u8; 4];
-            let s = c.encode_utf8(&mut enc).as_bytes();
-            if used + s.len() > name.len() {
-                break;
+        if let Some(units) = unsafe { crate::foreign::ForeignSlice::from_raw(name_buf, name_len) } {
+            for ch in char::decode_utf16(units.iter()) {
+                let c = ch.unwrap_or('?');
+                let mut enc = [0u8; 4];
+                let s = c.encode_utf8(&mut enc).as_bytes();
+                if used + s.len() > name.len() {
+                    break;
+                }
+                name[used..used + s.len()].copy_from_slice(s);
+                used += s.len();
             }
-            name[used..used + s.len()].copy_from_slice(s);
-            used += s.len();
         }
     }
     let name = core::str::from_utf8(&name[..used]).unwrap_or("");
@@ -853,17 +854,24 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
                 0
             }
         };
-        // SAFETY: the file system's callbacks, kept while the map lives.
-        let callbacks = unsafe { scm.callbacks.as_ref() };
+        let (acq_lazy, rel_lazy) = if scm.callbacks.is_null() {
+            (DriverFn::NULL, DriverFn::NULL)
+        } else {
+            // SAFETY: the file system's callbacks, kept while the map lives;
+            // raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
+            unsafe {
+                (
+                    (&raw const (*scm.callbacks).AcquireForLazyWrite).read(),
+                    (&raw const (*scm.callbacks).ReleaseFromLazyWrite).read(),
+                )
+            }
+        };
         let dirty_before = {
             let d = DIRTY.lock();
             scm.dirty_pages.get(&d)
         };
         if dirty_before != 0 {
-            if !acquire(
-                scm,
-                callbacks.map_or(DriverFn::NULL, |c| c.AcquireForLazyWrite),
-            ) {
+            if !acquire(scm, acq_lazy) {
                 if drain_gen != 0 {
                     record_drain_attempt(
                         scm,
@@ -881,10 +889,7 @@ unsafe fn write_behind(scm_ptr: *const Scm) {
             } else {
                 let share = scm.pages_to_write.peek_acquire();
                 let result = flush_scm(scm, None, Some(share.max(1)));
-                release(
-                    scm,
-                    callbacks.map_or(DriverFn::NULL, |c| c.ReleaseFromLazyWrite),
-                );
+                release(scm, rel_lazy);
                 trace(format_args!(
                     "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
                     result.Status, result.Information
@@ -995,12 +1000,18 @@ unsafe fn lazy_close(scm_ptr: *const Scm) {
 /// Read ahead `length` bytes of `scm` at `offset`, between the file
 /// system's callbacks. Failures are dropped.
 fn read_ahead(scm: &Scm, offset: u64, length: u32) {
-    // SAFETY: as in `write_behind`.
-    let callbacks = unsafe { scm.callbacks.as_ref() };
-    if !acquire(
-        scm,
-        callbacks.map_or(DriverFn::NULL, |c| c.AcquireForReadAhead),
-    ) {
+    let (acq_ra, rel_ra) = if scm.callbacks.is_null() {
+        (DriverFn::NULL, DriverFn::NULL)
+    } else {
+        // SAFETY: as in `write_behind`; raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
+        unsafe {
+            (
+                (&raw const (*scm.callbacks).AcquireForReadAhead).read(),
+                (&raw const (*scm.callbacks).ReleaseFromReadAhead).read(),
+            )
+        }
+    };
+    if !acquire(scm, acq_ra) {
         return;
     }
     let end = (offset + u64::from(length)).min(scm.file_size.peek_acquire() as u64);
@@ -1015,10 +1026,7 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
             end - offset
         ));
     }
-    release(
-        scm,
-        callbacks.map_or(DriverFn::NULL, |c| c.ReleaseFromReadAhead),
-    );
+    release(scm, rel_ra);
 }
 
 /// Queue a read-ahead after a read of `length` bytes at `offset` through

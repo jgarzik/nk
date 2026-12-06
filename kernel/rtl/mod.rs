@@ -611,9 +611,13 @@ pub unsafe extern "C" fn RtlGenerateClass5Guid(
     buf.extend_from_slice(&ns.Data3.to_be_bytes());
     buf.extend_from_slice(&ns.Data4);
     if input_len > 0 {
+        let n = input_len as usize;
         // SAFETY: per the contract.
-        let slice = unsafe { core::slice::from_raw_parts(input, input_len as usize) };
-        buf.extend_from_slice(slice);
+        let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(input, n) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        buf.resize(16 + n, 0);
+        let _ = view.copy_elements_at(0, &mut buf[16..]);
     }
     let digest = sha1(&buf);
     let data1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -937,8 +941,10 @@ pub unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u
         return initial_crc;
     }
     // SAFETY: per the contract.
-    let slice = unsafe { core::slice::from_raw_parts(buffer, size) };
-    nk_rtl::crc::crc64(slice, initial_crc)
+    let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(buffer, size) }) else {
+        return initial_crc;
+    };
+    nk_rtl::crc::crc64(&view, initial_crc)
 }
 
 /// [`RtlCopyString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcopystring):

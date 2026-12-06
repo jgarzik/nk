@@ -5,6 +5,7 @@
 //! buffer packing with overflow detection (`STATUS_NOTIFY_ENUM_DIR`).
 
 use alloc::vec::Vec;
+use nk_pod::ByteSink;
 
 /// Standard `FILE_ACTION_*` constants.
 pub const FILE_ACTION_ADDED: u32 = 1;
@@ -179,38 +180,48 @@ impl NotifyBuffer {
         true
     }
 
-    /// Drain all buffered events into `dst`.
-    /// Returns `Some(bytes_written)` if everything fit cleanly, or `None` if
-    /// overflowed (`STATUS_NOTIFY_ENUM_DIR`) — resetting the buffer either way.
-    pub fn drain_into(&mut self, dst: &mut [u8]) -> Option<usize> {
-        let was_overflow = self.overflowed;
-        let len = self.data.len();
-        if was_overflow || len > dst.len() {
-            self.data.clear();
-            self.last_entry_offset = None;
-            self.overflowed = false;
-            return None;
-        }
-        dst[..len].copy_from_slice(&self.data);
+    /// Discard any buffered events and clear overflow state.
+    pub fn clear(&mut self) {
         self.data.clear();
         self.last_entry_offset = None;
         self.overflowed = false;
+    }
+
+    /// Drain all buffered events into `dst`.
+    /// Returns `Some(bytes_written)` if everything fit cleanly, or `None` if
+    /// overflowed (`STATUS_NOTIFY_ENUM_DIR`) — resetting the buffer either way.
+    pub fn drain_into(&mut self, dst: &mut (impl ByteSink + ?Sized)) -> Option<usize> {
+        let was_overflow = self.overflowed;
+        let len = self.data.len();
+        if was_overflow || len > dst.cap() || !dst.put_at(0, &self.data) {
+            self.clear();
+            return None;
+        }
+        self.clear();
         Some(len)
     }
 
     /// Pack a single event directly into `dst` (fast path when an IRP is already waiting).
-    pub fn pack_single(dst: &mut [u8], action: u32, rel_name: &[u16]) -> Option<usize> {
+    pub fn pack_single(
+        dst: &mut (impl ByteSink + ?Sized),
+        action: u32,
+        rel_name: &[u16],
+    ) -> Option<usize> {
         let name_bytes = rel_name.len().saturating_mul(2);
         let rec_len = NOTIFY_INFO_HEADER_SIZE.saturating_add(name_bytes);
-        if rec_len > dst.len() {
+        if rec_len > dst.cap() {
             return None;
         }
-        dst[0..4].copy_from_slice(&0u32.to_le_bytes());
-        dst[4..8].copy_from_slice(&action.to_le_bytes());
-        dst[8..12].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+        if !dst.put_u32_le(0, 0)
+            || !dst.put_u32_le(4, action)
+            || !dst.put_u32_le(8, name_bytes as u32)
+        {
+            return None;
+        }
         for (i, &ch) in rel_name.iter().enumerate() {
-            let off = 12 + i * 2;
-            dst[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+            if !dst.put_u16_le(12 + i * 2, ch) {
+                return None;
+            }
         }
         Some(rec_len)
     }

@@ -28,12 +28,24 @@ const fn make_table() -> [u64; 256] {
 
 static TABLE: [u64; 256] = make_table();
 
-/// Compute NT `RtlCrc64(data, initial_crc)`.
-pub fn crc64(data: &[u8], initial_crc: u64) -> u64 {
+use nk_pod::ByteSource;
+
+/// Compute NT `RtlCrc64(data, initial_crc)` over any [`ByteSource`].
+pub fn crc64(data: &(impl ByteSource + ?Sized), initial_crc: u64) -> u64 {
     let mut crc = !initial_crc;
-    for &b in data {
-        let idx = ((crc as u8) ^ b) as usize;
-        crc = (crc >> 8) ^ TABLE[idx];
+    let len = data.len();
+    let mut off = 0usize;
+    let mut chunk = [0u8; 64];
+    while off < len {
+        let take = (len - off).min(chunk.len());
+        if !data.copy_at(off, &mut chunk[..take]) {
+            break;
+        }
+        for &b in &chunk[..take] {
+            let idx = ((crc as u8) ^ b) as usize;
+            crc = (crc >> 8) ^ TABLE[idx];
+        }
+        off += take;
     }
     !crc
 }

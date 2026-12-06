@@ -282,6 +282,28 @@ impl ByteSource for [u8] {
     }
 }
 
+impl<const N: usize> ByteSource for [u8; N] {
+    #[inline]
+    fn len(&self) -> usize {
+        N
+    }
+
+    #[inline]
+    fn get_u8(&self, offset: usize) -> Option<u8> {
+        self.as_slice().get_u8(offset)
+    }
+
+    #[inline]
+    fn copy_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        self.as_slice().copy_at(offset, dst)
+    }
+
+    #[inline]
+    fn eq_at(&self, offset: usize, bytes: &[u8]) -> bool {
+        self.as_slice().eq_at(offset, bytes)
+    }
+}
+
 impl<T: ByteSource + ?Sized> ByteSource for &T {
     #[inline]
     fn len(&self) -> usize {
@@ -354,6 +376,23 @@ impl ByteSink for [u8] {
         };
         dst.fill(byte);
         true
+    }
+}
+
+impl<const N: usize> ByteSink for [u8; N] {
+    #[inline]
+    fn cap(&self) -> usize {
+        N
+    }
+
+    #[inline]
+    fn put_at(&mut self, offset: usize, src: &[u8]) -> bool {
+        self.as_mut_slice().put_at(offset, src)
+    }
+
+    #[inline]
+    fn fill_at(&mut self, offset: usize, len: usize, byte: u8) -> bool {
+        self.as_mut_slice().fill_at(offset, len, byte)
     }
 }
 

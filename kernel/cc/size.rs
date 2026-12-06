@@ -286,7 +286,7 @@ pub unsafe extern "C" fn CcPurgeCacheSection(
     flags: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
+    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
     // SAFETY: per caller contract.
     let purged = unsafe { purge(sop, range, flags & 1 != 0) };
     trace(format_args!("purge {sop:p} {range:x?}: {purged}"));
@@ -308,15 +308,17 @@ pub unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
     flags: u32,
 ) {
     // SAFETY: per the contract.
-    let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
+    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
     // SAFETY: per caller contract.
     let mut result = unsafe { flush_sop(sop, range) };
     // SAFETY: per caller contract.
     if !nt_error(result.Status) && flags & 1 == 0 && !unsafe { purge(sop, range, false) } {
         result.Status = STATUS_CACHE_PAGE_LOCKED;
     }
-    // SAFETY: per the contract.
-    unsafe { iosb.write(result) };
+    if !iosb.is_null() {
+        // SAFETY: per the contract.
+        unsafe { iosb.write_unaligned(result) };
+    }
 }
 
 /// What `CcZeroData` is entered as: the fourth argument is `Wait`.

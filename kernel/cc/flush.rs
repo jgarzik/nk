@@ -461,12 +461,12 @@ pub unsafe extern "C" fn CcFlushCache(
     iosb: *mut IO_STATUS_BLOCK,
 ) {
     // SAFETY: per the contract.
-    let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
+    let range = (!offset.is_null()).then(|| (unsafe { offset.read_unaligned() } as u64, length));
     // SAFETY: per caller contract.
     let result = unsafe { flush_sop(sop, range) };
-    // SAFETY: per the contract.
-    if let Some(iosb) = unsafe { iosb.as_mut() } {
-        *iosb = result;
+    if !iosb.is_null() {
+        // SAFETY: per the contract.
+        unsafe { iosb.write_unaligned(result) };
     }
 }
 
@@ -482,7 +482,8 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
     iosb: *mut IO_STATUS_BLOCK,
 ) {
     // SAFETY: per caller contract.
-    if let Some(&target_lsn) = unsafe { lsn.as_ref() }
+    let target_lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
+    if let Some(target_lsn) = target_lsn
         && target_lsn != 0
     {
         // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
@@ -494,9 +495,9 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
     }
     // SAFETY: per caller contract.
     let result = unsafe { flush_sop(sop, None) };
-    // SAFETY: per caller contract.
-    if let Some(iosb) = unsafe { iosb.as_mut() } {
-        *iosb = result;
+    if !iosb.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { iosb.write_unaligned(result) };
     }
 }
 

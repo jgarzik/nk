@@ -92,13 +92,14 @@ pub unsafe fn io_control(
             Status: status,
             Information: information,
         } = (&raw const (*waiting).status_block).read();
-        let mut answer = Vec::new();
-        if nt_success(status) {
+        let answer = if nt_success(status) {
             let n = information.min(output_length);
-            if answer.try_reserve_exact(n).is_ok() {
-                answer.extend_from_slice(core::slice::from_raw_parts(output_at, n));
-            }
-        }
+            crate::foreign::ForeignSlice::from_raw(output_at, n)
+                .and_then(|v| v.try_to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let _ = pool::free(block);
         (status, answer)
     }

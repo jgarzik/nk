@@ -826,22 +826,23 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
         if input_ptr.is_null() || format_ptr.is_null() {
             return -1;
         }
+        const MAX_SCAN: usize = 64 * 1024;
         // SAFETY: caller provides NUL-terminated input and format strings.
         let (input, fmt) = unsafe {
-            let mut ilen = 0usize;
-            while input_ptr.add(ilen).read() != 0 {
-                ilen += 1;
-            }
-            let mut flen = 0usize;
-            while format_ptr.add(flen).read() != 0 {
-                flen += 1;
-            }
-            (
-                core::slice::from_raw_parts(input_ptr, ilen),
-                core::slice::from_raw_parts(format_ptr, flen),
-            )
+            let ilen = crate::arch::bytes::scan8(input_ptr, 0, MAX_SCAN);
+            let flen = crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN);
+            let Some(iv) = crate::foreign::ForeignSlice::from_raw(input_ptr, ilen) else {
+                return -1;
+            };
+            let Some(fv) = crate::foreign::ForeignSlice::from_raw(format_ptr, flen) else {
+                return -1;
+            };
+            let (Some(input), Some(fmt)) = (iv.try_to_vec(), fv.try_to_vec()) else {
+                return -1;
+            };
+            (input, fmt)
         };
-        nk_rtl::crt::scan_s(input, fmt, |write| {
+        nk_rtl::crt::scan_s(&input, &fmt, |write| {
             // SAFETY: caller passes destination pointers (and buffer sizes for
             // `%s`/`%c`) matching `format`.
             unsafe {
