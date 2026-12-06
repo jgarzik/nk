@@ -127,16 +127,13 @@ Allowed classes:
 - **`lock`:** the word implements a lock, reference count, or rundown primitive.
 - **`protocol(<Heading>)`:** a written lock-free publication, handoff, or SMP protocol with explicit lifetime protection; `<Heading>` must match a Markdown heading in this document (`doc/LOCKING.md`).
 - **`stat`:** a counter, monotonic ID generator, or read-mostly boot/diagnostic knob whose staleness is harmless (never mutable object or protocol state).
-- **`debt(<target>)`:** transitional tag for an unmigrated atomic that should move to `BootOnce`, `OwnerCell`, `LockedCell`, or a named lock; tracked as a strictly decreasing ratchet (`atomics_debt`) in `tools/unsafe_ratchet.toml`.
 
-Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>`. Private static atomics in production code must have at least one reader (zero write-only statics).
+Anything else is not an atomic: boot-initialized values use `nk_ke::BootOnce<T>` or `nk_ke::BootOncePtr<T>`, CPU/thread-affine state uses `nk_ke::OwnerCell<T, W>` with an `OwnerWitness`, and lock-guarded state lives inside its lock (`SpinLock<T>` / `PushLock<T>`) or uses `nk_ke::LockedCell<T, L>` / `nk_ke::PeekCell<A, L>` / `nk_ke::PeekPtr<T, L>`.
 
 **Memory-ordering rule:**
 - Use `Relaxed` for accesses guarded by a lock (naming the lock) or harmless `stat` counters.
 - Use `Release`/`Acquire` for publication or handoff (naming the pairing reader/writer).
 - Use `SeqCst` only for a store-load (Dekker) ordering pair or an explicit WDK/ISA full-barrier ABI contract, with a nearby comment stating the partner (`// SeqCst: pairs with ...` or `// SeqCst: WDK full-barrier ABI ...`).
-
-**Enforcer:** `tools/unsafe_audit_gate.py` (`make unsafe-check` / `make gate-fast`) enforces `// ATOMIC(...)` tags, `protocol(<Heading>)` heading existence in `doc/LOCKING.md`, `abi` path restrictions, zero write-only private static atomics, `SeqCst` partner comments, and exact-equality ratchets (`atomics`, `atomics_debt`, `seq_cst`) in `tools/unsafe_ratchet.toml`.
 
 ### Driver-Shared Words (`lib/ntabi`)
 
