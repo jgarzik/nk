@@ -976,7 +976,7 @@ fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
             };
             let registered = if pushed {
                 // SAFETY: `th_ref` keeps `th_ptr` alive; `bind_worker_factory`
-                // atomically checks against `on_thread_exit` under `Thread::meta`.
+                // atomically checks against `on_thread_exit` under `Thread`'s `ObjectLock`.
                 let attached = unsafe { (*th_ptr).bind_worker_factory(wf.clone()) };
                 if !attached {
                     let mut st = wf.state.lock();
@@ -1066,7 +1066,7 @@ fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
 /// `thread` is the exiting running `Thread`.
 pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
     // SAFETY: `thread` is the running thread; pairs with `bind_worker_factory`
-    // under `Thread::meta`.
+    // under `Thread`'s `ObjectLock`.
     let Some(wf_ref) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
         return;
     };

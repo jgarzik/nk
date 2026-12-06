@@ -68,19 +68,27 @@ pub const NORMAL_PRIORITY: u8 = 8;
 // to the running thread's `OwnerCell` fields.
 unsafe impl nk_ke::OwnerWitness<CurrentThread> for arch::InterruptsOff {}
 
-/// Single-byte lifecycle flags on [`Thread`], packed together (4 bytes,
-/// align 1) and guarded by this thread's dispatcher [`super::object::ObjectLock`].
-#[derive(Clone, Copy)]
-struct ThreadFlags {
+/// Per-thread lifecycle fields guarded exclusively by this thread's own
+/// dispatcher [`super::object::ObjectLock`].
+struct ThreadObjectState {
+    /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
+    suspend_count: u32,
+    /// Recorded thread exit status (`STATUS_PENDING` until termination).
+    exit_status: nk_ntabi::status::NTSTATUS,
+    /// Owning `WorkerFactory` body pointer (`ObRef::into_typed_raw`, null when unbound).
+    worker_factory: *mut crate::ex::tp::WorkerFactory,
     hide_from_debugger: bool,
     cid_published: bool,
     start_claimed: u8,
     worker_factory_exited: bool,
 }
 
-impl ThreadFlags {
+impl ThreadObjectState {
     const fn new() -> Self {
         Self {
+            suspend_count: 0,
+            exit_status: nk_ntabi::status::STATUS_PENDING,
+            worker_factory: core::ptr::null_mut(),
             hide_from_debugger: false,
             cid_published: false,
             start_claimed: 0,
@@ -168,16 +176,11 @@ pub struct Thread {
     /// initialized to `ES_CONTINUOUS` (`0x8000_0000`), accessed exclusively by
     /// the running thread itself.
     execution_state: nk_ke::OwnerCell<u32, CurrentThread>,
-    /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`), guarded
-    /// by this thread's dispatcher `ObjectLock`.
-    suspend_count: nk_ke::LockedCell<u32, super::object::ObjectLockTag>,
-    /// Recorded thread exit status (`STATUS_PENDING` until termination),
-    /// guarded by this thread's dispatcher `ObjectLock`.
-    exit_status: nk_ke::LockedCell<nk_ntabi::status::NTSTATUS, super::object::ObjectLockTag>,
-    /// Owning `WorkerFactory` body pointer (`ObRef::into_typed_raw`, null when
-    /// unbound), guarded by this thread's dispatcher `ObjectLock`.
-    worker_factory:
-        nk_ke::LockedCell<*mut crate::ex::tp::WorkerFactory, super::object::ObjectLockTag>,
+    /// Per-thread lifecycle fields (`suspend_count`, `exit_status`,
+    /// `worker_factory`, lifecycle flags) accessed solely via
+    /// [`Self::with_object_state`] under this thread's own dispatcher
+    /// [`super::object::ObjectLock`].
+    object_state: core::cell::UnsafeCell<ThreadObjectState>,
     /// Still on its stack, though already marked as not running.
     // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
@@ -205,9 +208,6 @@ pub struct Thread {
     /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
     terminating: AtomicBool,
-    /// Lifecycle flags (`hide_from_debugger`, `cid_published`, `start_claimed`,
-    /// `worker_factory_exited`), guarded by this thread's dispatcher `ObjectLock`.
-    flags: nk_ke::LockedCell<ThreadFlags, super::object::ObjectLockTag>,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
     /// `FastMutexGuard`), which remain thread-affine across CPU migration.
     apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
@@ -240,23 +240,30 @@ impl Thread {
         unsafe { super::object::ObjectLock::take(core::ptr::from_ref(self).cast_mut().cast()) }
     }
 
+    /// Lock this thread's own dispatcher [`super::object::ObjectLock`] and run
+    /// `f` with exclusive access to its [`ThreadObjectState`].
+    #[inline]
+    fn with_object_state<R>(&self, f: impl FnOnce(&mut ThreadObjectState) -> R) -> R {
+        let _lock = self.lock_object();
+        // SAFETY: `_lock` exclusively holds this thread's own `ObjectLock`,
+        // which is the sole lock guarding `self.object_state`.
+        unsafe { f(&mut *self.object_state.get()) }
+    }
+
     /// Attach `wf` as this thread's owning worker factory if the thread has
     /// not already exited. Returns `true` on success or `false` if already
     /// bound/exited (dropping `wf` outside `ObjectLock`).
     pub fn bind_worker_factory(&self, wf: ob::object::ObRef<crate::ex::tp::WorkerFactory>) -> bool {
         let mut rejected = None;
-        let bound = {
-            let mut lock = self.lock_object();
-            if !self.flags.get(&lock).worker_factory_exited
-                && self.worker_factory.get(&lock).is_null()
-            {
-                self.worker_factory.set(&mut lock, wf.into_typed_raw());
+        let bound = self.with_object_state(|st| {
+            if !st.worker_factory_exited && st.worker_factory.is_null() {
+                st.worker_factory = wf.into_typed_raw();
                 true
             } else {
                 rejected = Some(wf);
                 false
             }
-        };
+        });
         drop(rejected);
         bound
     }
@@ -266,14 +273,10 @@ impl Thread {
     pub fn take_worker_factory_on_exit(
         &self,
     ) -> Option<ob::object::ObRef<crate::ex::tp::WorkerFactory>> {
-        let raw = {
-            let mut lock = self.lock_object();
-            self.flags.get_mut(&mut lock).worker_factory_exited = true;
-            core::mem::replace(
-                self.worker_factory.get_mut(&mut lock),
-                core::ptr::null_mut(),
-            )
-        };
+        let raw = self.with_object_state(|st| {
+            st.worker_factory_exited = true;
+            core::mem::replace(&mut st.worker_factory, core::ptr::null_mut())
+        });
         if raw.is_null() {
             None
         } else {
@@ -284,72 +287,68 @@ impl Thread {
     }
 
     fn claim_cid_publish(&self) -> bool {
-        let mut lock = self.lock_object();
-        !core::mem::replace(&mut self.flags.get_mut(&mut lock).cid_published, true)
+        self.with_object_state(|st| !core::mem::replace(&mut st.cid_published, true))
     }
 
     fn set_initial_suspended(&self) {
-        let mut lock = self.lock_object();
-        self.suspend_count.set(&mut lock, 1);
+        self.with_object_state(|st| st.suspend_count = 1);
     }
 
     fn clear_suspend_count(&self) {
-        let mut lock = self.lock_object();
-        self.suspend_count.set(&mut lock, 0);
+        self.with_object_state(|st| st.suspend_count = 0);
     }
 
     fn decrement_suspend_count(&self) -> u32 {
-        let mut lock = self.lock_object();
-        let cur = *self.suspend_count.get(&lock);
-        if cur > 0 {
-            self.suspend_count.set(&mut lock, cur - 1);
-        }
-        cur
+        self.with_object_state(|st| {
+            let cur = st.suspend_count;
+            if cur > 0 {
+                st.suspend_count = cur - 1;
+            }
+            cur
+        })
     }
 
     fn record_exit_status(&self, status: nk_ntabi::status::NTSTATUS) {
-        let mut lock = self.lock_object();
-        if *self.exit_status.get(&lock) == nk_ntabi::status::STATUS_PENDING {
-            self.exit_status.set(&mut lock, status);
-        }
+        self.with_object_state(|st| {
+            if st.exit_status == nk_ntabi::status::STATUS_PENDING {
+                st.exit_status = status;
+            }
+        });
     }
 
     fn read_exit_status(&self) -> nk_ntabi::status::NTSTATUS {
-        let lock = self.lock_object();
-        *self.exit_status.get(&lock)
+        self.with_object_state(|st| st.exit_status)
     }
 
     fn set_hidden(&self, hide: bool) {
-        let mut lock = self.lock_object();
-        self.flags.get_mut(&mut lock).hide_from_debugger = hide;
+        self.with_object_state(|st| st.hide_from_debugger = hide);
     }
 
     fn is_hidden(&self) -> bool {
-        let lock = self.lock_object();
-        self.flags.get(&lock).hide_from_debugger
+        self.with_object_state(|st| st.hide_from_debugger)
     }
 
     fn claim_start(&self) -> bool {
-        let mut lock = self.lock_object();
-        let flags = self.flags.get_mut(&mut lock);
-        if flags.start_claimed == 0 {
-            flags.start_claimed = 1;
-            true
-        } else {
-            false
-        }
+        self.with_object_state(|st| {
+            if st.start_claimed == 0 {
+                st.start_claimed = 1;
+                true
+            } else {
+                false
+            }
+        })
     }
 
     fn claim_discard(&self) -> (bool, bool) {
-        let mut lock = self.lock_object();
-        let flags = self.flags.get_mut(&mut lock);
-        if flags.start_claimed == 0 {
-            flags.start_claimed = 2;
-            let was_published = core::mem::replace(&mut flags.cid_published, false);
-            (true, was_published)
-        } else {
-            (false, false)
-        }
+        self.with_object_state(|st| {
+            if st.start_claimed == 0 {
+                st.start_claimed = 2;
+                let was_published = core::mem::replace(&mut st.cid_published, false);
+                (true, was_published)
+            } else {
+                (false, false)
+            }
+        })
     }
 }
 
@@ -991,11 +990,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         );
         (&raw mut (*thread).terminating).write(AtomicBool::new(false));
         (&raw mut (*thread).execution_state).write(nk_ke::OwnerCell::new(0x8000_0000));
-        (&raw mut (*thread).suspend_count).write(nk_ke::LockedCell::new(0));
-        (&raw mut (*thread).exit_status)
-            .write(nk_ke::LockedCell::new(nk_ntabi::status::STATUS_PENDING));
-        (&raw mut (*thread).worker_factory).write(nk_ke::LockedCell::new(core::ptr::null_mut()));
-        (&raw mut (*thread).flags).write(nk_ke::LockedCell::new(ThreadFlags::new()));
+        (&raw mut (*thread).object_state)
+            .write(core::cell::UnsafeCell::new(ThreadObjectState::new()));
         (&raw mut (*thread).thread_name).write(crate::ex::pushlock::PushLock::ranked(
             crate::ex::pushlock::PassiveRank::ThreadName,
             alloc::vec::Vec::new(),
@@ -1815,7 +1811,7 @@ pub unsafe fn discard(thread: *mut Thread) {
     // ran, so nothing waits on it and nothing uses its stack. Claim the
     // discard transition atomically and remove any CID entry before freeing
     // the stack so no concurrent caller can start or schedule it.
-    let (claimed, tid, stack, counted) = unsafe {
+    let (tid, stack, counted) = unsafe {
         let (claimed, was_published) = (*thread).claim_discard();
         if !claimed {
             return;
@@ -1825,19 +1821,17 @@ pub unsafe fn discard(thread: *mut Thread) {
         let tid = was_published.then(|| field::<[u64; 2]>(thread, layout::CID).read()[1]);
         let counted = (*thread).counted;
         let stack = (*thread).stack;
-        (true, tid, stack, counted)
+        (tid, stack, counted)
     };
-    if claimed {
-        if let Some(tid) = tid {
-            crate::ps::cid::remove(tid);
-        }
-        // SAFETY: `thread` never ran so its stack is unused, and it holds its creation self-reference.
-        unsafe {
-            mm::stack::free(stack);
-            ob::object::dereference(thread.cast());
-        }
-        crate::testhooks::note_thread_stack_freed(counted, true);
+    if let Some(tid) = tid {
+        crate::ps::cid::remove(tid);
     }
+    // SAFETY: `thread` never ran so its stack is unused, and it holds its creation self-reference.
+    unsafe {
+        mm::stack::free(stack);
+        ob::object::dereference(thread.cast());
+    }
+    crate::testhooks::note_thread_stack_freed(counted, true);
 }
 
 /// A new thread that will run `entry(argument)`, whole, on no queue
