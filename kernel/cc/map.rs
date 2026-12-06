@@ -309,7 +309,9 @@ unsafe fn initialize(
         // pinned by our `refs` increment above.
         let scm = unsafe { &*scm_ptr };
         if created {
-            create(scm, file, sizes)
+            // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
+            let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) };
+            create(scm, file_ref, sizes)
         } else {
             extend_for(scm, sizes.AllocationSize as u64)
         }
@@ -385,16 +387,16 @@ unsafe fn initialize(
 }
 
 /// Make a fresh map's section and the rest, with no lock held.
-fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<(), NTSTATUS> {
-    // SAFETY: the caller's live file object.
-    let (write_access, file_ref) = unsafe {
-        (
-            (*file).WriteAccess != 0,
-            object::ObRef::<FILE_OBJECT>::new_typed(file),
-        )
-    };
+fn create(
+    scm: &Scm,
+    file: object::ObRef<FILE_OBJECT>,
+    sizes: &CC_FILE_SIZES,
+) -> Result<(), NTSTATUS> {
+    let raw_file = file.as_ptr();
+    // SAFETY: `file` owns a live `FILE_OBJECT`.
+    let write_access = unsafe { (*raw_file).WriteAccess } != 0;
     let size = nk_cc::first_section_size(sizes.AllocationSize as u64, write_access);
-    let section = section::create_cache_manager_section(&file_ref, size).map_err(|status| {
+    let section = section::create_cache_manager_section(&file, size).map_err(|status| {
         nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
             as NTSTATUS
     })?;
@@ -402,11 +404,10 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     // SAFETY: the map is ours until it is no longer being created.
     unsafe { *scm.section.get() = Some(section) };
     vacb::make_index(scm, size)?;
-    // Transfer `file_ref`'s counted OB reference to `scm.file_object` (released
-    // on `abandon` or `delete`).
-    let _ = file_ref.into_typed_raw();
-    // SAFETY: `file` is the caller's live `FILE_OBJECT`.
-    let (flags2, stream) = unsafe { Scm::file_kind(file) };
+    let (flags2, stream) = Scm::file_kind(&file);
+    // Transfer `file`'s counted OB reference to `scm.file_object` (released on
+    // `abandon` or `delete`).
+    let _ = file.into_typed_raw();
     let mut flags = 0;
     if flags2 & FSRTL_FLAG2_DO_MODIFIED_WRITE == 0 && stream {
         section::disable_modified_write(scm.sop);
@@ -414,7 +415,7 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     }
     let waiters = {
         let mut m = MASTER.lock();
-        scm.file_object.set_release(&mut m, file);
+        scm.file_object.set_release(&mut m, raw_file);
         scm.section_size.set_release(&mut m, size);
         scm.file_size.set_release(&mut m, sizes.FileSize);
         scm.valid_data_length.set(&mut m, sizes.ValidDataLength);

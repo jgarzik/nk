@@ -17,7 +17,7 @@ use crate::ke::wait;
 use crate::mm::cache::{self, CacheSlot};
 use crate::mm::section::SectionRef;
 use alloc::vec::Vec;
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use nk_cc::VIEW_BYTES;
 use nk_cc::vacbidx::Leaf;
 use nk_ntabi::ke::KEVENT;
@@ -76,13 +76,54 @@ unsafe fn wake_waiters(mut head: *mut Waiter) {
     }
 }
 
-/// A view handed out: the address of the requested offset, the bytes
-/// from it to the view's end (within the section), and the VACB.
-#[derive(Debug, Clone, Copy)]
-pub struct View {
-    pub va: usize,
-    pub left: u32,
-    pub vacb: usize,
+/// Non-`Copy` RAII handle for one active VACB view reference (`active >= 1`).
+///
+/// Dropping releases the VACB active count via [`free_va`]. Call
+/// [`Self::into_raw_vacb`] or [`Self::into_driver_handle`] to transfer
+/// ownership to a pinned BCB or driver mapping handle.
+///
+/// # Invariants
+/// `vacb` is a valid index in [`VACBS`] with `active >= 1` owned by this
+/// handle, and `[va, va + left)` lies inside that mapped view.
+pub struct MappedView {
+    va: usize,
+    left: u32,
+    vacb: usize,
+}
+
+impl MappedView {
+    /// Virtual address of the requested file offset within this view.
+    #[inline]
+    pub fn va(&self) -> usize {
+        self.va
+    }
+
+    /// Bytes remaining from `va` to the end of this view (clamped to section size).
+    #[inline]
+    pub fn left(&self) -> u32 {
+        self.left
+    }
+
+    /// Consume this handle without decrementing `active`, returning the raw
+    /// VACB index to store in a [`super::pin::Bcb`].
+    #[inline]
+    pub fn into_raw_vacb(self) -> usize {
+        let this = ManuallyDrop::new(self);
+        this.vacb
+    }
+
+    /// Consume this handle without decrementing `active`, returning the driver
+    /// mapping handle (`&vacbs[i] + 1`) returned by `CcMapData`.
+    pub fn into_driver_handle(self) -> usize {
+        let vacb = self.into_raw_vacb();
+        with(|p| p.handle(vacb))
+    }
+}
+
+impl Drop for MappedView {
+    fn drop(&mut self) {
+        free_va(self.vacb);
+    }
 }
 
 /// Make the pool of `count` views (`CcInitializePartitionVacbs`).
@@ -148,10 +189,10 @@ impl Vacbs {
     }
 }
 
-fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> View {
+fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> MappedView {
     let base = v.view as u64 * VIEW_BYTES;
     let end = (base + VIEW_BYTES).min(section_size);
-    View {
+    MappedView {
         va: v.slot.0 + (offset - base) as usize,
         left: (end - offset) as u32,
         vacb: i,
@@ -161,14 +202,14 @@ fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> View {
 /// `CcGetVirtualAddress`: the view of `scm` holding `offset`, mapped if
 /// it is not, with one more user. Waits for an in-flight mapping or
 /// eviction of that range.
-pub fn get_va(scm: &Scm, offset: u64) -> Result<View, NTSTATUS> {
+pub fn get_va(scm: &Scm, offset: u64) -> Result<MappedView, NTSTATUS> {
     get_va_wait(scm, offset, true).map(|v| v.expect("waiting get_va always yields a view"))
 }
 
 /// As [`get_va`], honoring `wait` when the requested range is currently
 /// being mapped or evicted on another processor: returns `Ok(None)` when
 /// `!wait` rather than sleeping.
-pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>, NTSTATUS> {
+pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<MappedView>, NTSTATUS> {
     let section_size = scm.section_size.peek_acquire();
     if offset >= section_size {
         cache_manager_bugcheck(format_args!(
@@ -328,15 +369,44 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
 
 const STATUS_UNEXPECTED_MM_MAP: NTSTATUS = super::STATUS_UNEXPECTED_MM_MAP_ERROR;
 
-/// Increment the active user count of an already-pinned VACB `i` (used by `CcRemapBcb`).
-pub fn add_ref(i: usize) {
+/// Increment the active user count of an already-pinned VACB `i`.
+fn add_ref(i: usize) {
     let mut g = VACBS.lock();
     let v = g.as_mut().expect("started");
     v.vacbs[i].active += 1;
 }
 
+/// Duplicate a driver mapping handle (`CcRemapBcb` on `Handle::Mapped`).
+pub(super) fn dup_mapped_handle(address: usize) -> Option<()> {
+    let mut g = VACBS.lock();
+    let v = g.as_mut().expect("started");
+    let i = v.vacb_of_handle(address)?;
+    v.vacbs[i].active += 1;
+    Some(())
+}
+
+/// Duplicate an already-pinned BCB's VACB as a driver mapping handle (`CcRemapBcb`).
+pub(super) fn remap_bcb_vacb(i: usize) -> usize {
+    add_ref(i);
+    with(|p| p.handle(i))
+}
+
+/// Release a driver mapping handle (`CcUnpinData` on `Handle::Mapped`).
+pub(super) fn release_mapped_handle(address: usize) -> bool {
+    let Some(i) = with(|p| p.vacb_of_handle(address)) else {
+        return false;
+    };
+    free_va(i);
+    true
+}
+
+/// Release a raw VACB index owned by a pinned BCB on unpin/discard.
+pub(super) fn release_bcb_vacb(i: usize) {
+    free_va(i);
+}
+
 /// `CcFreeVirtualAddress`: one user fewer of VACB `i`.
-pub fn free_va(i: usize) {
+fn free_va(i: usize) {
     let waiters = {
         let mut g = VACBS.lock();
         let v = g.as_mut().expect("started");
@@ -585,7 +655,7 @@ mod embedded_tests {
                 match get_va_wait(scm, 0, false) {
                     Ok(Some(v)) => {
                         s.acquired.fetch_add(1, Ordering::Relaxed);
-                        free_va(v.vacb);
+                        drop(v);
                     }
                     Ok(None) => {
                         s.declined.fetch_add(1, Ordering::Relaxed);
@@ -596,7 +666,7 @@ mod embedded_tests {
                 match get_va_wait(scm, 0, true) {
                     Ok(Some(v)) => {
                         s.acquired.fetch_add(1, Ordering::Relaxed);
-                        free_va(v.vacb);
+                        drop(v);
                     }
                     Ok(None) | Err(STATUS_INSUFFICIENT_RESOURCES) => {}
                     Err(_) => s.bad.store(true, Ordering::Release),
@@ -610,7 +680,7 @@ mod embedded_tests {
         unmap_views(scm, 0, Busy::Wait);
         let v0 = get_va(scm, 0).map_err(|_| "could not map view 0")?;
         let keep_vacb = v0.vacb;
-        free_va(keep_vacb);
+        drop(v0);
 
         let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
         #[expect(
@@ -658,9 +728,7 @@ mod embedded_tests {
         // Phase 1: recycle the single unpinned VACB between view 0 and view 1
         // while another CPU concurrently looks up view 0 (wait and no-wait).
         for _ in 0..32 {
-            if let Ok(v1) = get_va(scm, VIEW_BYTES) {
-                free_va(v1.vacb);
-            }
+            let _ = get_va(scm, VIEW_BYTES);
             thread::yield_now();
         }
 
@@ -679,9 +747,7 @@ mod embedded_tests {
             unsafe { wake_waiters(waiters) };
         }
         for _ in 0..32 {
-            if let Ok(v0) = get_va(scm, 0) {
-                free_va(v0.vacb);
-            }
+            let _ = get_va(scm, 0);
             let _ = unmap_views(scm, 0, Busy::Wait);
             thread::yield_now();
         }

@@ -13,7 +13,7 @@
 //! `STATUS_UNEXPECTED_IO_ERROR` if a file system would not expect it.
 
 use super::flush::{flush_scm, set_dirty_in_mask};
-use super::vacb::{self, View};
+use super::vacb::{self, MappedView};
 use super::{MASTER, STATUS_INVALID_USER_BUFFER, Scm, cache_manager_bugcheck, cached, io_status};
 use super::{or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
@@ -26,23 +26,22 @@ use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::status::*;
 
 /// Each view `[offset, offset + length)` touches, in order: `f` gets the
-/// view (one more user, given back after) and the part of the range in
-/// it. Stops at the first `Ok(false)` or error.
+/// view (one more user, released on return or SEH unwind) and the part of the
+/// range in it. Stops at the first `Ok(false)` or error.
 fn each_view(
     scm: &Scm,
     offset: u64,
     length: u64,
     wait: bool,
-    mut f: impl FnMut(&View, u64, u64) -> Result<bool, NTSTATUS>,
+    mut f: impl FnMut(&MappedView, u64, u64) -> Result<bool, NTSTATUS>,
 ) -> Result<bool, NTSTATUS> {
     let (mut at, end) = (offset, offset.saturating_add(length));
     while at < end {
         let Some(v) = vacb::get_va_wait(scm, at, wait)? else {
             return Ok(false);
         };
-        let part = u64::from(v.left).min(end - at);
-        let r = f(&v, at, part);
-        vacb::free_va(v.vacb);
+        let part = u64::from(v.left()).min(end - at);
+        let r = seh::drop_on_unwind(v, |v| f(v, at, part));
         if !r? {
             return Ok(false);
         }
@@ -221,7 +220,7 @@ pub unsafe fn copy_read(
         } else {
             Resident::NoIo
         };
-        if !cache::make_resident(v.va, part as usize, mode).map_err(io_status)? {
+        if !cache::make_resident(v.va(), part as usize, mode).map_err(io_status)? {
             return Ok(false);
         }
         let chunk_off = (at - offset) as usize;
@@ -232,14 +231,14 @@ pub unsafe fn copy_read(
                     .subrange(chunk_off, len)
                     .ok_or(STATUS_INVALID_USER_BUFFER)?;
                 // SAFETY: the cache view's bytes are resident; `range` is validated.
-                unsafe { user::copy_to_user_raw(range, v.va as *const u8) }
+                unsafe { user::copy_to_user_raw(range, v.va() as *const u8) }
                     .map_err(|_| STATUS_INVALID_USER_BUFFER)?;
             }
             CopyBuf::Kernel => {
                 // SAFETY: validated non-wrapping kernel-mode caller buffer and resident cache view.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        v.va as *const u8,
+                        v.va() as *const u8,
                         buffer.wrapping_add(chunk_off),
                         len,
                     )
@@ -316,7 +315,7 @@ pub unsafe fn copy_write(
                 let stop = (page_start + page).min(at + part);
                 let whole = p == page_start && stop == page_start + page;
                 if !whole && page_start < vdl {
-                    let va = v.va + (p - at) as usize;
+                    let va = v.va() + (p - at) as usize;
                     if !cache::make_resident(va, (stop - p) as usize, Resident::NoIo)
                         .map_err(io_status)?
                     {
@@ -341,7 +340,7 @@ pub unsafe fn copy_write(
         while p < at + part {
             let page_start = p & !(page - 1);
             let stop = (page_start + page).min(at + part);
-            let va = v.va + (p - at) as usize;
+            let va = v.va() + (p - at) as usize;
             let chunk_off = (p - offset) as usize;
             let src = buffer.wrapping_add(chunk_off);
             let whole = p == page_start && stop == page_start + page;

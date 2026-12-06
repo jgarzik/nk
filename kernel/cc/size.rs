@@ -6,10 +6,10 @@
 use super::flush::{charge, flush_sop, set_dirty_in_mask};
 use super::vacb::{self, Busy};
 use super::{
-    MASTER, Scm, cache_manager_bugcheck, cached, dereference, flag, io_status, or_raise, pcm_of,
-    trace,
+    MASTER, Scm, cache_manager_bugcheck, cached, flag, io_status, or_raise, pcm_of, trace,
 };
 use crate::arch::seh::{Context, fourth_argument};
+use crate::ke::seh;
 use crate::mm::cache::{self, Resident};
 use crate::mm::section::Sop;
 use crate::mm::{PAGE_SIZE, flush};
@@ -48,8 +48,7 @@ pub unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> N
         }
         return STATUS_SUCCESS;
     };
-    let result = resize(scm, sizes);
-    super::dereference(scm);
+    let result = seh::drop_on_unwind(scm, |scm| resize(scm.as_ref(), sizes));
     trace(format_args!(
         "sizes {file:p}: allocation {:#x} file {:#x} valid {:#x}: {result:#x}",
         sizes.AllocationSize, sizes.FileSize, sizes.ValidDataLength
@@ -140,50 +139,50 @@ pub fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
     let Some(scm) = super::acquire_map(sop) else {
         return flush::purge_section(sop, range, false);
     };
-    if uninitialize {
-        // Every file object caching the file stops caching it. Pin each
-        // `FILE_OBJECT` with `ObRef::try_new` under `MASTER` so a concurrent
-        // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
-        loop {
-            let file_ref = {
-                let m = MASTER.lock();
-                let mut cur = scm.first_private(&m);
-                let mut found = None;
-                while !cur.is_null() {
-                    // SAFETY: private maps on the list are live under `MASTER`.
-                    let p = unsafe { &*cur };
-                    let fo = p.file_object.read(&m);
-                    // SAFETY: `fo` is on the active private cache map list;
-                    // `try_new` safely rejects objects whose refcount hit 0.
-                    let pinned =
-                        // SAFETY: `fo` is pinned under `MAP_LOCK` and `try_new_typed` rejects count 0.
-                        unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
-                    if let Some(r) = pinned {
-                        found = Some(r);
-                        break;
+    seh::drop_on_unwind(scm, |scm_ref| {
+        let scm = scm_ref.as_ref();
+        if uninitialize {
+            // Every file object caching the file stops caching it. Pin each
+            // `FILE_OBJECT` with `ObRef::try_new` under `MASTER` so a concurrent
+            // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
+            loop {
+                let file_ref = {
+                    let m = MASTER.lock();
+                    let mut cur = scm.first_private(&m);
+                    let mut found = None;
+                    while !cur.is_null() {
+                        // SAFETY: private maps on the list are live under `MASTER`.
+                        let p = unsafe { &*cur };
+                        let fo = p.file_object.read(&m);
+                        // SAFETY: `fo` is pinned under `MASTER` and `try_new_typed` rejects count 0.
+                        let pinned =
+                            unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
+                        if let Some(r) = pinned {
+                            found = Some(r);
+                            break;
+                        }
+                        cur = p.next.read(&m);
                     }
-                    cur = p.next.read(&m);
-                }
-                found
-            };
-            let Some(file_ref) = file_ref else { break };
-            // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
-            unsafe {
-                super::map::CcUninitializeCacheMap(
-                    file_ref.as_ptr(),
-                    core::ptr::null(),
-                    core::ptr::null_mut(),
-                );
+                    found
+                };
+                let Some(file_ref) = file_ref else { break };
+                seh::drop_on_unwind(file_ref, |file_ref| {
+                    // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
+                    unsafe {
+                        super::map::CcUninitializeCacheMap(
+                            file_ref.as_ptr(),
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                        );
+                    }
+                });
             }
-            drop(file_ref);
         }
-    }
-    let offset = range.map_or(0, |(o, _)| o);
-    let end = match range {
-        Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
-        _ => u64::MAX,
-    };
-    let purged = (|| {
+        let offset = range.map_or(0, |(o, _)| o);
+        let end = match range {
+            Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
+            _ => u64::MAX,
+        };
         if range.is_none_or(|(_, len)| len == 0)
             && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o))
         {
@@ -222,9 +221,7 @@ pub fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
             crate::ke::thread::yield_now();
         }
         false
-    })();
-    dereference(scm);
-    purged
+    })
 }
 
 /// `CcUnmapFileOffsetFromSystemCache`: best-effort unmap of idle system-cache
@@ -251,8 +248,8 @@ pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
     };
     // SAFETY: per caller contract.
     let off = unsafe { offset.read_unaligned() as u64 };
-    let _ = vacb::unmap_views(scm, (off / VIEW_BYTES) as usize, Busy::Fail);
-    dereference(scm);
+    let _ = vacb::unmap_views(scm.as_ref(), (off / VIEW_BYTES) as usize, Busy::Fail);
+    drop(scm);
 }
 
 /// [`CcPurgeCacheSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccpurgecachesection):
@@ -554,10 +551,10 @@ pub unsafe fn zero_data(
             let Some(v) = vacb::get_va_wait(scm, at, false)? else {
                 return Ok(false);
             };
-            let part = u64::from(v.left).min(end - at);
+            let part = u64::from(v.left()).min(end - at);
             let resident =
-                cache::make_resident(v.va, part as usize, Resident::NoIo).map_err(io_status);
-            vacb::free_va(v.vacb);
+                cache::make_resident(v.va(), part as usize, Resident::NoIo).map_err(io_status);
+            drop(v);
             if !resident? {
                 return Ok(false);
             }
@@ -569,26 +566,23 @@ pub unsafe fn zero_data(
         let Some(v) = vacb::get_va_wait(scm, at, wait)? else {
             return Ok(false);
         };
-        let part = u64::from(v.left).min(end - at);
+        let part = u64::from(v.left()).min(end - at);
         let mode = if !wait {
             Resident::NoIo
         } else {
             Resident::WillOverwrite
         };
         // Pages zeroed whole need no read; without waiting nothing is read.
-        let resident = cache::make_resident(v.va, part as usize, mode).map_err(io_status);
-        let r = match resident {
-            Ok(true) => match set_dirty_in_mask(scm, at, part) {
-                Ok(()) => {
-                    // SAFETY: the view's resident bytes.
-                    unsafe { core::ptr::write_bytes(v.va as *mut u8, 0, part as usize) };
-                    Ok(true)
-                }
-                Err(status) => Err(status),
-            },
-            other => other,
-        };
-        vacb::free_va(v.vacb);
+        let r: Result<bool, NTSTATUS> = seh::drop_on_unwind(v, |v| {
+            let resident = cache::make_resident(v.va(), part as usize, mode).map_err(io_status)?;
+            if !resident {
+                return Ok(false);
+            }
+            set_dirty_in_mask(scm, at, part)?;
+            // SAFETY: the view's resident bytes.
+            unsafe { core::ptr::write_bytes(v.va() as *mut u8, 0, part as usize) };
+            Ok(true)
+        });
         if !r? {
             return Ok(false);
         }

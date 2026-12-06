@@ -22,18 +22,21 @@
 //! a map, and gives an OBCB for a pin, which no file system of the set
 //! needs.
 
-use super::vacb::{self, View};
+use super::vacb::{self, MappedView};
 use super::{
     CcDirtyLock, DIRTY, MASTER, Scm, TAG_BCB, alloc_in_pool, cache_manager_bugcheck, cached, flag,
 };
 use super::{free_in_pool, or_raise};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::ex::resource;
+use crate::ke::seh;
 use crate::mm::cache::{self, Resident};
 use crate::mm::{PAGE_SIZE, flush, map};
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use nk_cc::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
 use nk_ke::{LockedCell, PeekBool};
@@ -374,8 +377,8 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
 
 /// Stop the system if `[offset, offset + len)` leaves the view that
 /// holds `offset` (used only inside single-view [`pin_file_data`]).
-fn within_view(v: &View, offset: u64, len: u32, routine: &str) {
-    if len > v.left {
+fn within_view(v: &MappedView, offset: u64, len: u32, routine: &str) {
+    if len > v.left() {
         cache_manager_bugcheck(format_args!(
             "{routine} of {len:#x} bytes at {offset:#x} crosses a view's end"
         ));
@@ -450,9 +453,9 @@ unsafe fn map_data(
     let Some(v) = vacb::get_va_wait(scm, offset, wait)? else {
         return Ok(false);
     };
-    if length > v.left {
+    if length > v.left() {
         // Cross-view map: release single VACB and return a contiguous `Obcb`.
-        vacb::free_va(v.vacb);
+        drop(v);
         return match pin_multi_view(scm, offset, length, flags, Use::ReadOnly, "CcMapData")? {
             Some((handle, va)) => {
                 // SAFETY: per caller contract.
@@ -465,37 +468,37 @@ unsafe fn map_data(
             None => Ok(false),
         };
     }
-    let resident = if wait && flags & MAP_NO_READ != 0 {
-        Ok(true)
-    } else {
-        let mode = if wait {
-            Resident::FaultIn
-        } else {
-            Resident::NoIo
-        };
-        with_clustering_off(flags & MAP_DISABLE_PAGEFAULT_CLUSTERING != 0, || {
-            cache::make_resident(v.va, length as usize, mode)
-        })
-    };
-    match resident {
-        Ok(true) => {
-            let handle = vacb::with(|p| p.handle(v.vacb));
-            // SAFETY: per the contract.
-            unsafe {
-                bcb_out.write(handle);
-                buffer_out.write(v.va);
-            }
+    seh::drop_on_unwind(Some(v), |view_slot| {
+        let va = view_slot.as_ref().expect("MappedView held").va();
+        let resident = if wait && flags & MAP_NO_READ != 0 {
             Ok(true)
+        } else {
+            let mode = if wait {
+                Resident::FaultIn
+            } else {
+                Resident::NoIo
+            };
+            with_clustering_off(flags & MAP_DISABLE_PAGEFAULT_CLUSTERING != 0, || {
+                cache::make_resident(va, length as usize, mode)
+            })
+        };
+        match resident {
+            Ok(true) => {
+                let handle = view_slot
+                    .take()
+                    .expect("MappedView held")
+                    .into_driver_handle();
+                // SAFETY: per the contract.
+                unsafe {
+                    bcb_out.write(handle);
+                    buffer_out.write(va);
+                }
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(status) => Err(status),
         }
-        Ok(false) => {
-            vacb::free_va(v.vacb);
-            Ok(false)
-        }
-        Err(status) => {
-            vacb::free_va(v.vacb);
-            Err(status)
-        }
-    }
+    })
 }
 
 /// How a pin uses its range.
@@ -508,6 +511,30 @@ enum Use {
     ReadWrite,
     /// It overwrites the range: pages wholly inside are not read.
     WriteOnly,
+}
+
+/// Owned RAII guard for one active BCB pin (and optional `ERESOURCE` hold),
+/// ensuring [`unpin`] runs on error or SEH unwind across paging I/O.
+///
+/// # Invariants
+/// `bcb` points to a live [`Bcb`] with one pin count owned by this handle, plus
+/// one `ERESOURCE` acquisition when `release_resource` is true.
+struct PinnedBcb {
+    bcb: NonNull<Bcb>,
+    release_resource: bool,
+}
+
+impl PinnedBcb {
+    fn into_raw(self) -> *mut Bcb {
+        ManuallyDrop::new(self).bcb.as_ptr()
+    }
+}
+
+impl Drop for PinnedBcb {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns this pin and no `&Bcb` reference is live here.
+        unsafe { unpin(self.bcb.as_ptr(), self.release_resource) };
+    }
 }
 
 /// `CcPinFileData`: pin `[offset, offset + length)` of `scm`. `None`
@@ -541,8 +568,8 @@ fn pin_file_data(
             == flag::PIN_ACCESS | flag::MODIFIED_WRITE_DISABLED;
     let (bcb_offset, bcb_end) = if whole_pages {
         let page = PAGE_SIZE as u64;
-        let view_end = offset + u64::from(v.left);
-        let view_start = offset - (v.va % cache::VIEW_BYTES) as u64;
+        let view_end = offset + u64::from(v.left());
+        let view_start = offset - (v.va() % cache::VIEW_BYTES) as u64;
         (
             (offset & !(page - 1)).max(view_start),
             end.next_multiple_of(page).min(view_end),
@@ -569,32 +596,35 @@ fn pin_file_data(
         },
         TAG_BCB,
     );
-    if fresh.is_null() {
-        vacb::free_va(v.vacb);
+    let Some(fresh_nn) = NonNull::new(fresh) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    };
     // SAFETY: the fresh BCB, ours alone; its resource does not move.
     unsafe { resource::ExInitializeResourceLite((*fresh).resource()) };
-    let (bcb, used_fresh, extra_view, takes_resource) = scm.with_bcbs(|bcbs, _| {
+    let mut view_opt = Some(v);
+    let (bcb_nn, used_fresh, takes_resource) = scm.with_bcbs(|bcbs, _| {
         // SAFETY: BCBs on the list are live under the mutex.
-        let entries: alloc::vec::Vec<Entry> =
-            bcbs.iter().map(|&b| unsafe { (*b).entry() }).collect();
+        let entries: alloc::vec::Vec<Entry> = bcbs
+            .iter()
+            .map(|&b| unsafe { (*b.as_ptr()).entry() })
+            .collect();
         let (bcb, used_fresh) = match bcblist::find(&entries, offset, end) {
             Ok(i) => (bcbs[i], false),
             Err(_) if flags & PIN_IF_BCB != 0 => {
-                return (core::ptr::null_mut(), false, true, false);
+                return (None, false, false);
             }
             Err(_) => {
                 let at = entries.partition_point(|e| e.offset <= bcb_offset);
                 if bcbs.try_reserve(1).is_err() {
-                    return (core::ptr::null_mut(), false, true, false);
+                    return (None, false, false);
                 }
-                bcbs.insert(at, fresh);
-                (fresh, true)
+                let slot = super::BcbSlot::new(fresh_nn);
+                bcbs.insert(at, slot);
+                (slot, true)
             }
         };
         // SAFETY: as above.
-        let b = unsafe { &*bcb };
+        let b = unsafe { &*bcb.as_ptr() };
         let prev = b.pin_count.get();
         b.pin_count.set(prev + 1);
         // Sample `MODIFIED_WRITE_DISABLED` once inside `bcb_lock` and latch
@@ -604,15 +634,15 @@ fn pin_file_data(
             b.uses_resource.set(uses_resource(scm));
         }
         let takes_resource = how != Use::ReadOnly && b.uses_resource.get();
-        let extra = if b.vacb.load(Ordering::Relaxed) == NO_VACB {
-            b.base_address
-                .store(v.va - (offset - b.file_offset) as usize, Ordering::Relaxed);
-            b.vacb.store(v.vacb, Ordering::Release);
-            false
-        } else {
-            true
-        };
-        (bcb, used_fresh, extra, takes_resource)
+        if b.vacb.load(Ordering::Relaxed) == NO_VACB {
+            let adopted = view_opt.take().expect("MappedView held");
+            b.base_address.store(
+                adopted.va() - (offset - b.file_offset) as usize,
+                Ordering::Relaxed,
+            );
+            b.vacb.store(adopted.into_raw_vacb(), Ordering::Release);
+        }
+        (NonNull::new(bcb.as_ptr()), used_fresh, takes_resource)
     });
     if !used_fresh {
         // SAFETY: never seen by anyone else.
@@ -621,19 +651,21 @@ fn pin_file_data(
             free_in_pool(fresh);
         }
     }
-    if extra_view {
-        vacb::free_va(v.vacb);
-    }
-    if bcb.is_null() {
+    drop(view_opt);
+    let Some(bcb_nn) = bcb_nn else {
         return if flags & PIN_IF_BCB != 0 {
             Ok(None)
         } else {
             Err(STATUS_INSUFFICIENT_RESOURCES)
         };
-    }
+    };
+    let mut pinned = PinnedBcb {
+        bcb: bcb_nn,
+        release_resource: false,
+    };
     let buffer = {
-        // SAFETY: pinned, so live.
-        let b = unsafe { &*bcb };
+        // SAFETY: pinned by `pinned`, so live.
+        let b = unsafe { bcb_nn.as_ref() };
         if takes_resource {
             // SAFETY: the BCB's resource, initialised.
             let got = unsafe {
@@ -644,38 +676,37 @@ fn pin_file_data(
                 }
             };
             if got == 0 {
-                // SAFETY: `b` borrow ends before `unpin`; we own this pin.
-                unsafe { unpin(bcb, false) };
                 return Ok(None);
             }
+            pinned.release_resource = true;
         }
         b.base() + (offset - b.file_offset) as usize
     };
-    if flags & PIN_NO_READ == 0 {
+    let bcb_ptr = if flags & PIN_NO_READ == 0 {
         let mode = match how {
             Use::WriteOnly => Resident::WillOverwrite,
             _ if wait => Resident::FaultIn,
             _ => Resident::NoIo,
         };
-        match cache::make_resident(buffer, length as usize, mode) {
-            Ok(true) => {}
-            Ok(false) => {
-                // SAFETY: no `&Bcb` reference is alive; we own this pin.
-                unsafe { unpin(bcb, takes_resource) };
-                return Ok(None);
+        let ok = seh::drop_on_unwind(Some(pinned), |slot| {
+            match cache::make_resident(buffer, length as usize, mode) {
+                Ok(true) => Ok(Some(slot.take().expect("PinnedBcb held").into_raw())),
+                Ok(false) => Ok(None),
+                Err(status) => Err(status),
             }
-            Err(status) => {
-                // SAFETY: no `&Bcb` reference is alive; we own this pin.
-                unsafe { unpin(bcb, takes_resource) };
-                return Err(status);
-            }
-        }
-    }
+        })?;
+        let Some(ptr) = ok else {
+            return Ok(None);
+        };
+        ptr
+    } else {
+        pinned.into_raw()
+    };
     super::trace(format_args!(
-        "{routine} {:p} {offset:#x}+{length:#x}: bcb {bcb:p}",
+        "{routine} {:p} {offset:#x}+{length:#x}: bcb {bcb_ptr:p}",
         core::ptr::from_ref(scm)
     ));
-    Ok(Some((bcb, buffer, takes_resource)))
+    Ok(Some((bcb_ptr, buffer, takes_resource)))
 }
 
 /// `CcUnpinFileData`: one pin fewer, the resource given back if the pin
@@ -712,13 +743,13 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
             b.base_address.store(0, Ordering::Release);
             let free = !b.is_dirty();
             if free {
-                bcbs.retain(|&x| x != bcb);
+                bcbs.retain(|&x| x.as_ptr() != bcb);
             }
             (view, free)
         })
     };
     if view != NO_VACB {
-        vacb::free_va(view);
+        vacb::release_bcb_vacb(view);
     }
     if free {
         // SAFETY: off the list, pinned by nobody, and all `&Bcb` borrows ended above.
@@ -892,9 +923,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             Some((handle, _)) => {
                 match old_kind {
                     Handle::Mapped(address) => {
-                        if let Some(i) = vacb::with(|p| p.vacb_of_handle(address)) {
-                            vacb::free_va(i);
-                        }
+                        let _ = vacb::release_mapped_handle(address);
                     }
                     Handle::Obcb => unpin_obcb(old_handle, true),
                     _ => {}
@@ -1105,12 +1134,13 @@ pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64)
 pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
-        Handle::Mapped(address) => match vacb::with(|p| p.vacb_of_handle(address)) {
-            Some(i) => vacb::free_va(i),
-            None => cache_manager_bugcheck(format_args!(
-                "CcUnpinData was given {bcb:p}, which is no mapping"
-            )),
-        },
+        Handle::Mapped(address) => {
+            if !vacb::release_mapped_handle(address) {
+                cache_manager_bugcheck(format_args!(
+                    "CcUnpinData was given {bcb:p}, which is no mapping"
+                ));
+            }
+        }
         Handle::Bcb => {
             let release_resource = {
                 // SAFETY: `bcb` is a live BCB handle naming its live `Scm`;
@@ -1144,11 +1174,8 @@ pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
 pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
-        Handle::Mapped(address) => match vacb::with(|p| p.vacb_of_handle(address)) {
-            Some(i) => {
-                vacb::add_ref(i);
-                bcb
-            }
+        Handle::Mapped(address) => match vacb::dup_mapped_handle(address) {
+            Some(()) => bcb,
             None => cache_manager_bugcheck(format_args!(
                 "CcRemapBcb was given {bcb:p}, which is no mapping"
             )),
@@ -1164,8 +1191,7 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
                     "CcRemapBcb was given {bcb:p}, whose BCB has no active VACB"
                 ));
             }
-            vacb::add_ref(v);
-            vacb::with(|p| p.handle(v)) as *mut c_void
+            vacb::remap_bcb_vacb(v) as *mut c_void
         }
         Handle::Obcb => {
             let parent_ptr = bcb.cast::<Obcb>();
@@ -1370,7 +1396,8 @@ pub unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_O
 /// Free every BCB of a map being deleted. None may be pinned or dirty.
 pub fn delete_bcbs(scm: &Scm) {
     let bcbs = scm.with_bcbs(|bcbs, _| core::mem::take(bcbs));
-    for bcb in bcbs {
+    for bcb_nn in bcbs {
+        let bcb = bcb_nn.as_ptr();
         // SAFETY: the deletion owns the list's BCBs.
         unsafe {
             if (*bcb).pin_count.get() != 0 || (*bcb).is_dirty() {
@@ -1412,8 +1439,10 @@ pub fn take_dirty_run(
     let run = scm.with_bcbs(|bcbs, _| {
         let want_resource = uses_resource(scm);
         // SAFETY: BCBs on the list are live under the mutex.
-        let entries: alloc::vec::Vec<Entry> =
-            bcbs.iter().map(|&b| unsafe { (*b).entry() }).collect();
+        let entries: alloc::vec::Vec<Entry> = bcbs
+            .iter()
+            .map(|&b| unsafe { (*b.as_ptr()).entry() })
+            .collect();
         let (start, stop, members) = bcblist::dirty_run(&entries, from, most)?;
         if start >= end {
             return None;
@@ -1424,7 +1453,7 @@ pub fn take_dirty_run(
             return None;
         };
         for &i in &members {
-            let ptr = bcbs[i];
+            let ptr = bcbs[i].as_ptr();
             // SAFETY: as above.
             let b = unsafe { &*ptr };
             let prev = b.pin_count.get();
@@ -1495,7 +1524,7 @@ pub fn discard_range(scm: &Scm, from: u64, to: u64) {
         let mut gone = alloc::vec::Vec::new();
         bcbs.retain(|&b| {
             // SAFETY: BCBs on the list are live under the mutex.
-            let bcb = unsafe { &*b };
+            let bcb = unsafe { &*b.as_ptr() };
             if bcb.beyond_last_byte <= from || bcb.file_offset >= to {
                 return true;
             }
@@ -1503,7 +1532,7 @@ pub fn discard_range(scm: &Scm, from: u64, to: u64) {
             if bcb.pin_count.get() != 0 {
                 return true;
             }
-            gone.push(b);
+            gone.push(b.as_ptr());
             false
         });
         gone

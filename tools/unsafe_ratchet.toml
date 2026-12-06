@@ -4,14 +4,6 @@
 s1_allowlist = [
     "kernel/arch/x86_64/mod.rs::flush_range_local",
     "kernel/arch/x86_64/user.rs::syscall_dispatch",
-    "kernel/cc/flush.rs::finish_inflight",
-    "kernel/cc/lazy.rs::log_lost_delayed_write",
-    "kernel/cc/lazy.rs::push",
-    "kernel/cc/lazy.rs::signal_barriers",
-    "kernel/cc/lazy.rs::signal_drain_waiters",
-    "kernel/cc/map.rs::create",
-    "kernel/cc/mod.rs::with_bcbs",
-    "kernel/cc/throttle.rs::insert",
     "kernel/ex/pushlock.rs::take",
     "kernel/hal/bus.rs::make",
     "kernel/ke/apc.rs::queue",
@@ -57,10 +49,10 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1040
-unsafe_stmts = 13235
-safe_fn_raw_ptr = 261
-unsafe_impl_send_sync = 75
+interior_unsafe_fn = 1038
+unsafe_stmts = 13228
+safe_fn_raw_ptr = 255
+unsafe_impl_send_sync = 74
 missing_invariants = 20
 per_the_contract_safe = 32
 per_the_contract_interior = 752
@@ -108,10 +100,10 @@ atomics = 9
 seq_cst = 2
 
 [subsystems.cc]
-interior_unsafe_fn = 41
-unsafe_stmts = 550
-safe_fn_raw_ptr = 13
-unsafe_impl_send_sync = 5
+interior_unsafe_fn = 39
+unsafe_stmts = 543
+safe_fn_raw_ptr = 7
+unsafe_impl_send_sync = 4
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 30
