@@ -1271,24 +1271,18 @@ fn classic(r: &mut Report, _: &BootInfo) {
 /// The routines the WPP start-up asks for by name are there, each the
 /// routine a driver that imports the name is bound to.
 fn looked_up() -> Result<(), &'static str> {
-    let routines: [(&str, usize); 6] = [
-        (
-            "EtwRegisterClassicProvider",
-            EtwRegisterClassicProvider as *const () as usize,
-        ),
-        ("EtwUnregister", EtwUnregister as *const () as usize),
-        ("WmiTraceMessage", WmiTraceMessage as *const () as usize),
-        (
-            "WmiQueryTraceInformation",
-            WmiQueryTraceInformation as *const () as usize,
-        ),
-        (
-            "RtlQueryModuleInformation",
-            RtlQueryModuleInformation as *const () as usize,
-        ),
-        ("PsGetVersion", PsGetVersion as *const () as usize),
+    let routines: [&str; 6] = [
+        "EtwRegisterClassicProvider",
+        "EtwUnregister",
+        "WmiTraceMessage",
+        "WmiQueryTraceInformation",
+        "RtlQueryModuleInformation",
+        "PsGetVersion",
     ];
-    for (name, address) in routines {
+    for name in routines {
+        let Some(expected) = crate::export::resolve(b"ntoskrnl.exe", name.as_bytes()) else {
+            return Err("a routine the tracing start-up looks up is not exported");
+        };
         let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
         let string = UNICODE_STRING {
             Length: (wide.len() * 2) as u16,
@@ -1297,7 +1291,7 @@ fn looked_up() -> Result<(), &'static str> {
         };
         // SAFETY: a counted string over the vector above.
         let found = unsafe { crate::export::MmGetSystemRoutineAddress(&raw const string) };
-        if found.addr() != address {
+        if found.addr() as u64 != expected || found.is_null() {
             return Err("a routine the tracing start-up looks up is not there");
         }
     }

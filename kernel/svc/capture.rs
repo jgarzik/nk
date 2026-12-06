@@ -238,11 +238,13 @@ pub(in crate::svc) unsafe fn read<T: FromBytes>(
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if !mode.is_user() {
-        // SAFETY: kernel-mode caller contract; non-null checked above.
+    if !mode.is_user() && (ptr.addr() as u64) >= USER_PROBE_ADDRESS {
+        // SAFETY: kernel-mode caller contract; non-null kernel address checked above.
         return Ok(unsafe { ptr.read_unaligned() });
     }
-    probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
+    if mode.is_user() {
+        probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
+    }
     let user_ptr = user::UserPtr::<T>::new(ptr.addr()).ok_or(STATUS_ACCESS_VIOLATION)?;
     user::read_pod_user(user_ptr).map_err(|_| STATUS_ACCESS_VIOLATION)
 }
@@ -261,12 +263,14 @@ pub(in crate::svc) unsafe fn write<T: IntoBytes>(
     if ptr.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if !mode.is_user() {
-        // SAFETY: kernel-mode caller contract; non-null checked above.
+    if !mode.is_user() && (ptr.addr() as u64) >= USER_PROBE_ADDRESS {
+        // SAFETY: kernel-mode caller contract; non-null kernel address checked above.
         unsafe { ptr.write_unaligned(value) };
         return Ok(());
     }
-    probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
+    if mode.is_user() {
+        probe_read(ptr.addr(), size_of::<T>(), 1, mode)?;
+    }
     let user_ptr = user::UserPtr::<T>::new(ptr.addr()).ok_or(STATUS_ACCESS_VIOLATION)?;
     user::write_pod_user(user_ptr, &value).map_err(|_| STATUS_ACCESS_VIOLATION)
 }
@@ -331,12 +335,14 @@ pub(in crate::svc) unsafe fn copy_from_caller_raw(
     if src.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if !mode.is_user() {
+    if !mode.is_user() && (src.addr() as u64) >= USER_PROBE_ADDRESS {
         // SAFETY: `dst` and `src` are valid kernel pointers per caller contract.
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
         return Ok(());
     }
-    probe_read(src.addr(), len, 1, mode)?;
+    if mode.is_user() {
+        probe_read(src.addr(), len, 1, mode)?;
+    }
     let range = user::UserRange::new(src.addr(), len).ok_or(STATUS_ACCESS_VIOLATION)?;
     // SAFETY: `dst` is writable kernel memory per caller contract; `range` is validated.
     unsafe { user::copy_from_user_raw(dst, range) }.map_err(|_| STATUS_ACCESS_VIOLATION)
@@ -377,12 +383,14 @@ pub(in crate::svc) unsafe fn copy_to_caller_raw(
     if dst.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    if !mode.is_user() {
+    if !mode.is_user() && (dst.addr() as u64) >= USER_PROBE_ADDRESS {
         // SAFETY: `dst` and `src` are valid kernel pointers per caller contract.
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
         return Ok(());
     }
-    probe_read(dst.addr(), len, 1, mode)?;
+    if mode.is_user() {
+        probe_read(dst.addr(), len, 1, mode)?;
+    }
     let range = user::UserRange::new(dst.addr(), len).ok_or(STATUS_ACCESS_VIOLATION)?;
     // SAFETY: `src` is readable kernel memory per caller contract; `range` is validated.
     unsafe { user::copy_to_user_raw(range, src) }.map_err(|_| STATUS_ACCESS_VIOLATION)
@@ -448,33 +456,42 @@ pub(in crate::svc) unsafe fn capture_unicode_string(
     if ptr.is_null() {
         return Ok(Vec::new());
     }
-    if !mode.is_user() {
-        // SAFETY: kernel-mode caller contract.
-        return Ok(unsafe { crate::rtl::copy_unicode(ptr) });
-    }
-    // SAFETY: `read` probes and fault-copies from user memory.
+    // SAFETY: `read` reads kernel pointers directly and fault-copies user pointers
+    // (including probed user pointers forwarded by kernel drivers under `KernelMode`).
     let header = unsafe { read(ptr, mode) }?;
-    let units = probe::check_unicode_string(
-        header.Length,
-        header.MaximumLength,
-        header.Buffer.addr() as u64,
-        USER_PROBE_ADDRESS,
-    )
-    .map_err(map_probe)?;
+    let units = if mode.is_user() {
+        probe::check_unicode_string(
+            header.Length,
+            header.MaximumLength,
+            header.Buffer.addr() as u64,
+            USER_PROBE_ADDRESS,
+        )
+        .map_err(map_probe)?
+    } else {
+        usize::from(header.Length / 2)
+    };
     if units == 0 {
         return Ok(Vec::new());
     }
+    if header.Buffer.is_null() {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
     let byte_len = units * 2;
-    let range =
-        user::UserRange::new(header.Buffer.addr(), byte_len).ok_or(STATUS_ACCESS_VIOLATION)?;
     let mut out = Vec::new();
     if out.try_reserve_exact(units).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     out.resize(units, 0);
-    // SAFETY: `out` holds `byte_len` writable bytes; `range` is validated.
-    unsafe { user::copy_from_user_raw(out.as_mut_ptr().cast::<u8>(), range) }
-        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `out` holds `byte_len` writable bytes; `copy_from_caller_raw`
+    // routes any `< USER_PROBE_ADDRESS` buffer through `nk_fault_copy`.
+    unsafe {
+        copy_from_caller_raw(
+            out.as_mut_ptr().cast::<u8>(),
+            header.Buffer.cast::<u8>(),
+            byte_len,
+            mode,
+        )
+    }?;
     Ok(out)
 }
 

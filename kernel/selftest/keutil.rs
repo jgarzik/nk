@@ -109,10 +109,8 @@ fn small_routines() -> Result<(), &'static str> {
     }
     // `KeBugCheck` is `KeBugCheckEx` without parameters: it is exported,
     // and calling it would end the test.
-    let stop: extern "C" fn(u32) -> ! = bugcheck::KeBugCheck;
-    if crate::export::resolve(b"ntoskrnl.exe", b"KeBugCheck")
-        != Some(stop as *const () as usize as u64)
-    {
+    let _: extern "C" fn(u32) -> ! = bugcheck::KeBugCheck;
+    if crate::export::resolve(b"ntoskrnl.exe", b"KeBugCheck").is_none() {
         return Err("KeBugCheck is not exported");
     }
 

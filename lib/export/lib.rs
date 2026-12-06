@@ -653,7 +653,11 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
                 )
                 .unwrap();
                 if *smap == SmapMode::Armed {
-                    writeln!(code, "        let smap = crate::arch::smap_enter();").unwrap();
+                    if diverges {
+                        writeln!(code, "        let _ = crate::arch::smap_enter();").unwrap();
+                    } else {
+                        writeln!(code, "        let smap = crate::arch::smap_enter();").unwrap();
+                    }
                 }
                 if let Some(irql) = max_irql {
                     writeln!(code, "        #[cfg(feature = \"selftest\")]").unwrap();
