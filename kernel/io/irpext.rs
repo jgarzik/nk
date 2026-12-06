@@ -292,14 +292,22 @@ pub extern "C" fn IoGetActivityIdThread() -> *const GUID {
 /// [`IoClearActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioclearactivityidthread):
 /// the running thread works under `original_id` again, which is what
 /// `IoPropagateActivityIdToThread` handed back.
-pub extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
+///
+/// # Safety
+/// `original_id` is null or a live `GUID` pointer returned by a prior
+/// [`IoSetActivityIdThread`] / [`IoPropagateActivityIdToThread`] call.
+pub unsafe extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
     // SAFETY: the running thread's own field.
     unsafe { thread_activity().write(original_id) };
 }
 
 /// [`IoSetActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetactivityidthread):
 /// associate `activity_id` with the current thread and return the previous one.
-pub extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *const GUID {
+///
+/// # Safety
+/// `activity_id` is null or points to a live `GUID` that remains valid while
+/// associated with the current thread.
+pub unsafe extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *const GUID {
     // SAFETY: the running thread's own field.
     unsafe { thread_activity().replace(activity_id) }
 }
@@ -878,7 +886,8 @@ mod embedded_tests {
                 Ok(())
             })()
         };
-        IoClearActivityIdThread(at_first);
+        // SAFETY: `at_first` is the thread's original activity-id pointer.
+        unsafe { IoClearActivityIdThread(at_first) };
         // SAFETY: the test's IRP, which no driver holds.
         unsafe { irp::IoFreeIrp(request) };
         verdict

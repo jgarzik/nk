@@ -168,19 +168,37 @@ fn set_process(routine: usize, flags: u32) -> NTSTATUS {
 }
 
 /// [`PsSetCreateProcessNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutine).
-pub extern "C" fn PsSetCreateProcessNotifyRoutine(routine: *mut c_void, remove: u8) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE` function pointer that
+/// remains mapped until unregistered with `remove != 0`.
+pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
+    routine: *mut c_void,
+    remove: u8,
+) -> NTSTATUS {
     set_process(routine.addr(), if remove != 0 { REMOVE } else { 0 })
 }
 
 /// [`PsSetCreateProcessNotifyRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex).
-pub extern "C" fn PsSetCreateProcessNotifyRoutineEx(routine: *mut c_void, remove: u8) -> NTSTATUS {
+///
+/// # Safety
+/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
+/// that remains mapped until unregistered with `remove != 0`.
+pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
+    routine: *mut c_void,
+    remove: u8,
+) -> NTSTATUS {
     set_process(routine.addr(), EX | if remove != 0 { REMOVE } else { 0 })
 }
 
 const NOTIFY_SUBSYSTEMS: u32 = 0;
 
 /// [`PsSetCreateProcessNotifyRoutineEx2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex2).
-pub extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
+///
+/// # Safety
+/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
+/// that remains mapped until unregistered with `remove != 0`.
+pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
     notify_type: u32,
     routine: *mut c_void,
     remove: u8,

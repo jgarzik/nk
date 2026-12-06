@@ -587,7 +587,10 @@ pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
 
 /// `CcSetLoggedDataThreshold`: set dirty-page threshold for `log_handle` and
 /// schedule a lazy-writer scan if logged dirty pages already exceed it.
-pub extern "C" fn CcSetLoggedDataThreshold(
+///
+/// # Safety
+/// `log_handle` is null or a valid cache-manager log handle per the WDK contract.
+pub unsafe extern "C" fn CcSetLoggedDataThreshold(
     log_handle: *mut core::ffi::c_void,
     dirty_page_threshold: u32,
 ) {

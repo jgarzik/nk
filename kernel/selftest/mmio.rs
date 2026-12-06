@@ -229,14 +229,13 @@ fn contiguous() -> Result<i64, &'static str> {
         if pa + bytes as i64 - 1 > BELOW_4G {
             return Err("the memory is not below 4 GiB");
         }
+        let p = a.cast::<u8>();
         // SAFETY: `bytes` bytes just allocated.
-        unsafe {
-            let p = a.cast::<u8>();
-            if (0..bytes).any(|i| p.add(i).read() != 0) {
-                return Err("contiguous memory is not zeroed");
-            }
-            p.write_bytes(0xC3, bytes);
+        if (0..bytes).any(|i| unsafe { p.add(i).read() } != 0) {
+            return Err("contiguous memory is not zeroed");
         }
+        // SAFETY: `bytes` bytes just allocated.
+        unsafe { p.write_bytes(0xC3, bytes) };
         if MmGetVirtualForPhysical(pa + PAGE as i64 + 5) != a.wrapping_byte_add(PAGE + 5) {
             return Err("MmGetVirtualForPhysical does not lead back to the memory");
         }
@@ -254,7 +253,8 @@ fn contiguous() -> Result<i64, &'static str> {
             return Err("no contiguous memory within a boundary");
         }
         let run = run_of(b, 2 * PAGE);
-        MmFreeContiguousMemorySpecifyCache(b, 2 * PAGE, MM_NON_CACHED);
+        // SAFETY: `b` was allocated above and is no longer referenced.
+        unsafe { MmFreeContiguousMemorySpecifyCache(b, 2 * PAGE, MM_NON_CACHED) };
         match run {
             Some(start) if start % boundary == 0 && start > pa => Ok(pa),
             Some(_) => Err("the memory crosses its boundary or lies below its range"),
@@ -262,7 +262,8 @@ fn contiguous() -> Result<i64, &'static str> {
         }
     };
     let verdict = check();
-    MmFreeContiguousMemory(a);
+    // SAFETY: `a` was allocated above and is no longer referenced.
+    unsafe { MmFreeContiguousMemory(a) };
     verdict
 }
 
@@ -286,7 +287,8 @@ fn contiguous_refused() -> Result<(), &'static str> {
     ];
     for block in refused {
         if !block.is_null() {
-            MmFreeContiguousMemory(block);
+            // SAFETY: unexpected non-null allocation freed immediately.
+            unsafe { MmFreeContiguousMemory(block) };
             return Err("a request that cannot be met was given memory");
         }
     }

@@ -46,21 +46,8 @@ pub unsafe extern "C" fn FsRtlIsNameInExpression(
 /// The table itself, where drivers can read and nothing can write.
 static LEGAL: [u8; 128] = nk_rtl::legal::LEGAL_ANSI_CHARACTERS;
 
-/// A variable drivers import: it holds the address of the table.
-#[repr(transparent)]
-pub struct LegalVariable(*const u8);
-
-// SAFETY: immutable, and the pointer names an immutable static.
-unsafe impl Sync for LegalVariable {}
-
 /// `FsRtlLegalAnsiCharacterArray` (`ntifs.h`): for each character below
 /// 0x80, the file systems in whose names it is legal and whether it is
 /// a wildcard.
-pub static FsRtlLegalAnsiCharacterArray: LegalVariable = LegalVariable(LEGAL.as_ptr());
-
-impl LegalVariable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-}
+pub static FsRtlLegalAnsiCharacterArray: crate::export::Variable<&'static [u8; 128]> =
+    crate::export::Variable::new(&LEGAL);

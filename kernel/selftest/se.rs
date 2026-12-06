@@ -36,7 +36,7 @@ fn empty_acl(room: usize) -> Vec<u8> {
 fn well_known() -> Result<(), &'static str> {
     // SAFETY: the table and what it points to are immutable statics.
     unsafe {
-        let table = SeExports.table();
+        let table = SeExports.0.table();
         let bytes = |sid: *const u8| core::slice::from_raw_parts(sid, RtlLengthSid(sid) as usize);
         if bytes((*table).SeLocalSystemSid) != [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0] {
             return Err("the system's SID is not S-1-5-18");
@@ -172,7 +172,7 @@ fn descriptor() -> Result<(), &'static str> {
     let mut log = Vec::new();
     // SAFETY: every pointer names a local that outlives the calls.
     unsafe {
-        let table = SeExports.table();
+        let table = SeExports.0.table();
         let (system, admins, world) = (
             (*table).SeLocalSystemSid,
             (*table).SeAliasAdminsSid,
@@ -328,7 +328,7 @@ fn descriptor() -> Result<(), &'static str> {
 fn capture() -> Result<(), &'static str> {
     // SAFETY: every pointer names a local that outlives the calls.
     unsafe {
-        let table = SeExports.table();
+        let table = SeExports.0.table();
         let mut sd = core::mem::zeroed::<SECURITY_DESCRIPTOR>();
         let sd_ptr = &raw mut sd;
         let mut acl = empty_acl(ACL_ROOM);
@@ -419,7 +419,7 @@ fn device() -> Result<(), &'static str> {
     // used only while this test holds it or a handle to it.
     let result = unsafe {
         (|| {
-            let table = SeExports.table();
+            let table = SeExports.0.table();
             let mut acl = empty_acl(ACL_ROOM);
             // A list that claims more entries than it holds.
             let mut damaged = empty_acl(ACL_ROOM);

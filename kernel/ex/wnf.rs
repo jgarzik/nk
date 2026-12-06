@@ -466,7 +466,11 @@ pub unsafe extern "C" fn ExSubscribeWnfStateChange(
 /// `ExUnsubscribeWnfStateChange` (undocumented): end a subscription returned
 /// by [`ExSubscribeWnfStateChange`]. Null is a no-op; a non-null pointer that
 /// is not a live subscription stops the system.
-pub extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) {
+///
+/// # Safety
+/// `subscription` is null or a live handle returned by
+/// [`ExSubscribeWnfStateChange`] that has not already been unsubscribed.
+pub unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) {
     if subscription.is_null() {
         return;
     }

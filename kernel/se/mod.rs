@@ -96,7 +96,15 @@ static HIGH: Sid = well_known(16, &[0x3000]);
 static SYSTEM: Sid = well_known(16, &[0x4000]);
 static WIN_TCB: Sid = well_known(19, &[1024, 8192]);
 
-struct Exports(SE_EXPORTS);
+#[repr(transparent)]
+pub struct Exports(SE_EXPORTS);
+
+impl Exports {
+    /// The underlying `SE_EXPORTS` table pointer.
+    pub fn table(&self) -> *const SE_EXPORTS {
+        &raw const self.0
+    }
+}
 
 // SAFETY: immutable, and every pointer in it names an immutable static.
 unsafe impl Sync for Exports {}
@@ -176,15 +184,9 @@ static EXPORTS: Exports = Exports(SE_EXPORTS {
     SeDelegateSessionUserImpersonatePrivilege: privilege(36),
 });
 
-/// A variable drivers import: it holds the address of the table.
-#[repr(transparent)]
-pub struct ExportsVariable(*const SE_EXPORTS);
-
-// SAFETY: immutable, and the pointer names an immutable static.
-unsafe impl Sync for ExportsVariable {}
-
 /// `SeExports` (`ntifs.h`): the kernel's well-known SIDs and privileges.
-pub static SeExports: ExportsVariable = ExportsVariable(&raw const EXPORTS.0);
+pub static SeExports: crate::export::Variable<&'static Exports> =
+    crate::export::Variable::new(&EXPORTS);
 
 /// Static immutable public default DACL (`ACL` revision 2, 2 ACEs):
 /// - `ACCESS_ALLOWED_ACE` granting `GENERIC_ALL` (`0x1000_0000`) to `SYSTEM` (`S-1-5-18`)
@@ -192,7 +194,7 @@ pub static SeExports: ExportsVariable = ExportsVariable(&raw const EXPORTS.0);
 ///
 /// Total size: 8 (ACL) + 20 (SYSTEM ACE) + 20 (WORLD ACE) = 48 bytes.
 #[repr(C, align(8))]
-struct StaticAcl([u8; 48]);
+pub struct StaticAcl([u8; 48]);
 
 static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
     // ACL header: AclRevision=2, Sbz1=0, AclSize=48, AceCount=2, Sbz2=0
@@ -203,33 +205,9 @@ static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
     0, 0, 20, 0, 0x00, 0x00, 0x00, 0xA0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
 ]);
 
-/// Exported pointer variable holding the address of an immutable ACL.
-#[repr(transparent)]
-pub struct AclVariable(*const u8);
-
-// SAFETY: points to immutable static `PUBLIC_DEFAULT_DACL_BYTES`.
-unsafe impl Sync for AclVariable {}
-
-impl AclVariable {
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-}
-
 /// `SePublicDefaultDacl` (`ntifs.h`): pointer to the kernel's public default DACL.
-pub static SePublicDefaultDacl: AclVariable = AclVariable(PUBLIC_DEFAULT_DACL_BYTES.0.as_ptr());
-
-impl ExportsVariable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-
-    /// The table.
-    pub fn table(&self) -> *const SE_EXPORTS {
-        self.0
-    }
-}
+pub static SePublicDefaultDacl: crate::export::Variable<&'static StaticAcl> =
+    crate::export::Variable::new(&PUBLIC_DEFAULT_DACL_BYTES);
 
 /// The length a SID says it has.
 ///
@@ -2296,7 +2274,7 @@ pub fn default_device_sd() -> Option<*mut u8> {
     let mut sd = core::mem::MaybeUninit::<SECURITY_DESCRIPTOR>::zeroed();
     // SAFETY: local buffers and immutable `SeExports` well-known SIDs.
     unsafe {
-        let table = SeExports.table();
+        let table = SeExports.0.table();
         let sd_ptr = sd.as_mut_ptr();
         if RtlCreateSecurityDescriptor(sd_ptr, 1) != STATUS_SUCCESS {
             return None;

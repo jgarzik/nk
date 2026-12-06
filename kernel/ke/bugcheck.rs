@@ -29,16 +29,8 @@ use nk_ntabi::ke::{
 /// address its import is bound to. Zero until the system stops with a
 /// Windows code and parameters.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KiBugCheckData words published by stopping CPU for driver callbacks
-pub struct BugCheckData([AtomicUsize; 5]);
-
-impl BugCheckData {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        (&raw const self.0).cast()
-    }
-}
-
-pub static KiBugCheckData: BugCheckData = BugCheckData([const { AtomicUsize::new(0) }; 5]);
+pub static KiBugCheckData: crate::export::Variable<[AtomicUsize; 5]> =
+    crate::export::Variable::new([const { AtomicUsize::new(0) }; 5]);
 
 /// Note the code and parameters of the stop that has begun. Called by
 /// the one processor that stops the system.

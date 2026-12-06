@@ -20,24 +20,12 @@ use nk_ntabi::process as layout;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 use nk_ntabi::thread as thread_layout;
 
-/// A variable a driver imports that holds a process: the import is
-/// bound to its address, and the driver reads the pointer.
-// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
-#[repr(transparent)]
-pub struct ProcessVariable(AtomicPtr<Process>);
-
-impl ProcessVariable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-}
-
 /// `PsInitialSystemProcess` (`ntddk.h`):
 /// the System process. Written once, before the first thread and long
 /// before the first driver.
-pub static PsInitialSystemProcess: ProcessVariable =
-    ProcessVariable(AtomicPtr::new(core::ptr::null_mut()));
+// ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
+pub static PsInitialSystemProcess: crate::export::Variable<AtomicPtr<Process>> =
+    crate::export::Variable::new(AtomicPtr::new(core::ptr::null_mut()));
 
 /// The next thread id. Process and thread ids come from one sequence
 /// of multiples of four, as on Windows; the System process has the

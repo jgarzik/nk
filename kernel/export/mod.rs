@@ -35,6 +35,34 @@ impl State {
     }
 }
 
+/// A kernel variable exported to drivers: the PE import binder resolves a
+/// driver's IAT slot to `self.address()`, which has the exact layout of `T`.
+///
+/// Exported pointer variables hold `&'static U` (for any `U: Sync`), avoiding
+/// hand-rolled `unsafe impl Sync` wrappers per subsystem.
+#[repr(transparent)]
+pub struct Variable<T>(pub(crate) T);
+
+impl<T> Variable<T> {
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// The address drivers import.
+    pub const fn address(&'static self) -> *const () {
+        (&raw const self.0).cast()
+    }
+}
+
+impl<T> Variable<&'static T> {
+    /// The pointed-to static object address that drivers read from this
+    /// exported pointer variable.
+    #[cfg(feature = "selftest")]
+    pub const fn value(&self) -> *const T {
+        core::ptr::from_ref(self.0)
+    }
+}
+
 /// Hardware SMAP/PAN policy of an exported symbol.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SmapMode {

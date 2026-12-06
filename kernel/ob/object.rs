@@ -1097,86 +1097,80 @@ pub fn init(seed: u64) {
     }
 }
 
-/// A variable a driver imports to name a type: it holds the type's
-/// address.
-#[repr(transparent)]
-pub struct TypeVariable(*const ObjectType);
-
-// SAFETY: immutable, and the pointer names a static.
-unsafe impl Sync for TypeVariable {}
+/// A variable a driver imports to name a type: it holds the type's address.
+pub type TypeVariable = crate::export::Variable<&'static ObjectType>;
 
 /// [`ExEventObjectType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/object-reference-tracing-with-tags):
 /// what a driver passes to `ObReferenceObjectByHandle` to insist on an
 /// event.
-pub static ExEventObjectType: TypeVariable = TypeVariable(&raw const EVENT_TYPE);
-pub static TmTransactionManagerObjectType: TypeVariable = TypeVariable(&raw const TM_TYPE);
-pub static TmResourceManagerObjectType: TypeVariable = TypeVariable(&raw const RM_TYPE);
-pub static TmEnlistmentObjectType: TypeVariable = TypeVariable(&raw const EN_TYPE);
-pub static TmTransactionObjectType: TypeVariable = TypeVariable(&raw const TX_TYPE);
+pub static ExEventObjectType: TypeVariable = TypeVariable::new(&EVENT_TYPE);
+pub static TmTransactionManagerObjectType: TypeVariable = TypeVariable::new(&TM_TYPE);
+pub static TmResourceManagerObjectType: TypeVariable = TypeVariable::new(&RM_TYPE);
+pub static TmEnlistmentObjectType: TypeVariable = TypeVariable::new(&EN_TYPE);
+pub static TmTransactionObjectType: TypeVariable = TypeVariable::new(&TX_TYPE);
 
 /// [`PsThreadType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle):
 /// what a driver passes to insist on a thread.
-pub static PsThreadType: TypeVariable = TypeVariable(&raw const THREAD_TYPE);
+pub static PsThreadType: TypeVariable = TypeVariable::new(&THREAD_TYPE);
 
 /// [`PsProcessType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle):
 /// what a driver passes to insist on a process.
-pub static PsProcessType: TypeVariable = TypeVariable(&raw const PROCESS_TYPE);
+pub static PsProcessType: TypeVariable = TypeVariable::new(&PROCESS_TYPE);
 
 /// `IoDeviceObjectType` (`wdm.h`): what a driver passes to insist on a
 /// device.
-pub static IoDeviceObjectType: TypeVariable = TypeVariable(&raw const DEVICE_TYPE);
+pub static IoDeviceObjectType: TypeVariable = TypeVariable::new(&DEVICE_TYPE);
 
 /// [`IoFileObjectType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle):
 /// what a driver passes to insist on an open file.
-pub static IoFileObjectType: TypeVariable = TypeVariable(&raw const FILE_TYPE);
+pub static IoFileObjectType: TypeVariable = TypeVariable::new(&FILE_TYPE);
 
 /// [`PsJobType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
 /// what a driver passes to insist on a job. A file system asks for the
 /// job behind a handle a requestor gave it, to find the job's silo;
 /// with no jobs, every such handle names something else and is refused
 /// as the wrong type.
-pub static PsJobType: TypeVariable = TypeVariable(&raw const JOB_TYPE);
+pub static PsJobType: TypeVariable = TypeVariable::new(&JOB_TYPE);
 
 /// `MmSectionObjectType`: what a driver passes to `ObReferenceObjectByHandle`
 /// to insist on a section object.
-pub static MmSectionObjectType: TypeVariable = TypeVariable(&raw const SECTION_TYPE);
+pub static MmSectionObjectType: TypeVariable = TypeVariable::new(&SECTION_TYPE);
 
 /// `ExSemaphoreObjectType`: semaphore dispatcher object type variable.
-pub static ExSemaphoreObjectType: TypeVariable = TypeVariable(&raw const SEMAPHORE_TYPE);
+pub static ExSemaphoreObjectType: TypeVariable = TypeVariable::new(&SEMAPHORE_TYPE);
 
 /// `LpcPortObjectType`: ALPC/LPC port object type variable.
-pub static LpcPortObjectType: TypeVariable = TypeVariable(&raw const ALPC_PORT_TYPE);
+pub static LpcPortObjectType: TypeVariable = TypeVariable::new(&ALPC_PORT_TYPE);
 
 /// `ExWindowStationObjectType`: Win32k window station object type variable.
-pub static ExWindowStationObjectType: TypeVariable = TypeVariable(&raw const WINDOW_STATION_TYPE);
+pub static ExWindowStationObjectType: TypeVariable = TypeVariable::new(&WINDOW_STATION_TYPE);
 
 /// `ExDesktopObjectType`: Win32k desktop object type variable.
-pub static ExDesktopObjectType: TypeVariable = TypeVariable(&raw const DESKTOP_TYPE);
+pub static ExDesktopObjectType: TypeVariable = TypeVariable::new(&DESKTOP_TYPE);
 
 /// `ExCompositionObjectType`: Win32k composition object type variable.
-pub static ExCompositionObjectType: TypeVariable = TypeVariable(&raw const COMPOSITION_TYPE);
+pub static ExCompositionObjectType: TypeVariable = TypeVariable::new(&COMPOSITION_TYPE);
 
 /// `ExRawInputManagerObjectType`: Win32k raw input manager object type variable.
-pub static ExRawInputManagerObjectType: TypeVariable =
-    TypeVariable(&raw const RAW_INPUT_MANAGER_TYPE);
+pub static ExRawInputManagerObjectType: TypeVariable = TypeVariable::new(&RAW_INPUT_MANAGER_TYPE);
 
 /// `ExCoreMessagingObjectType`: Win32k core messaging object type variable.
-pub static ExCoreMessagingObjectType: TypeVariable = TypeVariable(&raw const CORE_MESSAGING_TYPE);
+pub static ExCoreMessagingObjectType: TypeVariable = TypeVariable::new(&CORE_MESSAGING_TYPE);
 
 /// `ExActivationObjectType`: Win32k activation object type variable.
-pub static ExActivationObjectType: TypeVariable = TypeVariable(&raw const ACTIVATION_TYPE);
+pub static ExActivationObjectType: TypeVariable = TypeVariable::new(&ACTIVATION_TYPE);
 
 /// `ExTimerObjectType`: timer object type variable.
-pub static ExTimerObjectType: TypeVariable = TypeVariable(&raw const TIMER_TYPE);
+pub static ExTimerObjectType: TypeVariable = TypeVariable::new(&TIMER_TYPE);
 
 /// `PsPartitionType`: memory partition object type variable.
-pub static PsPartitionType: TypeVariable = TypeVariable(&raw const PARTITION_TYPE);
+pub static PsPartitionType: TypeVariable = TypeVariable::new(&PARTITION_TYPE);
 
 /// `IoDriverObjectType`: driver object type variable.
-pub static IoDriverObjectType: TypeVariable = TypeVariable(&raw const DRIVER_TYPE);
+pub static IoDriverObjectType: TypeVariable = TypeVariable::new(&DRIVER_TYPE);
 
 /// `SeTokenObjectType`: access token object type variable.
-pub static SeTokenObjectType: TypeVariable = TypeVariable(&raw const TOKEN_TYPE);
+pub static SeTokenObjectType: TypeVariable = TypeVariable::new(&TOKEN_TYPE);
 
 /// `ObCheckObjectAccess`: evaluate `access_state`'s remaining desired access
 /// against `object`'s security descriptor using `SeAccessCheck`.
@@ -1763,19 +1757,6 @@ pub(crate) fn compare_objects(
         Ok(STATUS_SUCCESS)
     } else {
         Err(0xC000_01AC_u32 as i32) // STATUS_NOT_SAME_OBJECT
-    }
-}
-
-impl TypeVariable {
-    /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
-        core::ptr::from_ref(self).cast()
-    }
-
-    /// The value drivers read from it.
-    #[cfg(feature = "selftest")]
-    pub fn value(&self) -> *const ObjectType {
-        self.0
     }
 }
 

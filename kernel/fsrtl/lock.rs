@@ -524,7 +524,11 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
 }
 
 /// [`FsRtlAllocateFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocatefilelock).
-pub extern "C" fn FsRtlAllocateFileLock(
+///
+/// # Safety
+/// `complete` and `unlock`, when non-null, are valid WDK
+/// `PCOMPLETE_LOCK_IRP_ROUTINE` / `PUNLOCK_ROUTINE` function pointers.
+pub unsafe extern "C" fn FsRtlAllocateFileLock(
     complete: *mut c_void,
     unlock: *mut c_void,
 ) -> *mut FILE_LOCK {

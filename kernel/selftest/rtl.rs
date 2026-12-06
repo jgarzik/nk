@@ -724,7 +724,7 @@ fn sid() -> Result<(), &'static str> {
         }
         *RtlSubAuthoritySid(one, 0) = 32;
         *RtlSubAuthoritySid(one, 1) = 544;
-        let table = SeExports.table();
+        let table = SeExports.0.table();
         if RtlLengthSid(one) != 16
             || RtlValidSid(one) != 1
             || RtlEqualSid(one, (*table).SeAliasAdminsSid) != 1

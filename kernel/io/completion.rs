@@ -650,7 +650,11 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
 
 /// `IoAllocateMiniCompletionPacket`: allocate and initialize an
 /// `IO_MINI_COMPLETION_PACKET_USER` (80 bytes, `PacketType = 4`, `Allocated = 1`).
-pub extern "C" fn IoAllocateMiniCompletionPacket(
+///
+/// # Safety
+/// `callback`, when `Some`, is a valid WDK mini-completion callback that may be
+/// invoked with `context` until freed.
+pub unsafe extern "C" fn IoAllocateMiniCompletionPacket(
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
 ) -> *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER {
