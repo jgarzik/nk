@@ -14,11 +14,6 @@ s1_allowlist = [
     "kernel/cc/throttle.rs::insert",
     "kernel/ex/pushlock.rs::take",
     "kernel/hal/bus.rs::make",
-    "kernel/io/driver.rs::unload",
-    "kernel/io/mount.rs::dismount",
-    "kernel/io/raw.rs::vcb",
-    "kernel/io/wmi.rs::deregister",
-    "kernel/io/wmi.rs::register",
     "kernel/ke/apc.rs::queue",
     "kernel/ke/dpc.rs::drain",
     "kernel/ke/dpc.rs::plant",
@@ -54,8 +49,6 @@ s1_allowlist = [
     "kernel/mm/writer.rs::write_one_cluster",
     "kernel/ob/handle.rs::reference_for",
     "kernel/ob/mod.rs::open_by_name_typed",
-    "kernel/po/fx.rs::with",
-    "kernel/po/request.rs::with_wait_wake",
     "kernel/ps/cid.rs::try_reference_thread_by_body",
     "kernel/ps/mod.rs::system_thread",
     "kernel/ps/notify.rs::notify_image_load",
@@ -90,15 +83,15 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1051
-unsafe_stmts = 13367
-safe_fn_raw_ptr = 306
-unsafe_impl_send_sync = 83
+unsafe_stmts = 13358
+safe_fn_raw_ptr = 295
+unsafe_impl_send_sync = 80
 missing_invariants = 20
 per_the_contract_safe = 33
-per_the_contract_interior = 771
+per_the_contract_interior = 770
 mode_lowering = 82
 dot_body = 17
-provenance = 253
+provenance = 250
 ignored_user_params = 56
 atomics = 152
 seq_cst = 71
@@ -246,15 +239,15 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 199
-unsafe_stmts = 2933
-safe_fn_raw_ptr = 35
-unsafe_impl_send_sync = 9
+unsafe_stmts = 2926
+safe_fn_raw_ptr = 30
+unsafe_impl_send_sync = 6
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 168
+per_the_contract_interior = 167
 mode_lowering = 12
 dot_body = 0
-provenance = 39
+provenance = 38
 ignored_user_params = 11
 atomics = 10
 seq_cst = 20
@@ -351,15 +344,15 @@ seq_cst = 0
 
 [subsystems.po]
 interior_unsafe_fn = 14
-unsafe_stmts = 238
-safe_fn_raw_ptr = 19
+unsafe_stmts = 236
+safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 9
 mode_lowering = 0
 dot_body = 0
-provenance = 6
+provenance = 4
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0

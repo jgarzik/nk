@@ -16,10 +16,10 @@ use crate::ke::bugcheck::KeBugCheckEx;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{self, irql};
 use crate::mm::pool;
-use crate::ob::object::{self, ObRef};
+use crate::ob::object::{ObRef, Opaque};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, GUID, WORK_QUEUE_ITEM};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
@@ -82,11 +82,35 @@ struct Part {
     perf_states: Option<(u32, usize)>,
 }
 
+/// Non-null pointer to a pool-allocated [`Fx`] tracked in [`Power::fx`].
+///
+/// # Invariants
+/// Points to a live pool-allocated `Fx` while present in `POWER.fx` or
+/// `POWER.fx_work`, or while pinned by a non-zero `Fx::serving` count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FxPtr(NonNull<Fx>);
+
+// SAFETY: `Fx` lives in non-paged pool and is accessed only under `POWER`
+// (or exclusively during `finish_unregister` after `serving` drains to zero).
+unsafe impl Send for FxPtr {}
+
+impl FxPtr {
+    #[inline]
+    fn as_ptr(self) -> *mut Fx {
+        self.0.as_ptr()
+    }
+
+    #[inline]
+    fn addr(self) -> usize {
+        self.0.as_ptr().addr()
+    }
+}
+
 /// A registered device. Its address is the driver's handle. Read and
 /// written under [`POWER`].
 struct Fx {
-    /// The bottom of the device's stack, held by a pointer reference.
-    base: *mut DEVICE_OBJECT,
+    /// The bottom of the device's stack, held by an owned OB reference.
+    base: ObRef<DEVICE_OBJECT>,
     callbacks: PO_FX_CALLBACKS,
     /// `DirectedPowerUpCallback` and `DirectedPowerDownCallback`.
     #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
@@ -119,20 +143,14 @@ struct Fx {
 /// The one work item that makes the callbacks owed to drivers that
 /// asked for them from another thread: queued when a device comes to
 /// be on the list and no worker is serving it (`Power::fx_working`).
-struct WorkItem(UnsafeCell<WORK_QUEUE_ITEM>);
-
-// SAFETY: touched only by the work queue's routines, and queued only
-// while it is on no queue, which `Power::fx_working` sees to.
-unsafe impl Sync for WorkItem {}
-
-static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
+static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
     List: LIST_ENTRY {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
     WorkerRoutine: crate::ke::seh::DriverFn::some(serve),
     Parameter: core::ptr::null_mut(),
-}));
+});
 
 /// Stop the system as the pinned kernel does for a driver's misuse of
 /// the framework.
@@ -140,19 +158,23 @@ fn misuse(code: usize, p2: usize, p3: usize, p4: usize) -> ! {
     KeBugCheckEx(INTERNAL_POWER_ERROR, code, p2, p3, p4)
 }
 
-/// Run `f` on the device `handle` names, under the lock. A handle that
+/// Run `f` on the device `handle_addr` names, under the lock. A handle that
 /// names no registered device is a driver's error that Windows does
 /// not check for; NK stops, naming `routine`.
-fn with<R>(routine: &str, handle: *mut c_void, f: impl FnOnce(&mut Power, &mut Fx) -> R) -> R {
+fn with<R>(
+    routine: &str,
+    handle_addr: usize,
+    f: impl FnOnce(&mut Power, FxPtr, &mut Fx) -> R,
+) -> R {
     let mut power = POWER.lock();
-    if !power.fx.contains(&handle.addr()) {
+    let Some(ptr) = power.fx.iter().copied().find(|p| p.addr() == handle_addr) else {
         crate::kd::bugcheck(format_args!(
-            "{routine}: {handle:p} is not a device registered with PoFxRegisterDevice"
+            "{routine}: {handle_addr:#x} is not a device registered with PoFxRegisterDevice"
         ));
-    }
-    // SAFETY: a device on the list is a live `Fx`, NK's own memory,
-    // which only code holding the lock touches.
-    f(&mut power, unsafe { &mut *handle.cast::<Fx>() })
+    };
+    // SAFETY: `ptr` was found in `power.fx`, so it points to a live `Fx` in
+    // NK's pool accessed exclusively under `POWER`.
+    f(&mut power, ptr, unsafe { &mut *ptr.as_ptr() })
 }
 
 /// Run `f` on a device that is known to be live: one a worker is
@@ -160,20 +182,20 @@ fn with<R>(routine: &str, handle: *mut c_void, f: impl FnOnce(&mut Power, &mut F
 /// registered.
 ///
 /// # Safety
-/// `handle` is a registered device, or one whose `serving` count the
+/// `fx_ptr` is a registered device, or one whose `serving` count the
 /// caller holds.
-unsafe fn locked<R>(handle: *mut c_void, f: impl FnOnce(&mut Power, &mut Fx) -> R) -> R {
+unsafe fn locked<R>(fx_ptr: FxPtr, f: impl FnOnce(&mut Power, &mut Fx) -> R) -> R {
     let mut power = POWER.lock();
     // SAFETY: per the contract; touched under the lock only.
-    f(&mut power, unsafe { &mut *handle.cast::<Fx>() })
+    f(&mut power, unsafe { &mut *fx_ptr.as_ptr() })
 }
 
 /// The component `index` of `fx`; an index past the last stops the
 /// system, as on Windows.
-fn part(fx: &mut Fx, handle: *mut c_void, index: u32) -> &mut Part {
+fn part(fx: &mut Fx, handle_addr: usize, index: u32) -> &mut Part {
     match fx.parts.get_mut(index as usize) {
         Some(part) => part,
-        None => misuse(FX_BAD_ARGUMENT, handle.addr(), index as usize, 2),
+        None => misuse(FX_BAD_ARGUMENT, handle_addr, index as usize, 2),
     }
 }
 
@@ -196,7 +218,7 @@ fn signal_rest(event: Option<alloc::sync::Arc<RestEvent>>) {
 /// Put `fx` on the worker's list. Returns whether a worker is to be
 /// started ([`start_worker`], once the lock is released). The list was
 /// given room for every registered device when each was registered.
-fn enqueue(power: &mut Power, fx: &mut Fx, handle: *mut c_void) -> bool {
+fn enqueue(power: &mut Power, fx: &mut Fx, fx_ptr: FxPtr) -> bool {
     // Never re-enqueue a device that is unregistering (`!fx.leaving.is_null()`):
     // `unlink_locked` already detached it from `power.fx` and is waiting for
     // active `ServingPin`s to drain before freeing `Fx`.
@@ -204,14 +226,14 @@ fn enqueue(power: &mut Power, fx: &mut Fx, handle: *mut c_void) -> bool {
         return false;
     }
     fx.queued = true;
-    power.fx_work.push(handle.addr());
+    power.fx_work.push(fx_ptr);
     !core::mem::replace(&mut power.fx_working, true)
 }
 
 fn start_worker() {
     // SAFETY: the item is on no queue: a worker is started only when
     // none is at work or queued.
-    unsafe { ExQueueWorkItem(WORKER.0.get(), DELAYED_WORK_QUEUE) };
+    unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
 }
 
 /// Give the IRQL a callback was raised for back, if the callback is
@@ -238,12 +260,12 @@ unsafe fn lower(context: *mut c_void) {
 /// # Safety
 /// As [`locked`]; any `step` was just claimed from `part.state.owed()` on
 /// this device and component, and the device's callbacks may be called.
-unsafe fn drive(handle: *mut c_void, index: u32, mut step: Option<(Tell, usize, PO_FX_CALLBACKS)>) {
+unsafe fn drive(fx_ptr: FxPtr, index: u32, mut step: Option<(Tell, usize, PO_FX_CALLBACKS)>) {
     loop {
         let Some((tell, context, callbacks)) = step.take().or_else(|| {
-            // SAFETY: `handle` is pinned by the caller's `serving` count.
+            // SAFETY: `fx_ptr` is pinned by the caller's `serving` count.
             let (first, rest_ev) = unsafe {
-                locked(handle, |_, fx| {
+                locked(fx_ptr, |_, fx| {
                     let (context, callbacks) = (fx.context, fx.callbacks);
                     let part = &mut fx.parts[index as usize];
                     let first = part.state.owed().map(|t| (t, context, callbacks));
@@ -266,9 +288,9 @@ unsafe fn drive(handle: *mut c_void, index: u32, mut step: Option<(Tell, usize, 
                     // stays as it is, its transition never finished.
                     unsafe { seh::call(routine.addr(), arguments, &Guard::Nothing) };
                 }
-                // SAFETY: `handle` is pinned by the caller's `serving` count.
+                // SAFETY: `fx_ptr` is pinned by the caller's `serving` count.
                 unsafe {
-                    locked(handle, |_, fx| {
+                    locked(fx_ptr, |_, fx| {
                         let (context, callbacks) = (fx.context, fx.callbacks);
                         let part = &mut fx.parts[index as usize];
                         part.state.told_active();
@@ -292,9 +314,9 @@ unsafe fn drive(handle: *mut c_void, index: u32, mut step: Option<(Tell, usize, 
                     unsafe { seh::call(routine.addr(), arguments, &guard) };
                     irql::lower(old);
                 }
-                // SAFETY: `handle` is pinned by the caller's `serving` count.
+                // SAFETY: `fx_ptr` is pinned by the caller's `serving` count.
                 unsafe {
-                    locked(handle, |_, fx| {
+                    locked(fx_ptr, |_, fx| {
                         let (context, callbacks) = (fx.context, fx.callbacks);
                         let part = &mut fx.parts[index as usize];
                         if routine.is_null() {
@@ -319,13 +341,13 @@ unsafe fn drive(handle: *mut c_void, index: u32, mut step: Option<(Tell, usize, 
 /// Wait until component `index` is at rest.
 ///
 /// # Safety
-/// `handle` is a registered device and stays one; the caller is below
+/// `fx_ptr` is a registered device and stays one; the caller is below
 /// `DISPATCH_LEVEL`.
-unsafe fn await_rest(handle: *mut c_void, index: u32) {
+unsafe fn await_rest(fx_ptr: FxPtr, index: u32) {
     loop {
         // SAFETY: per the contract.
         let (at_rest, rest) = unsafe {
-            locked(handle, |_, fx| {
+            locked(fx_ptr, |_, fx| {
                 let part = &fx.parts[index as usize];
                 (part.state.at_rest(), alloc::sync::Arc::clone(&part.rest))
             })
@@ -339,7 +361,7 @@ unsafe fn await_rest(handle: *mut c_void, index: u32) {
         unsafe { ke::wait::KeClearEvent(rest.as_ptr()) };
         // SAFETY: per the contract.
         let now_at_rest =
-            unsafe { locked(handle, |_, fx| fx.parts[index as usize].state.at_rest()) };
+            unsafe { locked(fx_ptr, |_, fx| fx.parts[index as usize].state.at_rest()) };
         if now_at_rest {
             // SAFETY: re-signal in case another waiter is sleeping on `rest`.
             unsafe { ke::wait::KeSetEvent(rest.as_ptr(), 0, 0) };
@@ -363,22 +385,22 @@ unsafe extern "C" fn serve(_: *mut c_void) {
                 power.fx_working = false;
                 None
             } else {
-                let handle = power.fx_work.remove(0);
+                let fx_ptr = power.fx_work.remove(0);
                 // SAFETY: a device on the list is live; under the
                 // lock.
-                let fx = unsafe { &mut *(handle as *mut Fx) };
+                let fx = unsafe { &mut *fx_ptr.as_ptr() };
                 fx.queued = false;
                 fx.serving += 1;
-                Some((handle as *mut c_void, fx.parts.len() as u32))
+                Some((fx_ptr, fx.parts.len() as u32))
             }
         };
-        let Some((handle, parts)) = next else {
+        let Some((fx_ptr, parts)) = next else {
             return;
         };
-        seh::drop_on_unwind(ServingPin(handle), |_| {
+        seh::drop_on_unwind(ServingPin(fx_ptr), |_| {
             for index in 0..parts {
-                // SAFETY: `handle` is pinned by `ServingPin` across the loop.
-                unsafe { drive(handle, index, None) };
+                // SAFETY: `fx_ptr` is pinned by `ServingPin` across the loop.
+                unsafe { drive(fx_ptr, index, None) };
             }
         });
     }
@@ -562,15 +584,15 @@ pub unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
 /// Unlink a live PoFx registration under `POWER`, returning `(wait, drained_vecs)`.
 ///
 /// # Safety
-/// Caller holds `POWER`, `handle` is present in `power.fx`, and `quiet` is a
+/// Caller holds `POWER`, `fx_ptr` is present in `power.fx`, and `quiet` is a
 /// live, initialized `KEVENT` that remains alive until any `wait` finishes.
 unsafe fn unlink_locked(
     power: &mut super::Power,
-    handle: usize,
+    fx_ptr: FxPtr,
     quiet: *mut KEVENT,
-) -> (bool, Vec<usize>, Vec<usize>) {
-    power.fx.retain(|&live| live != handle);
-    power.fx_work.retain(|&queued| queued != handle);
+) -> (bool, Vec<FxPtr>, Vec<FxPtr>) {
+    power.fx.retain(|&live| live != fx_ptr);
+    power.fx_work.retain(|&queued| queued != fx_ptr);
     let (old_fx, old_work) = if power.fx.is_empty() {
         // Empty lists hold no memory; drop buffers outside the lock.
         (
@@ -580,14 +602,14 @@ unsafe fn unlink_locked(
     } else {
         (Vec::new(), Vec::new())
     };
-    // SAFETY: `handle` was present in `power.fx`, so it points to a live `Fx`.
-    let fx = unsafe { &mut *core::ptr::with_exposed_provenance_mut::<Fx>(handle) };
-    // SAFETY: `fx.base` is kept alive by the registration.
+    // SAFETY: `fx_ptr` was present in `power.fx`, so it points to a live `Fx`.
+    let fx = unsafe { &mut *fx_ptr.as_ptr() };
+    // SAFETY: `fx.base` owns a live OB reference to the PDO.
     unsafe {
-        let block = (*(*fx.base).DeviceObjectExtension)
+        let block = (*(*fx.base.as_ptr()).DeviceObjectExtension)
             .Dope
             .cast::<super::Dope>();
-        if !block.is_null() && (*block).fx == handle {
+        if !block.is_null() && (*block).fx == fx_ptr.addr() {
             (*block).fx = 0;
         }
     }
@@ -601,20 +623,19 @@ unsafe fn unlink_locked(
 /// Complete teardown of an unlinked PoFx registration outside `POWER`.
 ///
 /// # Safety
-/// `handle` has been unlinked from `POWER` and `quiet` was registered as its
+/// `fx_ptr` has been unlinked from `POWER` and `quiet` was registered as its
 /// `leaving` event if `wait` is true.
-unsafe fn finish_unregister(handle: *mut c_void, wait: bool, quiet: *mut KEVENT) {
+unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
     // SAFETY: the device is off every list: nothing reaches it now but
-    // the workers counted in `serving`, which this waits for.
+    // the workers counted in `serving`, which this waits for. Dropping `Fx`
+    // releases `Fx::base`'s `ObRef<DEVICE_OBJECT>` outside `POWER`.
     unsafe {
         if wait {
             ke::wait::wait(Some(quiet.cast()), None);
         }
-        let fx = handle.cast::<Fx>();
-        let base = (*fx).base;
+        let fx = fx_ptr.as_ptr();
         fx.drop_in_place();
         let _ = pool::free(fx.cast());
-        object::dereference(base.cast());
     }
 }
 
@@ -641,9 +662,13 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
             } else {
                 (*block).fx_prepared = false;
                 let left = core::mem::replace(&mut (*block).fx, 0);
-                if left != 0 && power.fx.contains(&left) {
-                    let (wait, old_fx, old_work) = unlink_locked(&mut power, left, &raw mut quiet);
-                    (Some((left, wait)), old_fx, old_work)
+                if let Some(fx_ptr) = (left != 0)
+                    .then(|| power.fx.iter().copied().find(|p| p.addr() == left))
+                    .flatten()
+                {
+                    let (wait, old_fx, old_work) =
+                        unlink_locked(&mut power, fx_ptr, &raw mut quiet);
+                    (Some((fx_ptr, wait)), old_fx, old_work)
                 } else {
                     (None, Vec::new(), Vec::new())
                 }
@@ -651,15 +676,9 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
         }
     };
     drop((old_fx, old_work));
-    if let Some((left, wait)) = claimed {
-        // SAFETY: `left` was atomically claimed and unlinked under `POWER`.
-        unsafe {
-            finish_unregister(
-                core::ptr::with_exposed_provenance_mut(left),
-                wait,
-                &raw mut quiet,
-            )
-        };
+    if let Some((fx_ptr, wait)) = claimed {
+        // SAFETY: `fx_ptr` was atomically claimed and unlinked under `POWER`.
+        unsafe { finish_unregister(fx_ptr, wait, &raw mut quiet) };
     }
 }
 
@@ -699,9 +718,9 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
     // SAFETY: per the contract; the reference keeps the bottom of the
     // stack for as long as the registration lasts.
     unsafe {
-        // Given up on a refusal; the registration's once it is made.
-        let held = ObRef::adopt(device::IoGetDeviceAttachmentBaseRef(pdo).cast());
-        let base = held.cast::<DEVICE_OBJECT>();
+        // Given up on a refusal; moved into `Fx` once allocated.
+        let held = ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetDeviceAttachmentBaseRef(pdo));
+        let base = held.as_ptr();
         if (*(*base).DeviceObjectExtension).DeviceNode.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
@@ -742,7 +761,7 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         fx.write(Fx {
-            base,
+            base: held,
             callbacks: read.callbacks,
             directed: read.directed,
             context: read.context,
@@ -757,6 +776,7 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             serving: 0,
             leaving: core::ptr::null_mut(),
         });
+        let fx_ptr = FxPtr(NonNull::new_unchecked(fx));
         let reg_status = {
             let mut power = POWER.lock();
             let block = dope(&mut power, base);
@@ -773,8 +793,8 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
                 let room =
                     power.fx.try_reserve(1).is_ok() && power.fx_work.try_reserve(devices).is_ok();
                 if room {
-                    power.fx.push(fx.addr());
-                    (*block).fx = fx.addr();
+                    power.fx.push(fx_ptr);
+                    (*block).fx = fx_ptr.addr();
                     STATUS_SUCCESS
                 } else {
                     STATUS_INSUFFICIENT_RESOURCES
@@ -786,7 +806,6 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
             let _ = pool::free(fx.cast());
             return reg_status;
         }
-        held.into_raw();
         handle.write(fx.cast());
     }
     STATUS_SUCCESS
@@ -805,13 +824,18 @@ unsafe fn unregister(handle: *mut c_void) {
     let mut quiet: KEVENT = unsafe { core::mem::zeroed() };
     // SAFETY: a local nothing waits on yet.
     unsafe { ke::wait::KeInitializeEvent(&raw mut quiet, 0, 0) };
-    let (wait, old_fx, old_work) = with("PoFxUnregisterDevice", handle, |power, _fx| {
-        // SAFETY: `with` holds `POWER` and verified `handle` is live in `power.fx`.
-        unsafe { unlink_locked(power, handle.addr(), &raw mut quiet) }
-    });
+    let (fx_ptr, wait, old_fx, old_work) = with(
+        "PoFxUnregisterDevice",
+        handle.addr(),
+        |power, fx_ptr, _fx| {
+            // SAFETY: `with` holds `POWER` and verified `fx_ptr` is live in `power.fx`.
+            let (wait, old_fx, old_work) = unsafe { unlink_locked(power, fx_ptr, &raw mut quiet) };
+            (fx_ptr, wait, old_fx, old_work)
+        },
+    );
     drop((old_fx, old_work));
-    // SAFETY: `handle` was unlinked under `POWER` above.
-    unsafe { finish_unregister(handle, wait, &raw mut quiet) };
+    // SAFETY: `fx_ptr` was unlinked under `POWER` above.
+    unsafe { finish_unregister(fx_ptr, wait, &raw mut quiet) };
 }
 
 /// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state
@@ -843,11 +867,11 @@ pub unsafe extern "C" fn PoFxUnregisterDevice(handle: *mut c_void) {
 
 /// The flags of an activation or an idling, checked as the pinned
 /// kernel checks them: both at once is no request at all.
-fn checked_flags(handle: *mut c_void, index: u32, flags: u32) -> (bool, bool) {
+fn checked_flags(handle_addr: usize, index: u32, flags: u32) -> (bool, bool) {
     let blocking = flags & FLAG_BLOCKING != 0;
     let other_thread = flags & FLAG_ASYNC_ONLY != 0;
     if blocking && other_thread {
-        misuse(FX_BAD_ARGUMENT, handle.addr(), index as usize, 1);
+        misuse(FX_BAD_ARGUMENT, handle_addr, index as usize, 1);
     }
     (blocking, other_thread)
 }
@@ -868,7 +892,7 @@ struct Transition {
 fn prepare_transition(
     power: &mut Power,
     fx: &mut Fx,
-    handle: *mut c_void,
+    fx_ptr: FxPtr,
     index: u32,
     other_thread: bool,
 ) -> Transition {
@@ -883,7 +907,7 @@ fn prepare_transition(
             (first, rest_ev, false)
         }
     };
-    let start_worker = need_async && enqueue(power, fx, handle);
+    let start_worker = need_async && enqueue(power, fx, fx_ptr);
     fx.serving += 1;
     Transition {
         first,
@@ -897,21 +921,21 @@ fn prepare_transition(
 /// component to be at rest if the caller asked to.
 ///
 /// # Safety
-/// `handle` is a registered device pinned by a live [`ServingPin`] and `index`
+/// `fx_ptr` is a registered device pinned by a live [`ServingPin`] and `index`
 /// is one of its components.
-unsafe fn settle(handle: *mut c_void, index: u32, blocking: bool, transition: Transition) {
+unsafe fn settle(fx_ptr: FxPtr, index: u32, blocking: bool, transition: Transition) {
     signal_rest(transition.rest_ev);
-    // SAFETY: `handle` is pinned by the caller's `ServingPin`, any `first`
+    // SAFETY: `fx_ptr` is pinned by the caller's `ServingPin`, any `first`
     // transition was claimed under `POWER`, and `blocking` callers are below
     // `DISPATCH_LEVEL`.
     unsafe {
         if transition.start_worker {
             start_worker();
         } else if let Some(first) = transition.first {
-            drive(handle, index, Some(first));
+            drive(fx_ptr, index, Some(first));
         }
         if blocking {
-            await_rest(handle, index);
+            await_rest(fx_ptr, index);
         }
     }
 }
@@ -919,7 +943,7 @@ unsafe fn settle(handle: *mut c_void, index: u32, blocking: bool, transition: Tr
 /// RAII pin holding an increment on `Fx::serving` so concurrent
 /// `PoFxUnregisterDevice` / `abandon_device` waits until post-lock
 /// `signal_rest` / `settle` operations finish touching `Fx` and `Part::rest`.
-struct ServingPin(*mut c_void);
+struct ServingPin(FxPtr);
 
 impl Drop for ServingPin {
     fn drop(&mut self) {
@@ -956,17 +980,21 @@ impl Drop for ServingPin {
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, flags: u32) {
+    let handle_addr = handle.addr();
     if flags & FLAG_BLOCKING != 0 && irql::current() >= irql::DISPATCH_LEVEL {
-        misuse(FX_BAD_ARGUMENT, handle.addr(), index as usize, 0);
+        misuse(FX_BAD_ARGUMENT, handle_addr, index as usize, 0);
     }
-    let (blocking, other_thread) = checked_flags(handle, index, flags);
-    let transition = with("PoFxActivateComponent", handle, |power, fx| {
-        part(fx, handle, index).state.activate();
-        prepare_transition(power, fx, handle, index, other_thread)
+    let (blocking, other_thread) = checked_flags(handle_addr, index, flags);
+    let (fx_ptr, transition) = with("PoFxActivateComponent", handle_addr, |power, fx_ptr, fx| {
+        part(fx, handle_addr, index).state.activate();
+        (
+            fx_ptr,
+            prepare_transition(power, fx, fx_ptr, index, other_thread),
+        )
     });
-    seh::drop_on_unwind(ServingPin(handle), |_| {
+    seh::drop_on_unwind(ServingPin(fx_ptr), |_| {
         // SAFETY: pinned by `ServingPin` (including across SEH unwind).
-        unsafe { settle(handle, index, blocking, transition) };
+        unsafe { settle(fx_ptr, index, blocking, transition) };
     });
 }
 
@@ -984,19 +1012,23 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flags: u32) {
-    let (blocking, other_thread) = checked_flags(handle, index, flags);
+    let handle_addr = handle.addr();
+    let (blocking, other_thread) = checked_flags(handle_addr, index, flags);
     if blocking {
         irql::expect_passive("idling a component and waiting for it");
     }
-    let transition = with("PoFxIdleComponent", handle, |power, fx| {
-        if part(fx, handle, index).state.idle().is_err() {
-            misuse(FX_NOT_ACTIVATED, handle.addr(), 0, 0);
+    let (fx_ptr, transition) = with("PoFxIdleComponent", handle_addr, |power, fx_ptr, fx| {
+        if part(fx, handle_addr, index).state.idle().is_err() {
+            misuse(FX_NOT_ACTIVATED, handle_addr, 0, 0);
         }
-        prepare_transition(power, fx, handle, index, other_thread)
+        (
+            fx_ptr,
+            prepare_transition(power, fx, fx_ptr, index, other_thread),
+        )
     });
-    seh::drop_on_unwind(ServingPin(handle), |_| {
+    seh::drop_on_unwind(ServingPin(fx_ptr), |_| {
         // SAFETY: pinned by `ServingPin` (including across SEH unwind).
-        unsafe { settle(handle, index, blocking, transition) };
+        unsafe { settle(fx_ptr, index, blocking, transition) };
     });
 }
 
@@ -1009,19 +1041,24 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u32) {
-    let (start, rest_ev) = with("PoFxCompleteIdleCondition", handle, |power, fx| {
-        let part = part(fx, handle, index);
-        if part.state.idle_completed().is_err() {
-            misuse(FX_NOTHING_TO_COMPLETE, handle.addr(), index as usize, 2);
-        }
-        let rest_ev = rest_event_if_ready(part);
-        // The transition is over (the callback had returned) and
-        // something is owed: not from inside the driver's own call.
-        let owed = part.state.settled().is_some() && !part.state.at_rest();
-        fx.serving += 1;
-        (owed && enqueue(power, fx, handle), rest_ev)
-    });
-    let _pin = ServingPin(handle);
+    let handle_addr = handle.addr();
+    let (fx_ptr, start, rest_ev) = with(
+        "PoFxCompleteIdleCondition",
+        handle_addr,
+        |power, fx_ptr, fx| {
+            let part = part(fx, handle_addr, index);
+            if part.state.idle_completed().is_err() {
+                misuse(FX_NOTHING_TO_COMPLETE, handle_addr, index as usize, 2);
+            }
+            let rest_ev = rest_event_if_ready(part);
+            // The transition is over (the callback had returned) and
+            // something is owed: not from inside the driver's own call.
+            let owed = part.state.settled().is_some() && !part.state.at_rest();
+            fx.serving += 1;
+            (fx_ptr, owed && enqueue(power, fx, fx_ptr), rest_ev)
+        },
+    );
+    let _pin = ServingPin(fx_ptr);
     signal_rest(rest_ev);
     drop(_pin);
     if start {
@@ -1038,10 +1075,14 @@ pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_void) {
-    let parts = with("PoFxStartDevicePowerManagement", handle, |_, fx| {
-        fx.started = true;
-        fx.parts.len() as u32
-    });
+    let parts = with(
+        "PoFxStartDevicePowerManagement",
+        handle.addr(),
+        |_, _, fx| {
+            fx.started = true;
+            fx.parts.len() as u32
+        },
+    );
     for index in 0..parts {
         // SAFETY: per the contract.
         unsafe { PoFxIdleComponent(handle, index, FLAG_BLOCKING) };
@@ -1057,8 +1098,9 @@ pub unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_void) {
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxCompleteIdleState(handle: *mut c_void, index: u32) {
-    with("PoFxCompleteIdleState", handle, |_, fx| {
-        part(fx, handle, index);
+    let handle_addr = handle.addr();
+    with("PoFxCompleteIdleState", handle_addr, |_, _, fx| {
+        part(fx, handle_addr, index);
     });
 }
 
@@ -1070,8 +1112,13 @@ pub unsafe extern "C" fn PoFxCompleteIdleState(handle: *mut c_void, index: u32) 
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxCompleteDevicePowerNotRequired(handle: *mut c_void) {
-    with("PoFxCompleteDevicePowerNotRequired", handle, |_, _| ());
-    misuse(FX_NOTHING_TO_COMPLETE, handle.addr(), 0, 0)
+    let handle_addr = handle.addr();
+    with(
+        "PoFxCompleteDevicePowerNotRequired",
+        handle_addr,
+        |_, _, _| (),
+    );
+    misuse(FX_NOTHING_TO_COMPLETE, handle_addr, 0, 0)
 }
 
 /// [`PoFxReportDevicePoweredOn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxreportdevicepoweredon):
@@ -1082,7 +1129,7 @@ pub unsafe extern "C" fn PoFxCompleteDevicePowerNotRequired(handle: *mut c_void)
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxReportDevicePoweredOn(handle: *mut c_void) {
-    with("PoFxReportDevicePoweredOn", handle, |_, fx| {
+    with("PoFxReportDevicePoweredOn", handle.addr(), |_, _, fx| {
         fx.reported_on = true;
     });
 }
@@ -1094,8 +1141,9 @@ pub unsafe extern "C" fn PoFxReportDevicePoweredOn(handle: *mut c_void) {
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxSetComponentLatency(handle: *mut c_void, index: u32, latency: u64) {
-    with("PoFxSetComponentLatency", handle, |_, fx| {
-        part(fx, handle, index).latency = latency;
+    let handle_addr = handle.addr();
+    with("PoFxSetComponentLatency", handle_addr, |_, _, fx| {
+        part(fx, handle_addr, index).latency = latency;
     });
 }
 
@@ -1110,8 +1158,9 @@ pub unsafe extern "C" fn PoFxSetComponentResidency(
     index: u32,
     residency: u64,
 ) {
-    with("PoFxSetComponentResidency", handle, |_, fx| {
-        part(fx, handle, index).residency = residency;
+    let handle_addr = handle.addr();
+    with("PoFxSetComponentResidency", handle_addr, |_, _, fx| {
+        part(fx, handle_addr, index).residency = residency;
     });
 }
 
@@ -1123,7 +1172,7 @@ pub unsafe extern "C" fn PoFxSetComponentResidency(
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxSetDeviceIdleTimeout(handle: *mut c_void, timeout: u64) {
-    with("PoFxSetDeviceIdleTimeout", handle, |_, fx| {
+    with("PoFxSetDeviceIdleTimeout", handle.addr(), |_, _, fx| {
         fx.idle_timeout = timeout.min(LONGEST_IDLE_TIMEOUT);
     });
 }
@@ -1145,7 +1194,7 @@ pub unsafe extern "C" fn PoFxPowerControl(
     _output_size: usize,
     returned: *mut usize,
 ) -> NTSTATUS {
-    with("PoFxPowerControl", handle, |_, _| ());
+    with("PoFxPowerControl", handle.addr(), |_, _, _| ());
     if !returned.is_null() {
         // SAFETY: per the contract.
         unsafe { returned.write(0) };
@@ -1182,10 +1231,15 @@ pub unsafe extern "C" fn PoFxRegisterComponentPerfStates(
     input: *const c_void,
     output: *mut *mut c_void,
 ) -> NTSTATUS {
+    let handle_addr = handle.addr();
     if input.is_null() {
-        with("PoFxRegisterComponentPerfStates", handle, |_, fx| {
-            part(fx, handle, index);
-        });
+        with(
+            "PoFxRegisterComponentPerfStates",
+            handle_addr,
+            |_, _, fx| {
+                part(fx, handle_addr, index);
+            },
+        );
         return if output.is_null() {
             STATUS_INVALID_PARAMETER
         } else {
@@ -1193,34 +1247,50 @@ pub unsafe extern "C" fn PoFxRegisterComponentPerfStates(
         };
     }
     if !output.is_null() {
-        with("PoFxRegisterComponentPerfStates", handle, |_, fx| {
-            part(fx, handle, index);
-        });
+        with(
+            "PoFxRegisterComponentPerfStates",
+            handle_addr,
+            |_, _, fx| {
+                part(fx, handle_addr, index);
+            },
+        );
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract: the structure begins with
     // `PerfStateSetsCount`.
     let sets = unsafe { input.cast::<u32>().read_unaligned() };
     if sets == 0 {
-        with("PoFxRegisterComponentPerfStates", handle, |_, fx| {
-            part(fx, handle, index);
-        });
+        with(
+            "PoFxRegisterComponentPerfStates",
+            handle_addr,
+            |_, _, fx| {
+                part(fx, handle_addr, index);
+            },
+        );
         return STATUS_INVALID_PARAMETER;
     }
     if flags & PERF_PEP_OPTIONAL == 0 {
-        with("PoFxRegisterComponentPerfStates", handle, |_, fx| {
-            part(fx, handle, index);
-        });
+        with(
+            "PoFxRegisterComponentPerfStates",
+            handle_addr,
+            |_, _, fx| {
+                part(fx, handle_addr, index);
+            },
+        );
         return STATUS_NOT_IMPLEMENTED;
     }
-    with("PoFxRegisterComponentPerfStates", handle, |_, fx| {
-        let p = part(fx, handle, index);
-        if p.perf_states.is_some() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        p.perf_states = Some((sets, callback.addr()));
-        STATUS_SUCCESS
-    })
+    with(
+        "PoFxRegisterComponentPerfStates",
+        handle_addr,
+        |_, _, fx| {
+            let p = part(fx, handle_addr, index);
+            if p.perf_states.is_some() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            p.perf_states = Some((sets, callback.addr()));
+            STATUS_SUCCESS
+        },
+    )
 }
 
 /// [`PoFxIssueComponentPerfStateChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxissuecomponentperfstatechange):
@@ -1243,9 +1313,12 @@ pub unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
     perf_change: *const PO_FX_PERF_STATE_CHANGE,
     context: *mut c_void,
 ) {
-    let (dev_ctx, callback, succeeded) =
-        with("PoFxIssueComponentPerfStateChange", handle, |_, fx| {
-            let p = part(fx, handle, component);
+    let handle_addr = handle.addr();
+    let (dev_ctx, callback, succeeded) = with(
+        "PoFxIssueComponentPerfStateChange",
+        handle_addr,
+        |_, _, fx| {
+            let p = part(fx, handle_addr, component);
             let Some((sets, cb)) = p.perf_states else {
                 return (fx.context, 0usize, false);
             };
@@ -1257,7 +1330,8 @@ pub unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
                 set < sets
             };
             (fx.context, cb, valid)
-        });
+        },
+    );
     if callback != 0 {
         let args = [
             dev_ctx,
@@ -1282,7 +1356,7 @@ pub unsafe extern "C" fn PoFxRegisterCrashdumpDevice(handle: *mut c_void) -> NTS
     if handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    with("PoFxRegisterCrashdumpDevice", handle, |_, _| ());
+    with("PoFxRegisterCrashdumpDevice", handle.addr(), |_, _, _| ());
     STATUS_NOT_SUPPORTED
 }
 
@@ -1322,12 +1396,17 @@ pub unsafe extern "C" fn PoFxRegisterDripsWatchdogCallback(
     include_children: u8,
     driver: *mut c_void,
 ) {
-    with("PoFxRegisterDripsWatchdogCallback", handle, |_, fx| {
-        if fx.watchdog.is_some() {
-            misuse(FX_WATCHDOG_REGISTERED, handle.addr(), 0, 0);
-        }
-        fx.watchdog = Some((callback.addr(), include_children != 0, driver.addr()));
-    });
+    let handle_addr = handle.addr();
+    with(
+        "PoFxRegisterDripsWatchdogCallback",
+        handle_addr,
+        |_, _, fx| {
+            if fx.watchdog.is_some() {
+                misuse(FX_WATCHDOG_REGISTERED, handle_addr, 0, 0);
+            }
+            fx.watchdog = Some((callback.addr(), include_children != 0, driver.addr()));
+        },
+    );
 }
 
 /// [`PoFxCompleteDirectedPowerDown`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxcompletedirectedpowerdown):
@@ -1338,8 +1417,9 @@ pub unsafe extern "C" fn PoFxRegisterDripsWatchdogCallback(
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxCompleteDirectedPowerDown(handle: *mut c_void) {
-    with("PoFxCompleteDirectedPowerDown", handle, |_, _| ());
-    misuse(FX_NO_DIRECTED_TRANSITION, 1, handle.addr(), 0)
+    let handle_addr = handle.addr();
+    with("PoFxCompleteDirectedPowerDown", handle_addr, |_, _, _| ());
+    misuse(FX_NO_DIRECTED_TRANSITION, 1, handle_addr, 0)
 }
 
 #[cfg(feature = "selftest")]
@@ -1365,8 +1445,10 @@ pub struct TestState {
 #[cfg(feature = "selftest")]
 /// For the self-tests: the state of the device `handle` names.
 pub fn test_state(handle: *mut c_void) -> TestState {
-    with("the power framework's test", handle, |power, fx| {
-        TestState {
+    with(
+        "the power framework's test",
+        handle.addr(),
+        |power, _, fx| TestState {
             devices: power.fx.len(),
             parts: fx
                 .parts
@@ -1395,8 +1477,8 @@ pub fn test_state(handle: *mut c_void) -> TestState {
                 fx.callbacks.DevicePowerNotRequiredCallback.addr(),
                 fx.callbacks.PowerControlCallback.addr(),
             ],
-        }
-    })
+        },
+    )
 }
 
 #[cfg(feature = "selftest")]

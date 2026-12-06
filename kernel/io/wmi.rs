@@ -14,10 +14,9 @@ use crate::ex::work::ExQueueWorkItem;
 use crate::ke::seh::Guard;
 use crate::ke::{Rank, SpinLock, wait};
 use crate::mm::pool;
-use crate::ob::object::ObRef;
+use crate::ob::object::{ObRef, Opaque};
 use crate::{kd, ob};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_etw::wmi::{self as rules, Deregistered, Registered, Registry};
 use nk_ntabi::etw::*;
@@ -26,32 +25,38 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::status::*;
 
+/// Registered WMI devices and their owned OB references, kept under [`WMI`].
+struct WmiState {
+    registry: Registry,
+    devices: Vec<ObRef<DEVICE_OBJECT>>,
+}
+
 /// The devices registered, and the requests owed them.
-static WMI: SpinLock<Registry> = SpinLock::new(Rank::TableLeaf, Registry::new());
+static WMI: SpinLock<WmiState> = SpinLock::new(
+    Rank::TableLeaf,
+    WmiState {
+        registry: Registry::new(),
+        devices: Vec::new(),
+    },
+);
 
 /// The one work item that sends the requests: queued when a request
 /// comes to wait and no worker is sending (`Registry` says when).
-struct WorkItem(UnsafeCell<WORK_QUEUE_ITEM>);
-
-// SAFETY: touched only by the work queue's routines, and queued only
-// while it is on no queue, which `Registry` sees to.
-unsafe impl Sync for WorkItem {}
-
-static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
+static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
     List: LIST_ENTRY {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
     WorkerRoutine: crate::ke::seh::DriverFn::some(send_registrations),
     Parameter: core::ptr::null_mut(),
-}));
+});
 
 /// Start the worker: Windows sends registration requests from the
 /// delayed work queue.
 fn start_worker() {
     // SAFETY: the item is on no queue: the registry starts a worker only
     // when none is at work or queued.
-    unsafe { ExQueueWorkItem(WORKER.0.get(), DELAYED_WORK_QUEUE) };
+    unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
 }
 
 /// Pool tag of the buffer a driver writes its registration into.
@@ -68,13 +73,22 @@ const NEEDED_ONLY: usize = size_of::<u32>();
 /// Called as a work routine.
 unsafe extern "C" fn send_registrations(_: *mut c_void) {
     loop {
-        let Some(work) = WMI.lock().next_work() else {
+        let next = {
+            let mut wmi = WMI.lock();
+            wmi.registry.next_work().and_then(|work| {
+                let dev = wmi
+                    .devices
+                    .iter()
+                    .find(|d| d.as_ptr().addr() == work.device)
+                    .cloned()?;
+                Some((dev, work.update))
+            })
+        };
+        let Some((dev, update)) = next else {
             return;
         };
-        // SAFETY: the device is registered, which holds a reference to
-        // it, and deregistering waits for this request to come back.
-        unsafe { ask(work.device as *mut DEVICE_OBJECT, work.update) };
-        WMI.lock().work_done(work.device);
+        ask(&dev, update);
+        WMI.lock().registry.work_done(dev.as_ptr().addr());
     }
 }
 
@@ -85,11 +99,7 @@ unsafe extern "C" fn send_registrations(_: *mut c_void) {
 ///
 /// One rule is NK's own: a driver that asks for a buffer no larger than
 /// the one it was given is not asked again. Windows goes on for ever.
-///
-/// # Safety
-/// `device` is a live device object that stays so until this returns.
-/// Called at `PASSIVE_LEVEL`.
-unsafe fn ask(device: *mut DEVICE_OBJECT, update: bool) {
+fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
     let mut size = FIRST_BUFFER;
     loop {
         // Not zeroed, as on Windows.
@@ -97,13 +107,13 @@ unsafe fn ask(device: *mut DEVICE_OBJECT, update: bool) {
         if buffer.is_null() {
             return;
         }
-        // SAFETY: per the contract; the buffer is `size` bytes. A
-        // request its driver kept keeps the buffer too: it is left to
-        // the driver, and nothing more is asked.
+        // SAFETY: `device` owns a live OB reference; the buffer is `size` bytes.
+        // A request its driver kept keeps the buffer too: it is left to the
+        // driver, and nothing more is asked.
         let answered = unsafe {
-            match send(device, IRP_MN_REGINFO_EX, update, buffer, size) {
+            match send(device.as_ptr(), IRP_MN_REGINFO_EX, update, buffer, size) {
                 Some((status, _)) if !nt_success(status) && status != STATUS_BUFFER_TOO_SMALL => {
-                    send(device, IRP_MN_REGINFO, update, buffer, size)
+                    send(device.as_ptr(), IRP_MN_REGINFO, update, buffer, size)
                         .map(|(status, written)| (IRP_MN_REGINFO, status, written))
                 }
                 answer => answer.map(|(status, written)| (IRP_MN_REGINFO_EX, status, written)),
@@ -149,7 +159,7 @@ unsafe fn ask(device: *mut DEVICE_OBJECT, update: bool) {
                 unsafe { ob::object::dereference(pdo as *mut u8) };
             }
             if let Some(guids) = rules::registration_guids(&reply) {
-                WMI.lock().set_guids(device.addr(), guids);
+                WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);
             }
         }
         return;
@@ -265,19 +275,24 @@ const BLOCK_IRPS: u32 = 5;
 const TRACE_BITS: u32 = 0x00F1_0000;
 const FLAG_CALLBACK: u32 = 0x8000_0000;
 
-fn register(device: *mut DEVICE_OBJECT) -> NTSTATUS {
-    // The registration holds the device object; given back if it turns
-    // out to be registered already, and when it is deregistered.
-    // SAFETY: a live device object, checked by the caller.
-    unsafe { ob::object::reference(device.cast()) };
-    let registered = WMI.lock().register(device.addr());
-    match registered {
-        Registered::Exists => {
-            // SAFETY: the reference taken above.
-            unsafe { ob::object::dereference(device.cast()) };
-            STATUS_OBJECT_NAME_EXISTS
+fn register(device: ObRef<DEVICE_OBJECT>) -> NTSTATUS {
+    let addr = device.as_ptr().addr();
+    // Move `device` into `WMI.devices` on new registration; if already
+    // registered, return it out of the lock scope so `ObRef::drop` runs outside
+    // `WMI.lock()`.
+    let outcome = {
+        let mut wmi = WMI.lock();
+        match wmi.registry.register(addr) {
+            Registered::Exists => Err(device),
+            Registered::New { start, .. } => {
+                wmi.devices.push(device);
+                Ok(start)
+            }
         }
-        Registered::New { start, .. } => {
+    };
+    match outcome {
+        Err(_extra) => STATUS_OBJECT_NAME_EXISTS,
+        Ok(start) => {
             if start {
                 start_worker();
             }
@@ -286,19 +301,32 @@ fn register(device: *mut DEVICE_OBJECT) -> NTSTATUS {
     }
 }
 
-fn deregister(device: *mut DEVICE_OBJECT) -> NTSTATUS {
+fn deregister(device_addr: usize) -> NTSTATUS {
     loop {
-        let deregistered = WMI.lock().deregister(device.addr());
-        match deregistered {
-            Deregistered::Absent => return STATUS_INVALID_PARAMETER,
-            Deregistered::Removed => {
-                // SAFETY: the reference the registration held.
-                unsafe { ob::object::dereference(device.cast()) };
-                return STATUS_SUCCESS;
+        let outcome = {
+            let mut wmi = WMI.lock();
+            match wmi.registry.deregister(device_addr) {
+                Deregistered::Absent => None,
+                Deregistered::Removed => {
+                    let removed = wmi
+                        .devices
+                        .iter()
+                        .position(|d| d.as_ptr().addr() == device_addr)
+                        .map(|i| wmi.devices.swap_remove(i));
+                    if wmi.devices.is_empty() {
+                        wmi.devices.shrink_to_fit();
+                    }
+                    Some(Ok(removed))
+                }
+                Deregistered::Busy => Some(Err(())),
             }
+        };
+        match outcome {
+            None => return STATUS_INVALID_PARAMETER,
+            Some(Ok(_removed)) => return STATUS_SUCCESS,
             // A request is with the driver: wait for it to come back,
             // as Windows does, a millisecond at a time.
-            Deregistered::Busy => {
+            Some(Err(())) => {
                 // SAFETY: no object is waited on.
                 unsafe { wait::wait(None, Some(-10_000)) };
             }
@@ -342,14 +370,22 @@ pub unsafe extern "C" fn IoWMIRegistrationControl(
     // SAFETY: per the contract.
     unsafe { device::check(device, "IoWMIRegistrationControl") };
     match action {
-        REGISTER => register(device),
-        DEREGISTER => deregister(device),
-        REREGISTER => match deregister(device) {
-            status if nt_success(status) => register(device),
+        REGISTER => {
+            // SAFETY: per the contract, `device` is a live `DEVICE_OBJECT`.
+            let held = unsafe { ObRef::new_typed(device) };
+            register(held)
+        }
+        DEREGISTER => deregister(device.addr()),
+        REREGISTER => match deregister(device.addr()) {
+            status if nt_success(status) => {
+                // SAFETY: per the contract, `device` is a live `DEVICE_OBJECT`.
+                let held = unsafe { ObRef::new_typed(device) };
+                register(held)
+            }
             status => status,
         },
         UPDATE_GUIDS => {
-            let start = WMI.lock().update(device.addr());
+            let start = WMI.lock().registry.update(device.addr());
             match start {
                 None => STATUS_INVALID_PARAMETER,
                 Some(start) => {
@@ -361,7 +397,7 @@ pub unsafe extern "C" fn IoWMIRegistrationControl(
             }
         }
         BLOCK_IRPS => {
-            if WMI.lock().block(device.addr()) {
+            if WMI.lock().registry.block(device.addr()) {
                 STATUS_SUCCESS
             } else {
                 STATUS_INVALID_PARAMETER
@@ -429,7 +465,7 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     // `WMIGUID_NOTIFICATION` opens succeed even before a provider registers the
     // GUID so consumers (e.g., `mrxsmb.sys`) can attach a callback via
     // `IoWMISetNotificationCallback`.
-    if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registers(&name) {
+    if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registry.registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
     let Some(obj) = ob::object::create_in_place(ob::object::InitValue(WmiGuidBlock::new(name)))
@@ -445,7 +481,7 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
 /// the provider id a registered device has; zero for one that is not
 /// registered. Callable at `DISPATCH_LEVEL`.
 pub extern "C" fn IoWMIDeviceObjectToProviderId(device: *mut DEVICE_OBJECT) -> u32 {
-    WMI.lock().provider_id(device.addr())
+    WMI.lock().registry.provider_id(device.addr())
 }
 
 /// `IRP_MJ_SYSTEM_CONTROL` query minor functions (`wmistr.h`).
@@ -517,11 +553,15 @@ unsafe fn send_query(
 fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef<DEVICE_OBJECT>, u32)> {
     let mut out = Vec::new();
     let guard = WMI.lock();
-    for (dev_addr, prov_id) in guard.providers_for(guid) {
-        let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(dev_addr);
-        // SAFETY: `WMI` holds a reference on every registered non-leaving device.
-        let held = unsafe { ObRef::new_typed(dev) };
-        out.push((held, prov_id));
+    for (dev_addr, prov_id) in guard.registry.providers_for(guid) {
+        if let Some(held) = guard
+            .devices
+            .iter()
+            .find(|d| d.as_ptr().addr() == dev_addr)
+            .cloned()
+        {
+            out.push((held, prov_id));
+        }
     }
     out
 }

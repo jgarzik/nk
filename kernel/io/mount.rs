@@ -162,7 +162,8 @@ pub unsafe fn release(vpb: *mut VPB) {
         (*vpb).ReferenceCount -= 1;
         take_if_free(vpb)
     };
-    dismount(volume);
+    // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
+    unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
@@ -207,7 +208,8 @@ pub unsafe fn device_deleted(device: *mut DEVICE_OBJECT) {
         (*vpb).Flags |= VPB_REMOVE_PENDING;
         take_if_free(vpb)
     };
-    dismount(volume);
+    // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
+    unsafe { dismount(volume) };
     debug_assert!(!free_vpb);
 }
 
@@ -299,7 +301,8 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         let _ = unsafe { crate::mm::pool::free(fresh.cast()) };
     }
-    dismount(volume);
+    // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
+    unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
@@ -308,9 +311,13 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
 }
 
 /// Delete a RAW volume device taken out of its block, if there is one.
-fn dismount(volume: *mut DEVICE_OBJECT) {
+///
+/// # Safety
+/// `volume` is null or a RAW volume device detached from its VPB by
+/// `take_if_free` with nothing else referencing it.
+unsafe fn dismount(volume: *mut DEVICE_OBJECT) {
     if !volume.is_null() {
-        // SAFETY: RAW's, out of its block, so nothing new reaches it.
+        // SAFETY: per the contract.
         unsafe { raw::discard(volume) };
     }
 }
