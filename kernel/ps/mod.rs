@@ -34,9 +34,8 @@ pub fn register_object_types() {
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
-        object::PROCESS_TYPE.register_procedures(TypeProcedures {
+        object::Kind::<process::Process>::new().register(TypeProcedures {
             delete: Some(process::deleted),
-            nk_private: true,
             ..Default::default()
         });
         object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {

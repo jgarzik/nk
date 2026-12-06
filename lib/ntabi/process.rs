@@ -35,7 +35,7 @@ pub mod field {
     use crate::field::Field;
     use crate::ke::LIST_ENTRY;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize};
+    use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32};
 
     /// `KPROCESS.DirectoryTableBase`: physical address of the process's top-level
     /// page table (CR3 on x86-64, TTBR0 on arm64).
@@ -54,23 +54,23 @@ pub mod field {
     /// `CreateTime`: when the process was made, as system time.
     pub const CREATE_TIME: Field<EPROCESS, i64> = Field::at(0x468);
     /// `Token`: the process's primary token, as an `EX_FAST_REF`.
-    pub const TOKEN: Field<EPROCESS, AtomicUsize> = Field::at(0x4B8);
+    pub const TOKEN: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x4B8);
     /// `Win32Process`: pointer to `win32k` per-process state (`W32PROCESS`).
-    pub const WIN32_PROCESS: Field<EPROCESS, AtomicUsize> = Field::at(0x508);
+    pub const WIN32_PROCESS: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x508);
     /// `Job`: the job the process is in, or null.
-    pub const JOB: Field<EPROCESS, AtomicUsize> = Field::at(0x510);
+    pub const JOB: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x510);
     /// `SectionObject`: pointer to the process's primary image section object.
-    pub const SECTION_OBJECT: Field<EPROCESS, AtomicUsize> = Field::at(0x518);
+    pub const SECTION_OBJECT: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x518);
     /// `SectionBaseAddress`: user-mode base address of the primary image.
     pub const SECTION_BASE_ADDRESS: Field<EPROCESS, u64> = Field::at(0x520);
     /// `Win32WindowStation`: handle to the process's window station.
-    pub const WIN32_WINDOW_STATION: Field<EPROCESS, AtomicUsize> = Field::at(0x538);
+    pub const WIN32_WINDOW_STATION: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x538);
     /// `InheritedFromUniqueProcessId`: parent process id, pointer-sized.
     pub const INHERITED_FROM_UNIQUE_PROCESS_ID: Field<EPROCESS, u64> = Field::at(0x540);
     /// `Peb`: user-mode `PEB` pointer (null for the System process).
     pub const PEB: Field<EPROCESS, u64> = Field::at(0x550);
     /// `Session`: the session the process is in (`MM_SESSION_SPACE`), or null.
-    pub const SESSION: Field<EPROCESS, AtomicUsize> = Field::at(0x558);
+    pub const SESSION: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x558);
     /// `QuotaBlock`: process quota block pointer (left null for System).
     pub const QUOTA_BLOCK: Field<EPROCESS, *mut c_void> = Field::at(0x568);
     /// `ObjectTable`: pointer to the process's handle table (`HANDLE_TABLE`).
@@ -86,11 +86,11 @@ pub mod field {
     /// `ExitTime`: when the process exited, as system time (0 while alive).
     pub const EXIT_TIME: Field<EPROCESS, AtomicI64> = Field::at(0x840);
     /// `ServerSilo`: the server silo the process is in, or null.
-    pub const SERVER_SILO: Field<EPROCESS, AtomicUsize> = Field::at(0x870);
+    pub const SERVER_SILO: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x870);
     /// `DiskCounters`: `PROCESS_DISK_COUNTERS` pointer, or null.
     pub const DISK_COUNTERS: Field<EPROCESS, *mut c_void> = Field::at(0x8B8);
     /// `DxgProcess`: pointer to `dxgkrnl` per-process state (`DXGPROCESS`).
-    pub const DXG_PROCESS: Field<EPROCESS, AtomicUsize> = Field::at(0x960);
+    pub const DXG_PROCESS: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x960);
     /// `Win32KFilterSet`: Win32k system-call filter set index.
     pub const WIN32K_FILTER_SET: Field<EPROCESS, AtomicU32> = Field::at(0x968);
 }
