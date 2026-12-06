@@ -9,7 +9,6 @@
 #![allow(non_snake_case)]
 
 use super::dispatch::{HalDispatchTable, public_slot};
-use crate::ke::{Rank, SpinLock};
 use core::ffi::c_void;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
@@ -64,12 +63,10 @@ struct BadIoAddress {
 
 const _: () = assert!(size_of::<BadIoAddress>() == 0x18);
 
-/// The configuration address AML last wrote to port 0xCF8, if any.
-static AML_PCI_ADDRESS: SpinLock<Option<u32>> = SpinLock::new(Rank::TableLeaf, None);
-
 /// The handler of the PCI configuration ports in the list: AML's
 /// accesses to 0xCF8 to 0xCFF are not made on the ports, which belong
-/// to the HAL, but carried out by it. A write of the address port is
+/// to the HAL, but carried out by it under `hal::pci::CONFIG`
+/// (`Rank::PciConfig`, `HIGH_LEVEL`). A write of the address port is
 /// remembered; an access of the data ports reads or writes the
 /// configuration register the remembered address names, through the
 /// HAL's own access. Anything else fails, as in Windows' routine.
@@ -77,46 +74,19 @@ static AML_PCI_ADDRESS: SpinLock<Option<u32>> = SpinLock::new(Rank::TableLeaf, N
 /// # Safety
 /// `data` points to four bytes, readable and writable.
 pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mut u32) -> NTSTATUS {
-    const ADDRESS: u32 = 0xCF8;
-    const DATA: u32 = 0xCFC;
-    if port == ADDRESS {
-        if read != 0 {
-            let value = AML_PCI_ADDRESS.lock().unwrap_or(0);
-            // SAFETY: the caller's four bytes.
-            unsafe { data.write_unaligned(value) };
-        } else {
-            // SAFETY: the caller's.
-            let address = unsafe { data.read_unaligned() };
-            *AML_PCI_ADDRESS.lock() = Some(address);
-        }
-        return STATUS_SUCCESS;
-    }
-    let Some(address) = *AML_PCI_ADDRESS.lock() else {
-        return STATUS_UNSUCCESSFUL;
+    let is_read = read != 0;
+    let mut value = if is_read {
+        0
+    } else {
+        // SAFETY: per the contract, `data` points to four readable/writable bytes.
+        unsafe { data.read_unaligned() }
     };
-    if !(DATA..DATA + 4).contains(&port) || size == 0 || size > 4 {
-        return STATUS_UNSUCCESSFUL;
+    let status = super::pci::aml_port_access(is_read, port, size, &mut value);
+    if is_read && status == STATUS_SUCCESS {
+        // SAFETY: per the contract.
+        unsafe { data.write_unaligned(value) };
     }
-    let function = super::pci::Function {
-        segment: 0,
-        bus: (address >> 16) as u8,
-        device: (address >> 11 & 0x1F) as u8,
-        function: (address >> 8 & 7) as u8,
-    };
-    let offset = (address & 0xFC) + (port - DATA);
-    let mut bytes = [0u8; 4];
-    let part = &mut bytes[..size as usize];
-    // SAFETY: the caller's four bytes.
-    unsafe {
-        if read != 0 {
-            super::pci::read(function, offset, part);
-            data.write_unaligned(u32::from_le_bytes(bytes));
-        } else {
-            part.copy_from_slice(&data.read_unaligned().to_le_bytes()[..size as usize]);
-            super::pci::write(function, offset, part);
-        }
-    }
-    STATUS_SUCCESS
+    status
 }
 
 /// The routine in the slot.

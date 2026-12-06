@@ -15,7 +15,7 @@ use crate::ke::interrupt;
 use crate::ke::irql::HIGH_LEVEL;
 use crate::mm;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use nk_hal::arm::{
     acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
 };
@@ -66,11 +66,22 @@ const SGI_ISENABLER0: usize = GICR_FRAME + 0x100;
 const SGI_ICENABLER0: usize = GICR_FRAME + 0x180;
 const SGI_IPRIORITYR: usize = GICR_FRAME + 0x400;
 
-/// Each processor's redistributor, in the direct map.
-static REDISTRIBUTORS: [BootOnce<u64>; MAX_CPUS] = [const { BootOnce::new() }; MAX_CPUS];
-/// The private interrupts NK has enabled; each processor enables them.
-// ATOMIC(protocol(Lock-Free Publication and Claims)): private interrupt enable mask published for AP bring-up and interrupt registration
-static ENABLED: AtomicU32 = AtomicU32::new(0);
+/// Private-interrupt state shared between AP bring-up (`init_cpu`) and
+/// `interrupt_enable`, serialized by [`PRIVATE_STATE`] (`Rank::GicPrivate`)
+/// so a private interrupt enabled concurrently with an AP starting is never
+/// missed on that AP.
+struct PrivateState {
+    enabled: u32,
+    redistributors: [u64; MAX_CPUS],
+}
+
+static PRIVATE_STATE: crate::ke::SpinLock<PrivateState> = crate::ke::SpinLock::new(
+    crate::ke::Rank::GicPrivate,
+    PrivateState {
+        enabled: 1 << STOP,
+        redistributors: [0; MAX_CPUS],
+    },
+);
 /// IRQL of each interrupt that has been enabled, by interrupt id.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): per-INTID IRQL lookup table published before enabling delivery and read lock-free in ISR
 static LEVELS: [AtomicU8; INTERRUPTS] = [const { AtomicU8::new(0) }; INTERRUPTS];
@@ -192,8 +203,8 @@ pub fn init() -> Result<(), &'static str> {
     );
 
     // Urgent enough to interrupt anything that has not masked interrupts.
+    // `STOP` is pre-enabled in `PRIVATE_STATE.enabled` so `init_cpu` enables it.
     LEVELS[STOP as usize].store(HIGH_LEVEL, Ordering::Release);
-    ENABLED.fetch_or(1 << STOP, Ordering::AcqRel);
     init_cpu(0)?;
     kprintln!("hal: GICv3, redistributor for affinity {:#x}", affinity());
     Ok(())
@@ -244,12 +255,14 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
         return Err("the GIC implements too few priority levels for 16 IRQLs");
     }
     set_mask(super::cpu::irql());
-    // What NK enabled before this processor ran.
-    let enabled = ENABLED.load(Ordering::Acquire);
-    for vector in (0..PRIVATE).filter(|v| enabled & 1 << v != 0) {
+    // Record this CPU's redistributor and enable all already-enabled private
+    // interrupts atomically under `PRIVATE_STATE` so `interrupt_enable` cannot
+    // race AP bring-up.
+    let mut state = PRIVATE_STATE.lock();
+    state.redistributors[number] = redistributor;
+    for vector in (0..PRIVATE).filter(|v| state.enabled & 1 << v != 0) {
         enable_on(redistributor, vector);
     }
-    REDISTRIBUTORS[number].init(redistributor);
     Ok(())
 }
 
@@ -277,9 +290,10 @@ pub fn interrupt_enable(vector: u32, level: u8) {
     if vector >= PRIVATE {
         return;
     }
-    ENABLED.fetch_or(1 << vector, Ordering::AcqRel);
-    for redistributor in &REDISTRIBUTORS {
-        if let Some(&base) = redistributor.try_get() {
+    let mut state = PRIVATE_STATE.lock();
+    state.enabled |= 1 << vector;
+    for &base in &state.redistributors {
+        if base != 0 {
             enable_on(base, vector);
         }
     }

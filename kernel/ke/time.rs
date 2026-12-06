@@ -97,8 +97,26 @@ pub fn set_shared_console_foreground_pid(pid: u64) {
     }
 }
 
-/// Wall-clock time at the epoch, 100 ns units since 1601 (mutable via `NtSetSystemTime`).
-static BOOT_TIME: super::SpinLock<u64> = super::SpinLock::new(super::Rank::Clock, 0);
+/// Lock tag for [`BOOT_TIME`] and `KUSER_SHARED_DATA.SystemTime` updates.
+struct ClockLock;
+
+/// Zero-sized state token inside [`CLOCK_LOCK`].
+struct ClockState;
+
+/// Serializes `BOOT_TIME` + `SHARED_SYSTEM_TIME` updates across CPU 0's clock
+/// tick and `NtSetSystemTime` IPIs at `HIGH_LEVEL` (`Rank::Clock`).
+static CLOCK_LOCK: super::SpinLock<ClockState> =
+    super::SpinLock::new(super::Rank::Clock, ClockState);
+
+// SAFETY: `CLOCK_LOCK` is the singleton lock for `ClockLock`.
+unsafe impl nk_ke::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+// SAFETY: as above.
+unsafe impl nk_ke::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+
+/// Wall-clock time at the epoch, 100 ns units since 1601 (updated under
+/// [`CLOCK_LOCK`], lock-free peekable on wall-clock reads and bugcheck
+/// callbacks).
+static BOOT_TIME: nk_ke::PeekU64<ClockLock> = nk_ke::PeekU64::new(0);
 
 /// The counter's ticks per second.
 pub fn frequency() -> u64 {
@@ -121,7 +139,7 @@ pub fn system_time() -> u64 {
 
 /// The wall clock when interrupt time was zero.
 pub fn boot_time() -> u64 {
-    *BOOT_TIME.lock()
+    BOOT_TIME.peek_acquire()
 }
 
 /// Spin for at least `micros` microseconds.
@@ -165,11 +183,12 @@ fn publish(offset: usize, value: u64) {
 fn update() {
     let now = interrupt_time();
     publish(SHARED_INTERRUPT_TIME, now);
-    // Hold `BOOT_TIME` at `HIGH_LEVEL` across the read + `publish(SHARED_SYSTEM_TIME)`
+    // Hold `CLOCK_LOCK` at `HIGH_LEVEL` across the read + `publish(SHARED_SYSTEM_TIME)`
     // so `NtSetSystemTime`'s CPU-0 IPI cannot interleave and have this tick
     // overwrite the newly set system time with the old `BOOT_TIME`.
     {
-        let boot = BOOT_TIME.lock();
+        let clock = CLOCK_LOCK.lock();
+        let boot = BOOT_TIME.get(&clock);
         let sys = boot.wrapping_add(now);
         publish(SHARED_SYSTEM_TIME, sys);
     }
@@ -202,7 +221,10 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     }
     let epoch = arch::counter();
     let period = micros_to_counter(TIME_INCREMENT / 10, frequency);
-    *BOOT_TIME.lock() = info.boot_time;
+    {
+        let mut clock = CLOCK_LOCK.lock();
+        BOOT_TIME.set(&mut clock, info.boot_time);
+    }
 
     let frame = mm::alloc_frames(1).ok_or("no memory for the shared data page")?;
     mm::map::map(SHARED_DATA, frame, 1, Prot::RW).map_err(|_| "cannot map the shared data page")?;
@@ -501,8 +523,8 @@ pub(crate) fn set_system_time(
             // waits for `ipi::call` to complete before returning.
             let wanted = unsafe { *(arg as *const u64) };
             let elapsed = interrupt_time();
-            let mut boot = BOOT_TIME.lock();
-            *boot = wanted.saturating_sub(elapsed);
+            let mut clock = CLOCK_LOCK.lock();
+            BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
             publish(SHARED_SYSTEM_TIME, wanted);
         },
         core::ptr::from_ref(&target).addr(),

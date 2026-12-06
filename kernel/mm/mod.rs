@@ -128,6 +128,11 @@ pub fn phys_to_virt(pa: u64) -> *mut u8 {
     (BOOT_MAP.get().hhdm + pa) as *mut u8
 }
 
+/// The direct-map address of physical address `pa`, or `None` before [`init`].
+pub fn try_phys_to_virt(pa: u64) -> Option<*mut u8> {
+    BOOT_MAP.try_get().map(|m| (m.hhdm + pa) as *mut u8)
+}
+
 /// The physical address behind a direct-map pointer.
 pub fn direct_to_phys(ptr: *const u8) -> u64 {
     ptr as u64 - BOOT_MAP.get().hhdm

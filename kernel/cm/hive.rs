@@ -49,9 +49,9 @@ struct MountedHive {
     next_log: u8,
     dirty: bool,
     generation: u64,
-    /// `HIVE_WRITE_SEQ` snapshot captured under `HIVE.read()` when
+    /// `HiveState::write_seq` snapshot captured under `HIVE.read()` when
     /// `last_flushed` was serialized. Any hive mutation increments
-    /// `HIVE_WRITE_SEQ` while still holding `HIVE.lock()`, closing the
+    /// `HiveState::write_seq` while still holding `HIVE.lock()`, closing the
     /// durability gap between releasing `HIVE` and acquiring `MOUNTS` in
     /// [`mark_dirty`].
     flushed_write_seq: u64,
@@ -545,7 +545,7 @@ fn load_hive_internal(
 }
 
 /// Flush a single mounted hive containing `key`. Caller must hold `FLUSH_LOCK`.
-/// Returns `Ok(write_seq)` where `write_seq` is the `HIVE_WRITE_SEQ` value
+/// Returns `Ok(write_seq)` where `write_seq` is the `HiveState::write_seq` value
 /// captured under `HIVE.read()` when the flushed image was serialized (or
 /// verified clean).
 fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
@@ -581,7 +581,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
     let (mount_id, root, file_path, log_path, prev_seq, new_seq, snap_gen) = meta;
 
     // Serialize under `HIVE.read()` only (without holding `MOUNTS`), capturing
-    // the exact `HIVE_WRITE_SEQ` corresponding to `new_image`.
+    // the exact `HiveState::write_seq` corresponding to `new_image`.
     let (new_image, ser_write_seq) = {
         let hive = HIVE.read();
         let seq = hive.write_seq();
@@ -637,7 +637,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
         // Only clear `dirty` if no concurrent mutation bumped `generation`
         // since we captured `snap_gen` before serializing `new_image`. Any
         // mutation that completed after `ser_write_seq` but has not yet run
-        // `mark_dirty` is still caught by `flushed_write_seq != HIVE_WRITE_SEQ`.
+        // `mark_dirty` is still caught by `flushed_write_seq != HiveState::write_seq`.
         if m.generation == snap_gen {
             m.dirty = false;
         }
@@ -956,7 +956,7 @@ pub(crate) fn unload_key2(
         }
 
         // Flush before unloading; abort if flushing fails so dirty state is not
-        // lost. Re-check `HIVE_WRITE_SEQ` under `HIVE.lock()` before removing the
+        // lost. Re-check `HiveState::write_seq` under `HIVE.lock()` before removing the
         // subtree so a concurrent mutation in the flush-to-unload window cannot be
         // silently dropped without reaching disk.
         let force = (flags & REG_FORCE_UNLOAD) != 0;

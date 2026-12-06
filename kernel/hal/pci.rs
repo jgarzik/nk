@@ -32,8 +32,9 @@ use nk_hal::pci::{self, Piece};
 // ATOMIC(protocol(Lock-Free Publication and Claims)): lazily mapped PCI ECAM virtual base addresses published via CAS
 static MAPPED: [AtomicU64; MAX_ECAM] = [const { AtomicU64::new(0) }; MAX_ECAM];
 
-/// Serialises every configuration access.
-static CONFIG: SpinLock<()> = SpinLock::new(Rank::PciConfig, ());
+/// Serialises every configuration access and stores the configuration address
+/// AML last wrote to port `0xCF8`, if any.
+static CONFIG: SpinLock<Option<u32>> = SpinLock::new(Rank::PciConfig, None);
 
 /// Map the configuration space the MCFG describes. A stretch that cannot
 /// be mapped is reported and left out: its buses are then reached
@@ -323,6 +324,18 @@ pub fn space(function: Function) -> u32 {
 }
 
 /// Copy `len` bytes of `function`'s configuration space, from `offset`,
+/// to `to`, register by register. Caller holds [`CONFIG`].
+fn copy_out_locked_slice(m: Mechanism, function: Function, offset: u32, to: &mut [u8]) {
+    let len = to.len() as u32;
+    for piece in pci::pieces(offset, len) {
+        let value = m.get(function, piece).to_le_bytes();
+        let start = (piece.offset - offset) as usize;
+        let width = usize::from(piece.width);
+        to[start..start + width].copy_from_slice(&value[..width]);
+    }
+}
+
+/// Copy `len` bytes of `function`'s configuration space, from `offset`,
 /// to `to`, register by register.
 ///
 /// # Safety
@@ -337,6 +350,19 @@ unsafe fn copy_out(m: Mechanism, function: Function, offset: u32, len: u32, to: 
             to.add((piece.offset - offset) as usize)
                 .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
         }
+    }
+}
+
+/// Copy `from` to `function`'s configuration space at `offset`, register by
+/// register. Caller holds [`CONFIG`].
+fn copy_in_locked_slice(m: Mechanism, function: Function, offset: u32, from: &[u8]) {
+    let len = from.len() as u32;
+    for piece in pci::pieces(offset, len) {
+        let mut value = [0u8; 4];
+        let start = (piece.offset - offset) as usize;
+        let width = usize::from(piece.width);
+        value[..width].copy_from_slice(&from[start..start + width]);
+        m.put(function, piece, u32::from_le_bytes(value));
     }
 }
 
@@ -359,10 +385,63 @@ unsafe fn copy_in(m: Mechanism, function: Function, offset: u32, len: u32, from:
     }
 }
 
+/// Carry out an AML access to legacy PCI configuration ports `0xCF8..=0xCFF`
+/// under [`CONFIG`] (`Rank::PciConfig`, `HIGH_LEVEL`), keeping the CF8
+/// address latch and CFC data access serialized with every other PCI
+/// configuration access at any IRQL.
+pub(super) fn aml_port_access(
+    read: bool,
+    port: u32,
+    size: u32,
+    value: &mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::{STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
+    const ADDRESS: u32 = 0xCF8;
+    const DATA: u32 = 0xCFC;
+    let mut latched = CONFIG.lock();
+    if port == ADDRESS {
+        if read {
+            *value = latched.unwrap_or(0);
+        } else {
+            *latched = Some(*value);
+        }
+        return STATUS_SUCCESS;
+    }
+    let Some(address) = *latched else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    if !(DATA..DATA + 4).contains(&port) || size == 0 || size > 4 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let function = Function {
+        segment: 0,
+        bus: (address >> 16) as u8,
+        device: (address >> 11 & 0x1F) as u8,
+        function: (address >> 8 & 7) as u8,
+    };
+    let offset = (address & 0xFC) + (port - DATA);
+    if read {
+        let mut bytes = [0u8; 4];
+        if let Some(m) = mechanism(function) {
+            let len = pci::within(offset, size, m.space()) as usize;
+            copy_out_locked_slice(m, function, offset, &mut bytes[..len]);
+        }
+        *value = u32::from_le_bytes(bytes);
+    } else {
+        let bytes = value.to_le_bytes();
+        if let Some(m) = mechanism(function) {
+            let len = pci::within(offset, size, m.space()) as usize;
+            copy_in_locked_slice(m, function, offset, &bytes[..len]);
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// Read `buffer.len()` bytes of `function`'s configuration space from
 /// `offset`. Returns how many were read: fewer than asked where the
 /// space ends, none for a bus that does not exist. A function that is
 /// not there reads as all ones, as the bus itself answers.
+#[cfg(feature = "selftest")]
 pub fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
     let Some(m) = mechanism(function) else {
         return 0;
@@ -375,6 +454,7 @@ pub fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
 
 /// Write `data` to `function`'s configuration space at `offset`. Returns
 /// how many bytes were written, as [`read`] counts them.
+#[cfg(feature = "selftest")]
 pub fn write(function: Function, offset: u32, data: &[u8]) -> usize {
     let Some(m) = mechanism(function) else {
         return 0;

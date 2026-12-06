@@ -306,9 +306,10 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Physical address of the System process's root page table.
+/// Physical address of the System process's root page table, or `0` before
+/// [`low_half_init`].
 pub fn kernel_address_space() -> u64 {
-    *SYSTEM_CR3.get()
+    SYSTEM_CR3.try_get().copied().unwrap_or(0)
 }
 
 /// Physical address of the active address space's root page table (`CR3`).

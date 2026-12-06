@@ -55,9 +55,6 @@ const WAIT_ALL: u8 = 0;
 /// `KWAIT_BLOCK.WaitType`: the block belongs to a `WaitCompletionPacket` (`ex::tp`).
 pub const WAIT_WCP: u8 = 2;
 
-/// Zero-sized lock tag for fields guarded by a dispatcher object's [`ObjectLock`].
-pub(super) struct ObjectLockTag;
-
 /// An object's lock, held at `DISPATCH_LEVEL` and tracked in the processor's
 /// held-lock stack at [`Rank::DispatcherObject`](super::Rank::DispatcherObject)
 /// until dropped.
@@ -68,13 +65,6 @@ pub struct ObjectLock {
     /// address-ordered `WaitAll` set (`prev_id` is `0` for the first lock).
     sorted_prev: Option<usize>,
 }
-
-// SAFETY: holding an `ObjectLock` provides exclusive access to the fields of
-// the locked dispatcher object; callers (`Thread::lock_meta`) always acquire
-// the lock of the same object whose `LockedCell` they access.
-unsafe impl nk_ke::LockRead<ObjectLockTag> for ObjectLock {}
-// SAFETY: as above.
-unsafe impl nk_ke::LockWrite<ObjectLockTag> for ObjectLock {}
 
 impl ObjectLock {
     /// # Safety

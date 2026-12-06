@@ -248,9 +248,10 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Physical address of the System process's low-half (`TTBR0_EL1`) root table.
+/// Physical address of the System process's low-half (`TTBR0_EL1`) root table,
+/// or `0` before [`low_half_init`].
 pub fn kernel_address_space() -> u64 {
-    *LOW_ROOT.get()
+    LOW_ROOT.try_get().copied().unwrap_or(0)
 }
 
 /// Physical address of the active low-half (`TTBR0_EL1`) root page table.

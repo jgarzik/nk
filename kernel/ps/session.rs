@@ -33,13 +33,16 @@ use nk_ntabi::status::*;
 /// Zero-sized lock tag for fields guarded by [`SESSIONS`].
 struct SessionsLock;
 
-/// Sealed witness proving [`SESSIONS`] is exclusively held.
-struct SessionsGuard(());
+/// Newtype for [`SESSIONS`]'s table so [`LockRead`] / [`LockWrite`] are bound
+/// directly to [`SESSIONS`]'s push-lock guards.
+struct SessionsTable(Vec<(u32, usize)>);
 
-// SAFETY: `SessionsGuard` is only constructed while holding `SESSIONS.lock()`.
-unsafe impl nk_ke::LockRead<SessionsLock> for SessionsGuard {}
+// SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
+unsafe impl nk_ke::LockRead<SessionsLock> for crate::ex::pushlock::ReadGuard<'_, SessionsTable> {}
+// SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
+unsafe impl nk_ke::LockRead<SessionsLock> for crate::ex::pushlock::WriteGuard<'_, SessionsTable> {}
 // SAFETY: as above.
-unsafe impl nk_ke::LockWrite<SessionsLock> for SessionsGuard {}
+unsafe impl nk_ke::LockWrite<SessionsLock> for crate::ex::pushlock::WriteGuard<'_, SessionsTable> {}
 
 /// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
 /// followed by NK's canonical per-session state (PDPT, views, Win32k shadow
@@ -173,8 +176,10 @@ unsafe fn teardown_and_free(dead: *mut Session) {
 /// Table of live sessions (Session 0 lives for the life of the machine;
 /// non-zero sessions are reclaimed when their last member process exits and
 /// all [`SessionRef`] borrows drop).
-static SESSIONS: PushLock<Vec<(u32, usize)>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::Sessions, Vec::new());
+static SESSIONS: PushLock<SessionsTable> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::Sessions,
+    SessionsTable(Vec::new()),
+);
 
 /// Session ID of the active local interactive console session (Session 0
 /// initially; updated to Session 1 when interactive session boots or via
@@ -203,14 +208,13 @@ pub fn set_console_foreground_pid(pid: u64) {
 /// before the caller publishes `EPROCESS.Session`.
 fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS> {
     let mut table = SESSIONS.lock();
-    let mut w = SessionsGuard(());
-    if let Some(&(_, ptr)) = table.iter().find(|&&(id, _)| id == session_id) {
+    if let Some(&(_, ptr)) = table.0.iter().find(|&&(id, _)| id == session_id) {
         let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
         // SAFETY: `raw` is live while `SESSIONS` is locked.
-        unsafe { (*raw).process_refs.update(&mut w, |n| n + 1) };
+        unsafe { (*raw).process_refs.update(&mut table, |n| n + 1) };
         return Ok(raw);
     }
-    if table.try_reserve(1).is_err() {
+    if table.0.try_reserve(1).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let Some(pdpt) = crate::mm::alloc_frames(1) else {
@@ -234,7 +238,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
         region_heaps: PushLock::ranked(crate::ex::pushlock::PassiveRank::RegionHeaps, Vec::new()),
     });
     let raw = Box::into_raw(boxed);
-    table.push((session_id, raw.expose_provenance()));
+    table.0.push((session_id, raw.expose_provenance()));
     Ok(raw)
 }
 
@@ -251,19 +255,22 @@ unsafe fn release_session_for_process(sess: *mut Session) {
     }
     let detached: Option<*mut Session> = {
         let mut table = SESSIONS.lock();
-        let mut w = SessionsGuard(());
         // SAFETY: `sess` is kept alive by our `process_refs` count until decremented here.
         let (sid, prev) = unsafe {
-            let prev = *(*sess).process_refs.get(&w);
-            (*sess).process_refs.set(&mut w, prev - 1);
+            let prev = *(*sess).process_refs.get(&table);
+            (*sess).process_refs.set(&mut table, prev - 1);
             ((*sess).session_id, prev)
         };
         if sid != 0 && prev == 1 {
             let addr = sess.addr();
-            if let Some(pos) = table.iter().position(|&(id, ptr)| id == sid && ptr == addr) {
-                table.swap_remove(pos);
-                if table.is_empty() {
-                    table.shrink_to_fit();
+            if let Some(pos) = table
+                .0
+                .iter()
+                .position(|&(id, ptr)| id == sid && ptr == addr)
+            {
+                table.0.swap_remove(pos);
+                if table.0.is_empty() {
+                    table.0.shrink_to_fit();
                 }
                 Some(sess)
             } else {
@@ -302,9 +309,9 @@ pub fn current_session_id() -> Option<u32> {
 /// their view-table arrays (excluded from per-test leak checks).
 pub fn storage() -> (usize, usize) {
     let table = SESSIONS.read();
-    let mut blocks = usize::from(table.capacity() != 0);
-    let mut bytes = table.capacity() * size_of::<(u32, usize)>();
-    for &(_, ptr) in table.iter() {
+    let mut blocks = usize::from(table.0.capacity() != 0);
+    let mut bytes = table.0.capacity() * size_of::<(u32, usize)>();
+    for &(_, ptr) in table.0.iter() {
         blocks += 1;
         bytes += size_of::<Session>();
         let sess: *const Session = core::ptr::with_exposed_provenance(ptr);
@@ -327,7 +334,7 @@ pub fn storage() -> (usize, usize) {
 /// currently live, or `None` otherwise.
 pub fn session_ref(session_id: u32) -> Option<SessionRef> {
     let table = SESSIONS.read();
-    let &(_, ptr) = table.iter().find(|&&(id, _)| id == session_id)?;
+    let &(_, ptr) = table.0.iter().find(|&&(id, _)| id == session_id)?;
     let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
     // SAFETY: `raw` is live while `SESSIONS.read()` is held.
     let bumped = unsafe {
@@ -376,7 +383,7 @@ pub fn current_session_ref() -> Option<SessionRef> {
 #[cfg(feature = "selftest")]
 pub(super) fn clear_all_win32_callouts_for_test() {
     let table = SESSIONS.read();
-    for &(_, ptr) in table.iter() {
+    for &(_, ptr) in table.0.iter() {
         let sess: *const Session = core::ptr::with_exposed_provenance(ptr);
         // SAFETY: `sess` is live while `SESSIONS.read()` is held.
         unsafe { (*sess).win32_callout.store(0, Ordering::Release) };

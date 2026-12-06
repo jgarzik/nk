@@ -30,7 +30,7 @@ flowchart TD
 
 Each thread stores its caller mode in `KTHREAD.PreviousMode` (offset `0x232`, PDB-checked):
 - **`Nt*`** is the single real implementation. It honors `PreviousMode`: probing/copying pointers, enforcing handle access rights, and propagating `RequestorMode` into IRPs when `UserMode`.
-- **`Zw*`** is a generated kernel thunk (`kernel/svc/mod.rs`) that saves `PreviousMode`, sets it to `KernelMode` inside `unsafe { ke::thread::with_kernel_previous_mode(...) }` (using `ke::seh::drop_on_unwind` so SEH unwind always restores `PreviousMode`), calls `Nt*`, and restores the previous value on return. Production PE exports reference `svc::nt_export::Nt*` / `svc::zw_export::Zw*`; interior kernel code calls the typed `&Requestor` interior entry points rather than `Zw*`/`Nt*` thunks directly.
+- **`Zw*`** is a generated kernel thunk (`kernel/svc/mod.rs`) that saves `PreviousMode`, sets it to `KernelMode` inside `unsafe { ke::thread::with_kernel_previous_mode(...) }` (using `ke::seh::drop_on_unwind` so SEH unwind always restores `PreviousMode`), calls `Nt*`, and restores the previous value on return. Production PE exports reference `svc::nt_export::Nt*` / `svc::zw_export::Zw*`; interior kernel code is forbidden from calling `Zw*`/`Nt*` thunks directly (enforced by `tools/unsafe_audit_gate.py`) and calls the typed `&Requestor` interior entry points instead.
 
 ### Typed Service Thunks & `Requestor` / `User*` Handles
 

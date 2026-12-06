@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check ledger-check-x86 ledger-check-arm unwind-check unwind-check-arm unwind-audit corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check unsafe-check fixtures fixtures-arm ledger ledger-check ledger-check-x86 ledger-check-arm unwind-check unwind-check-arm unwind-audit corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -21,6 +21,7 @@ help:
 	@echo "  clippy     lint x86-64 + host, warnings are errors (clippy-arm: arm64)"
 	@echo "  fmt        format the tree"
 	@echo "  fmt-check  fail if the tree is not formatted"
+	@echo "  unsafe-check  enforce doc/UNSAFE.md and doc/LOCKING.md structural invariants"
 	@echo "  fixtures   download and verify the driver fixtures (target/fixtures/)"
 	@echo "  ledger     regenerate the compatibility ledger (ledger/)"
 	@echo "  ledger-check  the committed ledger is what the last boots printed"
@@ -133,6 +134,9 @@ fmt:
 
 fmt-check:
 	$(CARGO) fmt --all -- --check
+
+unsafe-check:
+	@tools/unsafe_audit_gate.py
 
 # Offline is not a failure (status 2); wrong bytes are (status 1).
 fixtures:
