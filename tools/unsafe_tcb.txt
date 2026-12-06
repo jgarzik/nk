@@ -84,6 +84,7 @@ kernel/ex/vsl.rs
 kernel/ex/wnf.rs
 kernel/ex/work.rs
 kernel/export/mod.rs
+kernel/foreign.rs
 kernel/fsrtl/acquire.rs
 kernel/fsrtl/context.rs
 kernel/fsrtl/device.rs

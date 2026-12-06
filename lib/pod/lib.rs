@@ -73,6 +73,307 @@ pub unsafe trait IntoBytes: Copy + 'static {
 pub trait Pod: FromBytes + IntoBytes {}
 impl<T: FromBytes + IntoBytes> Pod for T {}
 
+/// View a contiguous Rust slice of [`IntoBytes`] values as an immutable byte
+/// slice. Safe because `T: IntoBytes` guarantees zero uninitialized padding
+/// bytes across every element of `slice`.
+#[inline]
+pub fn as_bytes_slice<T: IntoBytes>(slice: &[T]) -> &[u8] {
+    let byte_len = core::mem::size_of_val(slice);
+    // SAFETY: `slice` is a valid Rust slice of `T: IntoBytes`, so all
+    // `byte_len` bytes are initialized and readable for the slice's lifetime.
+    unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) }
+}
+
+/// Read-only index-based view of a byte sequence.
+///
+/// Pure parsers and validators in `lib/` accept `&impl ByteSource` so host
+/// unit tests pass plain `&[u8]` while kernel shims pass `ForeignSlice<'_, u8>`
+/// over driver-, user-, or firmware-visible memory without ever forming `&[u8]`
+/// references into foreign buffers (`doc/UNSAFE.md`, Rule 5). Under fat LTO
+/// this monomorphizes with zero allocation and zero virtual dispatch overhead.
+pub trait ByteSource {
+    /// Total length in bytes.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if `self.len() == 0`.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Read a single byte at `offset`, or `None` if `offset >= self.len()`.
+    fn get_u8(&self, offset: usize) -> Option<u8>;
+
+    /// Copy `dst.len()` bytes starting at `offset` into `dst`.
+    /// Returns `false` (leaving `dst` untouched) if `offset + dst.len() > self.len()`.
+    #[inline]
+    fn copy_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.len() {
+            return false;
+        }
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let Some(b) = self.get_u8(offset + i) else {
+                return false;
+            };
+            *slot = b;
+        }
+        true
+    }
+
+    /// Read a little-endian `u16` at `offset`.
+    #[inline]
+    fn get_u16_le(&self, offset: usize) -> Option<u16> {
+        let mut buf = [0u8; 2];
+        self.copy_at(offset, &mut buf)
+            .then(|| u16::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u32` at `offset`.
+    #[inline]
+    fn get_u32_le(&self, offset: usize) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.copy_at(offset, &mut buf)
+            .then(|| u32::from_le_bytes(buf))
+    }
+
+    /// Read a little-endian `u64` at `offset`.
+    #[inline]
+    fn get_u64_le(&self, offset: usize) -> Option<u64> {
+        let mut buf = [0u8; 8];
+        self.copy_at(offset, &mut buf)
+            .then(|| u64::from_le_bytes(buf))
+    }
+
+    /// Decode a `T: FromBytes` starting at byte `offset`.
+    #[inline]
+    fn read_pod<T: FromBytes>(&self, offset: usize) -> Option<T> {
+        let size = core::mem::size_of::<T>();
+        let end = offset.checked_add(size)?;
+        if end > self.len() {
+            return None;
+        }
+        let mut uninit = core::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: `uninit` is writable for `size` bytes; `copy_at` initializes
+        // every byte when returning `true`, and `T: FromBytes` accepts every
+        // bit pattern.
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), size);
+            if !self.copy_at(offset, dst) {
+                return None;
+            }
+            Some(uninit.assume_init())
+        }
+    }
+
+    /// Compare `self[offset..offset + bytes.len()]` against `bytes` for equality.
+    #[inline]
+    fn eq_at(&self, offset: usize, bytes: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return false;
+        };
+        if end > self.len() {
+            return false;
+        }
+        for (i, &expected) in bytes.iter().enumerate() {
+            if self.get_u8(offset + i) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Write-only index-based view of a byte buffer.
+///
+/// Pure formatters and packers in `lib/` accept `&mut impl ByteSink` so host
+/// unit tests pass `&mut [u8]` while kernel shims pass `ForeignSliceMut<'_, u8>`
+/// over foreign output buffers without forming `&mut [u8]` references into
+/// driver- or user-visible memory.
+pub trait ByteSink {
+    /// Total capacity in bytes.
+    fn cap(&self) -> usize;
+
+    /// Write `src` starting at `offset`.
+    /// Returns `false` (writing nothing) if `offset + src.len() > self.cap()`.
+    fn put_at(&mut self, offset: usize, src: &[u8]) -> bool;
+
+    /// Fill `len` bytes starting at `offset` with `byte`.
+    /// Returns `false` (writing nothing) if `offset + len > self.cap()`.
+    #[inline]
+    fn fill_at(&mut self, offset: usize, len: usize, byte: u8) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.cap() {
+            return false;
+        }
+        let buf = [byte; 1];
+        for i in 0..len {
+            if !self.put_at(offset + i, &buf) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Write a single byte at `offset`.
+    #[inline]
+    fn put_u8(&mut self, offset: usize, val: u8) -> bool {
+        self.put_at(offset, &[val])
+    }
+
+    /// Write a little-endian `u16` at `offset`.
+    #[inline]
+    fn put_u16_le(&mut self, offset: usize, val: u16) -> bool {
+        self.put_at(offset, &val.to_le_bytes())
+    }
+
+    /// Write a little-endian `u32` at `offset`.
+    #[inline]
+    fn put_u32_le(&mut self, offset: usize, val: u32) -> bool {
+        self.put_at(offset, &val.to_le_bytes())
+    }
+
+    /// Write a little-endian `u64` at `offset`.
+    #[inline]
+    fn put_u64_le(&mut self, offset: usize, val: u64) -> bool {
+        self.put_at(offset, &val.to_le_bytes())
+    }
+
+    /// Write an [`IntoBytes`] value at `offset`.
+    #[inline]
+    fn write_pod<T: IntoBytes>(&mut self, offset: usize, val: &T) -> bool {
+        self.put_at(offset, val.as_bytes())
+    }
+}
+
+impl ByteSource for [u8] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    #[inline]
+    fn get_u8(&self, offset: usize) -> Option<u8> {
+        self.get(offset).copied()
+    }
+
+    #[inline]
+    fn copy_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        let Some(src) = self.get(offset..end) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+        true
+    }
+
+    #[inline]
+    fn eq_at(&self, offset: usize, bytes: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return false;
+        };
+        self.get(offset..end) == Some(bytes)
+    }
+}
+
+impl<T: ByteSource + ?Sized> ByteSource for &T {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    #[inline]
+    fn get_u8(&self, offset: usize) -> Option<u8> {
+        (**self).get_u8(offset)
+    }
+
+    #[inline]
+    fn copy_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        (**self).copy_at(offset, dst)
+    }
+
+    #[inline]
+    fn eq_at(&self, offset: usize, bytes: &[u8]) -> bool {
+        (**self).eq_at(offset, bytes)
+    }
+}
+
+impl<T: ByteSource + ?Sized> ByteSource for &mut T {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    #[inline]
+    fn get_u8(&self, offset: usize) -> Option<u8> {
+        (**self).get_u8(offset)
+    }
+
+    #[inline]
+    fn copy_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        (**self).copy_at(offset, dst)
+    }
+
+    #[inline]
+    fn eq_at(&self, offset: usize, bytes: &[u8]) -> bool {
+        (**self).eq_at(offset, bytes)
+    }
+}
+
+impl ByteSink for [u8] {
+    #[inline]
+    fn cap(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    #[inline]
+    fn put_at(&mut self, offset: usize, src: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(src.len()) else {
+            return false;
+        };
+        let Some(dst) = self.get_mut(offset..end) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+        true
+    }
+
+    #[inline]
+    fn fill_at(&mut self, offset: usize, len: usize, byte: u8) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        let Some(dst) = self.get_mut(offset..end) else {
+            return false;
+        };
+        dst.fill(byte);
+        true
+    }
+}
+
+impl<T: ByteSink + ?Sized> ByteSink for &mut T {
+    #[inline]
+    fn cap(&self) -> usize {
+        (**self).cap()
+    }
+
+    #[inline]
+    fn put_at(&mut self, offset: usize, src: &[u8]) -> bool {
+        (**self).put_at(offset, src)
+    }
+
+    #[inline]
+    fn fill_at(&mut self, offset: usize, len: usize, byte: u8) -> bool {
+        (**self).fill_at(offset, len, byte)
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
     impl<T> Sealed for (T, T) {}
@@ -853,5 +1154,85 @@ mod tests {
             u32::read_from_prefix(&[0x78, 0x56, 0x34, 0x12, 0x99]),
             Some(0x1234_5678)
         );
+    }
+
+    #[test]
+    fn byte_source_and_sink_slice_and_defaults() {
+        struct MinimalSource<'a>(&'a [u8]);
+        impl ByteSource for MinimalSource<'_> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn get_u8(&self, offset: usize) -> Option<u8> {
+                self.0.get(offset).copied()
+            }
+        }
+        struct MinimalSink<'a>(&'a mut [u8]);
+        impl ByteSink for MinimalSink<'_> {
+            fn cap(&self) -> usize {
+                self.0.len()
+            }
+            fn put_at(&mut self, offset: usize, src: &[u8]) -> bool {
+                self.0.put_at(offset, src)
+            }
+        }
+
+        let mut buf = [0u8; 16];
+        {
+            let mut sink = MinimalSink(&mut buf);
+            assert_eq!(sink.cap(), 16);
+            assert!(sink.put_u8(0, 0xAA));
+            assert!(sink.put_u16_le(1, 0x1234));
+            assert!(sink.put_u32_le(3, 0xDEAD_BEEF));
+            assert!(sink.put_u64_le(7, 0x0102_0304_0506_0708));
+            assert!(sink.fill_at(15, 1, 0x55));
+            assert!(!sink.fill_at(15, 2, 0xFF));
+            assert!(!sink.fill_at(usize::MAX, 1, 0xFF));
+            assert!(!sink.put_at(16, &[1]));
+            assert!(!sink.put_at(usize::MAX, &[1]));
+        }
+
+        let slice_src: &[u8] = &buf;
+        let min_src = MinimalSource(&buf);
+        for check in [
+            slice_src.get_u16_le(1) == Some(0x1234),
+            min_src.get_u16_le(1) == Some(0x1234),
+            slice_src.get_u32_le(3) == Some(0xDEAD_BEEF),
+            min_src.get_u32_le(3) == Some(0xDEAD_BEEF),
+            slice_src.get_u64_le(7) == Some(0x0102_0304_0506_0708),
+            min_src.get_u64_le(7) == Some(0x0102_0304_0506_0708),
+            slice_src.eq_at(1, &[0x34, 0x12]),
+            min_src.eq_at(1, &[0x34, 0x12]),
+            !min_src.eq_at(15, &[0x55, 0x00]),
+            !min_src.eq_at(usize::MAX, &[0x55]),
+            slice_src.read_pod::<u32>(3) == Some(0xDEAD_BEEF),
+            min_src.read_pod::<u32>(3) == Some(0xDEAD_BEEF),
+            min_src.read_pod::<u32>(14).is_none(),
+            min_src.read_pod::<u32>(usize::MAX).is_none(),
+        ] {
+            assert!(check);
+        }
+
+        let mut out = [0u8; 4];
+        assert!(min_src.copy_at(3, &mut out));
+        assert_eq!(out, 0xDEAD_BEEFu32.to_le_bytes());
+        assert!(!min_src.copy_at(14, &mut out));
+        assert!(!min_src.copy_at(usize::MAX, &mut out));
+
+        let luid = nk_ntabi::se::LUID {
+            LowPart: 7,
+            HighPart: -3,
+        };
+        assert!(buf.as_mut_slice().write_pod(0, &luid));
+        let got = buf
+            .as_slice()
+            .read_pod::<nk_ntabi::se::LUID>(0)
+            .expect("aligned LUID decodes");
+        assert_eq!((got.LowPart, got.HighPart), (7, -3));
+        assert!(!buf.as_mut_slice().write_pod(12, &luid));
+
+        let pair = [0x0102u16, 0x0304u16];
+        assert_eq!(as_bytes_slice(&pair), &[0x02, 0x01, 0x04, 0x03]);
+        assert!(as_bytes_slice::<u32>(&[]).is_empty());
     }
 }

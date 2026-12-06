@@ -17,6 +17,7 @@ mod cm;
 mod etw;
 mod ex;
 mod export;
+pub(crate) mod foreign;
 mod fsrtl;
 mod hal;
 mod io;
