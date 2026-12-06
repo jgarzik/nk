@@ -57,13 +57,13 @@ pub unsafe extern "C" fn HalAcpiGetTable(
             (!oem_table_id.is_null()).then(|| oem_table_id.read_unaligned()),
         )
     };
-    platform::acpi_table(
+    platform::acpi_table_span(
         &signature.to_le_bytes(),
         oem_id.as_ref(),
         oem_table_id.as_ref(),
     )
-    .map_or(core::ptr::null_mut(), |table| {
-        table.as_ptr().cast_mut().cast()
+    .map_or(core::ptr::null_mut(), |span| {
+        crate::mm::phys_to_virt(span.addr).cast()
     })
 }
 
@@ -84,7 +84,7 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
     if let Some(made) = ALL_TABLES.try_get() {
         return made;
     }
-    let count = platform::acpi_tables().count();
+    let count = platform::acpi_table_spans().count();
     let list = crate::mm::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
     if list.is_null() {
         return core::ptr::null_mut();
@@ -92,8 +92,9 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
     // SAFETY: a fresh block of a count and `count` pointers.
     unsafe {
         list.cast::<u32>().write(count as u32);
-        for (n, table) in platform::acpi_tables().enumerate() {
-            list.add(1 + n).write(table.as_ptr() as u64);
+        for (n, span) in platform::acpi_table_spans().enumerate() {
+            list.add(1 + n)
+                .write(crate::mm::phys_to_virt(span.addr) as u64);
         }
     }
     match ALL_TABLES.try_init(list.cast()) {

@@ -16,7 +16,7 @@ use crate::ke::{Rank, SpinLock, smp, time};
 use crate::mm;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_bootinfo::{BootInfo, EFI_BOOT_CODE, EFI_BOOT_DATA, EFI_CONVENTIONAL, regions};
+use nk_bootinfo::{BootInfo, EFI_BOOT_CODE, EFI_BOOT_DATA, EFI_CONVENTIONAL};
 use nk_mm::pt::Prot;
 
 /// Preferred physical address for the start-up trampoline; if unavailable in
@@ -150,15 +150,18 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     // SAFETY: the loader left the memory map in reserved memory that the
     // direct map covers.
     let map = unsafe {
-        core::slice::from_raw_parts(mm::phys_to_virt(info.mmap_phys), info.mmap_len as usize)
-    };
+        crate::foreign::ForeignSlice::from_raw(
+            mm::phys_to_virt(info.mmap_phys),
+            info.mmap_len as usize,
+        )
+    }?;
     let is_usable = |kind: u32| matches!(kind, EFI_CONVENTIONAL | EFI_BOOT_CODE | EFI_BOOT_DATA);
-    if regions(map, info.mmap_desc_size as usize)
+    if nk_bootinfo::regions_source(map, info.mmap_desc_size as usize)
         .any(|r| is_usable(r.kind) && r.contains(PREFERRED_TRAMPOLINE, 4096))
     {
         return Some(PREFERRED_TRAMPOLINE);
     }
-    for r in regions(map, info.mmap_desc_size as usize) {
+    for r in nk_bootinfo::regions_source(map, info.mmap_desc_size as usize) {
         if !is_usable(r.kind) {
             continue;
         }

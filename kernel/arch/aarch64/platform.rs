@@ -65,15 +65,15 @@ pub fn controller_mmio_ranges(
 }
 
 /// Read it from the ACPI tables `find` returns.
-pub fn firmware<'a>(find: impl Fn(&[u8; 4]) -> Option<&'a [u8]>) -> Firmware {
+pub fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
     Firmware {
-        virtual_timer: find(b"GTDT").and_then(nk_acpi::virtual_timer_interrupt),
-        psci: find(b"FACP").and_then(nk_acpi::psci),
+        virtual_timer: find(b"GTDT").and_then(|t| nk_acpi::virtual_timer_interrupt(&t)),
+        psci: find(b"FACP").and_then(|t| nk_acpi::psci(&t)),
         console: find(b"SPCR").and_then(|table| {
             /// SPCR interface type: ARM PL011.
             const PL011: u8 = 3;
-            let uart = nk_acpi::spcr(table).filter(|s| s.mmio && s.interface == PL011)?;
-            Some((uart.address, nk_acpi::spcr_interrupt(table)?))
+            let uart = nk_acpi::spcr(&table).filter(|s| s.mmio && s.interface == PL011)?;
+            Some((uart.address, nk_acpi::spcr_interrupt(&table)?))
         }),
     }
 }

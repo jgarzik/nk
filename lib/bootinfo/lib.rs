@@ -746,7 +746,18 @@ pub fn block_ram_kind(map: &[u8], desc_size: usize, start: u64, len: u64) -> Blo
 /// of any kind: memory firmware has described, as opposed to an address
 /// it never mentioned.
 pub fn described(map: &[u8], desc_size: usize, addr: u64, len: u64) -> bool {
-    regions(map, desc_size).any(|r| r.contains(addr, len))
+    described_source(map, desc_size, addr, len)
+}
+
+/// [`described`] over any [`nk_pod::ByteSource`] (avoids forming `&[u8]` over
+/// firmware- or loader-owned memory).
+pub fn described_source(
+    map: &(impl nk_pod::ByteSource + ?Sized),
+    desc_size: usize,
+    addr: u64,
+    len: u64,
+) -> bool {
+    regions_source(map, desc_size).any(|r| r.contains(addr, len))
 }
 
 /// Offsets in `EFI_FILE_INFO`, which a directory read returns.
@@ -781,14 +792,23 @@ pub fn directory_entry(info: &[u8], name: &mut [u8]) -> Option<(usize, bool)> {
 /// Iterate a raw UEFI memory map. Firmware chooses the descriptor size, so
 /// it is not `size_of` anything: step by `desc_size`.
 pub fn regions(map: &[u8], desc_size: usize) -> impl Iterator<Item = MemRegion> + '_ {
+    regions_source(map, desc_size)
+}
+
+/// Iterate a raw UEFI memory map from any [`nk_pod::ByteSource`].
+pub fn regions_source<S: nk_pod::ByteSource>(
+    map: S,
+    desc_size: usize,
+) -> impl Iterator<Item = MemRegion> {
     let step = desc_size.max(40);
-    map.chunks_exact(step).map(|d| {
-        let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap_or([0; 8]));
+    let count = map.len() / step;
+    (0..count).map(move |i| {
+        let base = i * step;
         MemRegion {
-            kind: q(0) as u32,
-            phys: q(8),
-            pages: q(24),
-            attr: q(32),
+            kind: map.get_u64_le(base).unwrap_or(0) as u32,
+            phys: map.get_u64_le(base + 8).unwrap_or(0),
+            pages: map.get_u64_le(base + 24).unwrap_or(0),
+            attr: map.get_u64_le(base + 32).unwrap_or(0),
         }
     })
 }

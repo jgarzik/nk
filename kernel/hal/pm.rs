@@ -40,7 +40,7 @@ static BLOCKS: [BootOnce<Block>; PM_REGISTERS] = [const { BootOnce::new() }; PM_
 /// before any driver runs.
 pub fn init() {
     if let Some(fadt) = platform::acpi_table(b"FACP", None, None) {
-        for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(fadt)) {
+        for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(&fadt)) {
             let Some(register) = register else { continue };
             let mapped_len = register.length.max(8);
             let (kind, base) = match register.space {
@@ -215,7 +215,9 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
 /// firmware has none. The address is the table itself in the kernel's
 /// map of physical memory.
 pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
-    let Some(at) = platform::acpi_table(b"FACP", None, None).and_then(nk_acpi::facs_address) else {
+    let Some(at) =
+        platform::acpi_table(b"FACP", None, None).and_then(|f| nk_acpi::facs_address(&f))
+    else {
         return core::ptr::null_mut();
     };
     // SAFETY: FACS is a mutable firmware table; validate the 4-byte signature
@@ -241,7 +243,7 @@ pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
 pub fn test() -> Result<(), &'static str> {
     const TIMER: i32 = 2;
     let fadt = platform::acpi_table(b"FACP", None, None).ok_or("no FADT")?;
-    let described = nk_acpi::pm_registers(fadt);
+    let described = nk_acpi::pm_registers(&fadt);
     for (number, register) in described.iter().enumerate() {
         let available = HalAcpiPmRegisterAvailable(number as i32) == STATUS_SUCCESS;
         if available != register.is_some() {
@@ -291,7 +293,7 @@ pub fn test() -> Result<(), &'static str> {
         }
     }
     let facs = HalAcpiGetFacsMapping();
-    let expected = nk_acpi::facs_address(fadt).is_some();
+    let expected = nk_acpi::facs_address(&fadt).is_some();
     // SAFETY: a mapping given starts with the table's signature.
     let signed = !facs.is_null() && unsafe { facs.cast::<[u8; 4]>().read() } == *b"FACS";
     if signed != expected {

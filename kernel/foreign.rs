@@ -13,7 +13,6 @@
 use crate::arch::bytes;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
-use core::ops::Range;
 use core::ptr::NonNull;
 use nk_pod::{ByteSink, ByteSource, FromBytes, Pod};
 
@@ -59,7 +58,6 @@ impl<T: FromBytes> Clone for ForeignSlice<'_, T> {
 
 impl<T: FromBytes> Copy for ForeignSlice<'_, T> {}
 
-#[allow(dead_code)]
 impl<'a, T: FromBytes> ForeignSlice<'a, T> {
     /// An empty foreign view.
     #[inline]
@@ -96,12 +94,6 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
         self.len
     }
 
-    /// Returns `true` if the view contains zero elements.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Read the element at `index` by unaligned raw load, or `None` if out of bounds.
     #[inline]
     pub fn get(&self, index: usize) -> Option<T> {
@@ -112,26 +104,6 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
         // elements for `'a`, `read_unaligned` needs no alignment, and
         // `T: FromBytes` accepts all bit patterns.
         Some(unsafe { self.ptr.as_ptr().add(index).read_unaligned() })
-    }
-
-    /// Narrow the view to `range`, returning `None` if out of bounds or inverted.
-    #[inline]
-    pub fn subslice(&self, range: Range<usize>) -> Option<Self> {
-        if range.start > range.end || range.end > self.len {
-            return None;
-        }
-        let len = range.end - range.start;
-        if len == 0 {
-            return Some(Self::empty());
-        }
-        // SAFETY: `range.start < range.end <= self.len`, so `add(range.start)`
-        // stays strictly within the validated allocation and inherits `'a`.
-        let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(range.start)) };
-        Some(Self {
-            ptr,
-            len,
-            _lifetime: PhantomData,
-        })
     }
 
     /// Copy `dst.len()` elements starting at element `offset` into `dst` via
@@ -184,8 +156,7 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
         Some(out)
     }
 
-    /// Copy all elements into a freshly allocated `Vec<T>` when the caller's
-    /// contract allows kernel allocation, or return `None` on OOM.
+    /// Iterate owned `T` copies from this view.
     #[inline]
     pub fn iter(&self) -> ForeignIter<'_, 'a, T> {
         ForeignIter {
@@ -195,23 +166,8 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
             _borrow: PhantomData,
         }
     }
-
-    /// Reinterpret this view as a byte view over the same memory.
-    #[inline]
-    pub fn as_bytes(&self) -> ForeignSlice<'a, u8> {
-        let byte_len = self.len * core::mem::size_of::<T>();
-        if byte_len == 0 {
-            return ForeignSlice::empty();
-        }
-        ForeignSlice {
-            ptr: self.ptr.cast::<u8>(),
-            len: byte_len,
-            _lifetime: PhantomData,
-        }
-    }
 }
 
-#[allow(dead_code)]
 impl ForeignSlice<'_, u8> {
     /// Count leading matching bytes (`0..=min(self.len(), other.len())`) via
     /// [`bytes::compare`].
@@ -229,29 +185,6 @@ impl ForeignSlice<'_, u8> {
     #[inline]
     pub fn eq_foreign(&self, other: ForeignSlice<'_, u8>) -> bool {
         self.len == other.len && self.compare_bytes(other) == self.len
-    }
-
-    /// Index of the first byte equal to `needle`, or `self.len()` if absent.
-    #[inline]
-    pub fn scan8(&self, needle: u8) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        // SAFETY: `self.ptr` is readable for `self.len` bytes.
-        unsafe { bytes::scan8(self.ptr.as_ptr(), needle, self.len) }
-    }
-}
-
-#[allow(dead_code)]
-impl ForeignSlice<'_, u16> {
-    /// Index of the first `u16` unit equal to `needle`, or `self.len()` if absent.
-    #[inline]
-    pub fn scan16(&self, needle: u16) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        // SAFETY: `self.ptr` is readable for `self.len` `u16` units.
-        unsafe { bytes::scan16(self.ptr.as_ptr(), needle, self.len) }
     }
 }
 
@@ -350,21 +283,10 @@ pub struct ForeignSliceMut<'a, T: Pod> {
     _lifetime: PhantomData<&'a mut ()>,
 }
 
-#[allow(dead_code)]
 impl<'a, T: Pod> ForeignSliceMut<'a, T> {
-    /// An empty mutable foreign view.
-    #[inline]
-    pub const fn empty() -> Self {
-        Self {
-            ptr: NonNull::dangling(),
-            len: 0,
-            _lifetime: PhantomData,
-        }
-    }
-
     /// Construct a read-write view over `len` elements at `ptr`.
     ///
-    /// Returns `Some(Self::empty())` when `len == 0` (even if `ptr` is null).
+    /// Returns `Some(empty)` when `len == 0` (even if `ptr` is null).
     /// Returns `None` if `ptr` is null when `len > 0` or if `len * size_of::<T>()`
     /// overflows `isize::MAX` or wraps the address space.
     ///
@@ -381,18 +303,6 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
         })
     }
 
-    /// Number of elements in the view.
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Returns `true` if the view contains zero elements.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Borrow a read-only view over the same foreign range.
     #[inline]
     pub const fn as_readonly(&self) -> ForeignSlice<'_, T> {
@@ -401,24 +311,6 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
             len: self.len,
             _lifetime: PhantomData,
         }
-    }
-
-    /// Read the element at `index` by unaligned raw load, or `None` if out of bounds.
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<T> {
-        self.as_readonly().get(index)
-    }
-
-    /// Write `value` at `index` by unaligned raw store, returning `false` if out of bounds.
-    #[inline]
-    pub fn set(&mut self, index: usize, value: T) -> bool {
-        if index >= self.len {
-            return false;
-        }
-        // SAFETY: `index < self.len`, `self.ptr` is writable for `self.len`
-        // elements for `'a`, and `T: Pod` carries no uninitialized padding.
-        unsafe { self.ptr.as_ptr().add(index).write_unaligned(value) };
-        true
     }
 
     /// Copy `src` into `self` starting at element `offset` via [`bytes::copy`].
@@ -446,19 +338,6 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
             );
         }
         true
-    }
-}
-
-#[allow(dead_code)]
-impl ForeignSliceMut<'_, u8> {
-    /// Fill the entire byte view with `byte` via [`bytes::fill`].
-    #[inline]
-    pub fn fill_bytes(&mut self, byte: u8) {
-        if self.len == 0 {
-            return;
-        }
-        // SAFETY: `self.ptr` is writable for `self.len` bytes.
-        unsafe { bytes::fill(self.ptr.as_ptr(), byte, self.len) };
     }
 }
 
