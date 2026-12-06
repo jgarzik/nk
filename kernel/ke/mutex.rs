@@ -168,7 +168,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
                     (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
                     (&raw mut (*mutant).MutantFlags).write(1);
                     lock.set_signal_state(1);
-                    object::satisfy(header)
+                    lock.satisfy()
                 }
             };
             woken.ready();
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
                 (&raw mut (*mutex).OwnerThread).write(core::ptr::null_mut());
                 unlink_mutant_entry(&raw mut (*mutex).MutantListEntry);
                 released = i16::from((&raw const (*mutex).ApcDisable).read());
-                (previous, object::satisfy(header))
+                (previous, lock.satisfy())
             }
         };
         woken.ready();
@@ -356,7 +356,7 @@ pub unsafe fn try_release_mutant(mutant: *mut KMUTANT) -> Result<i32, nk_ntabi::
                 (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
                 unlink_mutant_entry(&raw mut (*mutant).MutantListEntry);
                 released = i16::from((&raw const (*mutant).ApcDisable).read());
-                (previous, object::satisfy(header))
+                (previous, lock.satisfy())
             }
         };
         woken.ready();

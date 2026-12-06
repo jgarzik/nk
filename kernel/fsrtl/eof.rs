@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 
 use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::ke::thread;
 use crate::ke::thread::Thread;
 use crate::ke::wait;
-use crate::ps::KeGetCurrentThread;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, counter
 /// # Safety
 /// `eof` is initialized, `fm` is held by the current thread, IRQL <= `APC_LEVEL`.
 unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
-    let me = KeGetCurrentThread();
+    let me = thread::current();
     loop {
         // SAFETY: holding `fm`.
         let owner = unsafe { (*eof).owner_thread };
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn FsRtlGetIoAtEof(
     if eof.is_null() || acquired.is_null() {
         return STATUS_SUCCESS;
     }
-    let me = KeGetCurrentThread();
+    let me = thread::current();
     // SAFETY: caller holds `eof->header->FastMutex` per `FsRtlGetIoAtEof` contract.
     unsafe {
         let owner = (*eof).owner_thread;

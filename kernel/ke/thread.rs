@@ -2211,6 +2211,16 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
 /// `DISPATCH_LEVEL` with no lock held. Returns (unless `Exit`) when the
 /// calling thread next runs, possibly at once.
 fn dispatch(leaving: Leaving) {
+    {
+        let irq = arch::InterruptsOff::new();
+        let held = super::percpu::PerCpu::held_depth(&irq);
+        let irql_guards = super::percpu::PerCpu::irql_depth(&irq);
+        if held != 0 || irql_guards != 0 {
+            crate::kd::bugcheck(format_args!(
+                "ke::thread::dispatch: context switch with spin state held (locks={held}, irql_guards={irql_guards})"
+            ));
+        }
+    }
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
     let age_due = {
@@ -2519,7 +2529,7 @@ fn after_switch() {
             let (woken, buried) = {
                 let lock = super::object::ObjectLock::take(header);
                 lock.set_signal_state(1);
-                let woken = super::object::satisfy(header);
+                let woken = lock.satisfy();
                 let buried = ob::object::dereference_unless_last(previous.cast());
                 if buried && counted {
                     crate::testhooks::note_counted_thread_buried();

@@ -36,16 +36,10 @@ pub fn lower(new: u8) {
     unsafe { arch::set_irql(new) };
 }
 
-/// Update this processor's `DISPATCH_LEVEL`+ IRQL guard stack with interrupts off.
-fn cpu_stack<R>(f: impl FnOnce(&mut nk_ke::IrqlStack<16>) -> R) -> R {
-    let _irq = arch::InterruptsOff::new();
-    // SAFETY: interrupts are masked on this processor for the duration of `f`.
-    f(unsafe { arch::percpu().irql_stack() })
-}
-
 /// Current depth of `DISPATCH_LEVEL`+ [`Raised`] guards on this processor.
 pub(super) fn cpu_stack_depth() -> u8 {
-    cpu_stack(|s| s.depth() as u8)
+    let irq = arch::InterruptsOff::new();
+    super::percpu::PerCpu::irql_depth(&irq) as u8
 }
 
 /// RAII guard holding the processor at a raised IRQL.
@@ -74,14 +68,8 @@ pub fn raise_to(level: u8) -> Raised {
             if let Err(v) = nk_ke::check_raise(old, level) {
                 Err(v)
             } else {
-                // SAFETY: interrupts are masked on this processor across reading
-                // `old`, recording `held_depth`, pushing onto the per-CPU
-                // `IrqlStack`, raising IRQL to `>= DISPATCH_LEVEL`, and
-                // incrementing `spin_guard_enter`, so preemption cannot migrate
-                // this thread off-CPU between `push` and `set_irql`.
-                let held_depth = unsafe { arch::percpu().held() }.depth() as u8;
-                // SAFETY: interrupts are masked on this processor.
-                match unsafe { arch::percpu().irql_stack() }.push(old) {
+                let held_depth = super::percpu::PerCpu::held_depth(&irq) as u8;
+                match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
@@ -125,10 +113,8 @@ pub fn raise_to(level: u8) -> Raised {
         None => {
             let res = {
                 let irq = arch::InterruptsOff::new();
-                // SAFETY: interrupts are masked on this processor.
-                let held_depth = unsafe { arch::percpu().held() }.depth() as u8;
-                // SAFETY: interrupts are masked on this processor.
-                match unsafe { arch::percpu().irql_stack() }.push(old) {
+                let held_depth = super::percpu::PerCpu::held_depth(&irq) as u8;
+                match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
                         unsafe { arch::set_irql(level) };
@@ -165,15 +151,11 @@ impl Drop for Raised {
         if self.per_cpu {
             let err = {
                 let irq = arch::InterruptsOff::new();
-                // SAFETY: interrupts are masked on this processor across the
-                // LIFO check, `IrqlStack::pop`, `spin_guard_leave`, and IRQL
-                // restore so no interrupt or migration can split the teardown.
-                let held = unsafe { arch::percpu().held() }.depth() as u8;
+                let held = super::percpu::PerCpu::held_depth(&irq) as u8;
                 if held != self.held_depth {
                     Some(Violation::NotInnermost)
                 } else {
-                    // SAFETY: interrupts are masked on this processor.
-                    match unsafe { arch::percpu().irql_stack() }.pop(self.token) {
+                    match super::percpu::PerCpu::irql_pop(&irq, self.token) {
                         Ok(old) => {
                             if let Err(v) = nk_ke::check_lower(current(), old) {
                                 Some(v)
@@ -282,10 +264,10 @@ pub fn self_test() -> Result<(), &'static str> {
             return Err("releasing the innermost lock did not restore DISPATCH_LEVEL");
         }
     }
-    let old = raise(HIGH_LEVEL);
-    // SAFETY: raised for the read, which ends with the statement.
-    let depth = unsafe { arch::percpu().held() }.depth();
-    lower(old);
+    let depth = {
+        let irq = arch::InterruptsOff::new();
+        super::percpu::PerCpu::held_depth(&irq)
+    };
     if depth != 0 || current() != PASSIVE_LEVEL {
         return Err("locks or a raised IRQL were left behind");
     }

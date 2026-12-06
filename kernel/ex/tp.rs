@@ -297,7 +297,7 @@ pub(crate) fn associate_wait_completion_packet(
         let signaled_now = unsafe {
             let lock = ObjectLock::take(target_hdr);
             if lock.signal_state() > 0 {
-                ke_obj::take(target_hdr, ke_obj::TakeReason::Wcp);
+                lock.take_object(ke_obj::TakeReason::Wcp);
                 true
             } else {
                 let block = wcp_ref.wait_block.as_ptr();
@@ -308,7 +308,7 @@ pub(crate) fn associate_wait_completion_packet(
                 wcp_ref.wait_gen.store(assoc_gen, Ordering::Release);
                 // Self-reference keeps `wcp` alive while linked on `target_hdr`.
                 object::reference(wcp_ref.as_ptr().cast());
-                ke_obj::link(target_hdr, block);
+                lock.link(block);
                 false
             }
         };
@@ -371,13 +371,13 @@ pub(crate) fn cancel_wait_completion_packet(
         let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
         // SAFETY: `target_hdr` and `wcp_ref` are live; `op_lock` prevents concurrent associate.
         let unlinked = unsafe {
-            let _lock = ObjectLock::take(target_hdr);
+            let lock = ObjectLock::take(target_hdr);
             let block = wcp_ref.wait_block.as_ptr();
             if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
                 && (&raw const (*block).Object).read() == target_hdr.cast()
                 && wcp_ref.wait_gen.load(Ordering::Acquire) == snap_gen
             {
-                ke_obj::unlink(block);
+                lock.unlink(block);
                 true
             } else {
                 false

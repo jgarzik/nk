@@ -10,11 +10,9 @@
 #![allow(non_snake_case)]
 
 use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, thread, wait};
+use crate::ke::{Rank, SpinLock, thread};
 use alloc::collections::VecDeque;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use nk_ntabi::ke::KEVENT;
 
 /// `PFSRTL_STACK_OVERFLOW_ROUTINE`.
@@ -30,32 +28,28 @@ struct OverflowItem {
 // per the `FsRtlPostStackOverflow` DDI contract.
 unsafe impl Send for OverflowItem {}
 
-struct SyncEvent(UnsafeCell<MaybeUninit<KEVENT>>);
-// SAFETY: `KEVENT` is initialized once in `init()` and accessed exclusively through wait/signal.
-unsafe impl Sync for SyncEvent {}
-
 struct OverflowQueue {
     items: SpinLock<VecDeque<OverflowItem>>,
-    event: SyncEvent,
+    event: crate::ke::StaticEvent,
 }
 
 impl OverflowQueue {
     const fn new() -> Self {
         Self {
             items: SpinLock::new(Rank::TableLeaf, VecDeque::new()),
-            event: SyncEvent(UnsafeCell::new(MaybeUninit::uninit())),
+            event: crate::ke::StaticEvent::new(),
         }
     }
 
-    fn init_event(&self) {
-        // SAFETY: called once during boot before any waiter or poster touches `self.event`.
-        unsafe { wait::KeInitializeEvent(self.event.0.get().cast(), 1, 0) }; // SynchronizationEvent
+    fn init_event(&'static self) {
+        let _ = self
+            .event
+            .init(crate::ke::EventKind::Synchronization, false);
     }
 
-    fn post(&self, item: OverflowItem) {
+    fn post(&'static self, item: OverflowItem) {
         self.items.lock().push_back(item);
-        // SAFETY: `self.event` initialized in `init()`.
-        unsafe { wait::KeSetEvent(self.event.0.get().cast(), 1, 0) };
+        self.event.get().set_with_boost(1);
     }
 
     fn pop(&self) -> Option<OverflowItem> {
@@ -85,10 +79,7 @@ fn worker_loop(queue_idx: usize) {
                 );
             }
         }
-        // SAFETY: `queue.event` was initialized in `init()`.
-        unsafe {
-            wait::wait(Some(queue.event.0.get().cast()), None);
-        }
+        queue.event.get().wait(None);
     }
 }
 

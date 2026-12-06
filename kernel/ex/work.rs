@@ -26,7 +26,7 @@ use core::mem::MaybeUninit;
 use nk_ex::work::Pool;
 use nk_ntabi::ex::{IO_WORKITEM, WORK_QUEUE_ITEM, WORK_QUEUES, work_queue};
 use nk_ntabi::io::DEVICE_OBJECT;
-use nk_ntabi::ke::{KEVENT, KSEMAPHORE, LIST_ENTRY};
+use nk_ntabi::ke::{KSEMAPHORE, LIST_ENTRY};
 
 /// The queues NK keeps.
 const QUEUES: usize = WORK_QUEUES;
@@ -97,16 +97,7 @@ static QUEUE: [Queue; QUEUES] = [
 
 /// Wakes the spawner thread when a queue has work waiting with no idle
 /// worker to take it.
-struct SpawnEvent(UnsafeCell<MaybeUninit<KEVENT>>);
-
-// SAFETY: a dispatcher object, used only through the kernel wait routines.
-unsafe impl Sync for SpawnEvent {}
-
-static SPAWN_EVENT: SpawnEvent = SpawnEvent(UnsafeCell::new(MaybeUninit::uninit()));
-
-fn spawn_event() -> *mut KEVENT {
-    SPAWN_EVENT.0.get().cast()
-}
+static SPAWN_EVENT: crate::ke::StaticEvent = crate::ke::StaticEvent::new();
 
 impl Queue {
     fn semaphore(&self) -> *mut KSEMAPHORE {
@@ -117,8 +108,7 @@ impl Queue {
 /// Start the base worker threads and the dynamic-worker spawner. Once,
 /// after every processor is running.
 pub fn init() -> Result<(), &'static str> {
-    // SAFETY: static storage for a synchronization event nothing waits on yet.
-    unsafe { wait::KeInitializeEvent(spawn_event(), 1, 0) };
+    let _ = SPAWN_EVENT.init(crate::ke::EventKind::Synchronization, false);
     for (index, queue) in QUEUE.iter().enumerate() {
         {
             let mut state = queue.state.lock();
@@ -149,8 +139,7 @@ pub fn init() -> Result<(), &'static str> {
 /// touches memory-manager locks at `DISPATCH_LEVEL`.
 fn spawner(_: usize) {
     loop {
-        // SAFETY: the static synchronization event, initialised at start.
-        unsafe { wait::wait(Some(spawn_event().cast()), None) };
+        SPAWN_EVENT.get().wait(None);
         loop {
             // SAFETY: no object is involved.
             unsafe { wait::wait(None, Some(SPAWN_GRACE)) };
@@ -220,8 +209,7 @@ fn worker(index: usize) {
             (routine, parameter, need_spawn)
         };
         if need_spawn {
-            // SAFETY: the static event, initialised before any worker started.
-            unsafe { wait::KeSetEvent(spawn_event(), 0, 0) };
+            SPAWN_EVENT.get().set();
         }
         if routine.is_none() {
             crate::kd::bugcheck(format_args!(
@@ -286,8 +274,7 @@ pub unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type:
     // SAFETY: the queue's semaphore; one more item waits.
     unsafe { wait::KeReleaseSemaphore(queue.semaphore(), 0, 1, 0) };
     if need_spawn {
-        // SAFETY: the static event, initialised before any worker started.
-        unsafe { wait::KeSetEvent(spawn_event(), 0, 0) };
+        SPAWN_EVENT.get().set();
     }
 }
 
@@ -568,7 +555,7 @@ mod embedded_tests {
     static WRONG: AtomicU32 = AtomicU32::new(0);
     /// The thread that queued, to tell it from the worker.
     static QUEUER: AtomicUsize = AtomicUsize::new(0);
-    static FINISHED: Slot<KEVENT> = Slot::new();
+    static FINISHED: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
 
     /// # Safety
     /// Called as a work routine with an item's index as its parameter.
@@ -837,8 +824,8 @@ mod embedded_tests {
     /// grows the pool dynamically so the extra item still runs, without
     /// perturbing `thread::count()`. Returns the items run.
     pub fn dynamic_test() -> Result<u64, &'static str> {
-        static BLOCK_RELEASE: Slot<KEVENT> = Slot::new();
-        static EXTRA_RAN: Slot<KEVENT> = Slot::new();
+        static BLOCK_RELEASE: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
+        static EXTRA_RAN: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
         static ENTERED: AtomicU32 = AtomicU32::new(0);
         static BLOCK_DONE: AtomicU32 = AtomicU32::new(0);
         static PEAK_WORKERS: AtomicU32 = AtomicU32::new(0);

@@ -3428,7 +3428,7 @@ nk_harden_ss_end:
                     return Err("NtAlpcCreatePort(\\NkAlpcImpCapTest) failed");
                 }
                 // Impersonate at `SecurityIdentification` (1) before async connect.
-                let cur_thr = crate::ps::KeGetCurrentThread();
+                let cur_thr = crate::ke::thread::current();
                 // SAFETY: `cur_thr` and System primary token are live.
                 let st_imp_set = unsafe {
                     let sys_tok = crate::ps::process::PsReferencePrimaryToken(

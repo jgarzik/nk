@@ -26,6 +26,7 @@ pub mod unwind;
 pub mod wait;
 
 pub use spinlock::{Rank, Ranked, SpinLock};
+pub use wait::{Event, EventKind, EventSlot, StaticEvent};
 
 #[cfg(feature = "selftest")]
 use crate::arch;

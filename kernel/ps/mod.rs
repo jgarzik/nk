@@ -822,12 +822,6 @@ pub fn thread_information_test() -> Result<u32, &'static str> {
     Ok(27)
 }
 
-/// [`KeGetCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentthread).
-/// In-line code on x86-64; a call on arm64.
-pub extern "C" fn KeGetCurrentThread() -> *mut thread::Thread {
-    thread::current()
-}
-
 /// `ETHREAD.CrossThreadFlags` of `thread`, changed by atomic operations
 /// only, as Windows changes them.
 ///

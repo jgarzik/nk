@@ -36,10 +36,10 @@ unsafe fn control(
     input: &mut [u8],
     output: &mut [u8],
 ) -> (NTSTATUS, usize) {
+    let mut slot = core::pin::pin!(ke::EventSlot::new());
+    let event = slot.as_mut().init(ke::EventKind::Notification, false);
     // SAFETY: per the contract; event and status block outlive the wait.
     unsafe {
-        let mut event = core::mem::zeroed::<KEVENT>();
-        ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,
@@ -52,7 +52,7 @@ unsafe fn control(
             output.as_mut_ptr().cast(),
             output.len() as u32,
             0,
-            &raw mut event,
+            event.as_kevent_ptr(),
             &raw mut iosb,
         );
         if request.is_null() {
@@ -60,7 +60,7 @@ unsafe fn control(
         }
         let mut status = irp::IofCallDriver(device, request);
         if status == STATUS_PENDING {
-            ke::wait::wait(Some((&raw mut event).cast()), None);
+            event.wait(None);
             status = iosb.Status;
         }
         (status, iosb.Information)

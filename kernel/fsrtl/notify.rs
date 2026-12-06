@@ -18,9 +18,9 @@ use crate::ke::mutex::{
     ExAcquireFastMutexUnsafe, ExReleaseFastMutexUnsafe, KeInitializeGuardedMutex,
 };
 use crate::ke::seh::{self, Guard};
+use crate::ke::thread;
 use crate::ke::{Rank, SpinLock, thread::Thread};
 use crate::mm::pool;
-use crate::ps::KeGetCurrentThread;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -120,7 +120,7 @@ struct NotifyCompletion {
 /// `sync` is an initialized `REAL_NOTIFY_SYNC` pointer; IRQL <= `APC_LEVEL`.
 unsafe fn acquire_sync(sync: *mut c_void) {
     let s = sync.cast::<Sync>();
-    let me = KeGetCurrentThread();
+    let me = thread::current();
     // SAFETY: per caller contract; enter a kernel critical region on the
     // outer 0->1 acquisition (matching WDK `FsRtlEnterFileSystem`) and access
     // `owner` atomically so concurrent callers never race.

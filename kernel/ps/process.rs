@@ -607,7 +607,7 @@ impl Process {
         let woken = unsafe {
             let lock = crate::ke::object::ObjectLock::take(header);
             lock.set_signal_state(1);
-            crate::ke::object::satisfy(header)
+            lock.satisfy()
         };
         woken.ready();
     }

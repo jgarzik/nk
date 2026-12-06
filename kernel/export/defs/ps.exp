@@ -1,6 +1,6 @@
 # Exports implemented in `kernel/ps`.
 
-impl safe KeGetCurrentThread() -> *mut crate::ke::thread::Thread => ps::KeGetCurrentThread
+impl safe KeGetCurrentThread() -> *mut crate::ke::thread::Thread => export::shims::KeGetCurrentThread
 impl safe IoGetCurrentProcess() -> *mut crate::ps::process::Process => export::shims::IoGetCurrentProcess
 impl unsafe IoThreadToProcess(*mut crate::ke::thread::Thread) -> *mut crate::ps::process::Process => ps::process::IoThreadToProcess
 impl <=APC unsafe PsCreateSystemThread(*mut *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void, Option<crate::ps::StartRoutine>, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ps::PsCreateSystemThread

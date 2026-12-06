@@ -6,7 +6,7 @@
 
 use super::build::{IoBuildDeviceIoControlRequest, IoBuildSynchronousFsdRequest};
 use super::irp::IofCallDriver;
-use crate::ke::wait::{KeInitializeEvent, wait};
+use crate::ke::{EventKind, EventSlot};
 use crate::mm::pool::ExAllocatePoolWithTag;
 use alloc::vec;
 use core::ffi::c_void;
@@ -14,7 +14,6 @@ use nk_disk::partition::{
     build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
 };
 use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP_MJ_READ};
-use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_PENDING,
     STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
@@ -33,10 +32,10 @@ unsafe fn read_sectors(
     byte_offset: u64,
     buf: &mut [u8],
 ) -> Result<(), NTSTATUS> {
+    let mut slot = core::pin::pin!(EventSlot::new());
+    let event = slot.as_mut().init(EventKind::Notification, false);
     // SAFETY: local event and IOSB live until the IRP finishes.
     unsafe {
-        let mut event = core::mem::zeroed::<KEVENT>();
-        KeInitializeEvent(&raw mut event, 0, 0);
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,
@@ -48,7 +47,7 @@ unsafe fn read_sectors(
             buf.as_mut_ptr().cast(),
             buf.len() as u32,
             &raw mut offset,
-            &raw mut event,
+            event.as_kevent_ptr(),
             &raw mut iosb,
         );
         if irp.is_null() {
@@ -56,7 +55,7 @@ unsafe fn read_sectors(
         }
         let mut status = IofCallDriver(device, irp);
         if status == STATUS_PENDING {
-            wait(Some((&raw mut event).cast()), None);
+            event.wait(None);
             status = iosb.Status;
         }
         if nt_success(status) {
@@ -73,10 +72,10 @@ unsafe fn read_sectors(
 /// # Safety
 /// `device` must be a live `DEVICE_OBJECT`.
 unsafe fn query_sector_size(device: *mut DEVICE_OBJECT) -> u64 {
+    let mut slot = core::pin::pin!(EventSlot::new());
+    let event = slot.as_mut().init(EventKind::Notification, false);
     // SAFETY: local event, IOSB, and 24-byte `DISK_GEOMETRY` output buffer.
     unsafe {
-        let mut event = core::mem::zeroed::<KEVENT>();
-        KeInitializeEvent(&raw mut event, 0, 0);
         let mut iosb = IO_STATUS_BLOCK {
             Status: 0,
             Information: 0,
@@ -90,7 +89,7 @@ unsafe fn query_sector_size(device: *mut DEVICE_OBJECT) -> u64 {
             geom.as_mut_ptr().cast(),
             geom.len() as u32,
             0,
-            &raw mut event,
+            event.as_kevent_ptr(),
             &raw mut iosb,
         );
         if irp.is_null() {
@@ -98,7 +97,7 @@ unsafe fn query_sector_size(device: *mut DEVICE_OBJECT) -> u64 {
         }
         let mut status = IofCallDriver(device, irp);
         if status == STATUS_PENDING {
-            wait(Some((&raw mut event).cast()), None);
+            event.wait(None);
             status = iosb.Status;
         }
         if nt_success(status) && iosb.Information >= 24 {
