@@ -75,7 +75,7 @@ impl unsafe KeInsertQueueApc(*mut nk_ntabi::ke::KAPC, *mut core::ffi::c_void, *m
 impl safe KeLeaveGuardedRegion() => ke::apc::KeLeaveGuardedRegion
 impl unsafe KeRemoveQueueApc(*mut nk_ntabi::ke::KAPC) -> u8 => ke::apc::KeRemoveQueueApc
 impl <=APC unsafe KeDelayExecutionThread(i8, u8, *const i64) -> i32 => ke::wait::KeDelayExecutionThread
-impl safe KeEnterCriticalRegion() => ke::mutex::KeEnterCriticalRegion
+impl safe KeEnterCriticalRegion() => export::shims::KeEnterCriticalRegion
 impl unsafe KeInitializeEvent(*mut nk_ntabi::ke::KEVENT, u32, u8) => ke::wait::KeInitializeEvent
 impl unsafe KeInitializeMutex(*mut nk_ntabi::ke::KMUTANT, u32) => ke::mutex::KeInitializeMutex
 impl unsafe KeInitializeSemaphore(*mut nk_ntabi::ke::KSEMAPHORE, i32, i32) => ke::wait::KeInitializeSemaphore
@@ -85,7 +85,7 @@ impl unsafe KeInsertHeadQueue(*mut nk_ntabi::ke::KQUEUE, *mut nk_ntabi::ke::LIST
 impl <=DISPATCH unsafe KeRemoveQueue(*mut nk_ntabi::ke::KQUEUE, i8, *const i64) -> *mut nk_ntabi::ke::LIST_ENTRY => ke::queue::KeRemoveQueue
 impl unsafe KeReadStateQueue(*const nk_ntabi::ke::KQUEUE) -> i32 => ke::queue::KeReadStateQueue
 impl unsafe KeRundownQueue(*mut nk_ntabi::ke::KQUEUE) -> *mut nk_ntabi::ke::LIST_ENTRY => ke::queue::KeRundownQueue
-impl safe KeLeaveCriticalRegion() => ke::mutex::KeLeaveCriticalRegion
+impl safe KeLeaveCriticalRegion() => export::shims::KeLeaveCriticalRegion
 impl unsafe KeReadStateEvent(*mut nk_ntabi::ke::KEVENT) -> i32 => ke::wait::KeReadStateEvent
 impl unsafe KeReadStateMutex(*mut nk_ntabi::ke::KMUTANT) -> i32 => ke::mutex::KeReadStateMutex
 impl unsafe KeReadStateSemaphore(*mut nk_ntabi::ke::KSEMAPHORE) -> i32 => ke::wait::KeReadStateSemaphore

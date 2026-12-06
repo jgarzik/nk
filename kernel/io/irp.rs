@@ -461,7 +461,7 @@ unsafe fn capture_user_targets(irp: *mut IRP, priv_block: *mut Private, capture_
     if pb.target_process.is_none() {
         // Capture the current (possibly attached) process whose address space
         // owns the probed `UserBuffer` / `UserIosb`.
-        let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+        let proc_ptr = crate::ps::process::current_ptr();
         if !proc_ptr.is_null() {
             // SAFETY: `proc_ptr` is the live current `EPROCESS`.
             pb.target_process = Some(unsafe { crate::ob::object::ObRef::new_typed(proc_ptr) });
@@ -1512,7 +1512,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         // SAFETY: `irp_thread` is live while `tracked_thread_ref` / `held_thread` holds it.
         unsafe { crate::ps::process::PsGetThreadProcess(irp_thread.cast()) }
     };
-    let cur_proc = crate::ps::process::PsGetCurrentProcess();
+    let cur_proc = crate::ps::process::current_ptr();
     let same_process = !req_proc.is_null() && req_proc == cur_proc;
     let needs_user_buf_copy = (flags & IRP_BUFFERED_IO != 0)
         && (flags & IRP_INPUT_OPERATION != 0)

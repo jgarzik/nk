@@ -376,20 +376,23 @@ pub unsafe extern "C" fn KeReadStateMutex(mutex: *mut KMUTANT) -> i32 {
     unsafe { object::read_signal(mutex.cast()) }
 }
 
-/// [`KeEnterCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keentercriticalregion).
-pub extern "C" fn KeEnterCriticalRegion() {
+/// Enter a kernel critical region, disabling normal kernel APCs on the
+/// current thread until a matching [`leave_critical_region`].
+#[inline]
+pub fn enter_critical_region() {
     // SAFETY: the running thread, live while it runs this.
     unsafe { apc_disable(thread::current()) }.fetch_sub(1, Ordering::Relaxed);
 }
 
-/// [`KeLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keleavecriticalregion):
-/// leaving the last one lets the thread's queued kernel APCs run.
-pub extern "C" fn KeLeaveCriticalRegion() {
+/// Leave a kernel critical region; leaving the outermost one lets the
+/// thread's queued kernel APCs run.
+#[inline]
+pub fn leave_critical_region() {
     super::apc::kernel_disable_raised(1);
 }
 
-/// RAII guard for a kernel critical region (`KeEnterCriticalRegion` /
-/// `KeLeaveCriticalRegion`). `!Send` so it stays on the entering thread.
+/// RAII guard for a kernel critical region (`enter_critical_region` /
+/// `leave_critical_region`). `!Send` so it stays on the entering thread.
 #[must_use = "dropping the guard immediately leaves the critical region"]
 pub struct CriticalRegionGuard(core::marker::PhantomData<*mut ()>);
 
@@ -397,7 +400,7 @@ impl CriticalRegionGuard {
     /// Enter a kernel critical region; leaves automatically when dropped.
     #[inline]
     pub fn enter() -> Self {
-        KeEnterCriticalRegion();
+        enter_critical_region();
         thread::guard_enter();
         Self(core::marker::PhantomData)
     }
@@ -407,7 +410,7 @@ impl Drop for CriticalRegionGuard {
     #[inline]
     fn drop(&mut self) {
         thread::guard_leave();
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 }
 
@@ -540,7 +543,7 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
 /// # Safety
 /// `mutex` points to an initialized `FAST_MUTEX`; caller is at or below `APC_LEVEL`.
 pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
-    KeEnterCriticalRegion();
+    enter_critical_region();
     // SAFETY: per the contract.
     unsafe { ExAcquireFastMutexUnsafe(mutex) };
 }
@@ -553,7 +556,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(mutex: *
 pub unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe { ExReleaseFastMutexUnsafe(mutex) };
-    KeLeaveCriticalRegion();
+    leave_critical_region();
 }
 
 /// [`ExAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirefastmutex):
@@ -896,11 +899,11 @@ mod embedded_tests {
                 return Err("a second thread could not take a free fast mutex at APC_LEVEL");
             }
             // The unsafe pair leaves the IRQL alone.
-            KeEnterCriticalRegion();
+            enter_critical_region();
             ExAcquireFastMutexUnsafe(FAST.ptr());
             let level = irql::current();
             ExReleaseFastMutexUnsafe(FAST.ptr());
-            KeLeaveCriticalRegion();
+            leave_critical_region();
             if level != irql::PASSIVE_LEVEL {
                 return Err("the unsafe fast-mutex routines changed the IRQL");
             }
@@ -927,13 +930,13 @@ mod embedded_tests {
             return Err("APCs are off outside any critical region");
         }
         for _ in 0..DEPTH {
-            KeEnterCriticalRegion();
+            enter_critical_region();
             if KeAreApcsDisabled() != 1 || irql::current() != irql::PASSIVE_LEVEL {
                 return Err("a critical region did not turn APCs off, or raised the IRQL");
             }
         }
         for left in (0..DEPTH).rev() {
-            KeLeaveCriticalRegion();
+            leave_critical_region();
             if KeAreApcsDisabled() != u8::from(left != 0) {
                 return Err("critical regions did not nest");
             }

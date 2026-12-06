@@ -102,7 +102,7 @@ unsafe fn lock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
     // SAFETY: per the contract; the lock is where the version says.
     unsafe {
         if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
-            mutex::KeEnterCriticalRegion();
+            mutex::enter_critical_region();
             pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*header).PushLock, 0);
         } else {
             mutex::ExAcquireFastMutex((*header).FastMutex);
@@ -119,7 +119,7 @@ unsafe fn unlock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
     unsafe {
         if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
             pushlock::ExReleasePushLockEx(&raw mut (*header).PushLock, 0);
-            mutex::KeLeaveCriticalRegion();
+            mutex::leave_critical_region();
         } else {
             mutex::ExReleaseFastMutex((*header).FastMutex);
         }
@@ -327,7 +327,10 @@ pub unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
 ) -> nk_ntabi::status::NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        crate::ke::wait::KeWaitForSingleObject(object, 0, nk_ntabi::io::KERNEL_MODE, 0, timeout)
+        crate::ke::wait::wait(
+            Some(object.cast()),
+            (!timeout.is_null()).then(|| timeout.read_unaligned()),
+        ) as i32
     }
 }
 
@@ -665,7 +668,7 @@ pub extern "C" fn FsRtlIsExtentDangling(
 /// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
 /// (or null for kernel/system processes without a user PEB).
 pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
-    let proc = crate::ps::process::PsGetCurrentProcess();
+    let proc = crate::ps::process::current_ptr();
     if proc.is_null() {
         return core::ptr::null_mut();
     }

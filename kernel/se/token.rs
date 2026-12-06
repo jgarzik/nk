@@ -13,7 +13,7 @@
 //! the token lock cannot be contended: a critical region per token.
 
 use super::impersonate;
-use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+use crate::ke::mutex::{enter_critical_region, leave_critical_region};
 use crate::mm::pool;
 use crate::ob::object;
 use crate::ps::process;
@@ -1224,7 +1224,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
     context: *mut SECURITY_SUBJECT_CONTEXT,
 ) {
     let target_process = if process.is_null() {
-        process::PsGetCurrentProcess()
+        process::current_ptr()
     } else {
         process
     };
@@ -1267,7 +1267,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_
     unsafe {
         SeCaptureSubjectContextEx(
             crate::ke::thread::current(),
-            process::PsGetCurrentProcess(),
+            process::current_ptr(),
             context,
         );
     }
@@ -1303,10 +1303,10 @@ pub unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_
 /// # Safety
 /// `context` is a captured subject context.
 pub unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
-    KeEnterCriticalRegion();
+    enter_critical_region();
     // SAFETY: per the contract.
     if !unsafe { tokens(context) }.0.is_null() {
-        KeEnterCriticalRegion();
+        enter_critical_region();
     }
 }
 
@@ -1316,10 +1316,10 @@ pub unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CON
 /// # Safety
 /// `context` is a captured subject context the calling thread locked.
 pub unsafe extern "C" fn SeUnlockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
-    KeLeaveCriticalRegion();
+    leave_critical_region();
     // SAFETY: per the contract.
     if !unsafe { tokens(context) }.0.is_null() {
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 }
 

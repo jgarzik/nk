@@ -1238,15 +1238,7 @@ mod embedded_tests {
         }
         fn waiter(_: usize) {
             // SAFETY: a static event, initialised before this thread is made.
-            unsafe {
-                super::super::wait::KeWaitForSingleObject(
-                    WAKE.ptr().cast(),
-                    0,
-                    0,
-                    0,
-                    core::ptr::null(),
-                )
-            };
+            unsafe { super::super::wait::wait(Some(WAKE.ptr().cast()), None) as i32 };
             WOKEN.store(1, Ordering::Release);
         }
         let own = super::super::thread::current_stack();

@@ -548,7 +548,7 @@ impl<T> PushLock<T> {
         if self.is_guarded() {
             crate::ke::apc::KeEnterGuardedRegion();
         } else {
-            crate::ke::mutex::KeEnterCriticalRegion();
+            crate::ke::mutex::enter_critical_region();
         }
     }
 
@@ -557,7 +557,7 @@ impl<T> PushLock<T> {
         if self.is_guarded() {
             crate::ke::apc::KeLeaveGuardedRegion();
         } else {
-            crate::ke::mutex::KeLeaveCriticalRegion();
+            crate::ke::mutex::leave_critical_region();
         }
     }
 
@@ -1350,8 +1350,14 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     // SAFETY: checked non-null and valid `address_size` above; IRQL <= APC_LEVEL.
     let actual = unsafe { read_addr_value(address, address_size) };
     let st = if actual == expected {
-        // SAFETY: `slot` stays alive via `Arc` for the entire wait.
-        unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) }
+        // SAFETY: `slot` stays alive via `Arc` for the entire wait; `timeout`
+        // is null or points to a readable due time per caller contract.
+        unsafe {
+            wait::wait(
+                Some(slot.event.get().cast()),
+                (!timeout.is_null()).then(|| timeout.read_unaligned()),
+            ) as i32
+        }
     } else {
         STATUS_SUCCESS
     };
@@ -1480,7 +1486,7 @@ mod embedded_tests {
     use super::*;
 
     use super::super::stress;
-    use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+    use crate::ke::mutex::{enter_critical_region, leave_critical_region};
     use crate::ke::thread;
     use crate::test::Slot;
     use core::sync::atomic::AtomicU32;
@@ -1552,7 +1558,7 @@ mod embedded_tests {
 
     /// A helper thread: ask for the lock, hold it until told to go.
     fn helper(access: usize) {
-        KeEnterCriticalRegion();
+        enter_critical_region();
         if access == EXCLUSIVE {
             let got = try_exclusive();
             if got {
@@ -1567,7 +1573,7 @@ mod embedded_tests {
         unsafe { wait::wait(Some(GO.ptr().cast()), None) };
         INSIDE.fetch_sub(1, Ordering::AcqRel);
         let_go(access);
-        KeLeaveCriticalRegion();
+        leave_critical_region();
     }
 
     fn start(access: usize) -> Result<(), &'static str> {
@@ -1593,7 +1599,7 @@ mod embedded_tests {
     /// one thread: the sequence a driver's own code produces.
     pub fn words_test() -> Result<(), &'static str> {
         fresh();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         let result = (|| {
             take(EXCLUSIVE);
             if lock_word() != LOCKED {
@@ -1650,7 +1656,7 @@ mod embedded_tests {
             }
             Ok(())
         })();
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         result?;
         #[cfg(feature = "selftest")]
         crate::selftest::mup::address_wait_unit_test()?;
@@ -1663,7 +1669,7 @@ mod embedded_tests {
     fn hand_over(held: usize, wanted: usize) -> Result<(), &'static str> {
         fresh();
         let before = thread::count();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         take(held);
         let result = start(wanted).and_then(|()| {
             if held == SHARED && wanted == SHARED {
@@ -1690,7 +1696,7 @@ mod embedded_tests {
             Ok(())
         });
         let_go(held);
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         result?;
         if !stress::until(stress::PROMPT_MS, || inside() == 1) {
             return Err("a waiter was never let in after the holder let go");
@@ -1728,7 +1734,7 @@ mod embedded_tests {
         const READERS: u32 = 3;
         fresh();
         let before = thread::count();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         take(EXCLUSIVE);
         let started = (0..READERS).try_for_each(|_| start(SHARED));
         // Asking and queueing are two steps: give the last one its moment.
@@ -1741,7 +1747,7 @@ mod embedded_tests {
         }
         let early = inside();
         let_go(EXCLUSIVE);
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         started?;
         if !queued || early != 0 {
             return Err("readers did not wait for the writer");
@@ -1756,7 +1762,7 @@ mod embedded_tests {
 
         // A reader holds; a writer queues; a second reader must queue too.
         fresh();
-        KeEnterCriticalRegion();
+        enter_critical_region();
         take(SHARED);
         let started = start(EXCLUSIVE);
         let writer_waits =
@@ -1769,7 +1775,7 @@ mod embedded_tests {
         }
         let (joined, word_then) = (inside(), lock_word());
         let_go(SHARED);
-        KeLeaveCriticalRegion();
+        leave_critical_region();
         started?;
         if !writer_waits || !asked {
             return Err("the writer or the second reader never asked");
@@ -1799,7 +1805,7 @@ mod embedded_tests {
         let lock = LOCK.ptr();
         for round in 0..ROUNDS {
             let kind = (round + index as u64) % 4;
-            KeEnterCriticalRegion();
+            enter_critical_region();
             // SAFETY: the static lock; each hold is released the way it was
             // taken, or by the routine that reads the kind off the word.
             unsafe {
@@ -1843,7 +1849,7 @@ mod embedded_tests {
                     }
                 }
             }
-            KeLeaveCriticalRegion();
+            leave_critical_region();
         }
     }
 

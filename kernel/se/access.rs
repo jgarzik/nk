@@ -559,27 +559,40 @@ pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64
     imp_ok && tok.privilege_enabled(luid)
 }
 
-/// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
-/// whether the calling thread's subject holds one privilege, enabled.
-pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
-    if access_mode == KERNEL_MODE {
-        return 1;
+/// Whether the calling thread's subject holds `privilege` enabled under
+/// `access_mode` (always `true` for `PreviousMode::Kernel`).
+pub fn single_privilege_check(
+    privilege: LUID,
+    access_mode: crate::svc::capture::PreviousMode,
+) -> bool {
+    if !access_mode.is_user() {
+        return true;
     }
     let Some((tok, imp_level)) =
         crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
     else {
-        return 0;
+        return false;
     };
     let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
-    u8::from(imp_ok && tok.privilege_enabled(luid_of(privilege)))
+    imp_ok && tok.privilege_enabled(luid_of(privilege))
 }
 
-/// Requestor-scoped privilege check matching [`SeSinglePrivilegeCheck`].
+/// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
+/// whether the calling thread's subject holds one privilege, enabled.
+#[deprecated(note = "NT export shim; interior code must call `single_privilege_check`")]
+pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
+    u8::from(single_privilege_check(
+        privilege,
+        crate::svc::capture::PreviousMode::from_raw(access_mode),
+    ))
+}
+
+/// Requestor-scoped privilege check matching [`single_privilege_check`].
 pub fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -> bool {
     if rq.is_kernel() {
         return true;
     }
-    SeSinglePrivilegeCheck(privilege, nk_ntabi::io::USER_MODE) != 0
+    single_privilege_check(privilege, crate::svc::capture::PreviousMode::User)
 }
 
 /// Convenience wrapper around [`has_privilege`] for a `nk_se::token::SE_*_PRIVILEGE`

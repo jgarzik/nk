@@ -1,7 +1,7 @@
 # Exports implemented in `kernel/ps`.
 
 impl safe KeGetCurrentThread() -> *mut crate::ke::thread::Thread => ps::KeGetCurrentThread
-impl safe IoGetCurrentProcess() -> *mut crate::ps::process::Process => ps::process::IoGetCurrentProcess
+impl safe IoGetCurrentProcess() -> *mut crate::ps::process::Process => export::shims::IoGetCurrentProcess
 impl unsafe IoThreadToProcess(*mut crate::ke::thread::Thread) -> *mut crate::ps::process::Process => ps::process::IoThreadToProcess
 impl <=APC unsafe PsCreateSystemThread(*mut *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void, Option<crate::ps::StartRoutine>, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => ps::PsCreateSystemThread
 impl safe PsGetHostSilo() -> *mut core::ffi::c_void => ps::PsGetHostSilo
@@ -33,7 +33,7 @@ impl unsafe PsDereferenceSiloContext(*mut core::ffi::c_void) => ps::silo::PsDere
 impl unsafe PsReferenceSiloContext(*mut core::ffi::c_void) => ps::silo::PsReferenceSiloContext
 impl unsafe PsDetachSiloFromCurrentThread(*mut core::ffi::c_void) => ps::silo::PsDetachSiloFromCurrentThread
 impl safe PsFreeSiloContextSlot(u32) -> nk_ntabi::status::NTSTATUS => ps::silo::PsFreeSiloContextSlot
-impl safe PsGetCurrentProcess() -> *mut crate::ps::process::Process => ps::process::PsGetCurrentProcess
+impl safe PsGetCurrentProcess() -> *mut crate::ps::process::Process => export::shims::PsGetCurrentProcess
 impl safe PsIsDiskCountersEnabled() -> u8 => ps::process::PsIsDiskCountersEnabled
 impl unsafe PsUpdateDiskCounters(*mut crate::ps::process::Process, u64, u64, u32, u32, u32) => ps::process::PsUpdateDiskCounters
 impl unsafe PsGetThreadProcess(*mut crate::ke::thread::Thread) -> *mut crate::ps::process::Process => ps::process::PsGetThreadProcess

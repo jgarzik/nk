@@ -1139,7 +1139,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
         // Lock pages via kernel-mode probe and map into system VA.
         crate::io::mdl::MmProbeAndLockProcessPages(
             mdl,
-            crate::ps::process::PsGetCurrentProcess(),
+            crate::ps::process::current_ptr(),
             KERNEL_MODE,
             IO_READ_ACCESS,
         );
@@ -1190,7 +1190,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
-                let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+                let proc_ptr = crate::ps::process::current_ptr();
                 (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
 
@@ -4347,13 +4347,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
         process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
-        let _ = crate::ke::wait::KeWaitForSingleObject(
-            waiter.cast(),
-            0,
-            KERNEL_MODE,
-            0,
-            core::ptr::null(),
-        );
+        let _ = crate::ke::wait::wait(Some(waiter.cast()), None);
         object::dereference(waiter.cast());
     }
     if !RUNDOWN_DONE.load(Ordering::Acquire) {

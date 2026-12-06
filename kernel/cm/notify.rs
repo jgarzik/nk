@@ -310,7 +310,7 @@ pub(crate) fn notify_change_key(
     // Conversely, user-mode async callers pass an APC routine rather than a
     // kernel `WORK_QUEUE_ITEM`.
     let async_status_block = if rq.is_user() && !status_block.is_null() {
-        let p = crate::ps::process::PsGetCurrentProcess();
+        let p = crate::ps::process::current_ptr();
         // SAFETY: `p` is the live calling `EPROCESS`.
         let proc_ref = unsafe { object::ObRef::new_typed(p) };
         status_block.defer(proc_ref)

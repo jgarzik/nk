@@ -548,7 +548,7 @@ pub(crate) fn create_job_object(
     let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
     // SAFETY: current process is live.
     let creator_sid =
-        unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
+        unsafe { super::process::PsGetProcessSessionId(super::process::current_ptr()) };
     let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
@@ -654,7 +654,7 @@ pub(crate) fn query_information_job_object(
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let job_ref = if job_handle.is_null() {
-        let cur = super::process::PsGetCurrentProcess();
+        let cur = super::process::current_ptr();
         // SAFETY: current process is live.
         unsafe { super::process::reference_job(cur) }.ok_or(STATUS_ACCESS_DENIED)?
     } else {

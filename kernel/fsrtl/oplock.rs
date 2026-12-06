@@ -261,7 +261,7 @@ impl Drop for SyncWaiterGuard {
             // `self.event`; wait so the stack `KEVENT` stays live until signalled.
             // SAFETY: stack `KEVENT` initialized before arming.
             unsafe {
-                wait::KeWaitForSingleObject(self.event.cast(), 0, 0, 0, core::ptr::null());
+                wait::wait(Some(self.event.cast()), None);
             }
         }
     }
@@ -755,7 +755,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
         )
     };
     let file_id = file_obj as usize as u64;
-    let proc_id = process::PsGetCurrentProcess() as usize as u64;
+    let proc_id = process::current_ptr() as usize as u64;
     let irp_id = irp_ptr as usize as u64;
 
     let complete_now = |st: NTSTATUS, info: usize| -> NTSTATUS {
@@ -982,13 +982,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     if should_wait {
                         // SAFETY: stack event registered in `obj.waiters`.
                         unsafe {
-                            wait::KeWaitForSingleObject(
-                                ev.as_mut_ptr().cast(),
-                                0,
-                                0,
-                                0,
-                                core::ptr::null(),
-                            );
+                            wait::wait(Some(ev.as_mut_ptr().cast()), None);
                         }
                     }
                     continue;
@@ -1285,15 +1279,9 @@ unsafe fn check_or_break_impl(
                 }
                 WaitAction::WaitSync => {
                     loop {
-                        let to_ptr = if timeout != 0 && !notify_routine.is_null() {
-                            &raw const timeout
-                        } else {
-                            core::ptr::null()
-                        };
+                        let due = (timeout != 0 && !notify_routine.is_null()).then_some(timeout);
                         // SAFETY: stack `KEVENT` registered in `obj.waiters`.
-                        let st = unsafe {
-                            wait::KeWaitForSingleObject(sync_event_ptr.cast(), 0, 0, 0, to_ptr)
-                        };
+                        let st = unsafe { wait::wait(Some(sync_event_ptr.cast()), due) as i32 };
                         if st == STATUS_TIMEOUT && !notify_routine.is_null() {
                             // SAFETY: invoking caller's interim-timeout notification callback
                             // through SEH; `sync_guard` unlinks `sync_event` on unwind.

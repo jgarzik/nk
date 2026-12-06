@@ -862,12 +862,17 @@ fn privileges() -> Result<(), &'static str> {
     const USED: u32 = 0x8000_0000;
     // Which privileges, by number, the System token holds enabled.
     let held = (0..64).fold(0u64, |held, number| {
-        held | u64::from(SeSinglePrivilegeCheck(luid(number), 1)) << number
+        held | u64::from(single_privilege_check(
+            luid(number),
+            crate::svc::capture::PreviousMode::User,
+        )) << number
     });
     if held != 0x1E_60B1_E890 {
         return Err("the privileges the System token holds enabled are not Windows'");
     }
-    if SeSinglePrivilegeCheck(luid(8), 0) != 1 || SeSinglePrivilegeCheck(luid(63), 0) != 1 {
+    if !single_privilege_check(luid(8), crate::svc::capture::PreviousMode::Kernel)
+        || !single_privilege_check(luid(63), crate::svc::capture::PreviousMode::Kernel)
+    {
         return Err("kernel mode does not hold every privilege");
     }
     let (token, before) = primary();
@@ -2047,7 +2052,7 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
     // As anonymous a list for the system gives nothing, one for
     // anonymous does; and nobody holds no privilege.
     let (as_system, as_anonymous) = (check_now(&ALLOW_R, 1), check_now(&FOR_ANONYMOUS, 1));
-    let privileged = SeSinglePrivilegeCheck(luid(23), 1);
+    let privileged = single_privilege_check(luid(23), crate::svc::capture::PreviousMode::User);
     // The thread's token, opened: a copy, an impersonation token.
     let (status, opened) = open_thread_token();
     let user = ask(opened, 1, 64);
@@ -2065,7 +2070,7 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
     if !itself {
         return Err("the anonymous token is not a primary token of S-1-5-7, untrusted");
     }
-    if as_system != (DENIED, 0) || as_anonymous != (0, 1) || privileged != 0 {
+    if as_system != (DENIED, 0) || as_anonymous != (0, 1) || privileged {
         return Err("a check made while anonymous was not made as anonymous");
     }
     if !copied {

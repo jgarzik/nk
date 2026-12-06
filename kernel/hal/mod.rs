@@ -158,7 +158,7 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let need_attach = crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
         && !cur_thread.is_null()
         && !system.is_null()
-        && !core::ptr::eq(crate::ps::process::IoGetCurrentProcess(), system);
+        && !core::ptr::eq(crate::ps::process::current_ptr(), system);
     if need_attach {
         // SAFETY: `system` is the permanent System `EPROCESS` and IRQL < DISPATCH_LEVEL.
         unsafe {

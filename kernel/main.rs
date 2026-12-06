@@ -5,6 +5,7 @@
 //! map in place. See `doc/DESIGN.md`.
 
 #![no_std]
+#![deny(deprecated)]
 
 extern crate alloc;
 

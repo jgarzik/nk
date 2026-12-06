@@ -694,7 +694,7 @@ fn prune_freezers(list: &mut Vec<FreezeHold>, now: u64) -> Option<u64> {
 /// PID of the active process (`IoGetCurrentProcess`, falling back to
 /// `PsGetCurrentProcessId`) used to scope KTM freeze holds per process.
 fn current_owner_pid() -> usize {
-    let proc = crate::ps::process::IoGetCurrentProcess();
+    let proc = crate::ps::process::current_ptr();
     if proc.is_null() {
         crate::ps::process::PsGetCurrentProcessId().addr()
     } else {

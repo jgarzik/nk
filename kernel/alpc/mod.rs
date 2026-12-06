@@ -294,7 +294,7 @@ pub(super) struct CapturedSender {
 /// `STATE` and `DELIVERED_SENDERS`).
 pub(super) fn capture_current_sender() -> CapturedSender {
     let cur_thread = crate::ke::thread::current();
-    let cur_proc = ps::process::PsGetCurrentProcess();
+    let cur_proc = ps::process::current_ptr();
     let (token, effective_level) = if !cur_thread.is_null() && !cur_proc.is_null() {
         let mut subject =
             core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();

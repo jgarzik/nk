@@ -197,13 +197,7 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
             (*blink).Flink = &raw mut (*wptr).entry;
             (*head).Blink = &raw mut (*wptr).entry;
             ExReleaseFastMutex(fm);
-            wait::KeWaitForSingleObject(
-                (&raw mut (*wptr).event).cast(),
-                0,
-                0,
-                0,
-                core::ptr::null(),
-            );
+            wait::wait(Some((&raw mut (*wptr).event).cast()), None);
             ExAcquireFastMutex(fm);
         }
     }

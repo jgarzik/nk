@@ -647,7 +647,7 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     if va_u64 >= user_limit || end > user_limit {
         return 0;
     }
-    let proc = crate::ps::process::PsGetCurrentProcess();
+    let proc = crate::ps::process::current_ptr();
     if proc.is_null() {
         return 0;
     }

@@ -1453,7 +1453,7 @@ pub(crate) fn set_system_information(
             return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
         let sid = crate::ps::session::alloc_session_id();
-        let proc_body = crate::ps::process::PsGetCurrentProcess();
+        let proc_body = crate::ps::process::current_ptr();
         // SAFETY: `proc_body` is live.
         let assign_st = unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
         if !nk_ntabi::status::nt_success(assign_st) {
@@ -1466,7 +1466,7 @@ pub(crate) fn set_system_information(
     // after starting its initial processes, releasing its `process_refs` pin.
     if class == 48 {
         require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
-        let proc_body = crate::ps::process::PsGetCurrentProcess();
+        let proc_body = crate::ps::process::current_ptr();
         if !proc_body.is_null() {
             // SAFETY: `proc_body` is live.
             unsafe { crate::ps::session::detach_process_session(proc_body.cast()) };

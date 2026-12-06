@@ -329,7 +329,7 @@ pub unsafe fn duplicate_into_child_same_slot(
 
 /// The current thread's attached process (`EPROCESS`).
 fn current_process() -> *mut crate::ps::process::Process {
-    let p = crate::ps::process::PsGetCurrentProcess();
+    let p = crate::ps::process::current_ptr();
     if p.is_null() {
         crate::ps::process::system()
     } else {

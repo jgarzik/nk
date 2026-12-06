@@ -810,6 +810,9 @@ pub unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32
 /// # Safety
 /// `object` is a live dispatcher object that stays valid until this
 /// returns; `timeout` is null or points to a due time.
+#[deprecated(
+    note = "NT export shim; interior code must call `ke::wait::wait` or `ke::wait::wait_as`"
+)]
 pub unsafe extern "C" fn KeWaitForSingleObject(
     object: *mut c_void,
     _wait_reason: u32,
@@ -939,9 +942,8 @@ mod embedded_tests {
     /// time limit in milliseconds.
     fn wait_event(event: &Slot<KEVENT>, ms: Option<i64>) -> u32 {
         let due = ms.map(|ms| -ms * 10_000);
-        let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: a static, initialised event; the due time is a local.
-        unsafe { KeWaitForSingleObject(event.ptr().cast(), 0, 0, 0, timeout) as u32 }
+        // SAFETY: a static, initialised event.
+        unsafe { wait(Some(event.ptr().cast()), due) }
     }
 
     fn delay_ms(ms: i64) {
@@ -1301,9 +1303,15 @@ mod embedded_tests {
     /// it; `ms` is a time limit in milliseconds.
     fn wait_alertable(event: &Slot<KEVENT>, mode: i8, ms: Option<i64>) -> u32 {
         let due = ms.map(|ms| -ms * 10_000);
-        let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: a static, initialised event; the due time is a local.
-        unsafe { KeWaitForSingleObject(event.ptr().cast(), 0, mode, 1, timeout) as u32 }
+        // SAFETY: a static, initialised event.
+        unsafe {
+            wait_as(
+                Some(event.ptr().cast()),
+                due,
+                crate::svc::capture::PreviousMode::from_raw(mode),
+                true,
+            )
+        }
     }
 
     /// Alerts as drivers make and meet them: a thread in an alertable wait

@@ -1386,13 +1386,7 @@ unsafe fn send_direct_close_irp(
         (*next).Control = 0xE0; // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
         let st = irp::IofCallDriver(device_object, req);
         if st == STATUS_PENDING {
-            ke::wait::KeWaitForSingleObject(
-                (&raw mut done).cast(),
-                0,
-                KERNEL_MODE,
-                0,
-                core::ptr::null(),
-            );
+            ke::wait::wait(Some((&raw mut done).cast()), None);
         }
         irp::IoFreeIrp(req);
     }

@@ -10,6 +10,8 @@
 
 use crate::rtl;
 
+mod shims;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// Does what the Windows routine does, for what the kernel supports.

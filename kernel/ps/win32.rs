@@ -180,7 +180,7 @@ pub fn ensure_gui_thread() -> NTSTATUS {
     if current_callout_ptr().is_null() {
         return STATUS_SUCCESS;
     }
-    let proc_ptr = super::process::PsGetCurrentProcess();
+    let proc_ptr = super::process::current_ptr();
     if proc_ptr.is_null() {
         return STATUS_INVALID_PARAMETER;
     }

@@ -514,8 +514,7 @@ pub fn self_test() -> Result<(), &'static str> {
                 crate::ke::thread::NORMAL_PRIORITY + 1,
                 cpu_mask,
             )?;
-            let _ =
-                crate::ke::wait::KeWaitForSingleObject(other.cast(), 0, 0, 0, core::ptr::null());
+            let _ = crate::ke::wait::wait(Some(other.cast()), None);
             crate::ob::object::dereference(other.cast());
             core::arch::asm!(
                 "vmovdqu [{p}], ymm6",

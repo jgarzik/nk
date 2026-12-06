@@ -828,7 +828,7 @@ fn handle_realtime_connect(
         return Err(st);
     }
 
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    let proc_ptr = crate::ps::process::current_ptr();
     // SAFETY: current process is live; take a counted `ObRef<Process>`.
     let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
     let insert_res = {

@@ -741,7 +741,7 @@ fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Optio
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
 fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    let proc_ptr = crate::ps::process::current_ptr();
     if proc_ptr.is_null() || proc_ptr == crate::ps::process::system() {
         return None;
     }
@@ -1527,7 +1527,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         let mut mod_off = 0u64;
         let mut mod_buf = [0u8; 64];
         let mut mod_len = 0usize;
-        let cur_proc = crate::ps::process::IoGetCurrentProcess();
+        let cur_proc = crate::ps::process::current_ptr();
         // SAFETY: `cur_proc` is the live current `EPROCESS`.
         if let Some(space) = unsafe { crate::ps::process::address_space(cur_proc) } {
             // Keep the address-space read lock held across `mapped_filename`

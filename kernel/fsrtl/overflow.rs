@@ -87,7 +87,7 @@ fn worker_loop(queue_idx: usize) {
         }
         // SAFETY: `queue.event` was initialized in `init()`.
         unsafe {
-            wait::KeWaitForSingleObject(queue.event.0.get().cast(), 0, 0, 0, core::ptr::null());
+            wait::wait(Some(queue.event.0.get().cast()), None);
         }
     }
 }

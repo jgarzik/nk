@@ -331,7 +331,7 @@ static REFERENCES: AtomicU32 = AtomicU32::new(0);
 /// The thread is in a critical region `through_kernel` entered.
 unsafe fn undo_region(_: *mut c_void) {
     note(UNDO | REGION as u32);
-    mutex::KeLeaveCriticalRegion();
+    mutex::leave_critical_region();
 }
 
 /// # Safety
@@ -372,13 +372,13 @@ extern "C" fn through_kernel(kind: usize) {
     };
     match kind & !QUIET {
         REGION => {
-            mutex::KeEnterCriticalRegion();
+            mutex::enter_critical_region();
             let guard = Guard::Undo {
                 undo: undo_region,
                 context: core::ptr::null_mut(),
             };
             call(&guard, callee, CODE as usize);
-            mutex::KeLeaveCriticalRegion();
+            mutex::leave_critical_region();
         }
         IRQL => {
             let old = irql::raise(irql::DISPATCH_LEVEL);

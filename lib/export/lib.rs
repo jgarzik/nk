@@ -598,7 +598,7 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
         if has_fns {
             writeln!(
                 code,
-                "#[allow(non_snake_case, unused_imports, clippy::too_many_arguments)]"
+                "#[allow(deprecated, non_snake_case, unused_imports, clippy::too_many_arguments)]"
             )
             .unwrap();
             writeln!(code, "mod thunks_{} {{", file.module_name).unwrap();

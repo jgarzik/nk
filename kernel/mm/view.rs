@@ -421,13 +421,7 @@ unsafe fn paging_read_file_range(
                     &raw mut iosb,
                 );
                 if sent == STATUS_PENDING {
-                    crate::ke::wait::KeWaitForSingleObject(
-                        (&raw mut io_event).cast(),
-                        0,
-                        0,
-                        0,
-                        core::ptr::null(),
-                    );
+                    crate::ke::wait::wait(Some((&raw mut io_event).cast()), None);
                 }
                 fault::unmap_system(&raw mut sp.mdl);
                 iosb.Status
@@ -1574,7 +1568,7 @@ pub fn map_view_in_current_pending(
     req_view_size: u64,
     win32_protect: u32,
 ) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    let proc_ptr = crate::ps::process::current_ptr();
     if proc_ptr.is_null() {
         return Err(STATUS_INVALID_HANDLE);
     }
@@ -3241,7 +3235,7 @@ pub(crate) fn are_mapped_files_the_same(
     {
         return Err(STATUS_INVALID_ADDRESS);
     }
-    let proc = crate::ps::process::PsGetCurrentProcess();
+    let proc = crate::ps::process::current_ptr();
     if proc.is_null() {
         return Err(STATUS_INVALID_ADDRESS);
     }

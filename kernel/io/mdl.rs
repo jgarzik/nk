@@ -273,7 +273,7 @@ pub unsafe fn probe_and_lock(
         let is_user_range =
             start < user::USER_PROBE_ADDRESS && (in_user_process || mm::vm::has_vad_at(start));
         if is_user_range {
-            (*mdl).Process = crate::ps::process::PsGetCurrentProcess().cast();
+            (*mdl).Process = crate::ps::process::current_ptr().cast();
         }
         for i in 0..page_count {
             let Some(va) = start.checked_add((i * PAGE_SIZE) as u64) else {
@@ -369,7 +369,7 @@ pub unsafe fn probe_and_lock_scatter(
         }
         let is_user_range = in_user_process && all_user && !segs.is_empty();
         if is_user_range {
-            (*mdl).Process = crate::ps::process::PsGetCurrentProcess().cast();
+            (*mdl).Process = crate::ps::process::current_ptr().cast();
         }
         for (i, &seg_va) in segs.iter().enumerate() {
             let va = seg_va as u64;

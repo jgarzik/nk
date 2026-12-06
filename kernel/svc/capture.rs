@@ -1114,7 +1114,7 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
     pub fn complete_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
         let user = UserHalf::new();
         let proc_ptr = self.process.as_ptr();
-        if crate::ps::process::PsGetCurrentProcess() == proc_ptr {
+        if crate::ps::process::current_ptr() == proc_ptr {
             user.user_out(self.va).write_iosb(iosb)
         } else {
             // SAFETY: `self.process` holds a live `ObRef<Process>`.
