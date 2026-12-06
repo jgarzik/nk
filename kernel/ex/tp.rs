@@ -157,7 +157,7 @@ pub unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
         let _ = iocp.post(key, apc_context, status, info);
     }
     // Release the self-reference taken when `wait_block` was linked.
-    // SAFETY: matched with `object::reference(wcp_ref.body())` in `NtAssociateWaitCompletionPacket`.
+    // SAFETY: matched with `wcp_ref.clone_ref().into_typed_raw()` in `NtAssociateWaitCompletionPacket`.
     unsafe { object::dereference(wcp.cast()) };
 }
 

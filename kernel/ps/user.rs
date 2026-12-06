@@ -423,7 +423,7 @@ pub fn create_process_with_params_as(
     inherit_handles: bool,
     session_id: u32,
     rq: &crate::svc::capture::Requestor<'_>,
-    explicit_token: Option<ObRef>,
+    explicit_token: Option<ObRef<crate::se::token::TokenBody>>,
     explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
@@ -447,14 +447,9 @@ pub fn create_process_with_params_as(
         &short_name[..short_len],
         parent,
         inherit_handles,
+        explicit_token,
         explicit_sd,
     )?;
-
-    // Install any explicit primary token BEFORE `set_process_session` and
-    // `publish_cid` so `EPROCESS.Token` is immutable once globally visible.
-    if let Some(tok) = explicit_token {
-        proc_ref.replace_primary_token(tok);
-    }
 
     // Assign the process to its session (`EPROCESS.Session`, per-session PDPT
     // in PML4 slot 498, and primary token session ID).

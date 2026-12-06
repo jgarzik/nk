@@ -177,6 +177,13 @@ impl Process {
         unsafe { &*self.field_ptr(f) }
     }
 
+    #[inline(always)]
+    fn atomic_u64(&self, f: nk_ntabi::Field<layout::EPROCESS, AtomicU64>) -> &AtomicU64 {
+        // SAFETY: `f` is naturally aligned inside the 16-byte-aligned `Opaque`
+        // `EPROCESS` prefix and accessed atomically at every site.
+        unsafe { &*self.field_ptr(f) }
+    }
+
     /// Monotonic never-reused process sequence number.
     #[inline(always)]
     pub fn seq(&self) -> u64 {
@@ -252,15 +259,14 @@ impl Process {
     /// User-mode PEB virtual address (`EPROCESS.Peb`), or 0 for System.
     #[inline]
     pub fn peb(&self) -> u64 {
-        // SAFETY: written once before process publication.
-        unsafe { self.field_ptr(layout::field::PEB).read() }
+        self.atomic_u64(layout::field::PEB).load(Ordering::Acquire)
     }
 
     /// User-mode primary image base address (`EPROCESS.SectionBaseAddress`).
     #[inline]
     pub fn section_base_address(&self) -> u64 {
-        // SAFETY: written once before process publication.
-        unsafe { self.field_ptr(layout::field::SECTION_BASE_ADDRESS).read() }
+        self.atomic_u64(layout::field::SECTION_BASE_ADDRESS)
+            .load(Ordering::Acquire)
     }
 
     /// Raw pointer to the 15-byte NUL-padded `EPROCESS.ImageFileName` buffer.
@@ -388,43 +394,49 @@ impl Process {
 
     /// Atomic `EPROCESS.Token` (`EX_FAST_REF`) slot.
     #[inline]
-    pub fn token_slot(&self) -> &AtomicPtr<c_void> {
+    fn token_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::TOKEN)
     }
 
     /// Atomic `EPROCESS.Win32Process` slot.
     #[inline]
-    pub fn win32_process_slot(&self) -> &AtomicPtr<c_void> {
+    fn win32_process_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::WIN32_PROCESS)
+    }
+
+    /// Whether `EPROCESS.Win32Process` is currently non-null.
+    #[inline]
+    pub(super) fn has_win32_process(&self) -> bool {
+        !self.win32_process_slot().load(Ordering::Acquire).is_null()
     }
 
     /// Atomic `EPROCESS.Job` slot.
     #[inline]
-    pub fn job_slot(&self) -> &AtomicPtr<c_void> {
+    fn job_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::JOB)
     }
 
     /// Atomic `EPROCESS.SectionObject` slot.
     #[inline]
-    pub fn section_object_slot(&self) -> &AtomicPtr<c_void> {
+    fn section_object_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::SECTION_OBJECT)
     }
 
     /// Atomic `EPROCESS.Win32WindowStation` slot.
     #[inline]
-    pub fn win32_window_station_slot(&self) -> &AtomicPtr<c_void> {
+    fn win32_window_station_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::WIN32_WINDOW_STATION)
     }
 
     /// Atomic `EPROCESS.Session` slot.
     #[inline]
-    pub fn session_slot(&self) -> &AtomicPtr<c_void> {
+    pub(super) fn session_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::SESSION)
     }
 
     /// Atomic `EPROCESS.DxgProcess` slot.
     #[inline]
-    pub fn dxg_process_slot(&self) -> &AtomicPtr<c_void> {
+    fn dxg_process_slot(&self) -> &AtomicPtr<c_void> {
         self.atomic_ptr(layout::field::DXG_PROCESS)
     }
 
@@ -466,26 +478,13 @@ impl Process {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: `EPROCESS.Token` keeps the primary `TokenBody` alive for the
-        // process's lifetime.
+        // SAFETY: `EPROCESS.Token` is written once at creation and stays alive
+        // until `process::deleted` runs at refcount 0.
         Some(unsafe { object::ObRef::new_typed(ptr) })
     }
 
-    /// Replace `EPROCESS.Token` with `new_token` and release the previous token.
-    pub fn replace_primary_token(&self, new_token: object::ObRef) {
-        let old = self
-            .token_slot()
-            .swap(new_token.into_raw().cast(), Ordering::AcqRel)
-            .map_addr(|a| a & !layout::FAST_REF_COUNT_MASK)
-            .cast::<u8>();
-        if !old.is_null() {
-            // SAFETY: balances the reference previously owned by `EPROCESS.Token`.
-            unsafe { object::dereference(old) };
-        }
-    }
-
     /// Safely take a live [`object::ObRef`] on this process's assigned `Job`,
-    /// synchronized against concurrent `take_job_ptr` during process exit.
+    /// synchronized against concurrent [`Process::take_job`] during process exit.
     pub fn reference_job(&self) -> Option<object::ObRef<crate::ps::job::Job>> {
         let _g = JOB_LINK_LOCK.lock();
         let ptr = self
@@ -499,13 +498,17 @@ impl Process {
         unsafe { object::ObRef::try_new_typed(ptr) }
     }
 
-    /// Atomically install `job` into `EPROCESS.Job` if currently unassigned.
-    /// On failure, returns `Err(job)` so the caller's reference drops cleanly.
+    /// Atomically install `job` into `EPROCESS.Job` if currently unassigned and
+    /// not terminating. On failure, returns `Err((status, job))` so the caller
+    /// can drop `job` outside any held job lock.
     pub(super) fn try_assign_job(
         &self,
         job: object::ObRef<super::job::Job>,
-    ) -> Result<(), object::ObRef<super::job::Job>> {
+    ) -> Result<(), (NTSTATUS, object::ObRef<super::job::Job>)> {
         let _g = JOB_LINK_LOCK.lock();
+        if self.is_terminating() {
+            return Err((nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING, job));
+        }
         if self
             .job_slot()
             .compare_exchange(
@@ -519,8 +522,30 @@ impl Process {
             let _ = job.into_typed_raw();
             Ok(())
         } else {
-            Err(job)
+            Err((nk_ntabi::status::STATUS_ACCESS_DENIED, job))
         }
+    }
+
+    /// Atomically clear `EPROCESS.Job` only if it currently matches `expected`,
+    /// returning its owned reference.
+    pub(super) fn take_job_if_eq(
+        &self,
+        expected: &super::job::Job,
+    ) -> Option<object::ObRef<super::job::Job>> {
+        let _g = JOB_LINK_LOCK.lock();
+        let expected_ptr = core::ptr::from_ref(expected).cast_mut();
+        self.job_slot()
+            .compare_exchange(
+                expected_ptr.cast(),
+                core::ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            .then(|| {
+                // SAFETY: transfers ownership of the reference held by `EPROCESS.Job`.
+                unsafe { object::ObRef::adopt_typed(expected_ptr) }
+            })
     }
 
     /// Atomically take and clear `EPROCESS.Job`, returning its owned reference.
@@ -546,12 +571,10 @@ impl Process {
         image_base: u64,
         section: object::ObRef<crate::mm::section::Section>,
     ) {
-        // SAFETY: called once on an unpublished process before `publish_cid`.
-        unsafe {
-            self.field_ptr(layout::field::PEB).write(peb_va);
-            self.field_ptr(layout::field::SECTION_BASE_ADDRESS)
-                .write(image_base);
-        }
+        self.atomic_u64(layout::field::PEB)
+            .store(peb_va, Ordering::Release);
+        self.atomic_u64(layout::field::SECTION_BASE_ADDRESS)
+            .store(image_base, Ordering::Release);
         let prev = self
             .section_object_slot()
             .swap(section.into_typed_raw().cast(), Ordering::AcqRel)
@@ -797,7 +820,7 @@ pub fn create_minimal(
     parent: &Process,
     inherit: bool,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
-    let held = create_minimal_unpublished(name, parent, inherit, None)?;
+    let held = create_minimal_unpublished(name, parent, inherit, None, None)?;
     held.publish_cid();
     Ok(held)
 }
@@ -805,10 +828,15 @@ pub fn create_minimal(
 /// Create a minimal non-System process object without publishing its PID in
 /// `PspCidTable` yet; full user-mode callers finish initializing `Session`,
 /// `PEB`, and `UserProcessState` before calling [`Process::publish_cid`].
+///
+/// When `explicit_token` is `Some`, it is installed directly into
+/// `EPROCESS.Token` during in-place initialization before header publication;
+/// otherwise `parent`'s primary token is duplicated.
 pub fn create_minimal_unpublished(
     name: &[u8],
     parent: &Process,
     inherit: bool,
+    explicit_token: Option<object::ObRef<crate::se::token::TokenBody>>,
     sd: Option<&[u8]>,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     let table_guard = EmptyTableGuard(
@@ -816,15 +844,20 @@ pub fn create_minimal_unpublished(
     );
     let space = AddressSpace::new().ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     let dtb = space.root();
-    // Clone parent's primary token into an independent `TokenBody` so session
-    // and privilege adjustments on the child never mutate the parent's token.
-    let parent_token = parent
-        .primary_token()
-        .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
-    let token = parent_token
-        .duplicate(nk_se::token::TokenType::Primary, 0, false)
-        .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
-    drop(parent_token);
+    let token = match explicit_token {
+        Some(tok) => tok,
+        None => {
+            // Clone parent's primary token into an independent `TokenBody` so
+            // session and privilege adjustments on the child never mutate the
+            // parent's token.
+            let parent_token = parent
+                .primary_token()
+                .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+            parent_token
+                .duplicate(nk_se::token::TokenType::Primary, 0, false)
+                .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?
+        }
+    };
     let parent_pid = parent.pid();
     let pid = new_id();
     let now = crate::ke::time::system_time();
@@ -905,7 +938,9 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             object::dereference(old_tok);
         }
         proc_ref.release_section_object();
-        super::session::leave_process_session(proc_ref);
+        // Take the session reference before dropping `Process` so `Session::pdpt`
+        // is only released *after* `drop_in_place` tears down `AddressSpace`.
+        let _session_release = super::session::take_session_on_delete(proc_ref);
         core::ptr::drop_in_place(proc_ptr);
     }
 }

@@ -72,7 +72,7 @@ pub enum UserFault {
 /// Target process referenced by a VM system call (`NtCurrentProcess`, a
 /// borrowed `&Process`, or an opened `Process` handle).
 pub(crate) enum TargetProcess<'a> {
-    Current(Option<process::CurrentProcess>),
+    None,
     Borrowed(&'a process::Process),
     Owned(object::ObRef<process::Process>),
 }
@@ -86,7 +86,10 @@ pub(super) fn resolve_target_process<R: handle::Right<process::Process>>(
 
 impl<'a> TargetProcess<'a> {
     pub(crate) fn current() -> TargetProcess<'static> {
-        TargetProcess::Current(process::CurrentProcess::get())
+        match process::CurrentProcess::get() {
+            Some(cp) => TargetProcess::Owned(cp.reference()),
+            None => TargetProcess::None,
+        }
     }
 
     pub(crate) fn resolve<R: handle::Right<process::Process>>(
@@ -94,7 +97,7 @@ impl<'a> TargetProcess<'a> {
         process_handle: nk_ntabi::ob::Handle,
     ) -> Result<TargetProcess<'static>, NTSTATUS> {
         if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
-            return Ok(TargetProcess::Current(process::CurrentProcess::get()));
+            return Ok(Self::current());
         }
         let ob = handle::lookup::<process::Process, R>(process_handle, rq)?.into_inner();
         Ok(TargetProcess::Owned(ob))
@@ -102,9 +105,7 @@ impl<'a> TargetProcess<'a> {
 
     fn as_process(&self) -> Option<&process::Process> {
         match self {
-            // SAFETY: `cp` witnesses a live current `Process` (`SafeBody`) for
-            // this syscall frame (`TargetProcess` is stack-local and `!Send`).
-            TargetProcess::Current(cp) => cp.map(|c| unsafe { &*c.ptr() }),
+            TargetProcess::None => None,
             TargetProcess::Borrowed(p) => Some(p),
             TargetProcess::Owned(ob) => Some(ob),
         }
@@ -121,15 +122,8 @@ impl<'a> TargetProcess<'a> {
     }
 
     fn is_current(&self) -> bool {
-        match self {
-            TargetProcess::Current(_) => true,
-            TargetProcess::Borrowed(p) => {
-                process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(p))
-            }
-            TargetProcess::Owned(ob) => {
-                process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(ob))
-            }
-        }
+        self.as_process()
+            .is_some_and(|p| process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(p)))
     }
 }
 

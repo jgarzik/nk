@@ -350,7 +350,11 @@ impl ObjectType {
     fn init_meta(&self, meta: TypeMeta) {
         let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
         if let Some(slot) = TYPE_META.get(idx) {
-            let _ = slot.try_init(meta);
+            assert!(
+                slot.try_init(meta).is_ok(),
+                "ObjectType metadata registered twice for type index {}",
+                self.index()
+            );
         }
     }
 
@@ -362,26 +366,19 @@ impl ObjectType {
 
     /// Whether this `ObjectType` was registered as a [`SafeBody`] via
     /// [`Kind::register`] or [`Kind::register_plain`] and must therefore be
-    /// constructed exclusively through `create_typed*` (never raw [`create`] /
-    /// [`create_named`]).
+    /// constructed exclusively through [`create_in_place`] /
+    /// [`create_named_in_place`] (never raw [`create`] / [`create_named`]).
     pub fn is_safe_body(&self) -> bool {
         self.meta().is_some_and(|m| m.safe_body)
     }
 
-    /// Register subsystem-owned procedures on this static `ObjectType` during
-    /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
-    /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
+    /// Install procedure pointers into `OBJECT_TYPE_INITIALIZER` without
+    /// touching `TYPE_META` (caller has already called `init_meta`).
     ///
     /// # Safety
     /// Must be called once during single-threaded early boot before any
     /// concurrent object creation or lookup on this type.
-    pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
-        self.init_meta(TypeMeta {
-            own_front: procs.own_front,
-            nk_private: procs.nk_private,
-            safe_body: false,
-            delete_at_dispatch: procs.delete_at_dispatch,
-        });
+    unsafe fn install_procedures(&self, procs: TypeProcedures) {
         // SAFETY: per caller contract, single-threaded early boot before any
         // concurrent access to `self.0`.
         unsafe {
@@ -405,6 +402,24 @@ impl ObjectType {
                 (&raw mut (*ti).OkayToCloseProcedure).write(DriverFn::some(okay));
             }
         }
+    }
+
+    /// Register subsystem-owned procedures on this static `ObjectType` during
+    /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
+    /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
+    ///
+    /// # Safety
+    /// Must be called once during single-threaded early boot before any
+    /// concurrent object creation or lookup on this type.
+    pub unsafe fn register_procedures(&self, procs: TypeProcedures) {
+        self.init_meta(TypeMeta {
+            own_front: procs.own_front,
+            nk_private: procs.nk_private,
+            safe_body: false,
+            delete_at_dispatch: procs.delete_at_dispatch,
+        });
+        // SAFETY: per caller contract.
+        unsafe { self.install_procedures(procs) };
     }
 
     /// How many bytes of NK's own an object of this type carries at
@@ -577,7 +592,7 @@ impl DirectoryBody {
     }
 }
 
-// SAFETY: `DIRECTORY_TYPE` bodies are allocated via `create_typed*` as `DirectoryBody`.
+// SAFETY: `DIRECTORY_TYPE` bodies are allocated via `create_in_place` as `DirectoryBody`.
 unsafe impl TypedBody for DirectoryBody {
     const TYPE: &'static ObjectType = &DIRECTORY_TYPE;
 }
@@ -610,7 +625,7 @@ impl PartitionBody {
     }
 }
 
-// SAFETY: `PARTITION_TYPE` bodies are allocated via `create_typed*` as `PartitionBody`.
+// SAFETY: `PARTITION_TYPE` bodies are allocated via `create_in_place` as `PartitionBody`.
 unsafe impl TypedBody for PartitionBody {
     const TYPE: &'static ObjectType = &PARTITION_TYPE;
 }
@@ -2034,14 +2049,15 @@ pub unsafe fn own_record_if_type(body: *mut u8, expected: &'static ObjectType) -
 /// Allocate a zeroed object of `size` bytes and type `ty`, with one
 /// reference: the caller's.
 ///
-/// Refuses [`SafeBody`] types registered via [`Kind::register`]: those must be
-/// constructed through `create_typed*` so their Rust invariants hold before
-/// the header authentication tag is published.
+/// Refuses [`SafeBody`] types registered via [`Kind::register`] /
+/// [`Kind::register_plain`]: those must be constructed through
+/// [`create_in_place`] so their Rust invariants hold before the header
+/// authentication tag is published.
 pub fn create(ty: &'static ObjectType, size: usize) -> Option<*mut u8> {
     if ty.is_safe_body() {
         debug_assert!(
             !ty.is_safe_body(),
-            "SafeBody ObjectType must be allocated via create_typed*"
+            "SafeBody ObjectType must be allocated via create_in_place"
         );
         return None;
     }
@@ -2059,7 +2075,7 @@ pub fn create_named(ty: &'static ObjectType, size: usize, name: &[u16]) -> Optio
     if ty.is_safe_body() {
         debug_assert!(
             !ty.is_safe_body(),
-            "SafeBody ObjectType must be allocated via create_named_typed*"
+            "SafeBody ObjectType must be allocated via create_named_in_place"
         );
         return None;
     }
@@ -3559,21 +3575,6 @@ impl<T> Drop for ObRef<T> {
     }
 }
 
-/// Free an OB allocation whose body initialization failed before publication,
-/// without running `DeleteProcedure` on uninitialized bytes.
-///
-/// # Safety
-/// `body` was freshly returned by [`create`] or [`create_named`] with no
-/// external references, no handle, and no security descriptor attached.
-unsafe fn free_uninitialized(body: *mut u8) {
-    // SAFETY: per the contract; clear header auth tag and return block to pool.
-    unsafe {
-        (*header(body)).Reserved.store(0, Ordering::Release);
-        let freed = pool::free(block(body));
-        debug_assert!(freed.is_ok());
-    }
-}
-
 /// Typed static descriptor binding an [`ObjectType`] directly to its
 /// [`SafeBody`] type `T`.
 ///
@@ -3633,7 +3634,7 @@ impl<T: SafeBody> Kind<T> {
             delete_at_dispatch: procs.delete_at_dispatch,
         });
         // SAFETY: per caller contract.
-        unsafe { self.ty.register_procedures(procs) };
+        unsafe { self.ty.install_procedures(procs) };
     }
 }
 
@@ -3733,8 +3734,27 @@ pub struct InitSlot<'a, T: SafeBody> {
 
 /// Witness proving `T` has been fully initialized in place inside its OB slot
 /// before the header authentication tag is published.
+///
+/// Dropping an unconsumed `Initialized` witness (e.g. if an initializer returns
+/// `Err` after writing `slot`) drops the placed `T` automatically so owned
+/// resources cannot leak before `free_uninitialized`.
 pub struct Initialized<'a, T: SafeBody> {
-    _marker: core::marker::PhantomData<&'a mut T>,
+    slot: Option<&'a mut core::mem::MaybeUninit<T>>,
+}
+
+impl<T: SafeBody> Initialized<'_, T> {
+    fn disarm(mut self) {
+        self.slot = None;
+    }
+}
+
+impl<T: SafeBody> Drop for Initialized<'_, T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            // SAFETY: `Initialized` is only constructed right after `slot.write(...)`.
+            unsafe { slot.assume_init_drop() };
+        }
+    }
 }
 
 impl<'a, T: SafeBody> InitSlot<'a, T> {
@@ -3749,7 +3769,7 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
     {
         self.slot.write(value);
         Initialized {
-            _marker: core::marker::PhantomData,
+            slot: Some(self.slot),
         }
     }
 
@@ -3767,7 +3787,7 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
         let placed: &T = self.slot.write(value);
         match pin_init(Pinned { inner: placed }) {
             Ok(()) => Ok(Initialized {
-                _marker: core::marker::PhantomData,
+                slot: Some(self.slot),
             }),
             Err(err) => {
                 // SAFETY: `self.slot.write(value)` initialized `self.slot` above.
@@ -3778,8 +3798,13 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
     }
 }
 
-/// Safe in-place initializer for a [`SafeBody`] object body `T`.
-pub trait ObInit<T: SafeBody>: Sized {
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Safe in-place initializer for a [`SafeBody`] object body `T` (sealed to
+/// [`InitValue`] and [`InitPinned`]).
+pub trait ObInit<T: SafeBody>: Sized + sealed::Sealed {
     type Error;
 
     /// Construct `T` directly inside `slot` at its final pinned OB address.
@@ -3790,6 +3815,8 @@ pub trait ObInit<T: SafeBody>: Sized {
 ///
 /// Rejects `!Unpin` (`Opaque`-bearing) bodies at compile time.
 pub struct InitValue<T: SafeBody + Unpin>(pub T);
+
+impl<T: SafeBody + Unpin> sealed::Sealed for InitValue<T> {}
 
 impl<T: SafeBody + Unpin> ObInit<T> for InitValue<T> {
     type Error = core::convert::Infallible;
@@ -3807,6 +3834,8 @@ pub struct InitPinned<T: SafeBody, F, E> {
     pin_init: F,
     _err: core::marker::PhantomData<fn() -> E>,
 }
+
+impl<T: SafeBody, F, E> sealed::Sealed for InitPinned<T, F, E> {}
 
 impl<T: SafeBody, F, E> InitPinned<T, F, E>
 where
@@ -3853,7 +3882,7 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
             "OB pool allocations are 16-byte aligned"
         );
     }
-    debug_assert!(
+    assert!(
         T::TYPE.is_safe_body(),
         "SafeBody type must be registered via Kind<T>::register before creation"
     );
@@ -3866,7 +3895,9 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
     let slot = unsafe { &mut *slot_ptr };
     let init_res = init.init(InitSlot { slot });
     match init_res {
-        Ok(_) => {
+        Ok(witness) => {
+            // Ownership of the initialized `T` now passes to the published OB object.
+            witness.disarm();
             // SAFETY: `Initialized` proves `slot_ptr` now holds a valid `T`;
             // publish the header authentication tag only after body init.
             unsafe {
@@ -3878,10 +3909,14 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
             }
         }
         Err(err) => {
-            // SAFETY: `body` was never published and `InitSlot` dropped any
-            // placed value before returning `Err`; free without calling
+            // SAFETY: `body` was never published (`Reserved` is still 0) and
+            // `InitSlot` / `Initialized` dropped any placed value before
+            // returning `Err`; return the pool block without running
             // `DeleteProcedure`.
-            unsafe { free_uninitialized(body) };
+            unsafe {
+                let freed = pool::free(block(body));
+                debug_assert!(freed.is_ok());
+            }
             Err(err)
         }
     }

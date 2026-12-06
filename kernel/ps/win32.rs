@@ -183,47 +183,52 @@ pub fn ensure_gui_thread() -> NTSTATUS {
     let Some(cp) = super::process::CurrentProcess::get() else {
         return STATUS_INVALID_PARAMETER;
     };
-    let proc_ref = cp.reference();
-    let state = proc_ref.win32_callout_state();
-    loop {
-        match state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                /// # Safety
-                /// `ctx` points to `Process::win32_callout_state` on the live current process.
-                unsafe fn reset_callout_state(ctx: *mut c_void) {
-                    // SAFETY: `ctx` points to `Process::win32_callout_state` on the live current process.
-                    let st = unsafe { &*ctx.cast::<core::sync::atomic::AtomicU8>() };
-                    st.store(0, Ordering::Release);
-                }
-                let mut pparams = Win32ProcessCalloutParams {
-                    process: proc_ref.as_ptr().cast(),
-                    initialize: 1,
-                    _pad: 0,
-                };
-                // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
-                // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
-                let st = unsafe {
-                    crate::ke::seh::with_undo(
-                        reset_callout_state,
-                        core::ptr::from_ref(state).cast_mut().cast(),
-                        || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
-                    )
-                };
-                if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
-                    state.store(0, Ordering::Release);
-                    if crate::kd::trace_miss() {
-                        kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
+    let init_st = cp.with(|proc| {
+        let state = proc.win32_callout_state();
+        loop {
+            match state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    /// # Safety
+                    /// `ctx` points to `Process::win32_callout_state` on the live current process.
+                    unsafe fn reset_callout_state(ctx: *mut c_void) {
+                        // SAFETY: `ctx` points to `Process::win32_callout_state` on the live current process.
+                        let st = unsafe { &*ctx.cast::<core::sync::atomic::AtomicU8>() };
+                        st.store(0, Ordering::Release);
                     }
-                    return st;
+                    let mut pparams = Win32ProcessCalloutParams {
+                        process: core::ptr::from_ref(proc).cast_mut().cast(),
+                        initialize: 1,
+                        _pad: 0,
+                    };
+                    // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
+                    // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
+                    // No `Drop` owners are live in this frame across `invoke_callout`.
+                    let st = unsafe {
+                        crate::ke::seh::with_undo(
+                            reset_callout_state,
+                            core::ptr::from_ref(state).cast_mut().cast(),
+                            || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
+                        )
+                    };
+                    if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
+                        state.store(0, Ordering::Release);
+                        if crate::kd::trace_miss() {
+                            kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
+                        }
+                        return st;
+                    }
+                    state.store(2, Ordering::Release);
+                    return STATUS_SUCCESS;
                 }
-                state.store(2, Ordering::Release);
-                break;
-            }
-            Err(2) => break,
-            Err(_) => {
-                crate::ke::thread::yield_now();
+                Err(2) => return STATUS_SUCCESS,
+                Err(_) => {
+                    crate::ke::thread::yield_now();
+                }
             }
         }
+    });
+    if !nt_success(init_st) {
+        return init_st;
     }
     let thread_ptr = crate::ke::pcr::current_thread().cast::<c_void>();
     let mut tparams = Win32ThreadCalloutParams {
@@ -290,11 +295,7 @@ pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
 
 /// Invoke Win32k process-exit cleanup if `process` was converted to a Win32 process.
 pub fn on_process_exit(process: &super::process::Process) {
-    if process
-        .win32_process_slot()
-        .load(Ordering::Acquire)
-        .is_null()
-    {
+    if !process.has_win32_process() {
         return;
     }
     // `with_attached_process` switches to `process`'s session space when needed

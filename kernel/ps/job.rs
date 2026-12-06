@@ -433,40 +433,49 @@ pub fn assign_process(job: &ObRef<Job>, proc: &super::process::Process) -> NTSTA
     let pid = proc.pid() as usize;
     let proc_exposed = core::ptr::from_ref(proc).expose_provenance();
 
-    let iocp = {
+    let mut dropped_job: Option<ObRef<Job>> = None;
+    let outcome = {
         // Hold `inner` across CAS + member insertion so a racing `on_process_exit`
         // that takes `EPROCESS.Job` must wait until `proc` is inserted into
         // `inner.members` and will always find and remove it.
         let mut inner = job.inner.lock();
 
-        // Install one reference on `job` owned by `EPROCESS.Job`.
-        if proc.try_assign_job(job.clone_ref()).is_err() {
-            // Process already belongs to a job.
-            return STATUS_ACCESS_DENIED;
-        }
-
-        // Re-check termination after publishing `EPROCESS.Job`: if the process
-        // started terminating concurrently, reclaim `EPROCESS.Job` if possible.
-        if proc.is_terminating() {
-            if let Some(reclaimed) = proc.take_job() {
-                drop(reclaimed);
-                return STATUS_PROCESS_IS_TERMINATING;
+        // Install one reference on `job` owned by `EPROCESS.Job`; `try_assign_job`
+        // re-checks `is_terminating` under `JOB_LINK_LOCK` so a concurrent exit
+        // cannot leave an unassigned terminating process behind.
+        if let Err((st, returned)) = proc.try_assign_job(job.clone_ref()) {
+            dropped_job = Some(returned);
+            Err(st)
+        } else if proc.is_terminating() {
+            // Re-check termination after publishing `EPROCESS.Job`: reclaim ONLY
+            // our own `job` pointer (never stealing another job), and drop any
+            // reclaimed `ObRef<Job>` outside `inner`.
+            if let Some(reclaimed) = proc.take_job_if_eq(job) {
+                dropped_job = Some(reclaimed);
+                Err(STATUS_PROCESS_IS_TERMINATING)
+            } else {
+                // `on_process_exit` already took `EPROCESS.Job` and is waiting
+                // for `inner`; insert so `on_process_exit` removes us symmetrically.
+                inner.members.push(proc_exposed);
+                inner.member_pids.push(pid);
+                inner.total_processes = inner.total_processes.saturating_add(1);
+                Err(STATUS_PROCESS_IS_TERMINATING)
             }
-            // `on_process_exit` already took `EPROCESS.Job` and is waiting for
-            // `inner`; insert so `on_process_exit` removes us symmetrically.
+        } else {
             inner.members.push(proc_exposed);
             inner.member_pids.push(pid);
             inner.total_processes = inner.total_processes.saturating_add(1);
-            return STATUS_PROCESS_IS_TERMINATING;
+            Ok(clone_iocp(&inner))
         }
-
-        inner.members.push(proc_exposed);
-        inner.member_pids.push(pid);
-        inner.total_processes = inner.total_processes.saturating_add(1);
-        clone_iocp(&inner)
     };
-    post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
-    STATUS_SUCCESS
+    drop(dropped_job);
+    match outcome {
+        Ok(iocp) => {
+            post_job_msg(iocp, JOB_OBJECT_MSG_NEW_PROCESS, pid);
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// Notify a process's job (if any) that `proc` is exiting and release

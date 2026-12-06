@@ -717,7 +717,7 @@ pub fn create_user_process<'s>(
         let dup = tr
             .duplicate(nk_se::token::TokenType::Primary, 0, false)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        Some(dup.into_untyped())
+        Some(dup)
     } else {
         None
     };

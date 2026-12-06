@@ -471,18 +471,30 @@ pub fn detach_process_session(proc: &super::process::Process) {
     }
 }
 
-/// Detach an exiting `EPROCESS` from its session (called from `process::deleted`
-/// after its `AddressSpace` is dropped so no PML4 still references `Session::pdpt`).
-pub fn leave_process_session(proc: &super::process::Process) {
+/// RAII guard holding a detached `EPROCESS.Session` reference taken before
+/// `core::ptr::drop_in_place` in `process::deleted` so `Session::pdpt` is only
+/// released *after* the process's `AddressSpace` (and PML4[498]) has dropped.
+pub(super) struct SessionToRelease(*mut Session);
+
+impl Drop for SessionToRelease {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was atomically taken from `EPROCESS.Session` on teardown.
+            unsafe { release_session_for_process(self.0) };
+        }
+    }
+}
+
+/// Atomically detach `proc`'s session pointer before `AddressSpace::drop` in
+/// `process::deleted`, returning a guard that releases the session once the
+/// process's page tables are torn down.
+pub(super) fn take_session_on_delete(proc: &super::process::Process) -> SessionToRelease {
     let old_sess = proc
         .session_slot()
         .swap(core::ptr::null_mut(), Ordering::AcqRel)
         .cast::<Session>();
     proc.set_session_id_opt(None);
-    if !old_sess.is_null() {
-        // SAFETY: `old_sess` was owned by `proc`.
-        unsafe { release_session_for_process(old_sess) };
-    }
+    SessionToRelease(old_sess)
 }
 
 /// Body of a `SESSION_TYPE` kernel object (`\KernelObjects\Session<N>`).

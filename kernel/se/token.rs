@@ -162,7 +162,7 @@ crate::define_right!(TokenBody =>
 );
 
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
-// `magic` and `token` are immutable after `create_typed`; mutable scalar fields
+// `magic` and `token` are immutable after `create_in_place`; mutable scalar fields
 // use atomics; `defaults` (including `group_attrs`) is guarded by a `SpinLock`;
 // and drivers treat `PACCESS_TOKEN` as opaque (`DriverToken`).
 unsafe impl object::SafeBody for TokenBody {}

@@ -35,7 +35,7 @@ pub mod field {
     use crate::field::Field;
     use crate::ke::LIST_ENTRY;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32};
+    use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64};
 
     /// `KPROCESS.DirectoryTableBase`: physical address of the process's top-level
     /// page table (CR3 on x86-64, TTBR0 on arm64).
@@ -62,13 +62,13 @@ pub mod field {
     /// `SectionObject`: pointer to the process's primary image section object.
     pub const SECTION_OBJECT: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x518);
     /// `SectionBaseAddress`: user-mode base address of the primary image.
-    pub const SECTION_BASE_ADDRESS: Field<EPROCESS, u64> = Field::at(0x520);
+    pub const SECTION_BASE_ADDRESS: Field<EPROCESS, AtomicU64> = Field::at(0x520);
     /// `Win32WindowStation`: handle to the process's window station.
     pub const WIN32_WINDOW_STATION: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x538);
     /// `InheritedFromUniqueProcessId`: parent process id, pointer-sized.
     pub const INHERITED_FROM_UNIQUE_PROCESS_ID: Field<EPROCESS, u64> = Field::at(0x540);
     /// `Peb`: user-mode `PEB` pointer (null for the System process).
-    pub const PEB: Field<EPROCESS, u64> = Field::at(0x550);
+    pub const PEB: Field<EPROCESS, AtomicU64> = Field::at(0x550);
     /// `Session`: the session the process is in (`MM_SESSION_SPACE`), or null.
     pub const SESSION: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x558);
     /// `QuotaBlock`: process quota block pointer (left null for System).
