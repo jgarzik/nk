@@ -6,21 +6,8 @@
 
 use super::Export;
 
-mod cc;
-mod ex;
-mod fsrtl;
 mod io;
-mod ps;
 mod rtl;
-mod se;
 
 /// Every remaining legacy list (being migrated to `kernel/export/defs/*.exp`).
-pub(super) static ALL: &[&[Export]] = &[
-    cc::EXPORTS,
-    ex::EXPORTS,
-    fsrtl::EXPORTS,
-    io::EXPORTS,
-    ps::EXPORTS,
-    rtl::EXPORTS,
-    se::EXPORTS,
-];
+pub(super) static ALL: &[&[Export]] = &[io::EXPORTS, rtl::EXPORTS];

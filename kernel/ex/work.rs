@@ -309,7 +309,7 @@ pub unsafe extern "C" fn ExTryQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_ty
 }
 
 /// What an I/O work item's routine looks like to a driver.
-type IoWorkRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut c_void);
+pub(crate) type IoWorkRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut c_void);
 
 /// Whether an I/O work item's object is a device. It may be a driver
 /// object instead, which has no reference count to hold it by: the
@@ -506,7 +506,7 @@ pub unsafe extern "C" fn IoQueueWorkItem(
 
 /// What a routine queued by `IoQueueWorkItemEx` looks like to a driver:
 /// it is handed the work item too, which it may free or queue again.
-type IoWorkRoutineEx = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut IO_WORKITEM);
+pub(crate) type IoWorkRoutineEx = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut IO_WORKITEM);
 
 /// [`IoQueueWorkItemEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueueworkitemex):
 /// as [`IoQueueWorkItem`], for a routine that is handed the work item.
