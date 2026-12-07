@@ -347,12 +347,11 @@ unsafe fn paging_read_file_range(
 
         // SAFETY: fresh frame in the direct map.
         unsafe { core::ptr::write_bytes(phys_to_virt(scratch_pa), 0, PAGE_SIZE) };
-        // SAFETY: POD kernel structs initialized immediately below.
-        let mut io_event: KEVENT = unsafe { core::mem::zeroed() };
+        let io_event = crate::ob::object::Opaque::<KEVENT>::zeroed();
         // SAFETY: fresh local event.
         unsafe {
             crate::ke::wait::init_event_raw(
-                &raw mut io_event,
+                io_event.as_ptr(),
                 crate::ke::EventKind::Notification,
                 false,
             )
@@ -373,11 +372,11 @@ unsafe fn paging_read_file_range(
                 file_obj,
                 mdl.as_mdl_ptr(),
                 page_off as i64,
-                &raw mut io_event,
+                io_event.as_ptr(),
                 &raw mut iosb,
             );
             if sent == STATUS_PENDING {
-                crate::ke::wait::wait(Some((&raw mut io_event).cast()), None);
+                crate::ke::wait::wait(Some(io_event.as_ptr().cast()), None);
             }
             iosb.Status
         };

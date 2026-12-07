@@ -861,88 +861,57 @@ pub(crate) fn queue_apc_thread(
     )
 }
 
-/// Queue a user-mode normal APC directly to a live `ETHREAD` pointer (used by
-/// `NtQueueApcThreadEx` and asynchronous I/O completion in `io::irp`).
+/// Queue a normal user- or kernel-mode APC directly to a live `ETHREAD`
+/// pointer (used by `NtQueueApcThreadEx` and asynchronous I/O completion).
 ///
 /// # Safety
-/// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a non-null
-/// Ring 3 entry address invoked only via `KiUserApcDispatcher`.
-pub unsafe fn queue_user_apc_to_thread(
+/// `target` must be a live `ETHREAD` pointer; for `PreviousMode::Kernel`,
+/// `apc_routine` must be a valid kernel-mode `PKNORMAL_ROUTINE`; for
+/// `PreviousMode::User`, `apc_routine` is dispatched only in Ring 3 via
+/// `KiUserApcDispatcher`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn queue_normal_apc_to_thread(
     target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
     apc_arg3: *mut c_void,
-) -> NTSTATUS {
-    if target.is_null() || apc_routine.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let apc = crate::mm::pool::alloc_zeroed(size_of::<KAPC>(), u32::from_le_bytes(*b"ApcU"))
-        .cast::<KAPC>();
-    if apc.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `apc` is fresh pool storage; `target` is a live `ETHREAD`;
-    // `apc_routine` is invoked only in Ring 3 via `KiUserApcDispatcher`.
-    let inserted = unsafe {
-        let normal: PKNORMAL_ROUTINE = core::mem::transmute(apc_routine);
-        KeInitializeApc(
-            apc,
-            target,
-            u32::from(apc_environment::ORIGINAL),
-            Some(free_queued_user_apc),
-            Some(free_queued_user_apc_rundown),
-            Some(normal),
-            USER_MODE,
-            apc_arg1,
-        );
-        KeInsertQueueApc(apc, apc_arg2, apc_arg3, 0)
-    };
-    if inserted == 0 {
-        // SAFETY: `apc` was never queued.
-        unsafe { crate::mm::pool::ExFreePool(apc.cast()) };
-        return STATUS_UNSUCCESSFUL;
-    }
-    STATUS_SUCCESS
-}
-
-/// Queue a normal kernel-mode APC directly to a live `ETHREAD` pointer (used by
-/// asynchronous kernel-mode I/O completion in `io::irp`, e.g. `win32kbase.sys`'s
-/// `rimInputApc` passed to `ZwReadFile` on `\Device\KeyboardClass0`).
-///
-/// # Safety
-/// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a valid
-/// kernel-mode `PKNORMAL_ROUTINE`.
-pub unsafe fn queue_kernel_apc_to_thread(
-    target: *mut thread::Thread,
-    apc_routine: *mut c_void,
-    apc_arg1: *mut c_void,
-    apc_arg2: *mut c_void,
-    apc_arg3: *mut c_void,
+    mode: crate::svc::capture::PreviousMode,
     boost: i32,
 ) -> NTSTATUS {
     if target.is_null() || apc_routine.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let apc = crate::mm::pool::alloc_zeroed(size_of::<KAPC>(), u32::from_le_bytes(*b"ApcK"))
-        .cast::<KAPC>();
+    let tag = if mode.is_user() {
+        u32::from_le_bytes(*b"ApcU")
+    } else {
+        u32::from_le_bytes(*b"ApcK")
+    };
+    let apc = crate::mm::pool::alloc_zeroed(size_of::<KAPC>(), tag).cast::<KAPC>();
     if apc.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: `apc` is fresh pool storage; `target` is a live `ETHREAD`;
-    // `apc_routine` is a valid kernel-mode `PKNORMAL_ROUTINE`.
+    // `apc_routine` satisfies `mode`'s dispatch contract.
     let inserted = unsafe {
-        let normal: PKNORMAL_ROUTINE = core::mem::transmute(apc_routine);
+        let normal = super::seh::driver_fn_from_addr(apc_routine.addr());
         KeInitializeApc(
             apc,
             target,
             u32::from(apc_environment::ORIGINAL),
             Some(free_queued_user_apc),
             Some(free_queued_user_apc_rundown),
-            Some(normal),
+            None,
             KERNEL_MODE,
-            apc_arg1,
+            core::ptr::null_mut(),
         );
+        (&raw mut (*apc).NormalRoutine).write(normal);
+        (&raw mut (*apc).ApcMode).write(if mode.is_user() {
+            USER_MODE
+        } else {
+            KERNEL_MODE
+        });
+        (&raw mut (*apc).NormalContext).write(apc_arg1);
         KeInsertQueueApc(apc, apc_arg2, apc_arg3, boost)
     };
     if inserted == 0 {
@@ -971,12 +940,14 @@ pub(crate) fn queue_apc_thread_ex(
     let target = handle::lookup::<thread::Thread, thread::ThreadSetContext>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
     NtSuccess::from_status(unsafe {
-        queue_user_apc_to_thread(
+        queue_normal_apc_to_thread(
             target.as_ptr(),
             core::ptr::with_exposed_provenance_mut(apc_routine.addr()),
             core::ptr::with_exposed_provenance_mut(apc_arg1.addr()),
             core::ptr::with_exposed_provenance_mut(apc_arg2.addr()),
             core::ptr::with_exposed_provenance_mut(apc_arg3.addr()),
+            crate::svc::capture::PreviousMode::User,
+            0,
         )
     })
 }

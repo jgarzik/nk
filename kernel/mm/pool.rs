@@ -88,16 +88,28 @@ impl<T> FrameVec<T> {
         if self.ptr.is_null() {
             return &[];
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NK-owned pool FrameVec backing under POOL lock"
+        )]
         // SAFETY: `len` initialised elements.
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        unsafe {
+            core::slice::from_raw_parts(self.ptr, self.len)
+        }
     }
 
     fn as_mut_slice(&mut self) -> &mut [T] {
         if self.ptr.is_null() {
             return &mut [];
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NK-owned pool FrameVec backing under POOL lock"
+        )]
         // SAFETY: `len` initialised elements, under the pool's lock.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        unsafe {
+            core::slice::from_raw_parts_mut(self.ptr, self.len)
+        }
     }
 }
 
@@ -135,9 +147,15 @@ impl Pool {
         if self.large.ptr.is_null() {
             return &mut [];
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NK-owned large-block hash table backing under POOL lock"
+        )]
         // SAFETY: the table's `cap` slots are initialised (zeroed frames
         // are empty entries), under the pool's lock.
-        unsafe { core::slice::from_raw_parts_mut(self.large.ptr, self.large.cap) }
+        unsafe {
+            core::slice::from_raw_parts_mut(self.large.ptr, self.large.cap)
+        }
     }
 
     /// Room for one more large block: the table doubled, its entries
@@ -155,6 +173,10 @@ impl Pool {
         // The table hashes over a power of two: use exactly `want` slots.
         bigger.cap = want;
         bigger.len = used;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exclusively owned fresh large-block hash table during rehash"
+        )]
         // SAFETY: `want` zeroed slots in the new frames.
         let to = unsafe { core::slice::from_raw_parts_mut(bigger.ptr, want) };
         pooltab::rehash(self.slots(), to);

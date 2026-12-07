@@ -212,7 +212,7 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuid(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        let mut path = core::mem::zeroed::<UNICODE_STRING>();
+        let mut path = nk_pod::zeroed::<UNICODE_STRING>();
         let status = IoVolumeDeviceToGuidPath(volume, &raw mut path);
         if !nt_success(status) {
             return status;

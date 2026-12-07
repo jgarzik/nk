@@ -405,6 +405,10 @@ pub(crate) fn wait_for_multiple_objects(
         ptrs.push(p);
         refs.push(held);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
+    )]
     // SAFETY: `KWAIT_BLOCK` is all-zero valid.
     let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
     let due_ptr = timeout_val

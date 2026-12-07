@@ -208,6 +208,10 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         LayoutError::NoMemory => "no usable memory",
         LayoutError::NoRoom => "no region large enough for the frame bitmap",
     })?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "NK-owned physical frame bitmap allocated during mm::init"
+    )]
     // SAFETY: `home` is free RAM per the memory map, large enough for
     // `words` u64s, page aligned, and reserved by `build` so nothing
     // else is ever handed this storage.

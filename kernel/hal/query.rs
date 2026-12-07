@@ -146,6 +146,10 @@ pub fn test() -> Result<(), &'static str> {
             return Err("a processor there is not has an identifier");
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes C ABI HAL_MESSAGE_ROUTING_REQUEST"
+        )]
         let mut request = core::mem::zeroed::<HAL_MESSAGE_ROUTING_REQUEST>();
         request.Target.Mask = 1 << (processors - 1);
         request.DestinationMode = nk_hal::interrupt::DESTINATION_PHYSICAL;

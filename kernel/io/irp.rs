@@ -687,6 +687,10 @@ struct SyncState {
 
 impl SyncState {
     fn try_new() -> Option<pool::PoolBox<crate::ob::object::Opaque<Self>>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "embedded KEVENT field inside Opaque<SyncState> initialized via init_event_raw below"
+        )]
         // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
         let done: KEVENT = unsafe { core::mem::zeroed() };
         let bx = pool::PoolBox::try_new(
@@ -2476,7 +2480,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
             // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.
             let item = core::ptr::addr_of_mut!((*priv_block).deferred.work_item)
                 .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
-            item.write(core::mem::zeroed());
+            item.write_bytes(0, 1);
             (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker);
             (*item).Parameter = raw_irp.cast();
             crate::ex::work::ExQueueWorkItem(item, 1 /* DelayedWorkQueue */);
@@ -2847,24 +2851,20 @@ fn complete_request(completing: CompletingIrp) {
             && !irp_thread.is_null()
             && !(&*irp_thread.cast::<ke::thread::Thread>()).is_terminating()
         {
-            if !req_is_user {
-                let _ = ke::apc::queue_kernel_apc_to_thread(
-                    irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
-                    user_iosb_ptr.cast(),
-                    core::ptr::null_mut(),
-                    boost,
-                );
+            let (apc_mode, apc_boost) = if req_is_user {
+                (crate::svc::capture::PreviousMode::User, 0)
             } else {
-                let _ = ke::apc::queue_user_apc_to_thread(
-                    irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
-                    user_iosb_ptr.cast(),
-                    core::ptr::null_mut(),
-                );
-            }
+                (crate::svc::capture::PreviousMode::Kernel, boost)
+            };
+            let _ = ke::apc::queue_normal_apc_to_thread(
+                irp_thread.cast(),
+                core::ptr::with_exposed_provenance_mut(apc_routine),
+                core::ptr::with_exposed_provenance_mut(apc_context),
+                user_iosb_ptr.cast(),
+                core::ptr::null_mut(),
+                apc_mode,
+                apc_boost,
+            );
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
             ke::wait::set_event_raw(file_event, boost);

@@ -321,6 +321,10 @@ fn enqueue_event(event: NotifyEvent) {
         }
     };
     if start_worker {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter immediately below"
+        )]
         // SAFETY: plain C struct initialised immediately below.
         let item = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(unsafe {
             core::mem::zeroed::<nk_ntabi::ex::WORK_QUEUE_ITEM>()
@@ -642,6 +646,10 @@ unsafe fn report(
     unsafe {
         object::reference(device.cast());
         let record = block.cast::<Report>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "embedded WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter below"
+        )]
         record.write(Report {
             item: core::mem::zeroed(),
             device: device as usize,

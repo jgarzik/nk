@@ -91,6 +91,10 @@ pub fn init(mut bitmap: FrameBitmap<'static>, nframes: u64) -> Result<(), &'stat
         // the direct map, and nothing else will ever be given it.
         unsafe { base.add(pfn as usize).write(entry) };
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "NK-owned PFN database array allocated for the kernel's lifetime"
+    )]
     // SAFETY: every entry was written above; the storage is this
     // database's for good.
     let entries = unsafe { core::slice::from_raw_parts_mut(base, nframes as usize) };

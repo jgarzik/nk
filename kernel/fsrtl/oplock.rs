@@ -106,7 +106,7 @@ enum Waiter {
     Async {
         irp: *mut IRP,
         context: *mut c_void,
-        completion: WaitCompleteFn,
+        completion: seh::DriverFn<WaitCompleteFn>,
     },
     Notify {
         irp: *mut IRP,
@@ -339,13 +339,15 @@ unsafe fn wake_waiters(waiters: Vec<Waiter>) {
                     context,
                     completion,
                 } => {
-                    // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
-                    unsafe {
-                        seh::call(
-                            completion as *const () as usize,
-                            [context.addr(), irp_ptr.addr(), 0, 0],
-                            &Guard::Nothing,
-                        );
+                    if let Some(addr) = completion.addr() {
+                        // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
+                        unsafe {
+                            seh::call(
+                                addr,
+                                [context.addr(), irp_ptr.addr(), 0, 0],
+                                &Guard::Nothing,
+                            );
+                        }
                     }
                 }
                 Waiter::Notify { irp: irp_ptr } => {
@@ -436,7 +438,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
 
     let mut waiters_to_wake = Vec::new();
     let mut dropped_procs = Vec::new();
-    let mut cancelled_async: Option<(*mut c_void, WaitCompleteFn)> = None;
+    let mut cancelled_async: Option<(*mut c_void, seh::DriverFn<WaitCompleteFn>)> = None;
     let irp_id = irp_ptr as usize as u64;
 
     {
@@ -484,11 +486,13 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                 if let Some((context, completion)) = cancelled_async {
                     // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
                     // up its `IRP_CONTEXT` allocated in `PostIrpRoutine`.
-                    seh::call(
-                        completion as *const () as usize,
-                        [context.addr(), irp_ptr.addr(), 0, 0],
-                        &Guard::Nothing,
-                    );
+                    if let Some(addr) = completion.addr() {
+                        seh::call(
+                            addr,
+                            [context.addr(), irp_ptr.addr(), 0, 0],
+                            &Guard::Nothing,
+                        );
+                    }
                 } else {
                     irp::IofCompleteRequest(irp_ptr, 1);
                 }
@@ -1230,8 +1234,8 @@ unsafe fn check_or_break_impl(
                         }
                     }
                     // SAFETY: caller supplied a valid `POPLOCK_WAIT_COMPLETE_ROUTINE`.
-                    let comp_fn: WaitCompleteFn =
-                        unsafe { core::mem::transmute(completion_routine) };
+                    let comp_fn: seh::DriverFn<WaitCompleteFn> =
+                        unsafe { seh::driver_fn_from_addr(completion_routine.addr()) };
                     let immediate_complete = {
                         let g = OPLOCK_LOCK.lock();
                         // SAFETY: holding `OPLOCK_LOCK`.
@@ -1260,11 +1264,13 @@ unsafe fn check_or_break_impl(
                                     }
                                     (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
                                     (*irp_ptr).IoStatus.Information = 0;
-                                    seh::call(
-                                        comp_fn as *const () as usize,
-                                        [context.addr(), irp_ptr.addr(), 0, 0],
-                                        &Guard::Nothing,
-                                    );
+                                    if let Some(addr) = comp_fn.addr() {
+                                        seh::call(
+                                            addr,
+                                            [context.addr(), irp_ptr.addr(), 0, 0],
+                                            &Guard::Nothing,
+                                        );
+                                    }
                                 }
                                 return STATUS_PENDING;
                             }
@@ -1280,11 +1286,13 @@ unsafe fn check_or_break_impl(
                             if !loc.is_null() {
                                 (*loc).Control |= SL_PENDING_RETURNED;
                             }
-                            seh::call(
-                                comp_fn as *const () as usize,
-                                [context.addr(), irp_ptr.addr(), 0, 0],
-                                &Guard::Nothing,
-                            );
+                            if let Some(addr) = comp_fn.addr() {
+                                seh::call(
+                                    addr,
+                                    [context.addr(), irp_ptr.addr(), 0, 0],
+                                    &Guard::Nothing,
+                                );
+                            }
                         }
                     }
                     STATUS_PENDING

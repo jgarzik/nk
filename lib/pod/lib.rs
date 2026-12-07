@@ -73,6 +73,16 @@ pub unsafe trait IntoBytes: Copy + 'static {
 pub trait Pod: FromBytes + IntoBytes {}
 impl<T: FromBytes + IntoBytes> Pod for T {}
 
+/// Construct an all-zero value of any [`FromBytes`] type safely.
+///
+/// Sound because [`FromBytes`] guarantees every bit pattern (including
+/// all-zero bytes) is a valid value of `T`.
+#[inline(always)]
+pub const fn zeroed<T: FromBytes>() -> T {
+    // SAFETY: `T: FromBytes` guarantees all-zero bytes form a valid `T`.
+    unsafe { core::mem::zeroed() }
+}
+
 /// View a contiguous Rust slice of [`IntoBytes`] values as an immutable byte
 /// slice. Safe because `T: IntoBytes` guarantees zero uninitialized padding
 /// bytes across every element of `slice`.
@@ -1316,5 +1326,8 @@ mod tests {
         as_bytes_slice_mut(&mut pair)[0] = 0xAA;
         assert_eq!(pair[0], 0x01AA);
         assert!(as_bytes_slice_mut::<u32>(&mut []).is_empty());
+
+        let z: nk_ntabi::se::LUID = zeroed();
+        assert_eq!((z.LowPart, z.HighPart), (0, 0));
     }
 }

@@ -410,6 +410,22 @@ fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
 
 pub use nk_ntabi::{DriverFn, DriverSig};
 
+/// Construct a [`DriverFn<F>`] from a raw code address (for example, a loaded
+/// PE driver entry point or a Ring 3 user APC routine address).
+///
+/// # Safety
+/// `addr` must be `0` or a valid code address compatible with signature `F`
+/// (or a Ring 3 address dispatched solely to user mode).
+#[inline(always)]
+pub unsafe fn driver_fn_from_addr<F: DriverSig>(addr: usize) -> DriverFn<F> {
+    const {
+        assert!(size_of::<DriverFn<F>>() == size_of::<usize>());
+    }
+    // SAFETY: `DriverFn<F>` is `#[repr(transparent)]` over `Option<F>`, which
+    // has the same size and null-niche representation as `usize`.
+    unsafe { core::mem::transmute_copy(&addr) }
+}
+
 mod sealed {
     pub trait Sealed {}
 }

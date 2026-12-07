@@ -181,6 +181,10 @@ pub fn self_test() -> Result<u32, &'static str> {
         true
     };
     CALLS.store(0, Ordering::Release);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "selftest initializes stack C ABI KTIMER2"
+    )]
     // SAFETY: a `KTIMER2` is plain bytes.
     let mut storage = unsafe { core::mem::zeroed::<KTIMER2>() };
     let timer = &raw mut storage;

@@ -103,8 +103,7 @@ impl UserProcessState {
             peb_va: 0,
             image_base: 0,
             entry_va: 0,
-            // SAFETY: POD `#[repr(C)]` struct.
-            image_info: unsafe { core::mem::zeroed() },
+            image_info: nk_pod::zeroed(),
             image_path: Vec::new(),
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
@@ -250,17 +249,17 @@ unsafe fn create_peb_in_attached(
         let dll_us = write_user_unicode(&mut cursor, &dll_path_w)?;
         let title_us = write_user_unicode(&mut cursor, &win_title_w)?;
         let desk_us = if desktop_w.is_empty() {
-            core::mem::zeroed()
+            nk_pod::zeroed()
         } else {
             write_user_unicode(&mut cursor, &desktop_w)?
         };
         let shell_us = if shell_w.is_empty() {
-            core::mem::zeroed()
+            nk_pod::zeroed()
         } else {
             write_user_unicode(&mut cursor, &shell_w)?
         };
         let rt_us = if runtime_w.is_empty() {
-            core::mem::zeroed()
+            nk_pod::zeroed()
         } else {
             write_user_unicode(&mut cursor, &runtime_w)?
         };
@@ -279,6 +278,10 @@ unsafe fn create_peb_in_attached(
     };
     let params_len = (cursor - params_va) as u32;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "zero-initializes C ABI RTL_USER_PROCESS_PARAMETERS including padding before copy to user space"
+    )]
     // SAFETY: `RTL_USER_PROCESS_PARAMETERS` is all-zero valid; assign
     // `UNICODE_STRING` fields member-by-member so its 4-byte C alignment gap
     // stays zeroed.
@@ -318,6 +321,10 @@ unsafe fn create_peb_in_attached(
     unsafe { mm::user::copy_to_user_raw(params_dst, (&raw const params).cast::<u8>()) }
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "zero-initializes C ABI PEB including padding before copy to user space"
+    )]
     // SAFETY: `PEB` is all-zero valid.
     let mut peb: PEB = unsafe { core::mem::zeroed() };
     peb.BitField = peb_bit_field;
@@ -713,8 +720,9 @@ pub fn create_thread(
         let [pid, tid] = th.cid();
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
-        let setup: Result<(u64, u64, u64), NTSTATUS> =
-            super::process::with_attached_process(process, |_| {
+        let setup: Result<(u64, u64, u64), NTSTATUS> = super::process::with_attached_process(
+            process,
+            |_| {
                 let mut stack_alloc_va: Option<u64> = None;
                 let mut teb_alloc_va: Option<u64> = None;
                 let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
@@ -749,6 +757,10 @@ pub fn create_thread(
                     // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
                     let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
                     teb_alloc_va = Some(teb_va);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "zero-initializes C ABI TEB including padding before copy to user space"
+                    )]
                     // SAFETY: `TEB` is an all-zero-valid C ABI struct.
                     let mut teb: TEB = unsafe { core::mem::zeroed() };
                     teb.NtTib.ExceptionList = core::ptr::null_mut();
@@ -807,8 +819,7 @@ pub fn create_thread(
                     //    to resume via `NtContinue(ctx_va, TRUE)` -> `RtlUserThreadStart(start, param)`.
                     let ctx_va = (stack_top - 0x40 - size_of::<CONTEXT>() as u64) & !0xFu64;
                     let target_rsp = stack_top - 0x28; // 16n + 8 at function entry
-                    // SAFETY: `CONTEXT` is an all-zero-valid C ABI struct.
-                    let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+                    let mut ctx: CONTEXT = nk_pod::zeroed();
                     ctx.ContextFlags = CONTEXT_FULL | CONTEXT_CONTROL | CONTEXT_SEGMENTS;
                     ctx.MxCsr = 0x1F80;
                     ctx.SegCs = 0x33;
@@ -854,7 +865,8 @@ pub fn create_thread(
                     }
                 }
                 r
-            });
+            },
+        );
 
         let (teb_va, ctx_va, init_rsp) = match setup {
             Ok(v) => v,

@@ -4,4 +4,7 @@ disallowed-methods = [
     { path = "alloc::vec::Vec::with_capacity", reason = "use crate::rt::try_vec_with_capacity or Vec::try_reserve_exact in kernel code" },
     { path = "alloc::collections::VecDeque::with_capacity", reason = "use VecDeque::try_reserve_exact in kernel code" },
     { path = "alloc::string::String::with_capacity", reason = "use String::try_reserve_exact in kernel code" },
+    { path = "core::slice::from_raw_parts", reason = "never form Rust slices over foreign memory (doc/UNSAFE.md Rule 5); use ForeignSlice, owned capture, or annotate NK-owned memory with #[expect(clippy::disallowed_methods, reason = ...)]" },
+    { path = "core::slice::from_raw_parts_mut", reason = "never form Rust slices over foreign memory (doc/UNSAFE.md Rule 5); use ForeignSliceMut, owned capture, or annotate NK-owned memory with #[expect(clippy::disallowed_methods, reason = ...)]" },
+    { path = "core::mem::zeroed", reason = "use nk_pod::zeroed for FromBytes POD structs, Opaque::zeroed for ForeignAbi, or annotate justified ABI zeroing with #[expect(clippy::disallowed_methods, reason = ...)]" },
 ]

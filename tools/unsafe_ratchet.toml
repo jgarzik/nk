@@ -5,15 +5,9 @@ s1_allowlist = [
 ]
 
 transmute_allowlist = [
-    "kernel/fsrtl/oplock.rs::check_or_break_impl",
-    "kernel/io/driver.rs::load",
-    "kernel/io/driver.rs::load_or_reinit_extended_service",
-    "kernel/ke/apc.rs::queue_kernel_apc_to_thread",
-    "kernel/ke/apc.rs::queue_user_apc_to_thread",
     "kernel/ke/interrupt.rs::dispatch",
     "kernel/ke/ipi.rs::interrupt",
     "kernel/svc/shadow.rs::call_win32_service",
-    "kernel/tm/mod.rs::rm_notify_trampoline",
 ]
 
 io_raw_deref_allowlist = [
@@ -21,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 992
-unsafe_stmts = 12428
+unsafe_stmts = 12417
 safe_fn_raw_ptr = 215
 unsafe_impl_send_sync = 62
 missing_invariants = 0
@@ -29,7 +23,7 @@ per_the_contract_safe = 0
 per_the_contract_interior = 614
 mode_lowering = 0
 dot_body = 17
-provenance = 201
+provenance = 199
 ignored_user_params = 0
 atomics = 150
 seq_cst = 71
@@ -57,7 +51,7 @@ seq_cst = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
-unsafe_stmts = 457
+unsafe_stmts = 453
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -177,7 +171,7 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 194
-unsafe_stmts = 2667
+unsafe_stmts = 2666
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 6
 missing_invariants = 0
@@ -185,7 +179,7 @@ per_the_contract_safe = 0
 per_the_contract_interior = 136
 mode_lowering = 0
 dot_body = 0
-provenance = 33
+provenance = 31
 ignored_user_params = 0
 atomics = 9
 seq_cst = 20
@@ -237,7 +231,7 @@ seq_cst = 0
 
 [subsystems.mm]
 interior_unsafe_fn = 42
-unsafe_stmts = 451
+unsafe_stmts = 450
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -282,7 +276,7 @@ seq_cst = 0
 
 [subsystems.po]
 interior_unsafe_fn = 13
-unsafe_stmts = 224
+unsafe_stmts = 223
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -297,7 +291,7 @@ seq_cst = 0
 
 [subsystems.ps]
 interior_unsafe_fn = 25
-unsafe_stmts = 483
+unsafe_stmts = 482
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -372,7 +366,7 @@ seq_cst = 0
 
 [subsystems.tm]
 interior_unsafe_fn = 13
-unsafe_stmts = 169
+unsafe_stmts = 166
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0

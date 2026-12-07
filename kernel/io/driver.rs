@@ -348,7 +348,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
     unsafe {
         attach_image(object, image);
-        let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
+        let entry: DriverFn<DRIVER_INITIALIZE> = seh::driver_fn_from_addr(entry_addr as usize);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
         (*object).Type = IO_TYPE_DRIVER;
@@ -356,7 +356,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         (*object).DriverExtension = extension;
         (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image_base as usize);
         (*object).DriverSize = image_size as u32;
-        (*object).DriverInit = DriverFn::some(entry);
+        (*object).DriverInit = entry;
         (*object).MajorFunction =
             [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
@@ -520,8 +520,8 @@ pub(super) fn load(
         (*object).DriverSize = image_size as u32;
         (*object).DriverExtension = extension;
         (*object).DriverName = driver_us;
-        let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
-        (*object).DriverInit = DriverFn::some(entry);
+        let entry: DriverFn<DRIVER_INITIALIZE> = seh::driver_fn_from_addr(entry_addr);
+        (*object).DriverInit = entry;
         // Every request type starts out rejected, as on Windows.
         (*object).MajorFunction =
             [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];

@@ -1681,52 +1681,6 @@ unsafe fn dispatch_actions_inner(
     STATUS_SUCCESS
 }
 
-/// Unwinding signature of `PTM_RM_NOTIFICATION` used inside [`rm_notify_trampoline`].
-type TmRmNotificationUnwind = unsafe extern "C" fn(
-    enlistment_object: *mut Enlistment,
-    rm_context: *mut c_void,
-    transaction_context: *mut c_void,
-    transaction_notification: u32,
-    tm_virtual_clock: *mut i64,
-    argument_length: u32,
-    argument: *mut c_void,
-) -> NTSTATUS;
-
-struct RmNotifyArgs {
-    callback: usize,
-    enlistment: *mut Enlistment,
-    rm_context: *mut c_void,
-    transaction_context: *mut c_void,
-    notification: u32,
-    virtual_clock: *mut i64,
-    argument_length: u32,
-    argument: *mut c_void,
-}
-
-/// Trampoline invoked under [`ke::seh::call`] to forward all seven
-/// `PTM_RM_NOTIFICATION` arguments (more than `seh::call`'s four register args).
-///
-/// # Safety
-/// `args` points to a live `RmNotifyArgs` whose `callback` is a valid RM
-/// notification routine callable with the packaged arguments.
-unsafe extern "C" fn rm_notify_trampoline(args: *mut RmNotifyArgs) -> usize {
-    // SAFETY: per caller contract; `args` lives on the caller's stack frame
-    // across `ke::seh::call` and contains no `Drop` fields.
-    unsafe {
-        let a = &*args;
-        let cb = core::mem::transmute::<usize, TmRmNotificationUnwind>(a.callback);
-        cb(
-            a.enlistment,
-            a.rm_context,
-            a.transaction_context,
-            a.notification,
-            a.virtual_clock,
-            a.argument_length,
-            a.argument,
-        ) as usize
-    }
-}
-
 /// Invoke a registered RM notification callback through [`ke::seh::call`] so
 /// driver SEH exceptions unwind cleanly without skipping NK cleanup.
 ///
@@ -1745,22 +1699,20 @@ unsafe fn invoke_rm_callback(
     argument_length: u32,
     argument: *mut c_void,
 ) -> NTSTATUS {
-    let mut args = RmNotifyArgs {
-        callback,
-        enlistment,
-        rm_context,
-        transaction_context,
-        notification,
-        virtual_clock,
-        argument_length,
-        argument,
-    };
-    // SAFETY: `rm_notify_trampoline` forwards all 7 args to `callback` under
+    // SAFETY: `ke::seh::call` forwards all 7 args to `callback` under
     // `Guard::Nothing`; callers wrap any live `Drop` locals in `drop_on_unwind`.
     unsafe {
         ke::seh::call(
-            rm_notify_trampoline as *const () as usize,
-            [(&raw mut args).addr(), 0, 0, 0],
+            callback,
+            &[
+                enlistment.addr(),
+                rm_context.addr(),
+                transaction_context.addr(),
+                notification as usize,
+                virtual_clock.addr(),
+                argument_length as usize,
+                argument.addr(),
+            ],
             &ke::seh::Guard::Nothing,
         ) as NTSTATUS
     }

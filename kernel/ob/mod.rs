@@ -1038,6 +1038,10 @@ pub unsafe fn open_by_name_with_state(
         // Supply a live `ACCESS_STATE` to `ParseProcedure`: Windows parsers
         // (such as `win32kfull!ParseDesktop`) read and update
         // `AccessState->RemainingDesiredAccess`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stack ACCESS_STATE and AUX_ACCESS_DATA initialized by SeCreateAccessState"
+        )]
         // SAFETY: zeroed local storage initialized by `SeCreateAccessState` when used.
         let (mut local_state, mut local_aux): (
             nk_ntabi::se::ACCESS_STATE,

@@ -98,6 +98,10 @@ pub fn stop_test() -> ! {
         base.add(CHECK + WHEA_XPF_MCA_SECTION_STATUS)
             .cast::<u64>()
             .write_unaligned(0xDEAD_BEEF_1234_5678);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes C ABI WHEA_ERROR_SOURCE_DESCRIPTOR"
+        )]
         let mut source = core::mem::zeroed::<WHEA_ERROR_SOURCE_DESCRIPTOR>();
         source.Type = nk_ntabi::whea::WHEA_ERR_SRC_TYPE_PCIE;
         HalBugCheckSystem(&raw const source, base.cast())

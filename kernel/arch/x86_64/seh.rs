@@ -559,8 +559,7 @@ pub fn repair(c: &mut Context, value: u64, drop: u64) {
 
 /// A context with every field zero.
 pub fn empty_context() -> Context {
-    // SAFETY: the structure is integers throughout.
-    unsafe { core::mem::zeroed() }
+    nk_pod::zeroed()
 }
 
 /// The context of the frame `regs` describes: its registers, and the

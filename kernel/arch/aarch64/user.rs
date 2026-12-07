@@ -299,8 +299,7 @@ pub unsafe fn enter_user_mode(pc: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
 
 /// Build an ARM64 `CONTEXT` from an EL0 trap `Frame`.
 fn context_from_frame(frame: &Frame) -> CONTEXT {
-    // SAFETY: `CONTEXT` is all-zero valid.
-    let mut c: CONTEXT = unsafe { core::mem::zeroed() };
+    let mut c: CONTEXT = nk_pod::zeroed();
     c.ContextFlags = CONTEXT_FULL;
     c.Cpsr = (frame.spsr & SPSR_NZCV) as u32;
     c.X.copy_from_slice(&frame.x[..29]);

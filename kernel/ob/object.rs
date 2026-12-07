@@ -448,6 +448,10 @@ impl ObjectType {
         // SAFETY: `new` made the counted string from a static slice.
         unsafe {
             let name = (&raw const (*self.raw_ptr()).Name).read();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ObjectType.Name was constructed from an immutable static u16 slice"
+            )]
             core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2)
         }
     }
@@ -1703,6 +1707,10 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
         ptrs.push(disp);
         held.push(obj);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
+    )]
     // SAFETY: `KWAIT_BLOCK` is all-zero valid.
     let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
     // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
@@ -3161,6 +3169,10 @@ impl<T: ForeignAbi> Opaque<T> {
     /// Construct a zeroed `Opaque<T>` placeholder for in-place initialization
     /// inside [`InitSlot::write_pinned`].
     pub const fn zeroed() -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "central ForeignAbi zeroed constructor for Opaque<T>"
+        )]
         // SAFETY: `ForeignAbi` guarantees all-zero bit patterns are valid for `T`.
         Self::new(unsafe { core::mem::zeroed() })
     }

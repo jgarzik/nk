@@ -377,6 +377,10 @@ pub unsafe extern "C" fn parse_device(
             pipe: NAMED_PIPE_CREATE_PARAMETERS,
             mailslot: MAILSLOT_CREATE_PARAMETERS,
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "zero-initializes pool-allocated C ABI CreateContext fields before SeCreateAccessState"
+        )]
         // SAFETY: all-zero ABI placeholders initialized below before use.
         let zero_ctx = unsafe {
             CreateContext {

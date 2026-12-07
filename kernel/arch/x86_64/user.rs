@@ -515,8 +515,7 @@ use nk_ntabi::user::{KCONTINUE_APC, KCONTINUE_ARGUMENT, KCONTINUE_FLAG_TEST_ALER
 
 /// Build a Windows x64 `CONTEXT` from the active syscall trap + exception frames.
 fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
-    // SAFETY: `CONTEXT` is all-zero valid.
-    let mut c: CONTEXT = unsafe { core::mem::zeroed() };
+    let mut c: CONTEXT = nk_pod::zeroed();
     c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
     c.MxCsr = tf.MxCsr;
     c.FltSave.MxCsr = tf.MxCsr;

@@ -615,6 +615,10 @@ mod embedded_tests {
         // SAFETY: stored descriptors this test holds references to, read
         // while it does.
         unsafe {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+            )]
             let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
             if one == first.as_ptr().cast_mut()
                 || bytes(one, first.len()) != &first[..]
@@ -690,6 +694,10 @@ mod embedded_tests {
                 // SAFETY: a stored descriptor this thread holds two
                 // references to, read while it does.
                 unsafe {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+                    )]
                     if core::slice::from_raw_parts(stored, bytes.len()) != &bytes[..] {
                         LOG_WRONG.fetch_add(1, Ordering::Relaxed);
                     }
@@ -742,6 +750,10 @@ mod embedded_tests {
                         .read()
                         .cast::<u8>()
                 };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+                )]
                 let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
                 if !field().is_null() || !reference(body).is_null() {
                     return Err("a new object already has a security descriptor");

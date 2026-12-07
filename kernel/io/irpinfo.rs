@@ -480,6 +480,10 @@ pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
     }
     // SAFETY: per caller contract.
     unsafe {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "zero-initializes SECURITY_SUBJECT_CONTEXT placeholder filled by SeCaptureSubjectContext"
+        )]
         let mut captured = core::mem::zeroed::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>();
         let ctx = if subject_context.is_null() {
             crate::se::token::SeCaptureSubjectContext(&raw mut captured);
@@ -650,6 +654,10 @@ mod embedded_tests {
                 // IoValidateDeviceIoControlAccess: checks major function, mode and
                 // per-request SL_READ_ACCESS_GRANTED / SL_WRITE_ACCESS_GRANTED flags
                 // (not FileObject->ReadAccess/WriteAccess, which belong to share access).
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "selftest initializes stack C ABI FILE_OBJECT"
+                )]
                 let mut fake_file = core::mem::zeroed::<FILE_OBJECT>();
                 let fake_file_ptr = &raw mut fake_file;
                 let loc = req_view

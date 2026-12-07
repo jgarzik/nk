@@ -898,6 +898,10 @@ pub fn queries_test() -> Result<u32, &'static str> {
     // SAFETY: a zeroed MDL is a valid one to fill in; it describes the
     // local buffer.
     unsafe {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI MDL"
+        )]
         let mut mdl = core::mem::zeroed::<nk_ntabi::io::MDL>();
         let page = (&raw mut buffer)
             .cast::<u8>()
