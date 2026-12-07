@@ -289,41 +289,48 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
     unsafe { map::free_va(first, pages) };
 }
 
-/// Bounded capability for volatile MMIO register accesses over a mapped device
-/// register block `[base, base + len)`.
+/// Bounded, lifetime-scoped capability for volatile MMIO register accesses
+/// over a mapped device register block `[base, base + len)`.
 ///
-/// Storing `base` as `usize` keeps `Mmio` automatically `Send + Sync` without
-/// `unsafe impl`: registers are shared hardware reached solely through raw
-/// volatile loads and stores, never through Rust `&`/`&mut` references.
+/// Storing `base` as `usize` keeps `Mmio<'a>` automatically `Send + Sync`
+/// without `unsafe impl`: registers are shared hardware reached solely through
+/// raw volatile loads and stores, never through Rust `&`/`&mut` references.
+/// The lifetime `'a` binds copies borrowed from an [`IoMapping`] to that
+/// mapping's lifetime so use-after-unmap cannot compile; permanent direct-map
+/// and boot-mapped device windows use `Mmio<'static>`.
 ///
 /// # Invariants
 /// - `base != 0`, `len > 0`, and `base.checked_add(len).is_some()`.
-/// - `[base, base + len)` is mapped as device/MMIO memory for the lifetime of
-///   every copy of this capability, and aligned volatile accesses within
-///   `[0, len)` do not violate Rust memory safety.
+/// - `[base, base + len)` remains mapped as device/MMIO memory for the entire
+///   lifetime `'a`, and aligned volatile accesses within `[0, len)` do not
+///   violate Rust memory safety.
 #[derive(Clone, Copy)]
-pub struct Mmio {
+pub struct Mmio<'a> {
     base: usize,
     len: usize,
+    _lifetime: core::marker::PhantomData<&'a ()>,
 }
 
-impl Mmio {
-    /// Mint an [`Mmio`] capability over `[base, base + len)`.
+impl<'a> Mmio<'a> {
+    /// Mint an [`Mmio`] capability over `[base, base + len)` valid for `'a`.
     ///
     /// Returns `None` if `base` is null, `len == 0`, or `base + len` overflows.
     ///
     /// # Safety
-    /// `[base, base + len)` must be mapped as device/MMIO memory for the entire
-    /// lifetime of the returned capability (and any copies of it), and volatile
-    /// accesses within `[0, len)` must not alias Rust memory or cause memory
-    /// corruption.
+    /// `[base, base + len)` must remain mapped as device/MMIO memory for the
+    /// entire lifetime `'a`, and volatile accesses within `[0, len)` must not
+    /// alias Rust memory or cause memory corruption.
     pub unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len == 0 {
             return None;
         }
         let addr = base.addr();
         addr.checked_add(len)?;
-        Some(Self { base: addr, len })
+        Some(Self {
+            base: addr,
+            len,
+            _lifetime: core::marker::PhantomData,
+        })
     }
 
     /// Virtual base address of this register block.
@@ -347,6 +354,7 @@ impl Mmio {
         Some(Self {
             base: self.base + offset,
             len,
+            _lifetime: core::marker::PhantomData,
         })
     }
 
@@ -428,11 +436,12 @@ impl Mmio {
 /// automatically on [`Drop`].
 ///
 /// # Invariants
-/// - `mmio` covers the live `[base, base + len)` dynamic mapping returned by
+/// - `[base, base + len)` covers the live dynamic mapping returned by
 ///   `map_physical`, exclusively owned by this `IoMapping` until `Drop`.
 #[must_use = "dropping IoMapping immediately unmaps the device range"]
 pub struct IoMapping {
-    mmio: Mmio,
+    base: usize,
+    len: usize,
 }
 
 impl IoMapping {
@@ -451,29 +460,34 @@ impl IoMapping {
             return None;
         }
         let va = map_physical(pa, bytes, protection)?;
-        // SAFETY: `va` is freshly mapped device memory for `bytes` bytes and
-        // stays mapped until `Drop`.
-        let Some(mmio) = (unsafe { Mmio::new(va, bytes) }) else {
+        if va.is_null() || bytes == 0 || va.addr().checked_add(bytes).is_none() {
             // SAFETY: `va` was just returned by `map_physical` for `bytes`.
             unsafe { unmap_physical(va, bytes) };
             return None;
-        };
-        Some(Self { mmio })
+        }
+        Some(Self {
+            base: va.addr(),
+            len: bytes,
+        })
     }
 
-    /// Borrow an [`Mmio`] capability for this mapping. Callers must not let a
-    /// copy outlive `self`.
+    /// Borrow an [`Mmio`] capability bound to `&self`'s lifetime so no copy
+    /// can outlive this mapping.
     #[inline]
-    pub const fn mmio(&self) -> Mmio {
-        self.mmio
+    pub const fn mmio(&self) -> Mmio<'_> {
+        Mmio {
+            base: self.base,
+            len: self.len,
+            _lifetime: core::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for IoMapping {
     fn drop(&mut self) {
-        // SAFETY: `self.mmio` came from `map_physical` for `self.mmio.len` and
-        // is exclusively owned by this `IoMapping`.
-        unsafe { unmap_physical(self.mmio.base as *mut u8, self.mmio.len) };
+        // SAFETY: `[self.base, self.base + self.len)` came from `map_physical`
+        // and is exclusively owned by this `IoMapping`.
+        unsafe { unmap_physical(self.base as *mut u8, self.len) };
     }
 }
 

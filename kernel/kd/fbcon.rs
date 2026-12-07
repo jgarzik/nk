@@ -61,12 +61,12 @@ const PANIC_BUSY_OR_FAULTED: u8 = 1;
 const PANIC_RECLAIMED: u8 = 2;
 
 /// Write-only volatile MMIO pixel destination over the WC-mapped framebuffer.
-struct VramSink {
-    mmio: Mmio,
+struct VramSink<'a> {
+    mmio: Mmio<'a>,
     total_pixels: usize,
 }
 
-impl PixelSink for VramSink {
+impl PixelSink for VramSink<'_> {
     #[inline]
     fn write_pixel(&mut self, pixel_offset: usize, pixel: u32) {
         if pixel_offset < self.total_pixels {
@@ -161,7 +161,7 @@ impl FbSink {
         (self.mapping.mmio().base_addr(), self.total_pixels)
     }
 
-    fn vram(&self) -> VramSink {
+    fn vram(&self) -> VramSink<'_> {
         VramSink {
             mmio: self.mapping.mmio(),
             total_pixels: self.total_pixels,
@@ -178,7 +178,10 @@ impl ConsoleSink for FbSink {
             self.skipped_owned = self.skipped_owned.saturating_add(1);
             return;
         }
-        let mut vram = self.vram();
+        let mut vram = VramSink {
+            mmio: self.mapping.mmio(),
+            total_pixels: self.total_pixels,
+        };
         self.con.write_str(&mut vram, &mut self.cells, s);
         self.normal_writes = self.normal_writes.saturating_add(1);
     }

@@ -96,7 +96,7 @@ pub const NAME: &str = "aarch64";
 ///   permanent direct map.
 #[derive(Clone, Copy)]
 pub struct Uart {
-    mmio: crate::mm::io::Mmio,
+    mmio: crate::mm::io::Mmio<'static>,
 }
 
 impl Uart {

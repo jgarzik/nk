@@ -64,7 +64,7 @@ const MSR_X2APIC_SELF_IPI: u32 = 0x83F;
 #[derive(Clone, Copy)]
 enum Mode {
     X2Apic,
-    XApic(Mmio),
+    XApic(Mmio<'static>),
 }
 
 static MODE: BootOnce<Mode> = BootOnce::new();

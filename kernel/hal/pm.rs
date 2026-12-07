@@ -142,8 +142,8 @@ pub(super) fn write_s5_control(
     sleep_bits: u16,
 ) {
     // In `nk_acpi::pm_registers`, PM1a_CNT is block 1 and PM1b_CNT is block 4.
-    let block_idx = [1, 4][index];
-    if let Some(block) = BLOCKS.get(block_idx).and_then(|s| s.try_get())
+    if let Some(&block_idx) = [1, 4].get(index)
+        && let Some(block) = BLOCKS.get(block_idx).and_then(|s| s.try_get())
         && block.length >= 2
     {
         match &block.target {

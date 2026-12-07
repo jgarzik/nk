@@ -31,7 +31,7 @@ use nk_hal::pci::{self, Piece};
 /// address latched by firmware AML.
 struct ConfigState {
     ports: Option<arch::PciPorts>,
-    ecam: [Option<Mmio>; MAX_ECAM],
+    ecam: [Option<Mmio<'static>>; MAX_ECAM],
     aml_address: Option<u32>,
 }
 
@@ -45,7 +45,7 @@ impl ConfigState {
         }
     }
 
-    fn memory(&self, function: Function) -> Option<Mmio> {
+    fn memory(&self, function: Function) -> Option<Mmio<'static>> {
         platform::get().ecam().find_map(|(index, entry)| {
             if !entry.covers(function.segment, function.bus) {
                 return None;
@@ -165,7 +165,7 @@ impl ConfigState {
     }
 }
 
-fn read_mmio(mmio: Mmio, piece: Piece) -> u32 {
+fn read_mmio(mmio: Mmio<'_>, piece: Piece) -> u32 {
     let off = piece.offset as usize;
     match piece.width {
         1 => u32::from(mmio.read8(off)),
@@ -174,7 +174,7 @@ fn read_mmio(mmio: Mmio, piece: Piece) -> u32 {
     }
 }
 
-fn write_mmio(mmio: Mmio, piece: Piece, value: u32) {
+fn write_mmio(mmio: Mmio<'_>, piece: Piece, value: u32) {
     let off = piece.offset as usize;
     match piece.width {
         1 => mmio.write8(off, value as u8),

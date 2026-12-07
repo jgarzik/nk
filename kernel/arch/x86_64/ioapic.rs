@@ -32,7 +32,7 @@ const REG_REDIRECTION: u32 = 0x10;
 
 #[derive(Clone, Copy)]
 struct IoApicEntry {
-    mmio: Mmio,
+    mmio: Mmio<'static>,
     gsi_base: u32,
     inputs: u32,
 }

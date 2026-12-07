@@ -36,7 +36,7 @@ fn is_line(intid: u32) -> bool {
 /// Lock-owned GICv3 distributor capability for SPI line routing, stored inside
 /// `hal::interrupt::STATE`.
 pub struct LineController {
-    distributor: Option<(Mmio, u32)>,
+    distributor: Option<(Mmio<'static>, u32)>,
 }
 
 impl LineController {

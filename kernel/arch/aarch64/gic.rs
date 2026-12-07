@@ -47,7 +47,7 @@ const GICD_CTLR_RWP: u32 = 1 << 31;
 
 /// Wait for GIC distributor register writes (`GICD_ICENABLER`, `GICD_CTLR`) to
 /// propagate globally per GICv3 Architecture Specification §12.9.4.
-pub(super) fn wait_distributor_rwp(distributor: Mmio) {
+pub(super) fn wait_distributor_rwp(distributor: Mmio<'_>) {
     let mut tries = 0u32;
     while distributor.read32(GICD_CTLR) & GICD_CTLR_RWP != 0 {
         tries += 1;
@@ -73,7 +73,7 @@ const SGI_IPRIORITYR: usize = GICR_FRAME + 0x400;
 /// missed on that AP.
 struct PrivateState {
     enabled: u32,
-    redistributors: [Option<Mmio>; MAX_CPUS],
+    redistributors: [Option<Mmio<'static>>; MAX_CPUS],
 }
 
 static PRIVATE_STATE: crate::ke::SpinLock<PrivateState> = crate::ke::SpinLock::new(
@@ -92,14 +92,14 @@ const INTERRUPTS: usize = 1020;
 /// The distributor, in the direct map, and how many interrupts it has.
 #[derive(Clone, Copy)]
 struct Distributor {
-    mmio: Mmio,
+    mmio: Mmio<'static>,
     lines: u32,
 }
 
 static DISTRIBUTOR: BootOnce<Distributor> = BootOnce::new();
 
 /// The distributor's registers.
-pub(super) fn distributor() -> Mmio {
+pub(super) fn distributor() -> Mmio<'static> {
     DISTRIBUTOR.get().mmio
 }
 
@@ -116,7 +116,7 @@ fn affinity() -> u32 {
 
 /// Find this processor's redistributor by its affinity. Never by
 /// position: firmware need not list them in processor order.
-fn find_redistributor() -> Option<Mmio> {
+fn find_redistributor() -> Option<Mmio<'static>> {
     let me = affinity();
     for region in platform::get().controllers.redistributors() {
         let mut frame = region.address;
@@ -257,7 +257,7 @@ pub fn init_cpu(number: usize) -> Result<(), &'static str> {
 
 /// Enable private interrupt `vector` in one processor's redistributor,
 /// at the level recorded for it.
-fn enable_on(redistributor: Mmio, vector: u32) {
+fn enable_on(redistributor: Mmio<'_>, vector: u32) {
     let level = LEVELS[vector as usize].load(Ordering::Acquire);
     // One priority byte per interrupt.
     redistributor.write8(SGI_IPRIORITYR + vector as usize, priority(level));
