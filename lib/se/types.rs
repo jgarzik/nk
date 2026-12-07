@@ -7,8 +7,7 @@
 //! without re-validating or panicking on short slices.
 
 use crate::{
-    Invalid, Parts, SECURITY_DESCRIPTOR_REVISION, SID_MAX_SUB_AUTHORITIES, acl_header, acl_used,
-    parse_relative, sid, valid_sid,
+    Invalid, Parts, SID_MAX_SUB_AUTHORITIES, acl_header, acl_used, parse_relative, sid, valid_sid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -393,7 +392,7 @@ pub struct SecurityDescriptor(Vec<u8>);
 impl SecurityDescriptor {
     /// Validate and adopt a self-relative security descriptor byte buffer.
     pub fn from_vec(bytes: Vec<u8>) -> Option<Self> {
-        if bytes.first().copied() != Some(SECURITY_DESCRIPTOR_REVISION) {
+        if !crate::valid_relative_sd(&bytes, 0) {
             return None;
         }
         let parts = parse_relative(&bytes)?;
@@ -403,7 +402,7 @@ impl SecurityDescriptor {
 
     /// Validate and clone a self-relative security descriptor from `bytes`.
     pub fn from_slice(bytes: &[u8]) -> Option<Self> {
-        if bytes.first().copied() != Some(SECURITY_DESCRIPTOR_REVISION) {
+        if !crate::valid_relative_sd(bytes, 0) {
             return None;
         }
         let parts = parse_relative(bytes)?;
@@ -463,5 +462,43 @@ impl TryFrom<&[u8]> for SecurityDescriptor {
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
         Self::from_slice(value).ok_or(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RELATIVE_HEADER, SE_SELF_RELATIVE, SECURITY_DESCRIPTOR_REVISION};
+
+    #[test]
+    fn security_descriptor_rejects_header_overlapping_and_unaligned_offsets() {
+        // Craft a 20-byte self-relative SD whose Owner offset points into the
+        // 20-byte header at offset 1 (`bytes[1..9]` = `[1, 0, 0x80, ...]` which
+        // passes `valid_sid` as a 0-sub-authority SID).
+        let mut overlapping = alloc::vec![0u8; RELATIVE_HEADER];
+        overlapping[0] = SECURITY_DESCRIPTOR_REVISION; // Revision = 1
+        overlapping[1] = 1; // Sbz1 = 1 -> SID revision = 1 at offset 1
+        overlapping[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes()); // byte 2 = 0 -> SubAuthorityCount = 0
+        overlapping[4..8].copy_from_slice(&1u32.to_le_bytes()); // Owner offset = 1 (< 20)
+        assert!(
+            SecurityDescriptor::from_slice(&overlapping).is_none(),
+            "must reject owner offset overlapping 20-byte header"
+        );
+        assert!(
+            SecurityDescriptor::from_vec(overlapping).is_none(),
+            "must reject owner offset overlapping 20-byte header"
+        );
+
+        // Unaligned offset (>= 20, but not 4-byte aligned).
+        let mut unaligned = alloc::vec![0u8; RELATIVE_HEADER + 10];
+        unaligned[0] = SECURITY_DESCRIPTOR_REVISION;
+        unaligned[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+        unaligned[4..8].copy_from_slice(&21u32.to_le_bytes());
+        unaligned[21] = 1;
+        unaligned[22] = 0;
+        assert!(
+            SecurityDescriptor::from_slice(&unaligned).is_none(),
+            "must reject non-4-byte-aligned owner offset"
+        );
     }
 }

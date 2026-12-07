@@ -317,7 +317,7 @@ impl Copies {
             if i < 2 {
                 // SAFETY: `part` points to a readable SID header in `sd`.
                 let len = unsafe { sid_length(part) };
-                if len == 0 || len > nk_se::SID_MAX_SIZE {
+                if len > nk_se::SID_MAX_SIZE {
                     return Err(STATUS_INVALID_SID);
                 }
                 // SAFETY: `part` is readable for `len` bytes.
@@ -1118,8 +1118,9 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
         if parts_of(self_relative.cast()).0 & nk_se::SE_SELF_RELATIVE == 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(self_relative.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(self_relative.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let parts = copies.parts();
         let need_abs = nk_se::ABSOLUTE_SIZE as u32;
@@ -1239,8 +1240,9 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
         if control & nk_se::SE_SELF_RELATIVE == 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(sd.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let parts = copies.parts();
         let align8 = |n: usize| (n + 7) & !7;
@@ -1317,8 +1319,9 @@ pub unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
         if parts_of(absolute.cast()).0 & nk_se::SE_SELF_RELATIVE != 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(absolute.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(absolute.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let needed = copies.parts().relative_length();
         if (length.read_unaligned() as usize) < needed {

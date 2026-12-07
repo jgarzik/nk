@@ -744,7 +744,7 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 /// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
 const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
 
-/// Parse context passed through [`crate::ob::ParseContext::Key`] into
+/// Parse context passed through [`crate::ob::ParseContext::Typed`] into
 /// [`parse_key_typed`].
 pub(crate) struct KeyParseContext<'a> {
     create: bool,
@@ -883,7 +883,7 @@ fn parse_key_typed(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let mut extra_prev = 0u32;
-    let mut rem = desired_access;
+    let mut rem = object::KEY_TYPE.map_generic(desired_access);
     if !ctx.is_new {
         if let Some(sd) = existing_sd {
             // Attach persisted security descriptor before `ob::open_by_name` runs

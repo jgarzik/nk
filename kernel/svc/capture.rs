@@ -196,11 +196,10 @@ impl<'s> Requestor<'s> {
     }
 
     /// Whether this requestor holds any privilege in `luids` (always `true` for
-    /// `KernelMode` or when `luids` is empty).
+    /// `KernelMode`; `false` for `UserMode` when `luids` is empty).
     #[inline]
     pub fn has_any_privilege(&self, luids: &[u64]) -> bool {
         !self.is_user()
-            || luids.is_empty()
             || luids
                 .iter()
                 .any(|&luid| crate::se::access::has_privilege_id(luid, self))
@@ -221,7 +220,7 @@ impl<'s> Requestor<'s> {
     /// (empty `luids` always succeeds).
     #[inline]
     pub fn require_any_privilege(&self, luids: &[u64]) -> Result<(), NTSTATUS> {
-        if self.has_any_privilege(luids) {
+        if luids.is_empty() || self.has_any_privilege(luids) {
             Ok(())
         } else {
             Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD)
@@ -717,6 +716,7 @@ pub use nk_ntabi::UserVa;
 ///
 /// Decoded once at the syscall boundary so architecture `continue_ex` handlers
 /// never inspect raw user buffer addresses to distinguish booleans from pointers.
+#[must_use]
 pub enum UserContinueArg<'s> {
     /// Legacy boolean `TestAlert` (`0` = false, `1` = true).
     TestAlert(bool),
@@ -1763,6 +1763,7 @@ impl<'s> UserOut<'s, UNICODE_STRING> {
 /// `PORT_MESSAGE` receive buffer writable up to the caller's `BufferLength`
 /// (or the port's `MaxMessageLength` when `BufferLength` is omitted). For
 /// `UserMode`, every write is probed and fault-copied through [`UserOutBuf<'s>`].
+#[must_use]
 pub struct UserMsgOut<'s> {
     ptr: *mut nk_ntabi::alpc::PORT_MESSAGE,
     rq: &'s Requestor<'s>,

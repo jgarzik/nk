@@ -362,8 +362,10 @@ pub fn set_information_token(
         | TokenSetClass::Origin
         | TokenSetClass::VirtualizationAllowed
         | TokenSetClass::SessionReference => {
-            let bytes = token_information.capture_bytes(class.min_length())?;
-            TokenSet::decode_inline(class, &bytes).map_err(map_decode_err)?
+            let mut inline = [0u8; 8];
+            let need = class.min_length();
+            token_information.copy_to_slice(&mut inline[..need])?;
+            TokenSet::decode_inline(class, &inline[..need]).map_err(map_decode_err)?
         }
         TokenSetClass::AuditPolicy => {
             if len == 0 {
@@ -426,14 +428,16 @@ pub fn set_information_token(
         }
     };
 
-    let allow_raise_integrity = rq.has_any_privilege(&[
-        nk_se::token::SE_RELABEL_PRIVILEGE,
-        nk_se::token::SE_TCB_PRIVILEGE,
-    ]);
-    let allow_arbitrary_owner = rq.has_any_privilege(&[
-        nk_se::token::SE_RESTORE_PRIVILEGE,
-        nk_se::token::SE_TCB_PRIVILEGE,
-    ]);
+    let allow_raise_integrity = matches!(op, TokenSet::IntegrityLevel { .. })
+        && rq.has_any_privilege(&[
+            nk_se::token::SE_RELABEL_PRIVILEGE,
+            nk_se::token::SE_TCB_PRIVILEGE,
+        ]);
+    let allow_arbitrary_owner = matches!(op, TokenSet::Owner(_))
+        && rq.has_any_privilege(&[
+            nk_se::token::SE_RESTORE_PRIVILEGE,
+            nk_se::token::SE_TCB_PRIVILEGE,
+        ]);
     source.apply_set(op, allow_raise_integrity, allow_arbitrary_owner)?;
     Ok(NtSuccess::SUCCESS)
 }

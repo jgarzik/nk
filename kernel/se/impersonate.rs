@@ -594,12 +594,24 @@ struct SuspendedImpersonation {
 impl SuspendedImpersonation {
     fn suspend_current() -> Self {
         let thread = thread::current();
-        // SAFETY: `thread` is the running thread.
-        let saved = unsafe { reference(thread) };
-        if saved.is_some() {
-            // SAFETY: `thread` is the running thread.
-            unsafe { set(thread, None) };
-        }
+        let saved = {
+            let _lock = IMPERSONATION.lock();
+            // SAFETY: `thread` is the running thread and `IMPERSONATION`
+            // serializes `ClientSecurity` and `CrossThreadFlags`; adopting
+            // the slot's +1 token ref while clearing `ACTIVE_IMPERSONATION_INFO`
+            // atomically transfers ownership without a two-lock TOCTOU window.
+            unsafe {
+                current(thread).map(|raw| {
+                    flags(thread).fetch_and(!ACTIVE_IMPERSONATION_INFO, Ordering::AcqRel);
+                    Worn {
+                        token: object::ObRef::adopt_typed(raw.token),
+                        level: raw.level,
+                        effective_only: raw.effective_only,
+                        copy_on_open: raw.copy_on_open,
+                    }
+                })
+            }
+        };
         Self { thread, saved }
     }
 

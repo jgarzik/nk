@@ -108,27 +108,36 @@ impl TlsRequestHeader {
     /// existing entries (`0` for `ReplaceIndex` or `prev_len == 0`).
     pub const fn copy_bytes(&self) -> usize {
         match self.operation {
-            TlsOperation::ReplaceVector { prev_len } => prev_len * 8,
+            TlsOperation::ReplaceVector { prev_len } => prev_len.saturating_mul(8),
             TlsOperation::ReplaceIndex { .. } => 0,
         }
     }
 }
 
-/// Byte offset of `THREAD_TLS_INFORMATION` entry `entry_idx` within the buffer.
-pub const fn entry_offset(entry_idx: usize) -> usize {
-    HDR_LEN + entry_idx * ENTRY_LEN
+/// Byte offset of `THREAD_TLS_INFORMATION` entry `entry_idx` within the buffer,
+/// or `None` on arithmetic overflow.
+pub const fn entry_offset(entry_idx: usize) -> Option<usize> {
+    match entry_idx.checked_mul(ENTRY_LEN) {
+        Some(n) => n.checked_add(HDR_LEN),
+        None => None,
+    }
 }
 
 /// Read the caller-provided replacement pointer (`NewTlsData`) from entry at `off`.
 pub fn entry_new_ptr(buf: &[u8], off: usize) -> Option<u64> {
-    let bytes: [u8; 8] = buf.get(off + 8..off + 16)?.try_into().ok()?;
+    let start = off.checked_add(8)?;
+    let end = off.checked_add(16)?;
+    let bytes: [u8; 8] = buf.get(start..end)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
 /// Write the completion fields (`Flags = FLAG_REPLACED`, `OldTlsData`, `ThreadId`)
 /// into the `THREAD_TLS_INFORMATION` entry at `off`.
 pub fn write_entry_result(buf: &mut [u8], off: usize, old_out: u64, tid: u64) -> bool {
-    let Some(entry) = buf.get_mut(off..off + ENTRY_LEN) else {
+    let Some(end) = off.checked_add(ENTRY_LEN) else {
+        return false;
+    };
+    let Some(entry) = buf.get_mut(off..end) else {
         return false;
     };
     entry[0..4].copy_from_slice(&FLAG_REPLACED.to_le_bytes());
@@ -335,13 +344,16 @@ mod tests {
         );
 
         let mut buf = make_buf(0, OP_REPLACE_INDEX, 1, 0, 0);
-        let off = entry_offset(0);
+        let off = entry_offset(0).unwrap();
         buf[off + 8..off + 16].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
         assert_eq!(entry_new_ptr(&buf, off), Some(0xDEAD_BEEF));
         assert!(write_entry_result(&mut buf, off, 0x1111, 0x2222));
         assert_eq!(&buf[off..off + 4], &FLAG_REPLACED.to_le_bytes());
         assert_eq!(&buf[off + 8..off + 16], &0x1111u64.to_le_bytes());
         assert_eq!(&buf[off + 16..off + 24], &0x2222u64.to_le_bytes());
+        assert_eq!(entry_offset(usize::MAX), None);
+        assert_eq!(entry_new_ptr(&buf, usize::MAX - 4), None);
+        assert!(!write_entry_result(&mut buf, usize::MAX - 4, 0, 0));
     }
 
     #[test]
@@ -378,7 +390,7 @@ mod tests {
             }
             if let Ok(hdr) = TlsRequestHeader::parse(&buf) {
                 for i in 0..hdr.count {
-                    let off = entry_offset(i);
+                    let off = entry_offset(i).unwrap();
                     assert!(entry_new_ptr(&buf, off).is_some());
                 }
             }

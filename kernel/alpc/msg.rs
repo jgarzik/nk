@@ -770,12 +770,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
             }),
         );
     }
-    let st = STATUS_SUCCESS;
-    if st == STATUS_SUCCESS {
-        NtSuccess::from_status(st)
-    } else {
-        Err(st.into())
-    }
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcImpersonateClientContainerOfPort`: impersonate the client container

@@ -1028,7 +1028,7 @@ pub fn open_object_as(
     for _ in 0..=MAX_REPARSE {
         let cur_name = owned_name.as_deref().unwrap_or(name);
         let prev = ke::thread::open_packet_head();
-        let mut pkt = OpenPacket {
+        let pkt = core::cell::UnsafeCell::new(OpenPacket {
             prev,
             magic: OPEN_PACKET_MAGIC,
             request,
@@ -1038,8 +1038,11 @@ pub fn open_object_as(
             io_result: None,
             granted: 0,
             reparse_name: None,
-        };
-        let pkt_head = ke::thread::OpenPacketHead((&raw const pkt).cast::<u8>());
+        });
+        // Both `pkt_head` and `ParseContext::Io(&pkt)` share `&UnsafeCell<OpenPacket>`
+        // so `ParseProcedure` mutating `*mut OpenPacket` never invalidates the
+        // thread-linked `open_packet_head` pointer during nested opens.
+        let pkt_head = ke::thread::OpenPacketHead(pkt.get().cast::<u8>());
         let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
             // SAFETY: `access_state` is null; `pkt` stays live on this stack frame
             // and is linked on the current thread's `open_packet_head` chain until
@@ -1053,10 +1056,11 @@ pub fn open_object_as(
                     request.desired_access,
                     rq.mode(),
                     core::ptr::null_mut(),
-                    ob::ParseContext::Io(&mut pkt),
+                    ob::ParseContext::Io(&pkt),
                 )
             }
         });
+        let mut pkt = pkt.into_inner();
         match open_res {
             Ok((ob, granted, _, _)) => {
                 let res = pkt.io_result.unwrap_or(IoResult {

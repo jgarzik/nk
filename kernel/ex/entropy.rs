@@ -211,19 +211,23 @@ pub fn init(info: &BootInfo) {
 /// `ExQueryBootEntropyInformation`: the first call copies the head of
 /// the loader's block into `buffer` (when provided) and wipes it;
 /// any other call is `STATUS_UNSUCCESSFUL`.
-pub fn query(buffer: Option<&mut [u8]>) -> NTSTATUS {
+pub fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>) -> NTSTATUS {
     let block = BLOCK.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if block.is_null() {
         return STATUS_UNSUCCESSFUL;
     }
     let head = block.cast::<u8>();
     if let Some(dst) = buffer {
-        let len = dst.len().min(SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE);
         // SAFETY: the loader's block lies in pages it allocated for it, which
         // the kernel keeps and nothing else reaches; the swap made this the
-        // only call that ever touches it. `dst` is writable for `len` bytes.
+        // only call that ever touches it. `dst` is writable for exactly
+        // `SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE` bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(head, dst.as_mut_ptr(), len);
+            core::ptr::copy_nonoverlapping(
+                head,
+                dst.as_mut_ptr(),
+                SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE,
+            );
         }
     }
     // SAFETY: as above; volatile wipe prevents dead-store elimination.

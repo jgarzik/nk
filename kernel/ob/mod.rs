@@ -942,8 +942,10 @@ pub enum ParseContext<'a, 'b> {
     None,
     /// Typed NK-internal namespace parser (e.g. registry key open/create).
     Typed(&'a mut dyn TypedParser),
-    /// File/device open packet for `DEVICE_TYPE` / `FILE_TYPE`.
-    Io(&'a mut crate::io::file::OpenPacket<'b>),
+    /// Stack-pinned file/device open packet for `DEVICE_TYPE` / `FILE_TYPE`.
+    /// Wrapped in `UnsafeCell` so the thread-linked `open_packet_head` raw
+    /// pointer and `ParseProcedure`'s `*mut OpenPacket` alias soundly.
+    Io(&'a core::cell::UnsafeCell<crate::io::file::OpenPacket<'b>>),
     /// Foreign driver-supplied context from `ObOpenObjectByName` /
     /// `ObReferenceObjectByName`.
     Driver(DriverParseContext),
@@ -1074,6 +1076,7 @@ pub unsafe fn open_by_name_with_state(
     // Typed fast path for NK-internal parsers (`ParseContext::Typed`):
     // avoids raw `*mut c_void` context casts and prevents cross-parser type confusion.
     if let ParseContext::Typed(parser) = parse_context {
+        debug_assert!(access_state.is_null());
         let target = parser.target_type();
         if !core::ptr::eq(found_ty, target) {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
@@ -1084,6 +1087,11 @@ pub unsafe fn open_by_name_with_state(
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         }
         let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, prev_mode)?;
+        if let Some(expected) = expected_type
+            && !core::ptr::eq(parsed.object_type(), expected)
+        {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        }
         let granted = if rem != 0 || extra_prev != 0 || force_access_check {
             parsed.check_access_with_prev(rem, extra_prev, prev_mode, force_access_check)?
         } else {
@@ -1100,7 +1108,7 @@ pub unsafe fn open_by_name_with_state(
                 if core::ptr::eq(found_ty, &raw const object::DEVICE_TYPE)
                     || core::ptr::eq(found_ty, &raw const object::FILE_TYPE)
                 {
-                    core::ptr::from_mut(pkt).cast()
+                    pkt.get().cast()
                 } else {
                     return Err(STATUS_OBJECT_TYPE_MISMATCH);
                 }
