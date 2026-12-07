@@ -840,6 +840,9 @@ struct Private {
     /// Referenced target process for user-mode completion copy-out (never
     /// re-read from driver-writable `IRP.Thread`).
     target_process: Option<crate::ob::object::ObRef<crate::ps::process::Process>>,
+    /// NK-owned direct-I/O MDL paired with NK-private pin records, released in
+    /// `mdl::release_chain` without trusting driver-writable MDL fields.
+    owned_mdl: Option<super::mdl::IoLockedMdl>,
 }
 
 /// `Private.flags`: `room` has been set.
@@ -998,6 +1001,7 @@ pub fn alloc(stack_size: i8) -> *mut IRP {
         core::ptr::write(&raw mut (*priv_block).user_buffer, None);
         core::ptr::write(&raw mut (*priv_block).user_iosb, None);
         core::ptr::write(&raw mut (*priv_block).target_process, None);
+        core::ptr::write(&raw mut (*priv_block).owned_mdl, None);
     }
     irp
 }
@@ -1158,7 +1162,32 @@ impl Private {
         self.user_iosb = None;
         self.user_iosb_raw = core::ptr::null_mut();
         drop(self.target_process.take());
+        drop(self.owned_mdl.take());
     }
+}
+
+/// Attach an NK-owned [`super::mdl::IoLockedMdl`] to an unsent NK-allocated IRP,
+/// publishing its ABI pointer in `IRP.MdlAddress` while keeping pin ownership
+/// in NK's `Private` block.
+pub fn attach_locked_mdl(irp: &DrvIrp<'_>, locked: super::mdl::IoLockedMdl) {
+    let raw = irp.as_ptr();
+    // SAFETY: `irp` is a live NK-allocated IRP owned exclusively before send;
+    // `locked` keeps the MDL alive until `take_owned_mdl` in `release_chain`.
+    unsafe {
+        irp.set_mdl_address(locked.as_ptr());
+        let Some(p) = private(raw) else {
+            kd::bugcheck(format_args!(
+                "attach_locked_mdl: IRP {raw:p} is not one NK allocated"
+            ));
+        };
+        (*p).owned_mdl = Some(locked);
+    }
+}
+
+/// Claim and remove any NK-owned [`super::mdl::IoLockedMdl`] attached to `irp`.
+pub(super) fn take_owned_mdl(irp: &DrvIrp<'_>) -> Option<super::mdl::IoLockedMdl> {
+    // SAFETY: `irp` is live; called on final completion or discard (single owner).
+    unsafe { private(irp.as_ptr()).and_then(|p| (*p).owned_mdl.take()) }
 }
 
 /// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
@@ -2250,8 +2279,7 @@ fn complete_request(completing: CompletingIrp) {
                 }
             }
         }
-        // SAFETY: `irp` is live and completing.
-        unsafe { super::mdl::release_chain(irp) };
+        super::mdl::release_chain(&view);
         // Per Windows `IopCompleteRequest`: an asynchronous request that fails
         // synchronously (`NT_ERROR` with `PendingReturned == 0`) reports the
         // error via the syscall return value alone — skip UserIosb, IOCP
@@ -2436,10 +2464,10 @@ fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
         return Err(irp);
     }
     let master = view.system_buffer().cast::<IRP>();
+    super::mdl::release_chain(&view);
     // SAFETY: `irp` is uniquely owned by completion; `master` lives until its
     // associated-IRP count reaches zero.
     unsafe {
-        super::mdl::release_chain(irp.as_ptr());
         irp.free();
         if irp_count(master).fetch_sub(1, Ordering::AcqRel) == 1 {
             IofCompleteRequest(master, 0);
@@ -2528,6 +2556,7 @@ unsafe fn free_now(irp: *mut IRP) {
         let view = DrvIrp::from_driver(irp);
         if let Some(p) = private(irp) {
             drop((*p).target_process.take());
+            drop((*p).owned_mdl.take());
         }
         release_all_completion_ex(&view);
         super::irpext::freed(&view);

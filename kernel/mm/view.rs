@@ -329,7 +329,6 @@ unsafe fn paging_read_file_range(
     offset: u64,
     dst: &mut [u8],
 ) -> Result<(), NTSTATUS> {
-    use nk_ntabi::io::{MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
     use nk_ntabi::ke::KEVENT;
 
     if dst.is_empty() {
@@ -339,11 +338,6 @@ unsafe fn paging_read_file_range(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let scratch_pa = scratch.pa();
-    #[repr(C)]
-    struct SinglePageMdl {
-        mdl: MDL,
-        page: u64,
-    }
     let mut done = 0usize;
     while done < dst.len() {
         let cur_off = offset + done as u64;
@@ -367,20 +361,17 @@ unsafe fn paging_read_file_range(
             Status: 0,
             Information: 0,
         };
-        // SAFETY: POD struct initialized immediately below.
-        let mut sp: SinglePageMdl = unsafe { core::mem::zeroed() };
-        sp.mdl.Size = size_of::<SinglePageMdl>() as i16;
-        sp.mdl.MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
-        sp.mdl.StartVa = phys_to_virt(scratch_pa).cast();
-        sp.mdl.ByteCount = PAGE_SIZE as u32;
-        sp.page = scratch.pfn();
+        let mut mdl = fault::PagingMdl::<1>::new_read(
+            phys_to_virt(scratch_pa).addr() as u64,
+            &[scratch.pfn()],
+        );
 
-        // SAFETY: `file_obj` is live, `sp.mdl` describes `scratch_pa`, and
+        // SAFETY: `file_obj` is live, `mdl` describes `scratch_pa`, and
         // `io_event`/`iosb` live until completion.
         let status = unsafe {
             let sent = crate::io::paging::page_read(
                 file_obj,
-                &raw mut sp.mdl,
+                mdl.as_mdl_ptr(),
                 page_off as i64,
                 &raw mut io_event,
                 &raw mut iosb,
@@ -388,9 +379,9 @@ unsafe fn paging_read_file_range(
             if sent == STATUS_PENDING {
                 crate::ke::wait::wait(Some((&raw mut io_event).cast()), None);
             }
-            fault::unmap_system(&raw mut sp.mdl);
             iosb.Status
         };
+        drop(mdl);
         if nt_error(status) && status != STATUS_END_OF_FILE {
             return Err(status);
         }

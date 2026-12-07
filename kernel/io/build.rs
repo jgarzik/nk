@@ -44,12 +44,12 @@ fn new_request<'a>(device: &DevPtr<'_>) -> Option<DrvIrp<'a>> {
 /// Free a request that could not be built.
 fn discard(request: DrvIrp<'_>) -> *mut IRP {
     let system = request.system_buffer();
+    mdl::release_chain(&request);
     // SAFETY: `request` is a fresh unsent IRP owned exclusively here.
     unsafe {
         if !system.is_null() {
             let _ = pool::free(system.cast());
         }
-        mdl::release_chain(request.as_ptr());
         irp::free(request.as_ptr());
     }
     core::ptr::null_mut()

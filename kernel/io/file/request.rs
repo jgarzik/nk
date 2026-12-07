@@ -323,7 +323,7 @@ pub(super) unsafe fn discard(irp: *mut IRP) {
             irp::release_system_buffer_charge(irp);
             let _ = pool::free(system.cast());
         }
-        mdl::release_chain(irp);
+        mdl::release_chain(&view);
         irp::free(irp);
     }
 }
@@ -555,6 +555,15 @@ pub(super) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoE
     }
 }
 
+/// Map an [`mdl::IoLockedMdl`] probe-and-lock error into [`IoError`].
+fn mdl_lock_error(status: NTSTATUS) -> IoError {
+    if status == STATUS_INSUFFICIENT_RESOURCES {
+        IoError::NoMemory
+    } else {
+        IoError::Refused(status)
+    }
+}
+
 /// Shared buffered / direct / neither transfer buffer setup for both
 /// synchronous and asynchronous read/write IRPs.
 ///
@@ -602,17 +611,19 @@ unsafe fn setup_transfer_buffers(
             }
             super::super::device::IoMethod::Direct => {
                 if len != 0 {
-                    let described = mdl::IoAllocateMdl(buffer.ptr().cast(), len as u32, 0, 0, irp);
-                    if described.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
                     let operation = if major == IRP_MJ_READ {
                         IO_WRITE_ACCESS
                     } else {
                         IO_READ_ACCESS
                     };
-                    mdl::probe_and_lock(described, mode.as_i8(), operation)
-                        .map_err(IoError::Refused)?;
+                    let locked = mdl::IoLockedMdl::probe_and_lock(
+                        buffer.ptr().cast(),
+                        len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
+                    irp::attach_locked_mdl(&view, locked);
                 }
             }
             super::super::device::IoMethod::Neither => {
@@ -966,23 +977,18 @@ pub unsafe fn transfer_scatter_gather_async(
             |_, irp, _| {
                 if total_len != 0 {
                     let first_va = segs.first().copied().unwrap_or(0);
-                    let described = mdl::IoAllocateMdl(
-                        core::ptr::with_exposed_provenance_mut(first_va),
-                        total_len as u32,
-                        0,
-                        0,
-                        irp,
-                    );
-                    if described.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
                     let operation = if major == IRP_MJ_READ {
                         IO_WRITE_ACCESS
                     } else {
                         IO_READ_ACCESS
                     };
-                    mdl::probe_and_lock_scatter(described, segs, mode.as_i8(), operation)
-                        .map_err(IoError::Refused)?;
+                    let locked = mdl::IoLockedMdl::probe_and_lock_scatter(
+                        segs,
+                        total_len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
                     let view = irp::DrvIrp::from_driver(irp);
                     view.set_user_buffer(core::ptr::with_exposed_provenance_mut(first_va));
                     let dev = super::super::device::DevPtr::from_raw(
@@ -994,19 +1000,13 @@ pub unsafe fn transfer_scatter_gather_async(
                         // Map the locked scatter/gather MDL into one contiguous system VA
                         // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
                         // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
-                        let mapped = mdl::MmMapLockedPagesSpecifyCache(
-                            described,
-                            KERNEL_MODE,
-                            1, // MmCached
-                            core::ptr::null_mut(),
-                            0,
-                            16, // NormalPagePriority
-                        );
+                        let mapped = locked.map_system_cached();
                         if mapped.is_null() {
                             return Err(IoError::NoMemory);
                         }
                         view.set_system_buffer(mapped);
                     }
+                    irp::attach_locked_mdl(&view, locked);
                 }
                 Ok(())
             },
@@ -1106,13 +1106,14 @@ unsafe fn setup_control_buffers(
                 }
                 buffered(input.len)?;
                 if output.len != 0 {
-                    let described =
-                        mdl::IoAllocateMdl(output.ptr().cast(), output.len as u32, 0, 0, irp);
-                    if described.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
-                    mdl::probe_and_lock(described, mode.as_i8(), operation)
-                        .map_err(IoError::Refused)?;
+                    let locked = mdl::IoLockedMdl::probe_and_lock(
+                        output.ptr().cast(),
+                        output.len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
+                    irp::attach_locked_mdl(&view, locked);
                 }
             }
             _ => {
@@ -1486,16 +1487,19 @@ pub(super) unsafe fn setup_device_buffer(
             }
         } else if dev_flags & DO_DIRECT_IO != 0 {
             if buf.len != 0 {
-                let described = mdl::IoAllocateMdl(buf.ptr().cast(), buf.len as u32, 0, 0, irp);
-                if described.is_null() {
-                    return Err(IoError::NoMemory);
-                }
                 let access = if is_output {
                     IO_WRITE_ACCESS
                 } else {
                     IO_READ_ACCESS
                 };
-                mdl::probe_and_lock(described, mode.as_i8(), access).map_err(IoError::Refused)?;
+                let locked = mdl::IoLockedMdl::probe_and_lock(
+                    buf.ptr().cast(),
+                    buf.len as u32,
+                    mode,
+                    access,
+                )
+                .map_err(mdl_lock_error)?;
+                irp::attach_locked_mdl(&view, locked);
             }
         } else {
             view.set_user_buffer(buf.ptr().cast());

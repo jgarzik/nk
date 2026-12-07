@@ -4,6 +4,7 @@
 //! single-page reads (`mm::vm`) via `IRP_PAGING_IO | IRP_NOCACHE`.
 
 use super::PAGE_SIZE;
+use super::fault::PagingMdl;
 use crate::ex::pushlock::PushLock;
 use crate::io::{file, paging};
 use crate::ob::object::ObRef;
@@ -12,7 +13,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
-use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
+use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
@@ -32,13 +33,6 @@ const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
-
-/// Stack-backed MDL holding up to `SWAP_WRITE_CLUSTER` PFN slots.
-#[repr(C)]
-struct SwapMdl {
-    mdl: MDL,
-    pages: [u64; SWAP_WRITE_CLUSTER],
-}
 
 struct ActivePagefile {
     /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs; declared before
@@ -305,25 +299,16 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     };
     let file_ptr = file_ref.as_ptr();
-    let mut storage = MaybeUninit::<SwapMdl>::zeroed();
-    let mdl = storage.as_mut_ptr().cast::<MDL>();
+    let mut mdl = PagingMdl::<SWAP_WRITE_CLUSTER>::new_write(0, pfns);
     let mut event = MaybeUninit::<KEVENT>::zeroed();
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_PENDING,
         Information: 0,
     };
     let offset = u64::from(start_page) * PAGE_SIZE as u64;
-    // SAFETY: stack-owned MDL with pinned PFN slots, stack-owned KEVENT/IOSB,
+    // SAFETY: stack-owned `PagingMdl` with pinned PFN slots, stack-owned KEVENT/IOSB,
     // and `file_ref` held live until completion.
     let status = unsafe {
-        (*mdl).Size = (size_of::<MDL>() + pfns.len() * 8) as i16;
-        (*mdl).MdlFlags = MDL_PAGES_LOCKED;
-        (*mdl).StartVa = core::ptr::null_mut();
-        (*mdl).ByteCount = (pfns.len() * PAGE_SIZE) as u32;
-        let pages = mdl.add(1).cast::<u64>();
-        for (i, &pfn) in pfns.iter().enumerate() {
-            pages.add(i).write(pfn);
-        }
         crate::ke::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::ke::EventKind::Notification,
@@ -331,7 +316,7 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
         );
         let sent = paging::synchronous_page_write(
             file_ptr,
-            mdl,
+            mdl.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
@@ -340,7 +325,6 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
         if sent == STATUS_PENDING {
             crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
-        super::fault::unmap_system(mdl);
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
         } else if !nt_error(iosb.Status) && iosb.Information < pfns.len() * PAGE_SIZE {
@@ -349,6 +333,7 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
             iosb.Status
         }
     };
+    drop(mdl);
     if !nt_error(status) {
         PAGES_SWAPPED_OUT.fetch_add(pfns.len() as u64, Ordering::Relaxed);
     }
@@ -365,21 +350,15 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     };
     let file_ptr = file_ref.as_ptr();
-    let mut storage = MaybeUninit::<SwapMdl>::zeroed();
-    let mdl = storage.as_mut_ptr().cast::<MDL>();
+    let mut mdl = PagingMdl::<1>::new_read(0, &[pa / PAGE_SIZE as u64]);
     let mut event = MaybeUninit::<KEVENT>::zeroed();
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_PENDING,
         Information: 0,
     };
     let offset = u64::from(page_offset) * PAGE_SIZE as u64;
-    // SAFETY: stack-owned MDL describing `pa`, `file_ref` held live until completion.
+    // SAFETY: stack-owned `PagingMdl` describing `pa`, `file_ref` held live until completion.
     let status = unsafe {
-        (*mdl).Size = (size_of::<MDL>() + 8) as i16;
-        (*mdl).MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
-        (*mdl).StartVa = core::ptr::null_mut();
-        (*mdl).ByteCount = PAGE_SIZE as u32;
-        mdl.add(1).cast::<u64>().write(pa / PAGE_SIZE as u64);
         crate::ke::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::ke::EventKind::Notification,
@@ -387,7 +366,7 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         );
         let sent = paging::page_read(
             file_ptr,
-            mdl,
+            mdl.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
@@ -395,7 +374,6 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         if sent == STATUS_PENDING {
             crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
-        super::fault::unmap_system(mdl);
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
         } else if !nt_error(iosb.Status) && iosb.Information < PAGE_SIZE {
@@ -404,6 +382,7 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
             iosb.Status
         }
     };
+    drop(mdl);
     if !nt_error(status) {
         PAGES_SWAPPED_IN.fetch_add(1, Ordering::Relaxed);
     }

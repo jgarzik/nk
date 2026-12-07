@@ -11,20 +11,21 @@
 //! pages modified, and a write that failed for want of memory or over a
 //! bad sector is tried again page by page (`MiIsRetryIoStatus`).
 
+use super::PAGE_SIZE;
+use super::fault::PagingMdl;
 use super::pfn::{self, Guard, PfnLock};
+use super::pool::PoolBox;
 use super::section::{self, ControlArea, FlushHold, Sop, SubsectionHold};
-use super::{PAGE_SIZE, pool};
 use crate::arch;
 use crate::ob::object::ObRef;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use nk_ke::PeekPtr;
 use nk_mm::pfn::{Location, flag};
 use nk_mm::pt::Arch;
 use nk_mm::pte::{self, Proto};
 use nk_mm::section::{self as rule, SUBSECTION_PAGES};
-use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, MDL_PAGES_LOCKED, SECTION_OBJECT_POINTERS};
+use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::CACHE_MANAGER_ACTIVE;
@@ -182,31 +183,8 @@ pub struct FlushAcquire {
     pub release: unsafe fn(*mut FILE_OBJECT),
 }
 
-/// Owned pool-allocated MDL + trailing PFN slots for one flush cluster.
-///
-/// # Invariants
-/// `0` points to a live `TAG_FLUSH` pool allocation of
-/// `size_of::<MDL>() + WRITE_CLUSTER * 8` bytes.
-struct WriteMdl(NonNull<MDL>);
-
-impl WriteMdl {
-    fn alloc() -> Option<Self> {
-        let raw = pool::alloc_zeroed(size_of::<MDL>() + WRITE_CLUSTER * 8, TAG_FLUSH).cast::<MDL>();
-        NonNull::new(raw).map(Self)
-    }
-
-    #[inline]
-    fn as_ptr(&mut self) -> *mut MDL {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for WriteMdl {
-    fn drop(&mut self) {
-        // SAFETY: uniquely owned `TAG_FLUSH` pool block.
-        let _ = unsafe { pool::free(self.0.as_ptr().cast()) };
-    }
-}
+/// Owned pool-allocated paging MDL for one flush cluster.
+type WriteMdl = PoolBox<PagingMdl<WRITE_CLUSTER>>;
 
 /// `MmFlushSection`: write the modified pages `range` covers (`None`:
 /// the whole section) to the file, and wait for the writes. With
@@ -261,7 +239,7 @@ pub fn flush_section(
         if nt_error(status) {
             result.Status = status;
         } else {
-            let Some(mut block) = WriteMdl::alloc() else {
+            let Ok(mut block) = PoolBox::try_new(TAG_FLUSH, PagingMdl::new_zeroed()) else {
                 result.Status = STATUS_INSUFFICIENT_RESOURCES;
                 if let Some(a) = acquire {
                     // SAFETY: `file` was acquired above and remains pinned by `ca_hold`.
@@ -525,7 +503,6 @@ fn write(
     mdl_buf: &mut WriteMdl,
 ) -> NTSTATUS {
     let file_ptr = file.as_ptr();
-    let mdl = mdl_buf.as_ptr();
     let offset = (first_page + start as u64) * PAGE_SIZE as u64;
     let mut event = core::mem::MaybeUninit::<KEVENT>::zeroed();
     let mut iosb = IO_STATUS_BLOCK {
@@ -536,19 +513,10 @@ fn write(
         "write {file_ptr:p} at {offset:#x}, {} pages",
         frames.len()
     ));
-    // SAFETY: the flush's own MDL block, with room for a cluster; the
-    // frames are held by the write's references; the event and status
-    // block live on this stack until the event is signalled.
+    mdl_buf.prepare_write(view_va + (start * PAGE_SIZE) as u64, frames);
+    // SAFETY: the flush's own `PagingMdl` describes frames pinned by `begin_write`;
+    // the event and status block live on this stack until the event is signalled.
     let status = unsafe {
-        core::ptr::write_bytes(mdl.cast::<u8>(), 0, size_of::<MDL>() + WRITE_CLUSTER * 8);
-        (*mdl).Size = (size_of::<MDL>() + frames.len() * 8) as i16;
-        (*mdl).MdlFlags = MDL_PAGES_LOCKED;
-        (*mdl).StartVa = (view_va + (start * PAGE_SIZE) as u64) as *mut _;
-        (*mdl).ByteCount = (frames.len() * PAGE_SIZE) as u32;
-        let pages = mdl.add(1).cast::<u64>();
-        for (k, &frame) in frames.iter().enumerate() {
-            pages.add(k).write(frame);
-        }
         crate::ke::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::ke::EventKind::Notification,
@@ -556,7 +524,7 @@ fn write(
         );
         let sent = crate::io::paging::synchronous_page_write(
             file_ptr,
-            mdl,
+            mdl_buf.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
@@ -565,9 +533,9 @@ fn write(
         if sent == STATUS_PENDING {
             crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
-        super::fault::unmap_system(mdl);
         iosb.Status
     };
+    mdl_buf.unmap_system();
     let waiters = {
         let mut g = pfn::lock();
         let no_write = ca.as_ref().no_write(&g);
