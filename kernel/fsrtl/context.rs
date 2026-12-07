@@ -203,7 +203,7 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
         Ok(_) => Some(fresh),
         Err(winner) => {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(fresh.cast()) };
+            unsafe { pool::free(fresh.cast()) }.ok();
             Some(winner.cast())
         }
     }
@@ -352,7 +352,7 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
             (*head).Flink = head;
             (*head).Blink = head;
         }
-        let _ = pool::free(ctrl.cast());
+        pool::free(ctrl.cast()).ok();
     }
     seh::drop_on_unwind(to_free.into_iter(), |iter| {
         for (ctx, cb) in iter {

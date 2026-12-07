@@ -1541,7 +1541,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
             // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`.
             let send_msg =
                 unsafe { crate::svc::capture::UserInOut::new(dw.alpc_send_message.cast_mut(), rq) };
-            let _ = crate::alpc::alpc_send_wait_receive_port(
+            crate::alpc::alpc_send_wait_receive_port(
                 rq,
                 Handle::from_raw(dw.alpc_send_message_port),
                 dw.alpc_send_message_flags,
@@ -1551,7 +1551,8 @@ pub(crate) fn wait_for_work_via_worker_factory(
                 crate::svc::capture::UserInOut::null(rq),
                 crate::svc::capture::UserInOut::null(rq),
                 crate::svc::capture::UserIn::null(rq),
-            );
+            )
+            .ok();
         }
     }
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;

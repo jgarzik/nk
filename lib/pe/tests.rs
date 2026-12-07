@@ -494,7 +494,7 @@ fn garbage_is_rejected_not_panicked_on() {
     // Every truncation and every single-byte corruption of the headers must
     // yield Ok or Err, never a panic or an out-of-bounds read.
     for len in 0..good.len().min(0x400) {
-        let _ = Pe::parse(&good[..len]);
+        Pe::parse(&good[..len]).ok();
     }
     for i in 0..0x400 {
         let mut bad = good.clone();
@@ -503,8 +503,8 @@ fn garbage_is_rejected_not_panicked_on() {
             let mut image = vec![0; pe.headers().size_of_image as usize];
             if pe.map_into(&mut image).is_ok() {
                 let h = pe.headers();
-                let _ = relocate(&mut image, &h, BASE + 0x1000);
-                let _ = bind_imports(&mut image, &h, h.image_base, kernel_resolver);
+                relocate(&mut image, &h, BASE + 0x1000).ok();
+                bind_imports(&mut image, &h, h.image_base, kernel_resolver).ok();
                 let _ = security_cookie_rva(&image, &h, BASE);
             }
         }

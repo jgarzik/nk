@@ -552,8 +552,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
     let mut log = LogBuf::new();
     let mut all_ok = true;
 
-    let _ = writeln!(log, "WIN32-GUI-PID={pid}");
-    let _ = writeln!(log, "WIN32-GUI-SESSION={sid}");
+    writeln!(log, "WIN32-GUI-PID={pid}").ok();
+    writeln!(log, "WIN32-GUI-SESSION={sid}").ok();
     if sid != 1 {
         all_ok = false;
     }
@@ -574,7 +574,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
                 &raw mut desk_needed,
             )
         } != 0;
-    let _ = writeln!(log, "WIN32-GUI-DESKTOP-OK={desk_ok}");
+    writeln!(log, "WIN32-GUI-DESKTOP-OK={desk_ok}").ok();
     display_ascii(if desk_ok {
         "nkgui(S1): desktop query OK\r\n"
     } else {
@@ -637,18 +637,19 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let create_cnt = CREATE_SEEN.load(Ordering::Acquire);
         let nested_ud = NESTED_USERDATA.load(Ordering::Acquire);
         wnd_ok = ret == expected && create_cnt > 0 && nested_ud == 0x5A5A_1122;
-        let _ = writeln!(
+        writeln!(
             log,
             "WIN32-GUI-WNDPROC={} ret={:#x} create={} ud={:#x}",
             if wnd_ok { "OK" } else { "FAIL" },
             ret,
             create_cnt,
             nested_ud
-        );
+        )
+        .ok();
     } else {
         // SAFETY: query last error.
         let err = unsafe { GetLastError() };
-        let _ = writeln!(log, "WIN32-GUI-WNDPROC=FAIL atom={atom} err={err}");
+        writeln!(log, "WIN32-GUI-WNDPROC=FAIL atom={atom} err={err}").ok();
     }
     if !wnd_ok {
         all_ok = false;
@@ -759,7 +760,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
             // SAFETY: valid activation context handle.
             unsafe { ReleaseActCtx(h_act) };
             v6_ok = activated && queried && is_winsxs_v6 && icc_ok && btn_ok;
-            let _ = writeln!(
+            writeln!(
                 log,
                 "WIN32-GUI-ACTCTX-V6={} act={} qry={} winsxs={} icc={} btn={}",
                 if v6_ok { "OK" } else { "FAIL" },
@@ -768,11 +769,12 @@ pub extern "C" fn mainCRTStartup() -> ! {
                 is_winsxs_v6,
                 icc_ok,
                 btn_ok
-            );
+            )
+            .ok();
         } else {
             // SAFETY: query last error.
             let err = unsafe { GetLastError() };
-            let _ = writeln!(log, "WIN32-GUI-ACTCTX-V6=FAIL create_err={err}");
+            writeln!(log, "WIN32-GUI-ACTCTX-V6=FAIL create_err={err}").ok();
         }
     }
     if !v6_ok {
@@ -803,11 +805,12 @@ pub extern "C" fn mainCRTStartup() -> ! {
             // SAFETY: release unexpected handle.
             unsafe { ReleaseActCtx(h_neg) };
         }
-        let _ = writeln!(
+        writeln!(
             log,
             "WIN32-GUI-ACTCTX-NEG={} err={err}",
             if neg_ok { "OK" } else { "FAIL" }
-        );
+        )
+        .ok();
     }
     if !neg_ok {
         all_ok = false;
@@ -819,9 +822,9 @@ pub extern "C" fn mainCRTStartup() -> ! {
     }
 
     if all_ok {
-        let _ = writeln!(log, "WIN32-GUI-OK");
+        writeln!(log, "WIN32-GUI-OK").ok();
     } else {
-        let _ = writeln!(log, "WIN32-GUI-FAIL");
+        writeln!(log, "WIN32-GUI-FAIL").ok();
     }
     let _ = write_file("\\??\\C:\\nk\\gui_log.txt", log.as_bytes());
     display_ascii(if all_ok {

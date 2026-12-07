@@ -850,18 +850,12 @@ pub fn create_thread(
                 })();
                 if r.is_err() {
                     if let Some(va) = teb_alloc_va {
-                        let _ = crate::mm::vm::free_in_current_process(
-                            va,
-                            0,
-                            nk_mm::protect::MEM_RELEASE,
-                        );
+                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE)
+                            .ok();
                     }
                     if let Some(va) = stack_alloc_va {
-                        let _ = crate::mm::vm::free_in_current_process(
-                            va,
-                            0,
-                            nk_mm::protect::MEM_RELEASE,
-                        );
+                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE)
+                            .ok();
                     }
                 }
                 r
@@ -1104,12 +1098,14 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         // process-exit teardown in this thread's context
         // (`PsGetCurrentProcess() == proc`) only once zero active threads
         // remain.
-        let _ = proc.exit_status_atomic().compare_exchange(
-            STATUS_PENDING as u32,
-            exit_status as u32,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        proc.exit_status_atomic()
+            .compare_exchange(
+                STATUS_PENDING as u32,
+                exit_status as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok();
         let _ = state.drain_thread_creation();
         let mut no_live_threads = state.active_threads.load(Ordering::Acquire) == 0;
         if !no_live_threads {
@@ -1178,7 +1174,7 @@ pub fn update_peb_session_id(proc: &super::process::Process, session_id: u32) {
         let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
         let bytes = session_id.to_le_bytes();
         if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {
-            let _ = crate::mm::user::copy_to_user(dst, &bytes);
+            crate::mm::user::copy_to_user(dst, &bytes).ok();
         }
     });
 }

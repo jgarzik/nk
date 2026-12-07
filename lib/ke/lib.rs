@@ -2153,7 +2153,7 @@ mod tests {
         let entered1 = Arc::clone(&entered);
         let proceed1 = Arc::clone(&proceed);
         let t1 = std::thread::spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = bo1.get_or_init(|| {
                     entered1.store(true, Ordering::Release);
                     while !proceed1.load(Ordering::Acquire) {
@@ -2161,7 +2161,8 @@ mod tests {
                     }
                     panic!("concurrent init failed");
                 });
-            }));
+            }))
+            .ok();
         });
 
         while !entered.load(Ordering::Acquire) {
@@ -2172,7 +2173,7 @@ mod tests {
         let bo2 = Arc::clone(&bo);
         let t2 = std::thread::spawn(move || {
             let v = *bo2.get_or_init(|| 99);
-            let _ = tx.send(v);
+            tx.send(v).ok();
         });
 
         // Give `t2` time to enter `get_or_init` and observe `INITING`.
@@ -2206,7 +2207,7 @@ mod tests {
     #[should_panic(expected = "null")]
     fn boot_once_ptr_rejects_null() {
         let cell: BootOncePtr<u32> = BootOncePtr::new();
-        let _ = cell.try_init(core::ptr::null_mut());
+        cell.try_init(core::ptr::null_mut()).ok();
     }
 
     #[test]

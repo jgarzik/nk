@@ -1432,7 +1432,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
 
         // Pre-reserve teardown wakes best-effort so port teardown never aborts
         // on pool exhaustion.
-        let _ = wakes.try_reserve(self.pending.len().saturating_add(2));
+        wakes.try_reserve(self.pending.len().saturating_add(2)).ok();
         // Wake any receive-only waiter blocked on `port_id` itself.
         if wakes.try_reserve(1).is_ok() {
             wakes.push(Wake {
@@ -1699,7 +1699,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         let mut dropped_callback = None;
         let meta = if let Some(pos) = self.ports.iter().position(|p| p.id == port_id) {
             let mut removed = self.ports.swap_remove(pos);
-            let _ = dropped_senders.try_reserve(removed.inbox.len());
+            dropped_senders.try_reserve(removed.inbox.len()).ok();
             while let Some(msg) = removed.inbox.pop_front() {
                 if let Some(ht) = msg.handle
                     && dropped_handles.try_reserve(1).is_ok()
@@ -3254,7 +3254,7 @@ mod tests {
                     let mid = pick_msg(&msg_ids, next());
                     let plen = (next() as usize) % 300;
                     let mut sender = step as u64;
-                    let _ = eng.send_reply(
+                    eng.send_reply(
                         p,
                         mid,
                         1,
@@ -3264,7 +3264,8 @@ mod tests {
                         &mut None,
                         (next() as u32) % 4,
                         &mut sender,
-                    );
+                    )
+                    .ok();
                 }
                 5 => {
                     let p = pick_port(&ports, next());
@@ -3278,7 +3279,7 @@ mod tests {
                 6 => {
                     let p = pick_port(&ports, next());
                     let mid = pick_msg(&msg_ids, next());
-                    let _ = eng.cancel_message(p, mid);
+                    eng.cancel_message(p, mid).ok();
                 }
                 7 => {
                     let mid = pick_msg(&msg_ids, next());
@@ -3301,7 +3302,7 @@ mod tests {
                 }
                 _ => {
                     let p = pick_port(&ports, next());
-                    let _ = eng.basic_info(p);
+                    eng.basic_info(p).ok();
                     let _ = eng.has_messages(p);
                     let _ = eng.inbox_len(p);
                     let _ = eng.is_disconnected(p);

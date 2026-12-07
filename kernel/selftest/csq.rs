@@ -44,12 +44,13 @@ extern "C" fn insert(_: *mut IO_CSQ, irp: *mut IRP) {
 extern "C" fn remove(_: *mut IO_CSQ, irp: *mut IRP) {
     must_be_locked();
     for slot in &QUEUE {
-        let _ = slot.compare_exchange(
+        slot.compare_exchange(
             irp,
             core::ptr::null_mut(),
             Ordering::AcqRel,
             Ordering::Acquire,
-        );
+        )
+        .ok();
     }
 }
 

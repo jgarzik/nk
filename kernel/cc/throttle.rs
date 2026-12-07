@@ -155,7 +155,7 @@ pub fn post_deferred() {
                 } => {
                     let pooled = (*e).pooled;
                     if pooled {
-                        let _ = pool::free(e.cast());
+                        pool::free(e.cast()).ok();
                     }
                     seh::call(routine, [context1, context2, 0, 0], &Guard::Nothing);
                 }

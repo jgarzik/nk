@@ -27,7 +27,7 @@ pub fn init(info: &BootInfo) {
     if let Some(valid) =
         Framebuffer::validate(fb.phys, fb.size, fb.width, fb.height, fb.stride, fb.format)
     {
-        let _ = BOOT_FB.try_init(valid);
+        BOOT_FB.try_init(valid).ok();
         kprintln!(
             "bootgfx: GOP {}x{} stride={} fmt={} phys={:#x} size={:#x}",
             valid.width,

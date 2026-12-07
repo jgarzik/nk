@@ -36,10 +36,11 @@ fn main() {
             .expect("stack_args")
             .parse()
             .expect("u8 stack_args");
-        let _ = writeln!(
+        writeln!(
             out,
             "    StormSvc {{ nr: {nr}, name: {name:?}, stack_args: {stack_args} }},"
-        );
+        )
+        .ok();
     }
     out.push_str("];\n");
 

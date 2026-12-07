@@ -241,7 +241,7 @@ pub fn run_syscall_storm() -> NtStatus {
         )
     };
     if st != STATUS_SUCCESS || race_base.is_null() {
-        let _ = writeln!(log, "NKT storm FAIL alloc race_buf st={st:#010x}");
+        writeln!(log, "NKT storm FAIL alloc race_buf st={st:#010x}").ok();
         display_ascii(log.as_bytes());
         return 0xC000_0001u32 as NtStatus;
     }
@@ -260,7 +260,7 @@ pub fn run_syscall_storm() -> NtStatus {
         )
     };
     if st != STATUS_SUCCESS || valid_event.is_null() {
-        let _ = writeln!(log, "NKT storm FAIL create event st={st:#010x}");
+        writeln!(log, "NKT storm FAIL create event st={st:#010x}").ok();
         display_ascii(log.as_bytes());
         return 0xC000_0001u32 as NtStatus;
     }
@@ -288,7 +288,7 @@ pub fn run_syscall_storm() -> NtStatus {
         )
     };
     if st != STATUS_SUCCESS || mutator_h.is_null() {
-        let _ = writeln!(log, "NKT storm FAIL spawn mutator st={st:#010x}");
+        writeln!(log, "NKT storm FAIL spawn mutator st={st:#010x}").ok();
         display_ascii(log.as_bytes());
         return 0xC000_0001u32 as NtStatus;
     }
@@ -412,7 +412,7 @@ pub fn run_syscall_storm() -> NtStatus {
         .find(|s| s.name == "NtClose")
         .map(|s| s.nr)
     else {
-        let _ = writeln!(log, "NKT storm FAIL: NtClose missing from STORM_SERVICES");
+        writeln!(log, "NKT storm FAIL: NtClose missing from STORM_SERVICES").ok();
         display_ascii(log.as_bytes());
         return STATUS_UNSUCCESSFUL;
     };
@@ -422,11 +422,12 @@ pub fn run_syscall_storm() -> NtStatus {
     probe_args[0] = KERNEL_HANDLE_TAG;
     let st_khandle = raw_syscall(close_nr, &probe_args);
     if st_bogus != STATUS_INVALID_HANDLE || st_khandle != STATUS_INVALID_HANDLE {
-        let _ = writeln!(
+        writeln!(
             log,
             "NKT storm FAIL: NtClose sanity probe failed (bogus={:#x}, khandle={:#x})",
             st_bogus as u32, st_khandle as u32
-        );
+        )
+        .ok();
         display_ascii(log.as_bytes());
         STORM_STOP.store(true, Ordering::Release);
         return STATUS_UNSUCCESSFUL;
@@ -493,11 +494,12 @@ pub fn run_syscall_storm() -> NtStatus {
     // SAFETY: `mutator_h` is a live thread handle.
     let join_st = unsafe { NtWaitForSingleObject(mutator_h, 0, ptr::null()) };
     if join_st != STATUS_SUCCESS {
-        let _ = writeln!(
+        writeln!(
             log,
             "NKT storm FAIL: mutator join returned {:#x}",
             join_st as u32
-        );
+        )
+        .ok();
         display_ascii(log.as_bytes());
         return STATUS_UNSUCCESSFUL;
     }
@@ -515,33 +517,34 @@ pub fn run_syscall_storm() -> NtStatus {
     }
 
     if let Some((nr, st)) = bad_extra_status {
-        let _ = writeln!(
+        writeln!(
             log,
             "NKT storm FAIL: invalid service {nr:#x} returned {:#x} instead of STATUS_INVALID_SYSTEM_SERVICE",
             st as u32
-        );
+        ).ok();
         display_ascii(log.as_bytes());
         return STATUS_UNSUCCESSFUL;
     }
     if svcs_tested < 471 || svcs_tested as usize != STORM_SERVICES.len() {
-        let _ = writeln!(
+        writeln!(
             log,
             "NKT storm FAIL: tested {svcs_tested} services (expected >= 471 and == {})",
             STORM_SERVICES.len()
-        );
+        )
+        .ok();
         display_ascii(log.as_bytes());
         return STATUS_UNSUCCESSFUL;
     }
     let flips = MUTATOR_FLIPS.load(Ordering::Relaxed);
     if flips == 0 {
-        let _ = writeln!(log, "NKT storm FAIL: mutator thread performed 0 flips");
+        writeln!(log, "NKT storm FAIL: mutator thread performed 0 flips").ok();
         display_ascii(log.as_bytes());
         return STATUS_UNSUCCESSFUL;
     }
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT storm OK: {svcs_tested} services ({total_stack_args} stack args), {total_calls} hostile calls, mutator_flips={flips}"
-    );
+    ).ok();
     display_ascii(log.as_bytes());
     let (wbuf, wlen) = wide_buf::<64>("\\Device\\BootDevice\\storm.txt");
     write_transcript_file(&wbuf[..wlen], log.as_bytes());

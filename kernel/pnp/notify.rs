@@ -209,7 +209,7 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
         call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(block) };
+    unsafe { pool::free(block) }.ok();
 }
 
 /// One queued asynchronous PnP notification delivered in strict FIFO order.
@@ -300,7 +300,7 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
                     }
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(block) };
+                    unsafe { pool::free(block) }.ok();
                 }
             }
         }
@@ -746,7 +746,7 @@ unsafe fn free_report_unwind(ctx: *mut c_void) {
         let block = ctx.cast::<u8>();
         let device = (*ctx.cast::<Report>()).device;
         object::dereference(device as *mut u8);
-        let _ = pool::free(block);
+        pool::free(block).ok();
     }
 }
 
@@ -787,6 +787,6 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
             seh::call(callback, [context, 0, 0, 0], &guard);
         }
         object::dereference(device as *mut u8);
-        let _ = pool::free(block);
+        pool::free(block).ok();
     }
 }

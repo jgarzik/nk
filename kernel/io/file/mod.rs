@@ -162,11 +162,13 @@ pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
 pub unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
     // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     let flags = unsafe { &(*file).Flags };
-    let _ = flags.try_update(
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-        |cur| Some((cur & !mask) | (value & mask)),
-    );
+    flags
+        .try_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |cur| Some((cur & !mask) | (value & mask)),
+        )
+        .ok();
 }
 
 ///

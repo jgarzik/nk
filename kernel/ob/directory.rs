@@ -95,7 +95,7 @@ pub(crate) fn create_directory_object(
             let start = match super::resolve_namespace_root(root, name.is_empty(), rq) {
                 Ok(start) => start,
                 Err(status) => {
-                    let _ = directory_handle.write(Handle::NULL);
+                    directory_handle.write(Handle::NULL).ok();
                     return Err(status.into());
                 }
             };
@@ -111,7 +111,7 @@ pub(crate) fn create_directory_object(
             let (held, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
-                    let _ = directory_handle.write(Handle::NULL);
+                    directory_handle.write(Handle::NULL).ok();
                     return Err(status.into());
                 }
             };
@@ -124,7 +124,7 @@ pub(crate) fn create_directory_object(
                 ) {
                     Ok(g) => g,
                     Err(status) => {
-                        let _ = directory_handle.write(Handle::NULL);
+                        directory_handle.write(Handle::NULL).ok();
                         return Err(status.into());
                     }
                 }
@@ -143,17 +143,17 @@ pub(crate) fn create_directory_object(
             ) {
                 Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    let _ = directory_handle.write(Handle::NULL);
+                    directory_handle.write(Handle::NULL).ok();
                     return Err(sd_err.into());
                 }
                 Err(status) => {
-                    let _ = directory_handle.write(Handle::NULL);
+                    directory_handle.write(Handle::NULL).ok();
                     return Err(status.into());
                 }
             }
         }
         Err(status) => {
-            let _ = directory_handle.write(Handle::NULL);
+            directory_handle.write(Handle::NULL).ok();
             return Err(status.into());
         }
     };
@@ -188,7 +188,7 @@ pub(crate) fn create_directory_object(
                 super::make_temporary_ref(&held);
             }
             drop(held);
-            let _ = directory_handle.write(Handle::NULL);
+            directory_handle.write(Handle::NULL).ok();
             Err(status.into())
         }
     }
@@ -424,7 +424,7 @@ pub(crate) fn query_symbolic_link_object(
         buf_out.copy_from_slice(nk_pod::as_bytes_slice(&target))?;
     }
     if usize::from(out_us.MaximumLength) >= bytes_len + 2 {
-        let _ = buf_out.write_slice_at(bytes_len, &[0u8; 2]);
+        buf_out.write_slice_at(bytes_len, &[0u8; 2]).ok();
     }
     out_us.Length = bytes_len as u16;
     link_target_out.write_unicode_string(out_us)?;
@@ -471,14 +471,14 @@ pub(crate) fn query_directory_object(
     ) {
         Ok(page) => page,
         Err(STATUS_NO_MORE_ENTRIES) => {
-            let _ = return_length.write_opt(0u32);
+            return_length.write_opt(0u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
         Err(st) => return Err(st.into()),
     };
     if page.entries.is_empty() {
         if let Some(needed) = page.needed_if_empty {
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
         }
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }

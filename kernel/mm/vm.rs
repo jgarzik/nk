@@ -1394,7 +1394,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_BASIC_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_BASIC_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1505,7 +1505,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_REGION_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_REGION_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1569,7 +1569,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_IMAGE_INFORMATION_CLASS => {
             let needed = size_of::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1606,7 +1606,7 @@ pub(crate) fn query_virtual_memory(
             };
             let byte_len = name.len() * 2;
             let needed = size_of::<nk_ntabi::io::UNICODE_STRING>() + byte_len + 2;
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if memory_information_length < needed {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
             }
@@ -2172,7 +2172,7 @@ pub(crate) fn read_virtual_memory(
         rem -= chunk;
     }
 
-    let _ = number_of_bytes_read.write_opt(copied);
+    number_of_bytes_read.write_opt(copied).ok();
     if nt_error(status) {
         Err(status.into())
     } else {
@@ -2230,7 +2230,7 @@ pub(crate) fn write_virtual_memory(
         rem -= chunk;
     }
 
-    let _ = number_of_bytes_written.write_opt(copied);
+    number_of_bytes_written.write_opt(copied).ok();
     if nt_error(status) {
         Err(status.into())
     } else {

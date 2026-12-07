@@ -112,7 +112,7 @@ pub unsafe extern "C" fn IoRegisterDeviceInterface(
                 )
             });
             if written.is_err() {
-                let _ = cm::delete_tree(&device_key);
+                cm::delete_tree(&device_key).ok();
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             interfaces.push(Interface {
@@ -167,13 +167,13 @@ fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
         if !nt_success(status) {
             return status;
         }
-        let _ = cm::write_path(&control, &[("Linked", REG_DWORD, &1u32.to_le_bytes())]);
+        cm::write_path(&control, &[("Linked", REG_DWORD, &1u32.to_le_bytes())]).ok();
     } else {
         let status = crate::ob::remove_link(&wide);
         if !nt_success(status) {
             return status;
         }
-        let _ = cm::write_path(&control, &[("Linked", REG_DWORD, &0u32.to_le_bytes())]);
+        cm::write_path(&control, &[("Linked", REG_DWORD, &0u32.to_le_bytes())]).ok();
     }
     STATUS_SUCCESS
 }
@@ -300,7 +300,7 @@ pub fn device_stopped(pdo: &Pdo, forgotten: bool) {
             if forgotten {
                 let gone = interfaces.swap_remove(i);
                 let (device_key, _) = keys(&gone.class, &gone.link);
-                let _ = cm::delete_tree(&device_key);
+                cm::delete_tree(&device_key).ok();
             } else {
                 i += 1;
             }

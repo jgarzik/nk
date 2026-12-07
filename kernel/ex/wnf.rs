@@ -494,7 +494,7 @@ pub unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) 
     // SAFETY: invalidate magic before freeing.
     unsafe { (&raw mut (*subscription.cast::<Subscription>()).magic).write(0) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(subscription.cast()) };
+    unsafe { pool::free(subscription.cast()) }.ok();
 }
 
 /// `ExQueryWnfStateData` (undocumented): read the data of a subscribed WNF
@@ -649,14 +649,14 @@ pub(crate) fn delete_wnf_state_name(rq: &Requestor<'_>, state_name: UserIn<'_, u
             if sub.state_name == name && (sub.event_mask & WNF_EVENT_DESTROYED) != 0 {
                 sub.pending_mask |= WNF_EVENT_DESTROYED;
                 if !notify_pids.contains(&sub.pid) {
-                    let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
+                    crate::rt::try_push(&mut notify_pids, sub.pid).ok();
                 }
             }
         }
         let mut wakes = Vec::new();
         for npid in notify_pids {
             if let Some(ev) = g.event_for(npid) {
-                let _ = crate::rt::try_push(&mut wakes, ev);
+                crate::rt::try_push(&mut wakes, ev).ok();
             }
         }
         g.shrink_if_empty();
@@ -754,14 +754,14 @@ pub(crate) fn update_wnf_state_data(
             if sub.state_name == name && (sub.event_mask & WNF_EVENT_DATA_CHANGED) != 0 {
                 sub.pending_mask |= WNF_EVENT_DATA_CHANGED;
                 if !notify_pids.contains(&sub.pid) {
-                    let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
+                    crate::rt::try_push(&mut notify_pids, sub.pid).ok();
                 }
             }
         }
         let mut wakes = Vec::new();
         for npid in notify_pids {
             if let Some(ev) = g.event_for(npid) {
-                let _ = crate::rt::try_push(&mut wakes, ev);
+                crate::rt::try_push(&mut wakes, ev).ok();
             }
         }
         wakes
@@ -802,14 +802,14 @@ pub(crate) fn delete_wnf_state_data(
                 if sub.state_name == name && (sub.event_mask & WNF_EVENT_DATA_CHANGED) != 0 {
                     sub.pending_mask |= WNF_EVENT_DATA_CHANGED;
                     if !notify_pids.contains(&sub.pid) {
-                        let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
+                        crate::rt::try_push(&mut notify_pids, sub.pid).ok();
                     }
                 }
             }
             let mut wakes = Vec::new();
             for npid in notify_pids {
                 if let Some(ev) = g.event_for(npid) {
-                    let _ = crate::rt::try_push(&mut wakes, ev);
+                    crate::rt::try_push(&mut wakes, ev).ok();
                 }
             }
             wakes

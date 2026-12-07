@@ -135,7 +135,7 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
             }
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buffer) };
+        unsafe { pool::free(buffer) }.ok();
         if needs_more {
             let needed = reply
                 .first_chunk::<NEEDED_ONLY>()
@@ -723,14 +723,14 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -739,7 +739,7 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
             let total = written.min(buf_size);
             if total > caller_size || out_buffer.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(buf) };
+                unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total as u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -750,11 +750,11 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
                 in_out_buffer_size.write_unaligned(total as u32);
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buf) };
+        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
@@ -812,14 +812,14 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
         };
         if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -828,7 +828,7 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
             let total = written.min(buf_size);
             if total > caller_size || out_buffer.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(buf) };
+                unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total as u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -839,11 +839,11 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
                 in_out_buffer_size.write_unaligned(total as u32);
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buf) };
+        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
@@ -1008,14 +1008,14 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             let out_need = (needed as usize).saturating_sub(data_block_offset);
             // SAFETY: per the contract.
             unsafe { out_buffer_size.write_unaligned(out_need as u32) };
@@ -1031,7 +1031,7 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
             };
             if out_len > caller_out_size || (out_len > 0 && in_out_buffer.is_null()) {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(buf) };
+                unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
                 unsafe { out_buffer_size.write_unaligned(out_len as u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -1039,7 +1039,7 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
             if out_len > 0 {
                 if out_off.saturating_add(out_len) > buf_size {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(buf) };
+                    unsafe { pool::free(buf) }.ok();
                     return STATUS_UNSUCCESSFUL;
                 }
                 // SAFETY: `in_out_buffer` has `caller_out_size >= out_len` bytes,
@@ -1051,11 +1051,11 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
             // SAFETY: per the contract.
             unsafe { out_buffer_size.write_unaligned(out_len as u32) };
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(buf) };
+            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buf) };
+        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND

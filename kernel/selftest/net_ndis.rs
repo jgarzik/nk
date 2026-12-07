@@ -849,7 +849,7 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                 let mdl = unsafe { (api.alloc_mdl)(binding, tx_buf.cast(), 60) };
                 if mdl.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(tx_buf) };
+                    unsafe { pool::free(tx_buf) }.ok();
                     // SAFETY: `nbl_pool` is valid and has no outstanding NBLs.
                     unsafe { (api.free_nbl_pool)(nbl_pool) };
                     return Err(alloc::string::String::from("NdisAllocateMdl returned null"));
@@ -860,7 +860,7 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                     // SAFETY: free the MDL and NBL pool on allocation failure.
                     unsafe {
                         (api.free_mdl)(mdl);
-                        let _ = pool::free(tx_buf);
+                        pool::free(tx_buf).ok();
                         (api.free_nbl_pool)(nbl_pool);
                     }
                     return Err(alloc::string::String::from(
@@ -884,7 +884,7 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
                     }
                 } else {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(tx_buf) };
+                    unsafe { pool::free(tx_buf) }.ok();
                     // SAFETY: destroy NBL pool before returning timeout error.
                     unsafe { (api.free_nbl_pool)(nbl_pool) };
                     return Err(alloc::format!(
@@ -904,7 +904,7 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
             }
 
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(tx_buf) };
+            unsafe { pool::free(tx_buf) }.ok();
             // SAFETY: all NBLs have been freed before destroying the pool.
             unsafe { (api.free_nbl_pool)(nbl_pool) };
 

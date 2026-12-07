@@ -865,7 +865,7 @@ pub unsafe extern "C" fn IoQueryInformationByName(
         };
         if !nt_success(open_st) {
             if !caller_iosb.is_null() {
-                let _ = caller_iosb.write_iosb(iosb);
+                caller_iosb.write_iosb(iosb).ok();
             }
             return open_st;
         }
@@ -2071,7 +2071,7 @@ pub fn set_ea_file(
             Status: status,
             Information: err_off,
         };
-        let _ = io_status_block.write_iosb(iosb);
+        io_status_block.write_iosb(iosb).ok();
         return Err(status.into());
     }
     let r =
@@ -2153,7 +2153,7 @@ pub fn set_quota_information_file(
             Status: status,
             Information: off,
         };
-        let _ = io_status_block.write_iosb(iosb);
+        io_status_block.write_iosb(iosb).ok();
         return Err(status.into());
     }
     let r = file::set_quota_captured(file_handle.as_u64(), &captured, rq)

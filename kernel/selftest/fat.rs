@@ -1254,7 +1254,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             for p in [p0, p1, r0, r1] {
                 if !p.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { crate::mm::pool::free(p) };
+                    unsafe { crate::mm::pool::free(p) }.ok();
                 }
             }
             return Err("out of pool for scatter/gather test");
@@ -1373,7 +1373,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         })();
         for p in [p0, p1, r0, r1] {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { crate::mm::pool::free(p) };
+            unsafe { crate::mm::pool::free(p) }.ok();
         }
         sg_res?;
     }
@@ -2419,7 +2419,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             ..OpenRequest::new("\\??\\C:")
         };
         let (vol_h, _) = file::open(&vol_req).map_err(|_| "open C: for KTM remount failed")?;
-        let _ = file::flush(vol_h);
+        file::flush(vol_h).ok();
         let dm = file::fs_control(
             vol_h,
             0x0009_0020, /* FSCTL_DISMOUNT_VOLUME */
@@ -2669,7 +2669,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             close_ptm2();
             "open C: for durability-failure dismount failed"
         })?;
-        let _ = file::flush(dm_vol_h);
+        file::flush(dm_vol_h).ok();
         let dm_res = file::fs_control(
             dm_vol_h,
             0x0009_0020, /* FSCTL_DISMOUNT_VOLUME */
@@ -3140,7 +3140,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             return Err("partial-fail test: ZwCreateFile WAL failed");
                         }
                         let wr = crate::io::file::write_at(h.as_u64(), 0, data);
-                        let _ = crate::io::file::flush(h.as_u64());
+                        crate::io::file::flush(h.as_u64()).ok();
                         let _ = zw::ZwClose(h);
                         match wr {
                             Ok(r) if nt_success(r.status) && r.information == data.len() => Ok(()),

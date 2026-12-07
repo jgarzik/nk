@@ -125,9 +125,11 @@ mod embedded_tests {
     static HIGH_FIRES_LOW: AtomicU32 = AtomicU32::new(0);
 
     fn trace(event: u32) {
-        let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-            Some(t << 4 | event)
-        });
+        TRACE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                Some(t << 4 | event)
+            })
+            .ok();
     }
 
     fn low_handler(_: u32) {

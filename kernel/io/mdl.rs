@@ -252,7 +252,7 @@ struct CacheProtoPin(u64);
 impl CacheProtoPin {
     fn into_raw(self) -> u64 {
         let frame = self.0;
-        let _ = core::mem::ManuallyDrop::new(self);
+        let _disarmed = core::mem::ManuallyDrop::new(self);
         frame
     }
 }
@@ -326,7 +326,7 @@ struct FreshMdlGuard(NonNull<MDL>);
 impl FreshMdlGuard {
     fn into_non_null(self) -> NonNull<MDL> {
         let ptr = self.0;
-        let _ = core::mem::ManuallyDrop::new(self);
+        let _disarmed = core::mem::ManuallyDrop::new(self);
         ptr
     }
 }

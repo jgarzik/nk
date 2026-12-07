@@ -1935,7 +1935,7 @@ nk_user_stub_cb_end:
                 // still reports `PAGE_READWRITE` on both clean page 0 (post-reset)
                 // and read-faulted page 1, and that `VirtualProtect` preserves
                 // both the reported `old_protect` and write-watch tracking.
-                let _ = user_read_pod::<u32>(ww_base.addr() + mm::PAGE_SIZE);
+                user_read_pod::<u32>(ww_base.addr() + mm::PAGE_SIZE).ok();
                 let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
                 let mut ww_ret = 0usize;
                 let st_q0 = zw::ZwQueryVirtualMemory(
@@ -1971,7 +1971,7 @@ nk_user_stub_cb_end:
                 // AP_RO write-watch fault on arm64) and verify NtGetWriteWatch +
                 // NtResetWriteWatch track and clear it.
                 let ww_val2 = 0xDEAD_BEEFu32;
-                let _ = user_write_pod(ww_base.addr(), &ww_val2);
+                user_write_pod(ww_base.addr(), &ww_val2).ok();
                 let mut count3 = addrs.len();
                 let st_gw3 = zw::ZwGetWriteWatch(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -2031,7 +2031,7 @@ nk_user_stub_cb_end:
                     core::ptr::null_mut(),
                 );
                 if zmdl.is_null() {
-                    let _ = mm::pool::free(zbuf);
+                    mm::pool::free(zbuf).ok();
                     return Err("IoAllocateMdl for MmMdlPagesAreZero failed");
                 }
                 crate::io::mdl::MmBuildMdlForNonPagedPool(zmdl);
@@ -2039,7 +2039,7 @@ nk_user_stub_cb_end:
                 zbuf.add(123).write(0x5A);
                 let not_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
                 crate::io::mdl::IoFreeMdl(zmdl);
-                let _ = mm::pool::free(zbuf);
+                mm::pool::free(zbuf).ok();
                 if all_zero != 1 || not_zero != 0 {
                     return Err("MmMdlPagesAreZero returned wrong result");
                 }
@@ -2171,8 +2171,7 @@ nk_user_stub_cb_end:
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
             SEC_COMMIT, SECTION_ALL_ACCESS, SECTION_BASIC_INFORMATION,
-            SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION,
-            SECTION_IMAGE_INFORMATION_CLASS, VIEW_UNMAP,
+            SECTION_BASIC_INFORMATION_CLASS, SECTION_IMAGE_INFORMATION_CLASS, VIEW_UNMAP,
         };
         use nk_ntabi::ob::OBJECT_ATTRIBUTES;
         use nk_ntabi::status::STATUS_IMAGE_NOT_AT_BASE;
@@ -2364,7 +2363,6 @@ nk_user_stub_cb_end:
                     return Err("SECTION_IMAGE_INFORMATION mismatch");
                 }
                 let _ = SECTION_IMAGE_INFORMATION_CLASS;
-                let _ = size_of::<SECTION_IMAGE_INFORMATION>();
 
                 // First mapping lands at preferred base (`STATUS_SUCCESS`).
                 let (base1, sz1, st1) = mm::view::map_view_in_space(
@@ -4073,9 +4071,10 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     // so `nkt.exe`'s `ob.dir` test matches a booted Windows system.
     crate::test::keeps_what_it_started();
     let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
-    let _ = super::with_kernel_rq(|krq| {
+    super::with_kernel_rq(|krq| {
         crate::ob::create_directory_with_sd_ref(None, &kd_dir, true, true, None, krq)
-    });
+    })
+    .ok();
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
     let _ = crate::ob::insert_link(&kd_link, &kd_target);

@@ -965,14 +965,15 @@ mod tests {
                     let _ = crate::sid::app_container_sid_type(owner);
                     let _ = crate::sid::app_container_parent(owner);
                 }
-                let _ = crate::descriptor::query_security(
+                crate::descriptor::query_security(
                     Some(&parts),
                     OWNER_SECURITY_INFORMATION
                         | GROUP_SECURITY_INFORMATION
                         | DACL_SECURITY_INFORMATION
                         | SACL_SECURITY_INFORMATION,
                     &mut qbuf,
-                );
+                )
+                .ok();
                 let _ = crate::access::access_check(&crate::access::Request {
                     descriptor: &parts,
                     token: &tok,
@@ -1045,8 +1046,8 @@ mod tests {
                     .take(96)
                     .map(|&b| char::from(0x20 + (b % 95)))
                     .collect();
-                let _ = crate::sddl::parse(&s);
-                let _ = crate::sddl::parse_sid(&s);
+                crate::sddl::parse(&s).ok();
+                crate::sddl::parse_sid(&s).ok();
             }
         }
     }

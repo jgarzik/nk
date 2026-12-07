@@ -496,7 +496,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
         UserFrame::new(frame).apply_context(ctx);
     }
     if test_alert {
-        let _ = crate::ke::apc::test_alert(rq);
+        crate::ke::apc::test_alert(rq).ok();
     }
     thread::set_force_iret(true);
     Ok(NtSuccess::SUCCESS)

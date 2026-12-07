@@ -149,15 +149,16 @@ fn connect_port_inner(
                     .map_or(0u64, |s| s.remote_view_base);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
                 pv.ViewRemoteBase = UserVa::from_usize(remote_usize);
-                let _ = client_view_out.write(*pv);
+                client_view_out.write(*pv).ok();
             }
             if let Some(ref mut out) = conn_info_out {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {
-                    let _ = out.copy_from_slice(&payload[..copy]);
+                    out.copy_from_slice(&payload[..copy]).ok();
                 }
-                let _ = connection_information_length
-                    .write(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+                connection_information_length
+                    .write(u32::try_from(payload.len()).unwrap_or(u32::MAX))
+                    .ok();
             }
             if !max_message_length.is_null() {
                 let max_l = STATE
@@ -166,7 +167,7 @@ fn connect_port_inner(
                     .basic_info(connected.client_id)
                     .map(|i| u32::try_from(i.3).unwrap_or(u32::MAX))
                     .unwrap_or(4096);
-                let _ = max_message_length.write(max_l);
+                max_message_length.write(max_l).ok();
             }
             let pending = reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?;
             pending.publish_to(port_handle)?;

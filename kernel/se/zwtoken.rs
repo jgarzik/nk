@@ -604,7 +604,9 @@ pub fn privilege_check(
         if tok_ref.privilege_enabled(luid) {
             matched += 1;
             entry.Attributes |= 0x8000_0000; // SE_PRIVILEGE_USED_FOR_ACCESS
-            let _ = out_entries.write_at(i * size_of::<LUID_AND_ATTRIBUTES>(), entry);
+            out_entries
+                .write_at(i * size_of::<LUID_AND_ATTRIBUTES>(), entry)
+                .ok();
         }
     }
     let ok = if count == 0 {

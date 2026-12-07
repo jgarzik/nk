@@ -337,7 +337,7 @@ fn requery(eng: &EngineHeld, pdo: &Pdo) {
 /// Every boot-start driver has had its turn: from now on a driver is
 /// loaded when a device needs it.
 pub fn boot_drivers_loaded() {
-    let _ = BOOT_DRIVERS_LOADED.try_init(());
+    BOOT_DRIVERS_LOADED.try_init(()).ok();
     settle();
 }
 
@@ -881,7 +881,7 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
         if requirements != found.requirements {
             node::with(pdo_addr, |node| node.requirements = requirements);
             if let Some(now) = node::get(pdo_addr) {
-                let _ = registry::write_identity(&now);
+                registry::write_identity(&now).ok();
             }
         }
     }
@@ -1090,7 +1090,7 @@ impl Drop for Handed {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { crate::mm::pool::free(self.0) };
+            unsafe { crate::mm::pool::free(self.0) }.ok();
         }
     }
 }
@@ -1513,7 +1513,7 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
             format_args!("no memory for its resources"),
         );
     };
-    let _ = registry::write_allocation(&found.instance, &filtered, &given.raw);
+    registry::write_allocation(&found.instance, &filtered, &given.raw).ok();
     if !given.connection.is_empty()
         && registry::write_connection(&found.instance, &given.connection).is_err()
     {
@@ -1562,10 +1562,10 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
         node.state = State::Started;
     });
     if let Some(now) = node::get(pdo_addr) {
-        let _ = registry::write_identity(&now);
+        registry::write_identity(&now).ok();
     }
     if let Some(service) = &found.service {
-        let _ = registry::service_serves(service, &found.instance);
+        registry::service_serves(service, &found.instance).ok();
     }
     // The interfaces its drivers enabled while it started exist now.
     super::interface::device_started(pdo);

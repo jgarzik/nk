@@ -427,7 +427,7 @@ pub unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_void) {
     unsafe {
         let object = sync.read_unaligned();
         if !object.is_null() {
-            let _ = pool::free(object.cast());
+            pool::free(object.cast()).ok();
             sync.write_unaligned(core::ptr::null_mut());
         }
     }

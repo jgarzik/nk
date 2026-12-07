@@ -259,7 +259,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
                 slp_typ,
             })
         });
-    let _ = ACPI_S5.try_init(s5);
+    ACPI_S5.try_init(s5).ok();
     let platform = PLATFORM.init(Platform {
         cpus,
         ncpus: n,

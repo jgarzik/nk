@@ -35,7 +35,8 @@ unsafe fn word<'a>(lock: *mut EX_SPIN_LOCK) -> &'a AtomicU32 {
 fn spin(word: &AtomicU32, seen: u32) {
     if let Some(noted) = spinlock::note_contended(seen) {
         // Lost to another change, the note is left for the next turn.
-        let _ = word.compare_exchange_weak(seen, noted, Ordering::Relaxed, Ordering::Relaxed);
+        word.compare_exchange_weak(seen, noted, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
     }
     core::hint::spin_loop();
 }

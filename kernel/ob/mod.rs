@@ -414,7 +414,7 @@ pub unsafe fn remove_alias(path: &[u16], body: *mut u8) {
                 && matches!(outcome.found, Found::Object(e) if e.0 == body && !e.1)
     );
     if is_matching_alias {
-        let _ = ns.tree.remove(None, path, OPTIONS);
+        ns.tree.remove(None, path, OPTIONS).ok();
     }
 }
 
@@ -1328,7 +1328,7 @@ fn create_directory_with_sd_inner(
     if path.is_empty() {
         let dir = ns.tree.new_directory().map_err(status)?;
         if !record(&mut ns, dir, body) {
-            let _ = ns.tree.release(dir);
+            ns.tree.release(dir).ok();
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         // SAFETY: the object made above.
@@ -1343,7 +1343,7 @@ fn create_directory_with_sd_inner(
         Ok(dir) => {
             if !record(&mut ns, dir, body) {
                 ns.tree.detach(dir);
-                let _ = ns.tree.release(dir);
+                ns.tree.release(dir).ok();
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             let parent = ns

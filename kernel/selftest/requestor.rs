@@ -276,7 +276,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
     };
     if created != 0 {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver.cast()) };
+        unsafe { pool::free(driver.cast()) }.ok();
         return Err("could not create the test device");
     }
     // SAFETY: `device_object` was just created above.
@@ -293,7 +293,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         count
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result.and_then(|n| match open {
         0 => Ok(n),
         _ => Err("a file closed for good still holds its device"),
@@ -621,8 +621,8 @@ fn copy_out_fault() -> Result<u32, &'static str> {
         )
         .ok_or("decoy_iosb_r invalid")?;
         let zeros = [0u8; 8];
-        let _ = user::copy_to_user(out_r, &zeros);
-        let _ = user::copy_to_user(decoy_r, &zeros);
+        user::copy_to_user(out_r, &zeros).ok();
+        user::copy_to_user(decoy_r, &zeros).ok();
 
         // 1. Synchronous buffered IOCTL where driver overwrites `UserBuffer`.
         let r_sync = file::user_control(
@@ -634,19 +634,19 @@ fn copy_out_fault() -> Result<u32, &'static str> {
         );
         let mut got_out = [0u8; 8];
         let mut got_decoy = [0u8; 8];
-        let _ = user::copy_from_user(&mut got_out, out_r);
-        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        user::copy_from_user(&mut got_out, out_r).ok();
+        user::copy_from_user(&mut got_decoy, decoy_r).ok();
         if r_sync != came_back(STATUS_SUCCESS) || got_out != [0xA5; 8] || got_decoy != [0u8; 8] {
             file::close(h);
             return Err("sync completion followed driver-rewritten IRP.UserBuffer");
         }
 
         // 2. Asynchronous buffered IOCTL where driver overwrites both `UserBuffer` and `UserIosb`.
-        let _ = user::copy_to_user(out_r, &zeros);
-        let _ = user::copy_to_user(decoy_r, &zeros);
+        user::copy_to_user(out_r, &zeros).ok();
+        user::copy_to_user(decoy_r, &zeros).ok();
         let pending_iosb = [0xFFu8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
-        let _ = user::copy_to_user(iosb_r, &pending_iosb);
-        let _ = user::copy_to_user(decoy_iosb_r, &pending_iosb);
+        user::copy_to_user(iosb_r, &pending_iosb).ok();
+        user::copy_to_user(decoy_iosb_r, &pending_iosb).ok();
         let user_rq = crate::svc::capture::Requestor::user();
         let run_async =
             |in_buf, out_buf, iosb: *mut IO_STATUS_BLOCK| -> Result<NTSTATUS, &'static str> {
@@ -687,12 +687,12 @@ fn copy_out_fault() -> Result<u32, &'static str> {
             output,
             out_ptr.wrapping_add(0x0080).cast(),
         );
-        let _ = user::copy_from_user(&mut got_out, out_r);
-        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+        user::copy_from_user(&mut got_out, out_r).ok();
+        user::copy_from_user(&mut got_decoy, decoy_r).ok();
         let mut got_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
         let mut got_decoy_iosb = [0u8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
-        let _ = user::copy_from_user(&mut got_iosb, iosb_r);
-        let _ = user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r);
+        user::copy_from_user(&mut got_iosb, iosb_r).ok();
+        user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r).ok();
         if r_async != Ok(STATUS_SUCCESS)
             || got_out != [0xA5; 8]
             || got_decoy != [0u8; 8]
@@ -704,11 +704,11 @@ fn copy_out_fault() -> Result<u32, &'static str> {
 
         // 3. Non-input user IRP + null-IOSB async IRP: driver forging
         // `IRP_INPUT_OPERATION`, `UserBuffer`, or `UserIosb` must not redirect copy-out.
-        let _ = user::copy_to_user(decoy_r, &zeros);
-        let _ = user::copy_to_user(decoy_iosb_r, &pending_iosb);
-        let _ = run_async(output, file::Buffer::NONE, core::ptr::null_mut());
-        let _ = user::copy_from_user(&mut got_decoy, decoy_r);
-        let _ = user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r);
+        user::copy_to_user(decoy_r, &zeros).ok();
+        user::copy_to_user(decoy_iosb_r, &pending_iosb).ok();
+        run_async(output, file::Buffer::NONE, core::ptr::null_mut()).ok();
+        user::copy_from_user(&mut got_decoy, decoy_r).ok();
+        user::copy_from_user(&mut got_decoy_iosb, decoy_iosb_r).ok();
         if got_decoy != [0u8; 8] || got_decoy_iosb != pending_iosb {
             return Err("non-input or null-IOSB user IRP fell back to driver-forged targets");
         }
@@ -738,8 +738,8 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                     complete_with(t_irp, STATUS_SUCCESS, info);
                 }
             };
-            let _ = user::copy_to_user(out_r, &zeros);
-            let _ = user::copy_to_user(decoy_r, &zeros);
+            user::copy_to_user(out_r, &zeros).ok();
+            user::copy_to_user(decoy_r, &zeros).ok();
             run_once(out_ptr.cast(), 0, true);
             // SAFETY: `t_irp` was just completed and kept for reuse/reinit.
             unsafe {
@@ -752,8 +752,8 @@ fn copy_out_fault() -> Result<u32, &'static str> {
             run_once(out_ptr.wrapping_add(0x1000).cast(), 8, false);
             // SAFETY: `t_irp` was just completed and kept for this free.
             unsafe { irp::free(t_irp) };
-            let _ = user::copy_from_user(&mut got_out, out_r);
-            let _ = user::copy_from_user(&mut got_decoy, decoy_r);
+            user::copy_from_user(&mut got_out, out_r).ok();
+            user::copy_from_user(&mut got_decoy, decoy_r).ok();
             reuse_ok &= got_out == [0u8; 8] && got_decoy == [0x3C; 8];
         }
         if !reuse_ok {

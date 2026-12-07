@@ -595,10 +595,11 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
                 let mut dmio = [0u8; 24];
                 dmio[..8].copy_from_slice(b"DMIO:ID:");
                 dmio[8..24].copy_from_slice(&info.system_partition.sig);
-                let _ = write_path(
+                write_path(
                     "Machine\\System\\MountedDevices",
                     &[("\\DosDevices\\X:", 3 /* REG_BINARY */, &dmio)],
-                );
+                )
+                .ok();
             }
             Ok(())
         }
@@ -1215,7 +1216,7 @@ pub fn delete_value(path: &str, name: &str) {
         .ok()
         .and_then(|key| {
             hive.delete_value(key, &name).ok()?;
-            let _ = hive.set_last_write(key, now);
+            hive.set_last_write(key, now).ok();
             Some((key, notify::changed(&hive, key, CHANGE_LAST_SET)))
         });
     if changed_key.is_some() {
@@ -1520,7 +1521,7 @@ fn create_below_id(
         let explicit = match explicit_sd {
             Ok(e) => e,
             Err(sd_err) => {
-                let _ = hive.delete(key);
+                hive.delete(key).ok();
                 return Err(sd_err);
             }
         };
@@ -1554,7 +1555,7 @@ fn create_below_id(
                                 & KEY_CREATE_SUB_KEY)
                                 == 0
                         {
-                            let _ = hive.delete(key);
+                            hive.delete(key).ok();
                             return Err(STATUS_ACCESS_DENIED);
                         }
                         None
@@ -1592,7 +1593,7 @@ fn create_below_id(
                     kernel_mode: false,
                 });
                 if out.status != nk_se::access::Status::Success {
-                    let _ = hive.delete(key);
+                    hive.delete(key).ok();
                     return Err(match out.status {
                         nk_se::access::Status::BadImpersonationLevel => {
                             STATUS_BAD_IMPERSONATION_LEVEL
@@ -1613,7 +1614,7 @@ fn create_below_id(
             }) {
                 Ok(bytes) => Some(bytes),
                 Err(assign_err) => {
-                    let _ = hive.delete(key);
+                    hive.delete(key).ok();
                     return Err(match assign_err {
                         nk_se::assign::AssignError::InvalidOwner => STATUS_INVALID_OWNER,
                         nk_se::assign::AssignError::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
@@ -1632,7 +1633,7 @@ fn create_below_id(
         if let Err(error) = secured.and_then(|()| stamp_new(&mut hive, key, now)) {
             // Without its class or security descriptor it is not the key that
             // was asked for: nothing has seen it yet, and it has no subkeys.
-            let _ = hive.delete(key);
+            hive.delete(key).ok();
             return Err(status(error));
         }
         assigned_bytes
@@ -2298,9 +2299,9 @@ mod embedded_tests {
             let mut live = HIVE.lock();
             if let Ok((child_id, _, _)) = create_res {
                 live.closed(child_id);
-                let _ = live.delete(child_id);
+                live.delete(child_id).ok();
             }
-            let _ = live.delete(parent_id);
+            live.delete(parent_id).ok();
         }
         if create_res.err() != Some(STATUS_ACCESS_DENIED) {
             return Err(

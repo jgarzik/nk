@@ -439,8 +439,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
     ensure_dir("\\??\\C:\\nk");
 
     let mut log = LogBuf::new();
-    let _ = writeln!(log, "WIN32-CON-PID={pid}");
-    let _ = writeln!(log, "WIN32-CON-SESSION={sid}");
+    writeln!(log, "WIN32-CON-PID={pid}").ok();
+    writeln!(log, "WIN32-CON-SESSION={sid}").ok();
 
     let (app, _) = encode_wide_nul::<64>("C:\\Windows\\System32\\cmd.exe");
     let (mut cmdline, _) = encode_wide_nul::<64>("C:\\Windows\\System32\\cmd.exe");
@@ -495,10 +495,10 @@ pub extern "C" fn mainCRTStartup() -> ! {
     if !created {
         // SAFETY: query last error immediately after failed `CreateProcessW`.
         let err = unsafe { GetLastError() };
-        let _ = writeln!(log, "WIN32-CON-CREATE=FAIL err={err}");
+        writeln!(log, "WIN32-CON-CREATE=FAIL err={err}").ok();
         display_ascii("nkcon(S1): CreateProcessW(cmd.exe) FAILED\r\n");
     } else {
-        let _ = writeln!(log, "WIN32-CON-CMD-PID={}", pi.dw_process_id);
+        writeln!(log, "WIN32-CON-CMD-PID={}", pi.dw_process_id).ok();
         display_ascii("nkcon(S1): cmd.exe spawned, waiting for ConsoleWindowClass\r\n");
 
         let (cls, _) = encode_wide_nul::<32>("ConsoleWindowClass");
@@ -514,7 +514,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
             sleep_ms(100);
         }
 
-        let _ = writeln!(log, "WIN32-CON-HWND={:#x}", con_hwnd as usize);
+        writeln!(log, "WIN32-CON-HWND={:#x}", con_hwnd as usize).ok();
         if !con_hwnd.is_null() {
             // SAFETY: bring console window to foreground for USB HID input.
             let _ = unsafe { SetForegroundWindow(con_hwnd) };
@@ -536,10 +536,11 @@ pub extern "C" fn mainCRTStartup() -> ! {
         } else {
             false
         };
-        let _ = writeln!(
+        writeln!(
             log,
             "WIN32-CON-WAIT={wait_res:#x} WIN32-CON-EXIT={exit_code}"
-        );
+        )
+        .ok();
         if wait_res != WAIT_OBJECT_0 || !got_exit || exit_code != 7 {
             all_ok = false;
         }
@@ -551,9 +552,9 @@ pub extern "C" fn mainCRTStartup() -> ! {
     }
 
     if all_ok {
-        let _ = writeln!(log, "WIN32-CON-OK");
+        writeln!(log, "WIN32-CON-OK").ok();
     } else {
-        let _ = writeln!(log, "WIN32-CON-FAIL");
+        writeln!(log, "WIN32-CON-FAIL").ok();
     }
     let _ = write_file("\\??\\C:\\nk\\con_log.txt", log.as_bytes());
     display_ascii(if all_ok {

@@ -339,7 +339,7 @@ fn write_proof() -> Result<(), &'static str> {
         file::close(ch);
         return Err("write CHILD.TXT returned error");
     }
-    let _ = file::flush(ch);
+    file::flush(ch).ok();
     file::close(ch);
 
     // 2. Create NKWRITE.BIN, write hole + pattern + overwrite + truncate,
@@ -425,7 +425,7 @@ fn write_proof() -> Result<(), &'static str> {
         return Err("FileLinkInformation returned error");
     }
 
-    let _ = file::flush(wh);
+    file::flush(wh).ok();
     file::close(wh);
 
     // Verify reading back through the hard link matches byte-for-byte.

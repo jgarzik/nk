@@ -698,7 +698,7 @@ fn nt_access_check_core<'s>(
         // Single-fetch length already captured by the thunk.
         let l = ps.len_checked()? as u32;
         if l < size_of::<PRIVILEGE_SET>() as u32 {
-            let _ = psl.write(size_of::<PRIVILEGE_SET>() as u32);
+            psl.write(size_of::<PRIVILEGE_SET>() as u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         (l, Some((ps, psl)))
@@ -732,7 +732,7 @@ fn nt_access_check_core<'s>(
         let req_ps_len = size_of::<PRIVILEGE_SET>()
             + priv_count.saturating_sub(1) * size_of::<LUID_AND_ATTRIBUTES>();
         if (priv_buf_len as usize) < req_ps_len {
-            let _ = privilege_set_length.write(req_ps_len as u32);
+            privilege_set_length.write(req_ps_len as u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut ps_out = alloc::vec![0u8; req_ps_len];

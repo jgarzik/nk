@@ -364,15 +364,16 @@ pub fn service_stopped_serving(service: &str, instance: &str) {
         cm::delete_value(&key, &format!("{n}"));
     }
     let now = (kept.len() as u32).to_le_bytes();
-    let _ = cm::write_path(
+    cm::write_path(
         &key,
         &[
             ("Count", REG_DWORD, &now),
             ("NextInstance", REG_DWORD, &now),
         ],
-    );
+    )
+    .ok();
     for (n, known) in kept.iter().enumerate() {
-        let _ = cm::write_path(&key, &[(&format!("{n}"), REG_SZ, &ids::sz(known))]);
+        cm::write_path(&key, &[(&format!("{n}"), REG_SZ, &ids::sz(known))]).ok();
     }
 }
 
@@ -433,5 +434,5 @@ pub fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
 
 /// Take the device's interrupt connection data away.
 pub fn clear_connection(instance: &str) {
-    let _ = cm::delete_tree(&connection_key(instance));
+    cm::delete_tree(&connection_key(instance)).ok();
 }

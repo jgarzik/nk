@@ -616,7 +616,7 @@ pub fn set_information_thread(
                                 .checked_add(tls_off)
                                 .and_then(|base| base.checked_add((slot as usize) * 8))
                             {
-                                let _ = user.user_out::<u64>(cell_va).write(0u64);
+                                user.user_out::<u64>(cell_va).write(0u64).ok();
                             }
                         } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off)
                             && let Ok(exp_base) = user.user_in::<usize>(exp_ptr_va).read()
@@ -624,7 +624,7 @@ pub fn set_information_thread(
                             && let Some(cell_va) =
                                 exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
                         {
-                            let _ = user.user_out::<u64>(cell_va).write(0u64);
+                            user.user_out::<u64>(cell_va).write(0u64).ok();
                         }
                     }
                 };

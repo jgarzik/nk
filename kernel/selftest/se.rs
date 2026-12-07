@@ -614,7 +614,7 @@ fn device() -> Result<(), &'static str> {
         })()
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 

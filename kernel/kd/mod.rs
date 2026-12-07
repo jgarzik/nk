@@ -311,7 +311,7 @@ fn print_panic_uart(args: fmt::Arguments<'_>) {
         }
     }
     if let Some(&uart) = PANIC_UART.try_get() {
-        let _ = fmt::Write::write_fmt(&mut PanicUart(uart), args);
+        fmt::Write::write_fmt(&mut PanicUart(uart), args).ok();
     }
 }
 

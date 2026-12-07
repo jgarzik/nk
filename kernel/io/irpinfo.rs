@@ -318,9 +318,11 @@ pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
     unsafe {
         let slot = thread.cast::<u8>().add(CROSS_THREAD_FLAGS).cast::<u32>();
         let mask = !(7u32 << THREAD_IO_PRIORITY_SHIFT);
-        let _ = AtomicU32::from_ptr(slot).try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some((cur & mask) | (hint << THREAD_IO_PRIORITY_SHIFT))
-        });
+        AtomicU32::from_ptr(slot)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & mask) | (hint << THREAD_IO_PRIORITY_SHIFT))
+            })
+            .ok();
     }
     STATUS_SUCCESS
 }

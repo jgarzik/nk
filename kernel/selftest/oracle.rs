@@ -332,7 +332,7 @@ impl<'a> Replay<'a> {
             file::close(file);
         }
         for service in self.drivers.drain(..).rev() {
-            let _ = service::stop(service);
+            service::stop(service).ok();
         }
     }
 }
@@ -358,7 +358,7 @@ fn replay(name: &str, script: &str, windows: &str) -> Result<usize, String> {
                     stop.parameter
                 );
                 kprintln!("NK-NEG-ARMED {name}");
-                let _ = replay.step(step);
+                replay.step(step).ok();
                 return Err(format!("NK went on past `{step}`, where Windows stopped"));
             }
             let line = match replay.step(step) {

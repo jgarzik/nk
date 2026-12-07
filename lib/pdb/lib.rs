@@ -1017,16 +1017,20 @@ mod tests {
 
         // Cut the file short at every length: never a panic.
         for len in 0..good.len() {
-            let _ = Pdb::parse(&good[..len]).and_then(|p| p.types()?.layout("_S"));
+            Pdb::parse(&good[..len])
+                .and_then(|p| p.types()?.layout("_S"))
+                .ok();
         }
         // Corrupt each byte in turn: never a panic.
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] ^= 0xFF;
-            let _ = Pdb::parse(&bad).and_then(|p| {
-                let _ = p.info();
-                p.types()?.layout("_S")
-            });
+            Pdb::parse(&bad)
+                .and_then(|p| {
+                    p.info().ok();
+                    p.types()?.layout("_S")
+                })
+                .ok();
         }
 
         // Anything that is not a PDB at all.

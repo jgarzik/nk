@@ -579,7 +579,7 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
         let mut g = FILE_LOCK_SPIN.lock();
         let queued = g.take_waiters(lock_id);
         let mut out = Vec::new();
-        let _ = out.try_reserve_exact(queued.len());
+        out.try_reserve_exact(queued.len()).ok();
         for w in queued {
             // SAFETY: holding `FILE_LOCK_SPIN`.
             if unsafe { claim_waiting_irp(&mut g, w.irp) } && out.len() < out.capacity() {
@@ -629,7 +629,7 @@ pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     impl Drop for FileLockPoolGuard {
         fn drop(&mut self) {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { crate::mm::pool::free(self.0.cast()) };
+            unsafe { crate::mm::pool::free(self.0.cast()) }.ok();
         }
     }
     seh::drop_on_unwind(FileLockPoolGuard(lock), |_| {

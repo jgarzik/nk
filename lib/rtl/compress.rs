@@ -2239,8 +2239,8 @@ mod tests {
             // 1. Every truncation length across several output capacities.
             for len in 0..=good.len() {
                 for &cap in &[0usize, 1, 16, plain_len.saturating_sub(1), *plain_len, 1024] {
-                    let _ = decompress_buffer(*fmt, &good[..len], &mut out[..cap], 4096);
-                    let _ = decompress_fragment(*fmt, &good[..len], &mut out[..cap], 0, 4096);
+                    decompress_buffer(*fmt, &good[..len], &mut out[..cap], 4096).ok();
+                    decompress_fragment(*fmt, &good[..len], &mut out[..cap], 0, 4096).ok();
                 }
             }
             // 2. Every single-byte corruption (complement, zero, high-bit flip).
@@ -2249,8 +2249,8 @@ mod tests {
                 let orig = good[i];
                 for mutated in [orig ^ 0xFF, 0x00, orig ^ 0x80] {
                     bad[i] = mutated;
-                    let _ = decompress_buffer(*fmt, &bad, &mut out[..*plain_len + 64], 4096);
-                    let _ = decompress_fragment(*fmt, &bad, &mut out[..*plain_len + 64], 0, 4096);
+                    decompress_buffer(*fmt, &bad, &mut out[..*plain_len + 64], 4096).ok();
+                    decompress_fragment(*fmt, &bad, &mut out[..*plain_len + 64], 0, 4096).ok();
                 }
                 bad[i] = orig;
             }
@@ -2292,10 +2292,10 @@ mod tests {
             };
             let out_len = (next() as usize) % 513;
             let frag_off = (next() as u32) % 32;
-            let _ = decompress_buffer(fmt, &buf, &mut out[..out_len], chunk);
-            let _ = decompress_fragment(fmt, &buf, &mut out[..out_len], frag_off, chunk);
+            decompress_buffer(fmt, &buf, &mut out[..out_len], chunk).ok();
+            decompress_fragment(fmt, &buf, &mut out[..out_len], frag_off, chunk).ok();
             if iter < 500 {
-                let _ = compress_buffer(fmt, &buf, &mut out[..out_len], chunk);
+                compress_buffer(fmt, &buf, &mut out[..out_len], chunk).ok();
             }
         }
     }

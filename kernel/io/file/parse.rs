@@ -1240,7 +1240,7 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
         let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
         irp.as_view()
             .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-        let _ = submit(file, irp);
+        submit(file, irp).ok();
         set_file_flags(file, FO_CLEANUP_COMPLETE);
     }
 }
@@ -1308,7 +1308,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
                 let irp = request_must_succeed(file, IRP_MJ_CLOSE);
                 irp.as_view()
                     .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-                let _ = submit(file, irp);
+                submit(file, irp).ok();
             }
             let vpb = (*file).Vpb.cast::<VPB>();
             if !vpb.is_null() {
@@ -1324,7 +1324,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             // without allocating (no other references remain).
             let sfio_entries = core::mem::take(&mut *(*ext_ptr).sfio.lock());
             for (_, data) in sfio_entries {
-                let _ = pool::free(core::ptr::with_exposed_provenance_mut(data));
+                pool::free(core::ptr::with_exposed_provenance_mut(data)).ok();
             }
             let hint = (*ext_ptr)
                 .device_hint
@@ -1344,11 +1344,11 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             if !port.is_null() {
                 object::dereference(port.cast());
             }
-            let _ = pool::free(comp_ctx.cast());
+            pool::free(comp_ctx.cast()).ok();
         }
         let name = (*file).FileName.Buffer;
         if !name.is_null() {
-            let _ = pool::free(name.cast());
+            pool::free(name.cast()).ok();
         }
         (*file).Type = 0;
     }
@@ -1391,7 +1391,7 @@ pub unsafe extern "C" fn IoReplaceFileObjectName(
             Buffer: buf,
         };
         if !old.is_null() {
-            let _ = pool::free(old.cast());
+            pool::free(old.cast()).ok();
         }
     }
     STATUS_SUCCESS

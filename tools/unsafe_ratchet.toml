@@ -29,7 +29,7 @@ atomics = 150
 seq_cst = 71
 
 [selftest]
-unsafe_stmts = 6218
+unsafe_stmts = 6217
 per_the_contract = 69
 provenance = 96
 dot_body = 0

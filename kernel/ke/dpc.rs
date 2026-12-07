@@ -877,9 +877,11 @@ mod embedded_tests {
             u32::from(a1.addr() == 0x1111 && a2.addr() == 0x2222),
             Ordering::Relaxed,
         );
-        let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-            Some(t << 4 | context.addr() as u32)
-        });
+        TRACE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                Some(t << 4 | context.addr() as u32)
+            })
+            .ok();
         RUNS.fetch_add(1, Ordering::Release);
     }
 

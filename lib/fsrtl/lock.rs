@@ -273,7 +273,7 @@ impl LockTable {
         if let Some(out) = collect.as_deref_mut() {
             let n_ex = self.exclusive.iter().filter(|e| matches(e)).count();
             let n_sh = self.shared.iter().filter(|n| matches(&n.lock)).count();
-            let _ = out.try_reserve(n_ex + n_sh);
+            out.try_reserve(n_ex + n_sh).ok();
         }
         let mut removed_any = false;
         let mut write = 0usize;

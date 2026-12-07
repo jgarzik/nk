@@ -104,7 +104,7 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
                 Status: status,
                 Information: 0,
             };
-            let _ = deferred_iosb.complete_iosb(iosb);
+            deferred_iosb.complete_iosb(iosb).ok();
         }
         if let Some(ref event) = telling.event {
             wait::set_event_raw(event.as_ptr(), 0);

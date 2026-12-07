@@ -71,7 +71,7 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
                 return false;
             }
             if !(*base).Mapping.is_null() {
-                let _ = pool::free((*base).Mapping.cast());
+                pool::free((*base).Mapping.cast()).ok();
             }
             (*base).Mapping = array.cast();
             (*base).MaximumPairCount = room;
@@ -182,7 +182,7 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
         for block in [mutex.cast::<u8>(), array] {
             if !block.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(block) };
+                unsafe { pool::free(block) }.ok();
             }
         }
         // SAFETY: the caller's context; nothing is held.
@@ -217,8 +217,8 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
 pub unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
     // SAFETY: per the contract; both blocks are this module's.
     unsafe {
-        let _ = pool::free((*mcb).BaseMcb.Mapping.cast());
-        let _ = pool::free((*mcb).GuardedMutex.cast());
+        pool::free((*mcb).BaseMcb.Mapping.cast()).ok();
+        pool::free((*mcb).GuardedMutex.cast()).ok();
         (*mcb).BaseMcb.Mapping = core::ptr::null_mut();
         (*mcb).GuardedMutex = core::ptr::null_mut();
     }
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
     // SAFETY: per caller contract.
     unsafe {
         if !(*mcb).Mapping.is_null() {
-            let _ = pool::free((*mcb).Mapping.cast());
+            pool::free((*mcb).Mapping.cast()).ok();
             (*mcb).Mapping = core::ptr::null_mut();
         }
         (*mcb).PairCount = 0;

@@ -604,7 +604,7 @@ fn active_idle() -> Result<u32, &'static str> {
                 if fx::test_state(handle).serving != 0 {
                     // Suppress `Drop` on failure so `PoFxUnregisterDevice` does
                     // not deadlock instead of reporting FAIL.
-                    let _ = core::mem::ManuallyDrop::new(device);
+                    let _leaked = core::mem::ManuallyDrop::new(device);
                     return Err("ServingPin leaked across SEH unwind in PoFxActivateComponent");
                 }
             }

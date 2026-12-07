@@ -163,9 +163,11 @@ unsafe fn mount(cdo: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
         let location = (*request).CurrentStackLocation;
         let vpb = (*location).Parameters[0] as usize as *mut VPB;
         let refuser = cdo == REFUSER.load(Ordering::Acquire);
-        let _ = ASKED.try_update(Ordering::AcqRel, Ordering::Acquire, |a| {
-            Some(a << 2 | if refuser { 1 } else { 2 })
-        });
+        ASKED
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| {
+                Some(a << 2 | if refuser { 1 } else { 2 })
+            })
+            .ok();
         if refuser || (*vpb).RealDevice != DISK_DEVICE.load(Ordering::Acquire) {
             return complete(request, STATUS_UNRECOGNIZED_VOLUME, 0);
         }
@@ -483,9 +485,9 @@ fn run(r: &mut Report, _: &BootInfo) {
     });
     r.check("io.mount.raw-dismount", || raw_dismount_test(disk_driver));
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(fs_driver.cast()) };
+    unsafe { pool::free(fs_driver.cast()) }.ok();
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(disk_driver.cast()) };
+    unsafe { pool::free(disk_driver.cast()) }.ok();
 }
 
 const RACE_MAGIC: u64 = 0x4E4B_4653_5241_4345;
@@ -528,7 +530,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
     };
     let Some(disk) = create_device(disk_driver, None, FILE_DEVICE_DISK) else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(race_driver.cast()) };
+        unsafe { pool::free(race_driver.cast()) }.ok();
         return Err("no memory for the unregister-race disk");
     };
     RACE_STOP.store(false, Ordering::Release);
@@ -587,7 +589,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
         ke::wait::wait(Some(worker.cast()), None);
         object::dereference(worker.cast());
         device::IoDeleteDevice(disk);
-        let _ = pool::free(race_driver.cast());
+        pool::free(race_driver.cast()).ok();
     }
     ke::thread::settle(before);
 

@@ -127,7 +127,7 @@ pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *m
             inner.handles.drain_all()
         };
         core::ptr::drop_in_place(table);
-        let _ = pool::free(table.cast());
+        pool::free(table.cast()).ok();
         entries
     };
     // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.

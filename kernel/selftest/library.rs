@@ -171,7 +171,7 @@ fn refused() -> Result<(), &'static str> {
             Ok((error.status(), named))
         }
         Ok(()) => {
-            let _ = service::stop(BAD);
+            service::stop(BAD).ok();
             Err("a driver importing a name its library lacks was loaded")
         }
     };

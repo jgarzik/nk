@@ -102,7 +102,7 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         Err(first) => {
             // Another caller made it meanwhile: theirs is the list.
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { crate::mm::pool::free(list.cast()) };
+            unsafe { crate::mm::pool::free(list.cast()) }.ok();
             first
         }
     }

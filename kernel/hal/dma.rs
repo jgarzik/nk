@@ -311,7 +311,7 @@ unsafe fn common_buffer(
                 let pushed = {
                     let mut list = adapter_own.uncached_common.lock();
                     if list.try_reserve(1).is_ok() {
-                        let _ = list.try_push(alias);
+                        list.try_push(alias).ok();
                         Ok(())
                     } else {
                         Err(alias)
@@ -1014,7 +1014,7 @@ unsafe extern "C" fn GetScatterGatherList(
                 STATUS_SUCCESS
             }
             Err(status) => {
-                let _ = pool::free(buffer);
+                pool::free(buffer).ok();
                 status
             }
         }
@@ -1974,7 +1974,7 @@ unsafe extern "C" fn GetScatterGatherListEx(
                 STATUS_SUCCESS
             }
             Err(status) => {
-                let _ = pool::free(buffer);
+                pool::free(buffer).ok();
                 status
             }
         }

@@ -63,7 +63,7 @@ pub(crate) fn get_mui_registry_info(
     if !data_size.is_null() {
         let _initial_len = data.len_checked()?;
     }
-    let _ = data_size.write_opt(0u32);
+    data_size.write_opt(0u32).ok();
     Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
 }
 

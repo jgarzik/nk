@@ -203,7 +203,7 @@ pub fn query_information_process(
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
             const EXT_LEN: u32 = BASIC_LEN + 16; // `PROCESS_EXTENDED_BASIC_INFORMATION` (64 bytes)
             if length != BASIC_LEN && length != EXT_LEN {
-                let _ = return_length.write_opt(BASIC_LEN);
+                return_length.write_opt(BASIC_LEN).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let out_buf = information.into_out();
@@ -302,7 +302,7 @@ pub fn query_information_process(
         }
         1 => {
             if length != 48 && length != 88 {
-                let _ = return_length.write_opt(48u32);
+                return_length.write_opt(48u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut out = [0u8; 88];
@@ -324,7 +324,7 @@ pub fn query_information_process(
         }
         3 => {
             if length != 88 && length != 96 && length != 112 {
-                let _ = return_length.write_opt(88u32);
+                return_length.write_opt(88u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut out = [0u8; 112];
@@ -409,7 +409,7 @@ pub fn query_information_process(
         }
         61 => {
             if length != 1 {
-                let _ = return_length.write_opt(1u32);
+                return_length.write_opt(1u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             write_info_out(information.into_out(), length, return_length, &[0u8])
@@ -504,7 +504,9 @@ pub fn set_information_process(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut buf = [0u8; 64];
-            let _ = information.copy_to_slice_for_write(&mut buf[..length as usize])?;
+            information
+                .copy_to_slice_for_write(&mut buf[..length as usize])?
+                .ignore("ProcessMitigationPolicy set-info reads input payload only");
             let policy = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             if policy >= user::MAX_MITIGATION_POLICIES {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -1023,7 +1025,7 @@ pub fn create_thread_ex<'s>(
             th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st.into());
         }
-        let _ = ret_len.write_opt(size_of::<CLIENT_ID>());
+        ret_len.write_opt(size_of::<CLIENT_ID>()).ok();
     }
     if let Some((dst, size, ret_len)) = out_teb_addr
         && !dst.is_null()
@@ -1035,7 +1037,7 @@ pub fn create_thread_ex<'s>(
             th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st.into());
         }
-        let _ = ret_len.write_opt(size_of::<nk_ntabi::UserVa>());
+        ret_len.write_opt(size_of::<nk_ntabi::UserVa>()).ok();
     }
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);

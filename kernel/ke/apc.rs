@@ -970,9 +970,11 @@ mod embedded_tests {
     static TARGET: AtomicPtr<thread::Thread> = AtomicPtr::new(core::ptr::null_mut());
 
     fn note(event: u64) {
-        let _ = TRACE.try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
-            Some(t << 4 | event)
-        });
+        TRACE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+                Some(t << 4 | event)
+            })
+            .ok();
     }
 
     fn expect(level: u8) {

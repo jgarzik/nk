@@ -336,7 +336,7 @@ impl WskBuffer {
         let m = unsafe { mdl::IoAllocateMdl(ptr.cast(), len as u32, 0, 0, core::ptr::null_mut()) };
         if m.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(ptr) };
+            unsafe { pool::free(ptr) }.ok();
             return None;
         }
         // SAFETY: `m` describes the nonpaged pool block `ptr`.
@@ -369,7 +369,7 @@ impl Drop for WskBuffer {
         // SAFETY: `self.mdl` was allocated by `IoAllocateMdl`; free before pool block.
         unsafe { mdl::IoFreeMdl(self.mdl) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(self.ptr) };
+        unsafe { pool::free(self.ptr) }.ok();
     }
 }
 
@@ -382,7 +382,7 @@ fn close_socket(sock: *mut WskSocket, irp: &mut WskIrp) {
         let disp = (*sock).dispatch.cast::<WskProviderListenDispatch>();
         ((*disp).wsk_close_socket)(sock, irp.prepare())
     };
-    let _ = irp.wait(st, 5000);
+    irp.wait(st, 5000).ok();
 }
 
 fn wsk_send_all(
@@ -670,7 +670,7 @@ fn test_external(provider: &WskProviderNpi) -> Result<String, String> {
                     .cast::<WskProviderConnectionDispatch>();
                 ((*disp).wsk_disconnect)(conn_sock, core::ptr::null_mut(), 0, irp_a.prepare())
             };
-            let _ = irp_a.wait(disc_st, 3000);
+            irp_a.wait(disc_st, 3000).ok();
             Ok(())
         })();
 

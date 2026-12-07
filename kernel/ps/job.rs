@@ -666,7 +666,7 @@ pub(crate) fn query_information_job_object(
         return_length: UserOut<'_, u32>,
     ) -> NtResult {
         let needed = size_of::<T>() as u32;
-        let _ = return_length.write_opt(needed);
+        return_length.write_opt(needed).ok();
         if length < needed {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -738,7 +738,7 @@ pub(crate) fn query_information_job_object(
                 };
                 (count, needed, out_res)
             };
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             let (out, fit) = out_res?;
             info.copy_from_slice(&out)?;
             Ok(if fit < count {

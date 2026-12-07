@@ -685,7 +685,9 @@ fn handle_logger_control<'s>(
         }
         return Err(st.into());
     }
-    let _ = return_length.write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX));
+    return_length
+        .write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX))
+        .ok();
     NtSuccess::from_status(status)
 }
 
@@ -894,7 +896,9 @@ fn handle_realtime_connect(
         return Err(st.into());
     }
     drop(obj_ref);
-    let _ = return_length.write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX));
+    return_length
+        .write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX))
+        .ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -960,7 +964,7 @@ fn handle_realtime_disconnect(
     if !to_signal.is_empty() {
         signal_events(to_signal);
     }
-    let _ = return_length.write_opt(0u32);
+    return_length.write_opt(0u32).ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1011,7 +1015,7 @@ fn handle_register_proc_event(
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
-    let _ = return_length.write_opt(0u32);
+    return_length.write_opt(0u32).ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1169,7 +1173,9 @@ fn handle_register_um_guid(
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
-    let _ = return_length.write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX));
+    return_length
+        .write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX))
+        .ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1213,11 +1219,11 @@ fn handle_receive_notification(
     };
     let (pkt, more) = match res {
         Dequeue::Empty => {
-            let _ = return_length.write_opt(0u32);
+            return_length.write_opt(0u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
         Dequeue::TooSmall(need) => {
-            let _ = return_length.write_opt(need);
+            return_length.write_opt(need).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         Dequeue::Packet(p, m) => (p, m),
@@ -1237,7 +1243,9 @@ fn handle_receive_notification(
         }
         return Err(st.into());
     }
-    let _ = return_length.write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX));
+    return_length
+        .write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX))
+        .ok();
     Ok(if more {
         NtSuccess::MORE_ENTRIES
     } else {
@@ -1403,7 +1411,7 @@ fn handle_send_notification(
     } else {
         0u32
     };
-    let _ = return_length.write_opt(copy_out);
+    return_length.write_opt(copy_out).ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1508,7 +1516,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
                 mask |= 1u32 << (p - w * 32);
             }
             if let Some(word_off) = w.checked_mul(4) {
-                let _ = t.bitmap.atomic_and_u32(word_off, !mask);
+                t.bitmap.atomic_and_u32(word_off, !mask).ok();
             }
         }
     };
@@ -1552,7 +1560,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         true
     };
     if let Some(ref buf_cnt) = t.buf_cnt {
-        let _ = buf_cnt.atomic_inc_u32(0);
+        buf_cnt.atomic_inc_u32(0).ok();
     }
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
@@ -1640,15 +1648,15 @@ pub(crate) fn trace_control<'s>(
         ETW_REGISTER_PROC_EVENT => handle_register_proc_event(rq, in_buf, in_len, return_length),
         ETW_GET_MAX_LOGGERS => {
             if out_buf.is_null() || out_len < 4 {
-                let _ = return_length.write_opt(4u32);
+                return_length.write_opt(4u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
             out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
-            let _ = return_length.write_opt(4u32);
+            return_length.write_opt(4u32).ok();
             Ok(NtSuccess::SUCCESS)
         }
         _ => {
-            let _ = return_length.write_opt(0u32);
+            return_length.write_opt(0u32).ok();
             Ok(NtSuccess::SUCCESS)
         }
     }

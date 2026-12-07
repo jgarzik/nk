@@ -147,7 +147,7 @@ pub unsafe fn run_down(device: *mut DEVICE_OBJECT) {
         // now.
         unsafe {
             block.drop_in_place();
-            let _ = pool::free(block.cast());
+            pool::free(block.cast()).ok();
         }
     }
 }

@@ -209,14 +209,15 @@ fn load_flat_modules(
         add_module(boot, info, leaf, bytes)?;
         loaded += 1;
         if let Ok(pe) = Pe::parse(bytes) {
-            let _ = pe.for_each_import_dll(|dll| {
+            pe.for_each_import_dll(|dll| {
                 if let Ok(name) = core::str::from_utf8(dll)
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                 {
                     queue.push(String::from(name));
                 }
-            });
+            })
+            .ok();
         }
     }
     println!(
@@ -362,14 +363,15 @@ fn load_wim_modules(
         add_module(boot, info, leaf, bytes)?;
         loaded += 1;
         if let Ok(pe) = Pe::parse(bytes) {
-            let _ = pe.for_each_import_dll(|dll| {
+            pe.for_each_import_dll(|dll| {
                 if let Ok(name) = core::str::from_utf8(dll)
                     && !is_virtual_kernel_import(name)
                     && !has_module_ci(info, name)
                 {
                     queue.push(String::from(name));
                 }
-            });
+            })
+            .ok();
         }
     }
     println!(
@@ -730,10 +732,11 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
             PANIC_SERIAL_KIND.load(Ordering::Acquire),
             PANIC_SERIAL_BASE.load(Ordering::Acquire),
         );
-        let _ = fmt::Write::write_fmt(
+        fmt::Write::write_fmt(
             &mut UartPanic(serial),
             format_args!("NK-TEST boot:FAIL nkload PANIC: {info}\n"),
-        );
+        )
+        .ok();
     }
     efi::shutdown()
 }

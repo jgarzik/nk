@@ -453,8 +453,8 @@ fn display_ascii(msg: &[u8]) {
 
 fn log_line(args: fmt::Arguments<'_>) {
     let mut lb = LineBuf::new();
-    let _ = lb.write_fmt(args);
-    let _ = lb.write_str("\n");
+    lb.write_fmt(args).ok();
+    lb.write_str("\n").ok();
     display_ascii(lb.as_bytes());
 }
 

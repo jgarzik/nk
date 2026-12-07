@@ -94,7 +94,7 @@ pub unsafe extern "C" fn PoDisableSleepStates(
 pub unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(handle.cast()) };
+        unsafe { crate::mm::pool::free(handle.cast()) }.ok();
     }
 }
 
@@ -228,11 +228,12 @@ pub unsafe extern "C" fn PoClearPowerRequest(
     // SAFETY: live `PowerRequestObj` allocated by `PoCreatePowerRequest`.
     let obj = unsafe { &*power_request.cast::<PowerRequestObj>() };
     let slot = &obj.counts[request_type as usize];
-    let _ = slot.try_update(
+    slot.try_update(
         core::sync::atomic::Ordering::AcqRel,
         core::sync::atomic::Ordering::Acquire,
         |v| v.checked_sub(1),
-    );
+    )
+    .ok();
     nk_ntabi::status::STATUS_SUCCESS
 }
 
@@ -245,7 +246,7 @@ pub unsafe extern "C" fn PoClearPowerRequest(
 pub unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
     if !power_request.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(power_request.cast()) };
+        unsafe { crate::mm::pool::free(power_request.cast()) }.ok();
     }
 }
 

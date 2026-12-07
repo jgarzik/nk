@@ -1532,7 +1532,7 @@ impl Copies {
         let Some(mut dst) = (unsafe { crate::foreign::ForeignSliceMut::from_raw(block, needed) })
         else {
             // SAFETY: fresh pool block just allocated above.
-            let _ = unsafe { pool::free(block) };
+            unsafe { pool::free(block) }.ok();
             return None;
         };
         let written = parts.write_relative_to(&mut dst);
@@ -1568,7 +1568,7 @@ pub fn query_security_object(
         let mut out = Vec::new();
         out.try_reserve_exact(needed).ok()?;
         out.resize(needed, 0);
-        let _ = p.write_relative(&mut out);
+        p.write_relative(&mut out).ok();
         Some(out)
     };
     let ty = held.object_type();
@@ -1598,7 +1598,7 @@ pub fn query_security_object(
         // SAFETY: `def` is a fresh pool self-relative SD from `default_device_sd()`.
         let b = unsafe {
             let b = Copies::of(def.cast()).and_then(|c| encode_filtered(&c));
-            let _ = pool::free(def);
+            pool::free(def).ok();
             b
         };
         b.ok_or(STATUS_INSUFFICIENT_RESOURCES)?
@@ -1851,7 +1851,7 @@ pub fn set_security_object(
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
     let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(kblock) };
+    unsafe { pool::free(kblock) }.ok();
     NtSuccess::from_status(st)
 }
 
@@ -2521,7 +2521,7 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
         && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
     {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(captured_sd.cast()) };
+        unsafe { crate::mm::pool::free(captured_sd.cast()) }.ok();
     }
 }
 
@@ -2533,7 +2533,7 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
 pub unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
     if !buffer.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(buffer.cast()) };
+        unsafe { crate::mm::pool::free(buffer.cast()) }.ok();
     }
     STATUS_SUCCESS
 }

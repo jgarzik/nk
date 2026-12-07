@@ -1713,7 +1713,7 @@ pub fn map_view_in_space_pending<'a>(
     let Ok(generation) = inner.insert_mapped_vad(vad, sec_ref) else {
         drop(inner);
         if let Some(ca) = section.ca() {
-            let _ = adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
+            adjust_data_view_counts(ca, section_offset, view_size, share_write, false).ok();
         }
         if let Some(ica) = section.ica() {
             section::adjust_image_view_counts(ica, false);
@@ -1863,7 +1863,7 @@ pub fn unmap_vad_finish(detached: super::space::DetachedVad) {
         return;
     };
     if let Some(ca) = section.ca() {
-        let _ = adjust_data_view_counts(ca, offset, detached.vad.len(), share_write, false);
+        adjust_data_view_counts(ca, offset, detached.vad.len(), share_write, false).ok();
     }
     if let Some(ica) = section.ica() {
         section::adjust_image_view_counts(ica, false);
@@ -2779,7 +2779,7 @@ pub(crate) fn query_section(
         SECTION_BASIC_INFORMATION_CLASS => {
             let needed = size_of::<SECTION_BASIC_INFORMATION>();
             if section_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let size = sec_ob.size();
@@ -2802,7 +2802,7 @@ pub(crate) fn query_section(
             };
             let needed = size_of::<SECTION_IMAGE_INFORMATION>();
             if section_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             section_information.write::<SECTION_IMAGE_INFORMATION>(img.info)?;
@@ -3205,10 +3205,10 @@ pub(crate) fn flush_virtual_memory(
         }
     };
 
-    let _ = base_out.write(UserVa::from_u64(flush_start));
-    let _ = size_out.write(flush_len as usize);
+    base_out.write(UserVa::from_u64(flush_start)).ok();
+    size_out.write(flush_len as usize).ok();
     if !io_status.is_null() {
-        let _ = io_status.write_iosb(iosb);
+        io_status.write_iosb(iosb).ok();
     }
     if nt_error(iosb.Status) {
         Err(iosb.Status.into())

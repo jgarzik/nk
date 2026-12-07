@@ -359,7 +359,7 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
                 bytes.extend_from_slice(&u.to_le_bytes());
             }
             bytes.extend_from_slice(&0u16.to_le_bytes());
-            let _ = hive.set_value(key, &vname, REG_SZ, &bytes);
+            hive.set_value(key, &vname, REG_SZ, &bytes).ok();
             hive.bump_write_seq();
         }
         None => {
@@ -430,8 +430,8 @@ fn create_path_under_root(rel_path: &str) -> Result<KeyId, NTSTATUS> {
         let w = wide(part);
         let (child, created) = hive.create(cur, &w).map_err(status)?;
         if created {
-            let _ = hive.set_last_write(child, stamp);
-            let _ = hive.set_last_write(cur, stamp);
+            hive.set_last_write(child, stamp).ok();
+            hive.set_last_write(cur, stamp).ok();
         }
         cur = child;
     }
@@ -758,7 +758,7 @@ pub(crate) fn initialize_registry(_rq: &Requestor<'_>, _boot_condition: u16) -> 
                     update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
                     // Flush SYSTEM immediately once writable so boot/BootExecute
                     // mutations and `hivelist` updates reach disk + `.LOG1`.
-                    let _ = flush_mount_locked(root);
+                    flush_mount_locked(root).ok();
                 }
             });
         }

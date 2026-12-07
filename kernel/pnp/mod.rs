@@ -73,7 +73,9 @@ pub(crate) fn plug_play_control(
         }
         // Fault-probe first byte so unmapped user pointers fail cleanly.
         let mut probe = [0u8; 1];
-        let _ = pnp_control_data.copy_to_slice_for_write(&mut probe)?;
+        pnp_control_data
+            .copy_to_slice_for_write(&mut probe)?
+            .ignore("NtPlugPlayControl read-only fault probe; output buffer unused");
     }
     Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_NOT_IMPLEMENTED))
 }

@@ -1581,7 +1581,7 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             let release_old = || {
                 if used_default {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(old_ref) };
+                    unsafe { pool::free(old_ref) }.ok();
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
                     unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };

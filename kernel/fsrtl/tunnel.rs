@@ -103,7 +103,7 @@ pub unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
         let record = slot.read_unaligned();
         if !record.is_null() {
             core::ptr::drop_in_place(record.cast::<Tunnel>());
-            let _ = pool::free(record.cast());
+            pool::free(record.cast()).ok();
         }
         slot.write_unaligned(core::ptr::null_mut());
         (&raw mut (*cache).NumEntries).write_unaligned(0);

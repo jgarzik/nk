@@ -76,7 +76,7 @@ unsafe fn take(address: usize) -> Option<Vec<u8>> {
     // SAFETY: per the contract.
     let bytes = unsafe { block(address) }?;
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(address as *mut u8) };
+    unsafe { pool::free(address as *mut u8) }.ok();
     Some(bytes)
 }
 
@@ -163,7 +163,7 @@ pub fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
             (&raw const (*block).Address).read(),
             (&raw const (*block).UINumber).read(),
         );
-        let _ = pool::free(block.cast());
+        pool::free(block.cast()).ok();
         if nt_success(status) || status == STATUS_NOT_SUPPORTED {
             Ok(answer)
         } else {
@@ -364,7 +364,7 @@ pub fn pci_interrupt_pin(pdo: &Pdo) -> Option<u8> {
         let params = read_write_config_parameters(PCI_WHICHSPACE_CONFIG, block as u64, 0x3D, 1);
         let (status, info) = pnp(pdo, IRP_MN_READ_CONFIG, params);
         let pin = block.read();
-        let _ = pool::free(block);
+        pool::free(block).ok();
         (nt_success(status) && info >= 1 && (1..=4).contains(&pin)).then_some(pin)
     }
 }

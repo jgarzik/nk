@@ -225,7 +225,7 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuid(
             Buffer: path.Buffer.add(skip),
         };
         let status = rtl::counted::RtlGUIDFromString(&raw const braced, guid.cast());
-        let _ = pool::free(path.Buffer.cast());
+        pool::free(path.Buffer.cast()).ok();
         status
     }
 }

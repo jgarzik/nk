@@ -520,7 +520,7 @@ pub(crate) fn create_mutant(
         if !unsafe { super::security::set(body, bytes) } {
             if initial_owner != 0 {
                 // SAFETY: `body` was initialized above.
-                let _ = unsafe { crate::ke::mutex::try_release_mutant(body.cast()) };
+                unsafe { crate::ke::mutex::try_release_mutant(body.cast()) }.ok();
             }
             // SAFETY: releasing our only reference.
             unsafe { object::dereference(body) };
@@ -554,7 +554,7 @@ pub(crate) fn create_mutant(
                 // Existing object returned; release initial ownership on our unused mutant before dropping it.
                 if initial_owner != 0 {
                     // SAFETY: `created` was initialized above.
-                    let _ = unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) };
+                    unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) }.ok();
                 }
                 drop(created);
                 match existing.downcast::<nk_ntabi::ke::KMUTANT>() {
@@ -565,7 +565,7 @@ pub(crate) fn create_mutant(
             Err(st) => {
                 if initial_owner != 0 {
                     // SAFETY: `created` was initialized above.
-                    let _ = unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) };
+                    unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) }.ok();
                 }
                 drop(created);
                 return Err(st.into());
@@ -602,7 +602,7 @@ pub(crate) fn create_mutant(
         if !existed {
             if initial_owner != 0 {
                 // SAFETY: release initial ownership on the unused mutant.
-                let _ = unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) };
+                unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) }.ok();
             }
             if !name.is_empty() {
                 super::make_temporary_ref(&final_ob);
@@ -979,7 +979,7 @@ pub(crate) fn query_mutant(
     });
     let needed = size_of::<MutantBasicInformation>() as u32;
     if info_len < needed {
-        let _ = return_len.write_opt(needed);
+        return_len.write_opt(needed).ok();
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let held =
@@ -1022,7 +1022,7 @@ pub(crate) fn query_event(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventQueryState>(event_handle, rq)?;
-    let _ = return_length.write_opt(8u32);
+    return_length.write_opt(8u32).ok();
     if event_information_length < 8 {
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }

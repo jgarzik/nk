@@ -380,7 +380,7 @@ fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
             if crate::kd::trace_miss() {
                 kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0 h={client_h:?}");
             }
-            let _ = LSA_CLIENT_PORT.try_init(client_h.as_usize());
+            LSA_CLIENT_PORT.try_init(client_h.as_usize()).ok();
         }
         Err(st) => {
             if crate::kd::trace_miss() {

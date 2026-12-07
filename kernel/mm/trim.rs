@@ -534,7 +534,7 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                         Proto::decode(proto.read(&g)),
                         Proto::Transition(f) if f == c.pfn
                     );
-                let _ = pfn::frames(&mut g).db.dereference(c.pfn, true, false);
+                pfn::frames(&mut g).db.dereference(c.pfn, true, false).ok();
                 if can_evict && let Some((pf_idx, pg_off)) = c.slot {
                     if pfn::frames(&mut g).db.release(c.pfn).is_ok() {
                         pfn::give_back_released(&mut g, c.pfn);

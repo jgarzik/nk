@@ -1046,11 +1046,12 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
                 None => en_ref.rm.tm.as_ptr(),
             };
             if !tm.is_null() {
-                let _ = (*tm)
+                (*tm)
                     .persisted_pins
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                         Some(c.saturating_sub(1))
-                    });
+                    })
+                    .ok();
             }
         }
         if id != 0
@@ -1438,11 +1439,12 @@ unsafe fn forget_enlistment(en: *mut Enlistment) -> NTSTATUS {
         if !persisted_cleared {
             return STATUS_SUCCESS;
         }
-        let _ = (*tm)
+        (*tm)
             .persisted_pins
             .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 Some(c.saturating_sub(1))
-            });
+            })
+            .ok();
         // Release the RM's ownership reference on a completed recovery
         // enlistment (caller still holds a live reference to `en`).
         if (*en).tx.is_none() {
@@ -1533,7 +1535,7 @@ unsafe fn dispatch_actions_inner(
         let inner = unsafe { (*tx).state.lock() };
         let witness = inner.witness();
         let mut out = VecDeque::new();
-        let _ = out.try_reserve_exact(actions.len());
+        out.try_reserve_exact(actions.len()).ok();
         for act in actions {
             if let Some((_, weak)) = inner
                 .enlistments
@@ -1893,12 +1895,12 @@ fn create_enlistment_inner(
                     STATUS_SUCCESS
                 }
                 Err(st) => {
-                    let _ =
-                        (*tm)
-                            .persisted_pins
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                Some(c.saturating_sub(1))
-                            });
+                    (*tm)
+                        .persisted_pins
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            Some(c.saturating_sub(1))
+                        })
+                        .ok();
                     st
                 }
             }
@@ -2241,12 +2243,12 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
             // Balance `persisted_pins` while still holding `tm.state` so
             // `maybe_compact_log` never observes both empty pending records
             // and zero pins.
-            let _ = self
-                .tm
+            self.tm
                 .persisted_pins
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                     Some(c.saturating_sub(restored))
-                });
+                })
+                .ok();
         }
     }
     let guid_from_bytes = |b: &[u8; 16]| GUID {
