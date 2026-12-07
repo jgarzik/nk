@@ -603,7 +603,7 @@ fn connect_port_common<'s>(
             return Err(st.into());
         }
         if let Some(mut out_buf) = conn_out_buf {
-            let _ = out_buf.write_message_id(connected.msg_id.0);
+            out_buf.write_message_id(connected.msg_id.0).ok();
         }
         if let Some(rw) = connected.async_wake {
             rw.fire();
@@ -672,7 +672,7 @@ fn connect_port_common<'s>(
                     sender: None,
                 };
                 let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
-                let _ = write_port_message(conn_out, buffer_length, fallback_cap, &msg);
+                write_port_message(conn_out, buffer_length, fallback_cap, &msg).ok();
             }
             Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
         }
@@ -705,7 +705,7 @@ pub(crate) fn alpc_connect_port<'s>(
     let server_check = if required_server_sid.is_null() {
         ServerIdentityCheck::None
     } else {
-        ServerIdentityCheck::Sid(required_server_sid.capture_sid()?)
+        ServerIdentityCheck::Sid(required_server_sid.capture_sid()?.into_bytes())
     };
     connect_port_common(
         rq,
@@ -1038,7 +1038,7 @@ pub(crate) fn alpc_query_information(
     match port_information_class {
         ALPC_BASIC_INFORMATION_CLASS => {
             let needed = u32::try_from(size_of::<ALPC_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if length < needed || port_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -1052,7 +1052,7 @@ pub(crate) fn alpc_query_information(
         }
         ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION => {
             let needed = u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX);
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if length < needed || port_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -1067,7 +1067,9 @@ pub(crate) fn alpc_query_information(
             let mut buf = [0u8; 24];
             buf[8..16].copy_from_slice(&(owner_pid as u64).to_le_bytes());
             let copy_len = (length as usize).min(buf.len());
-            let _ = return_length.write_opt(u32::try_from(copy_len).unwrap_or(u32::MAX));
+            return_length
+                .write_opt(u32::try_from(copy_len).unwrap_or(u32::MAX))
+                .ok();
             port_information.copy_from_slice(&buf[..copy_len])?;
             Ok(NtSuccess::SUCCESS)
         }

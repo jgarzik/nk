@@ -656,7 +656,7 @@ unsafe fn query_table(
     let (Some(rows), false) = (copied, run.is_null()) else {
         if !run.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(run.cast()) };
+            unsafe { pool::free(run.cast()) }.ok();
         }
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;

@@ -209,7 +209,7 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
         call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(block) };
+    unsafe { pool::free(block) }.ok();
 }
 
 /// One queued asynchronous PnP notification delivered in strict FIFO order.
@@ -300,7 +300,7 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
                     }
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(block) };
+                    unsafe { pool::free(block) }.ok();
                 }
             }
         }
@@ -321,6 +321,10 @@ fn enqueue_event(event: NotifyEvent) {
         }
     };
     if start_worker {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter immediately below"
+        )]
         // SAFETY: plain C struct initialised immediately below.
         let item = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(unsafe {
             core::mem::zeroed::<nk_ntabi::ex::WORK_QUEUE_ITEM>()
@@ -642,6 +646,10 @@ unsafe fn report(
     unsafe {
         object::reference(device.cast());
         let record = block.cast::<Report>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "embedded WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter below"
+        )]
         record.write(Report {
             item: core::mem::zeroed(),
             device: device as usize,
@@ -738,7 +746,7 @@ unsafe fn free_report_unwind(ctx: *mut c_void) {
         let block = ctx.cast::<u8>();
         let device = (*ctx.cast::<Report>()).device;
         object::dereference(device as *mut u8);
-        let _ = pool::free(block);
+        pool::free(block).ok();
     }
 }
 
@@ -779,6 +787,6 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
             seh::call(callback, [context, 0, 0, 0], &guard);
         }
         object::dereference(device as *mut u8);
-        let _ = pool::free(block);
+        pool::free(block).ok();
     }
 }

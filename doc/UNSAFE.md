@@ -24,7 +24,8 @@ points to the design document that holds the mechanism.
    exposes no safe conversion that lowers the type back to the raw value it
    replaced.
    - *Enforcer:* module privacy, `tools/unsafe_audit_gate.py`
-     (`missing_invariants` / `dot_body` ratchets), and `doc/design/objects.md`.
+     (`missing_invariants` and `dot_body` both locked at `0`, `ObRef::body`
+     removed), and `doc/design/objects.md`.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
@@ -48,8 +49,8 @@ points to the design document that holds the mechanism.
      non-lowering APIs), single-source `SyscallArg` service table with exact
      `argc` verification against `kernel/svc/services.tsv`,
      `tools/unsafe_audit_gate.py` (`mode_lowering` at 0,
-     `ignored_user_params` ratchet), `doc/design/image.md`, and
-     `doc/design/syscalls.md`.
+     `ignored_user_params` at 0), linear `#[must_use]` `User*` / `Unsupported`
+     handles, `doc/design/image.md`, and `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
@@ -72,7 +73,9 @@ points to the design document that holds the mechanism.
    (atomic vs lock-guarded, never mixed).
    - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
-     PDB), role-typed I/O views and typestate (`FreshIrp`, `SyncWait`, `DrvIrp`,
+     PDB), `kernel/clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
+     `core::mem::zeroed`, preferring `nk_pod::zeroed()` / `Opaque::zeroed()`),
+     role-typed I/O views and typestate (`FreshIrp`, `SyncWait`, `DrvIrp`,
      `CompletingIrp`, `StackLoc`, `DevPtr`, `DevExtPtr`) enforced by
      `io_raw_deref_allowlist` (empty at zero entries) in
      `tools/unsafe_audit_gate.py`, RAII MDL owners (`PagingMdl<N>`,
@@ -110,9 +113,12 @@ points to the design document that holds the mechanism.
    capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
    `mm::stack::KernelStack`, aligned `arch::XSaveArea`, `mm::io::IoMapping`,
    `mm::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
+   `se::impersonate::{Worn, SuspendedImpersonation}`, `se::token::SubjectContext`,
+   `ob::security::SdRef`, `ob::ParseContext`,
    `svc::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
-   - *Enforcer:* compiler/clippy `must_use` diagnostics, `arch::set_irql`
+   - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
+     compiler `must_use` diagnostics, `arch::set_irql`
      confinement in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
      `doc/LOCKING.md`.
 
@@ -137,7 +143,8 @@ points to the design document that holds the mechanism.
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`) and `tools/unsafe_audit_gate.py`.
+      with `check-private-items`) and `tools/unsafe_audit_gate.py`
+      (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
     MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`

@@ -1057,12 +1057,13 @@ pub unsafe fn schedule_read_ahead(
     let scm_ref = ScmRef::from_live(scm);
     // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
     let file_ref = unsafe { ObRef::<FILE_OBJECT>::new_typed(file) };
-    let _ = post(Work::ReadAhead {
+    post(Work::ReadAhead {
         scm: scm_ref,
         file: file_ref,
         offset: at,
         length: len.min(u64::from(u32::MAX)) as u32,
-    });
+    })
+    .ok();
 }
 
 /// [`CcWaitForCurrentLazyWriterActivity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccwaitforcurrentlazywriteractivity):

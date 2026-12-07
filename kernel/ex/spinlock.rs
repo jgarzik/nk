@@ -35,7 +35,8 @@ unsafe fn word<'a>(lock: *mut EX_SPIN_LOCK) -> &'a AtomicU32 {
 fn spin(word: &AtomicU32, seen: u32) {
     if let Some(noted) = spinlock::note_contended(seen) {
         // Lost to another change, the note is left for the next turn.
-        let _ = word.compare_exchange_weak(seen, noted, Ordering::Relaxed, Ordering::Relaxed);
+        word.compare_exchange_weak(seen, noted, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
     }
     core::hint::spin_loop();
 }
@@ -426,7 +427,15 @@ pub fn self_test() -> Result<(), &'static str> {
         // A doubly linked list under a spin lock.
         let mut guard: KSPIN_LOCK = KSPIN_LOCK::new(0);
         let guard = &raw mut guard;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI list heads/entries"
+        )]
         let mut head = core::mem::zeroed::<LIST_ENTRY>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI list entries"
+        )]
         let mut entries = core::mem::zeroed::<[LIST_ENTRY; 3]>();
         let head = &raw mut head;
         let [a, b, c] = [0, 1, 2].map(|index| (&raw mut entries).cast::<LIST_ENTRY>().add(index));
@@ -458,7 +467,15 @@ pub fn self_test() -> Result<(), &'static str> {
         }
 
         // A singly linked one.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI single-list head"
+        )]
         let mut stack = core::mem::zeroed::<SINGLE_LIST_ENTRY>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI single-list entries"
+        )]
         let mut links = core::mem::zeroed::<[SINGLE_LIST_ENTRY; 2]>();
         let stack = &raw mut stack;
         let [x, y] = [0, 1].map(|index| (&raw mut links).cast::<SINGLE_LIST_ENTRY>().add(index));
@@ -477,7 +494,15 @@ pub fn self_test() -> Result<(), &'static str> {
         }
 
         // A sequenced list's first entry, without taking it.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI SLIST header"
+        )]
         let mut header = core::mem::zeroed::<SLIST_HEADER>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI SLIST entry"
+        )]
         let mut entry = core::mem::zeroed::<SLIST_ENTRY>();
         let (header, entry) = (&raw mut header, &raw mut entry);
         super::slist::InitializeSListHead(header);

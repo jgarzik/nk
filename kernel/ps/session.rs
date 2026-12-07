@@ -100,6 +100,10 @@ const _: () = {
 /// Counted reference pinning a live [`Session`] (and its hardware `pdpt` frame)
 /// against concurrent reclamation while the caller uses session views, images,
 /// shadow tables, callouts, or region heaps.
+///
+/// # Invariants
+/// - `self.0` points to a live, heap-allocated [`Session`] whose
+///   `reference_count` includes one owned `+1` pin released by `Drop`.
 pub struct SessionRef(*mut Session);
 
 // SAFETY: `Session` fields are synchronized via `PushLock`s and atomics.
@@ -557,12 +561,7 @@ pub(crate) fn open_session(
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
-            if rq.is_user()
-                && !crate::se::access::has_privilege_id(
-                    nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE,
-                    rq,
-                )
-            {
+            if !rq.has_privilege(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE) {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
@@ -629,9 +628,7 @@ pub(crate) fn notify_change_session(
 ) -> NtResult {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
 
-    if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
+    rq.require_privilege(nk_se::token::SE_TCB_PRIVILEGE)?;
     let _ = change_time_stamp.read_opt()?;
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {

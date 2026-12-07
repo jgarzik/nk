@@ -719,7 +719,7 @@ pub unsafe fn set_completion_context(
             .is_err()
         {
             object::dereference(port_raw);
-            let _ = pool::free(ctx.cast());
+            pool::free(ctx.cast()).ok();
             return STATUS_INVALID_PARAMETER;
         }
     }

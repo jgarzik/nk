@@ -1114,6 +1114,6 @@ impl Drop for Bus {
         if !made.is_null() {
             driver::remove_builtin(made);
         }
-        let _ = crate::cm::delete_tree(&registry::enum_key(&format!("ROOT\\{BUS}")));
+        crate::cm::delete_tree(&registry::enum_key(&format!("ROOT\\{BUS}"))).ok();
     }
 }

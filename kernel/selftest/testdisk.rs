@@ -474,7 +474,7 @@ impl TestDisk {
         }
         let free_store = || {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(store) };
+            unsafe { pool::free(store) }.ok();
         };
         let driver = stack::make_driver(dispatch).inspect_err(|_| free_store())?;
         let mut wide: alloc::vec::Vec<u16> = NAME.encode_utf16().collect();
@@ -553,6 +553,6 @@ impl Drop for TestDisk {
             stack::free_driver(self.driver);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(self.store) };
+        unsafe { pool::free(self.store) }.ok();
     }
 }

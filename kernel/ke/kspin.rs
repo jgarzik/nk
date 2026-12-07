@@ -476,6 +476,10 @@ pub fn queued_test() -> Result<u32, &'static str> {
     // SAFETY: the lock and the handles are this frame's, used by this
     // thread alone; a zeroed handle is a valid one to fill.
     unsafe {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "selftest initializes stack C ABI KLOCK_QUEUE_HANDLEs"
+        )]
         let mut handles = core::mem::zeroed::<[KLOCK_QUEUE_HANDLE; 2]>();
         let first = (&raw mut handles).cast::<KLOCK_QUEUE_HANDLE>();
         let second = first.add(1);

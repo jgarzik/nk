@@ -591,6 +591,10 @@ fn pin_file_data(
             vacb: AtomicUsize::new(NO_VACB),
             base_address: AtomicUsize::new(0),
             scm,
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ERESOURCE is an all-zero-valid C ABI struct initialized by ExInitializeResourceLite below"
+            )]
             // SAFETY: initialised below, before the BCB is seen.
             resource: UnsafeCell::new(unsafe { core::mem::zeroed() }),
         },

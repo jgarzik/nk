@@ -231,7 +231,7 @@ pub unsafe extern "C" fn RtlCaptureStackBackTrace(
     let mut seen = 0usize;
     let mut captured = 0usize;
     let mut hash = 0u32;
-    let _ = walk(&regs, false, |frame| {
+    walk(&regs, false, |frame| {
         if seen >= skip && captured < max {
             // SAFETY: `back_trace` has room for `frames_to_capture` pointers.
             unsafe {
@@ -243,7 +243,8 @@ pub unsafe extern "C" fn RtlCaptureStackBackTrace(
             captured += 1;
         }
         seen += 1;
-    });
+    })
+    .ok();
     if !back_trace_hash.is_null() {
         // SAFETY: per the contract.
         unsafe { back_trace_hash.write_unaligned(hash) };

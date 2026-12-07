@@ -872,7 +872,7 @@ mod tests {
         );
         // Inherited, with a longer SID for each creator owner: too long.
         let mut long = Token::system();
-        long.owner = crate::sid(5, &[21; 15]).0.to_vec();
+        long.owner = crate::Sid::new(5, &[21; 15]).unwrap();
         let many = acl(&vec![(ALLOW, CI | NP, 1, CREATOR); 3000]);
         assert_eq!(
             assign(Some(&with_dacl(&many)), None, &long, true, true),
@@ -908,7 +908,7 @@ mod tests {
         med_token.privileges.clear();
         med_token.groups.retain(|g| g.attributes & 0x20 == 0);
         med_token.groups.push(crate::token::SidAndAttributes {
-            sid: MED_SID.0[..MED_SID.1].to_vec(),
+            sid: crate::Sid::from_slice(&MED_SID.0[..MED_SID.1]).unwrap(),
             attributes: 0x60,
         });
         assert_eq!(med_token.integrity_level(), 0x2000);

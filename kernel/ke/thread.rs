@@ -1188,9 +1188,7 @@ impl CurrentThread {
     ) -> Option<(crate::ob::object::ObRef<crate::se::token::TokenBody>, u32)> {
         // SAFETY: `self` witnesses the live currently executing thread.
         let worn = unsafe { crate::se::impersonate::reference(self.ptr()) }?;
-        // SAFETY: `impersonate::reference` returned a live `TokenBody` with +1 ref.
-        let tok = unsafe { crate::ob::object::ObRef::adopt_typed(worn.token) };
-        Some((tok, worn.level))
+        Some((worn.token, worn.level))
     }
 
     /// Owned reference to the running thread's effective token: its
@@ -2244,9 +2242,10 @@ pub fn swap_execution_state(new_flags: u32) -> u32 {
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
 pub(crate) fn wait_for_alert_by_thread_id(
     _rq: &crate::svc::capture::Requestor<'_>,
-    _address: crate::svc::capture::UserVa,
+    address: crate::svc::capture::UserVa,
     timeout: crate::svc::capture::UserIn<'_, i64>,
 ) -> NtResult {
+    address.ignore("alert-by-thread-id waits on the thread latch; address is diagnostic only");
     let due = timeout.read_opt()?;
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes

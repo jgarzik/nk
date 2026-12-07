@@ -144,7 +144,7 @@ MODE_LOWERING_RE = re.compile(
     r"|\b[a-zA-Z_]*mode[a-zA-Z0-9_]*\s*:\s*i8\b)"
 )
 IGNORED_USER_PARAM_RE = re.compile(
-    r"\b_[a-zA-Z0-9_]+\s*:\s*(?:User[A-Za-z0-9_]*|Unsupported)\b"
+    r"\b_[a-zA-Z0-9_]+\s*:\s*(?:[a-zA-Z0-9_]+::)*(?:User[A-Za-z0-9_]*|Unsupported)\b"
 )
 _ATOMIC_TYPE_PAT = (
     r"(?:\[\s*)*(?:(?:core::sync::atomic|atomic)::)?Atomic"

@@ -609,7 +609,7 @@ impl<'a> PfnDb<'a> {
         }
         self.unlink(pfn);
         self.get_mut(pfn).ref_count = 1;
-        let _ = self.dereference(pfn, no_write, false);
+        self.dereference(pfn, no_write, false).ok();
     }
 
     /// The read into `pfn` is over.

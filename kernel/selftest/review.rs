@@ -197,7 +197,7 @@ fn device_vpb() -> Result<(), &'static str> {
         verdict = Err("a deleted device left its parameter block behind");
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     verdict
 }
 
@@ -247,7 +247,7 @@ fn mdl_fixed_size() -> Result<usize, &'static str> {
         }
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(buffer) };
+    unsafe { pool::free(buffer) }.ok();
     verdict
 }
 
@@ -297,7 +297,7 @@ fn device_list() -> Result<u32, &'static str> {
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     if started.is_err() || FAILED.load(Ordering::Acquire) {
         return Err("devices could not be created");
     }
@@ -446,7 +446,7 @@ fn open_delete() -> Result<u32, &'static str> {
         thread::yield_now();
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     if opened {
         return Err("a device that was never finished being set up was opened");
     }
@@ -541,7 +541,7 @@ fn driver_object() -> Result<(), &'static str> {
         }
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 
@@ -904,7 +904,7 @@ fn avl_directory_enum() -> Result<(), &'static str> {
     /// `ptr` came from `alloc_fn`.
     unsafe extern "system" fn free_fn(_table: *mut RTL_AVL_TABLE, ptr: *mut c_void) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(ptr.cast()) };
+        unsafe { pool::free(ptr.cast()) }.ok();
     }
     /// Match only even numbers <= 6; stop with `STATUS_NO_MORE_MATCHES` above 6.
     ///
@@ -1185,8 +1185,8 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 // record them in `umdl` with a non-null `Process`.
                 let p0 = f0 / PAGE as u64;
                 let p1 = f1 / PAGE as u64;
-                let _ = mm::pfn::pin_frame_for_test(p0, false);
-                let _ = mm::pfn::pin_frame_for_test(p1, false);
+                mm::pfn::pin_frame_for_test(p0, false).ok();
+                mm::pfn::pin_frame_for_test(p1, false).ok();
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
@@ -1707,7 +1707,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 
     let anon_tok = Token {
         user: SidAndAttributes {
-            sid: ANONYMOUS_LOGON.to_vec(),
+            sid: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
             attributes: 0,
         },
         groups: alloc::vec::Vec::new(),
@@ -1722,8 +1722,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         is_appcontainer: false,
         package_sid: None,
         privileges: alloc::vec::Vec::new(),
-        owner: ANONYMOUS_LOGON.to_vec(),
-        primary_group: ANONYMOUS_LOGON.to_vec(),
+        owner: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
+        primary_group: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
         default_dacl: None,
         token_type: TokenType::Primary,
         impersonation_level: 0,
@@ -2447,7 +2447,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         unsafe { IoDeleteDevice(device) };
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     verdict
 }
 
@@ -2685,7 +2685,7 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
         unsafe { IoDeleteDevice(device) };
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     if verdict.is_ok() && pool::usage().blocks != before {
         return Err("io.wmi.query-block leaked pool blocks");
     }
@@ -3587,7 +3587,7 @@ fn ob_audit() -> Result<(), &'static str> {
     // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
     let mut unpriv_tok = nk_se::token::Token::anonymous();
     unpriv_tok.groups.push(nk_se::token::SidAndAttributes {
-        sid: nk_se::token::WORLD.to_vec(),
+        sid: nk_se::Sid::from_slice(&nk_se::token::WORLD).expect("valid well-known SID"),
         attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
     });
     let low_ref =
@@ -3859,7 +3859,7 @@ fn io_audit() -> Result<(), &'static str> {
     let m = unsafe { IoAllocateMdl(buf.cast(), 6000, 0, 0, core::ptr::null_mut()) };
     if m.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buf) };
+        unsafe { pool::free(buf) }.ok();
         return Err("IoAllocateMdl failed in io.audit");
     }
     // SAFETY: `m` describes `buf`; lock & map via MmMapMdl then test MmAdvanceMdl(6000).
@@ -3918,7 +3918,7 @@ fn io_audit() -> Result<(), &'static str> {
     // SAFETY: `m` is unlocked/unmapped above (or on error paths); free MDL and buffer.
     unsafe { IoFreeMdl(m) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(buf) };
+    unsafe { pool::free(buf) }.ok();
     res_mdl?;
 
     // 3. verify handle access masks and user buffer fault protection.

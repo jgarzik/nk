@@ -1860,6 +1860,10 @@ mod embedded_tests {
             let cur = thread::CurrentThread::current();
             let me = cur.ptr();
             let reg = cur.wait_register();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "selftest initializes stack C ABI KAPC"
+            )]
             let mut apc: nk_ntabi::ke::KAPC = core::mem::zeroed();
             crate::ke::apc::KeInitializeApc(
                 &raw mut apc,

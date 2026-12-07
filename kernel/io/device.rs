@@ -364,7 +364,7 @@ pub unsafe extern "C" fn IoCreateDevice(
     let Some(default_sd) = crate::se::default_device_sd() else {
         if !vpb.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(vpb.cast()) };
+            unsafe { pool::free(vpb.cast()) }.ok();
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -377,10 +377,10 @@ pub unsafe extern "C" fn IoCreateDevice(
     };
     let Some(body) = created else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(default_sd) };
+        unsafe { pool::free(default_sd) }.ok();
         if !vpb.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(vpb.cast()) };
+            unsafe { pool::free(vpb.cast()) }.ok();
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -559,7 +559,7 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     unsafe {
         let descriptor = (*body.cast::<DEVICE_OBJECT>()).SecurityDescriptor;
         if !descriptor.is_null() {
-            let _ = pool::free(descriptor.cast());
+            pool::free(descriptor.cast()).ok();
         }
         // The block `IoCreateDevice` gave it, and only that: a block is
         // freed with the device it belongs to (`RealDevice`). A volume
@@ -704,7 +704,7 @@ pub unsafe fn replace_security(
             old
         };
         if !old.is_null() {
-            let _ = pool::free(old.cast());
+            pool::free(old.cast()).ok();
         }
     }
     Some(())
@@ -1434,7 +1434,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
             crate::ke::timer::cancel_and_settle(&raw mut (*block).ktimer);
             crate::ke::dpc::KeFlushQueuedDpcs();
             (*device).Timer = core::ptr::null_mut();
-            let _ = pool::free(block.cast());
+            pool::free(block.cast()).ok();
         }
     }
 }

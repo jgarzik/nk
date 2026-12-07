@@ -161,7 +161,7 @@ pub(super) fn bidirectional_io() -> Result<(), &'static str> {
             return Err("SET_TIMEOUTS failed");
         }
         let purge = SERIAL_PURGE_RXCLEAR.to_le_bytes();
-        let _ = file::device_control(handle, IOCTL_SERIAL_PURGE, &purge, &mut empty);
+        file::device_control(handle, IOCTL_SERIAL_PURGE, &purge, &mut empty).ok();
         let w = file::write(handle, TX_PAYLOAD).map_err(|_| "serial write refused")?;
         if w.status != STATUS_SUCCESS || w.information != TX_PAYLOAD.len() {
             kprintln!("serial: write status={:#x} len={}", w.status, w.information);

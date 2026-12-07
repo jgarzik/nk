@@ -273,7 +273,7 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             &raw mut (*waiting).status_block,
         );
         if request.is_null() {
-            let _ = crate::mm::pool::free(waiting.cast());
+            crate::mm::pool::free(waiting.cast()).ok();
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let was_enabled = crate::ps::IoSetThreadHardErrorMode(0);
@@ -295,7 +295,7 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         drop(held);
         let status = (&raw const (*waiting).status_block).read().Status;
         let answer = (*waiting).answer;
-        let _ = crate::mm::pool::free(waiting.cast());
+        crate::mm::pool::free(waiting.cast()).ok();
         if !nt_success(status) {
             return status;
         }

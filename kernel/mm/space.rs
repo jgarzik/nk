@@ -728,16 +728,19 @@ impl AddressSpace {
             terminating: false,
         };
         for (start, end) in merged {
-            let _ = inner.vads.insert(Vad {
-                start,
-                end,
-                protect: PAGE_NOACCESS,
-                kind: VadKind::Private,
-                committed_pages: 0,
-                write_watch: false,
-                default_committed: false,
-                generation: 0,
-            });
+            inner
+                .vads
+                .insert(Vad {
+                    start,
+                    end,
+                    protect: PAGE_NOACCESS,
+                    kind: VadKind::Private,
+                    committed_pages: 0,
+                    write_watch: false,
+                    default_committed: false,
+                    generation: 0,
+                })
+                .ok();
             let _ = inner.add_secure(start, end, PAGE_NOACCESS);
         }
         Self {

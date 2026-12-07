@@ -233,7 +233,9 @@ static TRACE: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU32 = AtomicU32::new(0);
 
 fn note(tag: u64) {
-    let _ = TRACE.try_update(Ordering::AcqRel, Ordering::Acquire, |t| Some(t << 4 | tag));
+    TRACE
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |t| Some(t << 4 | tag))
+        .ok();
 }
 
 /// Threads are created, run on their own stacks at PASSIVE_LEVEL as the

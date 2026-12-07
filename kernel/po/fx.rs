@@ -316,7 +316,7 @@ unsafe fn drive(fx_ptr: FxPtr, index: u32, mut step: Option<(Tell, usize, PO_FX_
                         let (context, callbacks) = (fx.context, fx.callbacks);
                         let part = &mut fx.parts[index as usize];
                         if routine.is_null() {
-                            let _ = part.state.idle_completed();
+                            part.state.idle_completed().ok();
                         }
                         part.state.told_idle();
                         let next = part.state.owed().map(|t| (t, context, callbacks));
@@ -629,7 +629,7 @@ unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
         }
         let fx = fx_ptr.as_ptr();
         fx.drop_in_place();
-        let _ = pool::free(fx.cast());
+        pool::free(fx.cast()).ok();
     }
 }
 
@@ -786,7 +786,7 @@ pub unsafe extern "C" fn PoFxRegisterDevice(
         };
         if reg_status != STATUS_SUCCESS {
             fx.drop_in_place();
-            let _ = pool::free(fx.cast());
+            pool::free(fx.cast()).ok();
             return reg_status;
         }
         handle.write(fx.cast());

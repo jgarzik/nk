@@ -1127,14 +1127,14 @@ mod tests {
     fn token(who: &Who) -> Token {
         let mut token = Token::system();
         token.user = SidAndAttributes {
-            sid: who.user.to_vec(),
+            sid: crate::Sid::from_slice(who.user).unwrap(),
             attributes: 0,
         };
         token.groups = who
             .groups
             .iter()
             .map(|&(sid, attributes)| SidAndAttributes {
-                sid: sid.to_vec(),
+                sid: crate::Sid::from_slice(sid).unwrap(),
                 attributes,
             })
             .collect();
@@ -1279,7 +1279,7 @@ mod tests {
     fn restricted_token_dual_pass_and_write_restricted() {
         let mut restricted = token(PLAIN);
         restricted.restricted_sids.push(SidAndAttributes {
-            sid: STAFF.to_vec(),
+            sid: crate::Sid::from_slice(STAFF).unwrap(),
             attributes: SE_GROUP_ENABLED,
         });
         // DACL grants ALICE read(1)|write(2), STAFF read(1) only.
@@ -1368,14 +1368,14 @@ mod tests {
         let mut disjoint = token(PLAIN);
         disjoint.apply_restricted_sids(
             vec![SidAndAttributes {
-                sid: STAFF.to_vec(),
+                sid: crate::Sid::from_slice(STAFF).unwrap(),
                 attributes: SE_GROUP_ENABLED,
             }],
             false,
         );
         disjoint.apply_restricted_sids(
             vec![SidAndAttributes {
-                sid: BOB.to_vec(),
+                sid: crate::Sid::from_slice(BOB).unwrap(),
                 attributes: SE_GROUP_ENABLED,
             }],
             false,

@@ -140,12 +140,13 @@ unsafe extern "C" fn cancel_routine(_: *mut DEVICE_OBJECT, irp: *mut IRP) {
         irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
         // If the timer's DPC has not taken the request yet, it is not
         // to: this routine owns it now.
-        let _ = HELD.compare_exchange(
+        HELD.compare_exchange(
             irp,
             core::ptr::null_mut(),
             Ordering::AcqRel,
             Ordering::Acquire,
-        );
+        )
+        .ok();
         complete(irp, STATUS_CANCELLED);
     }
 }
@@ -254,7 +255,7 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
             &raw mut device_object,
         ) != 0
         {
-            let _ = pool::free(driver.cast());
+            pool::free(driver.cast()).ok();
             return Err("could not create the test device");
         }
         (*device_object)
@@ -274,7 +275,7 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 
@@ -382,11 +383,12 @@ pub static OVERSTATED: Group = Group {
 
 fn overstated(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.information-overstated");
-    let _ = with_driver(|opened| {
+    with_driver(|opened| {
         let mut output = [0u8; 8];
-        let _ = file::device_control(opened, code(OVERSTATE), &[0x55; 64], &mut output);
+        file::device_control(opened, code(OVERSTATE), &[0x55; 64], &mut output).ok();
         Ok(0)
-    });
+    })
+    .ok();
     r.fail(
         "neg.information-overstated",
         format_args!(

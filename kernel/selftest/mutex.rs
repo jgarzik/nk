@@ -46,7 +46,7 @@ pub static EXIT_HOLDING: Group = Group {
 
 fn exit_holding(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.mutex-held-at-exit");
-    let _ = mutex::exit_holding_test();
+    mutex::exit_holding_test().ok();
     r.fail(
         "neg.mutex-held-at-exit",
         format_args!("a thread ended holding a mutex, and nothing happened"),

@@ -267,7 +267,7 @@ pub(super) fn hotplug_lifecycle() -> Result<(), &'static str> {
         }
     };
     if !pending.is_pending() {
-        let _ = pending.wait();
+        pending.wait().ok();
         file::close(handle);
         return Err("in-flight keyboard read did not return STATUS_PENDING before unplug");
     }
@@ -282,12 +282,12 @@ pub(super) fn hotplug_lifecycle() -> Result<(), &'static str> {
             && find_any("HID\\VID_0627").is_some_and(|n| n.state == State::SurpriseRemoved)
     }) {
         file::close(handle);
-        let _ = pending.wait();
+        pending.wait().ok();
         return Err("USB keyboard did not enter SurpriseRemoved with interface disabled");
     }
     if !find_any("HID\\VID_0627").is_some_and(|n| n.state == State::SurpriseRemoved) {
         file::close(handle);
-        let _ = pending.wait();
+        pending.wait().ok();
         return Err("HID keyboard node did not remain in SurpriseRemoved while handle open");
     }
     file::close(handle);

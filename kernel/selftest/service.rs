@@ -52,11 +52,12 @@ fn boot_start() -> Result<String, &'static str> {
                 "a driver is running whose image is not a boot file"
             });
         }
-        let _ = write!(
+        write!(
             seen,
             "{name} {}, ",
             if present { "running" } else { "skipped" }
-        );
+        )
+        .ok();
     }
     seen.truncate(seen.len() - 2);
     Ok(seen)
@@ -169,9 +170,10 @@ fn zw_load_starts() -> Result<(), &'static str> {
             not_ready && st == STATUS_SUCCESS && !key_handle.is_null()
         })
         .map_err(|_| "could not create initializing driver for IoOpenDriverRegistryKey test")?;
-        let _ = cm::delete_tree(&alloc::format!(
+        cm::delete_tree(&alloc::format!(
             "Machine\\System\\CurrentControlSet\\Services\\{PLAIN}\\Parameters"
-        ));
+        ))
+        .ok();
         if !opened {
             return Err("IoOpenDriverRegistryKey failed during DriverEntry initialization");
         }
@@ -360,7 +362,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         if unsafe { device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev) }
             != STATUS_SUCCESS
         {
-            let _ = service::stop(PLAIN);
+            service::stop(PLAIN).ok();
             return Err("could not create temporary device for completion-pin test");
         }
         let irp_a = irp::IoAllocateIrp(2, 0);
@@ -376,7 +378,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             }
             // SAFETY: temporary device.
             unsafe { device::IoDeleteDevice(dev) };
-            let _ = service::stop(PLAIN);
+            service::stop(PLAIN).ok();
             return Err("could not allocate IRPs for completion-pin test");
         }
         // SAFETY: `dev` and IRPs are live with 2 stack locations.

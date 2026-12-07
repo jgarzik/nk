@@ -539,7 +539,7 @@ fn delete_registry(bus_prefix: Option<&str>) {
         format!("{control_set}\\Control\\DeviceClasses\\{CLASS}"),
         registry::service_key(FUNCTION),
     ] {
-        let _ = cm::delete_tree(&key);
+        cm::delete_tree(&key).ok();
     }
     if bus_prefix.is_some() {
         let hash = ids::parent_hash(&format!("ROOT\\{BUS}\\0000"));

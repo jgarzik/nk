@@ -720,7 +720,7 @@ mod tests {
                 let end = start + random.below(12);
                 let flags = [0, ADD_SHARED, ADD_IF_CONFLICT, ADD_IF_CONFLICT | ADD_SHARED]
                     [random.below(4) as usize];
-                let _ = list.add(start, end, flags, random.below(3) as usize);
+                list.add(start, end, flags, random.below(3) as usize).ok();
                 list.check();
             }
             while list.order.len() > 3 {

@@ -15,6 +15,7 @@ use crate::svc::capture::{Requestor, UserInOutBuf, UserOut};
 use crate::{kd, ldr, mm, rtl};
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::mem::offset_of;
 use nk_ex::sysinfo::{self as rules, AuxAnswer, Fixed, Origin};
 use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
@@ -72,25 +73,48 @@ fn listed() -> Option<Vec<Listed>> {
     Some(list)
 }
 
+/// Write a little-endian integer into `buf[off..]` safely.
+#[inline]
+fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_i32(buf: &mut [u8], off: usize, v: i32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_i64(buf: &mut [u8], off: usize, v: i64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_usize(buf: &mut [u8], off: usize, v: usize) {
+    buf[off..off + size_of::<usize>()].copy_from_slice(&v.to_le_bytes());
+}
+
 /// Write a module's path as Windows does: its characters and the
 /// terminator, no byte beyond.
-///
-/// # Safety
-/// `to` is writable for `MODULE_PATH_LENGTH` bytes.
-unsafe fn write_path(to: *mut u8, path: &[u8; MODULE_PATH_LENGTH]) {
+fn write_path(to: &mut [u8], path: &[u8; MODULE_PATH_LENGTH]) {
     let length = path.iter().position(|&b| b == 0).unwrap_or(path.len() - 1);
-    // SAFETY: per the contract; the terminator is within the field.
-    unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), to, length + 1) };
+    to[..=length].copy_from_slice(&path[..=length]);
 }
 
 /// Class 5 (`SystemProcessInformation`): snapshot of every live process and its
 /// active threads in Windows 10 64-bit `SYSTEM_PROCESS_INFORMATION` +
 /// `SYSTEM_THREAD_INFORMATION` layout.
-///
-/// # Safety
-/// `buffer` is writable for `length` bytes; `buffer_orig_addr` is the caller's
-/// base virtual address corresponding to `buffer`.
-unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) -> (NTSTATUS, u32) {
+fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTATUS, u32) {
     struct ProcSnap {
         pid: u64,
         parent_pid: u64,
@@ -158,13 +182,7 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
     entries.sort_unstable_by_key(|e| e.pid);
 
     for t in &threads {
-        let ptr = t.as_ptr().cast::<u8>();
-        // SAFETY: `t` holds a live reference to an `ETHREAD`.
-        let cid = unsafe {
-            ptr.add(nk_ntabi::thread::CID)
-                .cast::<[u64; 2]>()
-                .read_unaligned()
-        };
+        let cid = t.cid();
         if let Ok(idx) = entries.binary_search_by_key(&cid[0], |e| e.pid)
             && crate::rt::try_push(&mut entries[idx].threads, cid[1]).is_err()
         {
@@ -189,83 +207,116 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
     let Ok(needed_u32) = u32::try_from(total_needed) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
-    if length < needed_u32 {
+    if length < needed_u32 || out.len() < total_needed {
         return (STATUS_INFO_LENGTH_MISMATCH, needed_u32);
     }
     if total_needed == 0 {
         return (STATUS_SUCCESS, 0);
     }
-    // SAFETY: per the contract, `buffer` has at least `total_needed` writable bytes.
-    unsafe {
-        buffer.write_bytes(0, total_needed);
-        let mut offset = 0usize;
-        for (idx, e) in entries.iter().enumerate() {
-            let name_bytes = if e.name.is_empty() {
-                0
-            } else {
-                (e.name.len() + 1) * 2
-            };
-            let thread_bytes = e.threads.len() * thread_sz;
-            let entry_size = (proc_hdr + thread_bytes + name_bytes).next_multiple_of(8);
-            let next_off = if idx + 1 < entries.len() {
-                entry_size as u32
-            } else {
-                0
-            };
-            let p_out = buffer.add(offset).cast::<SYSTEM_PROCESS_INFORMATION>();
-            (&raw mut (*p_out).NextEntryOffset).write_unaligned(next_off);
-            (&raw mut (*p_out).NumberOfThreads).write_unaligned(e.threads.len() as u32);
-            (&raw mut (*p_out).NumberOfThreadsHighWatermark)
-                .write_unaligned(e.threads.len() as u32);
-            (&raw mut (*p_out).BasePriority).write_unaligned(e.base_priority);
-            (&raw mut (*p_out).UniqueProcessId)
-                .write_unaligned(core::ptr::with_exposed_provenance_mut(e.pid as usize));
-            (&raw mut (*p_out).InheritedFromUniqueProcessId).write_unaligned(
-                core::ptr::with_exposed_provenance_mut(e.parent_pid as usize),
+    out[..total_needed].fill(0);
+    let mut offset = 0usize;
+    for (idx, e) in entries.iter().enumerate() {
+        let name_bytes = if e.name.is_empty() {
+            0
+        } else {
+            (e.name.len() + 1) * 2
+        };
+        let thread_bytes = e.threads.len() * thread_sz;
+        let entry_size = (proc_hdr + thread_bytes + name_bytes).next_multiple_of(8);
+        let next_off = if idx + 1 < entries.len() {
+            entry_size as u32
+        } else {
+            0
+        };
+        let p = &mut out[offset..offset + proc_hdr];
+        put_u32(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, NextEntryOffset),
+            next_off,
+        );
+        put_u32(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, NumberOfThreads),
+            e.threads.len() as u32,
+        );
+        put_u32(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, NumberOfThreadsHighWatermark),
+            e.threads.len() as u32,
+        );
+        put_i32(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, BasePriority),
+            e.base_priority,
+        );
+        put_usize(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId),
+            e.pid as usize,
+        );
+        put_usize(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, InheritedFromUniqueProcessId),
+            e.parent_pid as usize,
+        );
+        put_u32(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, SessionId),
+            e.session_id,
+        );
+        put_usize(
+            p,
+            offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessKey),
+            e.pid as usize,
+        );
+
+        let threads_base = offset + proc_hdr;
+        for (ti, &tid) in e.threads.iter().enumerate() {
+            let t = &mut out[threads_base + ti * thread_sz..threads_base + (ti + 1) * thread_sz];
+            put_usize(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, UniqueProcess),
+                e.pid as usize,
             );
-            (&raw mut (*p_out).SessionId).write_unaligned(e.session_id);
-            (&raw mut (*p_out).UniqueProcessKey).write_unaligned(e.pid as usize);
-
-            let threads_base = buffer.add(offset + proc_hdr);
-            for (ti, &tid) in e.threads.iter().enumerate() {
-                let t_out = threads_base
-                    .add(ti * thread_sz)
-                    .cast::<SYSTEM_THREAD_INFORMATION>();
-                (&raw mut (*t_out).UniqueProcess)
-                    .write_unaligned(core::ptr::with_exposed_provenance_mut(e.pid as usize));
-                (&raw mut (*t_out).UniqueThread)
-                    .write_unaligned(core::ptr::with_exposed_provenance_mut(tid as usize));
-                (&raw mut (*t_out).Priority).write_unaligned(e.base_priority);
-                (&raw mut (*t_out).BasePriority).write_unaligned(e.base_priority);
-                (&raw mut (*t_out).ThreadState).write_unaligned(5); // Waiting
-            }
-
-            if !e.name.is_empty() {
-                let name_off = offset + proc_hdr + thread_bytes;
-                let dst_bytes = buffer.add(name_off);
-                dst_bytes.copy_from_nonoverlapping(e.name.as_ptr().cast::<u8>(), e.name.len() * 2);
-                dst_bytes
-                    .add(e.name.len() * 2)
-                    .cast::<u16>()
-                    .write_unaligned(0);
-                let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
-                let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
-                (&raw mut (*p_out).ImageName)
-                    .cast::<u8>()
-                    .copy_from_nonoverlapping(
-                        crate::svc::capture::encode_unicode_string(UNICODE_STRING {
-                            Length: byte_len,
-                            MaximumLength: max_len,
-                            Buffer: core::ptr::with_exposed_provenance_mut::<u16>(
-                                buffer_orig_addr.wrapping_add(name_off),
-                            ),
-                        })
-                        .as_ptr(),
-                        size_of::<UNICODE_STRING>(),
-                    );
-            }
-            offset += entry_size;
+            put_usize(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread),
+                tid as usize,
+            );
+            put_i32(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, Priority),
+                e.base_priority,
+            );
+            put_i32(
+                t,
+                offset_of!(SYSTEM_THREAD_INFORMATION, BasePriority),
+                e.base_priority,
+            );
+            put_u32(t, offset_of!(SYSTEM_THREAD_INFORMATION, ThreadState), 5); // Waiting
         }
+
+        if !e.name.is_empty() {
+            let name_off = offset + proc_hdr + thread_bytes;
+            let raw_name = nk_pod::as_bytes_slice(&e.name);
+            out[name_off..name_off + raw_name.len()].copy_from_slice(raw_name);
+            put_u16(out, name_off + raw_name.len(), 0);
+            let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
+            let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
+            let us_off = offset + offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName);
+            put_u16(out, us_off + offset_of!(UNICODE_STRING, Length), byte_len);
+            put_u16(
+                out,
+                us_off + offset_of!(UNICODE_STRING, MaximumLength),
+                max_len,
+            );
+            put_usize(
+                out,
+                us_off + offset_of!(UNICODE_STRING, Buffer),
+                buffer_orig_addr.wrapping_add(name_off),
+            );
+        }
+        offset += entry_size;
     }
     (STATUS_SUCCESS, needed_u32)
 }
@@ -274,36 +325,55 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
 /// `Section` and `MappedBase` of an entry are not written, as on
 /// Windows. `Flags` is zero: NK keeps no loader flags. `None` without
 /// memory to list them.
-///
-/// # Safety
-/// `buffer` is writable for `length` bytes.
-unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32, usize)> {
+fn modules(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32, usize)> {
     let list = listed()?;
     let plan = rules::module_list(list.len() as u32, length);
-    // SAFETY: per the contract and the plan: the count if the header
-    // fits, and whole entries that fit.
-    unsafe {
-        if plan.count {
-            buffer.cast::<u32>().write_unaligned(list.len() as u32);
-        }
-        for (index, module) in list.iter().take(plan.entries as usize).enumerate() {
-            let entry = buffer
-                .add(RTL_PROCESS_MODULES_HEADER)
-                .cast::<RTL_PROCESS_MODULE_INFORMATION>()
-                .add(index);
-            (&raw mut (*entry).ImageBase).write_unaligned(module.base as *mut c_void);
-            (&raw mut (*entry).ImageSize).write_unaligned(module.size);
-            (&raw mut (*entry).Flags).write_unaligned(0);
-            (&raw mut (*entry).LoadOrderIndex).write_unaligned(index as u16);
-            (&raw mut (*entry).InitOrderIndex).write_unaligned(0);
-            (&raw mut (*entry).LoadCount).write_unaligned(module.load_count);
-            (&raw mut (*entry).OffsetToFileName).write_unaligned(module.file_name);
-            write_path((&raw mut (*entry).FullPathName).cast(), &module.path);
-        }
+    if plan.count {
+        put_u32(out, 0, list.len() as u32);
+    }
+    let entry_size = size_of::<RTL_PROCESS_MODULE_INFORMATION>();
+    for (index, module) in list.iter().take(plan.entries as usize).enumerate() {
+        let base = RTL_PROCESS_MODULES_HEADER + index * entry_size;
+        let e = &mut out[base..base + entry_size];
+        put_usize(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageBase),
+            module.base as usize,
+        );
+        put_u32(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageSize),
+            module.size,
+        );
+        put_u32(e, offset_of!(RTL_PROCESS_MODULE_INFORMATION, Flags), 0);
+        put_u16(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadOrderIndex),
+            index as u16,
+        );
+        put_u16(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, InitOrderIndex),
+            0,
+        );
+        put_u16(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadCount),
+            module.load_count,
+        );
+        put_u16(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, OffsetToFileName),
+            module.file_name,
+        );
+        let path_off = offset_of!(RTL_PROCESS_MODULE_INFORMATION, FullPathName);
+        write_path(
+            &mut e[path_off..path_off + MODULE_PATH_LENGTH],
+            &module.path,
+        );
     }
     let written = if plan.entries > 0 {
-        RTL_PROCESS_MODULES_HEADER
-            + (plan.entries as usize) * size_of::<RTL_PROCESS_MODULE_INFORMATION>()
+        RTL_PROCESS_MODULES_HEADER + (plan.entries as usize) * entry_size
     } else if plan.count {
         size_of::<u32>()
     } else {
@@ -320,69 +390,128 @@ unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32, usize)
 /// Class 77 (`SystemModuleInformationEx`): an array of
 /// `RTL_PROCESS_MODULE_INFORMATION_EX` entries followed by a zero `NextOffset`
 /// terminator entry.
-///
-/// # Safety
-/// `buffer` is writable for `length` bytes.
-unsafe fn modules_ex(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32)> {
+fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
     let list = listed()?;
     let entry_size = size_of::<RTL_PROCESS_MODULE_INFORMATION_EX>();
     let needed = (list.len() + 1).checked_mul(entry_size)?;
     let needed_u32 = u32::try_from(needed).ok()?;
-    if (length as usize) < needed {
+    if (length as usize) < needed || out.len() < needed {
         return Some((STATUS_INFO_LENGTH_MISMATCH, needed_u32));
     }
-    // SAFETY: per the contract, `buffer` has at least `needed` writable bytes.
-    unsafe {
-        buffer.write_bytes(0, needed);
-        for (index, module) in list.iter().enumerate() {
-            let entry = buffer
-                .cast::<RTL_PROCESS_MODULE_INFORMATION_EX>()
-                .add(index);
-            (&raw mut (*entry).NextOffset).write_unaligned(entry_size as u16);
-            let base = &raw mut (*entry).BaseInfo;
-            (&raw mut (*base).ImageBase).write_unaligned(module.base as *mut c_void);
-            (&raw mut (*base).ImageSize).write_unaligned(module.size);
-            (&raw mut (*base).Flags).write_unaligned(0);
-            (&raw mut (*base).LoadOrderIndex).write_unaligned(index as u16);
-            (&raw mut (*base).InitOrderIndex).write_unaligned(0);
-            (&raw mut (*base).LoadCount).write_unaligned(module.load_count);
-            (&raw mut (*base).OffsetToFileName).write_unaligned(module.file_name);
-            write_path((&raw mut (*base).FullPathName).cast(), &module.path);
-            (&raw mut (*entry).DefaultBase).write_unaligned(module.base as *mut c_void);
-        }
-        // Final entry at `list.len()` already has `NextOffset == 0`.
+    out[..needed].fill(0);
+    let base_info_off = offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, BaseInfo);
+    for (index, module) in list.iter().enumerate() {
+        let off = index * entry_size;
+        let e = &mut out[off..off + entry_size];
+        put_u16(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, NextOffset),
+            entry_size as u16,
+        );
+        let b = &mut e[base_info_off..base_info_off + size_of::<RTL_PROCESS_MODULE_INFORMATION>()];
+        put_usize(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageBase),
+            module.base as usize,
+        );
+        put_u32(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageSize),
+            module.size,
+        );
+        put_u32(b, offset_of!(RTL_PROCESS_MODULE_INFORMATION, Flags), 0);
+        put_u16(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadOrderIndex),
+            index as u16,
+        );
+        put_u16(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, InitOrderIndex),
+            0,
+        );
+        put_u16(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadCount),
+            module.load_count,
+        );
+        put_u16(
+            b,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION, OffsetToFileName),
+            module.file_name,
+        );
+        let path_off = offset_of!(RTL_PROCESS_MODULE_INFORMATION, FullPathName);
+        write_path(
+            &mut b[path_off..path_off + MODULE_PATH_LENGTH],
+            &module.path,
+        );
+        put_usize(
+            e,
+            offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, DefaultBase),
+            module.base as usize,
+        );
     }
+    // Final entry at `list.len()` already has `NextOffset == 0`.
     Some((STATUS_SUCCESS, needed_u32))
 }
 
 /// Class 0, written field by field: the bytes between and after the
 /// fields stay the caller's.
-///
-/// # Safety
-/// `to` is writable for the structure's size.
-unsafe fn basic(to: *mut SYSTEM_BASIC_INFORMATION) {
+fn basic(to: &mut [u8]) {
     let (pages, lowest, highest) = mm::physical_memory();
     let processors = smp::online_count();
     let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
-    // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*to).Reserved).write_unaligned(0);
-        (&raw mut (*to).TimerResolution).write_unaligned(time::KeQueryTimeIncrement());
-        (&raw mut (*to).PageSize).write_unaligned(mm::PAGE_SIZE as u32);
-        (&raw mut (*to).NumberOfPhysicalPages).write_unaligned(clamp(pages));
-        (&raw mut (*to).LowestPhysicalPageNumber).write_unaligned(clamp(lowest));
-        (&raw mut (*to).HighestPhysicalPageNumber).write_unaligned(clamp(highest));
-        // Windows reserves address space in units of 64 KiB.
-        (&raw mut (*to).AllocationGranularity).write_unaligned(0x1_0000);
-        (&raw mut (*to).MinimumUserModeAddress).write_unaligned(LOWEST_USER_ADDRESS as usize);
-        // The last address below the 64 KiB no-access region that ends
-        // the user range.
-        (&raw mut (*to).MaximumUserModeAddress).write_unaligned(USER_PROBE_ADDRESS as usize - 1);
-        // One group of at most 64 processors, numbered from zero.
-        (&raw mut (*to).ActiveProcessorsAffinityMask)
-            .write_unaligned(usize::MAX >> (usize::BITS as usize - processors));
-        (&raw mut (*to).NumberOfProcessors).write_unaligned(processors as i8);
-    }
+    put_u32(to, offset_of!(SYSTEM_BASIC_INFORMATION, Reserved), 0);
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, TimerResolution),
+        time::KeQueryTimeIncrement(),
+    );
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, PageSize),
+        mm::PAGE_SIZE as u32,
+    );
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, NumberOfPhysicalPages),
+        clamp(pages),
+    );
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, LowestPhysicalPageNumber),
+        clamp(lowest),
+    );
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, HighestPhysicalPageNumber),
+        clamp(highest),
+    );
+    // Windows reserves address space in units of 64 KiB.
+    put_u32(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, AllocationGranularity),
+        0x1_0000,
+    );
+    put_usize(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, MinimumUserModeAddress),
+        LOWEST_USER_ADDRESS as usize,
+    );
+    // The last address below the 64 KiB no-access region that ends
+    // the user range.
+    put_usize(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, MaximumUserModeAddress),
+        USER_PROBE_ADDRESS as usize - 1,
+    );
+    // One group of at most 64 processors, numbered from zero.
+    put_usize(
+        to,
+        offset_of!(SYSTEM_BASIC_INFORMATION, ActiveProcessorsAffinityMask),
+        usize::MAX >> (usize::BITS as usize - processors),
+    );
+    to[offset_of!(SYSTEM_BASIC_INFORMATION, NumberOfProcessors)] = processors as u8;
 }
 
 /// `MaxSystemInfoClass` for Windows 10 19045.2006 (`ntkrnlmp.pdb`).
@@ -427,11 +556,10 @@ pub(crate) fn query_system_information(
     } else {
         (Vec::new(), caller_buffer.into_out())
     };
-    let buffer = staged.as_mut_ptr();
-    let fixed = |rule: Fixed, write: &dyn Fn()| {
+    let fixed = |out: &mut [u8], rule: Fixed, write: &dyn Fn(&mut [u8])| {
         let answer = rule.answer(length);
         if answer.fits {
-            write();
+            write(out);
             (STATUS_SUCCESS, answer.length)
         } else {
             (STATUS_INFO_LENGTH_MISMATCH, answer.length)
@@ -439,32 +567,28 @@ pub(crate) fn query_system_information(
     };
     let (status, reported) = match class {
         SYSTEM_BASIC_INFORMATION_CLASS | 62 => fixed(
+            &mut staged,
             Fixed::Exactly(size_of::<SYSTEM_BASIC_INFORMATION>() as u32),
-            // SAFETY: per the contract, and the length is the structure's.
-            &|| unsafe { basic(buffer.cast()) },
+            &basic,
         ),
         SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS => fixed(
+            &mut staged,
             Fixed::AtLeast(size_of::<SYSTEM_KERNEL_DEBUGGER_INFORMATION>() as u32),
-            &|| {
+            &|out| {
                 // Enabled and present go together: NK's debugger is
                 // either there and answering (`debug=on`) or not there.
                 let attached = kd::debugger_attached();
-                // SAFETY: per the contract; the length is two at least.
-                unsafe {
-                    buffer.write(u8::from(attached));
-                    buffer.add(1).write(u8::from(!attached));
-                }
+                out[0] = u8::from(attached);
+                out[1] = u8::from(!attached);
             },
         ),
         SYSTEM_ISOLATED_USER_MODE_INFORMATION_CLASS => fixed(
+            &mut staged,
             Fixed::Exactly(SYSTEM_ISOLATED_USER_MODE_INFORMATION_SIZE as u32),
-            &|| {
+            &|out| {
                 // No secure kernel, no hypervisor-enforced code
                 // integrity: every bit clear.
-                // SAFETY: per the contract; the length is the block's.
-                unsafe {
-                    buffer.write_bytes(0, SYSTEM_ISOLATED_USER_MODE_INFORMATION_SIZE);
-                }
+                out[..SYSTEM_ISOLATED_USER_MODE_INFORMATION_SIZE].fill(0);
             },
         ),
         SYSTEM_HYPERVISOR_INFORMATION_CLASS => {
@@ -472,8 +596,7 @@ pub(crate) fn query_system_information(
                 (STATUS_ACCESS_DENIED, 0)
             } else if length == SYSTEM_HYPERVISOR_INFORMATION_SIZE as u32 {
                 // No Hyper-V enlightenments active (`HvlQueryEnlightenmentInfo`).
-                // SAFETY: per the contract; the length is 16 bytes.
-                unsafe { buffer.write_bytes(0, SYSTEM_HYPERVISOR_INFORMATION_SIZE) };
+                staged[..SYSTEM_HYPERVISOR_INFORMATION_SIZE].fill(0);
                 (STATUS_SUCCESS, SYSTEM_HYPERVISOR_INFORMATION_SIZE as u32)
             } else {
                 (STATUS_INFO_LENGTH_MISMATCH, 0)
@@ -485,11 +608,8 @@ pub(crate) fn query_system_information(
             } else {
                 // Report `SYSTEM_CODEINTEGRITY_INFORMATION { Length: 8, CodeIntegrityOptions: 0 }`:
                 // `win32kbase!Win32kBaseDriverEntry` requires `NT_SUCCESS` from class 103.
-                // SAFETY: per the contract; length is 8 bytes.
-                unsafe {
-                    buffer.cast::<u32>().write_unaligned(8);
-                    buffer.add(4).cast::<u32>().write_unaligned(0);
-                }
+                put_u32(&mut staged, 0, 8);
+                put_u32(&mut staged, 4, 0);
                 (STATUS_SUCCESS, 8)
             }
         }
@@ -501,8 +621,7 @@ pub(crate) fn query_system_information(
             if length != 32 {
                 (STATUS_INFO_LENGTH_MISMATCH, 32)
             } else {
-                // SAFETY: per the contract; length is 32 bytes.
-                unsafe { buffer.write_bytes(0, 32) };
+                staged[..32].fill(0);
                 (STATUS_SUCCESS, 32)
             }
         }
@@ -514,8 +633,7 @@ pub(crate) fn query_system_information(
             if length < needed {
                 (STATUS_INFO_LENGTH_MISMATCH, needed)
             } else {
-                // SAFETY: `buffer` has at least `brand.len()` writable bytes.
-                unsafe { core::ptr::copy_nonoverlapping(brand.as_ptr(), buffer, brand.len()) };
+                staged[..brand.len()].copy_from_slice(brand);
                 (STATUS_SUCCESS, needed)
             }
         }
@@ -527,21 +645,39 @@ pub(crate) fn query_system_information(
                 if length != size {
                     (STATUS_INFO_LENGTH_MISMATCH, size)
                 } else if let Some(fb) = super::bootgfx::framebuffer() {
-                    let info = SYSTEM_BOOT_GRAPHICS_INFORMATION {
-                        FrameBuffer: fb.phys as i64,
-                        Width: fb.width,
-                        Height: fb.height,
-                        PixelStride: fb.stride,
-                        Flags: 0,
-                        Format: fb.format,
-                        DisplayRotation: 0,
-                    };
-                    // SAFETY: `buffer` is writable for `SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE` bytes.
-                    unsafe {
-                        buffer
-                            .cast::<SYSTEM_BOOT_GRAPHICS_INFORMATION>()
-                            .write_unaligned(info);
-                    }
+                    let out = &mut staged[..SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE];
+                    out.fill(0);
+                    put_i64(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, FrameBuffer),
+                        fb.phys as i64,
+                    );
+                    put_u32(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, Width),
+                        fb.width,
+                    );
+                    put_u32(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, Height),
+                        fb.height,
+                    );
+                    put_u32(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, PixelStride),
+                        fb.stride,
+                    );
+                    put_u32(out, offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, Flags), 0);
+                    put_u32(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, Format),
+                        fb.format,
+                    );
+                    put_u32(
+                        out,
+                        offset_of!(SYSTEM_BOOT_GRAPHICS_INFORMATION, DisplayRotation),
+                        0,
+                    );
                     (STATUS_SUCCESS, size)
                 } else {
                     // No boot graphics framebuffer (`BgkQueryBootGraphicsInformation`).
@@ -549,14 +685,12 @@ pub(crate) fn query_system_information(
                 }
             }
         }
-        SYSTEM_POOL_ZEROING_INFORMATION_CLASS => fixed(Fixed::Exactly(1), &|| {
+        SYSTEM_POOL_ZEROING_INFORMATION_CLASS => fixed(&mut staged, Fixed::Exactly(1), &|out| {
             // NK's pool supports zeroing (`ExAllocatePool2` / `alloc_zeroed`).
-            // SAFETY: per the contract; the length is 1 byte.
-            unsafe { buffer.write(1) };
+            out[0] = 1;
         }),
         SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS => {
-            // SAFETY: `buffer` is staged kernel storage of `length` bytes.
-            let (status, reported) = unsafe { super::firmware::query_table(buffer, length) };
+            let (status, reported) = super::firmware::query_table(&mut staged);
             let write_len = if nt_success(status) {
                 reported.map_or(staged.len(), |r| (r as usize).min(staged.len()))
             } else if status == STATUS_BUFFER_TOO_SMALL {
@@ -578,14 +712,12 @@ pub(crate) fn query_system_information(
             }
             let size = SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32;
             if length == size {
-                // SAFETY: per the contract; the length is the block's.
-                (unsafe { super::entropy::query(buffer) }, size)
+                (super::entropy::query(Some(&mut staged)), size)
             } else {
                 (STATUS_INFO_LENGTH_MISMATCH, size)
             }
         }
-        // SAFETY: per the contract.
-        SYSTEM_MODULE_INFORMATION_CLASS => match unsafe { modules(buffer, length) } {
+        SYSTEM_MODULE_INFORMATION_CLASS => match modules(&mut staged, length) {
             Some((status, reported, written)) => {
                 let copy_len = written.min(staged.len());
                 if copy_len > 0 {
@@ -596,38 +728,26 @@ pub(crate) fn query_system_information(
             }
             None => return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         },
-        // SAFETY: per the contract.
-        SYSTEM_MODULE_INFORMATION_EX_CLASS => match unsafe { modules_ex(buffer, length) } {
+        SYSTEM_MODULE_INFORMATION_EX_CLASS => match modules_ex(&mut staged, length) {
             Some(answer) => answer,
             None => return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
         },
         // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
-        1 | 63 => fixed(Fixed::Exactly(12), &|| {
-            // SAFETY: per the contract; length is 12 bytes.
-            unsafe {
-                buffer
-                    .cast::<u16>()
-                    .write_unaligned(crate::arch::PROCESSOR_ARCHITECTURE);
-                buffer.add(2).cast::<u16>().write_unaligned(6); // ProcessorLevel
-                buffer.add(4).cast::<u16>().write_unaligned(0); // ProcessorRevision
-                buffer
-                    .add(6)
-                    .cast::<u16>()
-                    .write_unaligned(smp::online_count() as u16);
-                buffer.add(8).cast::<u32>().write_unaligned(0);
-            }
+        1 | 63 => fixed(&mut staged, Fixed::Exactly(12), &|out| {
+            put_u16(out, 0, crate::arch::PROCESSOR_ARCHITECTURE);
+            put_u16(out, 2, 6); // ProcessorLevel
+            put_u16(out, 4, 0); // ProcessorRevision
+            put_u16(out, 6, smp::online_count() as u16);
+            put_u32(out, 8, 0);
         }),
         // `SystemNumaProcessorMap` (55): `HighestNodeNumber = 0`, 1 node with `smp::online()`.
         55 => {
             if length < 8 {
                 (STATUS_INFO_LENGTH_MISMATCH, 16)
             } else {
-                // SAFETY: `buffer` is writable for `length` bytes.
-                unsafe {
-                    buffer.write_bytes(0, length as usize);
-                    if length >= 16 {
-                        buffer.add(8).cast::<u64>().write_unaligned(smp::online());
-                    }
+                staged.fill(0);
+                if staged.len() >= 16 {
+                    put_u64(&mut staged, 8, smp::online());
                 }
                 (STATUS_SUCCESS, length.min(16))
             }
@@ -637,17 +757,11 @@ pub(crate) fn query_system_information(
         // `SystemFeatureConfiguration*` (210, 211): feature staging not present.
         210 | 211 => (STATUS_NOT_IMPLEMENTED, 0),
         // `SystemPerformanceInformation` (2): 312+ bytes (Windows 10 `SYSTEM_PERFORMANCE_INFORMATION`).
-        2 => fixed(Fixed::AtLeast(312), &|| {
+        2 => fixed(&mut staged, Fixed::AtLeast(312), &|out| {
             let free = crate::mm::free_frame_count() as u32;
-            // SAFETY: per the contract; `length >= 312`.
-            unsafe {
-                buffer.write_bytes(0, length as usize);
-                buffer.add(0x2C).cast::<u32>().write_unaligned(free); // AvailablePages
-                buffer
-                    .add(0x34)
-                    .cast::<u32>()
-                    .write_unaligned(free.max(0x10000)); // CommitLimit
-            }
+            out.fill(0);
+            put_u32(out, 0x2C, free); // AvailablePages
+            put_u32(out, 0x34, free.max(0x10000)); // CommitLimit
         }),
         // `SystemTimeOfDayInformation` (3): up to 48 bytes.
         3 => {
@@ -658,62 +772,44 @@ pub(crate) fn query_system_information(
             let mut raw = [0u8; 48];
             raw[0..8].copy_from_slice(&boot.to_le_bytes());
             raw[8..16].copy_from_slice(&now.to_le_bytes());
-            // SAFETY: `buffer` is writable for `length >= n` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), buffer, n) };
+            staged[..n].copy_from_slice(&raw[..n]);
             (STATUS_SUCCESS, n as u32)
         }
         // `SystemRangeStartInformation` (50): 8-byte canonical system start.
-        50 => fixed(Fixed::Exactly(8), &|| {
-            // SAFETY: per the contract; length is 8 bytes.
-            unsafe {
-                buffer.cast::<u64>().write_unaligned(nk_bootinfo::HHDM_BASE);
-            }
+        50 => fixed(&mut staged, Fixed::Exactly(8), &|out| {
+            put_u64(out, 0, nk_bootinfo::HHDM_BASE);
         }),
         // `SystemFlushInformation` (192): 32 bytes (`ProcessorCacheFlushSize = 64`).
-        192 => fixed(Fixed::Exactly(32), &|| {
-            // SAFETY: per the contract; length is 32 bytes.
-            unsafe {
-                buffer.write_bytes(0, 32);
-                buffer.add(4).cast::<u32>().write_unaligned(64);
-            }
+        192 => fixed(&mut staged, Fixed::Exactly(32), &|out| {
+            out[..32].fill(0);
+            put_u32(out, 4, 64);
         }),
         // `SystemKernelVaShadowInformation` (196) & `SystemSpeculationControlInformation` (201): 4 bytes zero.
-        196 | 201 => fixed(Fixed::Exactly(4), &|| {
-            // SAFETY: per the contract; length is 4 bytes.
-            unsafe { buffer.write_bytes(0, 4) };
+        196 | 201 => fixed(&mut staged, Fixed::Exactly(4), &|out| {
+            out[..4].fill(0);
         }),
         // `SystemTimeZoneInformation` (44): 172 bytes UTC (`Bias = 0`).
-        44 => fixed(Fixed::Exactly(172), &|| {
-            // SAFETY: per the contract; length is 172 bytes.
-            unsafe { buffer.write_bytes(0, 172) };
+        44 => fixed(&mut staged, Fixed::Exactly(172), &|out| {
+            out[..172].fill(0);
         }),
         // `SystemBootEnvironmentInformation` (90): 32 bytes (`FirmwareTypeUefi = 2`).
-        90 => fixed(Fixed::Exactly(32), &|| {
-            // SAFETY: per the contract; length is 32 bytes.
-            unsafe {
-                buffer.write_bytes(0, 32);
-                buffer.add(16).cast::<u32>().write_unaligned(2); // FirmwareTypeUefi
-            }
+        90 => fixed(&mut staged, Fixed::Exactly(32), &|out| {
+            out[..32].fill(0);
+            put_u32(out, 16, 2); // FirmwareTypeUefi
         }),
         // `SystemErrorPortTimeouts` (115): 8 bytes (`StartTimeout`, `CommTimeout`).
-        115 => fixed(Fixed::Exactly(8), &|| {
-            // SAFETY: per the contract; length is 8 bytes.
-            unsafe { buffer.write_bytes(0, 8) };
+        115 => fixed(&mut staged, Fixed::Exactly(8), &|out| {
+            out[..8].fill(0);
         }),
         // `SystemProcessorFeaturesInformation` (154): 32 bytes zero.
-        154 => fixed(Fixed::Exactly(32), &|| {
-            // SAFETY: per the contract; length is 32 bytes.
-            unsafe { buffer.write_bytes(0, 32) };
+        154 => fixed(&mut staged, Fixed::Exactly(32), &|out| {
+            out[..32].fill(0);
         }),
         // `SystemProcessInformation` (5): snapshot of all live processes and their threads.
-        SYSTEM_PROCESS_INFORMATION_CLASS => {
-            // SAFETY: `buffer` is staged kernel storage of `length` bytes.
-            unsafe { process_list(buffer, buffer_orig_addr, length) }
-        }
+        SYSTEM_PROCESS_INFORMATION_CLASS => process_list(&mut staged, buffer_orig_addr, length),
         // `SystemFlagsInformation` (9): 4-byte `NtGlobalFlag` (0).
-        9 => fixed(Fixed::Exactly(4), &|| {
-            // SAFETY: per the contract; length is 4 bytes.
-            unsafe { buffer.write_bytes(0, 4) };
+        9 => fixed(&mut staged, Fixed::Exactly(4), &|out| {
+            out[..4].fill(0);
         }),
         // `SystemPageFileInformation` (18): linked list of active paging files.
         SYSTEM_PAGEFILE_INFORMATION_CLASS => {
@@ -734,61 +830,71 @@ pub(crate) fn query_system_information(
                 if length < needed_u32 {
                     (STATUS_INFO_LENGTH_MISMATCH, needed_u32)
                 } else {
-                    // SAFETY: `buffer` has at least `total_needed` writable bytes
-                    // (staged kernel buffer for `UserMode`, caller buffer for `KernelMode`).
-                    unsafe {
-                        buffer.write_bytes(0, total_needed);
-                        let mut offset = 0usize;
-                        for (idx, pf) in files.iter().enumerate() {
-                            let name_bytes = pf.name.len().saturating_mul(2);
-                            let name_max_bytes = name_bytes.saturating_add(2);
-                            let entry_size = (hdr_size + name_max_bytes).next_multiple_of(8);
-                            let next_off = if idx + 1 < files.len() {
-                                entry_size as u32
-                            } else {
-                                0
-                            };
-                            let entry = buffer.add(offset).cast::<SYSTEM_PAGEFILE_INFORMATION>();
-                            (&raw mut (*entry).NextEntryOffset).write_unaligned(next_off);
-                            (&raw mut (*entry).TotalSize).write_unaligned(pf.total_pages);
-                            (&raw mut (*entry).TotalInUse).write_unaligned(pf.used_pages);
-                            (&raw mut (*entry).PeakUsage).write_unaligned(pf.peak_used_pages);
-                            let dst_name_local = buffer.add(offset + hdr_size).cast::<u16>();
-                            if !pf.name.is_empty() {
-                                dst_name_local
-                                    .copy_from_nonoverlapping(pf.name.as_ptr(), pf.name.len());
-                            }
-                            dst_name_local.add(pf.name.len()).write_unaligned(0);
-                            let caller_name_ptr = core::ptr::with_exposed_provenance_mut::<u16>(
-                                buffer_orig_addr.wrapping_add(offset + hdr_size),
-                            );
-                            (&raw mut (*entry).PageFileName)
-                                .cast::<u8>()
-                                .copy_from_nonoverlapping(
-                                    crate::svc::capture::encode_unicode_string(UNICODE_STRING {
-                                        Length: name_bytes.min(usize::from(u16::MAX)) as u16,
-                                        MaximumLength: name_max_bytes.min(usize::from(u16::MAX))
-                                            as u16,
-                                        Buffer: caller_name_ptr,
-                                    })
-                                    .as_ptr(),
-                                    size_of::<UNICODE_STRING>(),
-                                );
-                            offset += entry_size;
+                    staged[..total_needed].fill(0);
+                    let mut offset = 0usize;
+                    for (idx, pf) in files.iter().enumerate() {
+                        let name_bytes = pf.name.len().saturating_mul(2);
+                        let name_max_bytes = name_bytes.saturating_add(2);
+                        let entry_size = (hdr_size + name_max_bytes).next_multiple_of(8);
+                        let next_off = if idx + 1 < files.len() {
+                            entry_size as u32
+                        } else {
+                            0
+                        };
+                        let e = &mut staged[offset..offset + hdr_size];
+                        put_u32(
+                            e,
+                            offset_of!(SYSTEM_PAGEFILE_INFORMATION, NextEntryOffset),
+                            next_off,
+                        );
+                        put_u32(
+                            e,
+                            offset_of!(SYSTEM_PAGEFILE_INFORMATION, TotalSize),
+                            pf.total_pages,
+                        );
+                        put_u32(
+                            e,
+                            offset_of!(SYSTEM_PAGEFILE_INFORMATION, TotalInUse),
+                            pf.used_pages,
+                        );
+                        put_u32(
+                            e,
+                            offset_of!(SYSTEM_PAGEFILE_INFORMATION, PeakUsage),
+                            pf.peak_used_pages,
+                        );
+                        let name_off = offset + hdr_size;
+                        if !pf.name.is_empty() {
+                            let raw_name = nk_pod::as_bytes_slice(&pf.name);
+                            staged[name_off..name_off + raw_name.len()].copy_from_slice(raw_name);
                         }
+                        put_u16(&mut staged, name_off + name_bytes, 0);
+                        let us_off = offset + offset_of!(SYSTEM_PAGEFILE_INFORMATION, PageFileName);
+                        put_u16(
+                            &mut staged,
+                            us_off + offset_of!(UNICODE_STRING, Length),
+                            name_bytes.min(usize::from(u16::MAX)) as u16,
+                        );
+                        put_u16(
+                            &mut staged,
+                            us_off + offset_of!(UNICODE_STRING, MaximumLength),
+                            name_max_bytes.min(usize::from(u16::MAX)) as u16,
+                        );
+                        put_usize(
+                            &mut staged,
+                            us_off + offset_of!(UNICODE_STRING, Buffer),
+                            buffer_orig_addr.wrapping_add(name_off),
+                        );
+                        offset += entry_size;
                     }
                     (STATUS_SUCCESS, needed_u32)
                 }
             }
         }
         // `SystemMemoryListInformation` (80): 176-byte page-list counts.
-        80 => fixed(Fixed::Exactly(176), &|| {
+        80 => fixed(&mut staged, Fixed::Exactly(176), &|out| {
             let free = crate::mm::free_frame_count();
-            // SAFETY: per the contract; length is 176 bytes.
-            unsafe {
-                buffer.write_bytes(0, 176);
-                buffer.add(8).cast::<u64>().write_unaligned(free); // FreePageCount
-            }
+            out[..176].fill(0);
+            put_u64(out, 8, free); // FreePageCount
         }),
         // `SystemEdidInformation` (156): UEFI GOP EDID block (128 bytes).
         // QEMU `-vga std` does not supply a firmware EDID block; Windows returns
@@ -801,39 +907,29 @@ pub(crate) fn query_system_information(
             }
         }
         // `SystemVhdBootInformation` (157): 8 bytes zero (`OsVhdBoot = FALSE`).
-        157 => fixed(Fixed::AtLeast(8), &|| {
-            // SAFETY: per the contract; length >= 8 bytes.
-            unsafe { buffer.write_bytes(0, length as usize) };
+        157 => fixed(&mut staged, Fixed::AtLeast(8), &|out| {
+            out.fill(0);
         }),
         // `SystemMemoryPartitionInformation` / boot partition info (184): 24 bytes zero.
-        184 => fixed(Fixed::Exactly(24), &|| {
-            // SAFETY: per the contract; length is 24 bytes.
-            unsafe { buffer.write_bytes(0, 24) };
+        184 => fixed(&mut staged, Fixed::Exactly(24), &|out| {
+            out[..24].fill(0);
         }),
         // `SystemCrashDumpStateInformation` (34): crash dump disabled.
-        34 => fixed(Fixed::AtLeast(1), &|| {
-            // SAFETY: per the contract; `length >= 1`.
-            unsafe { buffer.write_bytes(0, length as usize) };
+        34 => fixed(&mut staged, Fixed::AtLeast(1), &|out| {
+            out.fill(0);
         }),
         // `SystemObjectSecurityMode` (70): 4-byte `SeObjectSecurityMode` (0 = default).
-        70 => fixed(Fixed::Exactly(4), &|| {
-            // SAFETY: per the contract; length is 4 bytes.
-            unsafe { buffer.write_bytes(0, 4) };
+        70 => fixed(&mut staged, Fixed::Exactly(4), &|out| {
+            out[..4].fill(0);
         }),
         // `SystemProcessIdInformation` (88): look up a process's NT image path by PID.
         88 => {
             if length != 24 {
                 (STATUS_INFO_LENGTH_MISMATCH, 24)
             } else {
-                // SAFETY: `buffer` is staged/probed for 24 bytes.
-                let (pid, max_len, dst_buf) = unsafe {
-                    let pid = buffer.cast::<usize>().read_unaligned();
-                    let us = buffer
-                        .add(8)
-                        .cast::<nk_ntabi::io::UNICODE_STRING>()
-                        .read_unaligned();
-                    (pid, us.MaximumLength, us.Buffer)
-                };
+                let pid = usize::from_le_bytes(staged[0..8].try_into().unwrap_or([0; 8]));
+                let max_len = u16::from_le_bytes([staged[10], staged[11]]);
+                let dst_addr = usize::from_le_bytes(staged[16..24].try_into().unwrap_or([0; 8]));
                 match crate::ps::cid::lookup_process(pid as u64) {
                     Err(st) => (st, 0),
                     Ok(proc_ref) => {
@@ -851,25 +947,20 @@ pub(crate) fn query_system_information(
                         } else if usize::from(max_len) < byte_len {
                             // Windows reports required length in `ImageName.MaximumLength`
                             // (offset +10) and zeroes `ImageName.Length` (offset +8).
-                            // SAFETY: `buffer` is 24 bytes writable.
-                            unsafe {
-                                buffer.add(8).cast::<u16>().write_unaligned(0);
-                                buffer
-                                    .add(10)
-                                    .cast::<u16>()
-                                    .write_unaligned(byte_len as u16);
-                            }
+                            put_u16(&mut staged, 8, 0);
+                            put_u16(&mut staged, 10, byte_len as u16);
                             (STATUS_INFO_LENGTH_MISMATCH, 24)
-                        } else if byte_len > 0 && dst_buf.is_null() {
+                        } else if byte_len > 0 && dst_addr == 0 {
                             (STATUS_INVALID_PARAMETER, 0)
                         } else {
                             let copy_res = if byte_len > 0 {
                                 let bytes = nk_pod::as_bytes_slice(&units);
+                                let dst_buf = core::ptr::with_exposed_provenance_mut(dst_addr);
                                 // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
                                 // (validated against `max_len >= byte_len` above).
                                 unsafe {
                                     crate::svc::capture::UserOutBuf::new_result(
-                                        dst_buf.cast(),
+                                        dst_buf,
                                         Ok(byte_len),
                                         rq,
                                     )
@@ -880,13 +971,7 @@ pub(crate) fn query_system_information(
                             };
                             match copy_res {
                                 Ok(()) => {
-                                    // SAFETY: `buffer` is 24 bytes writable.
-                                    unsafe {
-                                        buffer
-                                            .add(8)
-                                            .cast::<u16>()
-                                            .write_unaligned(byte_len as u16);
-                                    }
+                                    put_u16(&mut staged, 8, byte_len as u16);
                                     (STATUS_SUCCESS, 24)
                                 }
                                 Err(err) => (err, 0),
@@ -898,64 +983,45 @@ pub(crate) fn query_system_information(
         }
         // `SystemBasicPerformanceInformation` (123): 24 bytes (`AvailablePages`,
         // `CommittedPages`, `CommitLimit`).
-        123 => fixed(Fixed::Exactly(24), &|| {
+        123 => fixed(&mut staged, Fixed::Exactly(24), &|out| {
             let free = crate::mm::free_frame_count();
-            // SAFETY: per the contract; length is 24 bytes.
-            unsafe {
-                buffer.cast::<u64>().write_unaligned(free);
-                buffer.add(8).cast::<u64>().write_unaligned(0);
-                buffer
-                    .add(16)
-                    .cast::<u64>()
-                    .write_unaligned(free.max(0x10000));
-            }
+            put_u64(out, 0, free);
+            put_u64(out, 8, 0);
+            put_u64(out, 16, free.max(0x10000));
         }),
         // `SystemSecureBootInformation` (145): 2 bytes (`Enabled = 0, Capable = 0`).
-        145 => fixed(Fixed::Exactly(2), &|| {
-            // SAFETY: per the contract; length is 2 bytes.
-            unsafe { buffer.write_bytes(0, 2) };
+        145 => fixed(&mut staged, Fixed::Exactly(2), &|out| {
+            out[..2].fill(0);
         }),
         // `SystemKernelDebuggerInformationEx` (149): 3 bytes (`Allowed = 0, Enabled = 0, Present = 0`).
-        149 => fixed(Fixed::Exactly(3), &|| {
-            // SAFETY: per the contract; length is 3 bytes.
-            unsafe { buffer.write_bytes(0, 3) };
+        149 => fixed(&mut staged, Fixed::Exactly(3), &|out| {
+            out[..3].fill(0);
         }),
         // `SystemLeapSecondInformation` (206): 8 bytes zero (`Enabled = 0, Flags = 0`).
-        206 => fixed(Fixed::Exactly(8), &|| {
-            // SAFETY: per the contract; length is 8 bytes.
-            unsafe { buffer.write_bytes(0, 8) };
+        206 => fixed(&mut staged, Fixed::Exactly(8), &|out| {
+            out[..8].fill(0);
         }),
         // `SystemFlags2Information` (207) & `SystemSecurityModelInformation` (208): 4 bytes zero.
-        207 | 208 => fixed(Fixed::Exactly(4), &|| {
-            // SAFETY: per the contract; length is 4 bytes.
-            unsafe { buffer.write_bytes(0, 4) };
+        207 | 208 => fixed(&mut staged, Fixed::Exactly(4), &|out| {
+            out[..4].fill(0);
         }),
         // `SystemMemoryUsageInformation` (182): 56 bytes (7 x `u64`:
         // `TotalPhysicalBytes`, `AvailableBytes`, `ResidentAvailableBytes`,
         // `CommittedBytes`, `SharedCommittedBytes`, `CommitLimitBytes`,
         // `PeakCommitmentBytes`).
-        182 => fixed(Fixed::Exactly(56), &|| {
+        182 => fixed(&mut staged, Fixed::Exactly(56), &|out| {
             let (total_pages, _, _) = mm::physical_memory();
             let free_pages = crate::mm::free_frame_count();
             let total_bytes = total_pages.saturating_mul(mm::PAGE_SIZE as u64);
             let avail_bytes = free_pages.saturating_mul(mm::PAGE_SIZE as u64);
             let committed_bytes = total_bytes.saturating_sub(avail_bytes);
-            // SAFETY: per the contract; length is 56 bytes.
-            unsafe {
-                buffer.cast::<u64>().write_unaligned(total_bytes);
-                buffer.add(8).cast::<u64>().write_unaligned(avail_bytes);
-                buffer.add(16).cast::<u64>().write_unaligned(avail_bytes);
-                buffer
-                    .add(24)
-                    .cast::<u64>()
-                    .write_unaligned(committed_bytes);
-                buffer.add(32).cast::<u64>().write_unaligned(0);
-                buffer.add(40).cast::<u64>().write_unaligned(total_bytes);
-                buffer
-                    .add(48)
-                    .cast::<u64>()
-                    .write_unaligned(committed_bytes);
-            }
+            put_u64(out, 0, total_bytes);
+            put_u64(out, 8, avail_bytes);
+            put_u64(out, 16, avail_bytes);
+            put_u64(out, 24, committed_bytes);
+            put_u64(out, 32, 0);
+            put_u64(out, 40, total_bytes);
+            put_u64(out, 48, committed_bytes);
         }),
         // `SystemBigPoolInformation`, `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
         // `SystemPlatformBinaryInformation`, `SystemMemoryTopologyInformation`,

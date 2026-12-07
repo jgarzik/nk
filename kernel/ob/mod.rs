@@ -132,9 +132,12 @@ pub fn leaf(path: &[u16]) -> &[u16] {
 }
 
 /// Safe wrapper around [`resolve_parent_dir`] accepting an optional [`ObRef`].
-pub fn resolve_parent_dir_ref(start: Option<&ObRef>, path: &[u16]) -> Option<ObRef> {
-    // SAFETY: `start` (when `Some`) owns a live OB reference.
-    unsafe { resolve_parent_dir(start.map(ObRef::body), path) }
+pub fn resolve_parent_dir_ref(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+) -> Option<ObRef> {
+    // SAFETY: `start` (when `Some`) owns a live OB reference to a directory.
+    unsafe { resolve_parent_dir(start.map(|d| d.as_ptr().cast()), path) }
 }
 
 /// Look up the parent object directory for a new object named `path` relative
@@ -414,7 +417,7 @@ pub unsafe fn remove_alias(path: &[u16], body: *mut u8) {
                 && matches!(outcome.found, Found::Object(e) if e.0 == body && !e.1)
     );
     if is_matching_alias {
-        let _ = ns.tree.remove(None, path, OPTIONS);
+        ns.tree.remove(None, path, OPTIONS).ok();
     }
 }
 
@@ -456,7 +459,8 @@ pub(super) fn create_link_as(
     };
     // SAFETY: `raw` starts with 1 reference; RAII `ObRef` prevents leaking on
     // any early error path.
-    let link = unsafe { ObRef::adopt(raw) };
+    let link = unsafe { ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(raw.cast()) };
+    let link_raw = link.as_ptr().cast::<u8>();
     let mut ns = NAMESPACE.lock();
     let start_dir = match start {
         Some(dir_body) => Some(dir_of(&ns, dir_body).ok_or(STATUS_INVALID_HANDLE)?),
@@ -464,16 +468,16 @@ pub(super) fn create_link_as(
     };
     let dir = ns
         .tree
-        .insert_link(start_dir, path, OPTIONS, target, Entry::owned(link.body()))
+        .insert_link(start_dir, path, OPTIONS, target, Entry::owned(link_raw))
         .map_err(status)?;
-    // SAFETY: a named object made above; the namespace holds the creation
-    // reference and we take a second reference to return to the caller.
+    // SAFETY: a named object made above; the namespace holds one reference
+    // (`clone().into_typed_raw()`) and we return the second reference.
     unsafe {
-        object::set_permanent(link.body(), permanent);
-        object::entered(link.body(), directory(&ns, dir));
-        object::reference(link.body());
+        object::set_permanent(link_raw, permanent);
+        object::entered(link_raw, directory(&ns, dir));
     }
-    Ok(link.into_raw())
+    let _ns_ref = link.clone().into_typed_raw();
+    Ok(link.into_typed_raw().cast())
 }
 
 /// One entry returned by [`list_directory`] for `NtQueryDirectoryObject`.
@@ -792,8 +796,7 @@ fn lookup_with_access(
         (found, visited_refs)
     };
     for dir_ref in &visited_dirs {
-        // SAFETY: `dir_ref` keeps the intermediate directory alive outside `NAMESPACE`.
-        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, force_access_check) }?;
+        dir_ref.check_access_with_prev(DIRECTORY_TRAVERSE, 0, mode, force_access_check)?;
     }
     lookup_res
 }
@@ -807,21 +810,20 @@ pub fn resolve_namespace_root(
     root: *mut core::ffi::c_void,
     name_empty: bool,
     rq: &crate::svc::capture::Requestor<'_>,
-) -> Result<Option<ObRef>, NTSTATUS> {
+) -> Result<Option<ObRef<object::DirectoryBody>>, NTSTATUS> {
     if root.is_null() || name_empty {
         return Ok(None);
     }
     let (start, _) = handle::reference_for(root as u64, None, 0, rq)?;
-    let body = start.body();
-    // SAFETY: the reference just taken.
-    let ty = unsafe { object::type_of(body) };
-    if core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE) {
-        return Ok(Some(start));
-    }
-    if ty.parse_procedure().is_some() {
-        Err(STATUS_OBJECT_TYPE_MISMATCH)
-    } else {
-        Err(STATUS_INVALID_HANDLE)
+    match start.downcast::<object::DirectoryBody>() {
+        Ok(dir) => Ok(Some(dir)),
+        Err(other) => {
+            if other.object_type().parse_procedure().is_some() {
+                Err(STATUS_OBJECT_TYPE_MISMATCH)
+            } else {
+                Err(STATUS_INVALID_HANDLE)
+            }
+        }
     }
 }
 
@@ -868,7 +870,6 @@ pub unsafe fn check_access_with_prev(
     unsafe { object::check_exclusive(body, mode) }?;
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let mapping = ty.generic_mapping();
     if mode.is_kernel() && !force_access_check {
         return Ok(ty.resolve_access(desired) | previously_granted);
     }
@@ -877,7 +878,7 @@ pub unsafe fn check_access_with_prev(
         security::with_object_sd(body, |sd| {
             crate::se::access::check_current_subject_with_prev(
                 sd,
-                mapping,
+                ty.generic_mapping_copy(),
                 desired,
                 previously_granted,
                 mode,
@@ -890,28 +891,82 @@ pub unsafe fn check_access_with_prev(
 /// `OBJ_OPENLINK` and `OBJ_FORCE_ACCESS_CHECK` (`ntdef.h`).
 use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_OPENLINK};
 
+/// Opaque driver-supplied `ParseContext` forwarded at the `ObOpenObjectByName`
+/// / `ObReferenceObjectByName` C ABI edge.
+///
+/// # Invariants
+/// - `self.0` is null or points to the parse context expected by the target
+///   object type's `ParseProcedure` per the driver's WDK contract.
+pub struct DriverParseContext(*mut core::ffi::c_void);
+
+impl DriverParseContext {
+    /// Wrap a raw driver-supplied parse context pointer.
+    ///
+    /// # Safety
+    /// `ptr` must be null or match the parse context contract of the target
+    /// `ObjectType`'s `ParseProcedure`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut core::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+/// Typed parser for NK-internal namespace sub-trees (such as registry keys),
+/// eliminating erased `*mut c_void` context casts while keeping `ob` decoupled
+/// from upper subsystems.
+pub trait TypedParser {
+    /// Expected object type at the namespace parse boundary.
+    fn target_type(&self) -> &'static object::ObjectType;
+
+    /// Parse `remaining` below `found` (verified to match [`Self::target_type`]),
+    /// returning `(opened_object, previously_granted, remaining_desired)`.
+    fn parse(
+        &mut self,
+        found: ObRef,
+        remaining: &[u16],
+        desired_access: u32,
+        prev_mode: crate::svc::capture::PreviousMode,
+    ) -> Result<(ObRef, u32, u32), NTSTATUS>;
+}
+
+/// Typed parse context passed into [`open_by_name`] and
+/// [`open_by_name_with_state`], replacing erased `*mut c_void` casts across
+/// NK's own namespace parsers.
+pub enum ParseContext<'a, 'b> {
+    /// No custom parse context (null).
+    None,
+    /// Typed NK-internal namespace parser (e.g. registry key open/create).
+    Typed(&'a mut dyn TypedParser),
+    /// File/device open packet for `DEVICE_TYPE` / `FILE_TYPE`.
+    Io(&'a mut crate::io::file::OpenPacket<'b>),
+    /// Foreign driver-supplied context from `ObOpenObjectByName` /
+    /// `ObReferenceObjectByName`.
+    Driver(DriverParseContext),
+}
+
 /// Unified namespace lookup, `ParseProcedure` dispatch, type check, and
 /// `SeAccessCheck` (`ObOpenObjectByName` / `ObpLookupObjectName`).
 ///
 /// Returns the opened object (referenced) and the granted access mask.
-///
-/// # Safety
-/// `parse_context` is null or points to the parse context expected by the
-/// target type's `ParseProcedure`.
-pub unsafe fn open_by_name(
-    root: *mut core::ffi::c_void,
+pub fn open_by_name(
+    root: nk_ntabi::ob::Handle,
     path: &[u16],
     attributes: u32,
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
     rq: &crate::svc::capture::Requestor<'_>,
-    parse_context: *mut core::ffi::c_void,
+    parse_context: ParseContext<'_, '_>,
 ) -> Result<(ObRef, u32), NTSTATUS> {
-    // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
-    // when invoking a `ParseProcedure`.
+    // SAFETY: `access_state` is null (creates a local `ACCESS_STATE` when
+    // invoking a `ParseProcedure`); `parse_context` is typed.
     let (obj, granted, _st, _parsed) = unsafe {
         open_by_name_with_state(
-            root,
+            root.as_raw(),
             path,
             attributes,
             expected_type,
@@ -933,19 +988,15 @@ pub fn open_by_name_typed<T: object::TypedBody>(
     desired_access: u32,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<(ObRef<T>, u32), NTSTATUS> {
-    // SAFETY: `parse_context` is null; `open_by_name` validates `root`, `path`,
-    // and that the opened object has type `T::TYPE`.
-    let (obj, granted) = unsafe {
-        open_by_name(
-            root.as_raw(),
-            path,
-            attributes,
-            Some(T::TYPE),
-            desired_access,
-            rq,
-            core::ptr::null_mut(),
-        )
-    }?;
+    let (obj, granted) = open_by_name(
+        root,
+        path,
+        attributes,
+        Some(T::TYPE),
+        desired_access,
+        rq,
+        ParseContext::None,
+    )?;
     let typed = obj
         .downcast::<T>()
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
@@ -960,8 +1011,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
 /// access mask.
 ///
 /// # Safety
-/// `access_state` is null or points to a valid `ACCESS_STATE`; `parse_context`
-/// is null or matches the target type's `ParseProcedure`.
+/// `access_state` is null or points to a valid `ACCESS_STATE`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn open_by_name_with_state(
     root: *mut core::ffi::c_void,
@@ -971,7 +1021,7 @@ pub unsafe fn open_by_name_with_state(
     desired_access: u32,
     prev_mode: crate::svc::capture::PreviousMode,
     access_state: *mut core::ffi::c_void,
-    parse_context: *mut core::ffi::c_void,
+    parse_context: ParseContext<'_, '_>,
 ) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
@@ -991,41 +1041,73 @@ pub unsafe fn open_by_name_with_state(
             }
         }
     } else {
-        // SAFETY: `mode` is the caller's validated `PreviousMode`; `r` holds a reference.
-        let (root_ty, root_ref) = unsafe {
-            handle::reference_for(
-                root as u64,
-                None,
-                0,
-                &crate::svc::capture::Requestor::from_mode(prev_mode),
-            )
-            .map(|(r, _)| (r.object_type(), r))
-        }?;
-        if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
-            lookup_with_access(
-                Some(root_ref.body()),
+        // SAFETY: `prev_mode` is the caller's validated `PreviousMode`.
+        let rq = unsafe { crate::svc::capture::Requestor::from_mode(prev_mode) };
+        let (root_ref, _) = handle::reference_for(root as u64, None, 0, &rq)?;
+        match root_ref.downcast::<object::DirectoryBody>() {
+            Ok(dir_ref) => lookup_with_access(
+                Some(dir_ref.as_ptr().cast()),
                 path,
                 open_link,
                 prev_mode,
                 force_access_check,
-            )?
-        } else if root_ty.parse_procedure().is_some() {
-            // `FILE_TYPE` roots delegate leading-backslash validation to
-            // `IopParseFile` (`io::file::parse_file`), matching Windows'
-            // `ObpLookupObjectName`.
-            let is_file = core::ptr::eq(root_ty, &raw const object::FILE_TYPE);
-            if path.first() == Some(&u16::from(b'\\')) && !is_file {
-                return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
+            )?,
+            Err(root_ref) => {
+                let root_ty = root_ref.object_type();
+                if root_ty.parse_procedure().is_some() {
+                    // `FILE_TYPE` roots delegate leading-backslash validation to
+                    // `IopParseFile` (`io::file::parse_file`), matching Windows'
+                    // `ObpLookupObjectName`.
+                    let is_file = core::ptr::eq(root_ty, &raw const object::FILE_TYPE);
+                    if path.first() == Some(&u16::from(b'\\')) && !is_file {
+                        return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
+                    }
+                    (root_ref, crate::rt::try_clone_slice(path)?)
+                } else {
+                    return Err(STATUS_INVALID_HANDLE);
+                }
             }
-            (root_ref, crate::rt::try_clone_slice(path)?)
-        } else {
-            return Err(STATUS_INVALID_HANDLE);
         }
     };
 
     let found_ty = found.object_type();
+    // Typed fast path for NK-internal parsers (`ParseContext::Typed`):
+    // avoids raw `*mut c_void` context casts and prevents cross-parser type confusion.
+    if let ParseContext::Typed(parser) = parse_context {
+        let target = parser.target_type();
+        if !core::ptr::eq(found_ty, target) {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        }
+        if let Some(expected) = expected_type
+            && !core::ptr::eq(expected, target)
+        {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        }
+        let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, prev_mode)?;
+        let granted = if rem != 0 || extra_prev != 0 || force_access_check {
+            parsed.check_access_with_prev(rem, extra_prev, prev_mode, force_access_check)?
+        } else {
+            0
+        };
+        return Ok((parsed, granted, STATUS_SUCCESS, true));
+    }
+
     let parse = found_ty.parse_procedure();
     if parse.is_some() {
+        let raw_parse_ctx = match parse_context {
+            ParseContext::None => core::ptr::null_mut(),
+            ParseContext::Io(pkt) => {
+                if core::ptr::eq(found_ty, &raw const object::DEVICE_TYPE)
+                    || core::ptr::eq(found_ty, &raw const object::FILE_TYPE)
+                {
+                    core::ptr::from_mut(pkt).cast()
+                } else {
+                    return Err(STATUS_OBJECT_TYPE_MISMATCH);
+                }
+            }
+            ParseContext::Driver(d) => d.as_ptr(),
+            ParseContext::Typed(_) => unreachable!(),
+        };
         let complete_buf = crate::rt::try_clone_slice(path)?;
         let remaining_buf = rest;
         let complete_len =
@@ -1038,6 +1120,10 @@ pub unsafe fn open_by_name_with_state(
         // Supply a live `ACCESS_STATE` to `ParseProcedure`: Windows parsers
         // (such as `win32kfull!ParseDesktop`) read and update
         // `AccessState->RemainingDesiredAccess`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stack ACCESS_STATE and AUX_ACCESS_DATA initialized by SeCreateAccessState"
+        )]
         // SAFETY: zeroed local storage initialized by `SeCreateAccessState` when used.
         let (mut local_state, mut local_aux): (
             nk_ntabi::se::ACCESS_STATE,
@@ -1091,20 +1177,20 @@ pub unsafe fn open_by_name_with_state(
                 let mut out_obj = core::ptr::null_mut();
                 // SAFETY: `found` is live, counted strings point to live buffers
                 // owned by `drop_on_unwind`, `state_ptr` is a valid `ACCESS_STATE`,
-                // and `parse_context` is valid per contract.
+                // and `raw_parse_ctx` was validated above.
                 let st = unsafe {
                     use crate::ke::seh::{DriverCall, Guard};
                     parse
                         .call(
                             (
-                                found.body().cast(),
+                                found.cast(),
                                 expected_ptr,
                                 state_ptr,
                                 prev_mode.as_i8(),
                                 attributes,
                                 &raw mut complete_us,
                                 &raw mut remaining_us,
-                                parse_context,
+                                raw_parse_ctx,
                                 core::ptr::null_mut(),
                                 &raw mut out_obj,
                             ),
@@ -1151,16 +1237,12 @@ pub unsafe fn open_by_name_with_state(
             desired_access
         };
         let granted = if eff_desired != 0 || parsed_prev != 0 || force_access_check {
-            // SAFETY: `parsed` is live.
-            unsafe {
-                check_access_with_prev(
-                    parsed.body(),
-                    eff_desired,
-                    parsed_prev,
-                    prev_mode,
-                    force_access_check,
-                )
-            }?
+            parsed.check_access_with_prev(
+                eff_desired,
+                parsed_prev,
+                prev_mode,
+                force_access_check,
+            )?
         } else {
             0
         };
@@ -1181,16 +1263,8 @@ pub unsafe fn open_by_name_with_state(
         // SAFETY: `access_state` is a valid caller-supplied `ACCESS_STATE`.
         unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).PreviouslyGrantedAccess }
     };
-    // SAFETY: `found` is live.
-    let granted = unsafe {
-        check_access_with_prev(
-            found.body(),
-            desired_access,
-            prev,
-            prev_mode,
-            force_access_check,
-        )
-    }?;
+    let granted =
+        found.check_access_with_prev(desired_access, prev, prev_mode, force_access_check)?;
     Ok((found, granted, STATUS_SUCCESS, false))
 }
 
@@ -1324,7 +1398,7 @@ fn create_directory_with_sd_inner(
     if path.is_empty() {
         let dir = ns.tree.new_directory().map_err(status)?;
         if !record(&mut ns, dir, body) {
-            let _ = ns.tree.release(dir);
+            ns.tree.release(dir).ok();
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         // SAFETY: the object made above.
@@ -1339,7 +1413,7 @@ fn create_directory_with_sd_inner(
         Ok(dir) => {
             if !record(&mut ns, dir, body) {
                 ns.tree.detach(dir);
-                let _ = ns.tree.release(dir);
+                ns.tree.release(dir).ok();
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             let parent = ns
@@ -1437,7 +1511,7 @@ impl<T: object::TypedBody> Inserted<T> {
 /// When an object already exists, `obj` is dropped and callers must authorise
 /// access before opening a handle to the pre-existing object.
 pub fn insert_named_typed<T: object::TypedBody>(
-    start: Option<&ObRef>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     obj: ObRef<T>,
     permanent: bool,
@@ -1445,10 +1519,10 @@ pub fn insert_named_typed<T: object::TypedBody>(
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
-    // OB object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
+    // OB directory object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
     match unsafe {
         insert_named_ref(
-            start.map(ObRef::body),
+            start.map(|d| d.as_ptr().cast()),
             path,
             obj.as_ptr().cast(),
             T::TYPE,
@@ -1855,12 +1929,8 @@ pub(super) fn make_temporary_ref<T: object::TypedBody>(obj: &ObRef<T>) {
 /// Mark a named object permanent under `NAMESPACE.lock()`.
 pub fn make_permanent(held: &ObRef) {
     let _ns = NAMESPACE.lock();
-    let body = held.body();
-    // SAFETY: `held` keeps `body` alive; `NAMESPACE` serializes name presence and permanence.
-    unsafe {
-        if object::has_name(body) {
-            object::set_permanent(body, true);
-        }
+    if held.has_name() {
+        held.set_permanent(true);
     }
 }
 
@@ -1914,20 +1984,27 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
             None => return STATUS_OBJECT_TYPE_MISMATCH,
         }
     };
-    // SAFETY: per the contract.
-    let (found, _granted) = match unsafe {
-        open_by_name(
-            core::ptr::null_mut(),
-            &name,
-            attributes,
-            expected,
-            desired_access,
-            &crate::svc::capture::Requestor::from_mode(
-                crate::svc::capture::PreviousMode::from_raw(access_mode),
-            ),
-            parse_context,
-        )
-    } {
+    let ctx = if parse_context.is_null() {
+        ParseContext::None
+    } else {
+        // SAFETY: per the contract, `parse_context` matches the target type's parser.
+        ParseContext::Driver(unsafe { DriverParseContext::new(parse_context) })
+    };
+    // SAFETY: `access_mode` is the driver-supplied WDK `KPROCESSOR_MODE`.
+    let rq = unsafe {
+        crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
+            access_mode,
+        ))
+    };
+    let (found, _granted) = match open_by_name(
+        nk_ntabi::ob::Handle::NULL,
+        &name,
+        attributes,
+        expected,
+        desired_access,
+        &rq,
+        ctx,
+    ) {
         Ok(res) => res,
         Err(st) => return st,
     };
@@ -1990,7 +2067,13 @@ pub unsafe extern "C" fn ObOpenObjectByName(
         // SAFETY: caller supplied a live `ACCESS_STATE`.
         unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).RemainingDesiredAccess }
     };
-    // SAFETY: per the contract.
+    let ctx = if parse_context.is_null() {
+        ParseContext::None
+    } else {
+        // SAFETY: per the contract, `parse_context` matches the target type's parser.
+        ParseContext::Driver(unsafe { DriverParseContext::new(parse_context) })
+    };
+    // SAFETY: `access_state` is null or valid per the contract.
     let result = match unsafe {
         open_by_name_with_state(
             root,
@@ -2000,7 +2083,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             eff_desired,
             crate::svc::capture::PreviousMode::from_raw(access_mode),
             access_state,
-            parse_context,
+            ctx,
         )
     } {
         Ok((found, granted, parse_st, parsed)) => {
@@ -2308,7 +2391,7 @@ mod embedded_tests {
     /// identity.
     fn find(path: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
         let (body, rest) = lookup(None, &wide(path))?;
-        Ok((body.body(), alloc::string::String::from_utf16_lossy(&rest)))
+        Ok((body.cast(), alloc::string::String::from_utf16_lossy(&rest)))
     }
 
     fn found(body: *mut u8, rest: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {

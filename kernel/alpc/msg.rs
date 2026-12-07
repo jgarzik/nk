@@ -170,7 +170,7 @@ pub(super) fn write_port_message(
     let capacity = avail_opt.unwrap_or(port_max_total);
     if capacity < needed {
         if avail_opt.is_some() {
-            let _ = buf_len_out.write(needed);
+            buf_len_out.write(needed).ok();
         }
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
@@ -488,7 +488,7 @@ pub(super) fn send_wait_receive_core<'s>(
             // Echo the kernel-assigned `MessageId` back into `send_message`
             // (matching Windows `AlpcpSendMessage`, needed for async RPC tracking).
             if expects_reply && let Some(ref mut out_buf) = send_out {
-                let _ = out_buf.write_message_id(msg_id.0);
+                out_buf.write_message_id(msg_id.0).ok();
             }
             ready_wake.fire();
             if let Some(w) = waiter {
@@ -579,7 +579,9 @@ pub(super) fn send_wait_receive_core<'s>(
         cap,
     );
     write_recv_attrs(rq, port_id, receive_message_attributes, &mut delivered)?;
-    let _ = port_context_out.write_opt(UserVa::from_usize(delivered.port_context));
+    port_context_out
+        .write_opt(UserVa::from_usize(delivered.port_context))
+        .ok();
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -664,7 +666,7 @@ pub(crate) fn alpc_query_information_message(
     match message_information_class {
         ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION => {
             let needed = 8u32;
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if length < needed || message_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
@@ -681,7 +683,7 @@ pub(crate) fn alpc_query_information_message(
             };
             let sid = tok_ref.token().user.sid.clone();
             let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
-            let _ = return_length.write_opt(sid_len);
+            return_length.write_opt(sid_len).ok();
             if (length as usize) < sid.len() || message_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
@@ -690,7 +692,7 @@ pub(crate) fn alpc_query_information_message(
         }
         ALPC_MESSAGE_HANDLE_INFORMATION => {
             let needed = u32::try_from(size_of::<ALPC_MESSAGE_HANDLE_INFO>()).unwrap_or(u32::MAX);
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if length < needed || message_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
@@ -746,31 +748,29 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let requested = sender
         .impersonation_level
         .min(nk_alpc::SECURITY_IMPERSONATION);
-    let cur_thread = crate::ke::thread::current();
-    // SAFETY: `cur_thread` and `tok_ref` are live; enforces `SeImpersonatePrivilege`
-    // / `SeTokenCanImpersonate` downgrade to `SecurityIdentification` for
-    // unprivileged servers.
-    let level = unsafe {
-        crate::se::impersonate::cap_impersonation_level(
-            cur_thread,
-            tok_ref.as_ptr().cast(),
-            requested,
-            rq,
-        )
-    };
+    let cur_thread = crate::ke::thread::CurrentThread::get().ok_or(STATUS_NO_TOKEN)?;
+    let level = crate::se::impersonate::cap_impersonation_level(
+        cur_thread.thread(),
+        &tok_ref,
+        requested,
+        rq,
+    );
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
-    // `PsImpersonateClient` takes its own reference. Pass
-    // `copy_on_open = 1` so `NtOpenThreadToken` duplicates a captured primary
+    // `Worn` transfers a counted token ref into the thread slot. Pass
+    // `copy_on_open = true` so `NtOpenThreadToken` duplicates a captured primary
     // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
-    let st = unsafe {
-        crate::se::impersonate::PsImpersonateClient(
-            cur_thread.cast(),
-            tok_ref.as_ptr().cast(),
-            1,
-            0,
-            level,
-        )
-    };
+    unsafe {
+        crate::se::impersonate::set(
+            cur_thread.ptr(),
+            Some(crate::se::impersonate::Worn {
+                token: tok_ref,
+                level,
+                effective_only: false,
+                copy_on_open: true,
+            }),
+        );
+    }
+    let st = STATUS_SUCCESS;
     if st == STATUS_SUCCESS {
         NtSuccess::from_status(st)
     } else {
@@ -798,8 +798,9 @@ pub(crate) fn alpc_open_sender_process(
     port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
+    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -837,8 +838,9 @@ pub(crate) fn alpc_open_sender_thread(
     port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
+    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };

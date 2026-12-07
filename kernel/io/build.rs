@@ -325,9 +325,7 @@ pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATU
     let location = req
         .next_location()
         .expect("IoSynchronousCallDriver IRP has a next stack location");
-    // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
-    let zero_ev: KEVENT = unsafe { core::mem::zeroed() };
-    let Ok(ev_box) = PoolBox::try_new(TAG_SYNC_CALL, Opaque::new(zero_ev)) else {
+    let Ok(ev_box) = PoolBox::try_new(TAG_SYNC_CALL, Opaque::<KEVENT>::zeroed()) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let done = Opaque::as_ptr(&*ev_box);

@@ -371,7 +371,7 @@ pub fn write_panic_console(args: fmt::Arguments<'_>) -> bool {
             Ok(())
         }
     }
-    let _ = fmt::Write::write_fmt(&mut RawCon(out), args);
+    fmt::Write::write_fmt(&mut RawCon(out), args).ok();
     true
 }
 
@@ -379,7 +379,7 @@ pub fn write_panic_console(args: fmt::Arguments<'_>) -> bool {
 macro_rules! println {
     ($boot:expr, $($arg:tt)*) => {{
         use core::fmt::Write as _;
-        let _ = writeln!($crate::efi::Console($boot), $($arg)*);
+        writeln!($crate::efi::Console($boot), $($arg)*).ok();
     }};
 }
 

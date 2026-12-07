@@ -100,6 +100,10 @@ impl ModuleView {
     /// The entire read-only view of this image, safe for the borrow of `self`.
     #[inline]
     pub fn bytes(&self) -> &[u8] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ModuleView pins immutable NK-mapped PE image view"
+        )]
         // SAFETY: `self` owns one `view_users` pin in `MODULES`, preventing
         // `drain_remove_module` / `unmap_view` from unmapping `self.module.view`
         // while `self` is borrowed; `map_view` mapped `size` immutable bytes.
@@ -149,6 +153,10 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     unsafe { LOADER.mutex.init() };
     let zero = mm::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.init(zero);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "immutable boot-time kernel PE header page mapped by nkload"
+    )]
     // SAFETY: the loader laid the kernel image out in `kernel_size`
     // bytes at `kernel_phys`, whose first page holds its headers.
     let first = unsafe {
@@ -202,6 +210,10 @@ pub fn boot_file(name: &str) -> Option<&'static [u8]> {
         .modules()
         .iter()
         .find(|m| m.name().eq_ignore_ascii_case(name.as_bytes()))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "immutable boot module bytes in reserved loader RAM"
+    )]
     // SAFETY: the loader read the file into reserved memory that stays
     // mapped and unmodified for the life of the kernel.
     Some(unsafe { core::slice::from_raw_parts(mm::phys_to_virt(m.phys), m.size as usize) })
@@ -981,7 +993,7 @@ pub fn discard_init(image: &Image) {
                         cache: nk_mm::pt::Cache::Cached,
                     };
                     // SAFETY: `va` is a page of this loaded image being protected before use.
-                    let _ = unsafe { map::remap(va, 1, |_| pa, Some(prot)) };
+                    unsafe { map::remap(va, 1, |_| pa, Some(prot)) }.ok();
                 }
                 None => {
                     // SAFETY: `DriverEntry` has completed; pure-`INIT` pages
@@ -1036,6 +1048,10 @@ fn load_image(
     // while the frames are exclusively owned and not yet mapped into any
     // published view.
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exclusively owned fresh image frames before publishing view"
+        )]
         // SAFETY: the frames were just allocated for this image and nothing
         // else references them until `map_view` below.
         let mem =
@@ -1402,6 +1418,10 @@ fn load_session_inner(
     // Build, relocate, and seed `__security_cookie` while the session template
     // frames are exclusively owned and not yet mapped into `view`.
     {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exclusively owned fresh image frames before publishing view"
+        )]
         // SAFETY: freshly allocated frames for the initial session template.
         let mem =
             unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };

@@ -288,7 +288,7 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
     }
     // NK has started: the third of the points where Windows calls the
     // other reinitialisation routines.
-    let _ = STARTED.try_init(());
+    STARTED.try_init(()).ok();
     driver::reinitialize_drivers();
     // Nothing started from here on may have the loader's entropy: Windows
     // wipes it at this point if no driver asked for it.

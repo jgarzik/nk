@@ -144,20 +144,16 @@ pub unsafe extern "C" fn PoRegisterPowerSettingCallback(
 /// that names no registration, or one already being taken back, is
 /// refused with `STATUS_INVALID_PARAMETER`.
 pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTATUS {
-    // An all-zero event is a valid value; it is initialised before
-    // anything can see it.
-    // SAFETY: as said.
-    let mut returned: KEVENT = unsafe { core::mem::zeroed() };
+    let returned = crate::ob::object::Opaque::<KEVENT>::zeroed();
     // SAFETY: a local nothing waits on yet.
     unsafe {
-        ke::wait::init_event_raw(&raw mut returned, crate::ke::EventKind::Notification, false)
+        ke::wait::init_event_raw(returned.as_ptr(), crate::ke::EventKind::Notification, false)
     };
     let thread = ke::pcr::current_thread().addr();
-    let outcome =
-        POWER
-            .lock()
-            .settings
-            .unregister(handle.addr(), thread, (&raw mut returned).addr());
+    let outcome = POWER
+        .lock()
+        .settings
+        .unregister(handle.addr(), thread, returned.as_ptr().addr());
     match outcome {
         Unregistered::Gone | Unregistered::WhenItReturns => STATUS_SUCCESS,
         Unregistered::Invalid => STATUS_INVALID_PARAMETER,
@@ -165,7 +161,7 @@ pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTA
             ke::irql::expect_passive("PoUnregisterPowerSettingCallback");
             // SAFETY: the event above, which the worker sets when the
             // callback has returned and the registration is gone.
-            unsafe { ke::wait::wait(Some((&raw mut returned).cast()), None) };
+            unsafe { ke::wait::wait(Some(returned.as_ptr().cast()), None) };
             STATUS_SUCCESS
         }
     }

@@ -448,6 +448,10 @@ impl ObjectType {
         // SAFETY: `new` made the counted string from a static slice.
         unsafe {
             let name = (&raw const (*self.raw_ptr()).Name).read();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ObjectType.Name was constructed from an immutable static u16 slice"
+            )]
             core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2)
         }
     }
@@ -1264,30 +1268,36 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
         }
         return 1;
     }
-    let mapping = ty.generic_mapping();
+    let mapping = ty.generic_mapping_copy();
     let mut granted = 0u32;
     let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
     // SAFETY: `body` is a live OB object and `subject_ctx` is a live subject context.
     let allowed = unsafe {
-        super::security::with_object_sd(body, |sd| {
-            if sd.is_null() {
+        super::security::with_object_sd(body, |sd| match sd {
+            None => {
                 granted = ty.resolve_access(desired);
                 status = STATUS_SUCCESS;
                 1
-            } else {
-                crate::se::access::SeAccessCheck(
-                    sd.cast_mut().cast(),
-                    subject_ctx,
-                    0,
-                    desired,
-                    prev_granted,
-                    core::ptr::null_mut(),
-                    mapping,
-                    access_mode,
-                    &raw mut granted,
-                    &raw mut status,
-                )
             }
+            Some(sd_bytes) => match crate::se::access::check_subject_sd_slice(
+                sd_bytes,
+                subject_ctx,
+                mapping,
+                desired,
+                prev_granted,
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+            ) {
+                Ok(g) => {
+                    granted = g;
+                    status = STATUS_SUCCESS;
+                    1
+                }
+                Err(st) => {
+                    granted = 0;
+                    status = st;
+                    0
+                }
+            },
         })
     };
     if allowed != 0 {
@@ -1339,28 +1349,32 @@ pub unsafe extern "C" fn ObCheckCreateObjectAccess(
     let (ty, subject_ctx) = unsafe { (type_of(body), &raw mut (*as_ptr).SubjectSecurityContext) };
     // SAFETY: `body` is a live OB object.
     let sd = unsafe { super::security::SdRef::get(body) };
-    let mut granted = 0u32;
-    let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+    let status;
     let allowed = match sd.as_ref() {
         None => {
             status = STATUS_SUCCESS;
             1
         }
         Some(sd) => {
-            // SAFETY: `sd` is a referenced stored self-relative SD.
-            unsafe {
-                crate::se::access::SeAccessCheck(
-                    sd.as_mut_ptr().cast(),
+            // SAFETY: `sd` is a referenced stored self-relative SD and `subject_ctx` is valid.
+            match unsafe {
+                crate::se::access::check_subject_sd_slice(
+                    sd.bytes(),
                     subject_ctx,
-                    0,
+                    ty.generic_mapping_copy(),
                     create_access,
                     0,
-                    core::ptr::null_mut(),
-                    ty.generic_mapping(),
-                    access_mode,
-                    &raw mut granted,
-                    &raw mut status,
+                    crate::svc::capture::PreviousMode::from_raw(access_mode),
                 )
+            } {
+                Ok(_) => {
+                    status = STATUS_SUCCESS;
+                    1
+                }
+                Err(st) => {
+                    status = st;
+                    0
+                }
             }
         }
     };
@@ -1577,7 +1591,7 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             let release_old = || {
                 if used_default {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(old_ref) };
+                    unsafe { pool::free(old_ref) }.ok();
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
                     unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
@@ -1703,6 +1717,10 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
         ptrs.push(disp);
         held.push(obj);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
+    )]
     // SAFETY: `KWAIT_BLOCK` is all-zero valid.
     let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
     // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
@@ -2602,13 +2620,13 @@ pub unsafe extern "C" fn ObInsertObject(
             None
         } else {
             // SAFETY: `start` (if `Some`) is a live referenced directory object.
-            unsafe { super::resolve_parent_dir(start.as_ref().map(ObRef::body), &path) }
+            unsafe { super::resolve_parent_dir(start.as_ref().map(|d| d.as_ptr().cast()), &path) }
         };
         let assigned = if parent.is_some() {
             // SAFETY: `parent` is a live referenced directory; `explicit` is null.
             match unsafe {
                 crate::se::assign_created_sd_with_parent(
-                    parent.as_ref().map(ObRef::body),
+                    parent.as_ref().map(ObRef::cast),
                     core::ptr::null(),
                     is_dir,
                     ty.generic_mapping(),
@@ -2650,7 +2668,7 @@ pub unsafe extern "C" fn ObInsertObject(
         // handle insertion.
         let inserted = unsafe {
             super::insert_named_ref(
-                start.as_ref().map(ObRef::body),
+                start.as_ref().map(|d| d.as_ptr().cast()),
                 &path,
                 body,
                 ty,
@@ -3161,6 +3179,10 @@ impl<T: ForeignAbi> Opaque<T> {
     /// Construct a zeroed `Opaque<T>` placeholder for in-place initialization
     /// inside [`InitSlot::write_pinned`].
     pub const fn zeroed() -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "central ForeignAbi zeroed constructor for Opaque<T>"
+        )]
         // SAFETY: `ForeignAbi` guarantees all-zero bit patterns are valid for `T`.
         Self::new(unsafe { core::mem::zeroed() })
     }
@@ -3175,6 +3197,14 @@ impl<T: ForeignAbi> Opaque<T> {
 /// lookup pin in `OBJECT_HEADER_NAME_INFO.Reserved` that prevents a
 /// concurrent last-handle close from stripping a temporary object's name
 /// before the caller opens its handle.
+///
+/// # Invariants
+/// - `body` is a non-null, live OB object body whose `OBJECT_HEADER.PointerCount`
+///   includes one owned `+1` reference belonging to this `ObRef<T>`.
+/// - When `T` is a concrete `TypedBody`, the object's `OBJECT_HEADER.Type`
+///   matches `T::TYPE`, and for `T: SafeBody` the body is initialized and `Sync`.
+/// - When `name_pin` is `true`, `OBJECT_HEADER_NAME_INFO.Reserved` holds one
+///   owned lookup pin paired with `Drop`.
 pub struct ObRef<T = Untyped> {
     body: *mut u8,
     name_pin: bool,
@@ -3300,14 +3330,69 @@ impl ObRef {
         }
     }
 
-    /// The object's raw body pointer, confined to `kernel/ob`.
-    pub(in crate::ob) fn body(&self) -> *mut u8 {
-        self.body
-    }
-
     /// The object's body, as the structure it is.
     pub fn cast<T>(&self) -> *mut T {
         self.body.cast()
+    }
+
+    /// Whether this object currently has a namespace entry.
+    pub(in crate::ob) fn has_name(&self) -> bool {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { has_name(self.body) }
+    }
+
+    /// Set or clear the object's `OB_FLAG_PERMANENT` bit.
+    pub(in crate::ob) fn set_permanent(&self, permanent: bool) {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { set_permanent(self.body, permanent) };
+    }
+
+    /// Clear `OB_FLAG_PERMANENT` and remove the object's name if no handles
+    /// remain open to it.
+    pub(in crate::ob) fn make_temporary(&self) {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe { super::make_temporary(self.body) };
+    }
+
+    /// Evaluate access checks on this object with optional previously-granted
+    /// rights.
+    pub(in crate::ob) fn check_access_with_prev(
+        &self,
+        desired: u32,
+        previously_granted: u32,
+        mode: crate::svc::capture::PreviousMode,
+        force_access_check: bool,
+    ) -> Result<u32, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::check_access_with_prev(
+                self.body,
+                desired,
+                previously_granted,
+                mode,
+                force_access_check,
+            )
+        }
+    }
+
+    /// Open a handle to this object in `child` at fixed handle table `index`.
+    pub(in crate::ob) fn open_in_at(
+        &self,
+        child: &crate::ps::process::Process,
+        index: usize,
+        granted: u32,
+        attrs: nk_ob::handles::Attributes,
+    ) -> Result<u64, NTSTATUS> {
+        // SAFETY: `self` owns a live OB reference to `self.body`.
+        unsafe {
+            super::handle::open_in_at(
+                core::ptr::from_ref(child).cast_mut(),
+                index,
+                self.body,
+                granted,
+                attrs,
+            )
+        }
     }
 
     /// Recover the body type by checking the object header's [`ObjectType`]

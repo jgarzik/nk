@@ -45,6 +45,7 @@ fn_to_numeric_cast_any = "warn"
 transmute_ptr_to_ptr = "warn"
 transmute_undefined_repr = "warn"
 mem_forget = "warn"
+let_underscore_must_use = "deny"
 
 # The kernel favours correctness and observability over speed: release
 # builds keep overflow checks and debug assertions.

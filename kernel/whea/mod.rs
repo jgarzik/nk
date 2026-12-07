@@ -178,7 +178,7 @@ fn add(
         packets.map(|p| p.expose_provenance()),
     ) else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(block.cast()) };
+        unsafe { pool::free(block.cast()) }.ok();
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     };
     // Keep the source in `WHEA_ERR_SRC_STATE_STOPPED` until `Initialize`
@@ -236,7 +236,7 @@ fn add(
     } else {
         SOURCES.lock().table.forget(id);
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(block.cast()) };
+        unsafe { pool::free(block.cast()) }.ok();
         (status, none)
     }
 }
@@ -284,7 +284,7 @@ fn free_packets(buffer: *mut u8, states: *mut u8) {
     for block in [buffer, states] {
         if !block.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(block) };
+            unsafe { pool::free(block) }.ok();
         }
     }
 }
@@ -474,7 +474,9 @@ static RECORD_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The id of the next error record.
 fn next_record_id() -> u64 {
-    let _ = RECORD_ID.compare_exchange(0, time::boot_time(), Ordering::Relaxed, Ordering::Relaxed);
+    RECORD_ID
+        .compare_exchange(0, time::boot_time(), Ordering::Relaxed, Ordering::Relaxed)
+        .ok();
     RECORD_ID.fetch_add(1, Ordering::Relaxed) + 1
 }
 

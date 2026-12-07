@@ -654,12 +654,14 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
         // Clear the stack block pointer from every per-CPU word before `storage`
         // is destroyed so no subsequent call can dereference our stack frame.
         for index in 0..count {
-            let _ = word_at(block, index).compare_exchange(
-                wait_val,
-                rundown::ACTIVE,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
+            word_at(block, index)
+                .compare_exchange(
+                    wait_val,
+                    rundown::ACTIVE,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .ok();
         }
     }
 }

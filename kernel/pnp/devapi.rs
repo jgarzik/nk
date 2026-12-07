@@ -1242,7 +1242,7 @@ fn handle_delete_device_key(caller: Caller<'_>) -> (NTSTATUS, usize) {
                 return caller.write_basic(nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND);
             }
             let class_drv = format!("Machine\\System\\CurrentControlSet\\Control\\Class\\{drv}");
-            let _ = crate::cm::delete_tree(&class_drv);
+            crate::cm::delete_tree(&class_drv).ok();
             crate::cm::delete_value(&enum_path, "Driver");
             return caller.write_basic(STATUS_SUCCESS);
         }
@@ -1250,7 +1250,7 @@ fn handle_delete_device_key(caller: Caller<'_>) -> (NTSTATUS, usize) {
     }
     let hw_path = format!("{enum_path}\\Device Parameters");
     let st = if crate::cm::exists(&hw_path) {
-        let _ = crate::cm::delete_tree(&hw_path);
+        crate::cm::delete_tree(&hw_path).ok();
         STATUS_SUCCESS
     } else {
         nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND

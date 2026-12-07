@@ -295,9 +295,11 @@ pub(crate) fn query_system_environment_value_ex(
 /// `STATUS_NOT_SUPPORTED` on UEFI platforms.
 pub(crate) fn set_system_environment_value(
     rq: &capture::Requestor<'_>,
-    _variable_name: capture::Unsupported,
-    _variable_value: capture::Unsupported,
+    variable_name: capture::Unsupported,
+    variable_value: capture::Unsupported,
 ) -> NtResult {
+    variable_name.ignore("legacy ARC environment write is unsupported on UEFI");
+    variable_value.ignore("legacy ARC environment write is unsupported on UEFI");
     if rq.is_user()
         && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
     {

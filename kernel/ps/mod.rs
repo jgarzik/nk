@@ -370,7 +370,7 @@ pub fn check_process_or_thread_access<T>(
     match obj.check_access(desired_access, rq.mode(), false) {
         Ok(g) => Ok(g),
         Err(STATUS_ACCESS_DENIED) => {
-            if crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
+            if rq.has_privilege(nk_se::token::SE_DEBUG_PRIVILEGE) {
                 Ok(obj.object_type().resolve_access(desired_access))
             } else {
                 Err(STATUS_ACCESS_DENIED)
@@ -512,9 +512,16 @@ pub fn set_information_thread(
     information: capture::UserInBuf<'_>,
     length: u32,
 ) -> NtResult {
-    use nk_ps::info;
-    match class {
-        info::THREAD_PRIORITY => {
+    use nk_ps::info::{self, ThreadSet};
+    let Some(tset) = ThreadSet::from_raw(class) else {
+        return if !info::can_be_set(class) {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
+        } else {
+            Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
+        };
+    };
+    match tset {
+        ThreadSet::Priority => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -522,21 +529,15 @@ pub fn set_information_thread(
             if !info::priority_allowed(priority) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            if priority >= 16
-                && rq.is_user()
-                && !crate::se::access::has_privilege_id(
-                    nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE,
-                    rq,
-                )
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            if priority >= 16 {
+                rq.require_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
                 thread.set_priority(priority as u8);
                 STATUS_SUCCESS
             })
         }
-        info::THREAD_BASE_PRIORITY => {
+        ThreadSet::BasePriority => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -549,23 +550,16 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        info::THREAD_IMPERSONATION_TOKEN => {
+        ThreadSet::ImpersonationToken => {
             if length as usize != size_of::<*mut c_void>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let token = information.read::<nk_ntabi::ob::Handle>()?;
             with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
-                // SAFETY: `thread` is referenced by the handle lookup.
-                unsafe {
-                    crate::se::impersonate::set_thread_impersonation_token(
-                        rq,
-                        core::ptr::from_ref(thread).cast_mut(),
-                        token,
-                    )
-                }
+                crate::se::impersonate::set_thread_impersonation_token(rq, thread, token)
             })
         }
-        nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
+        ThreadSet::HideFromDebugger => {
             if length != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -574,16 +568,12 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        10 => {
-            // `ThreadZeroTlsCell` (class 10): zero a TLS slot index across
-            // every live thread of the target thread's owning process.
-            const TLS_MINIMUM_AVAILABLE: u32 = 64;
-            const TLS_EXPANSION_SLOTS: u32 = 1024;
+        ThreadSet::ZeroTlsCell => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let slot = information.read::<u32>()?;
-            if slot >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS {
+            if !nk_ps::tls::valid_zero_tls_slot(slot) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
@@ -611,20 +601,17 @@ pub fn set_information_thread(
                             continue;
                         }
                         let user = capture::UserHalf::attached(att);
-                        if slot < TLS_MINIMUM_AVAILABLE {
-                            if let Some(cell_va) = teb_va
-                                .checked_add(tls_off)
-                                .and_then(|base| base.checked_add((slot as usize) * 8))
-                            {
-                                let _ = user.user_out::<u64>(cell_va).write(0u64);
-                            }
-                        } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off)
-                            && let Ok(exp_base) = user.user_in::<usize>(exp_ptr_va).read()
-                            && exp_base != 0
-                            && let Some(cell_va) =
-                                exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
+                        let exp_base = if slot >= nk_ps::tls::TLS_MINIMUM_AVAILABLE {
+                            teb_va
+                                .checked_add(exp_off)
+                                .and_then(|va| user.user_in::<usize>(va).read().ok())
+                        } else {
+                            None
+                        };
+                        if let Some(cell_va) =
+                            nk_ps::tls::zero_tls_cell_va(slot, teb_va, tls_off, exp_base)
                         {
-                            let _ = user.user_out::<u64>(cell_va).write(0u64);
+                            user.user_out::<u64>(cell_va).write(0u64).ok();
                         }
                     }
                 };
@@ -632,7 +619,7 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
+        ThreadSet::IdealProcessor => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -648,7 +635,7 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS => {
+        ThreadSet::IdealProcessorEx => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -664,7 +651,7 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        nk_ntabi::user::THREAD_NAME_INFORMATION_CLASS => {
+        ThreadSet::NameInformation => {
             if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -677,8 +664,6 @@ pub fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        class if !info::can_be_set(class) => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
     }
 }
 

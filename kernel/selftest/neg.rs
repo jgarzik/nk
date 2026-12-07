@@ -444,7 +444,7 @@ fn seh_raise_guard(r: &mut Report, _: &BootInfo) {
         super::except::raise_test_code();
     }
     kprintln!("NK-NEG-ARMED neg.seh-raise-guard");
-    let _ = super::except::raises(raise_under_guard, 0, super::except::CODE);
+    super::except::raises(raise_under_guard, 0, super::except::CODE).ok();
     r.fail(
         "neg.seh-raise-guard",
         format_args!("seh::raise unwound past an uncovered thread RAII guard"),

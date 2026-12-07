@@ -606,6 +606,20 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 1)
             self.assertIn("kernel/hal/bad.rs:1", errs[0])
 
+    def test_ignored_user_params_path_qualified(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/foo/svc.rs": (
+                        "pub fn a(_x: UserOut<'_, u32>, _y: crate::svc::capture::Unsupported) {}\n"
+                        "pub fn b(_z: capture::UserVa, ok: capture::Unsupported) {}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["ignored_user_params"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

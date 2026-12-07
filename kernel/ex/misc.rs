@@ -63,7 +63,7 @@ pub(crate) fn get_mui_registry_info(
     if !data_size.is_null() {
         let _initial_len = data.len_checked()?;
     }
-    let _ = data_size.write_opt(0u32);
+    data_size.write_opt(0u32).ok();
     Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
 }
 
@@ -98,10 +98,11 @@ pub(crate) fn get_nls_section_ptr(
     _rq: &Requestor<'_>,
     nls_type: u32,
     code_page: u32,
-    _context_data: UserVa,
+    context_data: UserVa,
     section_pointer: UserOut<'_, UserVa>,
     section_size: UserOut<'_, u32>,
 ) -> NtResult {
+    context_data.ignore("NLS section mapping does not use caller context data");
     let me = crate::ps::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
@@ -115,8 +116,9 @@ pub(crate) fn get_nls_section_ptr(
 pub(crate) fn apphelp_cache_control(
     _rq: &Requestor<'_>,
     _command: u32,
-    _data: Unsupported,
+    data: Unsupported,
 ) -> NtResult {
+    data.ignore("NK has no apphelp shim cache; always returns STATUS_NOT_FOUND");
     Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
 }
 
@@ -136,8 +138,9 @@ pub(crate) fn allocate_locally_unique_id(_rq: &Requestor<'_>, luid: UserOut<'_, 
 pub(crate) fn vdm_control(
     _rq: &Requestor<'_>,
     _service: u32,
-    _service_data: Unsupported,
+    service_data: Unsupported,
 ) -> NtResult {
+    service_data.ignore("16-bit VDM subsystem is unsupported; always returns STATUS_NOT_SUPPORTED");
     Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 

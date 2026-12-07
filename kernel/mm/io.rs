@@ -185,7 +185,7 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
                 override_cache,
                 |pfn| map::set_direct_cache_pfn(pfn, override_cache).map(|_| ()),
                 |pfn| {
-                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    map::set_direct_cache_pfn(pfn, Cache::Cached).ok();
                     rolled_back = true;
                 },
             ) {
@@ -221,7 +221,7 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
             if ram_override.is_some() {
                 let mut any_restored = false;
                 table.cache_overrides.release(first_pfn, pages, |pfn| {
-                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    map::set_direct_cache_pfn(pfn, Cache::Cached).ok();
                     any_restored = true;
                 });
                 if any_restored {
@@ -271,7 +271,7 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
             table
                 .cache_overrides
                 .release(first_pfn, entry_pages, |pfn| {
-                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    map::set_direct_cache_pfn(pfn, Cache::Cached).ok();
                     any_restored = true;
                 });
             if any_restored {

@@ -311,7 +311,7 @@ fn print_panic_uart(args: fmt::Arguments<'_>) {
         }
     }
     if let Some(&uart) = PANIC_UART.try_get() {
-        let _ = fmt::Write::write_fmt(&mut PanicUart(uart), args);
+        fmt::Write::write_fmt(&mut PanicUart(uart), args).ok();
     }
 }
 
@@ -630,12 +630,15 @@ pub(crate) fn set_debug_filter_state(
 pub(crate) fn system_debug_control(
     _rq: &crate::svc::capture::Requestor<'_>,
     _command: u32,
-    _input_buffer: crate::svc::capture::Unsupported,
+    input_buffer: crate::svc::capture::Unsupported,
     _input_buffer_length: u32,
-    _output_buffer: crate::svc::capture::Unsupported,
+    output_buffer: crate::svc::capture::Unsupported,
     _output_buffer_length: u32,
-    _return_length: crate::svc::capture::Unsupported,
+    return_length: crate::svc::capture::Unsupported,
 ) -> NtResult {
+    input_buffer.ignore("kernel debugger inactive; always returns STATUS_DEBUGGER_INACTIVE");
+    output_buffer.ignore("kernel debugger inactive; always returns STATUS_DEBUGGER_INACTIVE");
+    return_length.ignore("kernel debugger inactive; always returns STATUS_DEBUGGER_INACTIVE");
     Err(nk_ntabi::nt_err!(
         nk_ntabi::status::STATUS_DEBUGGER_INACTIVE
     ))

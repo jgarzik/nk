@@ -603,7 +603,7 @@ fn run_vm_tests(log: &mut Log) {
             );
         }
     }
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT vm.rw: alloc={:#010x} rw={} query={:#010x} state={:#x} prot={:#x} chg={:#010x} old={:#x} free={:#010x}",
         st_alloc as u32,
@@ -614,7 +614,7 @@ fn run_vm_tests(log: &mut Log) {
         st_prot as u32,
         old_prot,
         st_free as u32,
-    );
+    ).ok();
 
     let mut gbase: *mut c_void = core::ptr::null_mut();
     let mut gsize: usize = 0x2000;
@@ -648,11 +648,12 @@ fn run_vm_tests(log: &mut Log) {
             let _ = NtFreeVirtualMemory(CURRENT_PROCESS, &raw mut fb, &raw mut fs, MEM_RELEASE);
         }
     }
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT vm.guard: alloc={:#010x} query={:#010x} prot={:#x}",
         st_g as u32, st_gq as u32, gmbi.protect,
-    );
+    )
+    .ok();
 }
 
 fn run_section_tests(log: &mut Log) {
@@ -735,13 +736,14 @@ fn run_section_tests(log: &mut Log) {
             let _ = NtClose(sec);
         }
     }
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT section.cow: create={:#010x} shared={} cow={}",
         st_c as u32,
         u8::from(shared_ok),
         u8::from(cow_ok),
-    );
+    )
+    .ok();
 }
 
 fn run_event_and_sync_tests(log: &mut Log) {
@@ -766,7 +768,7 @@ fn run_event_and_sync_tests(log: &mut Log) {
         let st_cl = NtClose(ev);
         (st_c, st_w0, st_s, prev_s, st_w1, st_r, prev_r, st_w2, st_cl)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT event.sync: create={:#010x} w0={} set={:#010x}/{} w1={:#010x} rst={:#010x}/{} w2={} close={:#010x}",
         st_c as u32,
@@ -778,16 +780,17 @@ fn run_event_and_sync_tests(log: &mut Log) {
         prev_r,
         u8::from(st_w2 == STATUS_TIMEOUT),
         st_cl as u32,
-    );
+    ).ok();
 
     // SAFETY: deliberately invalid handle value.
     let st_bad = unsafe { NtClose(core::ptr::with_exposed_provenance_mut(0x7FFC)) };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT handle.bad: close={:#010x} match={}",
         st_bad as u32,
         u8::from(st_bad == STATUS_INVALID_HANDLE),
-    );
+    )
+    .ok();
 
     // Mutant, semaphore, and NtWaitForMultipleObjects (WaitAny & WaitAll).
     let mut mut_h: Handle = core::ptr::null_mut();
@@ -862,13 +865,14 @@ fn run_event_and_sync_tests(log: &mut Log) {
         }
         (mut_ok, sem_ok, multi_ok)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT sync.multi: mutant={} sem={} wait_multi={}",
         u8::from(mut_ok),
         u8::from(sem_ok),
         u8::from(multi_ok),
-    );
+    )
+    .ok();
 }
 
 fn run_tp_tests(log: &mut Log) {
@@ -963,13 +967,14 @@ fn run_tp_tests(log: &mut Log) {
         }
         (iocp_ok, wcp_ok, timer_ok)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT tp.iocp: iocp={} wcp={} timer2={}",
         u8::from(iocp_ok),
         u8::from(wcp_ok),
         u8::from(timer_ok),
-    );
+    )
+    .ok();
 }
 
 static WORKER_SUM: AtomicU32 = AtomicU32::new(0);
@@ -1045,12 +1050,13 @@ fn run_thread_and_apc_tests(log: &mut Log) {
         let apc_ok = st_q == STATUS_SUCCESS && APC_COUNT.load(Ordering::Acquire) == 60;
         (thread_ok, apc_ok)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT thread.apc: thread={} apc={}",
         u8::from(thread_ok),
         u8::from(apc_ok),
-    );
+    )
+    .ok();
 }
 
 static VEH_GUARD_SEEN: AtomicU32 = AtomicU32::new(0);
@@ -1155,12 +1161,13 @@ fn run_veh_tests(log: &mut Log) {
         }
         (guard_ok, av_ok)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT seh.veh: guard={} av={}",
         u8::from(guard_ok),
         u8::from(av_ok),
-    );
+    )
+    .ok();
 }
 
 fn run_ob_dir_tests(log: &mut Log) {
@@ -1242,12 +1249,13 @@ fn run_ob_dir_tests(log: &mut Log) {
         }
         (st_dir, link_ok)
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT ob.dir: open={:#010x} link={}",
         st_dir as u32,
         u8::from(link_ok),
-    );
+    )
+    .ok();
 }
 
 fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
@@ -1263,14 +1271,15 @@ fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
             &raw mut ret_len,
         )
     };
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT proc.basic: status={:#010x} peb_eq={} pid_nz={} len={}",
         st as u32,
         u8::from(pbi.peb_base_address == peb && !peb.is_null()),
         u8::from(pbi.unique_process_id != 0),
         ret_len,
-    );
+    )
+    .ok();
 
     let mut heap_ok = false;
     if !peb.is_null() {
@@ -1287,7 +1296,7 @@ fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
             }
         }
     }
-    let _ = writeln!(log, "NKT heap.alloc: ok={}", u8::from(heap_ok));
+    writeln!(log, "NKT heap.alloc: ok={}", u8::from(heap_ok)).ok();
 }
 
 fn eq_wide_ascii(w: &[u16], ascii: &str) -> bool {
@@ -1310,7 +1319,7 @@ fn wide_buf<const N: usize>(ascii: &str) -> ([u16; N], usize) {
 /// Writes a marker file + registry value, flushes the hive, and exits 0.
 fn run_smss_boot_exec() -> NtStatus {
     let mut log = Log::new();
-    let _ = writeln!(log, "NKT-SMSS boot-exec start");
+    writeln!(log, "NKT-SMSS boot-exec start").ok();
 
     // Write marker registry value under HKLM\SYSTEM\CurrentControlSet\Control\Session Manager.
     let (kbuf, klen) =
@@ -1355,12 +1364,13 @@ fn run_smss_boot_exec() -> NtStatus {
             let _ = NtClose(kh);
         }
     }
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT-SMSS boot-exec reg open={:#x} set={:#x} flush={:#x}",
         st_open as u32, st_set as u32, st_flush as u32
-    );
-    let _ = writeln!(log, "BOOTEXEC-OK");
+    )
+    .ok();
+    writeln!(log, "BOOTEXEC-OK").ok();
     display_ascii(log.as_bytes());
 
     let (pbuf, plen) = wide_buf::<64>("\\Device\\HarddiskVolume1\\SMSS_BOOTEXEC.TXT");
@@ -1498,16 +1508,17 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
         }
     }
 
-    let _ = writeln!(
+    writeln!(
         log,
         "NKT-SMSS subsys session={} env_ok={} dos={:#x} sm_connect={:#x}",
         session_id,
         u8::from(env_ok),
         st_dos as u32,
         st_sm as u32
-    );
+    )
+    .ok();
     if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
-        let _ = writeln!(log, "SUBSYS-OK");
+        writeln!(log, "SUBSYS-OK").ok();
     }
     display_ascii(log.as_bytes());
 
@@ -1602,7 +1613,7 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     }
 
     let mut log = Log::new();
-    let _ = writeln!(log, "NKT start");
+    writeln!(log, "NKT start").ok();
     run_vm_tests(&mut log);
     run_section_tests(&mut log);
     run_event_and_sync_tests(&mut log);
@@ -1611,7 +1622,7 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
     run_veh_tests(&mut log);
     run_ob_dir_tests(&mut log);
     run_process_and_heap_tests(&mut log, peb);
-    let _ = writeln!(log, "NKT done");
+    writeln!(log, "NKT done").ok();
 
     display_ascii(log.as_bytes());
 

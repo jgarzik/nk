@@ -318,9 +318,11 @@ pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
     unsafe {
         let slot = thread.cast::<u8>().add(CROSS_THREAD_FLAGS).cast::<u32>();
         let mask = !(7u32 << THREAD_IO_PRIORITY_SHIFT);
-        let _ = AtomicU32::from_ptr(slot).try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some((cur & mask) | (hint << THREAD_IO_PRIORITY_SHIFT))
-        });
+        AtomicU32::from_ptr(slot)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & mask) | (hint << THREAD_IO_PRIORITY_SHIFT))
+            })
+            .ok();
     }
     STATUS_SUCCESS
 }
@@ -478,26 +480,25 @@ pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
         unsafe { trust_level.write_unaligned(2) };
         return STATUS_SUCCESS;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let mut captured = core::mem::zeroed::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>();
-        let ctx = if subject_context.is_null() {
-            crate::se::token::SeCaptureSubjectContext(&raw mut captured);
-            &raw const captured
-        } else {
-            subject_context
-        };
-        let token = if !(*ctx).ClientToken.is_null() {
-            (*ctx).ClientToken
-        } else {
-            (*ctx).PrimaryToken
-        };
-        let is_admin = !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0;
-        trust_level.write_unaligned(if is_admin { 2 } else { 1 });
-        if subject_context.is_null() {
-            crate::se::token::SeReleaseSubjectContext(&raw mut captured);
+    let is_admin = if subject_context.is_null() {
+        let subject = crate::se::token::SubjectContext::capture();
+        subject.effective().is_some_and(|tok| {
+            // SAFETY: `tok` owns a live `TokenBody` reference.
+            unsafe { crate::se::token::SeTokenIsAdmin(tok.as_ptr().cast()) != 0 }
+        })
+    } else {
+        // SAFETY: `subject_context` points to a captured `SECURITY_SUBJECT_CONTEXT` per contract.
+        unsafe {
+            let token = if !(*subject_context).ClientToken.is_null() {
+                (*subject_context).ClientToken
+            } else {
+                (*subject_context).PrimaryToken
+            };
+            !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0
         }
-    }
+    };
+    // SAFETY: `trust_level` is writable per caller contract.
+    unsafe { trust_level.write_unaligned(if is_admin { 2 } else { 1 }) };
     STATUS_SUCCESS
 }
 
@@ -650,6 +651,10 @@ mod embedded_tests {
                 // IoValidateDeviceIoControlAccess: checks major function, mode and
                 // per-request SL_READ_ACCESS_GRANTED / SL_WRITE_ACCESS_GRANTED flags
                 // (not FileObject->ReadAccess/WriteAccess, which belong to share access).
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "selftest initializes stack C ABI FILE_OBJECT"
+                )]
                 let mut fake_file = core::mem::zeroed::<FILE_OBJECT>();
                 let fake_file_ptr = &raw mut fake_file;
                 let loc = req_view

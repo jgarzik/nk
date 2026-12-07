@@ -204,6 +204,10 @@ unsafe fn owners<'a>(resource: *mut ERESOURCE) -> &'a mut [OwnerEntry] {
     unsafe {
         match table_size(resource) {
             0 => &mut [],
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "NK-owned pool-allocated ERESOURCE OwnerTable accessed under resource spinlock"
+            )]
             size => core::slice::from_raw_parts_mut(
                 (&raw const (*resource).OwnerTable)
                     .read()
@@ -259,7 +263,7 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
             }
         };
         if !stale.is_null() {
-            let _ = pool::free(stale.cast());
+            pool::free(stale.cast()).ok();
         }
         true
     }
@@ -464,7 +468,7 @@ pub unsafe extern "C" fn ExDeleteResourceLite(resource: *mut ERESOURCE) -> NTSTA
             (&raw mut (*resource).OwnerTable).replace(core::ptr::null_mut())
         };
         if !table.is_null() {
-            let _ = pool::free(table.cast());
+            pool::free(table.cast()).ok();
         }
     }
     STATUS_SUCCESS

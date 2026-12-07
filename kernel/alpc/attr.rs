@@ -307,7 +307,7 @@ pub(super) fn write_recv_attrs(
         }
         if !pending_delivered.is_empty() {
             let mut opened_handles = Vec::new();
-            let _ = opened_handles.try_reserve(pending_delivered.len());
+            opened_handles.try_reserve(pending_delivered.len()).ok();
             for (pending, object_type, granted_access) in pending_delivered {
                 if let Ok(h) = pending.publish() {
                     opened_handles.push(DeliveredHandle {

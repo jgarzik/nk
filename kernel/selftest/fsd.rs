@@ -101,7 +101,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             &raw mut device_object,
         ) != 0
         {
-            let _ = pool::free(driver.cast());
+            pool::free(driver.cast()).ok();
             return Err("could not create the test device");
         }
         (*device_object)
@@ -112,7 +112,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 
@@ -148,7 +148,7 @@ fn requestor_process() -> Result<u32, &'static str> {
     if thread.is_null() || request.is_null() {
         if !thread.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(thread) };
+            unsafe { pool::free(thread) }.ok();
         }
         if !request.is_null() {
             // SAFETY: the IRP just allocated.
@@ -201,7 +201,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         ]
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(thread) };
+    unsafe { pool::free(thread) }.ok();
     let expected = [
         (0, "an IRP with no thread has a requestor"),
         (OWN, "the requestor is not the thread's own process"),
@@ -409,7 +409,7 @@ unsafe extern "C" fn free_context(context: *mut FSRTL_PER_STREAM_CONTEXT) {
             Ordering::Release,
         );
         FREED.fetch_add(1, Ordering::AcqRel);
-        let _ = pool::free(context.cast());
+        pool::free(context.cast()).ok();
     }
 }
 
@@ -432,7 +432,7 @@ impl Stream {
             for block in [header.cast::<u8>(), fast_mutex.cast()] {
                 if !block.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { pool::free(block) };
+                    unsafe { pool::free(block) }.ok();
                 }
             }
             return Err("no memory for a stream's control block");
@@ -510,8 +510,8 @@ impl Drop for Stream {
     fn drop(&mut self) {
         // SAFETY: the stream's own blocks, used by nothing else now.
         unsafe {
-            let _ = pool::free((*self.header).FastMutex.cast());
-            let _ = pool::free(self.header.cast());
+            pool::free((*self.header).FastMutex.cast()).ok();
+            pool::free(self.header.cast()).ok();
         }
     }
 }
@@ -680,14 +680,14 @@ fn driver_paging() -> Result<(), &'static str> {
         // SAFETY: both take any address.
         unsafe {
             if !ldr::MmPageEntireDriver(nowhere).is_null() {
-                let _ = pool::free(block);
+                pool::free(block).ok();
                 return Err("an address in no image has an image's base");
             }
             ldr::MmResetDriverPaging(nowhere);
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(block) };
+    unsafe { pool::free(block) }.ok();
     if ldr::modules().map(|list| list.len()) != images || at_dispatch() != before {
         return Err("the paging routines changed the images");
     }

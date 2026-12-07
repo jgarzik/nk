@@ -55,7 +55,7 @@ fn disabled_status() -> NTSTATUS {
     } else {
         STATUS_NOT_IMPLEMENTED
     };
-    let _ = DISABLED_STATUS.try_init(status);
+    DISABLED_STATUS.try_init(status).ok();
     status
 }
 

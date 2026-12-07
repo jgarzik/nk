@@ -20,11 +20,14 @@ use nk_ntabi::status::{NtResult, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NO
 pub(crate) fn query_license_value(
     _rq: &Requestor<'_>,
     name: UserIn<'_, UNICODE_STRING>,
-    _kind: UserOut<'_, u32>,
-    _data: UserOutBuf<'_>,
+    kind: UserOut<'_, u32>,
+    data: UserOutBuf<'_>,
     _data_size: u32,
-    _result_size: UserOut<'_, u32>,
+    result_size: UserOut<'_, u32>,
 ) -> NtResult {
+    kind.ignore("NK has no product policy; always returns STATUS_OBJECT_NAME_NOT_FOUND");
+    data.ignore("NK has no product policy; always returns STATUS_OBJECT_NAME_NOT_FOUND");
+    result_size.ignore("NK has no product policy; always returns STATUS_OBJECT_NAME_NOT_FOUND");
     let name = name.capture_unicode_string()?;
     if name.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));

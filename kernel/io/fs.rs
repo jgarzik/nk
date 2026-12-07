@@ -278,7 +278,7 @@ pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
             }
         };
     if let Some(entry) = removed {
-        let _ = entry.rundown.wait_for_release();
+        let _was_first = entry.rundown.wait_for_release();
         // SAFETY: matches `object::reference` taken in `IoRegisterFsRegistrationChangeMountAware`.
         unsafe { object::dereference(driver.cast()) };
     }

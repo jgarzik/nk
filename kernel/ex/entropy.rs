@@ -209,26 +209,25 @@ pub fn init(info: &BootInfo) {
 }
 
 /// `ExQueryBootEntropyInformation`: the first call copies the head of
-/// the loader's block into `buffer` (when there is one) and wipes it;
+/// the loader's block into `buffer` (when provided) and wipes it;
 /// any other call is `STATUS_UNSUCCESSFUL`.
-///
-/// # Safety
-/// `buffer` is null or writable for
-/// [`SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE`] bytes.
-pub unsafe fn query(buffer: *mut u8) -> NTSTATUS {
+pub fn query(buffer: Option<&mut [u8]>) -> NTSTATUS {
     let block = BLOCK.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if block.is_null() {
         return STATUS_UNSUCCESSFUL;
     }
     let head = block.cast::<u8>();
-    // SAFETY: the loader's block lies in pages it allocated for it, which
-    // the kernel keeps and nothing else reaches; the swap made this the
-    // only call that ever touches it. `buffer` per the contract.
-    unsafe {
-        if !buffer.is_null() {
-            buffer.copy_from_nonoverlapping(head, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE);
+    if let Some(dst) = buffer {
+        let len = dst.len().min(SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE);
+        // SAFETY: the loader's block lies in pages it allocated for it, which
+        // the kernel keeps and nothing else reaches; the swap made this the
+        // only call that ever touches it. `dst` is writable for `len` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(head, dst.as_mut_ptr(), len);
         }
-        // Volatile, so the wipe is not dropped as a dead store.
+    }
+    // SAFETY: as above; volatile wipe prevents dead-store elimination.
+    unsafe {
         for i in 0..SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE {
             head.add(i).write_volatile(0);
         }
@@ -239,6 +238,5 @@ pub unsafe fn query(buffer: *mut u8) -> NTSTATUS {
 /// Wipe the head of the loader's block if no one has asked for it:
 /// what Windows does once its boot and system drivers have started.
 pub fn wipe() {
-    // SAFETY: no buffer.
-    unsafe { query(core::ptr::null_mut()) };
+    let _ = query(None);
 }

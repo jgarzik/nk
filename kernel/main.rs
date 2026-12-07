@@ -331,7 +331,7 @@ fn system_thread(_: usize) {
 /// through `ensure_system_root`), and stay up until `NtShutdownSystem` or the
 /// initial session manager exits.
 fn run_os_boot(info: &BootInfo) -> ! {
-    let _ = OS_BOOT.try_init(());
+    OS_BOOT.try_init(()).ok();
     let init_path = info
         .cmdline()
         .split_ascii_whitespace()

@@ -2111,7 +2111,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
         for (i, f) in files.iter().enumerate() {
             init_extra(f, 0x4000);
             if !dirty_extra_page(f.file, 0, (i as u8).wrapping_add(1)) {
-                let _ = teardown_extras(&files);
+                teardown_extras(&files).ok();
                 return Err("CcCopyWriteEx failed while dirtying 70 maps");
             }
         }
@@ -2141,7 +2141,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
         init_extra(&f, 0x4000);
         f.set_write_fail(2, STATUS_INSUFFICIENT_RESOURCES, 0);
         if !dirty_extra_page(f.file, 0, 0xA5) {
-            let _ = teardown_extras(&[f]);
+            teardown_extras(&[f]).ok();
             return Err("could not dirty transient-error test file");
         }
         let summary = cc::lazy::drain_dirty_for_shutdown();
@@ -2175,8 +2175,8 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
         for (i, f) in healthy.iter().enumerate() {
             init_extra(f, 0x4000);
             if !dirty_extra_page(f.file, 0, 0xC0 + i as u8) {
-                let _ = teardown_extras(&healthy);
-                let _ = teardown_extras(&failing);
+                teardown_extras(&healthy).ok();
+                teardown_extras(&failing).ok();
                 return Err("could not dirty healthy map");
             }
         }
@@ -2184,8 +2184,8 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
             init_extra(f, 0x4000);
             f.set_write_fail(u32::MAX, STATUS_INSUFFICIENT_RESOURCES, 0);
             if !dirty_extra_page(f.file, 0, 0x40 + (i as u8 & 0x3F)) {
-                let _ = teardown_extras(&healthy);
-                let _ = teardown_extras(&failing);
+                teardown_extras(&healthy).ok();
+                teardown_extras(&failing).ok();
                 return Err("could not dirty failing map");
             }
         }
@@ -2223,7 +2223,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
         init_extra(&f, 0x4000);
         f.set_write_fail(u32::MAX, STATUS_MEDIA_WRITE_PROTECTED, 0);
         if !dirty_extra_page(f.file, 0, 0xEE) {
-            let _ = teardown_extras(&[f]);
+            teardown_extras(&[f]).ok();
             return Err("could not dirty fatal-error file");
         }
         let summary = cc::lazy::drain_dirty_for_shutdown();
@@ -2242,7 +2242,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
         init_extra(&f, 0x4000);
         f.set_write_fail(u32::MAX, STATUS_INSUFFICIENT_RESOURCES, 0x2000);
         if !dirty_extra_page(f.file, 0x0, 0x31) || !dirty_extra_page(f.file, 0x2000, 0x32) {
-            let _ = teardown_extras(&[f]);
+            teardown_extras(&[f]).ok();
             return Err("could not dirty partial-progress file");
         }
         let summary = cc::lazy::drain_dirty_for_shutdown();
@@ -2291,7 +2291,7 @@ fn wait_lazy_barrier_test(volume: &Volume) -> Result<(), &'static str> {
         )
     };
     if wrote != 1 {
-        let _ = teardown_extras(&[extra]);
+        teardown_extras(&[extra]).ok();
         return Err("could not dirty main file for lazy barrier test");
     }
 

@@ -687,6 +687,10 @@ struct SyncState {
 
 impl SyncState {
     fn try_new() -> Option<pool::PoolBox<crate::ob::object::Opaque<Self>>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "embedded KEVENT field inside Opaque<SyncState> initialized via init_event_raw below"
+        )]
         // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
         let done: KEVENT = unsafe { core::mem::zeroed() };
         let bx = pool::PoolBox::try_new(
@@ -834,7 +838,7 @@ impl FreshIrp {
     /// asynchronous completion path or driver-facing builder export.
     pub fn into_raw(self) -> *mut IRP {
         let ptr = self.raw.as_ptr();
-        let _ = ManuallyDrop::new(self);
+        let _disarmed = ManuallyDrop::new(self);
         ptr
     }
 
@@ -971,7 +975,7 @@ impl Drop for FreshIrp {
             // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
             unsafe {
                 release_system_buffer_charge(self.raw.as_ptr());
-                let _ = pool::free(system.cast());
+                pool::free(system.cast()).ok();
             }
         }
         super::mdl::release_chain(&view);
@@ -1033,7 +1037,7 @@ impl SyncWait {
     /// Consume without freeing (used only before an immediate bugcheck when a
     /// create driver returned non-pending without completing the IRP).
     pub fn leak_for_bugcheck(self) {
-        let _ = ManuallyDrop::new(self);
+        let _disarmed = ManuallyDrop::new(self);
     }
 
     /// Wait until the driver completes the IRP, free the IRP and pool state,
@@ -2110,7 +2114,7 @@ unsafe extern "C" fn completion_ex_trampoline(
     // SAFETY: allocated by `IoSetCompletionRoutineEx`; consumed once here.
     let saved = unsafe { raw.read() };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(raw.cast()) };
+    unsafe { pool::free(raw.cast()) }.ok();
     struct CompletionExGuard {
         device: *mut DEVICE_OBJECT,
         driver: *mut DRIVER_OBJECT,
@@ -2166,7 +2170,7 @@ fn release_completion_ex_at(loc: &StackLoc<'_>) {
         // SAFETY: `raw` was allocated by `IoSetCompletionRoutineEx` and just detached.
         unsafe {
             let saved = raw.read();
-            let _ = pool::free(raw.cast());
+            pool::free(raw.cast()).ok();
             crate::ob::object::dereference(saved.device.cast());
             if saved.pinned {
                 super::driver::unpin_completion(saved.driver);
@@ -2241,7 +2245,7 @@ pub unsafe extern "C" fn IoSetCompletionRoutineEx(
         });
         let irp_view = DrvIrp::from_driver(irp);
         let Some(next) = irp_view.next_location() else {
-            let _ = pool::free(block.cast());
+            pool::free(block.cast()).ok();
             crate::ob::object::dereference(device.cast());
             if pinned {
                 super::driver::unpin_completion(driver);
@@ -2476,7 +2480,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
             // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.
             let item = core::ptr::addr_of_mut!((*priv_block).deferred.work_item)
                 .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
-            item.write(core::mem::zeroed());
+            item.write_bytes(0, 1);
             (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker);
             (*item).Parameter = raw_irp.cast();
             crate::ex::work::ExQueueWorkItem(item, 1 /* DelayedWorkQueue */);
@@ -2552,7 +2556,7 @@ fn write_user_iosb(dst: crate::mm::user::UserRange, result: IO_STATUS_BLOCK) {
     let mut iosb_bytes = [0u8; 16];
     iosb_bytes[0..4].copy_from_slice(&result.Status.to_le_bytes());
     iosb_bytes[8..16].copy_from_slice(&result.Information.to_le_bytes());
-    let _ = crate::mm::user::copy_to_user(dst, &iosb_bytes);
+    crate::mm::user::copy_to_user(dst, &iosb_bytes).ok();
 }
 
 /// Stage 2 final completion (`IopCompleteRequest` body): copies buffered
@@ -2753,7 +2757,7 @@ fn complete_request(completing: CompletingIrp) {
                     if can_copy_user {
                         if user_iosb_captured {
                             if let Some(deferred) = priv_user_iosb.take() {
-                                let _ = deferred.write_iosb_in_context(result, att);
+                                deferred.write_iosb_in_context(result, att).ok();
                             }
                         } else if let Some(dst) = (!raw_iosb.is_null())
                             .then(|| {
@@ -2847,24 +2851,20 @@ fn complete_request(completing: CompletingIrp) {
             && !irp_thread.is_null()
             && !(&*irp_thread.cast::<ke::thread::Thread>()).is_terminating()
         {
-            if !req_is_user {
-                let _ = ke::apc::queue_kernel_apc_to_thread(
-                    irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
-                    user_iosb_ptr.cast(),
-                    core::ptr::null_mut(),
-                    boost,
-                );
+            let (apc_mode, apc_boost) = if req_is_user {
+                (crate::svc::capture::PreviousMode::User, 0)
             } else {
-                let _ = ke::apc::queue_user_apc_to_thread(
-                    irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
-                    user_iosb_ptr.cast(),
-                    core::ptr::null_mut(),
-                );
-            }
+                (crate::svc::capture::PreviousMode::Kernel, boost)
+            };
+            let _ = ke::apc::queue_normal_apc_to_thread(
+                irp_thread.cast(),
+                core::ptr::with_exposed_provenance_mut(apc_routine),
+                core::ptr::with_exposed_provenance_mut(apc_context),
+                user_iosb_ptr.cast(),
+                core::ptr::null_mut(),
+                apc_mode,
+                apc_boost,
+            );
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
             ke::wait::set_event_raw(file_event, boost);
@@ -3131,10 +3131,10 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
             let fl = &raw mut (*priv_block).file_link;
             (*fl).Flink = fl;
             (*fl).Blink = fl;
-            let _ =
-                (*priv_block)
-                    .live_refs
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+            (*priv_block)
+                .live_refs
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
         }
     }
 }
@@ -3357,7 +3357,7 @@ impl CancelLock {
     #[inline]
     pub fn into_raw_irql(self) -> u8 {
         let old_irql = self.old_irql;
-        let _ = core::mem::ManuallyDrop::new(self);
+        let _disarmed = core::mem::ManuallyDrop::new(self);
         old_irql
     }
 

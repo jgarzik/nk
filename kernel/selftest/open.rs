@@ -530,7 +530,7 @@ fn with_driver(
             &raw mut device_object,
         ) != 0
         {
-            let _ = pool::free(driver.cast());
+            pool::free(driver.cast()).ok();
             return Err("could not create the test device");
         }
         (*device_object)
@@ -551,7 +551,7 @@ fn with_driver(
         })
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 

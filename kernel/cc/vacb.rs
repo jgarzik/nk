@@ -740,7 +740,7 @@ mod embedded_tests {
         // Phase 1: recycle the single unpinned VACB between view 0 and view 1
         // while another CPU concurrently looks up view 0 (wait and no-wait).
         for _ in 0..32 {
-            let _ = get_va(scm, VIEW_BYTES);
+            get_va(scm, VIEW_BYTES).ok();
             thread::yield_now();
         }
 
@@ -759,7 +759,7 @@ mod embedded_tests {
             unsafe { wake_waiters(waiters) };
         }
         for _ in 0..32 {
-            let _ = get_va(scm, 0);
+            get_va(scm, 0).ok();
             let _ = unmap_views(scm, 0, Busy::Wait);
             thread::yield_now();
         }

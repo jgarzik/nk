@@ -1394,7 +1394,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_BASIC_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_BASIC_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1505,7 +1505,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_REGION_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_REGION_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1569,7 +1569,7 @@ pub(crate) fn query_virtual_memory(
         MEMORY_IMAGE_INFORMATION_CLASS => {
             let needed = size_of::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>();
             if memory_information_length < needed {
-                let _ = return_length.write_opt(needed);
+                return_length.write_opt(needed).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let inner = space.read();
@@ -1606,7 +1606,7 @@ pub(crate) fn query_virtual_memory(
             };
             let byte_len = name.len() * 2;
             let needed = size_of::<nk_ntabi::io::UNICODE_STRING>() + byte_len + 2;
-            let _ = return_length.write_opt(needed);
+            return_length.write_opt(needed).ok();
             if memory_information_length < needed {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
             }
@@ -1653,9 +1653,10 @@ pub(crate) fn set_information_virtual_memory(
     vm_information_class: u32,
     number_of_entries: usize,
     virtual_addresses: UserIn<'_, MEMORY_RANGE_ENTRY>,
-    _vm_information: UserInBuf<'_>,
+    vm_information: UserInBuf<'_>,
     _vm_information_length: usize,
 ) -> NtResult {
+    vm_information.ignore("prefetch/CFG information classes do not consume VmInformation");
     let _target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     if number_of_entries > 0 && !virtual_addresses.is_null() {
         let _ = virtual_addresses.read()?;
@@ -2171,7 +2172,7 @@ pub(crate) fn read_virtual_memory(
         rem -= chunk;
     }
 
-    let _ = number_of_bytes_read.write_opt(copied);
+    number_of_bytes_read.write_opt(copied).ok();
     if nt_error(status) {
         Err(status.into())
     } else {
@@ -2229,7 +2230,7 @@ pub(crate) fn write_virtual_memory(
         rem -= chunk;
     }
 
-    let _ = number_of_bytes_written.write_opt(copied);
+    number_of_bytes_written.write_opt(copied).ok();
     if nt_error(status) {
         Err(status.into())
     } else {

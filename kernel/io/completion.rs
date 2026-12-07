@@ -107,7 +107,7 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         if cb.is_some() {
             let _ = cb.call((mp, ctx), &Guard::Nothing);
         } else if alloc != 0 {
-            let _ = crate::mm::pool::free(mp.cast());
+            crate::mm::pool::free(mp.cast()).ok();
         }
     }
 }
@@ -718,7 +718,7 @@ pub unsafe extern "C" fn IoFreeMiniCompletionPacket(
     unsafe {
         (*mini_packet).MiniPacketCallback = DriverFn::NULL;
         if (*mini_packet).Allocated != 0 {
-            let _ = crate::mm::pool::free(mini_packet.cast());
+            crate::mm::pool::free(mini_packet.cast()).ok();
         }
     }
 }

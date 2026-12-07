@@ -627,7 +627,7 @@ fn signal_event(name: &str) {
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
     let mut log = Log::new();
-    let _ = writeln!(log, "NKWIN start");
+    writeln!(log, "NKWIN start").ok();
     display_ascii(b"NKWIN start\n");
 
     if let Ok(dh) = open_inheritable_file("\\Device\\HarddiskVolume1\\nk", true, true) {
@@ -641,30 +641,30 @@ pub extern "C" fn mainCRTStartup() -> ! {
         "cmd.exe /c ver",
         Some("\\Device\\HarddiskVolume1\\nk\\ver.txt"),
     );
-    let _ = writeln!(log, "NKWIN ver spawn={:#x} exit={}", s1 as u32, e1);
+    writeln!(log, "NKWIN ver spawn={:#x} exit={}", s1 as u32, e1).ok();
     display_ascii(b"NKWIN ver done\n");
 
     let (s2, e2) = run_detached_cmd(
         "cmd.exe /c \"echo nk_phase9> C:\\nk\\a.txt & dir C:\\nk > C:\\nk\\dir.txt & type C:\\nk\\a.txt > C:\\nk\\type.txt\"",
         Some("\\Device\\HarddiskVolume1\\nk\\ops.txt"),
     );
-    let _ = writeln!(log, "NKWIN ops spawn={:#x} exit={}", s2 as u32, e2);
+    writeln!(log, "NKWIN ops spawn={:#x} exit={}", s2 as u32, e2).ok();
     display_ascii(b"NKWIN ops done\n");
 
     let (s3, e3) = run_cmd_via_win32(
         "C:\\Windows\\System32\\cmd.exe /c ver",
         "\\Device\\HarddiskVolume1\\nk\\child.txt",
     );
-    let _ = writeln!(log, "NKWIN child spawn={:#x} exit={}", s3 as u32, e3);
+    writeln!(log, "NKWIN child spawn={:#x} exit={}", s3 as u32, e3).ok();
     display_ascii(b"NKWIN child done\n");
 
     let (s4, e4) = run_detached_cmd("cmd.exe /c exit 7", None);
-    let _ = writeln!(log, "NKWIN exit7 spawn={:#x} EXIT7={}", s4 as u32, e4);
+    writeln!(log, "NKWIN exit7 spawn={:#x} EXIT7={}", s4 as u32, e4).ok();
 
     let all_ok =
         s1 == 0 && e1 == 0 && s2 == 0 && e2 == 0 && s3 == 0 && e3 == 0 && s4 == 0 && e4 == 7;
     if all_ok {
-        let _ = writeln!(log, "WIN32-CMD-OK");
+        writeln!(log, "WIN32-CMD-OK").ok();
     }
     display_ascii(log.as_bytes());
     write_file_bytes(

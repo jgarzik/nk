@@ -422,9 +422,9 @@ fn callers_packets() -> Result<(), &'static str> {
     };
     if kept {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(buffer) };
+        unsafe { pool::free(buffer) }.ok();
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(states) };
+        unsafe { pool::free(states) }.ok();
     }
     if !kept || !named {
         return Err("removing a source freed or forgot packets the kernel did not allocate");

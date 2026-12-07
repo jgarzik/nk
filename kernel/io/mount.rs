@@ -171,7 +171,7 @@ pub unsafe fn release(vpb: *mut VPB) {
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
+        unsafe { crate::mm::pool::free(vpb.cast()) }.ok();
     }
 }
 
@@ -306,13 +306,13 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
     };
     if !swapped {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(fresh.cast()) };
+        unsafe { crate::mm::pool::free(fresh.cast()) }.ok();
     }
     // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { crate::mm::pool::free(vpb.cast()) };
+        unsafe { crate::mm::pool::free(vpb.cast()) }.ok();
     }
     STATUS_SUCCESS
 }
@@ -493,10 +493,10 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 };
                 dismount(dismount_vol);
                 if !free_old.is_null() {
-                    let _ = crate::mm::pool::free(free_old.cast());
+                    crate::mm::pool::free(free_old.cast()).ok();
                 }
                 if !fresh.is_null() && !swapped {
-                    let _ = crate::mm::pool::free(fresh.cast());
+                    crate::mm::pool::free(fresh.cast()).ok();
                 }
                 (st, true)
             } else {

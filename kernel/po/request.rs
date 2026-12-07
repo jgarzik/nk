@@ -96,7 +96,7 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
         }
         let request = irp::alloc((*top).StackSize + 1);
         if request.is_null() {
-            let _ = pool::free(record.cast());
+            pool::free(record.cast()).ok();
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         record.write(Request {
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn PoRequestPowerIrp(
                 }
                 irp::free(request);
                 record.drop_in_place();
-                let _ = pool::free(record.cast());
+                pool::free(record.cast()).ok();
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
@@ -246,7 +246,7 @@ unsafe extern "C" fn completed(
             irp::call_driver((*next).top.as_ptr(), (*next).irp, &Guard::Nothing);
         }
         let owned = record.read();
-        let _ = pool::free(record.cast());
+        pool::free(record.cast()).ok();
         irp::free(request);
         drop(owned);
     }

@@ -229,7 +229,7 @@ impl Process {
 
     /// Attach `state` once to a newly created user process.
     pub fn set_user_state(&self, state: alloc::boxed::Box<super::user::UserProcessState>) {
-        let _ = self.user.try_init(state);
+        self.user.try_init(state).ok();
     }
 
     /// Typed root page-table capability for this process (`AddressSpace::root_cap`
@@ -2798,7 +2798,7 @@ mod embedded_tests {
             unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
             return Err("F7: top-level attach did not switch process/address space");
         }
-        let _ = crate::mm::user::write_pod_user(test_ptr, &0x1111_2222_3333_4444u64);
+        crate::mm::user::write_pod_user(test_ptr, &0x1111_2222_3333_4444u64).ok();
 
         // Nested attach to p2.
         // SAFETY: `p2` is live.
@@ -2806,7 +2806,7 @@ mod embedded_tests {
         let nested_ok =
             current_ptr() == p2.as_ptr() && arch::current_address_space().pa() == s2.root();
         let initial_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
-        let _ = crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64);
+        crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64).ok();
         let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // Firmware call while attached to p2 must switch to System and back.

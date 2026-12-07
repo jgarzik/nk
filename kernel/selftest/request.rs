@@ -492,7 +492,7 @@ fn synchronous_call() -> Result<u32, &'static str> {
         } else {
             Err("IoInitializeIrp did not lay the IRP out")
         };
-        let _ = pool::free(own.cast());
+        pool::free(own.cast()).ok();
         result?;
 
         // Re-initializing an NK-allocated IRP with a smaller `packet_size`
@@ -832,7 +832,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(block) };
+    unsafe { pool::free(block) }.ok();
     result
 }
 

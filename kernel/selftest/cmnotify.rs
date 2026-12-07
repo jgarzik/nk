@@ -180,7 +180,7 @@ impl Drop for Watcher {
         ] {
             if !block.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(block) };
+                unsafe { pool::free(block) }.ok();
             }
         }
     }
@@ -257,16 +257,16 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     cm::write(SUB_REL, &[("Tmp", 4, &7u32.to_le_bytes())])
         .map_err(|_| "could not create key for cm::delete_value/delete_tree watch test")?;
     if watcher.watch(key, LAST_SET, true) != STATUS_PENDING {
-        let _ = cm::delete_tree(SUB_REL);
+        cm::delete_tree(SUB_REL).ok();
         return Err("could not arm watch for cm::delete_value");
     }
     cm::delete_value(SUB_REL, "Tmp");
     if !watcher.told() {
-        let _ = cm::delete_tree(SUB_REL);
+        cm::delete_tree(SUB_REL).ok();
         return Err("cm::delete_value did not trigger registry watch");
     }
     if watcher.watch(key, NAME, false) != STATUS_PENDING {
-        let _ = cm::delete_tree(SUB_REL);
+        cm::delete_tree(SUB_REL).ok();
         return Err("could not arm watch for cm::delete_tree");
     }
     if cm::delete_tree(SUB_REL).is_err() || !watcher.told() {
@@ -466,7 +466,7 @@ fn rtl_keys() -> Result<(), &'static str> {
         handle::close(watched as u64);
         told
     })();
-    let _ = cm::delete_tree(HELPER);
+    cm::delete_tree(HELPER).ok();
     verdict
 }
 
@@ -542,7 +542,7 @@ fn volatile_keys() -> Result<(), &'static str> {
         Ok(())
     })();
     handle::close(scsi as u64);
-    let _ = cm::delete_tree("Machine\\Hardware\\DeviceMap\\Scsi");
+    cm::delete_tree("Machine\\Hardware\\DeviceMap\\Scsi").ok();
     verdict
 }
 

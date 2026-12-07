@@ -453,13 +453,13 @@ mod x64 {
             irp::release_system_buffer_charge(i2);
             irp::release_system_buffer_charge(i3);
             if !b1.is_null() {
-                let _ = mm::pool::free(b1);
+                mm::pool::free(b1).ok();
             }
             if !b2.is_null() {
-                let _ = mm::pool::free(b2);
+                mm::pool::free(b2).ok();
             }
             if !b3.is_null() {
-                let _ = mm::pool::free(b3);
+                mm::pool::free(b3).ok();
             }
             irp::IoFreeIrp(i1);
             irp::IoFreeIrp(i2);
@@ -500,7 +500,7 @@ mod x64 {
             if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
                 != STATUS_SUCCESS
             {
-                let _ = mm::pool::free(drv.cast());
+                mm::pool::free(drv.cast()).ok();
                 return Err("failed to create test device");
             }
             (*dev).Flags.fetch_or(DO_BUFFERED_IO, Ordering::AcqRel);
@@ -1186,7 +1186,7 @@ mod x64 {
                     let ok = !sb.is_null()
                         && core::slice::from_raw_parts(sb, 16).iter().all(|&b| b == 0);
                     if !sb.is_null() {
-                        let _ = mm::pool::free(sb);
+                        mm::pool::free(sb).ok();
                     }
                     irp::free(built);
                     ok
@@ -1270,7 +1270,7 @@ mod x64 {
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    let _ = unsafe { mm::pool::free(rdrv.cast()) };
+                    unsafe { mm::pool::free(rdrv.cast()) }.ok();
                     return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
                 }
                 // SAFETY: clear initializing flag on freshly created device.
@@ -1292,7 +1292,7 @@ mod x64 {
                 // SAFETY: no handles remain on `rdev`.
                 unsafe { device::IoDeleteDevice(rdev) };
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { mm::pool::free(rdrv.cast()) };
+                unsafe { mm::pool::free(rdrv.cast()) }.ok();
                 if !reparse_ok {
                     return Err(
                         "STATUS_REPARSE redirection failed or sent cleanup/close to reparsing device",
@@ -1526,7 +1526,7 @@ mod x64 {
             device::IoDeleteDevice(dev);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { mm::pool::free(drv.cast()) };
+        unsafe { mm::pool::free(drv.cast()) }.ok();
         res?
     }
 
@@ -2469,7 +2469,7 @@ nk_harden_ss_end:
                     for pg in 0..8usize {
                         let va = b + pg * mm::PAGE_SIZE;
                         if let Some(r) = mm::user::UserRange::new(va, 1) {
-                            let _ = mm::user::copy_from_user(&mut byte, r);
+                            mm::user::copy_from_user(&mut byte, r).ok();
                         }
                     }
                 }
@@ -3512,8 +3512,6 @@ nk_harden_ss_end:
                                 crate::se::impersonate::reference(crate::ke::thread::current())
                             } {
                                 imp_ok = worn.level <= 1;
-                                // SAFETY: release reference from `impersonate::reference`.
-                                unsafe { object::dereference(worn.token.cast()) };
                             }
                             crate::se::impersonate::PsRevertToSelf();
                         }
@@ -4349,12 +4347,12 @@ nk_harden_ss_end:
             let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
                 .ok_or("failed to create anonymous token for duplicate escalation test")?;
             let cur_thr = crate::ke::thread::current();
-            // SAFETY: `cur_thr` is current thread; `anon_tok` is live & referenced.
+            // SAFETY: `cur_thr` is current thread; `Worn` transfers `anon_tok` ref.
             unsafe {
                 crate::se::impersonate::set(
                     cur_thr,
-                    Some(crate::se::impersonate::Impersonation {
-                        token: anon_tok.as_ptr(),
+                    Some(crate::se::impersonate::Worn {
+                        token: anon_tok.clone(),
                         level: nk_se::token::SECURITY_IMPERSONATION,
                         effective_only: false,
                         copy_on_open: false,
@@ -5138,8 +5136,8 @@ nk_harden_ss_end:
                     }
                     crate::se::impersonate::set(
                         cur_thr,
-                        Some(crate::se::impersonate::Impersonation {
-                            token: unpriv_tok.as_ptr(),
+                        Some(crate::se::impersonate::Worn {
+                            token: unpriv_tok.clone(),
                             level: nk_se::token::SECURITY_IMPERSONATION,
                             effective_only: false,
                             copy_on_open: false,

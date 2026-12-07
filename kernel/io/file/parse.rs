@@ -128,7 +128,7 @@ const MAX_REPARSE: usize = 32;
 /// `prev` MUST remain the first field (`offset_of!(OpenPacket, prev) == 0`) so
 /// [`is_active_open_packet_addr`] can walk the per-thread intrusive chain.
 #[repr(C)]
-struct OpenPacket<'a> {
+pub(crate) struct OpenPacket<'a> {
     prev: ke::thread::OpenPacketHead,
     magic: u64,
     request: &'a OpenRequest<'a>,
@@ -377,6 +377,10 @@ pub unsafe extern "C" fn parse_device(
             pipe: NAMED_PIPE_CREATE_PARAMETERS,
             mailslot: MAILSLOT_CREATE_PARAMETERS,
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "zero-initializes pool-allocated C ABI CreateContext fields before SeCreateAccessState"
+        )]
         // SAFETY: all-zero ABI placeholders initialized below before use.
         let zero_ctx = unsafe {
             CreateContext {
@@ -1035,11 +1039,10 @@ pub fn open_object_as(
             granted: 0,
             reparse_name: None,
         };
-        let pkt_ptr = &raw mut pkt;
-        let pkt_head = ke::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+        let pkt_head = ke::thread::OpenPacketHead((&raw const pkt).cast::<u8>());
         let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
-            // SAFETY: `pkt_ptr` stays live on this stack frame and is linked on
-            // the current thread's `open_packet_head` chain until
+            // SAFETY: `access_state` is null; `pkt` stays live on this stack frame
+            // and is linked on the current thread's `open_packet_head` chain until
             // `OpenPacketGuard` drops on return or SEH unwind.
             unsafe {
                 ob::open_by_name_with_state(
@@ -1050,7 +1053,7 @@ pub fn open_object_as(
                     request.desired_access,
                     rq.mode(),
                     core::ptr::null_mut(),
-                    pkt_ptr.cast(),
+                    ob::ParseContext::Io(&mut pkt),
                 )
             }
         });
@@ -1236,7 +1239,7 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
         let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
         irp.as_view()
             .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-        let _ = submit(file, irp);
+        submit(file, irp).ok();
         set_file_flags(file, FO_CLEANUP_COMPLETE);
     }
 }
@@ -1304,7 +1307,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
                 let irp = request_must_succeed(file, IRP_MJ_CLOSE);
                 irp.as_view()
                     .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-                let _ = submit(file, irp);
+                submit(file, irp).ok();
             }
             let vpb = (*file).Vpb.cast::<VPB>();
             if !vpb.is_null() {
@@ -1320,7 +1323,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             // without allocating (no other references remain).
             let sfio_entries = core::mem::take(&mut *(*ext_ptr).sfio.lock());
             for (_, data) in sfio_entries {
-                let _ = pool::free(core::ptr::with_exposed_provenance_mut(data));
+                pool::free(core::ptr::with_exposed_provenance_mut(data)).ok();
             }
             let hint = (*ext_ptr)
                 .device_hint
@@ -1340,11 +1343,11 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             if !port.is_null() {
                 object::dereference(port.cast());
             }
-            let _ = pool::free(comp_ctx.cast());
+            pool::free(comp_ctx.cast()).ok();
         }
         let name = (*file).FileName.Buffer;
         if !name.is_null() {
-            let _ = pool::free(name.cast());
+            pool::free(name.cast()).ok();
         }
         (*file).Type = 0;
     }
@@ -1387,7 +1390,7 @@ pub unsafe extern "C" fn IoReplaceFileObjectName(
             Buffer: buf,
         };
         if !old.is_null() {
-            let _ = pool::free(old.cast());
+            pool::free(old.cast()).ok();
         }
     }
     STATUS_SUCCESS

@@ -527,10 +527,10 @@ fn regf_parser_and_import_survive_truncation_corruption_and_prng_sweep() {
         if let Ok(regf) = Regf::parse(bytes) {
             let mut dst = crate::Hive::new();
             let root_id = dst.root().expect("fresh hive root");
-            let _ = crate::import::import(&mut dst, root_id, &regf);
+            crate::import::import(&mut dst, root_id, &regf).ok();
             let mut out = [0u8; 64];
-            let _ = regf.read_value(&["sub"], "val", &mut out);
-            let _ = regf.for_each_boot_start_driver(|_, _| {});
+            regf.read_value(&["sub"], "val", &mut out).ok();
+            regf.for_each_boot_start_driver(|_, _| {}).ok();
         }
     };
 

@@ -481,8 +481,8 @@ mod tests {
         // Cut anywhere, the search fails or finds what is whole; it
         // never reads past the image.
         for cut in RSRC as usize..image.len() {
-            let _ = find(&image[..cut], dir, 11, 1, &neutral);
-            let _ = find(&image[..cut], dir, 11, 2, &neutral);
+            find(&image[..cut], dir, 11, 1, &neutral).ok();
+            find(&image[..cut], dir, 11, 2, &neutral).ok();
         }
         assert_eq!(
             find(&image[..RSRC as usize + 0x30], dir, 11, 1, &neutral),

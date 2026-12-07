@@ -58,11 +58,12 @@ pub fn init() {
                     }
                 }
             };
-            let _ = slot.try_init(Block {
+            slot.try_init(Block {
                 target,
                 access: register.access,
                 length: mapped_len,
-            });
+            })
+            .ok();
         }
     }
     let table = &HalAcpiDispatchTable;

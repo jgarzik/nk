@@ -409,12 +409,12 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.resize(sids_off, 0);
 
     // SID bytes
-    block.extend(&token.user.sid);
+    block.extend_from_slice(&token.user.sid);
     for group in &token.groups {
-        block.extend(&group.sid);
+        block.extend_from_slice(&group.sid);
     }
     for rsid in &token.restricted_sids {
-        block.extend(&rsid.sid);
+        block.extend_from_slice(&rsid.sid);
     }
     block
 }
@@ -482,9 +482,9 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
         sid_at += group.sid.len() as u64;
     }
     debug_assert_eq!(block.len(), sids_data_off);
-    block.extend(&token.user.sid);
+    block.extend_from_slice(&token.user.sid);
     for group in &token.groups {
-        block.extend(&group.sid);
+        block.extend_from_slice(&group.sid);
     }
 
     // Restricted SID_AND_ATTRIBUTES + SID bytes.
@@ -497,7 +497,7 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
     }
     debug_assert_eq!(block.len(), restricted_data_off);
     for rsid in &token.restricted_sids {
-        block.extend(&rsid.sid);
+        block.extend_from_slice(&rsid.sid);
     }
 
     // LUID_AND_ATTRIBUTES array.
@@ -507,6 +507,193 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
         block.extend(privilege.attributes.to_le_bytes());
     }
     block
+}
+
+/// `TOKEN_ADJUST_DEFAULT` access right mask.
+pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+/// `TOKEN_ADJUST_SESSIONID` access right mask.
+pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+
+/// Maximum `TokenAuditPolicy` payload accepted by `NtSetInformationToken` (64 KiB).
+pub const MAX_AUDIT_POLICY_BYTES: usize = 64 * 1024;
+
+/// Settable `TOKEN_INFORMATION_CLASS` values supported by `NtSetInformationToken`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSetClass {
+    Owner,
+    PrimaryGroup,
+    DefaultDacl,
+    SessionId,
+    AuditPolicy,
+    Origin,
+    SessionReference,
+    LinkedToken,
+    VirtualizationAllowed,
+    VirtualizationEnabled,
+    IntegrityLevel,
+    UiAccess,
+    MandatoryPolicy,
+}
+
+impl TokenSetClass {
+    /// Classify a raw `TOKEN_INFORMATION_CLASS` integer (`ntifs.h` values).
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            4 => Some(Self::Owner),
+            5 => Some(Self::PrimaryGroup),
+            6 => Some(Self::DefaultDacl),
+            12 => Some(Self::SessionId),
+            14 => Some(Self::SessionReference),
+            16 => Some(Self::AuditPolicy),
+            17 => Some(Self::Origin),
+            19 => Some(Self::LinkedToken),
+            23 => Some(Self::VirtualizationAllowed),
+            24 => Some(Self::VirtualizationEnabled),
+            25 => Some(Self::IntegrityLevel),
+            26 => Some(Self::UiAccess),
+            27 => Some(Self::MandatoryPolicy),
+            _ => None,
+        }
+    }
+
+    /// Required token handle access mask (`TOKEN_ADJUST_SESSIONID` or `TOKEN_ADJUST_DEFAULT`).
+    pub const fn required_access(self) -> u32 {
+        match self {
+            Self::SessionId => TOKEN_ADJUST_SESSIONID,
+            _ => TOKEN_ADJUST_DEFAULT,
+        }
+    }
+
+    /// User-mode privileges of which at least one must be held before applying
+    /// this set-information class (empty slice means no upfront privilege gate).
+    pub const fn required_any_privilege(self) -> &'static [crate::token::Luid] {
+        use crate::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
+        match self {
+            Self::SessionId
+            | Self::UiAccess
+            | Self::Origin
+            | Self::VirtualizationAllowed
+            | Self::SessionReference
+            | Self::AuditPolicy => &[SE_TCB_PRIVILEGE],
+            Self::LinkedToken => &[SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE],
+            Self::MandatoryPolicy
+            | Self::VirtualizationEnabled
+            | Self::IntegrityLevel
+            | Self::Owner
+            | Self::PrimaryGroup
+            | Self::DefaultDacl => &[],
+        }
+    }
+
+    /// Minimum input buffer size in bytes required for this class on 64-bit Windows.
+    pub const fn min_length(self) -> usize {
+        match self {
+            Self::SessionId
+            | Self::MandatoryPolicy
+            | Self::UiAccess
+            | Self::VirtualizationEnabled
+            | Self::VirtualizationAllowed
+            | Self::SessionReference => 4,
+            Self::Origin
+            | Self::LinkedToken
+            | Self::Owner
+            | Self::PrimaryGroup
+            | Self::DefaultDacl => 8,
+            Self::IntegrityLevel => 16,
+            Self::AuditPolicy => 0,
+        }
+    }
+}
+
+/// Error returned while decoding a `NtSetInformationToken` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetDecodeError {
+    /// `STATUS_INFO_LENGTH_MISMATCH`
+    InfoLengthMismatch,
+    /// `STATUS_INVALID_PARAMETER`
+    InvalidParameter,
+    /// `STATUS_INVALID_SID`
+    InvalidSid,
+}
+
+/// Validated typed mutation decoded for `NtSetInformationToken`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenSet {
+    SessionId(u32),
+    MandatoryPolicy(u32),
+    UiAccess(u32),
+    VirtualizationEnabled(u32),
+    Origin(u64),
+    VirtualizationAllowed(u32),
+    IntegrityLevel { rid: u32 },
+    Owner(crate::Sid),
+    PrimaryGroup(crate::Sid),
+    DefaultDacl(Option<crate::Acl>),
+    SessionReference(u32),
+    LinkedToken(Option<u64>),
+    AuditPolicy(Option<Vec<u8>>),
+}
+
+impl TokenSet {
+    /// Decode an inline-payload `TokenSetClass` (all classes that carry no
+    /// nested caller pointers; pointer-bearing classes capture their SID/ACL
+    /// separately and construct `TokenSet::{Owner, PrimaryGroup, DefaultDacl,
+    /// IntegrityLevel}` directly).
+    pub fn decode_inline(class: TokenSetClass, bytes: &[u8]) -> Result<Self, SetDecodeError> {
+        let min = class.min_length();
+        if bytes.len() < min {
+            return Err(SetDecodeError::InfoLengthMismatch);
+        }
+        let read_u32 = || u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let read_u64 = || {
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        };
+        match class {
+            TokenSetClass::SessionId => Ok(Self::SessionId(read_u32())),
+            TokenSetClass::MandatoryPolicy => {
+                let policy = read_u32();
+                if (policy & !0x3) != 0 {
+                    return Err(SetDecodeError::InvalidParameter);
+                }
+                Ok(Self::MandatoryPolicy(policy))
+            }
+            TokenSetClass::UiAccess => Ok(Self::UiAccess(u32::from(read_u32() != 0))),
+            TokenSetClass::VirtualizationEnabled => {
+                Ok(Self::VirtualizationEnabled(u32::from(read_u32() != 0)))
+            }
+            TokenSetClass::Origin => Ok(Self::Origin(read_u64())),
+            TokenSetClass::VirtualizationAllowed => {
+                Ok(Self::VirtualizationAllowed(u32::from(read_u32() != 0)))
+            }
+            TokenSetClass::SessionReference => Ok(Self::SessionReference(read_u32())),
+            TokenSetClass::AuditPolicy => {
+                if bytes.is_empty() {
+                    Ok(Self::AuditPolicy(None))
+                } else if bytes.len() > MAX_AUDIT_POLICY_BYTES {
+                    Err(SetDecodeError::InvalidParameter)
+                } else {
+                    Ok(Self::AuditPolicy(Some(bytes.to_vec())))
+                }
+            }
+            TokenSetClass::Owner
+            | TokenSetClass::PrimaryGroup
+            | TokenSetClass::DefaultDacl
+            | TokenSetClass::IntegrityLevel
+            | TokenSetClass::LinkedToken => Err(SetDecodeError::InvalidParameter),
+        }
+    }
+
+    /// Validate a mandatory integrity label SID (`S-1-16-<rid>`) and extract its RID.
+    pub fn validate_integrity_sid(sid: &crate::Sid) -> Result<u32, SetDecodeError> {
+        if sid.len() != 12 || sid.authority() != [0, 0, 0, 0, 0, 16] {
+            return Err(SetDecodeError::InvalidSid);
+        }
+        sid.sub_authorities()
+            .next()
+            .ok_or(SetDecodeError::InvalidSid)
+    }
 }
 
 #[cfg(test)]
@@ -741,7 +928,7 @@ mod tests {
             Ok(Information::Value(0))
         );
         token.restricted_sids.push(crate::token::SidAndAttributes {
-            sid: crate::token::WORLD.to_vec(),
+            sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
             attributes: crate::token::SE_GROUP_ENABLED,
         });
         assert_eq!(
@@ -793,7 +980,7 @@ mod tests {
         let mut restr = Token::system();
         restr.apply_restricted_sids(
             alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::token::WORLD.to_vec(),
+                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
                 attributes: crate::token::SE_GROUP_ENABLED,
             }],
             false,
@@ -804,7 +991,7 @@ mod tests {
         let mut wrestr = Token::system();
         wrestr.apply_restricted_sids(
             alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::token::WORLD.to_vec(),
+                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
                 attributes: crate::token::SE_GROUP_ENABLED,
             }],
             true,
@@ -852,6 +1039,90 @@ mod tests {
         assert_eq!(
             token_information(&token, TOKEN_STATISTICS, 0),
             token_information(&token, TOKEN_STATISTICS, BASE)
+        );
+    }
+
+    #[test]
+    fn token_set_class_policy_and_decode_rules() {
+        use crate::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
+
+        assert_eq!(
+            TokenSetClass::from_raw(TOKEN_SESSION_ID),
+            Some(TokenSetClass::SessionId)
+        );
+        assert_eq!(
+            TokenSetClass::SessionId.required_access(),
+            TOKEN_ADJUST_SESSIONID
+        );
+        assert_eq!(TokenSetClass::Owner.required_access(), TOKEN_ADJUST_DEFAULT);
+        assert_eq!(
+            TokenSetClass::SessionId.required_any_privilege(),
+            &[SE_TCB_PRIVILEGE]
+        );
+        assert_eq!(
+            TokenSetClass::LinkedToken.required_any_privilege(),
+            &[SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE]
+        );
+        assert!(
+            TokenSetClass::MandatoryPolicy
+                .required_any_privilege()
+                .is_empty()
+        );
+        assert_eq!(TokenSetClass::from_raw(999), None);
+
+        // Inline decoding checks length, bitmasks, boolean normalization, and caps.
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::SessionId, &[1, 0, 0]),
+            Err(SetDecodeError::InfoLengthMismatch)
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::SessionId, &7u32.to_le_bytes()),
+            Ok(TokenSet::SessionId(7))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::MandatoryPolicy, &4u32.to_le_bytes()),
+            Err(SetDecodeError::InvalidParameter)
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::MandatoryPolicy, &3u32.to_le_bytes()),
+            Ok(TokenSet::MandatoryPolicy(3))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::UiAccess, &42u32.to_le_bytes()),
+            Ok(TokenSet::UiAccess(1))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::Origin, &0x1234u64.to_le_bytes()),
+            Ok(TokenSet::Origin(0x1234))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::AuditPolicy, &[]),
+            Ok(TokenSet::AuditPolicy(None))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(TokenSetClass::AuditPolicy, &[1, 2, 3]),
+            Ok(TokenSet::AuditPolicy(Some(alloc::vec![1, 2, 3])))
+        );
+        assert_eq!(
+            TokenSet::decode_inline(
+                TokenSetClass::AuditPolicy,
+                &alloc::vec![0u8; MAX_AUDIT_POLICY_BYTES + 1]
+            ),
+            Err(SetDecodeError::InvalidParameter)
+        );
+
+        // Integrity label validation: S-1-16-0x2000 succeeds; non-authority-16 or extra RIDs fail.
+        let medium = crate::Sid::new(16, &[0x2000]).unwrap();
+        assert_eq!(TokenSet::validate_integrity_sid(&medium), Ok(0x2000));
+        let wrong_auth = crate::Sid::new(5, &[18]).unwrap();
+        assert_eq!(
+            TokenSet::validate_integrity_sid(&wrong_auth),
+            Err(SetDecodeError::InvalidSid)
+        );
+        let two_rids = crate::Sid::new(16, &[0x2000, 1]).unwrap();
+        assert_eq!(
+            TokenSet::validate_integrity_sid(&two_rids),
+            Err(SetDecodeError::InvalidSid)
         );
     }
 }

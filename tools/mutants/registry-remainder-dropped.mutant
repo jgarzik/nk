@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: cm.namespace
 file: kernel/cm/mod.rs
-replace:         let key = match hive.open(start_key, remaining) {
-with:         let key = match hive.open(start_key, &[]) {
+replace:         let key = hive.open(start_key, remaining).map_err(status)?;
+with:         let key = hive.open(start_key, &[]).map_err(status)?;

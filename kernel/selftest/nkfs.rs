@@ -278,11 +278,11 @@ impl Drop for ExtraFile {
                 );
                 let data = (*self.fcb).data;
                 if !data.is_null() {
-                    let _ = pool::free(data);
+                    pool::free(data).ok();
                 }
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(self.fcb.cast()) };
+            unsafe { pool::free(self.fcb.cast()) }.ok();
         }
     }
 }
@@ -536,7 +536,7 @@ impl Volume {
                 .filter(|b| !b.is_null())
             {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(block) };
+                unsafe { pool::free(block) }.ok();
             }
             return Err("no memory for nkfs");
         }
@@ -592,7 +592,7 @@ impl Volume {
                 &raw mut device_object,
             ) != 0
             {
-                let _ = pool::free(driver.cast());
+                pool::free(driver.cast()).ok();
                 return Err("could not create the nkfs device");
             }
             (*device_object)
@@ -667,11 +667,11 @@ impl Volume {
         if data.is_null() || extra.is_null() {
             if !data.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(data) };
+                unsafe { pool::free(data) }.ok();
             }
             if !extra.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(extra.cast()) };
+                unsafe { pool::free(extra.cast()) }.ok();
             }
             return Err("no memory for nkfs extra file");
         }
@@ -702,9 +702,9 @@ impl Volume {
                     );
                 }
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(data) };
+                unsafe { pool::free(data) }.ok();
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(extra.cast()) };
+                unsafe { pool::free(extra.cast()) }.ok();
             }
             return Err("extra nkfs file did not open");
         };
@@ -728,9 +728,9 @@ impl Volume {
                 crate::ex::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.paging_io_resource);
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(data) };
+            unsafe { pool::free(data) }.ok();
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(extra.cast()) };
+            unsafe { pool::free(extra.cast()) }.ok();
             return Err("extra nkfs handle names no object");
         }
         Ok(ExtraFile {
@@ -796,7 +796,7 @@ impl Drop for Volume {
             DATA.swap(core::ptr::null_mut(), Ordering::AcqRel),
         ] {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(block) };
+            unsafe { pool::free(block) }.ok();
         }
     }
 }
@@ -1023,7 +1023,7 @@ impl LargeVolume {
                 drop(alloc::boxed::Box::from_raw(state_ptr));
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            let _ = unsafe { pool::free(driver.cast()) };
+            unsafe { pool::free(driver.cast()) }.ok();
             return Err("IoCreateDevice(\\Device\\NkFsLarge) failed");
         }
         // SAFETY: device created above.
@@ -1077,6 +1077,6 @@ impl Drop for LargeVolume {
             drop(alloc::boxed::Box::from_raw(self.state));
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(self.driver.cast()) };
+        unsafe { pool::free(self.driver.cast()) }.ok();
     }
 }

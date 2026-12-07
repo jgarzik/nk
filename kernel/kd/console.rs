@@ -175,7 +175,7 @@ impl ConsoleHub {
 
     /// Format `args` to every attached sink under the normal exclusive lock.
     pub fn write_fmt(&mut self, args: fmt::Arguments<'_>) {
-        let _ = fmt::Write::write_fmt(self, args);
+        fmt::Write::write_fmt(self, args).ok();
     }
 
     /// Format `args` to the UART sink only (used for high-volume machine-parsed
@@ -184,14 +184,14 @@ impl ConsoleHub {
     pub fn write_fmt_uart_only(&mut self, args: fmt::Arguments<'_>) {
         if let Slot::Uart(ref mut u) = self.slots[0] {
             let mut w = UartOnlyWriter(u);
-            let _ = fmt::Write::write_fmt(&mut w, args);
+            fmt::Write::write_fmt(&mut w, args).ok();
         }
     }
 
     /// Format `args` to every attached sink during fatal bugcheck (`&self`).
     pub fn write_fmt_forced(&self, args: fmt::Arguments<'_>) {
         let mut w = ForcedWriter(self);
-        let _ = fmt::Write::write_fmt(&mut w, args);
+        fmt::Write::write_fmt(&mut w, args).ok();
     }
 
     fn record_early(&mut self, s: &str) {

@@ -281,6 +281,13 @@ pub unsafe fn compare_and_set(
 
 /// Owned RAII reference to a stored self-relative security descriptor from
 /// [`reference`]; calls [`release`] automatically on drop.
+///
+/// # Invariants
+/// - `self.0` points to a live stored self-relative security descriptor
+///   preceded by its `nk_ob::descriptors::Entry`, with one owned `+1`
+///   reference count released by `Drop`.
+/// - Stored descriptors are immutable while referenced.
+#[must_use = "dropping SdRef immediately releases the security descriptor reference"]
 pub struct SdRef(*mut u8);
 
 impl SdRef {
@@ -296,16 +303,12 @@ impl SdRef {
         if p.is_null() { None } else { Some(Self(p)) }
     }
 
-    /// Raw pointer to the stored self-relative security descriptor bytes.
-    #[inline(always)]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.0
-    }
-
-    /// Mutable raw pointer for C DDI routines taking `*mut c_void`.
-    #[inline(always)]
-    pub fn as_mut_ptr(&self) -> *mut u8 {
-        self.0
+    /// Borrow the immutable self-relative security descriptor bytes.
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `self` owns a positive reference to this immutable stored
+        // descriptor for the lifetime of `&self`.
+        unsafe { Entry::descriptor_bytes(self.0) }
     }
 }
 
@@ -447,13 +450,14 @@ pub unsafe fn query_via_procedure(
     }
 }
 
-/// Invoke `f` with a pointer to `body`'s self-relative security descriptor
-/// (or null if none), dispatching through `ObjectType::security_procedure`
-/// when registered and using the default `ob::security` store otherwise.
+/// Invoke `f` with the immutable bytes of `body`'s self-relative security
+/// descriptor (or `None` if none), dispatching through
+/// `ObjectType::security_procedure` when registered and using the default
+/// `ob::security` store otherwise.
 ///
 /// # Safety
 /// `body` must be a live referenced kernel object.
-pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(*const u8) -> R) -> R {
+pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let proc = ty.security_procedure();
@@ -461,14 +465,14 @@ pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(*const u8) -> R) -
         // SAFETY: `body` is a live referenced object of type `ty`.
         let copy = unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) };
         let sd = match copy {
-            Ok(Some(ref bytes)) => bytes.as_ptr(),
-            _ => core::ptr::null(),
+            Ok(Some(ref bytes)) => Some(bytes.as_slice()),
+            _ => None,
         };
         return f(sd);
     }
     // SAFETY: per the contract.
     let sd = unsafe { SdRef::get(body) };
-    f(sd.as_ref().map_or(core::ptr::null(), SdRef::as_ptr))
+    f(sd.as_ref().map(SdRef::bytes))
 }
 
 /// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):
@@ -572,13 +576,8 @@ mod embedded_tests {
 
     /// A self-relative descriptor that names `owner` and nothing else.
     fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let parts = nk_se::Parts {
-            control: 0,
-            owner: Some(owner),
-            group: None,
-            sacl: None,
-            dacl: None,
-        };
+        let parts = nk_se::Parts::try_from_slices(0, Some(owner), None, None, None)
+            .map_err(|_| "invalid owner SID")?;
         let mut bytes = alloc::vec![0u8; parts.relative_length()];
         parts
             .write_relative(&mut bytes)
@@ -615,6 +614,10 @@ mod embedded_tests {
         // SAFETY: stored descriptors this test holds references to, read
         // while it does.
         unsafe {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+            )]
             let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
             if one == first.as_ptr().cast_mut()
                 || bytes(one, first.len()) != &first[..]
@@ -690,6 +693,10 @@ mod embedded_tests {
                 // SAFETY: a stored descriptor this thread holds two
                 // references to, read while it does.
                 unsafe {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+                    )]
                     if core::slice::from_raw_parts(stored, bytes.len()) != &bytes[..] {
                         LOG_WRONG.fetch_add(1, Ordering::Relaxed);
                     }
@@ -742,6 +749,10 @@ mod embedded_tests {
                         .read()
                         .cast::<u8>()
                 };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "selftest verifies immutable NK-owned stored security descriptor bytes"
+                )]
                 let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
                 if !field().is_null() || !reference(body).is_null() {
                     return Err("a new object already has a security descriptor");

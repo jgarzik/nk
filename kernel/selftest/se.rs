@@ -352,9 +352,9 @@ fn capture() -> Result<(), &'static str> {
         let copy = core::slice::from_raw_parts(captured.cast::<u8>(), 100);
         let parts =
             nk_se::parse_relative(copy).ok_or("the captured copy is not a sound descriptor")?;
-        if parts.dacl != Some(&acl[..])
-            || parts.owner.map(<[u8]>::len) != Some(16)
-            || parts.group.is_some()
+        if parts.dacl() != Some(&acl[..])
+            || parts.owner().map(<[u8]>::len) != Some(16)
+            || parts.group().is_some()
         {
             return Err("the captured copy does not hold the original's parts");
         }
@@ -489,9 +489,9 @@ fn device() -> Result<(), &'static str> {
             );
             let initial_parts = nk_se::parse_relative(initial_copy)
                 .ok_or("a new device's default descriptor is damaged")?;
-            if initial_parts.owner.map(<[u8]>::len) != Some(12)
-                || initial_parts.group.map(<[u8]>::len) != Some(12)
-                || initial_parts.dacl.is_none()
+            if initial_parts.owner().map(<[u8]>::len) != Some(12)
+                || initial_parts.group().map(<[u8]>::len) != Some(12)
+                || initial_parts.dacl().is_none()
             {
                 return Err("a new device's default descriptor is missing owner, group, or DACL");
             }
@@ -524,9 +524,9 @@ fn device() -> Result<(), &'static str> {
                 },
             )
             .ok_or("device ACL mapping failed")?;
-            if parts.dacl != Some(expected_dacl.as_slice())
-                || parts.owner.map(<[u8]>::len) != Some(16)
-                || parts.group.map(<[u8]>::len) != Some(12)
+            if parts.dacl() != Some(expected_dacl.as_slice())
+                || parts.owner().map(<[u8]>::len) != Some(16)
+                || parts.group().map(<[u8]>::len) != Some(12)
                 || copy.len() != 112
             {
                 return Err("the device's descriptor lost a part");
@@ -614,7 +614,7 @@ fn device() -> Result<(), &'static str> {
         })()
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let _ = unsafe { pool::free(driver.cast()) };
+    unsafe { pool::free(driver.cast()) }.ok();
     result
 }
 

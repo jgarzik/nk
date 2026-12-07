@@ -348,7 +348,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
     unsafe {
         attach_image(object, image);
-        let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
+        let entry: DriverFn<DRIVER_INITIALIZE> = seh::driver_fn_from_addr(entry_addr as usize);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
         (*object).Type = IO_TYPE_DRIVER;
@@ -356,7 +356,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         (*object).DriverExtension = extension;
         (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image_base as usize);
         (*object).DriverSize = image_size as u32;
-        (*object).DriverInit = DriverFn::some(entry);
+        (*object).DriverInit = entry;
         (*object).MajorFunction =
             [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
@@ -471,7 +471,7 @@ pub(super) fn load(
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         // SAFETY: `image` was just loaded and its entry point has not run.
         unsafe { ldr::unload(image) };
         return Err(DriverError::NoMemory);
@@ -484,7 +484,7 @@ pub(super) fn load(
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         // SAFETY: `image` was just loaded and its entry point has not run.
         unsafe { ldr::unload(image) };
@@ -520,8 +520,8 @@ pub(super) fn load(
         (*object).DriverSize = image_size as u32;
         (*object).DriverExtension = extension;
         (*object).DriverName = driver_us;
-        let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
-        (*object).DriverInit = DriverFn::some(entry);
+        let entry: DriverFn<DRIVER_INITIALIZE> = seh::driver_fn_from_addr(entry_addr);
+        (*object).DriverInit = entry;
         // Every request type starts out rejected, as on Windows.
         (*object).MajorFunction =
             [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
@@ -634,7 +634,7 @@ pub fn builtin_in(
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return Err(DriverError::NoMemory);
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -645,7 +645,7 @@ pub fn builtin_in(
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return Err(DriverError::Name(named));
     }
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -737,7 +737,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return named;
     }
@@ -1045,7 +1045,7 @@ pub(crate) fn with_initializing_driver<R>(
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return Err(DriverError::NoMemory);
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -1055,7 +1055,7 @@ pub(crate) fn with_initializing_driver<R>(
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let _ = unsafe { pool::free(driver_us.Buffer.cast()) };
+        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return Err(DriverError::Name(named));
     }
@@ -1273,7 +1273,7 @@ pub unsafe extern "C" fn IoAllocateDriverObjectExtension(
             !other.is_null()
         };
         if taken {
-            let _ = pool::free(new.cast());
+            pool::free(new.cast()).ok();
             return STATUS_OBJECT_NAME_COLLISION;
         }
         extension.write(new.add(1).cast());
@@ -1337,16 +1337,16 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             while !next.is_null() {
                 let this = next;
                 next = (*this).NextExtension;
-                let _ = pool::free(this.cast());
+                pool::free(this.cast()).ok();
             }
             let callbacks = (*extension).FsFilterCallbacks;
             (*extension).FsFilterCallbacks = core::ptr::null_mut();
             if !callbacks.is_null() {
-                let _ = pool::free(callbacks.cast());
+                pool::free(callbacks.cast()).ok();
             }
         }
         if !name_buf.is_null() {
-            let _ = pool::free(name_buf.cast());
+            pool::free(name_buf.cast()).ok();
         }
         let ext_ptr = ob::object::own_record(body.cast()).cast::<NkDriverExt>();
         if (&raw const (*ext_ptr).magic).read() == DRIVER_EXT_MAGIC {

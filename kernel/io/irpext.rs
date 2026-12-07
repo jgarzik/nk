@@ -138,7 +138,7 @@ fn release(irp: &DrvIrp<'_>, kind: Option<u32>, free_block: bool) {
     };
     if left == 0 && free_block && irp.allocation_flags() & IRP_ALLOCATION_EXTENSION != 0 {
         // SAFETY: `block` was allocated by `allocate` and is being detached now.
-        let _ = unsafe { pool::free(block.cast()) };
+        unsafe { pool::free(block.cast()) }.ok();
         irp.clear_allocation_flags(IRP_ALLOCATION_EXTENSION);
         irp.clear_irp_extension();
     }

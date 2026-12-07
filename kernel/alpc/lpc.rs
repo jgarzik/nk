@@ -65,11 +65,12 @@ fn connect_port_inner(
     security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     client_view: UserInOut<'_, PORT_VIEW>,
     required_server_sid: Option<Vec<u8>>,
-    _server_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    server_view: UserOut<'_, REMOTE_PORT_VIEW>,
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
 ) -> NtResult {
+    server_view.ignore("LPC server-to-client remote view output is not yet populated");
     let qos_imp = match security_qos.read_opt()? {
         Some(q) if q.Length >= 8 => q.ImpersonationLevel,
         _ => nk_alpc::SECURITY_IMPERSONATION,
@@ -148,15 +149,16 @@ fn connect_port_inner(
                     .map_or(0u64, |s| s.remote_view_base);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
                 pv.ViewRemoteBase = UserVa::from_usize(remote_usize);
-                let _ = client_view_out.write(*pv);
+                client_view_out.write(*pv).ok();
             }
             if let Some(ref mut out) = conn_info_out {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {
-                    let _ = out.copy_from_slice(&payload[..copy]);
+                    out.copy_from_slice(&payload[..copy]).ok();
                 }
-                let _ = connection_information_length
-                    .write(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+                connection_information_length
+                    .write(u32::try_from(payload.len()).unwrap_or(u32::MAX))
+                    .ok();
             }
             if !max_message_length.is_null() {
                 let max_l = STATE
@@ -165,7 +167,7 @@ fn connect_port_inner(
                     .basic_info(connected.client_id)
                     .map(|i| u32::try_from(i.3).unwrap_or(u32::MAX))
                     .unwrap_or(4096);
-                let _ = max_message_length.write(max_l);
+                max_message_length.write(max_l).ok();
             }
             let pending = reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, 0)?;
             pending.publish_to(port_handle)?;
@@ -316,9 +318,11 @@ pub(crate) fn accept_connect_port(
     port_context: UserVa,
     connection_request: UserIn<'_, PORT_MESSAGE>,
     accept_connection: u8,
-    _server_view: UserInOut<'_, PORT_VIEW>,
-    _client_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    server_view: UserInOut<'_, PORT_VIEW>,
+    client_view: UserOut<'_, REMOTE_PORT_VIEW>,
 ) -> NtResult {
+    server_view.ignore("LPC server view mapping on accept is not yet implemented");
+    client_view.ignore("LPC client remote view output on accept is not yet implemented");
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -378,7 +382,7 @@ pub(crate) fn secure_connect_port(
     let req_sid = if required_server_sid.is_null() {
         None
     } else {
-        Some(required_server_sid.capture_sid()?)
+        Some(required_server_sid.capture_sid()?.into_bytes())
     };
     connect_port_inner(
         rq,

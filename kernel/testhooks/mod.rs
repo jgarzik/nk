@@ -41,7 +41,7 @@ static FBCON_MAPPED_VRAM: nk_ke::BootOnce<(usize, usize)> = nk_ke::BootOnce::new
 
 /// Record that the GOP framebuffer console sink attached to `kd::CONSOLE`.
 pub fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
-    let _ = FBCON_MAPPED_VRAM.try_init((base_addr, total_pixels));
+    FBCON_MAPPED_VRAM.try_init((base_addr, total_pixels)).ok();
 }
 
 /// Whether the GOP framebuffer console sink is currently attached.

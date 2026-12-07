@@ -127,7 +127,7 @@ pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *m
             inner.handles.drain_all()
         };
         core::ptr::drop_in_place(table);
-        let _ = pool::free(table.cast());
+        pool::free(table.cast()).ok();
         entries
     };
     // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
@@ -255,11 +255,8 @@ pub fn inherit_handles(
             }
         }
     }
-    let child_ptr = core::ptr::from_ref(child).cast_mut();
     for (index, held, granted, attrs) in inherited {
-        let target = held.body();
-        // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
-        let _ = unsafe { open_in_at(child_ptr, index, target, granted, attrs) }?;
+        let _ = held.open_in_at(child, index, granted, attrs)?;
     }
     Ok(())
 }
@@ -306,17 +303,7 @@ pub fn duplicate_into_child_same_slot(
     if dst.0.read().handles.get(index).is_some() {
         return Ok(());
     }
-    let target = held.body();
-    // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
-    let _ = unsafe {
-        open_in_at(
-            core::ptr::from_ref(child).cast_mut(),
-            index,
-            target,
-            granted,
-            attrs,
-        )
-    }?;
+    let _ = held.open_in_at(child, index, granted, attrs)?;
     Ok(())
 }
 
@@ -952,7 +939,7 @@ pub unsafe fn open_in_reason(
 /// # Safety
 /// `process` is a live non-System `EPROCESS`; `body` is a live object the
 /// caller holds a reference to.
-unsafe fn open_in_at(
+pub(in crate::ob) unsafe fn open_in_at(
     process: *mut crate::ps::process::Process,
     index: usize,
     body: *mut u8,
@@ -1399,7 +1386,7 @@ pub unsafe fn close_in(
     let expected_body = if let Some((held, ty, okay_to_close)) = veto_check {
         let prev = rq.mode().as_i8();
         let (allowed, body_ptr) = crate::ke::seh::drop_on_unwind(held, |held| {
-            let body_ptr = held.body();
+            let body_ptr = held.cast::<u8>();
             // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`
             // and drops its OB reference on both normal return and SEH unwind.
             let allowed = unsafe {
@@ -1458,7 +1445,7 @@ pub unsafe fn close_in(
             // and drops its OB reference on both normal return and SEH unwind.
             let _ = unsafe {
                 closed.call(
-                    (owner.cast(), held_body.body().cast(), handles, handles),
+                    (owner.cast(), held_body.cast(), handles, handles),
                     ty.procedure_guard(closed, &Guard::Nothing),
                 )
             };
@@ -1966,7 +1953,7 @@ mod embedded_tests {
             object::dereference(long.cast());
             let by_handle = reference(handle, Some(&object::THREAD_TYPE))
                 .map_err(|_| "a handle to a thread did not give it back")?;
-            if by_handle.body() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
+            if by_handle.cast::<u8>() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
                 return Err("a thread could not be waited for through its handle");
             }
             if time::interrupt_time() - started < 3_000_000 {
@@ -2288,7 +2275,7 @@ mod embedded_tests {
             return "user mode was not told that a protected handle cannot be closed";
         }
         match reference(handle, None) {
-            Ok(found) if found.body() == body => {}
+            Ok(found) if found.cast::<u8>() == body => {}
             _ => return "a protected handle user mode tried to close no longer names its object",
         }
         armed();

@@ -138,6 +138,193 @@ const fn clamp(value: i32) -> u8 {
     }
 }
 
+/// Typed `PROCESSINFOCLASS` values handled by `NtQueryInformationProcess`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessQuery {
+    Basic,
+    QuotaLimits,
+    VmCounters,
+    Times,
+    DebugPort,
+    DefaultHardErrorMode,
+    PriorityClass,
+    HandleCount,
+    DeviceMap,
+    SessionInformation,
+    Wow64Information,
+    ImageFileName,
+    LdtInformation,
+    BreakOnTermination,
+    DebugObjectHandle,
+    DebugFlags,
+    ExecuteFlags,
+    Cookie,
+    ImageInformation,
+    ImageFileNameWin32,
+    ConsoleHostProcess,
+    MitigationPolicy,
+    ProtectionInformation,
+    RaiseOnInvalidHandleClose,
+    SubsystemInformation,
+    SequenceNumber,
+}
+
+impl ProcessQuery {
+    /// Classify a raw `PROCESSINFOCLASS` for `NtQueryInformationProcess`.
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            0 => Some(Self::Basic),
+            1 => Some(Self::QuotaLimits),
+            3 => Some(Self::VmCounters),
+            4 => Some(Self::Times),
+            7 => Some(Self::DebugPort),
+            12 => Some(Self::DefaultHardErrorMode),
+            18 => Some(Self::PriorityClass),
+            20 => Some(Self::HandleCount),
+            23 => Some(Self::DeviceMap),
+            24 => Some(Self::SessionInformation),
+            26 => Some(Self::Wow64Information),
+            27 => Some(Self::ImageFileName),
+            28 => Some(Self::LdtInformation),
+            29 => Some(Self::BreakOnTermination),
+            30 => Some(Self::DebugObjectHandle),
+            31 => Some(Self::DebugFlags),
+            34 => Some(Self::ExecuteFlags),
+            36 => Some(Self::Cookie),
+            37 => Some(Self::ImageInformation),
+            43 => Some(Self::ImageFileNameWin32),
+            49 => Some(Self::ConsoleHostProcess),
+            52 => Some(Self::MitigationPolicy),
+            61 => Some(Self::ProtectionInformation),
+            71 => Some(Self::RaiseOnInvalidHandleClose),
+            75 => Some(Self::SubsystemInformation),
+            92 => Some(Self::SequenceNumber),
+            _ => None,
+        }
+    }
+}
+
+/// Typed `PROCESSINFOCLASS` values handled by `NtSetInformationProcess`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSet {
+    BasePriority,
+    ExceptionPort,
+    DefaultHardErrorMode,
+    PriorityClass,
+    SessionInformation,
+    PriorityBoost,
+    BreakOnTermination,
+    ExecuteFlags,
+    TlsInformation,
+    ConsoleHostProcess,
+    MitigationPolicy,
+    FaultInformation,
+    TelemetryCoverage,
+    RaiseOnInvalidHandleClose,
+}
+
+impl ProcessSet {
+    /// Classify a raw `PROCESSINFOCLASS` for `NtSetInformationProcess`.
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            5 => Some(Self::BasePriority),
+            8 => Some(Self::ExceptionPort),
+            12 => Some(Self::DefaultHardErrorMode),
+            18 => Some(Self::PriorityClass),
+            24 => Some(Self::SessionInformation),
+            25 => Some(Self::PriorityBoost),
+            29 => Some(Self::BreakOnTermination),
+            34 => Some(Self::ExecuteFlags),
+            35 => Some(Self::TlsInformation),
+            49 => Some(Self::ConsoleHostProcess),
+            52 => Some(Self::MitigationPolicy),
+            54 => Some(Self::FaultInformation),
+            68 => Some(Self::TelemetryCoverage),
+            71 => Some(Self::RaiseOnInvalidHandleClose),
+            _ => None,
+        }
+    }
+}
+
+/// Typed `THREADINFOCLASS` values handled by `NtQueryInformationThread`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadQuery {
+    Basic,
+    Times,
+    QuerySetWin32StartAddress,
+    AmILastThread,
+    IsIoPending,
+    HideFromDebugger,
+    IdealProcessor,
+    IsTerminated,
+    NameInformation,
+}
+
+impl ThreadQuery {
+    /// Classify a raw `THREADINFOCLASS` for `NtQueryInformationThread`.
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            0 => Some(Self::Basic),
+            1 => Some(Self::Times),
+            9 => Some(Self::QuerySetWin32StartAddress),
+            12 => Some(Self::AmILastThread),
+            16 => Some(Self::IsIoPending),
+            17 => Some(Self::HideFromDebugger),
+            18 => Some(Self::IdealProcessor),
+            20 => Some(Self::IsTerminated),
+            38 => Some(Self::NameInformation),
+            _ => None,
+        }
+    }
+}
+
+/// Typed `THREADINFOCLASS` values handled by `NtSetInformationThread`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadSet {
+    Priority,
+    BasePriority,
+    ImpersonationToken,
+    ZeroTlsCell,
+    HideFromDebugger,
+    IdealProcessor,
+    IdealProcessorEx,
+    NameInformation,
+}
+
+impl ThreadSet {
+    /// Classify a raw `THREADINFOCLASS` for `NtSetInformationThread`.
+    pub const fn from_raw(class: u32) -> Option<Self> {
+        match class {
+            THREAD_PRIORITY => Some(Self::Priority),
+            THREAD_BASE_PRIORITY => Some(Self::BasePriority),
+            THREAD_IMPERSONATION_TOKEN => Some(Self::ImpersonationToken),
+            10 => Some(Self::ZeroTlsCell),
+            17 => Some(Self::HideFromDebugger),
+            18 => Some(Self::IdealProcessor),
+            33 => Some(Self::IdealProcessorEx),
+            38 => Some(Self::NameInformation),
+            _ => None,
+        }
+    }
+}
+
+/// Validate a 2-byte `PROCESS_PRIORITY_CLASS` (`[Foreground, PriorityClass]`).
+///
+/// Returns `Some((packed_u16, requires_inc_base_priority_priv))`, where class 4
+/// (`REALTIME`) requires `SeIncreaseBasePriorityPrivilege` for user mode.
+pub const fn validate_priority_class(bytes: [u8; 2]) -> Option<(u16, bool)> {
+    if bytes[1] == 0 || bytes[1] > 6 {
+        return None;
+    }
+    Some((u16::from_le_bytes(bytes), bytes[1] == 4))
+}
+
+/// Check whether a mitigation policy transition from `old` to `new` is allowed
+/// (`UserMode` cannot clear bits already latched on).
+pub const fn mitigation_update_allowed(old: u64, new: u64, is_user: bool) -> bool {
+    !is_user || (old & !new) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +400,41 @@ mod tests {
         assert_eq!((high.base, high.priority), (15, 15));
         let low = set_base_priority(1, 1, 1, 0, -2);
         assert_eq!((low.base, low.priority), (1, 1));
+    }
+
+    #[test]
+    fn typed_info_class_enums_and_policy_helpers() {
+        assert_eq!(ProcessQuery::from_raw(0), Some(ProcessQuery::Basic));
+        assert_eq!(ProcessQuery::from_raw(23), Some(ProcessQuery::DeviceMap));
+        assert_eq!(
+            ProcessQuery::from_raw(92),
+            Some(ProcessQuery::SequenceNumber)
+        );
+        assert_eq!(ProcessQuery::from_raw(999), None);
+
+        assert_eq!(ProcessSet::from_raw(5), Some(ProcessSet::BasePriority));
+        assert_eq!(ProcessSet::from_raw(35), Some(ProcessSet::TlsInformation));
+        assert_eq!(
+            ProcessSet::from_raw(71),
+            Some(ProcessSet::RaiseOnInvalidHandleClose)
+        );
+        assert_eq!(ProcessSet::from_raw(999), None);
+
+        assert_eq!(ThreadQuery::from_raw(12), Some(ThreadQuery::AmILastThread));
+        assert_eq!(ThreadQuery::from_raw(20), Some(ThreadQuery::IsTerminated));
+        assert_eq!(ThreadQuery::from_raw(999), None);
+
+        assert_eq!(ThreadSet::from_raw(10), Some(ThreadSet::ZeroTlsCell));
+        assert_eq!(ThreadSet::from_raw(38), Some(ThreadSet::NameInformation));
+        assert_eq!(ThreadSet::from_raw(999), None);
+
+        assert_eq!(validate_priority_class([0, 0]), None);
+        assert_eq!(validate_priority_class([0, 7]), None);
+        assert_eq!(validate_priority_class([1, 2]), Some((0x0201, false)));
+        assert_eq!(validate_priority_class([0, 4]), Some((0x0400, true)));
+
+        assert!(mitigation_update_allowed(0b01, 0b11, true));
+        assert!(!mitigation_update_allowed(0b11, 0b01, true));
+        assert!(mitigation_update_allowed(0b11, 0b01, false));
     }
 }
