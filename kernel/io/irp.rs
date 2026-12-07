@@ -632,6 +632,7 @@ impl<'a> DrvIrp<'a> {
 /// # Invariants
 /// `raw` points to a live `IRP` whose stack locations have finished unwinding
 /// and that is uniquely owned by the final completion path.
+#[must_use = "CompletingIrp must be explicitly freed or left for the requestor"]
 pub struct CompletingIrp {
     raw: NonNull<IRP>,
 }
@@ -990,6 +991,7 @@ impl Drop for FreshIrp {
 /// `irp` points to a live NK-allocated `IRP` kept for the requestor
 /// (`REQUESTOR_KEEPS` or `STATUS_MORE_PROCESSING_REQUIRED`), whose completion
 /// signals `state.done`.
+#[must_use = "SyncWait must be waited to completion (or leaked for bugcheck) before dropping"]
 pub struct SyncWait {
     irp: NonNull<IRP>,
     state: pool::PoolBox<crate::ob::object::Opaque<SyncState>>,

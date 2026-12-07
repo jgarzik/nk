@@ -588,7 +588,7 @@ unsafe fn ask(
     vpb: *mut VPB,
     allow_raw: bool,
 ) -> (NTSTATUS, usize) {
-    // SAFETY: per the contract; `cdo` and `target` are live devices.
+    // SAFETY: `cdo` is counted and `target` is live for the mount walk.
     let (cdo_dev, target_dev) = unsafe {
         (
             device::DevPtr::from_raw(cdo),
@@ -637,7 +637,7 @@ unsafe fn ask(
 /// # Safety
 /// `cdo` is counted and live. Called at `PASSIVE_LEVEL`.
 unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
-    // SAFETY: per the contract; `cdo` is live.
+    // SAFETY: `cdo` is counted and live.
     let cdo_dev = unsafe { device::DevPtr::from_raw(cdo) };
     let top_ref = device::attached_device_ref(&cdo_dev);
     let top_ptr = top_ref.as_ptr();

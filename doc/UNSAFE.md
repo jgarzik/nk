@@ -66,9 +66,11 @@ points to the design document that holds the mechanism.
    (atomic vs lock-guarded, never mixed).
    - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
-     PDB), role-typed I/O views (`DrvIrp`, `CompletingIrp`, `StackLoc`,
-     `DevPtr`, `DevExtPtr`) enforced by `io_raw_deref_allowlist` (empty at zero
-     entries) in `tools/unsafe_audit_gate.py`, and `doc/LOCKING.md`.
+     PDB), role-typed I/O views and typestate (`FreshIrp`, `SyncWait`, `DrvIrp`,
+     `CompletingIrp`, `StackLoc`, `DevPtr`, `DevExtPtr`) enforced by
+     `io_raw_deref_allowlist` (empty at zero entries) in
+     `tools/unsafe_audit_gate.py`, RAII MDL owners (`PagingMdl<N>`,
+     `IoLockedMdl`), and `doc/LOCKING.md`.
 
 6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
    driver function pointers and raw `transmute`s into `extern "C" fn` are
