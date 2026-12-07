@@ -15,7 +15,7 @@ points to the design document that holds the mechanism.
      `.exp` export validation in `lib/export` (`kernel/build.rs`, rejecting
      unannotated `safe` exports with raw pointer parameters unless marked
      `unsafe` or explicit `safe_key`), and the widened S1-shape detector
-     (`s1_allowlist`) in `tools/unsafe_audit_gate.py`.
+     (`s1_allowlist`, empty at zero entries) in `tools/unsafe_audit_gate.py`.
 
 2. **Types carry invariants.** Every type with an `unsafe` constructor or
    ownership invariant documents an `# Invariants` section next to the type,
@@ -90,16 +90,21 @@ points to the design document that holds the mechanism.
      `drop_on_unwind`, `raise`, `fault`) and `kernel/ke/thread.rs` (`exit`),
      plus `doc/design/exceptions.md`.
 
-8. **Paired operations are scoped.** Prefer locks that own their data,
-   `#[must_use]` `Drop` guards (`!Send` when CPU- or thread-affine), closure
-   scopes, zero-sized witnesses, explicit-commit owners, or typestates over
-   manual acquire/release pairs.
+8. **Paired operations are scoped.** Prefer locks that own their data (such as
+   `hal::interrupt::STATE` owning `arch::LineController` and `hal::pci::CONFIG`
+   owning `arch::PciPorts`/ECAM `Mmio`), `#[must_use]` `Drop` guards (`!Send`
+   when CPU- or thread-affine), closure scopes (`arch::firmware_call`),
+   non-`Copy` witnesses (`arch::IrqMask`), explicit-commit owners
+   (`mm::io::IoMapping`, `mm::pool::{PoolBox, PoolArc, PoolVec}`), or typestates
+   (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
    - *Enforcer:* compiler/clippy `must_use` diagnostics and lock/IRQL rank
      checks; `doc/LOCKING.md`.
 
 9. **User-reachable code does not panic and does not allocate infallibly.** A
    kernel panic is a bugcheck; Ring 3 must not hold a DoS lever via unchecked
-   arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation.
+   arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation
+   (use `mm::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
+   constructors on user-reachable paths).
    - *Enforcer:* deterministic host corruption sweeps in `make test`, hostile
      Ring 3 syscall storm in `make gate-full`, and boundary mutants in
      `tools/mutants/`; `doc/TESTING.md`.
@@ -119,7 +124,8 @@ points to the design document that holds the mechanism.
       with `check-private-items`) and `tools/unsafe_audit_gate.py`.
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
-    MMIO access lives in `kernel/arch/` and `kernel/hal/` using volatile raw
+    MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`
+    through bounded `Mmio` / `IoMapping` capabilities using volatile raw
     operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
     `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]`; where
     a `lib/` crate requires `unsafe` (such as intrusive queues or the arena

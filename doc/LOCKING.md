@@ -65,7 +65,7 @@ flowchart TB
 5. **IPI, Bugcheck & `HIGH_LEVEL` (`Band 3` / `Band 4`):**
    - `IPI` (200) can be taken while holding any `Band 1` or `Band 2` lock (e.g., TLB shootdown under `AddressSpace` / `Map`); it is held at `DISPATCH_LEVEL` (below IPI IRQL 14) so a CPU waiting for `IPI` still services an in-progress IPI without deadlock.
    - `Band 4` locks (`HIGH_LEVEL`, including `WheaSources(239)`) allocate nothing, dereference no OB objects, and call nothing except the console (innermost).
-   - On fatal faults and bugchecks, `kd::stop()` halts peer CPUs (waiting briefly on per-CPU `STOPPED_MASK` for peers to acknowledge the NMI/STOP SGI) *before* forcing `MODULES` (`ldr::FatalLocation`) or console locks so a peer mid-mutation cannot be torn down while holding a Band 4 lock.
+   - On fatal faults and bugchecks, `kd::stop()` halts peer CPUs (waiting on per-CPU `STOPPED_MASK` for every peer to acknowledge the NMI/STOP SGI) and sets `PEERS_SETTLED_BIT` on `STOPPER` *only* once every peer is confirmed stopped. `CONSOLE.force_lock()`, `ldr::FatalLocation` (`MODULES.force_lock()`), and bugcheck callbacks run only when `kd::peers_settled_here()` is true; if a peer times out (e.g. arm64 with DAIF masked), `kd::stop()` skips all `force_lock()` paths and writes through the state-free `PANIC_UART`.
 
 ---
 
@@ -97,7 +97,7 @@ ISR vector-chain walking (`kernel/ke/kinterrupt.rs`) cannot take the `DISPATCH_L
 Cross-CPU broadcasts, bugcheck freezes, and synchronous DPC/IPI barriers coordinate without holding ranked locks across CPUs:
 - **IPI broadcast (`kernel/ke/ipi.rs`):** Initiator holds `Rank::Ipi`, writes `ROUTINE`/`ARGUMENT` before setting target bits in `PENDING` (`Release`), raises the IPI, and waits on `PENDING` / stack-allocated `waiting` counters (`AcqRel`).
 - **Generic DPC / flush barriers (`kernel/ke/dpc.rs`):** Serialized by `GENERIC_CALL_LOCK` (`PassiveRank::GenericCallDpc`) and `GENERIC_CALL_ACTIVE`, with generation-counted `arrived`/`done`/`exited`/`aborted` barriers and `FlushBarrier::left` countdowns.
-- **CPU stop & panic console handoff (`kernel/kd/mod.rs`, `kernel/kd/fbcon.rs`, `kernel/ke/smp.rs`):** `STOPPER` elects one halting CPU via CAS, peer CPUs set their bit in `STOPPED_MASK` (`Release`) inside the NMI/STOP handler, and `fbcon`'s `panic_state` transitions from normal console locking to a lock-free bugcheck cursor once peer CPUs are halted. `ke::smp::ONLINE` publishes online CPUs monotonically.
+- **CPU stop & panic console handoff (`kernel/kd/mod.rs`, `kernel/kd/fbcon.rs`, `kernel/ke/smp.rs`):** `STOPPER` elects one halting CPU via CAS, peer CPUs set their bit in `STOPPED_MASK` (`Release`) inside the NMI/STOP handler, and `STOPPER` publishes `PEERS_SETTLED_BIT` (`Release`) only when every online peer has acknowledged stop (gating `force_lock()` and `fbcon`'s `panic_state` handoff; on timeout, `PANIC_UART` prints state-free without touching any lock). `ke::smp::ONLINE` publishes online CPUs monotonically.
 
 ### Deferred Object Reclamation
 `kernel/ob/object.rs` defers object deletion and namespace-empty checks from lock-held or elevated-IRQL contexts using two lock-free Treiber stacks (`DEFERRED`, `DEFERRED_NAME_HEAD`) paired with a single-consumer work-item latch (`DEFERRED_QUEUED`). Producers push with `SeqCst` CAS and check/claim `DEFERRED_QUEUED`; the `PASSIVE_LEVEL` worker pops, clears `DEFERRED_QUEUED` (`SeqCst`), and re-checks both stack heads (`SeqCst`) so no pushed item can be stranded.
