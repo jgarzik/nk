@@ -118,11 +118,16 @@ unsafe extern "C" fn key_query_name_procedure(
     if length < needed || object_name_info.is_null() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
+    let buf = object_name_info
+        .cast::<u8>()
+        .wrapping_add(hdr_size)
+        .cast::<u16>();
     // SAFETY: `object_name_info` has at least `needed` writable bytes.
+    unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    // SAFETY: `needed` includes room for the trailing NUL UTF-16 code unit.
+    unsafe { buf.wrapping_add(units.len()).write(0) };
+    // SAFETY: `object_name_info` starts with a writable `UNICODE_STRING`.
     unsafe {
-        let buf = object_name_info.cast::<u8>().add(hdr_size).cast::<u16>();
-        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        buf.add(units.len()).write(0);
         object_name_info
             .cast::<UNICODE_STRING>()
             .write_unaligned(UNICODE_STRING {
@@ -168,18 +173,14 @@ unsafe extern "C" fn key_security_procedure(
             if security_information.is_null() || security_descriptor.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: per the contract, `security_information` and `security_descriptor` are readable.
-            let (info, new) = unsafe {
-                let info = security_information.read_unaligned();
-                let new = match crate::se::prepare_security_update(
-                    security_descriptor,
-                    info,
-                    generic_mapping,
-                ) {
-                    Ok(c) => c,
-                    Err(st) => return st,
-                };
-                (info, new)
+            // SAFETY: per the contract, `security_information` is readable.
+            let info = unsafe { security_information.read_unaligned() };
+            // SAFETY: per the contract, `security_descriptor` and `generic_mapping` are readable.
+            let new = match unsafe {
+                crate::se::prepare_security_update(security_descriptor, info, generic_mapping)
+            } {
+                Ok(c) => c,
+                Err(st) => return st,
             };
             let outcome = {
                 let mut hive = HIVE.lock();
@@ -1059,13 +1060,17 @@ unsafe extern "C" fn parse_key(
     let Ok(parent) = (unsafe { ObRef::new(parse_object.cast()) }).downcast::<KeyBody>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
-    // SAFETY: per the contract, `remaining_name` is null or a valid `UNICODE_STRING`.
-    let remaining_owned = unsafe {
-        if remaining_name.is_null() || (*remaining_name).Length == 0 {
+    let remaining_owned = if remaining_name.is_null() {
+        alloc::vec::Vec::new()
+    } else {
+        // SAFETY: per the contract, `remaining_name` is a readable `UNICODE_STRING`.
+        let us = unsafe { remaining_name.read_unaligned() };
+        if us.Length == 0 {
             alloc::vec::Vec::new()
         } else {
-            let len = usize::from((*remaining_name).Length) / 2;
-            let Some(view) = crate::foreign::ForeignSlice::from_raw((*remaining_name).Buffer, len)
+            let len = usize::from(us.Length) / 2;
+            // SAFETY: per the contract, `us.Buffer` holds `len` readable UTF-16 units.
+            let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(us.Buffer, len) })
             else {
                 return STATUS_INVALID_PARAMETER;
             };
@@ -1087,11 +1092,15 @@ unsafe extern "C" fn parse_key(
     let desired = if access_state.is_null() {
         0
     } else {
+        let rem_ptr = access_state
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(
+                nk_ntabi::se::ACCESS_STATE,
+                RemainingDesiredAccess
+            ))
+            .cast::<u32>();
         // SAFETY: per the contract, `access_state` is a valid `ACCESS_STATE`.
-        unsafe {
-            (&raw const (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).RemainingDesiredAccess)
-                .read()
-        }
+        unsafe { rem_ptr.read() }
     };
     let (created, extra_prev, rem) = match parse_key_typed(
         &parent,
@@ -1104,13 +1113,25 @@ unsafe extern "C" fn parse_key(
         Err(st) => return st,
     };
     if !access_state.is_null() && extra_prev != 0 {
-        let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+        let as_base = access_state.cast::<u8>();
+        let prev_ptr = as_base
+            .wrapping_add(core::mem::offset_of!(
+                nk_ntabi::se::ACCESS_STATE,
+                PreviouslyGrantedAccess
+            ))
+            .cast::<u32>();
+        let rem_ptr = as_base
+            .wrapping_add(core::mem::offset_of!(
+                nk_ntabi::se::ACCESS_STATE,
+                RemainingDesiredAccess
+            ))
+            .cast::<u32>();
         // SAFETY: `access_state` is a valid `ACCESS_STATE`.
-        unsafe {
-            let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
-            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | extra_prev);
-            (&raw mut (*as_ptr).RemainingDesiredAccess).write(rem);
-        }
+        let prev = unsafe { prev_ptr.read() };
+        // SAFETY: `access_state` is a valid writable `ACCESS_STATE`.
+        unsafe { prev_ptr.write(prev | extra_prev) };
+        // SAFETY: `access_state` is a valid writable `ACCESS_STATE`.
+        unsafe { rem_ptr.write(rem) };
     }
     // SAFETY: per the contract, `object` is writable; transfer the creation
     // reference to `*object`.

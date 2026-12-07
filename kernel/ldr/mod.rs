@@ -70,10 +70,9 @@ fn map_view(phys: u64, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Opti
 
 fn unmap_view(view: u64, pages: usize) {
     // SAFETY: the loader's own temporary view, which it is done with.
-    unsafe {
-        map::unmap(view, pages);
-        map::free_va(view, pages);
-    }
+    unsafe { map::unmap(view, pages) };
+    // SAFETY: the VA range was unmapped above and belongs exclusively to this view.
+    unsafe { map::free_va(view, pages) };
 }
 
 /// Ref-pinned read-only view of a loaded image registered in [`MODULES`].

@@ -15,8 +15,8 @@ use super::{
     record_delivered_sender, ref_port, remove_delivered_sender, reserve_port_handle,
 };
 use crate::mm::view;
+use crate::ob::handle;
 use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
 use crate::svc::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
@@ -411,13 +411,10 @@ pub(crate) unsafe extern "C" fn LpcRequestPort(
     if port_object.is_null() || request_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: `port_object` is a live OB-managed object per contract.
-    let ty = unsafe { object::type_of(port_object.cast()) };
-    if !core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE) {
+    // SAFETY: `port_object` is a live OB-managed object per contract; verify type via downcast.
+    let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
-    }
-    // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
+    };
     let port_id = port_obj.id;
     // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
     let rq = unsafe { Requestor::kernel() };
@@ -457,25 +454,21 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
     if port_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: `port_object` is a live OB-managed object per contract.
-    let ty = unsafe { object::type_of(port_object.cast()) };
-    if !core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE) {
+    // SAFETY: `port_object` is a live OB-managed object per contract; verify type via downcast.
+    let Ok(port_obj) = (unsafe { ObRef::new(port_object.cast()) }).downcast::<AlpcPort>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
-    }
-    // SAFETY: verified live `ALPC_PORT_TYPE` object; take a reference across the call.
-    let port_obj = unsafe { ObRef::<AlpcPort>::new_typed(port_object) };
+    };
     let port_id = port_obj.id;
     // SAFETY: kernel-mode export with trusted kernel-mode pointers per contract.
     let rq = unsafe { Requestor::kernel() };
-    // SAFETY: kernel-mode pointers per contract.
-    let (send, recv, blen, to) = unsafe {
-        (
-            UserIn::new(send_message, &rq),
-            UserMsgOut::new(receive_message, &rq),
-            UserInOut::new(buffer_length, &rq),
-            UserIn::new(timeout, &rq),
-        )
-    };
+    // SAFETY: kernel-mode `send_message` pointer per contract.
+    let send = unsafe { UserIn::new(send_message, &rq) };
+    // SAFETY: kernel-mode `receive_message` pointer per contract.
+    let recv = unsafe { UserMsgOut::new(receive_message, &rq) };
+    // SAFETY: kernel-mode `buffer_length` pointer per contract.
+    let blen = unsafe { UserInOut::new(buffer_length, &rq) };
+    // SAFETY: kernel-mode `timeout` pointer per contract.
+    let to = unsafe { UserIn::new(timeout, &rq) };
     match send_wait_receive_core(
         &rq,
         &port_obj,

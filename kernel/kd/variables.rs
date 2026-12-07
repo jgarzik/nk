@@ -64,13 +64,10 @@ pub(crate) fn variables_test(info: &BootInfo) -> Result<(), &'static str> {
     {
         return Err("a flag a driver imports does not read as NK's state");
     }
-    // SAFETY: as above, a 32-bit and a pointer-sized variable.
-    let (safe, port) = unsafe {
-        (
-            import(b"InitSafeBootMode").map(|at| (at as *const u32).read()),
-            import(b"KdComPortInUse").map(|at| (at as *const usize).read()),
-        )
-    };
+    // SAFETY: as above, exported 32-bit variable `InitSafeBootMode`.
+    let safe = import(b"InitSafeBootMode").map(|at| unsafe { (at as *const u32).read() });
+    // SAFETY: as above, exported pointer-sized variable `KdComPortInUse`.
+    let port = import(b"KdComPortInUse").map(|at| unsafe { (at as *const usize).read() });
     let console = if info.serial.kind == Serial::PORT_16550 {
         info.serial.base as usize
     } else {

@@ -972,16 +972,12 @@ pub(crate) fn alpc_set_information(
                 None
             } else {
                 let cb_body = info.CallbackObject.cast::<u8>();
-                // SAFETY: kernel caller passes a `PCALLBACK_OBJECT` from `ExCreateCallback`.
-                let is_cb = unsafe {
-                    core::ptr::eq(object::type_of(cb_body), &raw const object::CALLBACK_TYPE)
-                };
-                if !is_cb {
+                // SAFETY: kernel caller passes a live OB object pointer from `ExCreateCallback`.
+                let Ok(cb_ref) =
+                    (unsafe { ObRef::new(cb_body) }).downcast::<crate::ex::callback::Callback>()
+                else {
                     return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
-                }
-                // SAFETY: verified live `CALLBACK_TYPE` object; take a typed reference.
-                let cb_ref =
-                    unsafe { ObRef::<crate::ex::callback::Callback>::new_typed(cb_body.cast()) };
+                };
                 Some((cb_ref, info.CallbackContext.addr()))
             };
 

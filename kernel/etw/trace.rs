@@ -308,6 +308,9 @@ pub(crate) fn init() {
             delete: Some(delete_etw_reg),
             ..TypeProcedures::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::Kind::<EtwConsumerObject>::new().register(TypeProcedures {
             delete: Some(delete_etw_consumer),
             ..TypeProcedures::default()
@@ -816,8 +819,7 @@ fn handle_realtime_connect(
     let connect_handle = pending.handle().as_u64();
 
     let sys_time = crate::ke::time::system_time();
-    // SAFETY: null frequency pointer is permitted by `KeQueryPerformanceCounter`.
-    let perf = unsafe { crate::ke::time::KeQueryPerformanceCounter(core::ptr::null_mut()) } as u64;
+    let perf = crate::ke::time::performance_counter() as u64;
     write_u64_le(&mut ctx, 0x48, connect_handle);
     write_u64_le(&mut ctx, 0x50, sys_time);
     write_u64_le(&mut ctx, 0x58, perf);
@@ -1742,8 +1744,7 @@ pub(crate) fn trace_event<'s>(
         rec[0x03] = 0xC0;
         let tid = crate::ps::process::PsGetCurrentThreadId() as u32;
         let pid = crate::ps::process::PsGetCurrentProcessId() as u32;
-        // SAFETY: null frequency pointer is permitted.
-        let qpc = unsafe { crate::ke::time::KeQueryPerformanceCounter(core::ptr::null_mut()) };
+        let qpc = crate::ke::time::performance_counter();
         write_u32_le(&mut rec, 0x08, tid);
         write_u32_le(&mut rec, 0x0C, pid);
         write_u64_le(&mut rec, 0x10, qpc as u64);
@@ -1756,8 +1757,7 @@ pub(crate) fn trace_event<'s>(
         return Ok(NtSuccess::SUCCESS);
     };
 
-    // SAFETY: null frequency pointer is permitted.
-    let qpc = unsafe { crate::ke::time::KeQueryPerformanceCounter(core::ptr::null_mut()) };
+    let qpc = crate::ke::time::performance_counter();
     let targets: Vec<DeliveryTarget> = {
         let mut g = TRACE_STATE.lock();
         let enabled_loggers: Vec<u16> = g

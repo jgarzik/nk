@@ -308,9 +308,7 @@ pub(super) fn capture_current_sender() -> CapturedSender {
     } else {
         (None, 0)
     };
-    let process = (!cur_proc.is_null())
-        // SAFETY: current process is live for the duration of this call.
-        .then(|| unsafe { ObRef::new(cur_proc.cast()) });
+    let process = ps::process::CurrentProcess::get().map(|p| p.reference().into_untyped());
     let thread = (!cur_thread.is_null())
         // SAFETY: current thread is live for the duration of this call.
         .then(|| unsafe { ObRef::new(cur_thread.cast()) });
@@ -919,9 +917,10 @@ pub(crate) fn register_object_types() {
 /// `body` is a live `AlpcPort` with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let p = body.cast::<AlpcPort>();
-    // SAFETY: exclusive access during object deletion; take `creator_token`
-    // here so it drops cleanly below outside `STATE.lock()`.
-    let (id, creator_token) = unsafe { ((*p).id, (*p).creator_token.take()) };
+    // SAFETY: exclusive access during object deletion.
+    let port = unsafe { &mut *p };
+    let id = port.id;
+    let creator_token = port.creator_token.take();
 
     let (removed, ready_wakes) = {
         let mut st = STATE.lock();

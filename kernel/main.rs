@@ -10,11 +10,15 @@
 extern crate alloc;
 
 #[macro_use]
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod kd;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod alpc;
 mod arch;
 mod cc;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cm;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod etw;
 mod ex;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
@@ -25,6 +29,7 @@ mod fsrtl;
 mod hal;
 mod io;
 mod ke;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod ldr;
 mod mm;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
@@ -32,6 +37,7 @@ mod ob;
 mod pnp;
 mod po;
 mod ps;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
 mod rtl;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
@@ -121,6 +127,7 @@ mod test {
     }
 }
 mod tm;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod whea;
 
 use nk_bootinfo::BootInfo;
