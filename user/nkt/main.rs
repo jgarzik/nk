@@ -460,6 +460,10 @@ unsafe fn output_path_from_peb(peb: *mut c_void, out: &mut [u16; 256]) -> usize 
         return 0;
     }
     let units = (cmdline.length / 2) as usize;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "user-mode test binary reading its own PEB command-line buffer"
+    )]
     // SAFETY: `cmdline.buffer` holds `units` UTF-16 code units in process parameters.
     let slice = unsafe { core::slice::from_raw_parts(cmdline.buffer, units) };
     let mut i = 0usize;

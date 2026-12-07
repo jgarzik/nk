@@ -149,7 +149,10 @@ impl<'a> Wim<'a> {
             return Err(WimError::Corrupt);
         }
         let n_entries = ot_bytes.len() / RESHDR_DISK_SIZE;
-        let mut lookup = Vec::with_capacity(n_entries);
+        let mut lookup = Vec::new();
+        lookup
+            .try_reserve_exact(n_entries)
+            .map_err(|_| WimError::Corrupt)?;
         let mut first_meta: Option<ResHdr> = None;
         let mut target_meta_idx = boot_index.saturating_sub(1);
         let mut seen_meta = 0u32;

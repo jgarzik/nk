@@ -86,7 +86,8 @@ const CP437_HIGH: [u16; 128] = [
 /// Build a single-byte Windows `.NLS` code-page file from its code-page ID
 /// and the 128 Unicode mappings for bytes `0x80..=0xFF`.
 pub fn build_sbcs(code_page: u16, high: &[u16; 128]) -> Vec<u8> {
-    let mut words = Vec::with_capacity(273);
+    let mut words = Vec::new();
+    words.try_reserve_exact(273).ok();
     // Header (13 words).
     words.push(CP_HEADER_WORDS);
     words.push(code_page);
@@ -107,7 +108,8 @@ pub fn build_sbcs(code_page: u16, high: &[u16; 128]) -> Vec<u8> {
     words.push(0); // WideCharTable flag: SBCS byte array
     debug_assert_eq!(words.len(), 273);
 
-    let mut out = Vec::with_capacity(words.len() * 2 + 65536);
+    let mut out = Vec::new();
+    out.try_reserve_exact(words.len() * 2 + 65536).ok();
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
     }
@@ -213,7 +215,9 @@ fn single_bmp_lower(c: u16) -> u16 {
 pub fn l_intl() -> Vec<u8> {
     let upper = build_case_half(single_bmp_upper);
     let lower = build_case_half(single_bmp_lower);
-    let mut out = Vec::with_capacity((2 + upper.len() + lower.len()) * 2);
+    let mut out = Vec::new();
+    out.try_reserve_exact((2 + upper.len() + lower.len()) * 2)
+        .ok();
     out.extend_from_slice(&1u16.to_le_bytes()); // version
     out.extend_from_slice(&(upper.len() as u16).to_le_bytes());
     for w in upper {

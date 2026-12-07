@@ -24,14 +24,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut message = Vec::with_capacity(data.len() + 72);
-    message.extend_from_slice(data);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
         for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
             *word = u32::from_be_bytes(*chunk);
@@ -44,7 +37,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[t - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for t in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
@@ -68,6 +61,19 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *s = s.wrapping_add(v);
         }
+    };
+    let (full_blocks, rem) = data.as_chunks::<64>();
+    for block in full_blocks {
+        compress(&mut state, block);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_blocks = if rem.len() < 56 { 1 } else { 2 };
+    let len_off = tail_blocks * 64 - 8;
+    tail[len_off..len_off + 8].copy_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in tail[..tail_blocks * 64].as_chunks::<64>().0 {
+        compress(&mut state, block);
     }
     let mut out = [0; 32];
     for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
@@ -95,7 +101,8 @@ const LEGACY: [&str; 12] = [
 
 /// A SID of authority `authority` and these sub-authorities.
 fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 4 * subs.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(8 + 4 * subs.len()).ok();
     out.extend([1, subs.len() as u8, 0, 0, 0, 0, 0, authority]);
     for sub in subs {
         out.extend(sub.to_le_bytes());

@@ -1160,7 +1160,9 @@ mod tests {
         assert_eq!(t.insert_reserved(16, 1, 0x1000, [0, 0]), None);
 
         let cap = t.next_capacity().unwrap();
-        let old = t.swap_backing(Vec::with_capacity(cap));
+        let mut backing = Vec::new();
+        backing.try_reserve_exact(cap).unwrap();
+        let old = t.swap_backing(backing);
         assert_eq!(old.capacity(), 0);
         assert!(t.spare_capacity() >= 4);
 

@@ -1,5 +1,0 @@
-disallowed-methods = [
-    { path = "alloc::vec::Vec::with_capacity", reason = "use Vec::try_reserve_exact for fallible allocation in kernel-linked lib crates" },
-    { path = "alloc::collections::VecDeque::with_capacity", reason = "use VecDeque::try_reserve_exact for fallible allocation in kernel-linked lib crates" },
-    { path = "alloc::string::String::with_capacity", reason = "use String::try_reserve_exact for fallible allocation in kernel-linked lib crates" },
-]

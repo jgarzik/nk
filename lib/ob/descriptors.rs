@@ -106,8 +106,14 @@ impl Entry {
     /// `entry` is an entry followed by its descriptor, and the block
     /// stays allocated and unchanged for `'a`.
     unsafe fn bytes<'a>(entry: *mut Entry) -> &'a [u8] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NK-owned immutable security descriptor store entry pinned by reference count"
+        )]
         // SAFETY: per the contract.
-        unsafe { core::slice::from_raw_parts(Self::descriptor(entry), (*entry).length) }
+        unsafe {
+            core::slice::from_raw_parts(Self::descriptor(entry), (*entry).length)
+        }
     }
 
     /// Borrow the immutable self-relative descriptor bytes for a stored

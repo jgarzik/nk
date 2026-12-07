@@ -80,7 +80,7 @@ points to the design document that holds the mechanism.
      zero-staging streaming compression in `lib/rtl/compress.rs` and
      `kernel/rtl/compress.rs`), `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
-     PDB), `kernel/clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
+     PDB), workspace-root `clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
      `core::mem::zeroed`, preferring `nk_pod::zeroed()` / `Opaque::zeroed()`),
      role-typed I/O views and typestate (`FreshIrp`, `SyncWait`, `DrvIrp`,
      `CompletingIrp`, `StackLoc`, `DevPtr`, `DevExtPtr`) enforced by
@@ -138,12 +138,11 @@ points to the design document that holds the mechanism.
    arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation
    (use `mm::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
    constructors on user-reachable paths).
-   - *Enforcer:* `clippy.toml` `disallowed-methods` forbidding infallible
-     `Vec`/`VecDeque`/`String::with_capacity` across clean `lib/` crates
-     (`alpc`, `cc`, `cm`, `disk`, `etw`, `ex`, `hal`, `io`, `ke`, `mm`, `ob`,
-     `pe`, `pnp`, `po`, `rtl`), deterministic host corruption sweeps in
-     `make test`, hostile Ring 3 syscall storm in `make gate-full`, and
-     boundary mutants in `tools/mutants/`; `doc/TESTING.md`.
+   - *Enforcer:* workspace-root `clippy.toml` `disallowed-methods` forbidding
+     infallible `Vec`/`VecDeque`/`String::with_capacity` across every crate in
+     the workspace, deterministic host corruption sweeps in `make test`, hostile
+     Ring 3 syscall storm in `make gate-full`, and boundary mutants in
+     `tools/mutants/`; `doc/TESTING.md`.
 
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s

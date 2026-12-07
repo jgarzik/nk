@@ -395,6 +395,10 @@ mod tests {
         unsafe { Arena::from_raw_parts(mem.as_mut_ptr(), mem.len()) }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "host unit test borrowing a test-owned Arena payload"
+    )]
     fn payload(a: &mut Arena, off: usize, len: usize) -> &mut [u8] {
         // SAFETY: `off..off + len` is a live payload owned exclusively for `'m`.
         unsafe { core::slice::from_raw_parts_mut(a.base().add(off), len) }
@@ -415,6 +419,10 @@ mod tests {
         // Hold a live exclusive Rust reference to `p`'s payload across further
         // allocator operations on sibling blocks (would be Stacked Borrows UB
         // if `Arena` held `&mut [u8]` over the whole backing buffer).
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "host unit test verifying disjoint Arena payload aliasing"
+        )]
         // SAFETY: `p..p + 64` is a live disjoint allocation never touched by
         // `Arena` until `a.free(p)` after `live_p` is dropped.
         let live_p: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(a.base().add(p), 64) };

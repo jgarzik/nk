@@ -205,7 +205,8 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        let mut buf = Vec::with_capacity(128);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(128).unwrap();
         for _ in 0..2_000 {
             buf.clear();
             let len = (next() as usize) % 128;

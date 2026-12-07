@@ -127,6 +127,7 @@ impl<'a> Pdb<'a> {
                     .ok_or(PdbError::BadContainer)?..,
             )
             .ok_or(PdbError::BadContainer)?;
+        #[expect(clippy::disallowed_methods, reason = "host-only offline PDB parser")]
         let mut directory = Vec::with_capacity(directory_bytes);
         for i in 0..directory_bytes.div_ceil(block_size) {
             let block = u32_at(map, i * 4).map_err(bad)? as usize;
@@ -144,6 +145,7 @@ impl<'a> Pdb<'a> {
         if count > directory_bytes / 4 {
             return Err(PdbError::TooLarge("stream count"));
         }
+        #[expect(clippy::disallowed_methods, reason = "host-only offline PDB parser")]
         let mut streams = Vec::with_capacity(count);
         let mut total = 0usize;
         for i in 0..count {
@@ -161,6 +163,7 @@ impl<'a> Pdb<'a> {
         if total > directory_bytes.saturating_sub(first) / 4 {
             return Err(PdbError::TooLarge("stream block list"));
         }
+        #[expect(clippy::disallowed_methods, reason = "host-only offline PDB parser")]
         let mut blocks = Vec::with_capacity(total);
         for i in 0..total {
             blocks.push(u32_at(&directory, first + i * 4).map_err(bad)?);
@@ -177,6 +180,7 @@ impl<'a> Pdb<'a> {
     pub fn stream(&self, index: usize) -> Result<Vec<u8>, PdbError> {
         let &(size, first) = self.streams.get(index).ok_or(PdbError::NoStream(index))?;
         let size = size as usize;
+        #[expect(clippy::disallowed_methods, reason = "host-only offline PDB parser")]
         let mut out = Vec::with_capacity(size);
         for &block in &self.blocks[first..first + size.div_ceil(self.block_size)] {
             let start = (block as usize)
@@ -302,6 +306,7 @@ impl Types {
         if count > bytes / 4 {
             return Err(PdbError::TooLarge("type record count"));
         }
+        #[expect(clippy::disallowed_methods, reason = "host-only offline PDB parser")]
         let mut records = Vec::with_capacity(count);
         let mut off = header;
         while off < body_end {

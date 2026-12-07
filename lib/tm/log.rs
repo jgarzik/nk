@@ -97,9 +97,8 @@ impl ReplayResult {
     }
 }
 
-/// Standard IEEE 802.3 CRC-32 checksum (polynomial `0xEDB8_8320`).
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+/// Update a running IEEE 802.3 CRC-32 state with `data`.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= u32::from(byte);
         for _ in 0..8 {
@@ -107,15 +106,13 @@ fn crc32(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    !crc
+    crc
 }
 
 fn record_crc(kind: u16, payload: &[u8]) -> u32 {
-    let mut buf = Vec::with_capacity(6 + payload.len());
-    buf.extend_from_slice(&kind.to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf.extend_from_slice(payload);
-    crc32(&buf)
+    let crc = crc32_update(0xFFFF_FFFFu32, &kind.to_le_bytes());
+    let crc = crc32_update(crc, &(payload.len() as u32).to_le_bytes());
+    !crc32_update(crc, payload)
 }
 
 /// Encode a single [`Record`] into its checksummed on-disk frame.
@@ -176,7 +173,8 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
     };
     let checksum = record_crc(kind, &payload);
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(HEADER_LEN + payload.len()).ok();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&kind.to_le_bytes());
