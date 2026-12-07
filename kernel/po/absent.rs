@@ -145,11 +145,12 @@ pub(crate) unsafe extern "C" fn PoRequestShutdownEvent(
         ) else {
             return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
         };
-        // SAFETY: freshly created `KEVENT`.
+        // SAFETY: freshly created `KEVENT` body initialized before publication.
         unsafe {
             crate::ke::wait::init_event_raw(body.cast(), crate::ke::EventKind::Notification, false);
-            event.write_unaligned(body.cast());
         }
+        // SAFETY: `event` is a non-null caller-supplied writable output pointer.
+        unsafe { event.write_unaligned(body.cast()) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

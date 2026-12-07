@@ -9,7 +9,7 @@ use super::POWER;
 use crate::ex::work::ExQueueWorkItem;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{self, irql};
-use core::cell::UnsafeCell;
+use crate::ob::object::Opaque;
 use core::ffi::c_void;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, GUID, WORK_QUEUE_ITEM};
 use nk_ntabi::io::DEVICE_OBJECT;
@@ -19,20 +19,14 @@ use nk_po::setting::{Refused, Unregistered};
 
 /// The one work item that makes the calls owed: queued when a call
 /// comes to be owed and no worker is making them (`Power::telling`).
-struct WorkItem(UnsafeCell<WORK_QUEUE_ITEM>);
-
-// SAFETY: touched only by the work queue's routines, and queued only
-// while it is on no queue, which `Power::telling` sees to.
-unsafe impl Sync for WorkItem {}
-
-static WORKER: WorkItem = WorkItem(UnsafeCell::new(WORK_QUEUE_ITEM {
+static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
     List: LIST_ENTRY {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
     WorkerRoutine: crate::ke::seh::DriverFn::some(tell),
     Parameter: core::ptr::null_mut(),
-}));
+});
 
 /// The worker's routine: make every call that is owed, oldest
 /// registration first, each with the setting's GUID, its value and the
@@ -130,9 +124,8 @@ pub(crate) unsafe extern "C" fn PoRegisterPowerSettingCallback(
         unsafe { handle.write(core::ptr::without_provenance_mut(registered)) };
     }
     if start {
-        // SAFETY: the item is on no queue: a worker is started only
-        // when none is at work or queued.
-        unsafe { ExQueueWorkItem(WORKER.0.get(), DELAYED_WORK_QUEUE) };
+        // SAFETY: `WORKER` is not queued (`Power::telling` transitioned false -> true).
+        unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
     }
     STATUS_SUCCESS
 }

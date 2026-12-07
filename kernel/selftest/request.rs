@@ -253,7 +253,10 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
         if request.is_null() {
             return Err("a request with no transfer could not be built");
         }
-        let location = irp::next_location(request);
+        let location = irp::DrvIrp::from_driver(request)
+            .next_location()
+            .unwrap()
+            .as_ptr();
         if (*location).MajorFunction != IRP_MJ_PNP
             || (*location).Parameters != [0; 4]
             || !(*request).SystemBuffer.is_null()
@@ -374,7 +377,10 @@ unsafe fn own_control(request: *mut IRP, function: u32, buffer: &mut [u8; 4]) {
     unsafe {
         *buffer = *b"wxyz";
         (*request).SystemBuffer = buffer.as_mut_ptr().cast();
-        let location = irp::next_location(request);
+        let location = irp::DrvIrp::from_driver(request)
+            .next_location()
+            .unwrap()
+            .as_ptr();
         (*location).MajorFunction = IRP_MJ_DEVICE_CONTROL;
         (*location).Parameters =
             ioctl_parameters(4, 4, ctl_code(0x22, function, METHOD_BUFFERED, 0), 0);
@@ -426,7 +432,10 @@ fn synchronous_call() -> Result<u32, &'static str> {
                 // location preserves `MajorFunction` while clearing
                 // `MinorFunction`, `Flags`, `Parameters[0..3]`, `FileObject`,
                 // and `CompletionRoutine`.
-                let completed_loc = irp::next_location(request);
+                let completed_loc = irp::DrvIrp::from_driver(request)
+                    .next_location()
+                    .unwrap()
+                    .as_ptr();
                 if (*completed_loc).MajorFunction != IRP_MJ_DEVICE_CONTROL
                     || (*completed_loc).MinorFunction != 0
                     || (*completed_loc).Flags != 0
@@ -453,7 +462,11 @@ fn synchronous_call() -> Result<u32, &'static str> {
                     || (*request).CurrentLocation != 4
                     || (*request).CurrentStackLocation
                         != request.add(1).cast::<IO_STACK_LOCATION>().add(3)
-                    || (*irp::next_location(request)).CompletionRoutine.is_some()
+                    || irp::DrvIrp::from_driver(request)
+                        .next_location()
+                        .unwrap()
+                        .completion_routine()
+                        .is_some()
                 {
                     return Err("IoReuseIrp did not leave the IRP as new");
                 }
@@ -643,7 +656,10 @@ fn power() -> Result<u32, &'static str> {
             return Err("no memory for an IRP");
         }
         (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
-        let location = irp::next_location(request);
+        let location = irp::DrvIrp::from_driver(request)
+            .next_location()
+            .unwrap()
+            .as_ptr();
         (*location).MajorFunction = IRP_MJ_POWER;
         (*location).MinorFunction = IRP_MN_SET_POWER;
         (*location).Parameters = parameters;

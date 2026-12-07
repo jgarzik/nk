@@ -462,7 +462,10 @@ unsafe extern "C" fn pass_down(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
         }
         // `IoCopyCurrentIrpStackLocationToNext`: all but the completion
         // routine and its context, and no control flags.
-        let next = irp::next_location(irp);
+        let next = irp::DrvIrp::from_driver(irp)
+            .next_location()
+            .unwrap()
+            .as_ptr();
         core::ptr::copy_nonoverlapping(
             location.cast::<u8>(),
             next.cast::<u8>(),

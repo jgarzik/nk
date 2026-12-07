@@ -36,6 +36,7 @@ mod mm;
 mod ob;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod po;
 mod ps;
 #[deny(clippy::multiple_unsafe_ops_per_block)]

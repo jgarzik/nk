@@ -9,10 +9,10 @@
 //! completion routine, which calls the driver's completion function,
 //! sends the device's next request and frees the IRP.
 
-use super::{POWER, dope};
+use super::{POWER, dope, existing_dope, has_device_node};
 use crate::io::{device, irp};
 use crate::ke::seh::{self, Guard};
-use crate::mm::pool;
+use crate::mm::pool::PoolBox;
 use crate::ob::object::ObRef;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -70,37 +70,35 @@ pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
     context: *mut c_void,
     irp_out: *mut *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the contract. The record and the IRP are this
-    // routine's until the request is sent or made to wait; the two
-    // references keep the stack's ends until it has completed.
-    unsafe {
-        if !irp_out.is_null() {
-            irp_out.write(core::ptr::null_mut());
-        }
-        let Some(kind) = kind(minor) else {
-            return STATUS_INVALID_PARAMETER_2;
-        };
-        // Given up on the way out, unless the request is sent or made
-        // to wait: its record holds them then.
-        let top_ref =
-            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device));
-        let base_ref =
-            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetDeviceAttachmentBaseRef(device));
-        let (top, base) = (top_ref.as_ptr(), base_ref.as_ptr());
-        if (*(*base).DeviceObjectExtension).DeviceNode.is_null() {
-            return STATUS_INVALID_DEVICE_REQUEST;
-        }
-        let record = pool::alloc(size_of::<Request>(), TAG_REQUEST).cast::<Request>();
-        if record.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let request = irp::alloc((*top).StackSize + 1);
-        if request.is_null() {
-            pool::free(record.cast()).ok();
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        record.write(Request {
-            irp: request,
+    if !irp_out.is_null() {
+        // SAFETY: `irp_out` is a non-null caller-supplied writable pointer.
+        unsafe { irp_out.write(core::ptr::null_mut()) };
+    }
+    let Some(kind) = kind(minor) else {
+        return STATUS_INVALID_PARAMETER_2;
+    };
+    // Given up automatically on early return, or moved into `Request` once allocated.
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
+    let top_raw = unsafe { device::IoGetAttachedDeviceReference(device) };
+    // SAFETY: `top_raw` carries the +1 OB reference returned above.
+    let top_ref = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(top_raw) };
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
+    let base_raw = unsafe { device::IoGetDeviceAttachmentBaseRef(device) };
+    // SAFETY: `base_raw` carries the +1 OB reference returned above.
+    let base_ref = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(base_raw) };
+    let top = top_ref.as_ptr();
+    if !has_device_node(&device::DevPtr::from_ref(&base_ref)) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    let top_stack_size = device::DevPtr::from_ref(&top_ref).stack_size();
+    let Some(fresh_irp) = irp::FreshIrp::try_new(top_stack_size + 1) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let request_ptr = fresh_irp.as_view().as_ptr();
+    let Ok(mut record_box) = PoolBox::try_new(
+        TAG_REQUEST,
+        Request {
+            irp: request_ptr,
             device,
             base: base_ref,
             top: top_ref,
@@ -109,72 +107,147 @@ pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
             completion: completion.addr(),
             context: context.addr(),
             system_wake: false,
-        });
-        (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
-        // The topmost location is the power manager's.
-        let own = irp::next_location(request);
-        (*own).Context = record.cast();
-        (*request).CurrentLocation -= 1;
-        (*request).CurrentStackLocation = own;
-        let location = irp::next_location(request);
-        (*location).MajorFunction = IRP_MJ_POWER;
-        (*location).MinorFunction = minor;
-        (*location).Parameters = match kind {
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let record_ptr = record_box.as_mut_ptr();
+    let view = fresh_irp.as_view();
+    view.set_status(STATUS_NOT_SUPPORTED);
+    // The topmost location is the power manager's.
+    if let Some(own) = view.step_to_next_location() {
+        // SAFETY: `record_ptr` stays alive until `completed` reclaims `PoolBox<Request>`
+        // (or until `record_box` and `fresh_irp` drop on failure before dispatch).
+        unsafe { own.set_completion_routine(seh::DriverFn::NULL, record_ptr.cast(), 0) };
+    }
+    if let Some(location) = view.next_location() {
+        location.set_major_function(IRP_MJ_POWER);
+        location.set_minor_function(minor);
+        location.set_parameters(match kind {
             Kind::WaitWake => wait_wake_parameters(state),
             Kind::InTurn => power_parameters(0, POWER_STATE_TYPE_DEVICE, state, POWER_ACTION_NONE),
-        };
-        (*location).CompletionRoutine = seh::DriverFn::some(completed);
-        (*location).Context = record.cast();
-        (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-        // Before the request is sent: it may complete, and be freed, at
-        // once.
-        if !irp_out.is_null() {
-            irp_out.write(request);
+        });
+        // SAFETY: `record_ptr` stays alive until `completed` reclaims `PoolBox<Request>`.
+        unsafe {
+            location.set_completion_routine(
+                seh::DriverFn::some(completed),
+                record_ptr.cast(),
+                SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
+            );
         }
-        let send = {
-            let mut power = POWER.lock();
-            if power.requests.try_reserve(1).is_err() {
-                None
-            } else {
-                let send = match kind {
-                    Kind::WaitWake => Some(true),
-                    Kind::InTurn => {
-                        let block = dope(&mut power, base);
-                        if block.is_null() {
-                            None
-                        } else {
-                            (*block)
-                                .turns
-                                .asked(request.addr())
-                                .ok()
-                                .map(|now| now.is_some())
-                        }
+    }
+    // Before the request is sent or queued: it may complete, and be freed, at once.
+    if !irp_out.is_null() {
+        // SAFETY: `irp_out` is a non-null caller-supplied writable pointer.
+        unsafe { irp_out.write(request_ptr) };
+    }
+    let send = {
+        let mut power = POWER.lock();
+        if power.requests.try_reserve(1).is_err() {
+            None
+        } else {
+            let send = match kind {
+                Kind::WaitWake => Some(true),
+                Kind::InTurn => {
+                    let block = dope(&mut power, &device::DevPtr::from_ref(&record_box.base));
+                    if block.is_null() {
+                        None
+                    } else {
+                        // SAFETY: `block` is owned by `base`'s DOPE under `POWER`.
+                        unsafe { (*block).turns.asked(request_ptr.addr()) }
+                            .ok()
+                            .map(|now| now.is_some())
                     }
-                };
-                if send.is_some() {
-                    power.requests.push(record.addr());
                 }
-                send
+            };
+            if send.is_some() {
+                power.requests.push(record_ptr.addr());
             }
-        };
-        match send {
-            Some(true) => {
-                // Nothing is owed if the dispatch routine is unwound:
-                // the request is its driver's.
-                irp::call_driver(top, request, &Guard::Nothing);
-            }
-            Some(false) => {}
-            None => {
-                if !irp_out.is_null() {
-                    irp_out.write(core::ptr::null_mut());
-                }
-                irp::free(request);
-                record.drop_in_place();
-                pool::free(record.cast()).ok();
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
+            send
         }
-        STATUS_PENDING
+    };
+    let Some(send_now) = send else {
+        if !irp_out.is_null() {
+            // SAFETY: `irp_out` is a non-null caller-supplied writable pointer.
+            unsafe { irp_out.write(core::ptr::null_mut()) };
+        }
+        // `record_box` (including `base`/`top` OB refs) and `fresh_irp` drop automatically.
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // Hand ownership of both `Request` and the `IRP` over to `completed`.
+    let _ = record_box.into_raw();
+    let request = fresh_irp.into_raw();
+    if send_now {
+        // Nothing is owed if the dispatch routine is unwound:
+        // the request is its driver's.
+        // SAFETY: `top` and `request` are kept live by the disarmed `Request` record.
+        unsafe { irp::call_driver(top, request, &Guard::Nothing) };
+    }
+    STATUS_PENDING
+}
+
+/// RAII teardown for a completing power request: even if the driver's
+/// `REQUEST_POWER_COMPLETE` callback unwinds via SEH, `Drop` unlinks the
+/// record from `POWER.requests`, advances the device's `turns` queue, frees
+/// the IRP and `PoolBox<Request>` (releasing `base`/`top` OB refs outside
+/// `POWER`), and dispatches the next queued power IRP.
+struct FinishPowerRequest {
+    record: Option<PoolBox<Request>>,
+    request: *mut IRP,
+}
+
+impl Drop for FinishPowerRequest {
+    fn drop(&mut self) {
+        let Some(record) = self.record.take() else {
+            return;
+        };
+        let record_addr = record.as_ptr().addr();
+        let minor = record.minor;
+        let next = {
+            let mut power = POWER.lock();
+            power.requests.retain(|&live| live != record_addr);
+            let next = match kind(minor) {
+                Some(Kind::InTurn) => {
+                    let block = dope(&mut power, &device::DevPtr::from_ref(&record.base));
+                    if block.is_null() {
+                        None
+                    } else {
+                        // SAFETY: `block` is owned by `base`'s DOPE under `POWER`.
+                        let next_irp = unsafe { (*block).turns.completed() };
+                        next_irp.and_then(|irp_addr| {
+                            power
+                                .requests
+                                .iter()
+                                .map(|&live| live as *mut Request)
+                                .find_map(|live| {
+                                    // SAFETY: every record in `power.requests` is live under `POWER`.
+                                    let req = unsafe { &*live };
+                                    (req.irp.addr() == irp_addr)
+                                        .then(|| (req.top.as_ptr(), req.irp))
+                                })
+                        })
+                    }
+                }
+                _ => None,
+            };
+            if power.requests.is_empty() {
+                // An empty list holds no memory.
+                power.requests = alloc::vec::Vec::new();
+            }
+            next
+        };
+        // Free this IRP and drop `record` (releasing its OB refs outside `POWER`)
+        // before calling into the next driver so an unwind from the next driver
+        // cannot leak this completed request.
+        // SAFETY: `self.request` is the completed power IRP owned exclusively here.
+        unsafe { irp::free(self.request) };
+        drop(record);
+        if let Some((next_top, next_irp)) = next {
+            // As Windows: from the thread that completed the one before.
+            // The next request's own references keep its stack alive.
+            // SAFETY: `next_top` and `next_irp` are owned by the next queued `Request`.
+            unsafe { irp::call_driver(next_top, next_irp, &Guard::Nothing) };
+        }
     }
 }
 
@@ -192,64 +265,39 @@ unsafe extern "C" fn completed(
     request: *mut IRP,
     context: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract: the record is this request's, and
-    // stays until this routine frees it; its references keep the two
-    // devices.
-    unsafe {
-        let record = context.cast::<Request>();
-        let base = (*record).base.as_ptr();
-        if (*record).completion != 0 {
-            // Nothing is held. If the function is unwound the request
-            // stays as it is, and the device's later requests wait
-            // behind it.
-            seh::call(
-                (*record).completion,
-                [
-                    (*record).device.addr(),
-                    usize::from((*record).minor),
-                    (*record).state as usize,
-                    (*record).context,
-                    (&raw mut (*request).IoStatus).addr(),
-                ],
-                &Guard::Nothing,
-            );
-        }
-        let next = {
-            let mut power = POWER.lock();
-            power.requests.retain(|&live| live != record.addr());
-            let next = match kind((*record).minor) {
-                Some(Kind::InTurn) => {
-                    let block = dope(&mut power, base);
-                    // The block was there when the request was asked
-                    // for, and stays as long as the device does.
-                    let next = (*block).turns.completed();
-                    next.and_then(|irp| {
-                        power
-                            .requests
-                            .iter()
-                            .map(|&live| live as *mut Request)
-                            .find(|&live| (*live).irp.addr() == irp)
-                    })
-                }
-                _ => None,
-            };
-            if power.requests.is_empty() {
-                // An empty list holds no memory.
-                power.requests = alloc::vec::Vec::new();
+    // SAFETY: `context` came from `PoolBox::<Request>::into_raw` in `PoRequestPowerIrp`
+    // and is reclaimed exactly once when the IRP completes back to this slot.
+    let record = unsafe { PoolBox::<Request>::from_raw(context.cast::<Request>()) };
+    let guard = FinishPowerRequest {
+        record: Some(record),
+        request,
+    };
+    seh::drop_on_unwind(guard, |g| {
+        if let Some(rec) = g.record.as_deref()
+            && rec.completion != 0
+        {
+            let iosb_addr = request
+                .cast::<u8>()
+                .wrapping_add(core::mem::offset_of!(IRP, IoStatus))
+                .addr();
+            // SAFETY: `rec.completion` is the driver's `REQUEST_POWER_COMPLETE`
+            // callback. No lock is held; if it unwinds, `drop_on_unwind` runs
+            // `FinishPowerRequest::drop` to advance `turns` and free resources.
+            unsafe {
+                seh::call(
+                    rec.completion,
+                    [
+                        rec.device.addr(),
+                        usize::from(rec.minor),
+                        rec.state as usize,
+                        rec.context,
+                        iosb_addr,
+                    ],
+                    &Guard::Nothing,
+                );
             }
-            next
-        };
-        if let Some(next) = next {
-            // As Windows: from the thread that completed the one
-            // before. The next request's own references keep its
-            // stack.
-            irp::call_driver((*next).top.as_ptr(), (*next).irp, &Guard::Nothing);
         }
-        let owned = record.read();
-        pool::free(record.cast()).ok();
-        irp::free(request);
-        drop(owned);
-    }
+    });
     STATUS_MORE_PROCESSING_REQUIRED
 }
 
@@ -258,17 +306,14 @@ unsafe extern "C" fn completed(
 /// address is only compared against live records under [`POWER`].
 fn with_wait_wake<R>(request_addr: usize, f: impl FnOnce(&mut bool) -> R) -> Option<R> {
     let power = POWER.lock();
-    power
-        .requests
-        .iter()
-        .map(|&live| live as *mut Request)
-        // SAFETY: a record on the list is live while the lock is held.
-        .find(|&live| unsafe {
-            (*live).irp.addr() == request_addr && (*live).minor == IRP_MN_WAIT_WAKE
-        })
-        // SAFETY: as above; the flag is read and written under the
-        // lock.
-        .map(|live| f(unsafe { &mut (*live).system_wake }))
+    for &live in &power.requests {
+        // SAFETY: every record in `power.requests` is live while `POWER` is held.
+        let req = unsafe { &mut *(live as *mut Request) };
+        if req.irp.addr() == request_addr && req.minor == IRP_MN_WAIT_WAKE {
+            return Some(f(&mut req.system_wake));
+        }
+    }
+    None
 }
 
 /// [`PoSetSystemWake`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetsystemwake):
@@ -306,14 +351,18 @@ pub(crate) unsafe extern "C" fn PoSetPowerState(
     state: u32,
 ) -> u32 {
     let _power = POWER.lock();
-    // SAFETY: per the contract; the word is read and written under the
-    // lock.
-    unsafe {
-        let flags = &raw mut (*(*device).DeviceObjectExtension).PowerFlags;
-        let (now, before) = nk_po::state::record(flags.read(), state_type, state);
-        flags.write(now);
-        before
-    }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
+    let ext = unsafe { (*device).DeviceObjectExtension };
+    let flags = ext
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(DEVOBJ_EXTENSION, PowerFlags))
+        .cast::<u32>();
+    // SAFETY: `ext` is live and `PowerFlags` is read and written under `POWER`.
+    let prev = unsafe { flags.read() };
+    let (now, before) = nk_po::state::record(prev, state_type, state);
+    // SAFETY: `ext` is live and `PowerFlags` is owned by `POWER`.
+    unsafe { flags.write(now) };
+    before
 }
 
 /// [`PoQueryWatchdogTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poquerywatchdogtime):
@@ -341,21 +390,21 @@ pub(crate) unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
     device: *mut DEVICE_OBJECT,
     flags: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        if device.is_null()
-            || (*(*device).DeviceObjectExtension).DeviceNode.is_null()
-            || flags & !DRIPS_DEFINED != 0
-        {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let mut power = POWER.lock();
-        let block = dope(&mut power, device);
-        if block.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        (*block).drips_flags |= flags;
+    if device.is_null() || flags & !DRIPS_DEFINED != 0 {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `device` is a non-null live `DEVICE_OBJECT` supplied by the caller.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    if !has_device_node(&dev) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut power = POWER.lock();
+    let block = dope(&mut power, &dev);
+    if block.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `block` is owned by `device`'s DOPE under `POWER`.
+    unsafe { (*block).drips_flags |= flags };
     STATUS_SUCCESS
 }
 
@@ -367,22 +416,20 @@ pub(crate) unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
 /// # Safety
 /// `device` is null or a live device object.
 pub(crate) unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        if device.is_null()
-            || (*(*device).DeviceObjectExtension).DeviceNode.is_null()
-            || flags & !DRIPS_DEFINED != 0
-        {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let _power = POWER.lock();
-        // A device with no block has no flags to take back.
-        let block = (*(*device).DeviceObjectExtension)
-            .Dope
-            .cast::<super::Dope>();
-        if !block.is_null() {
-            (*block).drips_flags &= !flags;
-        }
+    if device.is_null() || flags & !DRIPS_DEFINED != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `device` is a non-null live `DEVICE_OBJECT` supplied by the caller.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    if !has_device_node(&dev) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let power = POWER.lock();
+    // A device with no block has no flags to take back.
+    let block = existing_dope(&power, &dev);
+    if !block.is_null() {
+        // SAFETY: `block` is owned by `device`'s DOPE under `POWER`.
+        unsafe { (*block).drips_flags &= !flags };
     }
     STATUS_SUCCESS
 }
@@ -395,16 +442,14 @@ pub(crate) unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags:
 /// `device` is a live device object.
 pub(crate) unsafe fn test_state(device: *mut DEVICE_OBJECT) -> (usize, u32) {
     let power = POWER.lock();
-    // SAFETY: per the contract; read under the lock.
-    let flags = unsafe {
-        let block = (*(*device).DeviceObjectExtension)
-            .Dope
-            .cast::<super::Dope>();
-        if block.is_null() {
-            0
-        } else {
-            (*block).drips_flags
-        }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let block = existing_dope(&power, &dev);
+    let flags = if block.is_null() {
+        0
+    } else {
+        // SAFETY: `block` is owned by `device`'s DOPE under `POWER`.
+        unsafe { (*block).drips_flags }
     };
     (power.requests.len(), flags)
 }

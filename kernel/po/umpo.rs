@@ -56,20 +56,19 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
-    let (st, rq) = unsafe {
-        (
-            crate::ps::PsCreateSystemThread(
-                &raw mut th_handle,
-                0x001F_FFFF,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                Some(umpo_server),
-                core::ptr::null_mut(),
-            ),
-            Requestor::kernel(),
+    let st = unsafe {
+        crate::ps::PsCreateSystemThread(
+            &raw mut th_handle,
+            0x001F_FFFF,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            Some(umpo_server),
+            core::ptr::null_mut(),
         )
     };
+    // SAFETY: kernel-internal helper closing the system thread handle.
+    let rq = unsafe { Requestor::kernel() };
     if st != STATUS_SUCCESS {
         return Err("cannot spawn \\PowerPort server thread");
     }
