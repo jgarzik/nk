@@ -170,13 +170,16 @@ pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTableEx(
     let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: per the contract.
-    let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
-    let mut inner = table.inner.lock();
-    match inner.add(name, (flags & ATOM_FLAG_PINNED) != 0) {
+    let added = {
+        // SAFETY: per the contract.
+        let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+        let mut inner = table.inner.lock();
+        inner.add(name, (flags & ATOM_FLAG_PINNED) != 0)
+    };
+    match added {
         Ok(val) => {
             if !atom.is_null() {
-                // SAFETY: per the contract.
+                // SAFETY: per the contract; `table.inner` lock is already released.
                 unsafe { atom.write_unaligned(val) };
             }
             STATUS_SUCCESS
@@ -227,13 +230,17 @@ pub(crate) unsafe extern "C" fn RtlLookupAtomInAtomTable(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: per the contract.
-    let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
-    let inner = table.inner.read();
-    match inner.lookup(&name) {
+    let found = {
+        // SAFETY: per the contract.
+        let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+        let inner = table.inner.read();
+        inner.lookup(&name)
+    };
+    drop(name);
+    match found {
         Some(val) => {
             if !atom.is_null() {
-                // SAFETY: per the contract.
+                // SAFETY: per the contract; lock and heap `name` are already released.
                 unsafe { atom.write_unaligned(val) };
             }
             STATUS_SUCCESS
@@ -300,9 +307,27 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
     if atom_table_handle.is_null() || atom == 0 {
         return STATUS_INVALID_HANDLE;
     }
-    let (rc, pc, name): (u32, u32, Vec<u16>) = if atom < MIN_STRING_ATOM {
-        let s = alloc::format!("#{atom}");
-        (1, 1, s.encode_utf16().collect())
+    // Copy the atom's name into a fixed stack buffer (NT atoms are <= 255
+    // UTF-16 code units) and drop any lock/heap allocation BEFORE touching
+    // caller output pointers so a caller fault cannot leak pool or wedge locks.
+    let mut name_buf = [0u16; 256];
+    let (rc, pc, name_len): (u32, u32, usize) = if atom < MIN_STRING_ATOM {
+        let mut digits = [0u8; 8];
+        let mut n = atom;
+        let mut len = 0usize;
+        loop {
+            digits[len] = b'0' + (n % 10) as u8;
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        name_buf[0] = u16::from(b'#');
+        for i in 0..len {
+            name_buf[1 + i] = u16::from(digits[len - 1 - i]);
+        }
+        (1, 1, 1 + len)
     } else {
         // SAFETY: per the contract.
         let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
@@ -310,8 +335,11 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         let Some(info) = inner.query(atom) else {
             return STATUS_INVALID_HANDLE;
         };
-        (info.ref_count, u32::from(info.pinned), info.name)
+        let n = info.name.len().min(name_buf.len());
+        name_buf[..n].copy_from_slice(&info.name[..n]);
+        (info.ref_count, u32::from(info.pinned), n)
     };
+    let name = &name_buf[..name_len];
     if !ref_count.is_null() {
         // SAFETY: per the contract.
         unsafe { ref_count.write_unaligned(rc) };

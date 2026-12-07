@@ -13,7 +13,7 @@
 #![allow(non_snake_case)]
 
 use super::irql;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::ke::{KIRQL, KLOCK_QUEUE_HANDLE, KSPIN_LOCK, KSPIN_LOCK_QUEUE};
 
 /// Maximum `KSPIN_LOCK_QUEUE_NUMBER` (`LockQueueMaximumLock` = 17 on Win10).
@@ -23,10 +23,9 @@ const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
 
 /// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
 /// Driver-kind locks (acquired here, released there, like `io::irp::CANCEL_LOCK`),
-/// not ranked `ke::SpinLock`s.
-// ATOMIC(lock): Windows KeAcquireInStackQueuedSpinLock global lock slots
-static QUEUED_LOCKS: [AtomicBool; LOCK_QUEUE_MAX] =
-    [const { AtomicBool::new(false) }; LOCK_QUEUE_MAX];
+/// backed by the same [`KSPIN_LOCK`] acquire/release helpers as every other
+/// driver spin lock.
+static QUEUED_LOCKS: [KSPIN_LOCK; LOCK_QUEUE_MAX] = [const { KSPIN_LOCK::new(0) }; LOCK_QUEUE_MAX];
 
 /// The word of a driver's lock.
 ///
@@ -37,19 +36,30 @@ pub(super) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
     unsafe { &*lock }
 }
 
+/// Spin until `lock` is acquired.
+fn acquire_ref(lock: &KSPIN_LOCK) {
+    while lock
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+/// Release `lock`, reporting via `kd::verify` if it was not held.
+fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
+    if lock.swap(0, Ordering::Release) == 0 {
+        crate::kd::verify(format_args!("{name} released while not held"));
+    }
+}
+
 /// Spin until the lock is taken.
 ///
 /// # Safety
 /// As `word`.
 pub(super) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
     // SAFETY: per the contract.
-    let word = unsafe { word(lock) };
-    while word
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    acquire_ref(unsafe { word(lock) });
 }
 
 /// Set the IRQL for a driver. A driver asking for a move in the wrong
@@ -94,18 +104,14 @@ pub(crate) fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
     if old < irql::DISPATCH_LEVEL {
         let _ = irql::raise(irql::DISPATCH_LEVEL);
     }
-    while lock.swap(1, Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
-    }
+    acquire_ref(lock);
     old
 }
 
 /// Release a kernel-owned `KSPIN_LOCK` acquired via [`acquire_global`] and
 /// restore `new_irql`, reporting via `kd::verify` if it was not held.
 pub(crate) fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
-    if lock.swap(0, Ordering::Release) == 0 {
-        crate::kd::verify(format_args!("{name} released while not held"));
-    }
+    release_ref(lock, name);
     irql::lower(new_irql);
 }
 
@@ -422,12 +428,7 @@ pub(crate) extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
         ));
     }
     let old = set_irql(irql::DISPATCH_LEVEL, true);
-    while QUEUED_LOCKS[idx]
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    acquire_ref(&QUEUED_LOCKS[idx]);
     old
 }
 
@@ -450,11 +451,7 @@ pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
             "KeReleaseQueuedSpinLock: invalid lock queue number {idx}"
         ));
     }
-    if !QUEUED_LOCKS[idx].swap(false, Ordering::Release) {
-        crate::kd::verify(format_args!(
-            "KeReleaseQueuedSpinLock: lock queue {idx} released while not held"
-        ));
-    }
+    release_ref(&QUEUED_LOCKS[idx], "KeReleaseQueuedSpinLock");
     set_irql(old_irql, false);
 }
 

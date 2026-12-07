@@ -25,7 +25,7 @@ mode_lowering = 0
 dot_body = 0
 provenance = 194
 ignored_user_params = 0
-atomics = 150
+atomics = 149
 seq_cst = 71
 
 [selftest]
@@ -211,7 +211,7 @@ mode_lowering = 0
 dot_body = 0
 provenance = 10
 ignored_user_params = 0
-atomics = 36
+atomics = 35
 seq_cst = 20
 
 [subsystems.ldr]

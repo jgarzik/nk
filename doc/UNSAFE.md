@@ -70,7 +70,11 @@ points to the design document that holds the mechanism.
    `arch::seh::fault_copy` / `mm::user` for fault-protected Ring 3 access), or
    typed raw / `NonNull` intrusive pointers (`&raw const` / `&raw mut` /
    `Opaque<T>`). Single shared words follow the shared-word access policy
-   (atomic vs lock-guarded, never mixed).
+   (atomic vs lock-guarded, never mixed); the sole permitted Rust reference
+   into foreign memory is `&Atomic*` over a driver-shared ABI word (such as
+   `KSPIN_LOCK`, `EX_PUSH_LOCK`, `EX_RUNDOWN_REF`, or `RTL_RUN_ONCE`), scoped
+   at most to the enclosing export call and never stored. Export frames
+   release locks and owned heap allocations before touching caller memory.
    - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
      PDB), `kernel/clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
