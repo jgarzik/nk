@@ -234,7 +234,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
         self.assertNotRegex(
             pushlock,
-            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
+            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
             "PassiveRank checks in kernel/ex/pushlock.rs must not be cfg-gated",
         )
         thread_rs = (ROOT / "kernel/ke/thread.rs").read_text(encoding="utf-8")

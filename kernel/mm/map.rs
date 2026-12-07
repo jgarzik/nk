@@ -193,16 +193,24 @@ impl KernelMapping {
     }
 
     /// Map all `self.pages` contiguously to `pa` with protection `prot`.
+    ///
+    /// Marks all `self.pages` potentially mapped before calling [`map`] so if
+    /// `pt::map_range` fails mid-range (e.g. `MapError::NoMemory`), [`Drop`]
+    /// still unmaps any partially installed PTEs (`unmap` skips absent entries)
+    /// before releasing the VA reservation.
     pub(crate) fn map_all(&mut self, pa: u64, prot: Prot) -> Result<(), MapError> {
-        map(self.va, pa, self.pages, prot)?;
         self.mapped_pages = self.pages;
-        Ok(())
+        map(self.va, pa, self.pages, prot)
     }
 
     /// Map single page `index` (`index < self.pages`) to physical frame `pa`
     /// with protection `prot`.
     pub(crate) fn map_page(&mut self, index: usize, pa: u64, prot: Prot) -> Result<(), MapError> {
-        debug_assert!(index < self.pages);
+        assert!(
+            index < self.pages,
+            "KernelMapping::map_page index {index} out of bounds ({} pages)",
+            self.pages
+        );
         map(self.va + (index * PAGE_SIZE) as u64, pa, 1, prot)?;
         self.mapped_pages = self.mapped_pages.max(index + 1);
         Ok(())

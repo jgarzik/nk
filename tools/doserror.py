@@ -62,10 +62,10 @@ def main():
            "/// Runs of status codes: (first code, how many, entry width in",
            "/// 16-bit units, index of the first entry in [`ENTRIES`]).",
            "#[rustfmt::skip]",
-           f"pub static RUNS: [(u32, u8, u8, u16); {len(runs)}] = ["]
+           f"pub(super) static RUNS: [(u32, u8, u8, u16); {len(runs)}] = ["]
     out += [f"    (0x{b:08X}, {c}, {w}, {i})," for b, c, w, i in runs]
     out += ["];", "", "/// The Windows error codes, 16 bits a unit.", "#[rustfmt::skip]",
-            f"pub static ENTRIES: [u16; {end}] = ["]
+            f"pub(super) static ENTRIES: [u16; {end}] = ["]
     for at in range(0, end, 12):
         out.append("    " + " ".join(f"{v}," for v in entries[at:at + 12]))
     out += ["];", ""]
