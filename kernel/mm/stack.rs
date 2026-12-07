@@ -15,32 +15,84 @@ use nk_mm::pt::Prot;
 
 pub const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
 
-/// A mapped kernel stack: `[base, top)`.
+/// Read-only bounds snapshot of a mapped kernel stack: `[base, top)`.
+///
+/// Copyable so unwinder, overflow diagnostics, and permanent per-CPU/DPC stack
+/// descriptors can inspect `[base, top)` without duplicating ownership of the
+/// underlying allocation. Freeing requires the non-`Copy` [`KernelStack`] owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stack {
+pub struct StackBounds {
     pub base: u64,
     pub top: u64,
 }
 
+impl StackBounds {
+    /// Empty sentinel bounds `(0, 0)` (used for unpopulated slots).
+    pub const EMPTY: Self = Self { base: 0, top: 0 };
+}
+
+/// Uniquely owned, non-`Copy` mapped kernel stack `[base, top)` with a
+/// `KERNEL_STACK_SIZE` unmapped overflow guard directly beneath `base`.
+///
+/// Ownership prevents double-free at compile time: [`free`] consumes the
+/// `KernelStack` by value, while permanent boot/per-CPU stacks explicitly
+/// transfer lifetime via [`KernelStack::leak`].
+#[derive(Debug)]
+pub struct KernelStack {
+    base: core::num::NonZeroU64,
+    top: u64,
+}
+
+impl KernelStack {
+    /// Lowest mapped virtual address of this stack (guard lies directly below).
+    #[inline]
+    pub const fn base(&self) -> u64 {
+        self.base.get()
+    }
+
+    /// One past the highest mapped virtual address of this stack (16-byte aligned).
+    #[inline]
+    pub const fn top(&self) -> u64 {
+        self.top
+    }
+
+    /// Read-only `[base, top)` bounds snapshot.
+    #[inline]
+    pub const fn bounds(&self) -> StackBounds {
+        StackBounds {
+            base: self.base.get(),
+            top: self.top,
+        }
+    }
+
+    /// Permanently hand off ownership of a boot/per-CPU/DPC stack that lives
+    /// for the rest of the machine's lifetime, returning its bounds.
+    #[inline]
+    pub const fn leak(self) -> StackBounds {
+        self.bounds()
+    }
+}
+
 /// Allocate and map a stack of default size (`KERNEL_STACK_SIZE`). `None` if
 /// memory or address space ran out; nothing is left allocated in that case.
-pub fn alloc() -> Option<Stack> {
+pub fn alloc() -> Option<KernelStack> {
     alloc_sized(KERNEL_STACK_SIZE as usize)
 }
 
 /// Allocate and map a kernel stack of at least `bytes` (rounded up to page
 /// multiples, at least `KERNEL_STACK_SIZE`) with a `KERNEL_STACK_SIZE` unmapped
 /// overflow guard directly beneath `base`.
-pub fn alloc_sized(bytes: usize) -> Option<Stack> {
+pub fn alloc_sized(bytes: usize) -> Option<KernelStack> {
     let stack_pages = bytes.div_ceil(PAGE_SIZE).max(STACK_PAGES);
     let total_pages = STACK_PAGES + stack_pages;
     let low = map::alloc_va_aligned(total_pages, 2 * KERNEL_STACK_SIZE)?;
-    let stack = Stack {
-        base: low + KERNEL_STACK_SIZE,
-        top: low + KERNEL_STACK_SIZE + (stack_pages * PAGE_SIZE) as u64,
+    let base = core::num::NonZeroU64::new(low + KERNEL_STACK_SIZE)?;
+    let stack = KernelStack {
+        base,
+        top: base.get() + (stack_pages * PAGE_SIZE) as u64,
     };
     for page in 0..stack_pages {
-        let va = stack.base + (page * PAGE_SIZE) as u64;
+        let va = stack.base() + (page * PAGE_SIZE) as u64;
         let mapped = OwnedFrame::alloc().is_some_and(|frame| {
             let ok = map::map(va, frame.pa(), 1, Prot::RW).is_ok();
             if ok {
@@ -62,9 +114,11 @@ pub fn alloc_sized(bytes: usize) -> Option<Stack> {
 ///
 /// # Safety
 /// Nothing is running on or referencing `stack`.
-unsafe fn release(stack: Stack, mapped_pages: usize) {
+unsafe fn release(stack: KernelStack, mapped_pages: usize) {
+    let base = stack.base();
+    let top = stack.top();
     for page in 0..mapped_pages {
-        let va = stack.base + (page * PAGE_SIZE) as u64;
+        let va = base + (page * PAGE_SIZE) as u64;
         if let Some(frame) = map::translate(va) {
             // SAFETY: the stack's thread is gone, or never ran on it.
             unsafe {
@@ -73,18 +127,18 @@ unsafe fn release(stack: Stack, mapped_pages: usize) {
             }
         }
     }
-    let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
+    let stack_pages = ((top - base) as usize) / PAGE_SIZE;
     // SAFETY: as above; the whole range the stack was given.
-    unsafe { map::free_va(stack.base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
+    unsafe { map::free_va(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
 }
 
-/// Free a stack from [`alloc`] or [`alloc_sized`]. Nothing may be running on it.
+/// Free a stack from [`alloc`] or [`alloc_sized`]. Consumes `stack` by value so
+/// it cannot be freed twice.
 ///
 /// # Safety
-/// `stack` must be a live stack from [`alloc`] or [`alloc_sized`] that is no
-/// longer in use by any CPU or thread, and has not already been freed.
-pub unsafe fn free(stack: Stack) {
-    let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
+/// Nothing may be running on or referencing `stack`.
+pub unsafe fn free(stack: KernelStack) {
+    let stack_pages = ((stack.top() - stack.base()) as usize) / PAGE_SIZE;
     // SAFETY: per the contract.
     unsafe { release(stack, stack_pages) };
 }
@@ -104,29 +158,33 @@ pub fn self_test() -> Result<(), &'static str> {
     let stack = alloc().ok_or("cannot allocate a stack")?;
     let second = alloc().ok_or("cannot allocate a second stack")?;
     let check = || {
-        if stack.top - stack.base != KERNEL_STACK_SIZE || stack.top % (2 * KERNEL_STACK_SIZE) != 0 {
+        if stack.top() - stack.base() != KERNEL_STACK_SIZE
+            || !stack.top().is_multiple_of(2 * KERNEL_STACK_SIZE)
+        {
             return Err("a stack does not have the documented size and alignment");
         }
-        if stack == second || stack.base < second.top && second.base < stack.top {
+        if stack.bounds() == second.bounds()
+            || stack.base() < second.top() && second.base() < stack.top()
+        {
             return Err("two stacks overlap");
         }
         // SAFETY: both ends are inside the stack just mapped, which
         // nothing else uses.
         unsafe {
-            ((stack.top - 8) as *mut u64).write_volatile(0x1122_3344_5566_7788);
-            (stack.base as *mut u64).write_volatile(!0x1122_3344_5566_7788);
-            if ((stack.top - 8) as *const u64).read_volatile() != 0x1122_3344_5566_7788 {
+            ((stack.top() - 8) as *mut u64).write_volatile(0x1122_3344_5566_7788);
+            (stack.base() as *mut u64).write_volatile(!0x1122_3344_5566_7788);
+            if ((stack.top() - 8) as *const u64).read_volatile() != 0x1122_3344_5566_7788 {
                 return Err("a stack does not hold what was written to it");
             }
         }
-        let below = [stack.base - 8, stack.base - KERNEL_STACK_SIZE];
+        let below = [stack.base() - 8, stack.base() - KERNEL_STACK_SIZE];
         if below.iter().any(|&va| map::translate(va).is_some()) {
             return Err("memory is mapped below a stack");
         }
-        if !is_overflow(stack.base, below[0]) || !is_overflow(stack.base, below[1]) {
+        if !is_overflow(stack.base(), below[0]) || !is_overflow(stack.base(), below[1]) {
             return Err("an address just below a stack is not seen as an overflow");
         }
-        if is_overflow(stack.base, stack.base) || is_overflow(stack.base, below[1] - 8) {
+        if is_overflow(stack.base(), stack.base()) || is_overflow(stack.base(), below[1] - 8) {
             return Err("an address outside the guard is seen as an overflow");
         }
         Ok(())

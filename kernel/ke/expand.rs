@@ -43,7 +43,9 @@
 use super::seh::{self, Guard};
 use super::{Rank, SpinLock, irql, thread};
 use crate::arch;
-use crate::mm::stack::{self, Stack};
+#[cfg(feature = "selftest")]
+use crate::mm::stack::StackBounds;
+use crate::mm::stack::{self, KernelStack};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -56,19 +58,19 @@ use nk_ntabi::status::{
 /// `KeAllocateCalloutStack` / `KeAllocateCalloutStackEx` and freed by
 /// `KeFreeCalloutStack`.
 struct CalloutStackPool {
-    stacks: SpinLock<Vec<Stack>>,
+    stacks: SpinLock<Vec<KernelStack>>,
 }
 
 impl CalloutStackPool {
-    fn take_fitting(&self, min_bytes: usize) -> Option<Stack> {
+    fn take_fitting(&self, min_bytes: usize) -> Option<KernelStack> {
         let mut g = self.stacks.lock();
         let pos = g
             .iter()
-            .position(|s| (s.top - s.base) as usize >= min_bytes)?;
+            .position(|s| (s.top() - s.base()) as usize >= min_bytes)?;
         Some(g.swap_remove(pos))
     }
 
-    fn give_back(&self, seg: Stack) {
+    fn give_back(&self, seg: KernelStack) {
         self.stacks.lock().push(seg);
     }
 }
@@ -141,6 +143,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
             let pool = unsafe { &*context.cast::<CalloutStackPool>() };
             if let Some(segment) = pool.take_fitting(need) {
+                let top = segment.top();
                 // SAFETY: `segment` is a valid exclusive kernel stack from `CalloutStackPool`.
                 if let Err(segment) = unsafe { thread::push_segment(segment) } {
                     pool.give_back(segment);
@@ -148,9 +151,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
                 }
                 let callout = Callout { routine, parameter };
                 // SAFETY: segment is mapped, owned by this thread while active.
-                unsafe {
-                    arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr())
-                };
+                unsafe { arch::call_on_stack(top, on_segment, (&raw const callout).addr()) };
                 // SAFETY: `call_on_stack` returned normally on our original stack.
                 if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
                     pool.give_back(returned);
@@ -183,6 +184,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     let Some(segment) = segment else {
         return STATUS_NO_MEMORY;
     };
+    let seg_top = segment.top();
     // SAFETY: `segment` is a valid exclusive kernel stack.
     if let Err(segment) = unsafe { thread::push_segment(segment) } {
         if from_pool {
@@ -197,7 +199,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     let callout = Callout { routine, parameter };
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
-    unsafe { arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr()) };
+    unsafe { arch::call_on_stack(seg_top, on_segment, (&raw const callout).addr()) };
     // SAFETY: `call_on_stack` returned normally on our original stack.
     if let Some(returned) = unsafe { thread::pop_segment_returning(false) } {
         if from_pool {
@@ -368,7 +370,7 @@ mod embedded_tests {
         }
     }
 
-    fn on(stack: Stack, address: usize) -> bool {
+    fn on(stack: StackBounds, address: usize) -> bool {
         (stack.base as usize..stack.top as usize).contains(&address)
     }
 

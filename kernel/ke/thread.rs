@@ -47,7 +47,10 @@
 
 use super::{Rank, SpinLock, irql, pcr};
 use crate::arch;
-use crate::mm::{self, stack::Stack};
+use crate::mm::{
+    self,
+    stack::{KernelStack, StackBounds},
+};
 use crate::ob;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use nk_ke::sched::{self, Leaving};
@@ -105,19 +108,18 @@ impl ThreadObjectState {
 /// Counts (`segments_in_use`, `stranded_count`) live as separate `OwnerCell<u8>`
 /// fields on [`Thread`] so the common `segments_in_use == 0` context-switch
 /// fast path never copies these arrays and `StackSegments` carries zero tail padding.
-#[derive(Clone, Copy)]
 struct StackSegments {
-    segments: [Stack; MAX_SEGMENTS],
+    segments: [Option<KernelStack>; MAX_SEGMENTS],
     entered_from: [u64; MAX_SEGMENTS],
-    stranded: [Stack; MAX_STRANDED],
+    stranded: [Option<KernelStack>; MAX_STRANDED],
 }
 
 impl StackSegments {
     const fn new() -> Self {
         Self {
-            segments: [Stack { base: 0, top: 0 }; MAX_SEGMENTS],
+            segments: [const { None }; MAX_SEGMENTS],
             entered_from: [0; MAX_SEGMENTS],
-            stranded: [Stack { base: 0, top: 0 }; MAX_STRANDED],
+            stranded: [const { None }; MAX_STRANDED],
         }
     }
 }
@@ -136,7 +138,9 @@ pub struct Thread {
     /// so it is only ever touched through raw pointers and typed
     /// [`nk_ntabi::Field<layout::ETHREAD, T>`] tokens.
     object: ob::object::Opaque<[u8; layout::ETHREAD_SIZE]>,
-    stack: Stack,
+    /// Owned kernel stack allocation (immutable while the thread can run;
+    /// taken once on burial or unstarted discard; idle threads retain theirs).
+    stack: core::cell::UnsafeCell<Option<KernelStack>>,
     entry: Option<Entry>,
     argument: usize,
     /// The next thread in a waker's list of threads to make ready (written
@@ -245,12 +249,13 @@ pub struct Thread {
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
 // alignment. Every field is either `Opaque<T>` (`Send + Sync`), immutable after
-// creation (`stack`, `entry`, `argument`, `idle`, `counted`), a lock/atomic/
+// creation (`entry`, `argument`, `idle`, `counted`), a lock/atomic/
 // `LockedCell`/`PeekPtr` (`wait`, `queue`, `thread_name`, `ready_since`, `apc`,
 // `irp_lock`, `queued_on`, `object_state`, `swap_busy`, `quantum_reset`,
 // `queued_at`, `terminating`), owned exclusively by the `WaitClaim` waker
-// (`wake_link`), or accessed strictly by the running thread itself (and read
-// once by `after_switch` after `STATE == TERMINATED` and `swap_busy == false`:
+// (`wake_link`), immutable while runnable and taken once at burial or discard
+// (`stack`), or accessed strictly by the running thread itself (and read once
+// by `after_switch` after `STATE == TERMINATED` and `swap_busy == false`:
 // `segments_state`, `active_ef`, `callback_frame`, `pending_cb_return`,
 // `held_passive_ranks`, `live_guards`, `unwind_covered`, `open_packet_head`,
 // `shadow_pin_head`, `execution_state`, `quantum`, `force_iret`,
@@ -575,7 +580,6 @@ impl Thread {
             .store(layout::state::TERMINATED, Ordering::Release);
         let tid = was_published.then(|| self.cid()[1]);
         let counted = self.counted;
-        let stack = self.stack;
         if let Some(tid) = tid {
             crate::ps::cid::remove(tid);
         }
@@ -583,7 +587,9 @@ impl Thread {
         // this thread ever ran, so its stack is unused and its creation
         // self-reference has not yet been dropped.
         unsafe {
-            mm::stack::free(stack);
+            if let Some(stack) = (*self.stack.get()).take() {
+                mm::stack::free(stack);
+            }
             ob::object::dereference(core::ptr::from_ref(self).cast_mut().cast());
         }
         crate::testhooks::note_thread_stack_freed(counted, true);
@@ -1296,17 +1302,35 @@ pub extern "C" fn ExGetPreviousMode() -> i8 {
 #[cfg(feature = "selftest")]
 /// The stack the running thread is running on: its own, or the last
 /// segment it was given (`ke::expand`).
-pub fn current_stack() -> Stack {
+pub fn current_stack() -> StackBounds {
     let me = CurrentThread::running_any_context();
     active_stack(me.thread())
 }
 
+/// Read-only bounds of `thread`'s own primary stack while the thread is alive.
+fn own_stack_bounds(thread: &Thread) -> StackBounds {
+    // SAFETY: `thread.stack` is populated before the thread can run and is
+    // only taken after `STATE == TERMINATED` (in `discard` or `after_switch`).
+    unsafe {
+        (*thread.stack.get())
+            .as_ref()
+            .map_or(StackBounds::EMPTY, KernelStack::bounds)
+    }
+}
+
 /// The stack `thread` runs on, or will when it next runs.
-fn active_stack(thread: &Thread) -> Stack {
+fn active_stack(thread: &Thread) -> StackBounds {
     let irq = arch::InterruptsOff::new();
     match thread.segments_in_use.get(&irq) {
-        0 => thread.stack,
-        n => thread.segments_state.get(&irq).segments[usize::from(n) - 1],
+        0 => own_stack_bounds(thread),
+        n => {
+            let segs = thread.segments_state.replace(&irq, StackSegments::new());
+            let bounds = segs.segments[usize::from(n) - 1]
+                .as_ref()
+                .map_or(StackBounds::EMPTY, KernelStack::bounds);
+            thread.segments_state.set(&irq, segs);
+            bounds
+        }
     }
 }
 
@@ -1314,21 +1338,36 @@ fn active_stack(thread: &Thread) -> Stack {
 /// then the segments it runs on, outermost first, then those an unwind
 /// left (`pop_segment`): an unwind out of a segment goes on walking,
 /// and running, there after the thread has left it.
-pub fn current_stacks() -> impl Iterator<Item = Stack> {
+pub fn current_stacks() -> impl Iterator<Item = StackBounds> {
     let me = CurrentThread::running_any_context();
     let thread = me.thread();
     let irq = arch::InterruptsOff::new();
-    let own = thread.stack;
+    let own = own_stack_bounds(thread);
     let in_use = usize::from(thread.segments_in_use.get(&irq));
     let left = usize::from(thread.stranded_count.get(&irq));
-    let segs = if in_use == 0 && left == 0 {
-        StackSegments::new()
-    } else {
-        thread.segments_state.get(&irq)
-    };
+    let mut seg_bounds = [StackBounds::EMPTY; MAX_SEGMENTS];
+    let mut stranded_bounds = [StackBounds::EMPTY; MAX_STRANDED];
+    if in_use != 0 || left != 0 {
+        let segs = thread.segments_state.replace(&irq, StackSegments::new());
+        for (dst, src) in seg_bounds.iter_mut().zip(segs.segments.iter()).take(in_use) {
+            if let Some(s) = src {
+                *dst = s.bounds();
+            }
+        }
+        for (dst, src) in stranded_bounds
+            .iter_mut()
+            .zip(segs.stranded.iter())
+            .take(left)
+        {
+            if let Some(s) = src {
+                *dst = s.bounds();
+            }
+        }
+        thread.segments_state.set(&irq, segs);
+    }
     core::iter::once(own)
-        .chain(segs.segments.into_iter().take(in_use))
-        .chain(segs.stranded.into_iter().take(left))
+        .chain(seg_bounds.into_iter().take(in_use))
+        .chain(stranded_bounds.into_iter().take(left))
 }
 
 /// The stack pointer, near enough: the address of a local of the caller.
@@ -1347,22 +1386,22 @@ fn stack_pointer() -> u64 {
 /// `fresh` must be a valid kernel stack allocated by `mm::stack::alloc` and
 /// exclusively owned by the calling thread until popped via
 /// [`pop_segment`] / [`pop_segment_returning`].
-pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
+pub unsafe fn push_segment(fresh: KernelStack) -> Result<(), KernelStack> {
     let me = current();
     let sp = stack_pointer();
-    let (pushed, dead) = {
+    let (rejected, dead) = {
         let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: `me` is the live running thread; at `DISPATCH_LEVEL` nothing else runs on it.
         let thread = unsafe { &*me };
         let irq = arch::InterruptsOff::new();
-        let mut segs = thread.segments_state.get(&irq);
+        let mut segs = thread.segments_state.replace(&irq, StackSegments::new());
         let mut in_use = thread.segments_in_use.get(&irq);
         let mut stranded_count = thread.stranded_count.get(&irq);
         let dead = reap_stranded(&mut segs, in_use, &mut stranded_count, sp);
         let idx = usize::from(in_use);
-        let pushed = idx < MAX_SEGMENTS;
-        if pushed {
-            segs.segments[idx] = fresh;
+        let rejected = if idx < MAX_SEGMENTS {
+            let bounds = fresh.bounds();
+            segs.segments[idx] = Some(fresh);
             segs.entered_from[idx] = sp;
             in_use += 1;
             thread.segments_state.set(&irq, segs);
@@ -1370,15 +1409,20 @@ pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
             thread.stranded_count.set(&irq, stranded_count);
             drop(irq);
             // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
-            unsafe { publish_stack(me, fresh) };
+            unsafe { publish_stack(me, bounds) };
+            None
         } else {
             thread.segments_state.set(&irq, segs);
             thread.stranded_count.set(&irq, stranded_count);
-        }
-        (pushed, dead)
+            Some(fresh)
+        };
+        (rejected, dead)
     };
     dead.free();
-    if pushed { Ok(()) } else { Err(fresh) }
+    match rejected {
+        None => Ok(()),
+        Some(fresh) => Err(fresh),
+    }
 }
 
 /// The running thread is back on the stack it ran on before its last
@@ -1394,38 +1438,45 @@ pub unsafe fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// Must pair with a prior [`push_segment`] on the running thread, and when
 /// `!unwinding` the thread must already have switched back off the popped
 /// segment.
-pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
+pub unsafe fn pop_segment_returning(unwinding: bool) -> Option<KernelStack> {
     let me = current();
     let sp = stack_pointer();
-    let (segment, dead) = {
+    let (returned, dead) = {
         let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: `me` is the live running thread.
         let thread = unsafe { &*me };
         let irq = arch::InterruptsOff::new();
-        let mut segs = thread.segments_state.get(&irq);
+        let mut segs = thread.segments_state.replace(&irq, StackSegments::new());
         let in_use = thread.segments_in_use.get(&irq) - 1;
         let mut stranded_count = thread.stranded_count.get(&irq);
-        let segment = segs.segments[usize::from(in_use)];
+        let segment = segs.segments[usize::from(in_use)]
+            .take()
+            .expect("pop_segment_returning with empty segment slot");
         let next_active = match in_use {
-            0 => thread.stack,
-            n => segs.segments[usize::from(n) - 1],
+            0 => own_stack_bounds(thread),
+            n => segs.segments[usize::from(n) - 1]
+                .as_ref()
+                .map_or(StackBounds::EMPTY, KernelStack::bounds),
         };
         let dead = reap_stranded(&mut segs, in_use, &mut stranded_count, sp);
-        if unwinding {
+        let returned = if unwinding {
             let left = usize::from(stranded_count);
-            segs.stranded[left] = segment;
+            segs.stranded[left] = Some(segment);
             stranded_count += 1;
-        }
+            None
+        } else {
+            Some(segment)
+        };
         thread.segments_state.set(&irq, segs);
         thread.segments_in_use.set(&irq, in_use);
         thread.stranded_count.set(&irq, stranded_count);
         drop(irq);
         // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
         unsafe { publish_stack(me, next_active) };
-        (segment, dead)
+        (returned, dead)
     };
     dead.free();
-    (!unwinding).then_some(segment)
+    returned
 }
 
 /// Pop and free the top expanded-stack segment.
@@ -1442,15 +1493,17 @@ pub unsafe fn pop_segment(unwinding: bool) {
 
 /// Segments taken off a thread, to free once the IRQL is down.
 struct Dead {
-    stacks: [Stack; MAX_STRANDED],
+    stacks: [Option<KernelStack>; MAX_STRANDED],
     count: usize,
 }
 
 impl Dead {
-    fn free(self) {
-        for &segment in &self.stacks[..self.count] {
-            // SAFETY: kernel stack is no longer in use by any thread or CPU.
-            unsafe { mm::stack::free(segment) };
+    fn free(mut self) {
+        for slot in &mut self.stacks[..self.count] {
+            if let Some(segment) = slot.take() {
+                // SAFETY: kernel stack is no longer in use by any thread or CPU.
+                unsafe { mm::stack::free(segment) };
+            }
         }
     }
 }
@@ -1465,24 +1518,26 @@ fn reap_stranded(
     sp: u64,
 ) -> Dead {
     let mut dead = Dead {
-        stacks: [Stack { base: 0, top: 0 }; MAX_STRANDED],
+        stacks: [const { None }; MAX_STRANDED],
         count: 0,
     };
     let in_use = usize::from(segments_in_use);
     let entered = segs.entered_from;
-    let live = |stack: &Stack| {
+    let live = |stack: &KernelStack| {
         core::iter::once(sp)
             .chain(entered[..in_use].iter().copied())
-            .any(|at| (stack.base..stack.top).contains(&at))
+            .any(|at| (stack.base()..stack.top()).contains(&at))
     };
     let mut kept = 0;
     for index in 0..usize::from(*stranded_count) {
-        let stack = segs.stranded[index];
+        let Some(stack) = segs.stranded[index].take() else {
+            continue;
+        };
         if live(&stack) {
-            segs.stranded[kept] = stack;
+            segs.stranded[kept] = Some(stack);
             kept += 1;
         } else {
-            dead.stacks[dead.count] = stack;
+            dead.stacks[dead.count] = Some(stack);
             dead.count += 1;
         }
     }
@@ -1503,7 +1558,7 @@ pub fn segments_in_use() -> usize {
 ///
 /// # Safety
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
-unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
+unsafe fn publish_stack(me: *mut Thread, stack: StackBounds) {
     // SAFETY: per the contract.
     unsafe {
         field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
@@ -1511,7 +1566,7 @@ unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
     // SAFETY: `stack` is the running thread's live kernel stack.
-    unsafe { arch::set_kernel_stack(stack.base, stack.top) };
+    unsafe { arch::set_kernel_stack(stack) };
 }
 
 /// # Safety
@@ -1531,7 +1586,7 @@ unsafe fn set_current(thread: *mut Thread) {
 /// fill in what every thread has.
 #[allow(clippy::too_many_arguments)]
 fn allocate(
-    stack: Stack,
+    stack_bounds: StackBounds,
     entry: Option<Entry>,
     argument: usize,
     thread_priority: u8,
@@ -1542,7 +1597,7 @@ fn allocate(
     let held = ob::object::create_in_place(ob::object::InitPinned::infallible(
         Thread {
             object: ob::object::Opaque::zeroed(),
-            stack,
+            stack: core::cell::UnsafeCell::new(None),
             entry,
             argument,
             wake_link: core::cell::UnsafeCell::new(core::ptr::null_mut()),
@@ -1608,9 +1663,12 @@ fn allocate(
                 super::wait::init_thread(thread);
                 super::mutex::init_thread(thread);
                 field::<u8>(thread, 0).write(layout::THREAD_OBJECT);
-                th.field_ptr(layout::field::INITIAL_STACK).write(stack.top);
-                th.field_ptr(layout::field::STACK_BASE).write(stack.top);
-                th.field_ptr(layout::field::STACK_LIMIT).write(stack.base);
+                th.field_ptr(layout::field::INITIAL_STACK)
+                    .write(stack_bounds.top);
+                th.field_ptr(layout::field::STACK_BASE)
+                    .write(stack_bounds.top);
+                th.field_ptr(layout::field::STACK_LIMIT)
+                    .write(stack_bounds.base);
                 th.atomic_u8(layout::field::PRIORITY)
                     .store(thread_priority, Ordering::Relaxed);
                 th.atomic_u8(layout::field::BASE_PRIORITY)
@@ -1659,9 +1717,22 @@ pub fn register_object_types() {
 
 /// Make the context this processor is running in its idle thread. Once
 /// per processor, on `stack`, before anything else here is used.
-pub fn init_cpu(stack: Stack) -> Result<(), &'static str> {
-    let held = allocate(stack, None, 0, 0, layout::state::RUNNING, true, false)
-        .ok_or("no memory for a thread")?;
+pub fn init_cpu(stack: KernelStack) -> Result<(), &'static str> {
+    let Some(held) = allocate(
+        stack.bounds(),
+        None,
+        0,
+        0,
+        layout::state::RUNNING,
+        true,
+        false,
+    ) else {
+        // Boot/AP stack is currently active on this CPU; cannot free it on OOM.
+        let _ = stack.leak();
+        return Err("no memory for a thread");
+    };
+    // SAFETY: `held` is unpublished and exclusively owned here.
+    unsafe { *held.stack.get() = Some(stack) };
     held.publish_cid();
     let thread = held.into_typed_raw();
     arch::percpu()
@@ -2219,9 +2290,10 @@ fn new_thread(
     let turn = NEXT_IDEAL.fetch_add(1, Ordering::Relaxed);
     let ideal = sched::ideal_processor(allowed, turn).unwrap_or(0);
     let _transition = crate::testhooks::UncountedTransition::begin(!counted);
-    let stack = mm::stack::alloc().ok_or("no memory for a thread's stack")?;
+    let mut stack = mm::stack::alloc().ok_or("no memory for a thread's stack")?;
+    let initial_sp = arch::new_context(&mut stack, start);
     let Some(held) = allocate(
-        stack,
+        stack.bounds(),
         Some(entry),
         argument,
         thread_priority,
@@ -2239,12 +2311,13 @@ fn new_thread(
     let thread = held.into_typed_raw();
     // SAFETY: nothing else has the thread yet; the stack is fresh.
     unsafe {
+        *(*thread).stack.get() = Some(stack);
         field::<u64>(thread, layout::START_ADDRESS).write(entry as *const () as usize as u64);
         field::<u64>(thread, layout::AFFINITY).write(allowed);
         field::<u64>(thread, layout::USER_AFFINITY).write(allowed);
         field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal as u32);
         field::<u32>(thread, layout::USER_IDEAL_PROCESSOR).write(ideal as u32);
-        field::<u64>(thread, layout::KERNEL_STACK).write(arch::new_context(stack.top, start));
+        field::<u64>(thread, layout::KERNEL_STACK).write(initial_sp);
     }
     crate::testhooks::note_thread_created(counted);
     Ok(thread)
@@ -2792,14 +2865,14 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(&*next);
-        arch::set_kernel_stack(next_stack.base, next_stack.top);
+        arch::set_kernel_stack(next_stack);
         let old_proc =
             field::<*mut crate::ps::process::Process>(me, layout::APC_STATE_PROCESS).read();
         let new_proc =
             field::<*mut crate::ps::process::Process>(next, layout::APC_STATE_PROCESS).read();
         if old_proc != new_proc {
-            let dtb = (&*new_proc).directory_table_base();
-            arch::switch_address_space(dtb);
+            let root = (&*new_proc).page_table_root();
+            arch::switch_address_space(root);
         }
         let old_teb = field::<u64>(me, layout::TEB).read();
         let new_teb = field::<u64>(next, layout::TEB).read();
@@ -2850,20 +2923,23 @@ fn after_switch() {
             super::mutex::check_none_held(previous);
             let counted = (*previous).counted;
             let _transition = crate::testhooks::UncountedTransition::begin(!counted);
-            mm::stack::free((*previous).stack);
+            if let Some(stack) = (*(*previous).stack.get()).take() {
+                mm::stack::free(stack);
+            }
             crate::testhooks::note_thread_stack_freed(counted, false);
-            let (in_use, left, segs) = {
+            let segs = {
                 let irq = arch::InterruptsOff::new();
                 let in_use = usize::from((*previous).segments_in_use.get(&irq));
                 let left = usize::from((*previous).stranded_count.get(&irq));
-                let segs = if in_use == 0 && left == 0 {
+                if in_use == 0 && left == 0 {
                     StackSegments::new()
                 } else {
-                    (*previous).segments_state.get(&irq)
-                };
-                (in_use, left, segs)
+                    (*previous)
+                        .segments_state
+                        .replace(&irq, StackSegments::new())
+                }
             };
-            for &segment in segs.segments[..in_use].iter().chain(&segs.stranded[..left]) {
+            for segment in segs.segments.into_iter().chain(segs.stranded).flatten() {
                 mm::stack::free(segment);
             }
             // It has ended: whoever waits for it may go on. They are

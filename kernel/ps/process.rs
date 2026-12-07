@@ -232,11 +232,16 @@ impl Process {
         let _ = self.user.try_init(state);
     }
 
-    /// Physical address of this process's root page table (`KPROCESS.DirectoryTableBase`).
+    /// Typed root page-table capability for this process (`AddressSpace::root_cap`
+    /// for user processes, or `arch::kernel_address_space()` for System).
     #[inline]
-    pub fn directory_table_base(&self) -> u64 {
-        // SAFETY: immutable once initialized in place before publication.
-        unsafe { self.field_ptr(layout::field::DIRECTORY_TABLE_BASE).read() }
+    pub fn page_table_root(&self) -> arch::PageTableRoot {
+        self.space()
+            .map(crate::mm::space::AddressSpace::root_cap)
+            .unwrap_or_else(|| {
+                arch::kernel_address_space()
+                    .expect("Process::page_table_root before kernel_address_space init")
+            })
     }
 
     /// Unique process ID (`EPROCESS.UniqueProcessId`).
@@ -777,7 +782,7 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let token_raw = token.as_ptr();
     crate::se::token::init()?;
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dtb = arch::kernel_address_space();
+    let dtb = arch::kernel_address_space_pa();
     let sys_ref = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
@@ -1189,7 +1194,7 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: 
             // Nested attach: save current attached state in caller's `apc_state`.
             move_apc_state(active, apc_state);
         }
-        arch::switch_address_space((*process).directory_table_base());
+        arch::switch_address_space((*process).page_table_root());
         (&raw mut (*active).Process).write(process.cast());
     }
 }
@@ -1248,7 +1253,7 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
             move_apc_state(apc_state, active);
         }
         let restored = (*active).Process.cast::<Process>();
-        arch::switch_address_space((*restored).directory_table_base());
+        arch::switch_address_space((*restored).page_table_root());
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
@@ -1355,7 +1360,7 @@ pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
         move_apc_state(active, saved);
         index_ptr.write(1);
-        arch::switch_address_space((*process).directory_table_base());
+        arch::switch_address_space((*process).page_table_root());
         (&raw mut (*active).Process).write(process.cast());
     }
 }
@@ -1387,7 +1392,7 @@ pub extern "C" fn KeDetachProcess() {
         move_apc_state(saved, active);
         index_ptr.write(0);
         let restored = (*active).Process.cast::<Process>();
-        arch::switch_address_space((*restored).directory_table_base());
+        arch::switch_address_space((*restored).page_table_root());
         let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
         let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
             || (*restored_kernel_head).Flink != restored_kernel_head;
@@ -2757,7 +2762,7 @@ mod embedded_tests {
         const TEST_VA: u64 = 0x2000_0000;
         let frames_before = mm::free_frame_count();
         let pool_before = pool::usage().blocks - handle::storage().0;
-        let sys_root = arch::kernel_address_space();
+        let sys_root = arch::kernel_address_space_pa();
 
         let p1 = create_minimal(b"space1.exe", system_ref(), false)
             .map_err(|_| "F7: could not create process 1")?;
@@ -2788,7 +2793,7 @@ mod embedded_tests {
         // check isolation on both sides and across firmware_enter/leave.
         // SAFETY: `p1` is live.
         unsafe { KeStackAttachProcess(p1.as_ptr(), st1.as_mut_ptr()) };
-        if current_ptr() != p1.as_ptr() || arch::current_address_space() != s1.root() {
+        if current_ptr() != p1.as_ptr() || arch::current_address_space().pa() != s1.root() {
             // SAFETY: balances `KeStackAttachProcess` above.
             unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
             return Err("F7: top-level attach did not switch process/address space");
@@ -2798,23 +2803,25 @@ mod embedded_tests {
         // Nested attach to p2.
         // SAFETY: `p2` is live.
         unsafe { KeStackAttachProcess(p2.as_ptr(), st2.as_mut_ptr()) };
-        let nested_ok = current_ptr() == p2.as_ptr() && arch::current_address_space() == s2.root();
+        let nested_ok =
+            current_ptr() == p2.as_ptr() && arch::current_address_space().pa() == s2.root();
         let initial_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
         let _ = crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64);
         let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // Firmware call while attached to p2 must switch to System and back.
-        let in_fw = arch::firmware_call(|| arch::current_address_space() == sys_root);
-        let fw_ok = in_fw && arch::current_address_space() == s2.root();
+        let in_fw = arch::firmware_call(|| arch::current_address_space().pa() == sys_root);
+        let fw_ok = in_fw && arch::current_address_space().pa() == s2.root();
 
         // SAFETY: balances nested `KeStackAttachProcess(p2)` above.
         unsafe { KeUnstackDetachProcess(st2.as_mut_ptr()) };
-        let back_p1 = current_ptr() == p1.as_ptr() && arch::current_address_space() == s1.root();
+        let back_p1 =
+            current_ptr() == p1.as_ptr() && arch::current_address_space().pa() == s1.root();
         let read_p1 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // SAFETY: balances outer `KeStackAttachProcess(p1)` above.
         unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
-        let back_sys = current_ptr() == process && arch::current_address_space() == sys_root;
+        let back_sys = current_ptr() == process && arch::current_address_space().pa() == sys_root;
         if !nested_ok || !back_p1 || !back_sys || initial_p2 != 0 {
             return Err("F7: nested attach/detach or address-space isolation failed");
         }

@@ -797,17 +797,14 @@ pub unsafe fn context_switch(save: *mut u64, load: u64) {
     unsafe { nk_context_switch(save, load) }
 }
 
-/// Prepare the stack ending at `stack_top` so that switching to the
+/// Prepare the freshly allocated kernel `stack` so that switching to the
 /// returned stack pointer calls `entry` on it.
-///
-/// # Safety
-/// `stack_top` is the 16-byte-aligned top of a mapped stack nothing else
-/// uses.
-pub unsafe fn new_context(stack_top: u64, entry: extern "C" fn() -> !) -> u64 {
+pub fn new_context(stack: &mut crate::mm::stack::KernelStack, entry: extern "C" fn() -> !) -> u64 {
     // Above the switch's frame, the zero frame record that ends a walk of
     // this stack (see `nk_thread_start`).
-    let sp = stack_top - 16 - FRAME;
-    // SAFETY: per the contract; everything written is inside the stack.
+    let sp = stack.top() - 16 - FRAME;
+    // SAFETY: `stack` is uniquely borrowed (`&mut KernelStack`) and mapped for
+    // at least `KERNEL_STACK_SIZE` bytes; `[sp, stack.top())` lies inside it.
     // The switch "returns" through x30, to the start stub, which finds
     // the entry point in x19, the first register of the frame.
     unsafe {

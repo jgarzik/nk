@@ -7,7 +7,7 @@
 use super::{irql, thread, time};
 use crate::ex::callback;
 use crate::hal::platform;
-use crate::mm::stack::Stack;
+use crate::mm::stack::{KernelStack, StackBounds};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::{arch, mm};
 use core::ffi::c_void;
@@ -52,23 +52,25 @@ pub extern "C" fn KeQueryActiveProcessors() -> usize {
 /// emulated machine with many processors starts them slowly.
 const START_TIMEOUT: u64 = 5 * 10_000_000;
 
-/// The lowest address of the stack each processor started on, which
-/// becomes its idle thread's.
-static STACKS: [nk_ke::BootOnce<u64>; platform::MAX_CPUS] =
-    [const { nk_ke::BootOnce::new() }; platform::MAX_CPUS];
+/// The stack each processor started on, handed off to its idle thread in
+/// [`super::thread::init_cpu`].
+static STACKS: [super::SpinLock<Option<KernelStack>>; platform::MAX_CPUS] =
+    [const { super::SpinLock::new(super::Rank::TableLeaf, None) }; platform::MAX_CPUS];
 
-/// Record the stack processor `number` starts on.
-pub fn set_stack(number: usize, stack: Stack) {
-    STACKS[number].init(stack.base);
+/// Record the stack processor `number` starts on, returning its bounds.
+pub fn set_stack(number: usize, stack: KernelStack) -> StackBounds {
+    let bounds = stack.bounds();
+    let prev = STACKS[number].lock().replace(stack);
+    debug_assert!(prev.is_none(), "CPU {number} boot stack set twice");
+    bounds
 }
 
-/// The stack processor `number` started on.
-pub fn stack_of(number: usize) -> Stack {
-    let base = STACKS[number].try_get().copied().unwrap_or(0);
-    Stack {
-        base,
-        top: base + nk_bootinfo::KERNEL_STACK_SIZE,
-    }
+/// Take ownership of the stack processor `number` started on for its idle thread.
+pub fn take_stack(number: usize) -> KernelStack {
+    STACKS[number]
+        .lock()
+        .take()
+        .expect("CPU boot stack already taken or never set")
 }
 
 /// The mask of running processors.
@@ -130,9 +132,9 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
         }
         super::dpc::prepare_cpu(number)?;
         let stack = mm::stack::alloc().ok_or("no memory for a processor's stack")?;
-        set_stack(number, stack);
-        // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `stack` is exclusively owned.
-        unsafe { arch::cpu_start(number, stack.top) }?;
+        let bounds = set_stack(number, stack);
+        // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `bounds` is exclusively owned.
+        unsafe { arch::cpu_start(number, bounds.top) }?;
         let deadline = time::interrupt_time() + START_TIMEOUT;
         while !is_online(number) {
             if time::interrupt_time() > deadline {
@@ -156,7 +158,7 @@ pub fn ap_main(number: usize) -> ! {
     unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
     time::start_cpu();
     // The stack this processor was started on becomes its idle thread's.
-    if let Err(why) = thread::init_cpu(stack_of(number)) {
+    if let Err(why) = thread::init_cpu(take_stack(number)) {
         panic!("processor {number}: {why}");
     }
     KeNumberProcessors.0.fetch_add(1, Ordering::AcqRel);

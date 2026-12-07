@@ -416,7 +416,7 @@ pub fn set_process_session(proc: &super::process::Process, session_id: u32) -> N
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
         proc.set_session_id_opt(Some(session_id));
         // SAFETY: `sess` was just acquired with a live `process_refs` pin.
-        unsafe { arch::set_session_pdpt(space.root(), (*sess).pdpt) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), (*sess).pdpt) };
         prev
     } else {
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
@@ -453,7 +453,7 @@ pub fn detach_process_session(proc: &super::process::Process) {
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         proc.set_session_id_opt(None);
         // SAFETY: `space.lock()` serializes PML4[498] updates.
-        unsafe { arch::set_session_pdpt(space.root(), 0) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), 0) };
         prev
     } else {
         let prev = proc

@@ -155,7 +155,7 @@ pub fn frame_of(va: u64) -> Option<u64> {
     if !(LOWEST_USER_ADDRESS..USER_PROBE_ADDRESS).contains(&va) {
         return None;
     }
-    if crate::arch::current_address_space() == crate::arch::kernel_address_space()
+    if Some(crate::arch::current_address_space()) == crate::arch::kernel_address_space()
         && firmware(page, PAGE_SIZE as u64)
     {
         return None;
@@ -178,7 +178,7 @@ fn in_range(address: usize, len: usize) -> bool {
     }
     // Only the System process maps firmware runtime regions in the low half;
     // user processes have isolated low-half address spaces.
-    if crate::arch::current_address_space() == crate::arch::kernel_address_space()
+    if Some(crate::arch::current_address_space()) == crate::arch::kernel_address_space()
         && firmware(address as u64, len as u64)
     {
         return false;

@@ -389,7 +389,7 @@ impl IoLockedMdl {
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let start = (va as usize & !(PAGE_SIZE - 1)) as u64;
         let in_user_process =
-            crate::arch::current_address_space() != crate::arch::kernel_address_space();
+            Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
         let is_user_range =
             start < user::USER_PROBE_ADDRESS && (in_user_process || mm::vm::has_vad_at(start));
         if is_user_range {
@@ -433,7 +433,7 @@ impl IoLockedMdl {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let in_user_process =
-            crate::arch::current_address_space() != crate::arch::kernel_address_space();
+            Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
         let any_user = segs
             .iter()
             .any(|&va| (va as u64) < user::USER_PROBE_ADDRESS);
@@ -564,7 +564,7 @@ pub unsafe fn probe_and_lock(
         let start = (*mdl).StartVa as u64;
         let page_count = pages(mdl);
         let in_user_process =
-            crate::arch::current_address_space() != crate::arch::kernel_address_space();
+            Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
         let is_user_range =
             start < user::USER_PROBE_ADDRESS && (in_user_process || mm::vm::has_vad_at(start));
         if is_user_range {
@@ -1339,7 +1339,7 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
     drop(seg_bytes);
     let mode = PreviousMode::from_raw(access_mode);
     let in_user_process =
-        crate::arch::current_address_space() != crate::arch::kernel_address_space();
+        Some(crate::arch::current_address_space()) != crate::arch::kernel_address_space();
     let any_user = segs
         .iter()
         .any(|&va| (va as u64) < user::USER_PROBE_ADDRESS);

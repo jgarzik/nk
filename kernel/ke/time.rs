@@ -613,22 +613,14 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
         return STATUS_NOT_SUPPORTED;
     }
     let area_size = arch::xstate_area_size();
-    let (raw, area) = if area_size > 0 {
-        let raw = mm::pool::alloc(area_size + 64, u32::from_le_bytes(*b"XSta"));
-        if raw.is_null() {
+    let ptr = if area_size > 0 {
+        let Ok(mut area) = crate::rt::try_box(arch::XSaveArea::zeroed()) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let area = arch::xstate_align_area(raw);
-        // SAFETY: `raw` is a fresh pool block of `area_size + 64` bytes, so
-        // `area` is 64-byte aligned with `area_size` writable bytes. Zero the
-        // buffer so `XSAVE_AREA_HEADER` starts clean before `xsave64`.
-        unsafe {
-            core::ptr::write_bytes(area, 0, area_size);
-            arch::xstate_save_mask(area, mask);
-        }
-        (raw, area)
+        };
+        area.save_mask(mask);
+        alloc::boxed::Box::into_raw(area)
     } else {
-        (core::ptr::null_mut(), core::ptr::null_mut())
+        core::ptr::null_mut()
     };
     // SAFETY: per the contract, `xstate_save` is a valid writable `XSTATE_SAVE`.
     unsafe {
@@ -641,8 +633,8 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
                 Mask: mask,
                 Length: area_size as u32,
                 Reserved1: 0,
-                Area: area.cast(),
-                Buffer: raw.cast(),
+                Area: ptr.cast(),
+                Buffer: ptr.cast(),
             },
         });
     }
@@ -664,17 +656,14 @@ pub unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTAT
     // SAFETY: per the contract.
     unsafe {
         let ctx = &(*xstate_save).XStateContext;
-        let area = ctx.Area.cast::<u8>();
-        let raw = ctx.Buffer.cast::<u8>();
+        let raw = ctx.Buffer.cast::<arch::XSaveArea>();
         let mask = ctx.Mask;
-        if !area.is_null() {
-            arch::xstate_restore_mask(area, mask);
-        }
-        if !raw.is_null() {
-            let _ = mm::pool::free(raw);
-        }
         (*xstate_save).XStateContext.Area = core::ptr::null_mut();
         (*xstate_save).XStateContext.Buffer = core::ptr::null_mut();
+        if !raw.is_null() {
+            let area = alloc::boxed::Box::from_raw(raw);
+            area.restore_mask(mask);
+        }
     }
 }
 

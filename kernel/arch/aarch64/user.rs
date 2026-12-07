@@ -750,6 +750,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
         _pad2: 0,
     };
 
+    let cb_top = cb_stack.top();
     // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`;
     // `frame` and `kframe` stay pinned on this outer stack until `NtCallbackReturn`.
     unsafe {
@@ -763,8 +764,8 @@ pub unsafe extern "C" fn KeUserModeCallback(
     }
 
     // SAFETY: `kframe` is pinned on our outer stack; `dispatcher` and `new_sp` are
-    // validated EL0 addresses; `cb_stack.top` is the top of our newly pushed segment.
-    let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp, cb_stack.top) };
+    // validated EL0 addresses; `cb_top` is the top of our newly pushed segment.
+    let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp, cb_top) };
 
     // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack;
     // `frame`, `output_buffer`, and `output_length` are live and writable per contract.
