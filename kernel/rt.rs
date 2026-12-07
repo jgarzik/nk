@@ -140,24 +140,20 @@ pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::sta
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
         let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
-        // SAFETY: `T` is a ZST; `ptr` is aligned and dangling, which matches
-        // `Box::from_raw`'s contract for zero-sized allocations.
-        return Ok(unsafe {
-            ptr.write(value);
-            alloc::boxed::Box::from_raw(ptr)
-        });
+        // SAFETY: `T` is a ZST; writing a zero-sized value to a non-null aligned pointer is valid.
+        unsafe { ptr.write(value) };
+        // SAFETY: `T` is a ZST; `ptr` is aligned and dangling, matching `Box::from_raw`'s contract.
+        return Ok(unsafe { alloc::boxed::Box::from_raw(ptr) });
     }
     // SAFETY: `layout.size() > 0` checked above.
     let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
     if raw.is_null() {
         return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     }
-    // SAFETY: `raw` is a fresh, properly aligned allocation of `Layout::new::<T>()`
-    // from the global allocator.
-    Ok(unsafe {
-        raw.write(value);
-        alloc::boxed::Box::from_raw(raw)
-    })
+    // SAFETY: `raw` is a fresh, properly aligned allocation of `Layout::new::<T>()`.
+    unsafe { raw.write(value) };
+    // SAFETY: `raw` was initialized above and allocated via the global allocator.
+    Ok(unsafe { alloc::boxed::Box::from_raw(raw) })
 }
 
 /// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`

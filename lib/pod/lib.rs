@@ -57,6 +57,10 @@ pub unsafe trait IntoBytes: Copy + 'static {
     /// View `self` as an immutable byte slice of length `size_of::<Self>()`.
     #[inline]
     fn as_bytes(&self) -> &[u8] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "IntoBytes views an owned/borrowed Rust value as bytes"
+        )]
         // SAFETY: `self` is a valid aligned reference to `Self`, and
         // `Self: IntoBytes` guarantees every byte in `0..size_of::<Self>()`
         // is initialized (zero implicit padding).
@@ -79,8 +83,14 @@ impl<T: FromBytes + IntoBytes> Pod for T {}
 /// all-zero bytes) is a valid value of `T`.
 #[inline(always)]
 pub const fn zeroed<T: FromBytes>() -> T {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "nk_pod::zeroed is the sanctioned FromBytes zeroing wrapper"
+    )]
     // SAFETY: `T: FromBytes` guarantees all-zero bytes form a valid `T`.
-    unsafe { core::mem::zeroed() }
+    unsafe {
+        core::mem::zeroed()
+    }
 }
 
 /// View a contiguous Rust slice of [`IntoBytes`] values as an immutable byte
@@ -89,9 +99,15 @@ pub const fn zeroed<T: FromBytes>() -> T {
 #[inline]
 pub fn as_bytes_slice<T: IntoBytes>(slice: &[T]) -> &[u8] {
     let byte_len = core::mem::size_of_val(slice);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reinterprets an existing Rust slice of IntoBytes values as bytes"
+    )]
     // SAFETY: `slice` is a valid Rust slice of `T: IntoBytes`, so all
     // `byte_len` bytes are initialized and readable for the slice's lifetime.
-    unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) }
+    unsafe {
+        core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len)
+    }
 }
 
 /// View a contiguous mutable Rust slice of [`Pod`] values as a mutable byte
@@ -100,9 +116,15 @@ pub fn as_bytes_slice<T: IntoBytes>(slice: &[T]) -> &[u8] {
 #[inline]
 pub fn as_bytes_slice_mut<T: Pod>(slice: &mut [T]) -> &mut [u8] {
     let byte_len = core::mem::size_of_val(slice);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reinterprets an existing uniquely borrowed Rust slice of Pod values as bytes"
+    )]
     // SAFETY: `slice` is a valid uniquely borrowed Rust slice of `T: Pod`, so
     // all `byte_len` bytes are initialized, writable, and accept any bit pattern.
-    unsafe { core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), byte_len) }
+    unsafe {
+        core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), byte_len)
+    }
 }
 
 /// Read-only index-based view of a byte sequence.
@@ -177,6 +199,10 @@ pub trait ByteSource {
             return None;
         }
         let mut uninit = core::mem::MaybeUninit::<T>::uninit();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stack-local MaybeUninit<T> byte view owned exclusively by read_pod"
+        )]
         // SAFETY: `uninit` is writable for `size` bytes; `copy_at` initializes
         // every byte when returning `true`, and `T: FromBytes` accepts every
         // bit pattern.

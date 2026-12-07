@@ -227,7 +227,10 @@ unsafe fn send(
 ) -> (NTSTATUS, usize) {
     // SAFETY: per the contract.
     unsafe {
-        (*crate::io::irp::next_location(request)).Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+        crate::io::irp::DrvIrp::from_driver(request)
+            .next_location()
+            .unwrap()
+            .or_flags(SL_OVERRIDE_VERIFY_VOLUME);
         if crate::io::irp::IofCallDriver(top, request) == STATUS_PENDING {
             crate::ke::wait::wait(Some(done.cast()), None);
         }

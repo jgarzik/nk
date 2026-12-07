@@ -98,26 +98,26 @@ fn tell_all(watches: Option<Vec<Watch<Telling>>>, status: NTSTATUS) {
 /// The parts of `telling` are what `ZwNotifyChangeKey` was given, still
 /// valid, and the event is referenced.
 unsafe fn tell(telling: Telling, status: NTSTATUS) {
-    // SAFETY: per the contract. The work item and sync event are signalled
-    // last: their waiters may free the rest.
-    unsafe {
-        if let Some(ref sync) = telling.sync {
-            sync.status.store(status, Ordering::Release);
-        }
-        if let Some(deferred_iosb) = telling.status_block {
-            let iosb = IO_STATUS_BLOCK {
-                Status: status,
-                Information: 0,
-            };
-            deferred_iosb.complete_iosb(iosb).ok();
-        }
-        if let Some(ref event) = telling.event {
-            wait::set_event_raw(event.as_ptr(), 0);
-        }
-        if let Some(ref sync) = telling.sync {
-            sync.ev.as_ref().set();
-        }
-        if telling.work_item != 0 {
+    if let Some(ref sync) = telling.sync {
+        sync.status.store(status, Ordering::Release);
+    }
+    if let Some(deferred_iosb) = telling.status_block {
+        let iosb = IO_STATUS_BLOCK {
+            Status: status,
+            Information: 0,
+        };
+        deferred_iosb.complete_iosb(iosb).ok();
+    }
+    if let Some(ref event) = telling.event {
+        // SAFETY: `event` is a live referenced `KEVENT` captured at registration.
+        unsafe { wait::set_event_raw(event.as_ptr(), 0) };
+    }
+    if let Some(ref sync) = telling.sync {
+        sync.ev.as_ref().set();
+    }
+    if telling.work_item != 0 {
+        // SAFETY: queued last after status/event publication; caller owns the work item.
+        unsafe {
             work::ExQueueWorkItem(
                 core::ptr::with_exposed_provenance_mut(telling.work_item),
                 telling.queue,
@@ -192,13 +192,11 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
         fn drop(&mut self) {
             let ptr = self.cookie.replace(core::ptr::null_mut());
             if !ptr.is_null() {
-                // SAFETY: callback unwound before returning; clear output and
-                // release the pool cookie we allocated above.
-                unsafe {
-                    self.handle_out.write_unaligned(core::ptr::null_mut());
-                    let freed = pool::free(ptr);
-                    debug_assert!(freed.is_ok());
-                }
+                // SAFETY: callback unwound before returning; clear caller output handle.
+                unsafe { self.handle_out.write_unaligned(core::ptr::null_mut()) };
+                // SAFETY: pool cookie was allocated exclusively in `CmRegisterMachineHiveLoadedNotification`.
+                let freed = unsafe { pool::free(ptr) };
+                debug_assert!(freed.is_ok());
             }
         }
     }

@@ -62,7 +62,7 @@ fn find_started(prefix: &str) -> Option<node::Node> {
     let want = prefix.to_ascii_uppercase();
     all_nodes()
         .into_iter()
-        .find(|n| n.state == State::Started && n.instance.to_ascii_uppercase().starts_with(&want))
+        .find(|n| n.state() == State::Started && n.instance.to_ascii_uppercase().starts_with(&want))
 }
 
 fn find_any(prefix: &str) -> Option<node::Node> {
@@ -97,7 +97,7 @@ pub(super) fn verify_empty_xhci() -> Result<(), &'static str> {
                 kprintln!(
                     "usb: node {} state={:?} problem={} svc={:?}",
                     n.instance,
-                    n.state,
+                    n.state(),
                     n.problem,
                     n.service
                 );
@@ -198,7 +198,7 @@ pub(super) fn hotplug_lifecycle() -> Result<(), &'static str> {
                 kprintln!(
                     "usb: node {} state={:?} problem={} svc={:?}",
                     n.instance,
-                    n.state,
+                    n.state(),
                     n.problem,
                     n.service
                 );
@@ -279,13 +279,13 @@ pub(super) fn hotplug_lifecycle() -> Result<(), &'static str> {
     // in SurpriseRemoved (not prematurely removed) while our handle is open.
     if !wait_until(15_000, || {
         interface::enabled_of(&GUID_DEVINTERFACE_KEYBOARD).is_empty()
-            && find_any("HID\\VID_0627").is_some_and(|n| n.state == State::SurpriseRemoved)
+            && find_any("HID\\VID_0627").is_some_and(|n| n.state() == State::SurpriseRemoved)
     }) {
         file::close(handle);
         pending.wait().ok();
         return Err("USB keyboard did not enter SurpriseRemoved with interface disabled");
     }
-    if !find_any("HID\\VID_0627").is_some_and(|n| n.state == State::SurpriseRemoved) {
+    if !find_any("HID\\VID_0627").is_some_and(|n| n.state() == State::SurpriseRemoved) {
         file::close(handle);
         pending.wait().ok();
         return Err("HID keyboard node did not remain in SurpriseRemoved while handle open");

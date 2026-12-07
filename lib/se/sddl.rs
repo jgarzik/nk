@@ -78,7 +78,8 @@ const RIGHTS: [(&str, u32); 19] = [
 
 /// A SID's bytes.
 fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 4 * subs.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(8 + 4 * subs.len()).ok();
     out.extend([1, subs.len() as u8, 0, 0, 0, 0, 0, authority]);
     for sub in subs {
         out.extend(sub.to_le_bytes());
@@ -170,7 +171,8 @@ fn parse_ace(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     let flags = parse_ace_flags(flags)?;
     let mask = parse_rights(rights)?;
     let sid = parse_sid(account)?;
-    let mut ace = Vec::with_capacity(8 + sid.len());
+    let mut ace = Vec::new();
+    ace.try_reserve_exact(8 + sid.len()).ok();
     ace.extend([kind, flags]);
     ace.extend(((8 + sid.len()) as u16).to_le_bytes());
     ace.extend(mask.to_le_bytes());

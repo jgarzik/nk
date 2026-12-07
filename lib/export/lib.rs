@@ -573,6 +573,10 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "host-only build-time code generator"
+    )]
     let mut code = String::with_capacity(256 * 1024);
     writeln!(
         code,
@@ -815,6 +819,10 @@ pub fn generate_from_dir(defs_dir: &Path, out_file: &Path) -> Result<Vec<PathBuf
     }
     paths.sort();
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "host-only build-time code generator"
+    )]
     let mut specs = Vec::with_capacity(paths.len());
     for path in &paths {
         let file_name = path

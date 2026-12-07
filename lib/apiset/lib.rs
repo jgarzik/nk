@@ -116,10 +116,13 @@ pub fn build(entries: &[Entry<'_>]) -> Vec<u8> {
     let total_values: usize = entries.iter().map(|e| e.hosts.len()).sum();
     let strings_start = values_start + total_values * VALUE_SIZE;
 
-    let mut out = Vec::with_capacity(strings_start + count * 64 + count * HASH_SIZE);
+    let mut out = Vec::new();
+    out.try_reserve_exact(strings_start + count * 64 + count * HASH_SIZE)
+        .ok();
     out.resize(strings_start, 0);
 
-    let mut hashes: Vec<(u32, u32)> = Vec::with_capacity(count);
+    let mut hashes: Vec<(u32, u32)> = Vec::new();
+    hashes.try_reserve_exact(count).ok();
     let mut val_cursor = values_start;
 
     for (idx, entry) in entries.iter().enumerate() {
@@ -189,10 +192,14 @@ pub fn default_map() -> Vec<u8> {
 /// target (`""`) in `apisetschema.dll` so `ApiSetQueryApiSetPresence` /
 /// `Is*Present()` stubs return `FALSE` cleanly (as on WinPE / Server Core).
 pub fn build_filtered_map(mut has_host: impl FnMut(&str) -> bool) -> Vec<u8> {
-    let mut host_storage: Vec<Vec<Host<'static>>> = Vec::with_capacity(contracts::CONTRACTS.len());
+    let mut host_storage: Vec<Vec<Host<'static>>> = Vec::new();
+    host_storage
+        .try_reserve_exact(contracts::CONTRACTS.len())
+        .ok();
     for entry in contracts::CONTRACTS {
         let is_ext = entry.name.len() >= 7 && entry.name[..7].eq_ignore_ascii_case("ext-ms-");
-        let mut hosts = Vec::with_capacity(entry.hosts.len());
+        let mut hosts = Vec::new();
+        hosts.try_reserve_exact(entry.hosts.len()).ok();
         for host in entry.hosts {
             let target = if is_ext && !host.target.is_empty() && !has_host(host.target) {
                 ""

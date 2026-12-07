@@ -117,7 +117,8 @@ pub fn resolved(
         Some((_, group)) if sid == CREATOR_GROUP => group,
         _ => sid,
     };
-    let mut bytes = Vec::with_capacity(8 + sid.len());
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(8 + sid.len()).ok();
     bytes.extend([ace.kind, flags]);
     bytes.extend((8 + sid.len() as u16).to_le_bytes());
     bytes.extend(map_generic(mask, mapping).to_le_bytes());
@@ -129,9 +130,11 @@ pub fn resolved(
 /// list can hold.
 pub fn build(revision: u8, entries: &[Vec<u8>]) -> Option<Vec<u8>> {
     let size = ACL_HEADER + entries.iter().map(Vec::len).sum::<usize>();
-    let mut acl = Vec::with_capacity(size);
+    let size_u16 = u16::try_from(size).ok()?;
+    let mut acl = Vec::new();
+    acl.try_reserve_exact(size).ok()?;
     acl.extend([revision, 0]);
-    acl.extend(u16::try_from(size).ok()?.to_le_bytes());
+    acl.extend(size_u16.to_le_bytes());
     // Fewer entries than bytes.
     acl.extend((entries.len() as u16).to_le_bytes());
     acl.extend([0, 0]);

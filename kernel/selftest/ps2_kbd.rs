@@ -145,7 +145,7 @@ fn ps2_kbd_live() -> Result<(), &'static str> {
     // Wait for ACPI\PNP0303 (QEMU q35 i8042 PS/2 keyboard) to reach Started.
     let started = wait_until(10_000, || {
         node::all().into_iter().filter_map(node::get).any(|n| {
-            n.state == State::Started && n.instance.to_ascii_uppercase().contains("PNP0303")
+            n.state() == State::Started && n.instance.to_ascii_uppercase().contains("PNP0303")
         })
     });
     if !started {
@@ -156,7 +156,7 @@ fn ps2_kbd_live() -> Result<(), &'static str> {
                 kprintln!(
                     "ps2: node {} state={:?} problem={} svc={:?}",
                     n.instance,
-                    n.state,
+                    n.state(),
                     n.problem,
                     n.service
                 );

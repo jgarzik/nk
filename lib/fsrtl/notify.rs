@@ -93,7 +93,12 @@ pub fn match_watch_path(
         return None;
     }
 
-    let mut out = Vec::with_capacity(rel.len() + stream_name.map_or(0, |s| s.len() + 1));
+    let mut out = Vec::new();
+    out.try_reserve_exact(
+        rel.len()
+            .checked_add(stream_name.map_or(0, |s| s.len() + 1))?,
+    )
+    .ok()?;
     out.extend_from_slice(rel);
     if let Some(stream) = stream_name
         && !stream.is_empty()

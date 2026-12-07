@@ -10,6 +10,16 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
 
 pub mod exports;
 pub mod modules;
@@ -73,21 +83,27 @@ pub enum PeError {
 }
 
 fn u16_at(d: &[u8], off: usize) -> Result<u16, PeError> {
-    let b = d.get(off..off.checked_add(2).ok_or(PeError::OutOfBounds)?);
-    b.map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .ok_or(PeError::OutOfBounds)
+    let b = d
+        .get(off..)
+        .and_then(|s| s.first_chunk::<2>())
+        .ok_or(PeError::OutOfBounds)?;
+    Ok(u16::from_le_bytes(*b))
 }
 
 fn u32_at(d: &[u8], off: usize) -> Result<u32, PeError> {
-    let b = d.get(off..off.checked_add(4).ok_or(PeError::OutOfBounds)?);
-    b.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or(PeError::OutOfBounds)
+    let b = d
+        .get(off..)
+        .and_then(|s| s.first_chunk::<4>())
+        .ok_or(PeError::OutOfBounds)?;
+    Ok(u32::from_le_bytes(*b))
 }
 
 fn u64_at(d: &[u8], off: usize) -> Result<u64, PeError> {
-    let b = d.get(off..off.checked_add(8).ok_or(PeError::OutOfBounds)?);
-    b.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
-        .ok_or(PeError::OutOfBounds)
+    let b = d
+        .get(off..)
+        .and_then(|s| s.first_chunk::<8>())
+        .ok_or(PeError::OutOfBounds)?;
+    Ok(u64::from_le_bytes(*b))
 }
 
 fn put_u64(d: &mut [u8], off: usize, v: u64) -> Result<(), PeError> {
@@ -110,7 +126,7 @@ pub fn cstr_at(image: &[u8], rva: u32) -> Result<&[u8], PeError> {
         .iter()
         .position(|&b| b == 0)
         .ok_or(PeError::OutOfBounds)?;
-    Ok(&tail[..len])
+    tail.get(..len).ok_or(PeError::OutOfBounds)
 }
 
 /// A data directory entry: where a table lives in the mapped image.
@@ -192,47 +208,51 @@ fn read_headers(file: &[u8]) -> Result<(Headers, usize, usize), PeError> {
         return Err(PeError::BadHeader);
     }
     let coff = pe_end;
+    let add = |base: usize, delta: usize| base.checked_add(delta).ok_or(PeError::BadHeader);
     let machine = hdr(u16_at(file, coff))?;
-    let nsections = hdr(u16_at(file, coff + 2))? as usize;
-    let timestamp = hdr(u32_at(file, coff + 4))?;
-    let opt_size = hdr(u16_at(file, coff + 16))? as usize;
-    let opt = coff.checked_add(20).ok_or(PeError::BadHeader)?;
+    let nsections = hdr(u16_at(file, add(coff, 2)?))? as usize;
+    let timestamp = hdr(u32_at(file, add(coff, 4)?))?;
+    let opt_size = hdr(u16_at(file, add(coff, 16)?))? as usize;
+    let opt = add(coff, 20)?;
     if opt_size < 112 {
         return Err(PeError::BadHeader);
     }
-    let sections_off = opt.checked_add(opt_size).ok_or(PeError::BadHeader)?;
+    let sections_off = add(opt, opt_size)?;
     if hdr(u16_at(file, opt))? != 0x20B {
         return Err(PeError::NotPe32Plus);
     }
-    let max_dirs = (opt_size - 112) / 8;
-    let ndirs = (hdr(u32_at(file, opt + 108))? as usize)
+    let max_dirs = opt_size.saturating_sub(112) >> 3;
+    let ndirs = (hdr(u32_at(file, add(opt, 108)?))? as usize)
         .min(16)
         .min(max_dirs);
     let mut dirs = [DataDir::default(); 16];
     for (i, d) in dirs.iter_mut().enumerate().take(ndirs) {
-        d.rva = hdr(u32_at(file, opt + 112 + 8 * i))?;
-        d.size = hdr(u32_at(file, opt + 116 + 8 * i))?;
+        let dir_off = add(opt, 112)?
+            .checked_add(i.checked_mul(8).ok_or(PeError::BadHeader)?)
+            .ok_or(PeError::BadHeader)?;
+        d.rva = hdr(u32_at(file, dir_off))?;
+        d.size = hdr(u32_at(file, add(dir_off, 4)?))?;
     }
     let headers = Headers {
         machine,
         timestamp,
-        characteristics: hdr(u16_at(file, coff + 18))?,
-        image_base: hdr(u64_at(file, opt + 24))?,
-        entry_rva: hdr(u32_at(file, opt + 16))?,
-        size_of_image: hdr(u32_at(file, opt + 56))?,
-        size_of_headers: hdr(u32_at(file, opt + 60))?,
-        section_alignment: hdr(u32_at(file, opt + 32))?,
-        file_alignment: hdr(u32_at(file, opt + 36))?,
-        major_os_version: hdr(u16_at(file, opt + 40))?,
-        minor_os_version: hdr(u16_at(file, opt + 42))?,
-        major_subsystem_version: hdr(u16_at(file, opt + 48))?,
-        minor_subsystem_version: hdr(u16_at(file, opt + 50))?,
-        checksum: hdr(u32_at(file, opt + 64))?,
-        subsystem: hdr(u16_at(file, opt + 68))?,
-        dll_characteristics: hdr(u16_at(file, opt + 70))?,
-        size_of_stack_reserve: hdr(u64_at(file, opt + 72))?,
-        size_of_stack_commit: hdr(u64_at(file, opt + 80))?,
-        loader_flags: hdr(u32_at(file, opt + 104))?,
+        characteristics: hdr(u16_at(file, add(coff, 18)?))?,
+        image_base: hdr(u64_at(file, add(opt, 24)?))?,
+        entry_rva: hdr(u32_at(file, add(opt, 16)?))?,
+        size_of_image: hdr(u32_at(file, add(opt, 56)?))?,
+        size_of_headers: hdr(u32_at(file, add(opt, 60)?))?,
+        section_alignment: hdr(u32_at(file, add(opt, 32)?))?,
+        file_alignment: hdr(u32_at(file, add(opt, 36)?))?,
+        major_os_version: hdr(u16_at(file, add(opt, 40)?))?,
+        minor_os_version: hdr(u16_at(file, add(opt, 42)?))?,
+        major_subsystem_version: hdr(u16_at(file, add(opt, 48)?))?,
+        minor_subsystem_version: hdr(u16_at(file, add(opt, 50)?))?,
+        checksum: hdr(u32_at(file, add(opt, 64)?))?,
+        subsystem: hdr(u16_at(file, add(opt, 68)?))?,
+        dll_characteristics: hdr(u16_at(file, add(opt, 70)?))?,
+        size_of_stack_reserve: hdr(u64_at(file, add(opt, 72)?))?,
+        size_of_stack_commit: hdr(u64_at(file, add(opt, 80)?))?,
+        loader_flags: hdr(u32_at(file, add(opt, 104)?))?,
         dirs,
     };
     Ok((headers, sections_off, nsections))
@@ -264,7 +284,7 @@ pub fn image_page_flags(image: &[u8], rva: u32) -> Option<u32> {
         .as_chunks::<SECTION_HEADER_SIZE>()
         .0
         .iter()
-        .map(|h| section_at(h));
+        .map(section_at);
     page_flags_filtered(&headers, sections, rva, |_| true)
 }
 
@@ -278,7 +298,7 @@ pub fn image_page_flags_without_discardable_init(image: &[u8], rva: u32) -> Opti
         .as_chunks::<SECTION_HEADER_SIZE>()
         .0
         .iter()
-        .map(|h| section_at(h));
+        .map(section_at);
     page_flags_filtered(&headers, sections, rva, |s| !is_discardable_init(s))
 }
 
@@ -298,27 +318,26 @@ pub fn image_page_has_discardable_init(image: &[u8], rva: u32) -> bool {
         return false;
     };
     let page_start = u64::from(rva & !0xFFF);
-    let page_end = page_start + 0x1000;
+    let page_end = page_start.saturating_add(0x1000);
     table
         .as_chunks::<SECTION_HEADER_SIZE>()
         .0
         .iter()
-        .map(|h| section_at(h))
+        .map(section_at)
         .any(|s| {
             if !is_discardable_init(&s) {
                 return false;
             }
             let s_start = u64::from(s.rva);
-            let s_end = s_start + u64::from(s.mem_size());
+            let s_end = s_start.saturating_add(u64::from(s.mem_size()));
             s_start < page_end && s_end > page_start
         })
 }
 
 /// Decode one entry of the section table.
-fn section_at(h: &[u8]) -> Section {
-    let w = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-    let mut name = [0; 8];
-    name.copy_from_slice(&h[..8]);
+fn section_at(h: &[u8; SECTION_HEADER_SIZE]) -> Section {
+    let w = |o: usize| u32_at(h, o).unwrap_or(0);
+    let name = *h.first_chunk::<8>().unwrap_or(&[0; 8]);
     Section {
         name,
         virt_size: w(8),
@@ -339,7 +358,7 @@ fn page_flags_filtered(
     // containing `rva`. This handles both sub-page alignments (e.g. `/ALIGN:128`)
     // and any crafted image with overlapping sections on the same page.
     let page_start = u64::from(rva & !0xFFF);
-    let page_end = page_start + 0x1000;
+    let page_end = page_start.saturating_add(0x1000);
     let mut flags = 0u32;
     let mut matched = false;
     if page_start < u64::from(headers.size_of_headers) {
@@ -351,7 +370,7 @@ fn page_flags_filtered(
             continue;
         }
         let s_start = u64::from(s.rva);
-        let s_end = s_start + u64::from(s.mem_size());
+        let s_end = s_start.saturating_add(u64::from(s.mem_size()));
         if s_start < page_end && s_end > page_start {
             flags |= s.characteristics;
             matched = true;
@@ -401,8 +420,8 @@ impl<'a> Pe<'a> {
             nsections,
         };
         for s in pe.sections() {
-            let mem_end = u64::from(s.rva) + u64::from(s.mem_size());
-            let raw_end = u64::from(s.raw_off) + u64::from(s.raw_size);
+            let mem_end = u64::from(s.rva).saturating_add(u64::from(s.mem_size()));
+            let raw_end = u64::from(s.raw_off).saturating_add(u64::from(s.raw_size));
             if mem_end > u64::from(headers.size_of_image) || raw_end > file_len {
                 return Err(PeError::OutOfBounds);
             }
@@ -427,10 +446,17 @@ impl<'a> Pe<'a> {
     }
 
     pub fn sections(&self) -> impl Iterator<Item = Section> + 'a {
-        let (file, off) = (self.file, self.sections_off);
-        // Bounds were checked in `parse`.
-        (0..self.nsections)
-            .map(move |i| section_at(&file[off + i * SECTION_HEADER_SIZE..][..SECTION_HEADER_SIZE]))
+        let table = self
+            .nsections
+            .checked_mul(SECTION_HEADER_SIZE)
+            .and_then(|bytes| self.sections_off.checked_add(bytes))
+            .and_then(|end| self.file.get(self.sections_off..end))
+            .unwrap_or(&[]);
+        table
+            .as_chunks::<SECTION_HEADER_SIZE>()
+            .0
+            .iter()
+            .map(section_at)
     }
 
     /// Section characteristics (`SCN_MEM_*`) governing the image page at
@@ -484,11 +510,10 @@ impl<'a> Pe<'a> {
             return Some(rva as usize);
         }
         for s in self.sections() {
-            if rva >= s.rva {
-                let delta = rva - s.rva;
-                if delta < s.raw_size {
-                    return s.raw_off.checked_add(delta).map(|o| o as usize);
-                }
+            if let Some(delta) = rva.checked_sub(s.rva)
+                && delta < s.raw_size
+            {
+                return s.raw_off.checked_add(delta).map(|o| o as usize);
             }
         }
         None
@@ -503,13 +528,14 @@ impl<'a> Pe<'a> {
         }
         let mut rva = dir.rva;
         let end = dir.rva.checked_add(dir.size).ok_or(PeError::OutOfBounds)?;
-        while end - rva >= 20 {
+        while end.saturating_sub(rva) >= 20 {
             let Some(off) = self.rva_to_offset(rva) else {
                 break;
             };
-            let desc = self.file.get(off..off + 20).ok_or(PeError::OutOfBounds)?;
-            let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
-            let first_thunk = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+            let desc_end = off.checked_add(20).ok_or(PeError::OutOfBounds)?;
+            let desc = self.file.get(off..desc_end).ok_or(PeError::OutOfBounds)?;
+            let name_rva = u32_at(desc, 12)?;
+            let first_thunk = u32_at(desc, 16)?;
             if name_rva == 0 && first_thunk == 0 {
                 break;
             }
@@ -518,10 +544,11 @@ impl<'a> Pe<'a> {
                 && let Some(tail) = self.file.get(noff..)
                 && let Some(len) = tail.iter().position(|&b| b == 0)
                 && len > 0
+                && let Some(dll) = tail.get(..len)
             {
-                f(&tail[..len]);
+                f(dll);
             }
-            rva += 20;
+            rva = rva.checked_add(20).ok_or(PeError::OutOfBounds)?;
         }
         Ok(())
     }
@@ -543,13 +570,13 @@ pub fn relocate(image: &mut [u8], h: &Headers, new_base: u64) -> Result<(), PeEr
         .ok_or(PeError::OutOfBounds)?;
     while off.checked_add(8).is_some_and(|n| n <= end) {
         let page = u32_at(image, off)? as usize;
-        let block = u32_at(image, off + 4)? as usize;
+        let block = u32_at(image, off.checked_add(4).ok_or(PeError::OutOfBounds)?)? as usize;
         let next_off = off.checked_add(block).ok_or(PeError::OutOfBounds)?;
         if block < 8 || !block.is_multiple_of(2) || next_off > end {
             return Err(PeError::OutOfBounds);
         }
         for i in (8..block).step_by(2) {
-            let entry = u16_at(image, off + i)?;
+            let entry = u16_at(image, off.checked_add(i).ok_or(PeError::OutOfBounds)?)?;
             let at = page
                 .checked_add((entry & 0xFFF) as usize)
                 .ok_or(PeError::OutOfBounds)?;
@@ -629,7 +656,7 @@ impl ImportCursor {
                 .checked_mul(8)
                 .and_then(|o| u32::try_from(o).ok())
                 .and_then(|o| iat.checked_add(o));
-            self.index += 1;
+            self.index = self.index.checked_add(1).ok_or(PeError::OutOfBounds)?;
             return Ok(Some(RawImport {
                 dll_rva,
                 thunk,
@@ -644,7 +671,10 @@ fn symbol(image: &[u8], thunk: u64) -> Result<Symbol<'_>, PeError> {
         return Ok(Symbol::Ordinal(thunk as u16));
     }
     // Skip the 2-byte hint in front of the name.
-    let rva = u32::try_from(thunk + 2).map_err(|_| PeError::OutOfBounds)?;
+    let rva = thunk
+        .checked_add(2)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(PeError::OutOfBounds)?;
     Ok(Symbol::Name(cstr_at(image, rva)?))
 }
 
@@ -687,15 +717,18 @@ pub fn read_cstr_at(
         return Err(PeError::OutOfBounds);
     }
     let mut len = 0usize;
-    while start + len < image.len() {
-        let b = image.get_u8(start + len).ok_or(PeError::OutOfBounds)?;
+    while let Some(pos) = start.checked_add(len) {
+        if pos >= image.len() {
+            break;
+        }
+        let b = image.get_u8(pos).ok_or(PeError::OutOfBounds)?;
         if b == 0 {
             return Ok(len);
         }
-        if len < buf.len() {
-            buf[len] = b;
+        if let Some(slot) = buf.get_mut(len) {
+            *slot = b;
         }
-        len += 1;
+        len = len.checked_add(1).ok_or(PeError::OutOfBounds)?;
     }
     Err(PeError::OutOfBounds)
 }
@@ -747,21 +780,25 @@ pub fn bind_imports_foreign<M: nk_pod::ByteSource + nk_pod::ByteSink>(
                 .and_then(|o| u32::try_from(o).ok())
                 .and_then(|o| iat.checked_add(o))
                 .ok_or(PeError::OutOfBounds)?;
-            cur.index += 1;
+            cur.index = cur.index.checked_add(1).ok_or(PeError::OutOfBounds)?;
 
             let dll_len = read_cstr_at(image, dll_rva, &mut dll_buf)?;
-            let dll = &dll_buf[..dll_len.min(dll_buf.len())];
+            let dll = dll_buf
+                .get(..dll_len.min(dll_buf.len()))
+                .ok_or(PeError::OutOfBounds)?;
             let (sym, name_rva, ordinal) = if thunk & ORDINAL_FLAG != 0 {
                 let ord = thunk as u16;
                 (Symbol::Ordinal(ord), 0u32, ord)
             } else {
-                let rva = u32::try_from(thunk + 2).map_err(|_| PeError::OutOfBounds)?;
+                let rva = thunk
+                    .checked_add(2)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or(PeError::OutOfBounds)?;
                 let sym_len = read_cstr_at(image, rva, &mut sym_buf)?;
-                (
-                    Symbol::Name(&sym_buf[..sym_len.min(sym_buf.len())]),
-                    rva,
-                    0u16,
-                )
+                let sym_slice = sym_buf
+                    .get(..sym_len.min(sym_buf.len()))
+                    .ok_or(PeError::OutOfBounds)?;
+                (Symbol::Name(sym_slice), rva, 0u16)
             };
             let err = || PeError::Unresolved {
                 dll_rva,
@@ -855,10 +892,11 @@ fn unresolved(image: &[u8], dll: &[u8], sym: Symbol<'_>) -> PeError {
 pub fn security_cookie_rva(image: &[u8], h: &Headers, loaded_base: u64) -> Option<u32> {
     let dir = h.dir(DIR_LOAD_CONFIG);
     let size = u32_at(image, dir.rva as usize).ok()? as usize;
-    if dir.size == 0 || size < LOAD_CONFIG_COOKIE + 8 {
+    let min_size = LOAD_CONFIG_COOKIE.checked_add(8)?;
+    if dir.size == 0 || size < min_size {
         return None;
     }
-    let va = u64_at(image, dir.rva as usize + LOAD_CONFIG_COOKIE).ok()?;
+    let va = u64_at(image, (dir.rva as usize).checked_add(LOAD_CONFIG_COOKIE)?).ok()?;
     let rva = va.checked_sub(loaded_base)?;
     let end = rva.checked_add(8)?;
     (va != 0 && end <= u64::from(h.size_of_image)).then_some(rva as u32)

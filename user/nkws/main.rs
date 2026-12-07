@@ -1403,6 +1403,10 @@ fn query_unicast_table(
     }
     // SAFETY: `tbl` was allocated by `GetUnicastIpAddressTable`.
     let n = unsafe { (*tbl).num_entries as usize };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "user-mode test binary reading IP Helper table allocated by GetUnicastIpAddressTable"
+    )]
     // SAFETY: `table` has `n` contiguous `MibUnicastIpAddressRow` entries.
     let rows = unsafe { core::slice::from_raw_parts((*tbl).table.as_ptr(), n) };
     let mut if_index = 0u32;

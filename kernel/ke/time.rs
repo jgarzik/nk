@@ -475,6 +475,12 @@ pub(crate) unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut
     counter_to_time(count, frequency())
 }
 
+/// Read the monotonic performance counter relative to boot (`KeQueryPerformanceCounter`).
+#[inline]
+pub(crate) fn performance_counter() -> i64 {
+    arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64
+}
+
 /// [`NtQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kequeryperformancecounter):
 /// return the monotonic performance counter and optionally its frequency.
 pub(crate) fn query_performance_counter(
@@ -482,7 +488,7 @@ pub(crate) fn query_performance_counter(
     counter: crate::svc::capture::UserOut<'_, i64>,
     frequency_out: crate::svc::capture::UserOut<'_, i64>,
 ) -> NtResult {
-    let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64;
+    let count = performance_counter();
     counter.write(count)?;
     frequency_out.write_opt(frequency() as i64)?;
     Ok(NtSuccess::SUCCESS)

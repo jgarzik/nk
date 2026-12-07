@@ -12,7 +12,6 @@
 pub(crate) mod trace;
 
 use crate::ke::bugcheck::KeBugCheckEx;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_etw::activity;
@@ -88,11 +87,10 @@ unsafe fn register(
     orphan_context: bool,
     handle: *mut REGHANDLE,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let provider = unsafe {
-        handle.write_unaligned(0);
-        provider.read_unaligned()
-    };
+    // SAFETY: caller supplied a writable `REGHANDLE` output slot.
+    unsafe { handle.write_unaligned(0) };
+    // SAFETY: caller supplied a readable `GUID` pointer.
+    let provider = unsafe { provider.read_unaligned() };
     if provider == SECURITY_PROVIDER {
         return STATUS_ACCESS_DENIED;
     }
@@ -194,16 +192,15 @@ pub(crate) unsafe extern "C" fn EtwSetInformation(
                 Some(_) => {}
             }
             // The rules run on a copy: the blob is the driver's memory.
-            let mut blob = Vec::new();
-            if blob.try_reserve_exact(length).is_err() {
+            // SAFETY: per the contract, `information` holds `length` readable bytes.
+            let Some(view) = (unsafe {
+                crate::foreign::ForeignSlice::from_raw(information.cast::<u8>(), length)
+            }) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            let Some(blob) = view.try_to_vec() else {
                 return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            // SAFETY: per the contract, `length` readable bytes; the
-            // copy has room for them.
-            unsafe {
-                core::ptr::copy_nonoverlapping(information.cast::<u8>(), blob.as_mut_ptr(), length);
-                blob.set_len(length);
-            }
+            };
             if !traits::well_formed(&blob) {
                 return STATUS_FILE_CORRUPT_ERROR;
             }
@@ -365,22 +362,22 @@ pub(crate) unsafe extern "C" fn WmiQueryTraceInformation(
 ) -> NTSTATUS {
     /// Where a `WNODE_HEADER` keeps its `HistoricalContext`.
     const HISTORICAL_CONTEXT: usize = 8;
-    // SAFETY: per the contract, the buffer is what the class reads.
-    let read = (!buffer.is_null()).then(|| unsafe {
-        match logger::input(class) {
-            Input::Nothing | Input::Presence => 0,
-            Input::LoggerId => u64::from(buffer.cast::<u32>().read_unaligned()),
-            Input::HistoricalContext => buffer
+    let read = (!buffer.is_null()).then(|| match logger::input(class) {
+        Input::Nothing | Input::Presence => 0,
+        // SAFETY: per the contract, `buffer` holds a readable `u32` logger ID.
+        Input::LoggerId => u64::from(unsafe { buffer.cast::<u32>().read_unaligned() }),
+        Input::HistoricalContext => {
+            let ptr = buffer
                 .cast::<u8>()
-                .add(HISTORICAL_CONTEXT)
-                .cast::<u64>()
-                .read_unaligned(),
-            Input::Name => {
-                let name = buffer.cast::<UNICODE_STRING>();
-                let named = !(&raw const (*name).Buffer).read_unaligned().is_null()
-                    && (&raw const (*name).Length).read_unaligned() != 0;
-                u64::from(named)
-            }
+                .wrapping_add(HISTORICAL_CONTEXT)
+                .cast::<u64>();
+            // SAFETY: per the contract, `buffer` is a readable `WNODE_HEADER`.
+            unsafe { ptr.read_unaligned() }
+        }
+        Input::Name => {
+            // SAFETY: per the contract, `buffer` is a readable `UNICODE_STRING`.
+            let us = unsafe { buffer.cast::<UNICODE_STRING>().read_unaligned() };
+            u64::from(!us.Buffer.is_null() && us.Length != 0)
         }
     });
     let answer = logger::query(&Query {
@@ -390,18 +387,17 @@ pub(crate) unsafe extern "C" fn WmiQueryTraceInformation(
         has_required: !required.is_null(),
         buffer: read,
     });
-    // SAFETY: per the contract; an answer with output passed the
-    // class's check of the length.
-    unsafe {
-        if !required.is_null() {
-            required.write_unaligned(answer.required);
-        }
-        if !information.is_null() {
-            match answer.output {
-                Output::Nothing => {}
-                Output::U32(value) => information.cast::<u32>().write_unaligned(value),
-                Output::U64(value) => information.cast::<u64>().write_unaligned(value),
-            }
+    if !required.is_null() {
+        // SAFETY: per the contract, `required` is writable.
+        unsafe { required.write_unaligned(answer.required) };
+    }
+    if !information.is_null() {
+        match answer.output {
+            Output::Nothing => {}
+            // SAFETY: per the contract; `answer.output` passed the class length check.
+            Output::U32(value) => unsafe { information.cast::<u32>().write_unaligned(value) },
+            // SAFETY: per the contract; `answer.output` passed the class length check.
+            Output::U64(value) => unsafe { information.cast::<u64>().write_unaligned(value) },
         }
     }
     answer.status

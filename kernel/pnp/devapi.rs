@@ -13,8 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{
-    DEVICE_OBJECT, DRIVER_DISPATCH, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, UNICODE_STRING,
+    DEVICE_OBJECT, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL,
+    UNICODE_STRING,
 };
 use nk_ntabi::pnp::DEVPROPKEY;
 use nk_ntabi::status::{
@@ -397,7 +397,7 @@ fn node_status_and_problem(found: &Node) -> (u32, u32) {
     if found.instance.len() >= 5 && found.instance[..5].eq_ignore_ascii_case("ROOT\\") {
         flags |= DN_ROOT_ENUMERATED;
     }
-    if found.state == State::Started {
+    if found.state() == State::Started {
         flags |= DN_STARTED | DN_DRIVER_LOADED;
         (flags, 0)
     } else if found.problem != 0 {
@@ -1316,22 +1316,20 @@ fn handle_open_object_key(caller: Caller<'_>) -> (NTSTATUS, usize) {
 /// Called by the I/O manager with a live `DEVICE_OBJECT` and `IRP`.
 unsafe extern "C" fn complete_ok(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS {
     // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
-    unsafe {
-        let loc = (*req).CurrentStackLocation;
-        if matches!((*loc).MajorFunction, IRP_MJ_CLEANUP | IRP_MJ_CLOSE) {
-            let file_obj = (*loc).FileObject as usize;
-            super::devquery::cleanup_file(file_obj);
-            let mut g = NOTIFICATIONS.lock();
-            g.retain(|&(fo, _)| fo != file_obj);
-            if g.is_empty() {
-                g.shrink_to_fit();
-            }
+    let irp = unsafe { irp::DrvIrp::from_driver(req) };
+    if let Some(loc) = irp.current_location()
+        && matches!(loc.major_function(), IRP_MJ_CLEANUP | IRP_MJ_CLOSE)
+    {
+        let file_obj = loc.file_object() as usize;
+        super::devquery::cleanup_file(file_obj);
+        let mut g = NOTIFICATIONS.lock();
+        g.retain(|&(fo, _)| fo != file_obj);
+        if g.is_empty() {
+            g.shrink_to_fit();
         }
-        (*req).IoStatus.Status = STATUS_SUCCESS;
-        (*req).IoStatus.Information = 0;
-        irp::IofCompleteRequest(req, 0);
     }
-    STATUS_SUCCESS
+    // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
+    unsafe { super::root::complete(req, STATUS_SUCCESS, 0) }
 }
 
 /// Handle IOCTL IRPs on `\Device\DeviceApi`.
@@ -1340,21 +1338,24 @@ unsafe extern "C" fn complete_ok(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTS
 /// Called by the I/O manager with a live `DEVICE_OBJECT` and `IRP`.
 unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS {
     // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
-    let (code, in_len, out_len, sys_buf, type3_in, user_out, file_obj, mode) = unsafe {
-        let loc = (*req).CurrentStackLocation;
-        let params = (*loc).Parameters;
-        let out_len = params[0] as u32;
-        let in_len = params[1] as u32;
-        let code = params[2] as u32;
-        let type3_in = core::ptr::with_exposed_provenance::<u8>(params[3] as usize);
-        let sys_buf = (*req).SystemBuffer;
-        let user_out = (*req).UserBuffer.cast::<u8>();
-        let file_obj = (*loc).FileObject as usize;
-        let mode = crate::io::irp::requestor_mode(req);
-        (
-            code, in_len, out_len, sys_buf, type3_in, user_out, file_obj, mode,
-        )
+    let irp = unsafe { irp::DrvIrp::from_driver(req) };
+    let (code, in_len, out_len, type3_in, file_obj) = match irp.current_location() {
+        Some(loc) => {
+            let params = loc.parameters();
+            (
+                params[2] as u32,
+                params[1] as u32,
+                params[0] as u32,
+                core::ptr::with_exposed_provenance::<u8>(params[3] as usize),
+                loc.file_object() as usize,
+            )
+        }
+        None => (0, 0, 0, core::ptr::null(), 0),
     };
+    let sys_buf = irp.system_buffer();
+    let user_out = irp.user_buffer().cast::<u8>();
+    // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
+    let mode = unsafe { crate::io::irp::requestor_mode(req) };
     let (st, info) = match code {
         super::devquery::IOCTL_DQ_QUERY_CREATE
         | super::devquery::IOCTL_DQ_QUERY_GET_RESULT
@@ -1467,28 +1468,18 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         _ => (STATUS_NOT_SUPPORTED, 0),
     };
     // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
-    unsafe {
-        (*req).IoStatus.Status = st;
-        (*req).IoStatus.Information = info;
-        irp::IofCompleteRequest(req, 0);
-    }
-    st
+    unsafe { super::root::complete(req, st, info) }
 }
 
 /// Register `\Driver\DeviceApi` and create `\Device\DeviceApi`.
 pub(crate) fn init() -> Result<(), &'static str> {
     let drv = driver::builtin_in("\\Driver\\", "DeviceApi", |obj| {
         // SAFETY: fresh driver object being initialized.
-        unsafe {
-            let table = &raw mut (*obj).MajorFunction;
-            let set = |major: u8, f: DRIVER_DISPATCH| {
-                (*table)[usize::from(major)] = crate::ke::seh::DriverFn::some(f);
-            };
-            set(IRP_MJ_CREATE, complete_ok);
-            set(IRP_MJ_CLEANUP, complete_ok);
-            set(IRP_MJ_CLOSE, complete_ok);
-            set(IRP_MJ_DEVICE_CONTROL, ioctl);
-        }
+        let table = unsafe { &mut (*obj).MajorFunction };
+        table[usize::from(IRP_MJ_CREATE)] = crate::ke::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_CLEANUP)] = crate::ke::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_CLOSE)] = crate::ke::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_DEVICE_CONTROL)] = crate::ke::seh::DriverFn::some(ioctl);
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 

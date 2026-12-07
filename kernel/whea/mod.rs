@@ -111,11 +111,17 @@ unsafe extern "C" fn correct_device_driver(
     descriptor: *const WHEA_ERROR_SOURCE_DESCRIPTOR,
     section_length: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; both are unaligned-safe accesses.
-    unsafe {
-        let raw = (&raw const (*descriptor).MaxRawDataLength).read_unaligned();
-        section_length.write_unaligned(nk_whea::device_driver_section_length(raw));
-    }
+    let max_raw_ptr = descriptor
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            WHEA_ERROR_SOURCE_DESCRIPTOR,
+            MaxRawDataLength
+        ))
+        .cast::<u32>();
+    // SAFETY: per the contract; `descriptor` is readable.
+    let raw = unsafe { max_raw_ptr.read_unaligned() };
+    // SAFETY: per the contract; `section_length` is writable.
+    unsafe { section_length.write_unaligned(nk_whea::device_driver_section_length(raw)) };
     STATUS_SUCCESS
 }
 
@@ -135,9 +141,13 @@ unsafe fn leave(id: *mut c_void) {
 unsafe fn set_state(id: u32, block: *mut WHEA_ERROR_SOURCE_DESCRIPTOR, state: u32) {
     let mut sources = SOURCES.lock();
     sources.table.set_state(id, state);
+    let state_ptr = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, State))
+        .cast::<u32>();
     // SAFETY: per the contract; updated under `SOURCES` so state transitions
     // in the table and descriptor never reorder.
-    unsafe { (&raw mut (*block).State).write_unaligned(state) };
+    unsafe { state_ptr.write_unaligned(state) };
 }
 
 /// Add the source `descriptor` describes, whose routines are called
@@ -184,12 +194,11 @@ fn add(
     // Keep the source in `WHEA_ERR_SRC_STATE_STOPPED` until `Initialize`
     // succeeds so concurrent `WheaGetErrorSource` / `WheaRemoveErrorSource`
     // cannot observe or tear down a half-initialized source.
+    let mut initial = *descriptor;
+    initial.ErrorSourceId = id;
+    initial.State = nk_ntabi::whea::WHEA_ERR_SRC_STATE_STOPPED;
     // SAFETY: the block just allocated, of a descriptor's size.
-    unsafe {
-        block.write_unaligned(*descriptor);
-        (&raw mut (*block).ErrorSourceId).write_unaligned(id);
-        (&raw mut (*block).State).write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_STOPPED);
-    }
+    unsafe { block.write_unaligned(initial) };
     let routines = SOURCES.lock().configurations.routines(kind);
     let (initialize, arguments) = if kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
         // SAFETY: the member a device driver's descriptor has.
@@ -344,12 +353,13 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
         };
         let block: *mut WHEA_ERROR_SOURCE_DESCRIPTOR =
             core::ptr::with_exposed_provenance_mut(source.descriptor);
+        let state_ptr = block
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, State))
+            .cast::<u32>();
         // SAFETY: the source's descriptor, which is never freed; updated under
         // `SOURCES` alongside `begin_remove`.
-        unsafe {
-            (&raw mut (*block).State)
-                .write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_REMOVE_PENDING);
-        }
+        unsafe { state_ptr.write_unaligned(nk_ntabi::whea::WHEA_ERR_SRC_STATE_REMOVE_PENDING) };
         (source, block)
     };
     while SOURCES.lock().table.retire(id) == Retire::Busy {
@@ -359,32 +369,58 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
         unsafe { wait::KeDelayExecutionThread(KERNEL_MODE, 0, &raw const interval) };
     }
     let configured = SOURCES.lock().configurations.routines(source.kind);
-    // SAFETY: the source's descriptor. `Uninitialize(Context)` is a
-    // driver's, called once, at the caller's IRQL, with no lock held:
-    // a device driver's is in its descriptor, another kind's is the
-    // one configured for the kind.
-    unsafe {
-        if source.kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
-            let driver = &raw mut (*block).Info.DeviceDriverDescriptor;
-            let uninitialize = (&raw const (*driver).Config.Uninitialize).read_unaligned();
-            if !uninitialize.is_null() {
+    if source.kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
+        let driver_base = block
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Info));
+        let uninit_ptr = driver_base
+            .wrapping_add(
+                core::mem::offset_of!(nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR, Config)
+                    + core::mem::offset_of!(
+                        nk_ntabi::whea::WHEA_ERROR_SOURCE_CONFIGURATION_DD,
+                        Uninitialize
+                    ),
+            )
+            .cast::<*mut c_void>();
+        // SAFETY: the source's descriptor is never freed.
+        let uninitialize = unsafe { uninit_ptr.read_unaligned() };
+        if !uninitialize.is_null() {
+            // SAFETY: driver's `Uninitialize(Context)`, called once with no lock held.
+            unsafe {
                 seh::call(
                     uninitialize.addr(),
                     [source.context, 0, 0, 0],
                     &Guard::Nothing,
                 );
             }
-            // The packets the kernel allocated are freed and the
-            // descriptor names none; packets a caller's descriptor
-            // brought are the caller's, and stay.
-            let [buffer, states]: [*mut u8; 2] =
-                source.packets.map(core::ptr::with_exposed_provenance_mut);
-            if !buffer.is_null() {
-                free_packets(buffer, states);
-                (&raw mut (*driver).PacketBuffer).write_unaligned(core::ptr::null_mut());
-                (&raw mut (*driver).PacketStateBuffer).write_unaligned(core::ptr::null_mut());
-            }
-        } else if configured.uninitialize != 0 {
+        }
+        // The packets the kernel allocated are freed and the
+        // descriptor names none; packets a caller's descriptor
+        // brought are the caller's, and stay.
+        let [buffer, states]: [*mut u8; 2] =
+            source.packets.map(core::ptr::with_exposed_provenance_mut);
+        if !buffer.is_null() {
+            free_packets(buffer, states);
+            let pkt_buf_ptr = driver_base
+                .wrapping_add(core::mem::offset_of!(
+                    nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR,
+                    PacketBuffer
+                ))
+                .cast::<*mut u8>();
+            let pkt_state_ptr = driver_base
+                .wrapping_add(core::mem::offset_of!(
+                    nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR,
+                    PacketStateBuffer
+                ))
+                .cast::<*mut u8>();
+            // SAFETY: descriptor is never freed and removal owns packet teardown.
+            unsafe { pkt_buf_ptr.write_unaligned(core::ptr::null_mut()) };
+            // SAFETY: descriptor is never freed and removal owns packet teardown.
+            unsafe { pkt_state_ptr.write_unaligned(core::ptr::null_mut()) };
+        }
+    } else if configured.uninitialize != 0 {
+        // SAFETY: configured `Uninitialize(Context)` for this source kind, no lock held.
+        unsafe {
             seh::call(
                 configured.uninitialize,
                 [source.context, 0, 0, 0],
@@ -393,8 +429,12 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
         }
     }
     let mut sources = SOURCES.lock();
+    let state_ptr = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, State))
+        .cast::<u32>();
     // SAFETY: the source's descriptor, updated under `SOURCES` before `forget`.
-    unsafe { (&raw mut (*block).State).write_unaligned(WHEA_ERR_SRC_STATE_REMOVED) };
+    unsafe { state_ptr.write_unaligned(WHEA_ERR_SRC_STATE_REMOVED) };
     sources.table.forget(id);
     sources.kept += 1;
     drop(sources);
@@ -529,12 +569,20 @@ struct DriverReport {
 
 /// RAII pin holding an active-call (`busy`) reference on a WHEA source so
 /// `WheaRemoveErrorSource` cannot tear down its descriptor/packets concurrently.
+#[must_use = "SourcePin releases the WHEA source busy count on drop"]
 struct SourcePin(u32);
 
 impl Drop for SourcePin {
     fn drop(&mut self) {
         SOURCES.lock().table.leave(self.0);
     }
+}
+
+/// Pin a started error source in `SOURCES`, returning both its metadata and an
+/// RAII [`SourcePin`] so every exit path (including kind mismatch) releases it.
+fn enter_started_pin(id: u32) -> Option<(nk_whea::Source, SourcePin)> {
+    let source = SOURCES.lock().table.enter_started(id)?;
+    Some((source, SourcePin(id)))
 }
 
 /// Make the error record of a device driver's report and log its
@@ -544,45 +592,42 @@ impl Drop for SourcePin {
 /// `data` is readable for `data_length` bytes, `section_type` points to
 /// a GUID, and `device_name` is null or NUL-terminated.
 unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
-    let source = {
-        let mut sources = SOURCES.lock();
-        let Some(source) = sources.table.enter_started(report.id) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        if source.kind != WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
-            sources.table.leave(report.id);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        source
+    let Some((source, _pin)) = enter_started_pin(report.id) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let _pin = SourcePin(report.id);
+    if source.kind != WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     if report.log_length > nk_whea::MAX_LOG_DATA {
         // Windows' routine copies the log data to nowhere then.
         bugcheck::KeBugCheckEx(0x50, 0, 1, 0, 0);
     }
-    let block: *const WHEA_ERROR_SOURCE_DESCRIPTOR =
-        core::ptr::with_exposed_provenance(source.descriptor);
-    // SAFETY: the descriptor of a started source, pinned by `_pin`; copies of
-    // what it holds, since drivers may write it.
-    let (driver, max_raw) = unsafe {
-        (
-            (&raw const (*block).Info.DeviceDriverDescriptor).read_unaligned(),
-            (&raw const (*block).MaxRawDataLength).read_unaligned(),
-        )
-    };
+    let block: *const u8 = core::ptr::with_exposed_provenance(source.descriptor);
+    let driver_ptr = block
+        .wrapping_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Info))
+        .cast::<nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR>();
+    let max_raw_ptr = block
+        .wrapping_add(core::mem::offset_of!(
+            WHEA_ERROR_SOURCE_DESCRIPTOR,
+            MaxRawDataLength
+        ))
+        .cast::<u32>();
+    // SAFETY: descriptor of a started source pinned by `_pin`; copy since drivers may write it.
+    let driver = unsafe { driver_ptr.read_unaligned() };
+    // SAFETY: descriptor of a started source pinned by `_pin`.
+    let max_raw = unsafe { max_raw_ptr.read_unaligned() };
     if !nk_whea::device_driver_report_fits(&driver, max_raw, report.data_length, report.log_length)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: per the contract.
-    let (data_view, section_type) = unsafe {
-        let Some(view) =
-            crate::foreign::ForeignSlice::from_raw(report.data, report.data_length as usize)
-        else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        (view, report.section_type.read_unaligned())
+    // SAFETY: caller supplied `report.data` readable for `report.data_length` bytes.
+    let Some(data_view) = (unsafe {
+        crate::foreign::ForeignSlice::from_raw(report.data, report.data_length as usize)
+    }) else {
+        return STATUS_INVALID_PARAMETER;
     };
+    // SAFETY: caller supplied a readable `GUID` at `report.section_type`.
+    let section_type = unsafe { report.section_type.read_unaligned() };
     let mut name = [0u8; 19];
     let mut name_length = 0;
     if !report.device_name.is_null() {
@@ -607,8 +652,13 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
             core::str::from_utf8(&name[..name_length]).unwrap_or("?")
         );
         if let Some(context) = report.fatal {
-            // SAFETY: the descriptor, which is never freed.
-            let guid = unsafe { &raw const (*block).Info.DeviceDriverDescriptor.SourceGuid };
+            let guid = block.wrapping_add(
+                core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Info)
+                    + core::mem::offset_of!(
+                        nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR,
+                        SourceGuid
+                    ),
+            );
             bugcheck::KeBugCheckEx(
                 0x124,
                 WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
@@ -649,8 +699,10 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
         // source's GUID, the driver's own word. The record is never
         // freed: it is the stop's second parameter.
         let record = record.leak();
-        // SAFETY: the descriptor, which is never freed.
-        let guid = unsafe { &raw const (*block).Info.DeviceDriverDescriptor.SourceGuid };
+        let guid = block.wrapping_add(
+            core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Info)
+                + core::mem::offset_of!(nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR, SourceGuid),
+        );
         bugcheck::KeBugCheckEx(
             0x124,
             WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,

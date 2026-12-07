@@ -262,7 +262,10 @@ unsafe fn read(request: *mut IRP) -> NTSTATUS {
         (*location).Control |= SL_PENDING_RETURNED;
         for (a, (start, len)) in associated.into_iter().zip(parts) {
             (*a).UserBuffer = (*request).UserBuffer.cast::<u8>().add(start).cast();
-            let next = irp::next_location(a);
+            let next = irp::DrvIrp::from_driver(a)
+                .next_location()
+                .unwrap()
+                .as_ptr();
             (*next).MajorFunction = IRP_MJ_READ;
             (*next).Parameters = [len as u64, 0, offset + start as u64, 0];
             irp::IofCallDriver(disk, a);

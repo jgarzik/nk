@@ -14,6 +14,17 @@
 //! (convenience helpers such as [`Regf::for_each_boot_start_driver`] allocate
 //! temporary buffers while scanning).
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 /// Size of the base block, which the bins follow.
 pub const BASE_BLOCK: usize = 4096;
 /// `KEY_SYM_LINK`: the key is a symbolic link to another key.
@@ -96,11 +107,17 @@ fn bytes(cell: &[u8], at: usize, len: usize) -> Result<&[u8], RegfError> {
 }
 
 fn u16_at(cell: &[u8], at: usize) -> Result<u16, RegfError> {
-    bytes(cell, at, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    let b = bytes(cell, at, 2)?
+        .first_chunk::<2>()
+        .ok_or(RegfError::BadCell)?;
+    Ok(u16::from_le_bytes(*b))
 }
 
 fn u32_at(cell: &[u8], at: usize) -> Result<u32, RegfError> {
-    bytes(cell, at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let b = bytes(cell, at, 4)?
+        .first_chunk::<4>()
+        .ok_or(RegfError::BadCell)?;
+    Ok(u32::from_le_bytes(*b))
 }
 
 /// The checksum of a base block: its first 127 32-bit words XORed
@@ -113,7 +130,7 @@ pub fn checksum(base: &[u8]) -> u32 {
         .fold(0, |sum, &word| sum ^ u32::from_le_bytes(word));
     match sum {
         0 => 1,
-        u32::MAX => u32::MAX - 1,
+        u32::MAX => u32::MAX.saturating_sub(1),
         _ => sum,
     }
 }
@@ -136,7 +153,7 @@ pub struct Name<'a> {
 
 impl<'a> Name<'a> {
     fn new(bytes: &'a [u8], wide: bool) -> Result<Self, RegfError> {
-        if wide && bytes.len() % 2 != 0 {
+        if wide && (bytes.len() & 1) != 0 {
             return Err(RegfError::BadCell);
         }
         Ok(Self { bytes, wide })
@@ -144,7 +161,11 @@ impl<'a> Name<'a> {
 
     /// Its length in UTF-16 units.
     pub fn len(self) -> usize {
-        self.bytes.len() / if self.wide { 2 } else { 1 }
+        if self.wide {
+            self.bytes.len() >> 1
+        } else {
+            self.bytes.len()
+        }
     }
 
     /// Whether it is the empty name (a key's default value has it).
@@ -207,7 +228,7 @@ impl Iterator for Cells<'_> {
     fn next(&mut self) -> Option<u32> {
         let (entry, rest) = self.entries.split_at_checked(self.step)?;
         self.entries = rest;
-        Some(u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]))
+        Some(u32::from_le_bytes(*entry.first_chunk::<4>()?))
     }
 }
 
@@ -224,7 +245,7 @@ impl<'a> Regf<'a> {
     /// Check the base block of `file` and the headers of its bins.
     pub fn parse(file: &'a [u8]) -> Result<Self, RegfError> {
         let base = file.get(..BASE_BLOCK).ok_or(RegfError::NotRegf)?;
-        if &base[..4] != b"regf" {
+        if base.get(..4) != Some(b"regf") {
             return Err(RegfError::NotRegf);
         }
         if u32_at(base, 0x1FC)? != checksum(base) {
@@ -243,24 +264,25 @@ impl<'a> Regf<'a> {
             return Err(RegfError::Unsupported);
         }
         let length = u32_at(base, 0x28)? as usize;
-        let bins = file[BASE_BLOCK..]
-            .get(..length)
-            .filter(|_| length != 0 && length % 4096 == 0)
+        let bins = file
+            .get(BASE_BLOCK..)
+            .and_then(|rest| rest.get(..length))
+            .filter(|_| length != 0 && (length & 4095) == 0)
             .ok_or(RegfError::BadLength)?;
         // The bins lie end to end and fill the length exactly.
-        let mut at = 0;
+        let mut at = 0usize;
         while at < length {
-            let bin = &bins[at..];
+            let bin = bins.get(at..).ok_or(RegfError::BadBin)?;
             let size = u32_at(bin, 8)? as usize;
-            if &bin[..4] != b"hbin"
+            if bin.get(..4) != Some(b"hbin")
                 || u32_at(bin, 4)? as usize != at
                 || size == 0
-                || size % 4096 != 0
-                || size > length - at
+                || (size & 4095) != 0
+                || size > length.saturating_sub(at)
             {
                 return Err(RegfError::BadBin);
             }
-            at += size;
+            at = at.checked_add(size).ok_or(RegfError::BadBin)?;
         }
         Ok(Self {
             bins,
@@ -272,7 +294,7 @@ impl<'a> Regf<'a> {
     /// More keys than the file can hold: each takes a cell of at least
     /// this many bytes less.
     pub fn key_limit(&self) -> usize {
-        self.bins.len() / NK_NAME
+        self.bins.len().checked_div(NK_NAME).unwrap_or(0)
     }
 
     /// The data of the allocated cell at `offset`.
@@ -288,12 +310,13 @@ impl<'a> Regf<'a> {
             return Err(RegfError::FreeCell);
         }
         let size = size.unsigned_abs() as usize;
-        if start % 8 != 0 || size % 8 != 0 {
+        if (start & 7) != 0 || (size & 7) != 0 {
             return Err(RegfError::BadCell);
         }
+        let body = start.checked_add(4).ok_or(RegfError::OutOfBounds)?;
         start
             .checked_add(size)
-            .and_then(|end| self.bins.get(start + 4..end))
+            .and_then(|end| self.bins.get(body..end))
             .ok_or(RegfError::OutOfBounds)
     }
 
@@ -306,7 +329,7 @@ impl<'a> Regf<'a> {
         fixed: usize,
     ) -> Result<&'a [u8], RegfError> {
         let cell = self.cell(offset)?;
-        if cell.len() < fixed || &cell[..2] != signature {
+        if cell.len() < fixed || cell.get(..2) != Some(signature.as_slice()) {
             return Err(RegfError::BadCell);
         }
         Ok(cell)
@@ -369,13 +392,15 @@ impl<'a> Regf<'a> {
     fn list(&self, offset: u32) -> Result<(bool, Cells<'a>), RegfError> {
         let cell = self.cell(offset)?;
         let count = usize::from(u16_at(cell, 2)?);
-        let step = match &cell[..2] {
-            b"lf" | b"lh" => 8,
-            b"li" | b"ri" => 4,
+        let sig = cell.get(..2).ok_or(RegfError::BadCell)?;
+        let step = match sig {
+            b"lf" | b"lh" => 8usize,
+            b"li" | b"ri" => 4usize,
             _ => return Err(RegfError::BadCell),
         };
-        let entries = bytes(cell, 4, count * step)?;
-        Ok((&cell[..2] == b"ri", Cells { entries, step }))
+        let entries_len = count.checked_mul(step).ok_or(RegfError::BadCell)?;
+        let entries = bytes(cell, 4, entries_len)?;
+        Ok((sig == b"ri", Cells { entries, step }))
     }
 
     /// The subkeys of `key`, in the order the hive lists them.
@@ -456,8 +481,9 @@ impl<'a> Regf<'a> {
             }
             let big = self.record(u32_at(value.record, VK_DATA)?, b"db", 8)?;
             let count = usize::from(u16_at(big, 2)?);
+            let seg_len = count.checked_mul(4).ok_or(RegfError::BadCell)?;
             data.segments = Cells {
-                entries: bytes(self.cell(u32_at(big, 4)?)?, 0, count * 4)?,
+                entries: bytes(self.cell(u32_at(big, 4)?)?, 0, seg_len)?,
                 step: 4,
             };
             data.left = len;
@@ -526,11 +552,16 @@ impl<'a> Regf<'a> {
             if len > out.len() {
                 return Err(Lookup::TooLong(len));
             }
-            let mut at = 0;
+            let mut at = 0usize;
             for piece in data {
                 let piece = piece?;
-                out[at..at + piece.len()].copy_from_slice(piece);
-                at += piece.len();
+                let end = at
+                    .checked_add(piece.len())
+                    .ok_or(Lookup::Bad(RegfError::BadCell))?;
+                out.get_mut(at..end)
+                    .ok_or(Lookup::Bad(RegfError::BadCell))?
+                    .copy_from_slice(piece);
+                at = end;
             }
             return Ok(at);
         }
@@ -590,20 +621,16 @@ impl<'a> Regf<'a> {
                     for piece in self.data(&v)? {
                         raw_buf.extend_from_slice(piece?);
                     }
-                    if raw_buf.len() >= 4 {
-                        start = Some(u32::from_le_bytes([
-                            raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3],
-                        ]));
+                    if let Some(word) = raw_buf.first_chunk::<4>() {
+                        start = Some(u32::from_le_bytes(*word));
                     }
                 } else if same_name(v.name, "Type") && v.kind == 4 {
                     raw_buf.clear();
                     for piece in self.data(&v)? {
                         raw_buf.extend_from_slice(piece?);
                     }
-                    if raw_buf.len() >= 4 {
-                        kind = Some(u32::from_le_bytes([
-                            raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3],
-                        ]));
+                    if let Some(word) = raw_buf.first_chunk::<4>() {
+                        kind = Some(u32::from_le_bytes(*word));
                     }
                 } else if same_name(v.name, "ImagePath") && (v.kind == 1 || v.kind == 2) {
                     raw_buf.clear();
@@ -671,9 +698,10 @@ pub fn normalize_windows_relative(path: &str) -> &str {
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
 }
 
 /// The subkeys of a key. After an error it yields nothing more.
@@ -701,7 +729,7 @@ impl<'a> Subkeys<'a> {
                 if u32_at(key.record, NK_PARENT)? != self.parent || self.left == 0 {
                     return Err(RegfError::BadCell);
                 }
-                self.left -= 1;
+                self.left = self.left.saturating_sub(1);
                 return Ok(Some(key));
             }
             let Some(list) = self.lists.next() else {
@@ -788,7 +816,7 @@ impl<'a> Iterator for Data<'a> {
             None if self.left != 0 => Err(RegfError::BadCell),
             None => return None,
         };
-        self.left -= take;
+        self.left = self.left.saturating_sub(take);
         if piece.is_err() {
             self.segments = NO_CELLS;
             self.left = 0;

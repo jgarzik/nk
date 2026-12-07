@@ -71,7 +71,8 @@ fn continues(a: &Run, b: &Run) -> bool {
 /// runs gone, runs that continue each other merged, a hole at the end
 /// dropped.
 fn pairs(runs: Vec<Run>) -> Vec<Pair> {
-    let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
+    let mut merged: Vec<Run> = Vec::new();
+    merged.try_reserve_exact(runs.len()).ok();
     for run in runs.into_iter().filter(|r| r.count != 0) {
         match merged.last_mut() {
             Some(last) if continues(last, &run) => last.count += run.count,

@@ -4,6 +4,17 @@
 //! No hardware access and no `unsafe`: the kernel combines these range and
 //! alignment checks with faulting copies (`kernel/svc/capture.rs`).
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 /// Windows' `MmUserProbeAddress`: the first address beyond the user range.
 pub const USER_PROBE_ADDRESS: u64 = 0x7FFF_FFFF_0000;
 /// Lowest mappable user address (the bottom 64 KiB stay unmapped).
@@ -32,7 +43,7 @@ pub fn check_range(addr: u64, len: u64, align: u64, probe_limit: u64) -> Result<
     if len == 0 {
         return Ok(());
     }
-    if align > 1 && addr % align != 0 {
+    if align > 1 && addr.checked_rem(align) != Some(0) {
         return Err(ProbeError::DatatypeMisalignment);
     }
     if addr == 0 {
@@ -64,7 +75,7 @@ pub fn check_unicode_string(
         return Ok(0);
     }
     check_range(buf, u64::from(length), 2, probe_limit)?;
-    Ok(usize::from(length) / 2)
+    Ok(usize::from(length >> 1))
 }
 
 #[cfg(test)]

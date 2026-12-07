@@ -9,13 +9,13 @@
 //! directed ones) are recorded and never called, and there is no
 //! platform extension (PEP) behind any of it (`doc/design/power.md`).
 
-use super::{POWER, Power, dope};
+use super::{POWER, Power, dope, existing_dope, has_device_node};
 use crate::ex::work::ExQueueWorkItem;
 use crate::io::device;
 use crate::ke::bugcheck::KeBugCheckEx;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{self, irql};
-use crate::mm::pool;
+use crate::mm::pool::PoolBox;
 use crate::ob::object::{ObRef, Opaque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -421,113 +421,121 @@ struct Read {
 /// `described` is a `PO_FX_DEVICE` as the driver's version lays it
 /// out, with the components and provider lists it names.
 unsafe fn read(described: *const c_void) -> Result<Read, NTSTATUS> {
-    // SAFETY: per the contract; every field is read by raw pointer.
-    unsafe {
-        let version = described.cast::<u32>().read_unaligned();
-        let (head, count, first, v1) = match version {
-            PO_FX_VERSION_V1 => {
-                let device = described.cast::<PO_FX_DEVICE_V1>();
-                (
-                    (
-                        0,
-                        (&raw const (*device).Callbacks).read_unaligned(),
-                        [0; 2],
-                        0,
-                        (&raw const (*device).DeviceContext).read_unaligned().addr(),
-                    ),
-                    (&raw const (*device).ComponentCount).read_unaligned(),
-                    PO_FX_DEVICE_V1_COMPONENTS,
-                    true,
-                )
-            }
-            PO_FX_VERSION_V2 => {
-                let device = described.cast::<PO_FX_DEVICE_V2>();
-                (
-                    (
-                        (&raw const (*device).Flags).read_unaligned(),
-                        (&raw const (*device).Callbacks).read_unaligned(),
-                        [0; 2],
-                        0,
-                        (&raw const (*device).DeviceContext).read_unaligned().addr(),
-                    ),
-                    (&raw const (*device).ComponentCount).read_unaligned(),
-                    PO_FX_DEVICE_V2_COMPONENTS,
-                    false,
-                )
-            }
-            PO_FX_VERSION_V3 => {
-                let device = described.cast::<PO_FX_DEVICE_V3>();
-                let up = (&raw const (*device).DirectedPowerUpCallback).read_unaligned();
-                let down = (&raw const (*device).DirectedPowerDownCallback).read_unaligned();
-                // Both or neither.
-                if up.is_null() != down.is_null() {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                (
-                    (
-                        (&raw const (*device).Flags).read_unaligned(),
-                        (&raw const (*device).Callbacks).read_unaligned(),
-                        [up.addr(), down.addr()],
-                        (&raw const (*device).DirectedFxTimeoutInSeconds).read_unaligned(),
-                        (&raw const (*device).DeviceContext).read_unaligned().addr(),
-                    ),
-                    (&raw const (*device).ComponentCount).read_unaligned(),
-                    PO_FX_DEVICE_V3_COMPONENTS,
-                    false,
-                )
-            }
-            _ => return Err(STATUS_INVALID_PARAMETER),
-        };
-        if count == 0 {
-            return Err(STATUS_INVALID_PARAMETER);
+    // SAFETY: `described` points to a readable `PO_FX_DEVICE` header starting with `Version`.
+    let version = unsafe { described.cast::<u32>().read_unaligned() };
+    let (head, count, first, v1) = match version {
+        PO_FX_VERSION_V1 => {
+            // SAFETY: `version == PO_FX_VERSION_V1`, so `described` holds a `PO_FX_DEVICE_V1`.
+            let device = unsafe { described.cast::<PO_FX_DEVICE_V1>().read_unaligned() };
+            (
+                (0, device.Callbacks, [0; 2], 0, device.DeviceContext.addr()),
+                device.ComponentCount,
+                PO_FX_DEVICE_V1_COMPONENTS,
+                true,
+            )
         }
-        let mut components = Vec::new();
-        components
-            .try_reserve_exact(count as usize)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let mut providers = Vec::new();
-        let first = described.cast::<u8>().add(first);
-        for index in 0..count as usize {
-            if v1 {
-                let component = first.cast::<PO_FX_COMPONENT_V1>().add(index);
-                components.push((
-                    (&raw const (*component).IdleStateCount).read_unaligned(),
-                    (&raw const (*component).DeepestWakeableIdleState).read_unaligned(),
+        PO_FX_VERSION_V2 => {
+            // SAFETY: `version == PO_FX_VERSION_V2`, so `described` holds a `PO_FX_DEVICE_V2`.
+            let device = unsafe { described.cast::<PO_FX_DEVICE_V2>().read_unaligned() };
+            (
+                (
+                    device.Flags,
+                    device.Callbacks,
+                    [0; 2],
                     0,
-                ));
-                continue;
-            }
-            let component = first.cast::<PO_FX_COMPONENT_V2>().add(index);
-            let named = (&raw const (*component).ProviderCount).read_unaligned();
-            components.push((
-                (&raw const (*component).IdleStateCount).read_unaligned(),
-                (&raw const (*component).DeepestWakeableIdleState).read_unaligned(),
-                named,
-            ));
-            // A count the device cannot have is refused before the
-            // list it would describe is read.
-            if named >= count {
+                    device.DeviceContext.addr(),
+                ),
+                device.ComponentCount,
+                PO_FX_DEVICE_V2_COMPONENTS,
+                false,
+            )
+        }
+        PO_FX_VERSION_V3 => {
+            // SAFETY: `version == PO_FX_VERSION_V3`, so `described` holds a `PO_FX_DEVICE_V3`.
+            let device = unsafe { described.cast::<PO_FX_DEVICE_V3>().read_unaligned() };
+            let up = device.DirectedPowerUpCallback;
+            let down = device.DirectedPowerDownCallback;
+            // Both or neither.
+            if up.is_null() != down.is_null() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            providers
-                .try_reserve(named as usize)
-                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-            let list = (&raw const (*component).Providers).read_unaligned();
-            for at in 0..named as usize {
-                providers.push(list.add(at).read_unaligned());
-            }
+            (
+                (
+                    device.Flags,
+                    device.Callbacks,
+                    [up.addr(), down.addr()],
+                    device.DirectedFxTimeoutInSeconds,
+                    device.DeviceContext.addr(),
+                ),
+                device.ComponentCount,
+                PO_FX_DEVICE_V3_COMPONENTS,
+                false,
+            )
         }
-        let (flags, callbacks, directed, directed_timeout, context) = head;
-        Ok(Read {
-            flags,
-            callbacks,
-            directed,
-            directed_timeout,
-            context,
-            components,
-            providers,
-        })
+        _ => return Err(STATUS_INVALID_PARAMETER),
+    };
+    if count == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
     }
+    let mut components = Vec::new();
+    components
+        .try_reserve_exact(count as usize)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let mut providers = Vec::new();
+    let first = described.cast::<u8>().wrapping_add(first);
+    for index in 0..count as usize {
+        if v1 {
+            // SAFETY: `index < count` lies within the driver-supplied V1 component array.
+            let component = unsafe {
+                first
+                    .cast::<PO_FX_COMPONENT_V1>()
+                    .wrapping_add(index)
+                    .read_unaligned()
+            };
+            components.push((
+                component.IdleStateCount,
+                component.DeepestWakeableIdleState,
+                0,
+            ));
+            continue;
+        }
+        // SAFETY: `index < count` lies within the driver-supplied V2/V3 component array.
+        let component = unsafe {
+            first
+                .cast::<PO_FX_COMPONENT_V2>()
+                .wrapping_add(index)
+                .read_unaligned()
+        };
+        let named = component.ProviderCount;
+        components.push((
+            component.IdleStateCount,
+            component.DeepestWakeableIdleState,
+            named,
+        ));
+        // A count the device cannot have is refused before the
+        // list it would describe is read.
+        if named >= count {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        providers
+            .try_reserve(named as usize)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let list = component.Providers;
+        for at in 0..named as usize {
+            // SAFETY: `at < named` lies within the component's provider index array.
+            providers.push(unsafe { list.wrapping_add(at).read_unaligned() });
+        }
+    }
+    let (flags, callbacks, directed, directed_timeout, context) = head;
+    Ok(Read {
+        flags,
+        callbacks,
+        directed,
+        directed_timeout,
+        context,
+        components,
+        providers,
+    })
 }
 
 /// Whether the pinned kernel accepts what was read
@@ -563,15 +571,15 @@ fn accepted(read: &Read) -> Result<bool, NTSTATUS> {
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack.
 pub(crate) unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` supplied by the PnP manager.
+    let dev = unsafe { device::DevPtr::from_raw(pdo) };
     let mut power = POWER.lock();
-    // SAFETY: per the contract; under the lock.
-    unsafe {
-        let block = dope(&mut power, pdo);
-        // With no memory for the block the device is not prepared, and
-        // its drivers' registration is refused.
-        if !block.is_null() {
-            (*block).fx_prepared = true;
-        }
+    let block = dope(&mut power, &dev);
+    // With no memory for the block the device is not prepared, and
+    // its drivers' registration is refused.
+    if !block.is_null() {
+        // SAFETY: `block` is owned by `pdo`'s DOPE under `POWER`.
+        unsafe { (*block).fx_prepared = true };
     }
 }
 
@@ -583,6 +591,7 @@ pub(crate) unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
 unsafe fn unlink_locked(
     power: &mut super::Power,
     fx_ptr: FxPtr,
+    fx: &mut Fx,
     quiet: *mut KEVENT,
 ) -> (bool, Vec<FxPtr>, Vec<FxPtr>) {
     power.fx.retain(|&live| live != fx_ptr);
@@ -596,15 +605,12 @@ unsafe fn unlink_locked(
     } else {
         (Vec::new(), Vec::new())
     };
-    // SAFETY: `fx_ptr` was present in `power.fx`, so it points to a live `Fx`.
-    let fx = unsafe { &mut *fx_ptr.as_ptr() };
-    // SAFETY: `fx.base` owns a live OB reference to the PDO.
-    unsafe {
-        let block = (*(*fx.base.as_ptr()).DeviceObjectExtension)
-            .Dope
-            .cast::<super::Dope>();
-        if !block.is_null() && (*block).fx == fx_ptr.addr() {
-            (*block).fx = 0;
+    let block = existing_dope(power, &device::DevPtr::from_ref(&fx.base));
+    if !block.is_null() {
+        // SAFETY: `block` is owned by `fx.base`'s DOPE under `POWER`.
+        let dope_ref = unsafe { &mut *block };
+        if dope_ref.fx == fx_ptr.addr() {
+            dope_ref.fx = 0;
         }
     }
     let wait = fx.serving != 0;
@@ -620,17 +626,14 @@ unsafe fn unlink_locked(
 /// `fx_ptr` has been unlinked from `POWER` and `quiet` was registered as its
 /// `leaving` event if `wait` is true.
 unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
-    // SAFETY: the device is off every list: nothing reaches it now but
-    // the workers counted in `serving`, which this waits for. Dropping `Fx`
-    // releases `Fx::base`'s `ObRef<DEVICE_OBJECT>` outside `POWER`.
-    unsafe {
-        if wait {
-            ke::wait::wait(Some(quiet.cast()), None);
-        }
-        let fx = fx_ptr.as_ptr();
-        fx.drop_in_place();
-        pool::free(fx.cast()).ok();
+    if wait {
+        // SAFETY: `quiet` is the live stack `EventSlot` registered as `fx.leaving`.
+        unsafe { ke::wait::wait(Some(quiet.cast()), None) };
     }
+    // SAFETY: `fx_ptr` came from `PoolBox::<Fx>::into_raw`, is off every list,
+    // and all `serving` workers have finished; dropping `PoolBox<Fx>` runs `Fx`'s
+    // destructor (releasing `Fx::base` outside `POWER`) and frees its pool block.
+    drop(unsafe { PoolBox::<Fx>::from_raw(fx_ptr.as_ptr()) });
 }
 
 /// The Plug and Play manager is removing the device whose stack has
@@ -644,26 +647,32 @@ unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
 pub(crate) unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
     let quiet_slot = core::pin::pin!(ke::EventSlot::new());
     let quiet = quiet_slot.init(ke::EventKind::Notification, false);
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` supplied by the PnP manager.
+    let dev = unsafe { device::DevPtr::from_raw(pdo) };
     let (claimed, old_fx, old_work) = {
         let mut power = POWER.lock();
-        // SAFETY: per the contract; under `POWER`.
-        unsafe {
-            let block = (*(*pdo).DeviceObjectExtension).Dope.cast::<super::Dope>();
-            if block.is_null() {
-                (None, Vec::new(), Vec::new())
+        let block = existing_dope(&power, &dev);
+        if block.is_null() {
+            (None, Vec::new(), Vec::new())
+        } else {
+            let left = {
+                // SAFETY: `block` is owned by `pdo`'s DOPE under `POWER`.
+                let dope_ref = unsafe { &mut *block };
+                dope_ref.fx_prepared = false;
+                core::mem::replace(&mut dope_ref.fx, 0)
+            };
+            if let Some(fx_ptr) = (left != 0)
+                .then(|| power.fx.iter().copied().find(|p| p.addr() == left))
+                .flatten()
+            {
+                // SAFETY: `fx_ptr` was found in `power.fx` under `POWER`, so no other `&mut Fx` exists.
+                let fx = unsafe { &mut *fx_ptr.as_ptr() };
+                // SAFETY: `POWER` is held, `fx_ptr` is live in `power.fx`, and `quiet` outlives `finish_unregister`.
+                let (wait, old_fx, old_work) =
+                    unsafe { unlink_locked(&mut power, fx_ptr, fx, quiet.as_kevent_ptr()) };
+                (Some((fx_ptr, wait)), old_fx, old_work)
             } else {
-                (*block).fx_prepared = false;
-                let left = core::mem::replace(&mut (*block).fx, 0);
-                if let Some(fx_ptr) = (left != 0)
-                    .then(|| power.fx.iter().copied().find(|p| p.addr() == left))
-                    .flatten()
-                {
-                    let (wait, old_fx, old_work) =
-                        unlink_locked(&mut power, fx_ptr, quiet.as_kevent_ptr());
-                    (Some((fx_ptr, wait)), old_fx, old_work)
-                } else {
-                    (None, Vec::new(), Vec::new())
-                }
+                (None, Vec::new(), Vec::new())
             }
         }
     };
@@ -702,48 +711,47 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
     if pdo.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
+    // SAFETY: `described` points to a driver-supplied `PO_FX_DEVICE`.
     let read = match unsafe { read(described) } {
         Ok(read) => read,
         Err(status) => return status,
     };
-    // SAFETY: per the contract; the reference keeps the bottom of the
-    // stack for as long as the registration lasts.
-    unsafe {
-        // Given up on a refusal; moved into `Fx` once allocated.
-        let held = ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetDeviceAttachmentBaseRef(pdo));
-        let base = held.as_ptr();
-        if (*(*base).DeviceObjectExtension).DeviceNode.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        {
-            let mut power = POWER.lock();
-            let block = dope(&mut power, base);
-            if block.is_null() || !(*block).fx_prepared {
-                drop(power);
-                return STATUS_DEVICE_NOT_READY;
-            }
-        }
-        match accepted(&read) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_INVALID_PARAMETER,
-            Err(status) => return status,
-        }
-        if !read.providers.is_empty() {
-            crate::kd::bugcheck(format_args!(
-                "PoFxRegisterDevice: a component names the components it depends on; NK does \
-                 not implement dependencies between components"
-            ));
-        }
-        let parts = match allocate_parts(read.components.len()) {
-            Ok(parts) => parts,
-            Err(status) => return status,
-        };
-        let fx = pool::alloc(size_of::<Fx>(), TAG_FX).cast::<Fx>();
-        if fx.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        fx.write(Fx {
+    // Given up automatically on refusal; moved into `Fx` once allocated.
+    // SAFETY: `pdo` is a non-null live `DEVICE_OBJECT` supplied by the caller.
+    let base_raw = unsafe { device::IoGetDeviceAttachmentBaseRef(pdo) };
+    // SAFETY: `base_raw` carries the +1 OB reference returned above.
+    let held = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(base_raw) };
+    let base = held.as_ptr();
+    if !has_device_node(&device::DevPtr::from_ref(&held)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let prepared = {
+        let mut power = POWER.lock();
+        let block = dope(&mut power, &device::DevPtr::from_ref(&held));
+        // SAFETY: `block` is owned by `base`'s DOPE under `POWER`.
+        !block.is_null() && unsafe { (*block).fx_prepared }
+    };
+    if !prepared {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    match accepted(&read) {
+        Ok(true) => {}
+        Ok(false) => return STATUS_INVALID_PARAMETER,
+        Err(status) => return status,
+    }
+    if !read.providers.is_empty() {
+        crate::kd::bugcheck(format_args!(
+            "PoFxRegisterDevice: a component names the components it depends on; NK does \
+             not implement dependencies between components"
+        ));
+    }
+    let parts = match allocate_parts(read.components.len()) {
+        Ok(parts) => parts,
+        Err(status) => return status,
+    };
+    let Ok(mut fx_box) = PoolBox::try_new(
+        TAG_FX,
+        Fx {
             base: held,
             callbacks: read.callbacks,
             directed: read.directed,
@@ -758,17 +766,24 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
             queued: false,
             serving: 0,
             leaving: core::ptr::null_mut(),
-        });
-        let fx_ptr = FxPtr(NonNull::new_unchecked(fx));
-        let reg_status = {
-            let mut power = POWER.lock();
-            let block = dope(&mut power, base);
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let reg_status = {
+        let mut power = POWER.lock();
+        let block = dope(&mut power, &device::DevPtr::from_ref(&fx_box.base));
+        if block.is_null() {
+            STATUS_DEVICE_NOT_READY
+        } else {
+            // SAFETY: `block` is owned by `base`'s DOPE under `POWER`.
+            let dope_ref = unsafe { &mut *block };
             // Re-check `fx_prepared` under `POWER` in case `abandon_device`
             // ran while `Fx` was being allocated.
-            if block.is_null() || !(*block).fx_prepared {
+            if !dope_ref.fx_prepared {
                 STATUS_DEVICE_NOT_READY
             } else {
-                if (*block).fx != 0 {
+                if dope_ref.fx != 0 {
                     misuse(FX_ALREADY_REGISTERED, base.addr(), 0, 0);
                 }
                 // Room on the worker's list for every registered device.
@@ -776,21 +791,24 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
                 let room =
                     power.fx.try_reserve(1).is_ok() && power.fx_work.try_reserve(devices).is_ok();
                 if room {
+                    let fx_ptr =
+                        FxPtr(NonNull::new(fx_box.as_mut_ptr()).expect("PoolBox is non-null"));
                     power.fx.push(fx_ptr);
-                    (*block).fx = fx_ptr.addr();
+                    dope_ref.fx = fx_ptr.addr();
                     STATUS_SUCCESS
                 } else {
                     STATUS_INSUFFICIENT_RESOURCES
                 }
             }
-        };
-        if reg_status != STATUS_SUCCESS {
-            fx.drop_in_place();
-            pool::free(fx.cast()).ok();
-            return reg_status;
         }
-        handle.write(fx.cast());
+    };
+    if reg_status != STATUS_SUCCESS {
+        // `fx_box` drops outside `POWER`, releasing `base` and freeing its pool block.
+        return reg_status;
     }
+    let fx_raw = fx_box.into_raw();
+    // SAFETY: `handle` is a caller-supplied writable output pointer.
+    unsafe { handle.write(fx_raw.cast()) };
     STATUS_SUCCESS
 }
 
@@ -806,10 +824,10 @@ unsafe fn unregister(handle: *mut c_void) {
     let (fx_ptr, wait, old_fx, old_work) = with(
         "PoFxUnregisterDevice",
         handle.addr(),
-        |power, fx_ptr, _fx| {
+        |power, fx_ptr, fx| {
             // SAFETY: `with` holds `POWER` and verified `fx_ptr` is live in `power.fx`.
             let (wait, old_fx, old_work) =
-                unsafe { unlink_locked(power, fx_ptr, quiet.as_kevent_ptr()) };
+                unsafe { unlink_locked(power, fx_ptr, fx, quiet.as_kevent_ptr()) };
             (fx_ptr, wait, old_fx, old_work)
         },
     );
@@ -905,18 +923,15 @@ fn prepare_transition(
 /// is one of its components.
 unsafe fn settle(fx_ptr: FxPtr, index: u32, blocking: bool, transition: Transition) {
     signal_rest(transition.rest_ev);
-    // SAFETY: `fx_ptr` is pinned by the caller's `ServingPin`, any `first`
-    // transition was claimed under `POWER`, and `blocking` callers are below
-    // `DISPATCH_LEVEL`.
-    unsafe {
-        if transition.start_worker {
-            start_worker();
-        } else if let Some(first) = transition.first {
-            drive(fx_ptr, index, Some(first));
-        }
-        if blocking {
-            await_rest(fx_ptr, index);
-        }
+    if transition.start_worker {
+        start_worker();
+    } else if let Some(first) = transition.first {
+        // SAFETY: `fx_ptr` is pinned by the caller's `ServingPin` and `first` was claimed under `POWER`.
+        unsafe { drive(fx_ptr, index, Some(first)) };
+    }
+    if blocking {
+        // SAFETY: `fx_ptr` is pinned by the caller's `ServingPin` and blocking callers are below `DISPATCH_LEVEL`.
+        unsafe { await_rest(fx_ptr, index) };
     }
 }
 
@@ -1309,9 +1324,9 @@ pub(crate) unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
             let valid = if perf_change.is_null() {
                 false
             } else {
-                // SAFETY: per the contract, readable driver memory.
-                let set = unsafe { (&raw const (*perf_change).Set).read_unaligned() };
-                set < sets
+                // SAFETY: `perf_change` is a non-null driver-supplied `PO_FX_PERF_STATE_CHANGE`.
+                let change = unsafe { perf_change.read_unaligned() };
+                change.Set < sets
             };
             (fx.context, cb, valid)
         },

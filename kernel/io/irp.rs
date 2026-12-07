@@ -1981,15 +1981,6 @@ pub(crate) unsafe fn cancel_synchronous_irps(
     batch.cancel_all()
 }
 
-/// The stack location the next driver will see (`IoGetNextIrpStackLocation`).
-///
-/// # Safety
-/// `irp` must be a live IRP with a location left below the current one.
-pub(crate) unsafe fn next_location(irp: *mut IRP) -> *mut IO_STACK_LOCATION {
-    // SAFETY: per the contract.
-    unsafe { (*irp).CurrentStackLocation.sub(1) }
-}
-
 /// Send `irp` to the driver that owns `device`: what `IofCallDriver` does.
 /// Returns the dispatch routine's status. `guard` is what the caller
 /// owes if an exception unwinds the dispatch routine.

@@ -135,7 +135,8 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
             token.impersonation_level.to_le_bytes().to_vec()
         }
         TOKEN_STATISTICS => {
-            let mut block = Vec::with_capacity(56);
+            let mut block = Vec::new();
+            block.try_reserve_exact(56).ok();
             block.extend(token.token_id.to_le_bytes());
             block.extend(token.authentication_id.to_le_bytes());
             block.extend(token.expiration_time.to_le_bytes());
@@ -347,7 +348,8 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
         0
     });
 
-    let mut block = Vec::with_capacity(sids_off + sids_len);
+    let mut block = Vec::new();
+    block.try_reserve_exact(sids_off + sids_len).ok();
     // TOKEN_ACCESS_INFORMATION (88 bytes)
     block.extend((base + hash_off as u64).to_le_bytes()); // SidHash @ 0
     block.extend((base + restricted_hash_off as u64).to_le_bytes()); // RestrictedSidHash @ 8
@@ -443,7 +445,8 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
     let priv_length = priv_count * 12;
     let priv_off = (restricted_data_off + restricted_bytes_len + 7) & !7;
 
-    let mut block = Vec::with_capacity(priv_off + priv_length);
+    let mut block = Vec::new();
+    block.try_reserve_exact(priv_off + priv_length).ok();
     // TOKEN_GROUPS_AND_PRIVILEGES (56 bytes)
     block.extend((sid_count as u32).to_le_bytes()); // SidCount @ 0
     block.extend((sid_length as u32).to_le_bytes()); // SidLength @ 4

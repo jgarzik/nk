@@ -21,6 +21,8 @@ pub mod database;
 pub mod depend;
 pub mod ids;
 pub mod interface;
+pub mod lifecycle;
+pub mod notify;
 pub mod prt;
 pub mod relations;
 pub mod resources;

@@ -123,27 +123,22 @@ impl DetachedIrp {
     fn complete_ready(self, next_buf_size: u32) {
         let req = self.0.as_ptr();
         // SAFETY: `self` exclusively owns `req` with its cancel routine cleared.
-        unsafe {
-            let sys_buf = (*req).SystemBuffer.cast::<u8>();
-            if !sys_buf.is_null() {
-                let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, next_buf_size.max(0x1000));
-                core::ptr::copy_nonoverlapping(hdr.as_ptr(), sys_buf, 16);
-            }
-            (*req).IoStatus.Status = STATUS_SUCCESS;
-            (*req).IoStatus.Information = 16;
-            irp::IofCompleteRequest(req, 0);
+        let irp = unsafe { irp::DrvIrp::from_driver(req) };
+        let sys_buf = irp.system_buffer().cast::<u8>();
+        if !sys_buf.is_null() {
+            let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, next_buf_size.max(0x1000));
+            // SAFETY: buffered IOCTL `SystemBuffer` has at least 16 bytes (verified on pend).
+            unsafe { core::ptr::copy_nonoverlapping(hdr.as_ptr(), sys_buf, 16) };
         }
+        // SAFETY: `self` exclusively owns `req` with its cancel routine cleared.
+        unsafe { super::root::complete(req, STATUS_SUCCESS, 16) };
     }
 
     /// Complete a detached `IOCTL_DQ_QUERY_WAIT` IRP as cancelled.
     fn complete_cancelled(self) {
         let req = self.0.as_ptr();
         // SAFETY: `self` exclusively owns `req` with its cancel routine cleared.
-        unsafe {
-            (*req).IoStatus.Status = STATUS_CANCELLED;
-            (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
-        }
+        unsafe { super::root::complete(req, STATUS_CANCELLED, 0) };
     }
 }
 
@@ -363,11 +358,7 @@ unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
         }
     }
     // SAFETY: caller owns `req` after taking it out of the cancel routine slot.
-    unsafe {
-        (*req).IoStatus.Status = STATUS_CANCELLED;
-        (*req).IoStatus.Information = 0;
-        irp::IofCompleteRequest(req, 0);
-    }
+    unsafe { super::root::complete(req, STATUS_CANCELLED, 0) };
 }
 
 /// Handle `IRP_MJ_DEVICE_CONTROL` for `\Device\DeviceApi\Dev\Query` IOCTLs.
@@ -384,8 +375,11 @@ pub(crate) unsafe fn ioctl(
     sys_buf: *mut c_void,
     user_out: *mut u8,
 ) -> Option<(NTSTATUS, usize)> {
-    // SAFETY: `req` is a live IRP; `CurrentStackLocation` is valid.
-    let file_obj = unsafe { (*(*req).CurrentStackLocation).FileObject as usize };
+    // SAFETY: `req` is a live IRP dispatched to `\Device\DeviceApi`.
+    let irp = unsafe { irp::DrvIrp::from_driver(req) };
+    let file_obj = irp
+        .current_location()
+        .map_or(0, |loc| loc.file_object() as usize);
     if file_obj == 0 {
         return Some((STATUS_INVALID_HANDLE, 0));
     }
@@ -551,15 +545,11 @@ pub(crate) unsafe fn ioctl(
                     serialize_event(ev, &mut out);
                 }
             }
+            // SAFETY: `mode` is the IRP's authoritative requestor mode.
+            let rq = unsafe { capture::Requestor::from_mode(mode) };
             // SAFETY: fault-protected copy to caller `UserBuffer` under authoritative IRP mode.
-            let copy_res = unsafe {
-                capture::UserOutBuf::new_result(
-                    user_out,
-                    Ok(max_out),
-                    &capture::Requestor::from_mode(mode),
-                )
-                .copy_from_slice(&out)
-            };
+            let copy_res = unsafe { capture::UserOutBuf::new_result(user_out, Ok(max_out), &rq) }
+                .copy_from_slice(&out);
             if copy_res.is_err() {
                 // Restore dequeued events on copy-out fault so none are lost.
                 if !batch.is_empty() {
@@ -608,20 +598,18 @@ pub(crate) unsafe fn ioctl(
             // Pend IRP with cancel routine (`IoMarkIrpPending` + `IoSetCancelRoutine`).
             // Once `SL_PENDING_RETURNED` is set, WDM requires returning `STATUS_PENDING`
             // (`None`) even if the IRP is already cancelled and completed immediately.
+            if let Some(loc) = irp.current_location() {
+                loc.or_control(SL_PENDING_RETURNED);
+            }
             // SAFETY: `req` is a live IRP being pended.
             let cancelled_now = unsafe {
-                (*(*req).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
                 irp::install_cancel_routine(req, cancel_wait_irp)
                     == irp::CancelInstall::AlreadyCancelled
             };
             if cancelled_now {
                 drop(sessions);
                 // SAFETY: `req` was marked pending and its cancel routine was reclaimed.
-                unsafe {
-                    (*req).IoStatus.Status = STATUS_CANCELLED;
-                    (*req).IoStatus.Information = 0;
-                    irp::IofCompleteRequest(req, 0);
-                }
+                unsafe { super::root::complete(req, STATUS_CANCELLED, 0) };
                 return None;
             }
             // SAFETY: `req` is marked pending with `cancel_wait_irp` installed.

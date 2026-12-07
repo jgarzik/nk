@@ -273,7 +273,10 @@ impl WskIrp {
         unsafe {
             irp::IoReuseIrp(self.irp, STATUS_SUCCESS);
             reset_event_raw(&raw mut *self.event);
-            let loc = irp::next_location(self.irp);
+            let loc = irp::DrvIrp::from_driver(self.irp)
+                .next_location()
+                .unwrap()
+                .as_ptr();
             (*loc).CompletionRoutine = crate::ke::seh::DriverFn::some(wsk_complete);
             (*loc).Context = ev_ptr;
             (*loc).Control = SL_INVOKE_ALL;

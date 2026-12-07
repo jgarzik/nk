@@ -11,6 +11,13 @@
 //!   never touches user memory while holding a spin lock.
 
 #![warn(clippy::cast_possible_truncation)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use super::pod::{FromBytes, IntoBytes};
 use crate::ke::thread;
@@ -535,7 +542,7 @@ pub(in crate::svc) unsafe fn capture_unicode_string(
     if header.Buffer.is_null() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let byte_len = units * 2;
+    let byte_len = units.checked_mul(2).ok_or(STATUS_INVALID_PARAMETER)?;
     let mut out = Vec::new();
     if out.try_reserve_exact(units).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -1233,7 +1240,8 @@ impl DeferredUserRange {
         align: usize,
         process: &crate::ps::process::CurrentProcess,
     ) -> Result<Self, NTSTATUS> {
-        if !align.is_power_of_two() || va.is_null() || (va.addr() & (align - 1)) != 0 {
+        let mask = align.checked_sub(1).ok_or(STATUS_INVALID_PARAMETER)?;
+        if !align.is_power_of_two() || va.is_null() || (va.addr() & mask) != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let range = user::UserRange::new(va.addr(), len).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -2696,7 +2704,8 @@ impl CountedSpec for ProcessParamsSpec {
         if raw < MIN_LEN {
             return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
-        Ok(raw - Self::TAIL_OFFSET)
+        raw.checked_sub(Self::TAIL_OFFSET)
+            .ok_or(STATUS_INFO_LENGTH_MISMATCH)
     }
 }
 
@@ -2846,7 +2855,7 @@ impl<'s> UserCounted<'s, TokenGroupsSpec> {
     ) -> Result<Option<Vec<Captured<'s, nk_ntabi::se::SID_AND_ATTRIBUTES>>>, NTSTATUS> {
         let rq = self.rq;
         let Some((count, tail)) = self.capture_tail_capped(
-            max_count * size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>(),
+            max_count.saturating_mul(size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>()),
             STATUS_INVALID_PARAMETER,
         )?
         else {
@@ -2875,7 +2884,7 @@ impl<'s> UserCounted<'s, TokenPrivilegesSpec> {
         max_count: usize,
     ) -> Result<Option<Vec<nk_ntabi::se::LUID_AND_ATTRIBUTES>>, NTSTATUS> {
         let Some((count, tail)) = self.capture_tail_capped(
-            max_count * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+            max_count.saturating_mul(size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()),
             STATUS_INVALID_PARAMETER,
         )?
         else {
@@ -2913,7 +2922,7 @@ impl<'s> UserCountedInOut<'s, PrivilegeSetSpec> {
         NTSTATUS,
     > {
         let Some((hdr, tail, out_buf)) = self.capture_tail_for_write(
-            max_count * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>(),
+            max_count.saturating_mul(size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()),
             STATUS_INVALID_PARAMETER,
         )?
         else {
@@ -2950,13 +2959,15 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
         else {
             return Ok(None);
         };
-        let count = tail.len() / size_of::<A>();
+        let elem = size_of::<A>();
+        let Some(count) = tail.len().checked_div(elem) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
         let Ok(mut out) = crate::rt::try_vec_with_capacity(count) else {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
-        for i in 0..count {
-            let off = i * size_of::<A>();
-            if let Some(val) = A::read_from_prefix(&tail[off..]) {
+        for chunk in tail.chunks_exact(elem) {
+            if let Some(val) = A::read_from_prefix(chunk) {
                 out.push(Captured { val, rq });
             }
         }
@@ -2990,7 +3001,8 @@ impl<'s> UserCounted<'s, ProcessParamsSpec> {
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.
 pub(crate) fn self_test() -> Result<(), &'static str> {
-    let va = user::USER_PROBE_ADDRESS - 2 * crate::mm::PAGE_SIZE as u64;
+    let va =
+        user::USER_PROBE_ADDRESS.saturating_sub((crate::mm::PAGE_SIZE as u64).saturating_mul(2));
     user::map_pages(va, 1).map_err(|_| "capture test: cannot map user page")?;
     let result = (|| {
         let va_usize = usize::try_from(va).map_err(|_| "64-bit VA")?;
@@ -3014,7 +3026,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             return Err("capture::probe_read did not return STATUS_DATATYPE_MISALIGNMENT");
         }
         // 3. Unmapped user page rejected with STATUS_ACCESS_VIOLATION.
-        let unmapped = core::ptr::with_exposed_provenance::<u32>(va_usize + crate::mm::PAGE_SIZE);
+        let unmapped = core::ptr::with_exposed_provenance::<u32>(
+            va_usize.saturating_add(crate::mm::PAGE_SIZE),
+        );
         // SAFETY: probed in UserMode.
         if unsafe { read(unmapped, PreviousMode::User) } != Err(STATUS_ACCESS_VIOLATION) {
             return Err("capture::read on unmapped page did not return STATUS_ACCESS_VIOLATION");
@@ -3094,12 +3108,14 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         let mut oa_bytes = [0u8; size_of::<OBJECT_ATTRIBUTES>()];
         let oa_size = u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX);
         oa_bytes[0..4].copy_from_slice(&oa_size.to_le_bytes());
-        oa_bytes[offset_of!(OBJECT_ATTRIBUTES, ObjectName)
-            ..offset_of!(OBJECT_ATTRIBUTES, ObjectName) + 8]
-            .copy_from_slice(&(us_ptr.addr() as u64).to_le_bytes());
-        oa_bytes[offset_of!(OBJECT_ATTRIBUTES, Attributes)
-            ..offset_of!(OBJECT_ATTRIBUTES, Attributes) + 4]
-            .copy_from_slice(&(0x40u32 | OBJ_KERNEL_HANDLE).to_le_bytes());
+        let name_off = offset_of!(OBJECT_ATTRIBUTES, ObjectName);
+        if let Some(slot) = oa_bytes.get_mut(name_off..name_off.saturating_add(8)) {
+            slot.copy_from_slice(&(us_ptr.addr() as u64).to_le_bytes());
+        }
+        let attr_off = offset_of!(OBJECT_ATTRIBUTES, Attributes);
+        if let Some(slot) = oa_bytes.get_mut(attr_off..attr_off.saturating_add(4)) {
+            slot.copy_from_slice(&(0x40u32 | OBJ_KERNEL_HANDLE).to_le_bytes());
+        }
         // SAFETY: mapped user page.
         unsafe { copy_to_caller(oa_ptr.cast::<u8>(), &oa_bytes, PreviousMode::User) }
             .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
@@ -3256,9 +3272,11 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             sentinel: [u8; 8],
         }
         let pm_size = size_of::<nk_ntabi::alpc::PORT_MESSAGE>();
+        let pm_plus_8 = pm_size.saturating_add(8);
+        let pm_plus_4 = pm_size.saturating_add(4);
         let hdr = nk_ntabi::alpc::PORT_MESSAGE {
             DataLength: 8,
-            TotalLength: u16::try_from(pm_size + 8).map_err(|_| "pm_size + 8 overflow")?,
+            TotalLength: u16::try_from(pm_plus_8).map_err(|_| "pm_size + 8 overflow")?,
             Type: 0,
             DataInfoOffset: 0,
             ClientId: nk_ntabi::user::CLIENT_ID {
@@ -3269,7 +3287,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             _pad: 0,
             ClientViewSizeOrCallbackId: 0,
         };
-        if UserMsgOut::null(&rq_kernel).write_message(pm_size + 8, hdr, &[0x55; 8])
+        if UserMsgOut::null(&rq_kernel).write_message(pm_plus_8, hdr, &[0x55; 8])
             != Err(STATUS_ACCESS_VIOLATION)
         {
             return Err("UserMsgOut::null did not return STATUS_ACCESS_VIOLATION");
@@ -3293,7 +3311,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         };
         // SAFETY: `msg_slot.hdr` + `msg_slot.payload` is a live kernel buffer of `pm_size + 8` bytes.
         let too_small = unsafe { UserMsgOut::new(&raw mut msg_slot.hdr, &rq_kernel) };
-        if too_small.write_message(pm_size + 4, hdr, &[0x55; 8]) != Err(STATUS_BUFFER_TOO_SMALL) {
+        if too_small.write_message(pm_plus_4, hdr, &[0x55; 8]) != Err(STATUS_BUFFER_TOO_SMALL) {
             return Err("UserMsgOut::write_message did not reject oversized payload");
         }
         if msg_slot.hdr.MessageId != 0xAAAA_AAAA
@@ -3304,7 +3322,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         // SAFETY: `msg_slot.hdr` + `msg_slot.payload` is a live kernel buffer of `pm_size + 8` bytes.
         let fits = unsafe { UserMsgOut::new(&raw mut msg_slot.hdr, &rq_kernel) };
-        fits.write_message(pm_size + 8, hdr, &[0x55; 8])
+        fits.write_message(pm_plus_8, hdr, &[0x55; 8])
             .map_err(|_| "UserMsgOut::write_message failed for exact-capacity buffer")?;
         if msg_slot.hdr.MessageId != 0x1234_5678
             || msg_slot.payload != [0x55; 8]

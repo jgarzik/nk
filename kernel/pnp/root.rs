@@ -10,7 +10,7 @@
 //! succeeds what a bus driver succeeds for a device that is simply
 //! there.
 
-use super::node::{self, Node, Pdo, State};
+use super::node::{self, Node, Pdo};
 use super::registry::{self, REG_DWORD, REG_MULTI_SZ, REG_SZ};
 use crate::io::{device, driver, irp};
 use crate::mm::pool;
@@ -58,12 +58,12 @@ pub(crate) fn pool_string(units: &[u16]) -> usize {
 /// # Safety
 /// `request` is an IRP its caller owns.
 pub(crate) unsafe fn complete(request: *mut IRP, status: NTSTATUS, information: usize) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        (*request).IoStatus.Status = status;
-        (*request).IoStatus.Information = information;
-        irp::IofCompleteRequest(request, 0);
-    }
+    // SAFETY: `request` is a live IRP owned by the caller.
+    let irp = unsafe { irp::DrvIrp::from_driver(request) };
+    irp.set_status(status);
+    irp.set_information(information);
+    // SAFETY: `request` is owned by the caller and ready to complete.
+    unsafe { irp::IofCompleteRequest(request, 0) };
     status
 }
 
@@ -72,12 +72,11 @@ pub(crate) unsafe fn complete(request: *mut IRP, status: NTSTATUS, information: 
 /// # Safety
 /// `request` is an IRP its caller owns.
 pub(crate) unsafe fn complete_unchanged(request: *mut IRP) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let status = (*request).IoStatus.Status;
-        irp::IofCompleteRequest(request, 0);
-        status
-    }
+    // SAFETY: `request` is a live IRP owned by the caller.
+    let status = unsafe { irp::DrvIrp::from_driver(request) }.status();
+    // SAFETY: `request` is owned by the caller and ready to complete.
+    unsafe { irp::IofCompleteRequest(request, 0) };
+    status
 }
 
 /// A `DEVICE_RELATIONS` naming `devices`, each referenced for the receiver,
@@ -88,17 +87,20 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
     if block.is_null() {
         return 0;
     }
-    // SAFETY: a fresh block with room for the count and the pointers; each
-    // `Pdo` owns a live OB reference whose clone transfers one reference to
-    // the receiver.
-    unsafe {
-        (&raw mut (*block).Count).write(devices.len() as u32);
-        let objects = (&raw mut (*block).Objects).cast::<*mut DEVICE_OBJECT>();
-        for (at, device) in devices.iter().enumerate() {
-            objects
-                .add(at)
-                .write(device.as_ob_ref().clone_ref().into_typed_raw());
-        }
+    let count_ptr = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
+        .cast::<u32>();
+    // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
+    unsafe { count_ptr.write(devices.len() as u32) };
+    let objects = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
+        .cast::<*mut DEVICE_OBJECT>();
+    for (at, device) in devices.iter().enumerate() {
+        let ptr = device.as_ob_ref().clone_ref().into_typed_raw();
+        // SAFETY: `at < devices.len()` lies within the allocated `Objects` array.
+        unsafe { objects.wrapping_add(at).write(ptr) };
     }
     block as usize
 }
@@ -115,15 +117,21 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
     if block.is_null() {
         return 0;
     }
-    // SAFETY: a fresh block with room for the count and the pointers; each
-    // device is live per caller contract and referenced for the receiver.
-    unsafe {
-        (&raw mut (*block).Count).write(devices.len() as u32);
-        let objects = (&raw mut (*block).Objects).cast::<*mut DEVICE_OBJECT>();
-        for (at, &device) in devices.iter().enumerate() {
-            crate::ob::object::reference(device.cast());
-            objects.add(at).write(device);
-        }
+    let count_ptr = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
+        .cast::<u32>();
+    // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
+    unsafe { count_ptr.write(devices.len() as u32) };
+    let objects = block
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
+        .cast::<*mut DEVICE_OBJECT>();
+    for (at, &device) in devices.iter().enumerate() {
+        // SAFETY: each entry in `devices` is a live `DEVICE_OBJECT` per caller contract.
+        unsafe { crate::ob::object::reference(device.cast()) };
+        // SAFETY: `at < devices.len()` lies within the allocated `Objects` array.
+        unsafe { objects.wrapping_add(at).write(device) };
     }
     block as usize
 }
@@ -206,80 +214,91 @@ fn enum_multi_sz(instance: &str, value_name: &str) -> Option<Vec<u16>> {
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: a live request at this driver's location, for one of its
-    // devices.
-    unsafe {
-        let location = (*request).CurrentStackLocation;
-        let parameters = (*location).Parameters;
-        let is_root = device == root();
-        let found = node::get(device as usize);
-        match (*location).MinorFunction {
-            IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
-                BUS_RELATIONS if is_root => {
-                    discover_registry_devices();
-                    let children = node::children_pdos(device as usize);
-                    match relations_of(&children) {
-                        0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                        list => complete(request, STATUS_SUCCESS, list),
-                    }
-                }
-                TARGET_DEVICE_RELATION if !is_root => match relations_of_raw(&[device]) {
-                    0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => complete(request, STATUS_SUCCESS, list),
-                },
-                _ => complete_unchanged(request),
-            },
-            IRP_MN_QUERY_ID => {
-                let Some(found) = found.filter(|_| !is_root) else {
-                    return complete_unchanged(request);
-                };
+    // SAFETY: `request` is a live IRP at PnpManager's stack location.
+    let irp = unsafe { irp::DrvIrp::from_driver(request) };
+    let Some(location) = irp.current_location() else {
+        // SAFETY: `request` is a live IRP owned by this dispatch routine.
+        return unsafe { complete_unchanged(request) };
+    };
+    let parameters = location.parameters();
+    let is_root = device == root();
+    let found = node::get(device as usize);
+    let outcome: Option<(NTSTATUS, usize)> = match location.minor_function() {
+        IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
+            BUS_RELATIONS if is_root => {
+                discover_registry_devices();
+                let children = node::children_pdos(device as usize);
+                Some(match relations_of(&children) {
+                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                    list => (STATUS_SUCCESS, list),
+                })
+            }
+            TARGET_DEVICE_RELATION if !is_root => {
+                // SAFETY: `device` is a live PDO owned by PnpManager.
+                let list = unsafe { relations_of_raw(&[device]) };
+                Some(match list {
+                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                    list => (STATUS_SUCCESS, list),
+                })
+            }
+            _ => None,
+        },
+        IRP_MN_QUERY_ID => {
+            if let Some(found) = found.filter(|_| !is_root) {
                 let (device_id, instance_id) = found
                     .instance
                     .rsplit_once('\\')
                     .unwrap_or((&found.instance, ""));
-                let answer: Vec<u16> = match parameters[0] as u32 {
-                    BUS_QUERY_DEVICE_ID => device_id.encode_utf16().chain([0]).collect(),
-                    BUS_QUERY_INSTANCE_ID => instance_id.encode_utf16().chain([0]).collect(),
-                    BUS_QUERY_HARDWARE_IDS => enum_multi_sz(&found.instance, "HardwareID")
-                        .unwrap_or_else(|| device_id.encode_utf16().chain([0, 0]).collect()),
-                    BUS_QUERY_COMPATIBLE_IDS => {
-                        let Some(ids) = enum_multi_sz(&found.instance, "CompatibleIDs") else {
-                            return complete_unchanged(request);
-                        };
-                        ids
-                    }
-                    _ => return complete_unchanged(request),
+                let answer: Option<Vec<u16>> = match parameters[0] as u32 {
+                    BUS_QUERY_DEVICE_ID => Some(device_id.encode_utf16().chain([0]).collect()),
+                    BUS_QUERY_INSTANCE_ID => Some(instance_id.encode_utf16().chain([0]).collect()),
+                    BUS_QUERY_HARDWARE_IDS => Some(
+                        enum_multi_sz(&found.instance, "HardwareID")
+                            .unwrap_or_else(|| device_id.encode_utf16().chain([0, 0]).collect()),
+                    ),
+                    BUS_QUERY_COMPATIBLE_IDS => enum_multi_sz(&found.instance, "CompatibleIDs"),
+                    _ => None,
                 };
-                match pool_string(&answer) {
-                    0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                    text => complete(request, STATUS_SUCCESS, text),
-                }
+                answer.map(|units| match pool_string(&units) {
+                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                    text => (STATUS_SUCCESS, text),
+                })
+            } else {
+                None
             }
-            IRP_MN_QUERY_CAPABILITIES => {
-                if !is_root && found.as_ref().is_some_and(|node| !node.reported) {
-                    let caps = parameters[0] as *mut DEVICE_CAPABILITIES;
-                    if !caps.is_null() {
-                        let flags = &raw mut (*caps).Flags;
-                        flags.write(flags.read() | DEVICE_CAPABILITY_UNIQUE_ID);
-                    }
-                }
-                let information = (*request).IoStatus.Information;
-                complete(request, STATUS_SUCCESS, information)
-            }
-            // What a device that is simply there succeeds.
-            IRP_MN_START_DEVICE
-            | IRP_MN_QUERY_STOP_DEVICE
-            | IRP_MN_CANCEL_STOP_DEVICE
-            | IRP_MN_STOP_DEVICE
-            | IRP_MN_QUERY_REMOVE_DEVICE
-            | IRP_MN_CANCEL_REMOVE_DEVICE
-            | IRP_MN_REMOVE_DEVICE
-            | IRP_MN_SURPRISE_REMOVAL => {
-                let information = (*request).IoStatus.Information;
-                complete(request, STATUS_SUCCESS, information)
-            }
-            _ => complete_unchanged(request),
         }
+        IRP_MN_QUERY_CAPABILITIES => {
+            if !is_root && found.as_ref().is_some_and(|node| !node.reported) {
+                let caps = parameters[0] as *mut DEVICE_CAPABILITIES;
+                if !caps.is_null() {
+                    let flags_ptr = caps
+                        .cast::<u8>()
+                        .wrapping_add(core::mem::offset_of!(DEVICE_CAPABILITIES, Flags))
+                        .cast::<u32>();
+                    // SAFETY: `caps` is a driver-supplied `DEVICE_CAPABILITIES` buffer carried by the IRP.
+                    let cur = unsafe { flags_ptr.read_unaligned() };
+                    // SAFETY: `caps` is writable for `Flags` during `IRP_MN_QUERY_CAPABILITIES`.
+                    unsafe { flags_ptr.write_unaligned(cur | DEVICE_CAPABILITY_UNIQUE_ID) };
+                }
+            }
+            Some((STATUS_SUCCESS, irp.information()))
+        }
+        // What a device that is simply there succeeds.
+        IRP_MN_START_DEVICE
+        | IRP_MN_QUERY_STOP_DEVICE
+        | IRP_MN_CANCEL_STOP_DEVICE
+        | IRP_MN_STOP_DEVICE
+        | IRP_MN_QUERY_REMOVE_DEVICE
+        | IRP_MN_CANCEL_REMOVE_DEVICE
+        | IRP_MN_REMOVE_DEVICE
+        | IRP_MN_SURPRISE_REMOVAL => Some((STATUS_SUCCESS, irp.information())),
+        _ => None,
+    };
+    match outcome {
+        // SAFETY: `request` is owned by this dispatch routine and ready to complete.
+        Some((status, info)) => unsafe { complete(request, status, info) },
+        // SAFETY: `request` is owned by this dispatch routine and ready to complete unchanged.
+        None => unsafe { complete_unchanged(request) },
     }
 }
 
@@ -298,23 +317,18 @@ unsafe extern "C" fn dispatch_power(_: *mut DEVICE_OBJECT, request: *mut IRP) ->
 /// its key.
 pub(crate) fn init() -> Result<(), &'static str> {
     let made = driver::builtin("PnpManager", |object| {
-        // SAFETY: the driver object being set up, which nothing else
-        // knows yet.
-        unsafe {
-            (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                crate::ke::seh::DriverFn::some(dispatch_pnp);
-            (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
-                crate::ke::seh::DriverFn::some(dispatch_power);
-        }
+        // SAFETY: the driver object being set up, which nothing else knows yet.
+        let major = unsafe { &mut (*object).MajorFunction };
+        major[usize::from(IRP_MJ_PNP)] = crate::ke::seh::DriverFn::some(dispatch_pnp);
+        major[usize::from(IRP_MJ_POWER)] = crate::ke::seh::DriverFn::some(dispatch_power);
     })
     .map_err(|_| "the Plug and Play manager's driver object could not be made")?;
     DRIVER.init(made);
     let root = new_device().ok_or("no memory for the root device")?;
     ROOT.init(root);
     // SAFETY: root PDO just created by PnpManager; take the tree's OB reference.
-    let mut top = Node::new(unsafe { Pdo::reference(root) }, 0, 0);
+    let mut top = Node::new_root(unsafe { Pdo::reference(root) });
     top.instance = ROOT_INSTANCE.into();
-    top.state = State::Started;
     // Windows' root: unique, silently installed, usable raw.
     top.capabilities = DEVICE_CAPABILITY_UNIQUE_ID
         | DEVICE_CAPABILITY_SILENT_INSTALL
@@ -355,15 +369,29 @@ fn new_device() -> Option<*mut DEVICE_OBJECT> {
     if !nt_success(status) {
         return None;
     }
-    // SAFETY: the device just made, which nothing else knows yet.
-    unsafe {
-        let cur = (*made).Flags.load(core::sync::atomic::Ordering::Relaxed);
-        (*made).Flags.store(
-            (cur | DO_BUS_ENUMERATED_DEVICE) & !DO_DEVICE_INITIALIZING,
-            core::sync::atomic::Ordering::Release,
-        );
-    }
+    // SAFETY: `made` is the newly created `DEVICE_OBJECT` owned exclusively here.
+    let dev = unsafe { device::DevPtr::from_raw(made) };
+    dev.or_flags(DO_BUS_ENUMERATED_DEVICE);
+    dev.clear_flags(DO_DEVICE_INITIALIZING);
     Some(made)
+}
+
+/// Write `node` into `device`'s `DeviceObjectExtension->DeviceNode`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT` with an initialized extension.
+pub(super) unsafe fn set_device_node(device: *mut DEVICE_OBJECT, node: PVOID) {
+    // SAFETY: `device` is a live `DEVICE_OBJECT`.
+    let ext = unsafe { (*device).DeviceObjectExtension };
+    let slot = ext
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            nk_ntabi::io::DEVOBJ_EXTENSION,
+            DeviceNode
+        ))
+        .cast::<PVOID>();
+    // SAFETY: `ext` is the live `DEVOBJ_EXTENSION` of `device`.
+    unsafe { slot.write(node) };
 }
 
 /// Enter `node` (which already carries the tree's [`Pdo`] reference) in the
@@ -372,9 +400,7 @@ fn adopt(node: Node) -> Option<()> {
     let device = node.pdo_ref().as_ptr();
     let address = node::insert(node)?;
     // SAFETY: `device` is kept alive by the `Pdo` reference now held in `TREE`.
-    unsafe {
-        (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(address as PVOID);
-    }
+    unsafe { set_device_node(device, address as PVOID) };
     Some(())
 }
 
@@ -495,15 +521,19 @@ pub(crate) unsafe extern "C" fn IoReportDetectedDevice(
     _resources_assigned: u8,
     device: *mut *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; the driver's name is a counted string
-    // that stays while the driver object does.
-    let (service, given) = unsafe {
-        let name = crate::rtl::copy_unicode(&raw const (*driver).DriverName);
-        let name = alloc::string::String::from_utf16_lossy(&name);
-        let service = name.rsplit('\\').next().unwrap_or("").into();
-        (service, device.read())
-    };
-    let service: alloc::string::String = service;
+    let name_ptr = driver
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            nk_ntabi::io::DRIVER_OBJECT,
+            DriverName
+        ))
+        .cast();
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` whose `DriverName` stays valid.
+    let name = unsafe { crate::rtl::copy_unicode(name_ptr) };
+    let name = alloc::string::String::from_utf16_lossy(&name);
+    let service: alloc::string::String = name.rsplit('\\').next().unwrap_or("").into();
+    // SAFETY: `device` is a caller-supplied readable/writable pointer.
+    let given = unsafe { device.read() };
     if !given.is_null() || !resources.is_null() || !requirements.is_null() {
         crate::kd::bugcheck(format_args!(
             "IoReportDetectedDevice: {service} reported a device with resources or one of an \
@@ -540,12 +570,17 @@ pub(crate) unsafe extern "C" fn IoReportRootDevice(
     if driver.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let service: alloc::string::String = unsafe {
-        let name = crate::rtl::copy_unicode(&raw const (*driver).DriverName);
-        let name = alloc::string::String::from_utf16_lossy(&name);
-        name.rsplit('\\').next().unwrap_or("").into()
-    };
+    let name_ptr = driver
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            nk_ntabi::io::DRIVER_OBJECT,
+            DriverName
+        ))
+        .cast();
+    // SAFETY: `driver` is a live non-null `DRIVER_OBJECT` whose `DriverName` stays valid.
+    let name = unsafe { crate::rtl::copy_unicode(name_ptr) };
+    let name = alloc::string::String::from_utf16_lossy(&name);
+    let service: alloc::string::String = name.rsplit('\\').next().unwrap_or("").into();
     if service.is_empty() {
         return STATUS_INVALID_PARAMETER;
     }

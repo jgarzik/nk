@@ -61,11 +61,11 @@ pub(super) fn verify_ancestry() -> Result<(), &'static str> {
                 .starts_with("PCI\\VEN_1B36&DEV_0010")
         })
         .ok_or("no PCI NVMe controller (1b36:0010) was enumerated")?;
-    if nvme.state != State::Started {
+    if nvme.state() != State::Started {
         kprintln!(
             "nvme: controller {} state={:?} problem={}",
             nvme.instance,
-            nvme.state,
+            nvme.state(),
             nvme.problem
         );
         return Err("the NVMe controller did not start");
@@ -88,11 +88,11 @@ pub(super) fn verify_ancestry() -> Result<(), &'static str> {
             n.parent == nvme.pdo() && n.instance.to_ascii_uppercase().starts_with("SCSI\\DISK")
         })
         .ok_or("no disk child was enumerated below the NVMe controller")?;
-    if disk.state != State::Started {
+    if disk.state() != State::Started {
         kprintln!(
             "nvme: disk {} state={:?} problem={}",
             disk.instance,
-            disk.state,
+            disk.state(),
             disk.problem
         );
         return Err("the NVMe disk did not start");
@@ -153,11 +153,11 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
                 .starts_with("PCI\\VEN_1B36&DEV_0010")
         })
         .ok_or("no PCI NVMe controller (1b36:0010) enumerated behind PCIe root port")?;
-    if nvme.state != State::Started {
+    if nvme.state() != State::Started {
         kprintln!(
             "pci-bridge: nvme {} state={:?} problem={}",
             nvme.instance,
-            nvme.state,
+            nvme.state(),
             nvme.problem
         );
         return Err("NVMe controller behind PCIe root port did not start");
@@ -170,7 +170,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
         kprintln!("pci-bridge: unexpected NVMe parent {}", bridge.instance);
         return Err("NVMe controller is not behind a PCI-to-PCI bridge");
     }
-    if bridge.state != State::Started {
+    if bridge.state() != State::Started {
         return Err("PCIe root port bridge is not in Started state");
     }
     let root_bus = node::get(bridge.parent).map(|p| p.instance);

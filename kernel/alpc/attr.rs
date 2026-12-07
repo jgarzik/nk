@@ -782,8 +782,7 @@ pub(crate) unsafe extern "C" fn AlpcGetMessageAttribute(
     // SAFETY: per the contract.
     let allocated = unsafe { (*buffer).AllocatedAttributes };
     match nk_ntabi::alpc::alpc_attr_offset(allocated, attribute_flag) {
-        // SAFETY: attribute sits within the caller's `ALPC_MESSAGE_ATTRIBUTES` buffer.
-        Some(off) => unsafe { buffer.cast::<u8>().add(off).cast() },
+        Some(off) => buffer.cast::<u8>().wrapping_add(off).cast(),
         None => core::ptr::null_mut(),
     }
 }

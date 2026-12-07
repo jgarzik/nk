@@ -404,8 +404,9 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
             if (stopper & PEERS_SETTLED_BIT) != 0 {
                 // SAFETY: this CPU is the sole stopping processor and all other
                 // online CPUs already settled before the first error report.
+                unsafe { CONSOLE.force_lock() }.on_bugcheck_forced();
+                // SAFETY: sole stopping CPU with all peer CPUs settled.
                 unsafe {
-                    CONSOLE.force_lock().on_bugcheck_forced();
                     print_forced(format_args!("\na second error while stopping: {why}\n"));
                 }
             } else {
@@ -448,12 +449,13 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         STOPPER.store(here | PEERS_SETTLED_BIT, Ordering::Release);
         // SAFETY: every other online CPU has acknowledged stop in
         // `STOPPED_MASK` (Acquire-synchronized with `note_stopped`).
-        unsafe {
-            CONSOLE.force_lock().on_bugcheck_forced();
-            print_forced(format_args!("\nBUGCHECK: {why}\n"));
-            dump_fatal_stack();
-            crate::ke::bugcheck::run_callbacks();
-        }
+        unsafe { CONSOLE.force_lock() }.on_bugcheck_forced();
+        // SAFETY: peer CPUs settled; forced console output is exclusive to this CPU.
+        unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n")) };
+        // SAFETY: peer CPUs settled; dumping fatal stack on stopping CPU.
+        unsafe { dump_fatal_stack() };
+        // SAFETY: peer CPUs settled; invoking registered bugcheck callbacks.
+        unsafe { crate::ke::bugcheck::run_callbacks() };
     } else {
         // One or more peer CPUs did not acknowledge stop within the spin
         // budget (for example on arm64 with DAIF masked). Never call

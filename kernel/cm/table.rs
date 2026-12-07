@@ -76,7 +76,7 @@ impl Table for Rows {
 pub(super) unsafe fn wide_len(text: *const u16) -> usize {
     let mut len = 0;
     // SAFETY: per the contract, every unit up to the zero is readable.
-    while unsafe { text.add(len).read_unaligned() } != 0 {
+    while unsafe { text.wrapping_add(len).read_unaligned() } != 0 {
         len += 1;
     }
     len
@@ -91,7 +91,7 @@ pub(super) unsafe fn wide_list_len(text: *const u16) -> usize {
     let mut at = 0;
     loop {
         // SAFETY: per the contract, another string starts here.
-        let len = unsafe { wide_len(text.add(at)) };
+        let len = unsafe { wide_len(text.wrapping_add(at)) };
         at += len + 1;
         if len == 0 {
             return at;
@@ -107,7 +107,7 @@ unsafe fn units(text: *const u16, len: usize) -> Option<Vec<u16>> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(len).ok()?;
     // SAFETY: per the contract.
-    copy.extend((0..len).map(|i| unsafe { text.add(i).read_unaligned() }));
+    copy.extend((0..len).map(|i| unsafe { text.wrapping_add(i).read_unaligned() }));
     Some(copy)
 }
 
@@ -126,19 +126,19 @@ unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8
     if data.is_null() || kind == REG_NONE {
         return Some(Vec::new());
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let length = match (length, kind) {
-            (0, REG_SZ | REG_EXPAND_SZ) => 2 * (wide_len(data.cast()) + 1),
-            (0, REG_MULTI_SZ) => 2 * wide_list_len(data.cast()),
-            (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) => 4,
-            (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) => (n as usize).min(4),
-            (0, REG_QWORD) => 8,
-            (n, REG_QWORD) => (n as usize).min(8),
-            (length, _) => length as usize,
-        };
-        crate::se::copied(data, length)
-    }
+    let length = match (length, kind) {
+        // SAFETY: `data` is a NUL-terminated UTF-16 string supplied by the caller.
+        (0, REG_SZ | REG_EXPAND_SZ) => 2 * (unsafe { wide_len(data.cast()) } + 1),
+        // SAFETY: `data` is a double-NUL-terminated UTF-16 string list supplied by the caller.
+        (0, REG_MULTI_SZ) => 2 * unsafe { wide_list_len(data.cast()) },
+        (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) => 4,
+        (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) => (n as usize).min(4),
+        (0, REG_QWORD) => 8,
+        (n, REG_QWORD) => (n as usize).min(8),
+        (length, _) => length as usize,
+    };
+    // SAFETY: `data` is readable for `length` bytes as validated above.
+    unsafe { crate::se::copied(data, length) }
 }
 
 /// The caller's table, up to the entry that ends it. `None` without
@@ -154,20 +154,17 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
     }
     let mut rows = Vec::new();
     for index in 0.. {
-        // SAFETY: per the contract, no entry before this one ended the
-        // table. The table is the driver's, read field by field.
-        let (routine, flags, name, context, default_type, data, length) = unsafe {
-            let entry = table.add(index);
-            (
-                (&raw const (*entry).QueryRoutine).read_unaligned(),
-                (&raw const (*entry).Flags).read_unaligned(),
-                (&raw const (*entry).Name).read_unaligned(),
-                (&raw const (*entry).EntryContext).read_unaligned(),
-                (&raw const (*entry).DefaultType).read_unaligned(),
-                (&raw const (*entry).DefaultData).read_unaligned(),
-                (&raw const (*entry).DefaultLength).read_unaligned(),
-            )
-        };
+        // SAFETY: per the contract, no entry before this one ended the table.
+        let entry = unsafe { table.wrapping_add(index).read_unaligned() };
+        let (routine, flags, name, context, default_type, data, length) = (
+            entry.QueryRoutine,
+            entry.Flags,
+            entry.Name,
+            entry.EntryContext,
+            entry.DefaultType,
+            entry.DefaultData,
+            entry.DefaultLength,
+        );
         if !routine.is_some() && name.is_null() {
             break;
         }
@@ -179,25 +176,25 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
         // byte of `default_type` on those rows (preserving the upper
         // `TYPECHECK` byte) so `nk_cm::query::take` never mistakes an existing
         // 0-byte value for a default fallback.
-        // SAFETY: per the contract.
-        let (name, default_type, default_data) = unsafe {
-            let name = if name.is_null() {
-                None
-            } else {
-                Some(units(name, wide_len(name))?)
-            };
-            let uses_default = name.is_some()
-                && (flags & (nk_cm::query::SUBKEY | nk_cm::query::REQUIRED)) == 0
-                && (default_type & 0xFF) != REG_NONE;
-            let (default_type, default_data) = if uses_default {
-                (
-                    default_type,
-                    default_data(default_type & 0xFF, data.cast(), length)?,
-                )
-            } else {
-                (default_type & !0xFF, Vec::new())
-            };
-            (name, default_type, default_data)
+        let name = if name.is_null() {
+            None
+        } else {
+            // SAFETY: `name` is a NUL-terminated UTF-16 string in the caller's table.
+            let n = unsafe { wide_len(name) };
+            // SAFETY: `name` is readable for `n` UTF-16 units measured above.
+            Some(unsafe { units(name, n) }?)
+        };
+        let uses_default = name.is_some()
+            && (flags & (nk_cm::query::SUBKEY | nk_cm::query::REQUIRED)) == 0
+            && (default_type & 0xFF) != REG_NONE;
+        let (default_type, default_data) = if uses_default {
+            (
+                default_type,
+                // SAFETY: `data`/`length` describe this row's readable default payload.
+                unsafe { default_data(default_type & 0xFF, data.cast(), length) }?,
+            )
+        } else {
+            (default_type & !0xFF, Vec::new())
         };
         rows.try_reserve(1).ok()?;
         rows.push(Row {
@@ -321,14 +318,12 @@ fn lend(name: &[u16], data: &[u8]) -> Option<(*mut u8, *mut u16)> {
     if block.is_null() {
         return None;
     }
-    // SAFETY: a fresh block of `size` bytes, which holds both copies;
-    // pool blocks are aligned for 16-bit units.
-    unsafe {
-        block.copy_from_nonoverlapping(data.as_ptr(), data.len());
-        let text = block.add(name_at).cast::<u16>();
-        text.copy_from_nonoverlapping(name.as_ptr(), name.len());
-        Some((block, text))
-    }
+    // SAFETY: a fresh block of `size` bytes holds `data`.
+    unsafe { block.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+    let text = block.wrapping_add(name_at).cast::<u16>();
+    // SAFETY: `text` sits at aligned offset `name_at` inside the same fresh block.
+    unsafe { text.copy_from_nonoverlapping(name.as_ptr(), name.len()) };
+    Some((block, text))
 }
 
 /// Store a string in the counted string that is `slot` such structures
@@ -347,30 +342,47 @@ unsafe fn store_string(target: *mut c_void, slot: usize, text: &[u8]) -> Result<
     }
     let chars = query::string_to_store(text);
     let room = chars.len() + 2;
-    let string = target.cast::<UNICODE_STRING>().wrapping_add(slot);
-    // SAFETY: per the contract. The structure and its buffer are the
-    // driver's, read and written field by field and byte by byte.
-    unsafe {
-        let mut buffer = (&raw const (*string).Buffer).read_unaligned().cast::<u8>();
+    let string_base = target
+        .cast::<UNICODE_STRING>()
+        .wrapping_add(slot)
+        .cast::<u8>();
+    let buf_ptr = string_base
+        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    let max_ptr = string_base
+        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
+        .cast::<u16>();
+    let len_ptr = string_base
+        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller supplied a readable `UNICODE_STRING` at slot `slot`.
+    let mut buffer = unsafe { buf_ptr.read_unaligned() }.cast::<u8>();
+    if buffer.is_null() {
+        // A counted string counts in 16 bits.
+        let Ok(maximum) = u16::try_from(room) else {
+            return Err(STATUS_BUFFER_TOO_SMALL);
+        };
+        buffer = pool::alloc(room, TAG_STRING);
         if buffer.is_null() {
-            // A counted string counts in 16 bits.
-            let Ok(maximum) = u16::try_from(room) else {
-                return Err(STATUS_BUFFER_TOO_SMALL);
-            };
-            buffer = pool::alloc(room, TAG_STRING);
-            if buffer.is_null() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            (&raw mut (*string).Buffer).write_unaligned(buffer.cast());
-            (&raw mut (*string).MaximumLength).write_unaligned(maximum);
-        } else if usize::from((&raw const (*string).MaximumLength).read_unaligned()) < room {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        // SAFETY: caller supplied a writable `UNICODE_STRING.Buffer` field.
+        unsafe { buf_ptr.write_unaligned(buffer.cast()) };
+        // SAFETY: caller supplied a writable `UNICODE_STRING.MaximumLength` field.
+        unsafe { max_ptr.write_unaligned(maximum) };
+    } else {
+        // SAFETY: caller supplied a readable `UNICODE_STRING.MaximumLength` field.
+        let maximum = usize::from(unsafe { max_ptr.read_unaligned() });
+        if maximum < room {
             return Err(STATUS_BUFFER_TOO_SMALL);
         }
-        for (i, &byte) in chars.iter().chain(&[0, 0]).enumerate() {
-            buffer.add(i).write(byte);
-        }
-        (&raw mut (*string).Length).write_unaligned(chars.len() as u16);
     }
+    for (i, &byte) in chars.iter().chain(&[0, 0]).enumerate() {
+        // SAFETY: `buffer` has at least `room` writable bytes.
+        unsafe { buffer.wrapping_add(i).write(byte) };
+    }
+    // SAFETY: caller supplied a writable `UNICODE_STRING.Length` field.
+    unsafe { len_ptr.write_unaligned(chars.len() as u16) };
     Ok(())
 }
 
@@ -388,19 +400,20 @@ unsafe fn store_buffer(target: *mut c_void, kind: u32, data: &[u8]) -> Result<()
         return Err(STATUS_INVALID_PARAMETER);
     }
     let buffer = target.cast::<u8>();
-    // SAFETY: per the contract; the data fit, by the check.
-    unsafe {
-        let declared = buffer.cast::<i32>().read_unaligned();
-        let Some(offset) = query::buffer_data_offset(declared, data.len()) else {
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        };
-        if offset != 0 {
-            buffer.cast::<u32>().write_unaligned(data.len() as u32);
-            buffer.add(4).cast::<u32>().write_unaligned(kind);
-        }
-        for (i, &byte) in data.iter().enumerate() {
-            buffer.add(offset + i).write(byte);
-        }
+    // SAFETY: caller supplied a readable buffer prefixed by a 32-bit declared length.
+    let declared = unsafe { buffer.cast::<i32>().read_unaligned() };
+    let Some(offset) = query::buffer_data_offset(declared, data.len()) else {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    };
+    if offset != 0 {
+        // SAFETY: declared size fits the 8-byte header + payload.
+        unsafe { buffer.cast::<u32>().write_unaligned(data.len() as u32) };
+        // SAFETY: declared size fits the type word at +4.
+        unsafe { buffer.wrapping_add(4).cast::<u32>().write_unaligned(kind) };
+    }
+    for (i, &byte) in data.iter().enumerate() {
+        // SAFETY: `offset + data.len()` fits inside the caller's declared buffer.
+        unsafe { buffer.wrapping_add(offset + i).write(byte) };
     }
     Ok(())
 }
@@ -463,11 +476,9 @@ unsafe fn act(
             if to.is_null() {
                 return Rest::Done(Err(STATUS_INVALID_PARAMETER));
             }
-            // SAFETY: per caller contract, `to` has room for `data.len()` bytes.
-            unsafe {
-                for (i, &byte) in data.iter().enumerate() {
-                    to.add(i).write(byte);
-                }
+            for (i, &byte) in data.iter().enumerate() {
+                // SAFETY: per caller contract, `to` has room for `data.len()` bytes.
+                unsafe { to.wrapping_add(i).write(byte) };
             }
             Ok(())
         }
@@ -607,8 +618,10 @@ pub(super) unsafe fn relative(
     let mut full = crate::rt::try_vec_with_capacity::<u16>(prefix.len())?;
     full.extend(prefix.encode_utf16());
     if !path.is_null() {
-        // SAFETY: per the contract.
-        let path = unsafe { units(path, wide_len(path)) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        // SAFETY: caller supplied a NUL-terminated UTF-16 registry path.
+        let n = unsafe { wide_len(path) };
+        // SAFETY: `path` is readable for `n` UTF-16 units measured above.
+        let path = unsafe { units(path, n) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         crate::rt::try_extend_from_slice(&mut full, &path)?;
     }
     absolute(&full)
@@ -623,8 +636,10 @@ pub(super) unsafe fn terminated(text: *const u16) -> Option<Vec<u16>> {
     if text.is_null() {
         return Some(Vec::new());
     }
-    // SAFETY: per the contract.
-    unsafe { units(text, wide_len(text)) }
+    // SAFETY: caller supplied a NUL-terminated UTF-16 string.
+    let n = unsafe { wide_len(text) };
+    // SAFETY: `text` is readable for `n` UTF-16 units measured above.
+    unsafe { units(text, n) }
 }
 
 /// The key a query is about, counted as open (`Hive::opened`).

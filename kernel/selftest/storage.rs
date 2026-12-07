@@ -156,7 +156,7 @@ fn enumerate() -> Result<(), &'static str> {
             Some("is not given the service Windows gives it")
         } else if registry::string(&key, "ClassGUID").as_deref() != Some(expected.class) {
             Some("is not in the class Windows has it in")
-        } else if found.state != State::Started {
+        } else if found.state() != State::Started {
             Some("is not started")
         } else if !stack
             .iter()

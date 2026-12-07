@@ -600,6 +600,10 @@ impl Boot {
             return None;
         }
         let mut found = None;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "single-threaded UEFI boot loader reading firmware-allocated handle array and device path"
+        )]
         // SAFETY: `handles` holds `count` valid UEFI handles until `free_pool`.
         unsafe {
             let handle_protocol = (&raw const (*self.bs).handle_protocol).read();
@@ -825,8 +829,14 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
 /// `addr` must point to a uniquely owned `alloc_pages` allocation of at least
 /// `len` bytes that has not been aliased by any other slice.
 pub(crate) unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "UEFI loader owns freshly allocated pages exclusively"
+    )]
     // SAFETY: per caller contract.
-    unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
+    unsafe {
+        core::slice::from_raw_parts_mut(addr as *mut u8, len)
+    }
 }
 
 /// An open file or directory on the boot volume, lifetime-bound to [`Boot`]
@@ -913,6 +923,10 @@ impl<'a> File<'a> {
     /// in `name`; returns its length, or `None` at the end.
     pub(crate) fn next_entry(&self, name: &mut [u8]) -> Option<(usize, bool)> {
         let mut info = [0u64; 64];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stack-local [u64; 64] buffer owned exclusively by next_entry"
+        )]
         // SAFETY: `info` is plain data; viewing it as bytes is always valid.
         let bytes = unsafe { core::slice::from_raw_parts_mut(info.as_mut_ptr().cast::<u8>(), 512) };
         if self.read(bytes)? == 0 {

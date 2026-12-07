@@ -19,7 +19,7 @@ pub(crate) mod thermal;
 pub(crate) mod umpo;
 
 use crate::ke::spinlock::{Rank, SpinLock};
-use crate::mm::pool;
+use crate::mm::pool::PoolBox;
 use alloc::vec::Vec;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{
@@ -94,32 +94,53 @@ static POWER: SpinLock<Power> = SpinLock::new(
     },
 );
 
-/// The power block of `device`, made if it has none; null if there is
-/// no memory for one.
-///
-/// # Safety
-/// `device` is a live device object. The caller holds [`POWER`], which
-/// `_power` witnesses.
-unsafe fn dope(_power: &mut Power, device: *mut DEVICE_OBJECT) -> *mut Dope {
-    // SAFETY: per the contract; the extension is the device's own, and
-    // its `Dope` word is the power manager's, under the lock held.
-    unsafe {
-        let slot = &raw mut (*(*device).DeviceObjectExtension).Dope;
-        let mut block = slot.read().cast::<Dope>();
-        if block.is_null() {
-            block = pool::alloc(size_of::<Dope>(), TAG_DOPE).cast::<Dope>();
-            if !block.is_null() {
-                block.write(Dope {
-                    turns: Turns::new(),
-                    drips_flags: 0,
-                    fx_prepared: false,
-                    fx: 0,
-                });
-                slot.write(block.cast());
-            }
-        }
-        block
+/// Whether `dev` has a PnP `DeviceNode` attached to its `DEVOBJ_EXTENSION`.
+pub(super) fn has_device_node(dev: &crate::io::device::DevPtr<'_>) -> bool {
+    let device = dev.as_ptr();
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT` for this borrow.
+    let ext = unsafe { (*device).DeviceObjectExtension };
+    // SAFETY: `ext` is the live `DEVOBJ_EXTENSION` of `device`.
+    !unsafe { (*ext).DeviceNode }.is_null()
+}
+
+/// Read `dev->DeviceObjectExtension->Dope` as `*mut Dope` without allocating.
+/// The caller holds [`POWER`], which `_power` witnesses.
+fn existing_dope(_power: &Power, dev: &crate::io::device::DevPtr<'_>) -> *mut Dope {
+    let device = dev.as_ptr();
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT` for this borrow.
+    let ext = unsafe { (*device).DeviceObjectExtension };
+    // SAFETY: `ext` is the live `DEVOBJ_EXTENSION` of `device`, and `Dope` is owned by `POWER`.
+    unsafe { (*ext).Dope }.cast::<Dope>()
+}
+
+/// The power block of `dev`, made if it has none; null if there is
+/// no memory for one. The caller holds [`POWER`], which `_power` witnesses.
+fn dope(_power: &mut Power, dev: &crate::io::device::DevPtr<'_>) -> *mut Dope {
+    let device = dev.as_ptr();
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT` for this borrow.
+    let ext = unsafe { (*device).DeviceObjectExtension };
+    let slot = ext
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(nk_ntabi::io::DEVOBJ_EXTENSION, Dope))
+        .cast::<*mut core::ffi::c_void>();
+    // SAFETY: `ext` is the live `DEVOBJ_EXTENSION` of `device`, and `Dope` is owned by `POWER`.
+    let mut block = unsafe { slot.read() }.cast::<Dope>();
+    if block.is_null()
+        && let Ok(fresh) = PoolBox::try_new(
+            TAG_DOPE,
+            Dope {
+                turns: Turns::new(),
+                drips_flags: 0,
+                fx_prepared: false,
+                fx: 0,
+            },
+        )
+    {
+        block = fresh.into_raw();
+        // SAFETY: `slot` is `device`'s `DEVOBJ_EXTENSION.Dope`, mutated exclusively under `POWER`.
+        unsafe { slot.write(block.cast()) };
     }
+    block
 }
 
 /// A device object's memory is going: free its power block. Windows
@@ -130,25 +151,21 @@ unsafe fn dope(_power: &mut Power, device: *mut DEVICE_OBJECT) -> *mut Dope {
 pub(crate) unsafe fn run_down(device: *mut DEVICE_OBJECT) {
     let block = {
         let _power = POWER.lock();
-        // SAFETY: per the contract; the word is read and cleared under
-        // the lock that owns it.
-        unsafe {
-            let extension = (*device).DeviceObjectExtension;
-            if extension.is_null() {
-                return;
-            }
-            (&raw mut (*extension).Dope)
-                .replace(core::ptr::null_mut())
-                .cast::<Dope>()
+        // SAFETY: `device` is the dying `DEVICE_OBJECT` being torn down.
+        let extension = unsafe { (*device).DeviceObjectExtension };
+        if extension.is_null() {
+            return;
         }
+        let slot = extension
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(nk_ntabi::io::DEVOBJ_EXTENSION, Dope))
+            .cast::<*mut core::ffi::c_void>();
+        // SAFETY: `extension` is live during device teardown and `POWER` owns `Dope`.
+        unsafe { slot.replace(core::ptr::null_mut()) }.cast::<Dope>()
     };
     if !block.is_null() {
-        // SAFETY: the block `dope` made, which nothing else points to
-        // now.
-        unsafe {
-            block.drop_in_place();
-            pool::free(block.cast()).ok();
-        }
+        // SAFETY: `block` came from `PoolBox::<Dope>::into_raw` in `dope` and is now detached.
+        drop(unsafe { PoolBox::<Dope>::from_raw(block) });
     }
 }
 
@@ -438,14 +455,14 @@ pub(crate) fn power_information(
                         ]) as usize,
                     );
                     let flags = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-                    // SAFETY: kernel-mode caller's device pointer is null or live.
-                    NtSuccess::from_status(unsafe {
-                        if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
-                            request::PoDirectedDripsSetDeviceFlags(device, flags)
-                        } else {
-                            request::drips_clear_device_flags(device, flags)
-                        }
-                    })
+                    let st = if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
+                        // SAFETY: kernel-mode caller's device pointer is null or live.
+                        unsafe { request::PoDirectedDripsSetDeviceFlags(device, flags) }
+                    } else {
+                        // SAFETY: kernel-mode caller's device pointer is null or live.
+                        unsafe { request::drips_clear_device_flags(device, flags) }
+                    };
+                    NtSuccess::from_status(st)
                 }
                 // `PowerInternalAcpiInterfaceRegister` (0x00): `acpiex.sys`
                 // registers its ACPI extension callback table (kernel-only).

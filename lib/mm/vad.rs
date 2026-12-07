@@ -6,6 +6,17 @@
 //! window (`0x7FFE_0000..0x7FFF_0000`) against user allocations, and supports
 //! both bottom-up and `MEM_TOP_DOWN` gap searches with optional address bounds.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 use crate::PAGE_SIZE;
 use alloc::vec::Vec;
 
@@ -133,7 +144,7 @@ impl SecureRange {
 
 impl Vad {
     pub const fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -141,7 +152,7 @@ impl Vad {
     }
 
     pub const fn pages(&self) -> u64 {
-        self.len() / PAGE_SIZE
+        self.len() >> 12
     }
 
     pub const fn contains(&self, va: u64) -> bool {
@@ -165,16 +176,21 @@ pub struct VadTree {
 }
 
 const fn align_up(value: u64, align: u64) -> Option<u64> {
-    let rem = value % align;
+    let Some(rem) = value.checked_rem(align) else {
+        return None;
+    };
     if rem == 0 {
         Some(value)
     } else {
-        value.checked_add(align - rem)
+        value.checked_add(align.saturating_sub(rem))
     }
 }
 
 const fn align_down(value: u64, align: u64) -> u64 {
-    value - (value % align)
+    match value.checked_rem(align) {
+        Some(rem) => value.saturating_sub(rem),
+        None => value,
+    }
 }
 
 const fn overlaps_range(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -212,7 +228,7 @@ impl VadTree {
             .nodes
             .partition_point(|v| v.start <= va)
             .checked_sub(1)?;
-        let vad = &self.nodes[idx];
+        let vad = self.nodes.get(idx)?;
         vad.contains(va).then_some(vad)
     }
 
@@ -220,10 +236,14 @@ impl VadTree {
     /// and `committed_pages` without exposing structural bounds or kind to
     /// arbitrary mutation.
     pub fn commit_whole(&mut self, va: u64, protect: u32, committed_pages: u64) -> bool {
-        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+        let Some(vad) = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)
+            .and_then(|idx| self.nodes.get_mut(idx))
+        else {
             return false;
         };
-        let vad = &mut self.nodes[idx];
         if !vad.contains(va) {
             return false;
         }
@@ -235,10 +255,14 @@ impl VadTree {
 
     /// Mark the VAD containing `va` as fully decommitted (reserved only).
     pub fn decommit_whole(&mut self, va: u64) -> bool {
-        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+        let Some(vad) = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)
+            .and_then(|idx| self.nodes.get_mut(idx))
+        else {
             return false;
         };
-        let vad = &mut self.nodes[idx];
         if !vad.contains(va) {
             return false;
         }
@@ -249,10 +273,14 @@ impl VadTree {
 
     /// Increment `committed_pages` on the VAD containing `va` by `delta`.
     pub fn add_committed_pages(&mut self, va: u64, delta: u64) -> bool {
-        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+        let Some(vad) = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)
+            .and_then(|idx| self.nodes.get_mut(idx))
+        else {
             return false;
         };
-        let vad = &mut self.nodes[idx];
         if !vad.contains(va) {
             return false;
         }
@@ -262,10 +290,14 @@ impl VadTree {
 
     /// Decrement `committed_pages` on the VAD containing `va` by `delta`.
     pub fn sub_committed_pages(&mut self, va: u64, delta: u64) -> bool {
-        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+        let Some(vad) = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)
+            .and_then(|idx| self.nodes.get_mut(idx))
+        else {
             return false;
         };
-        let vad = &mut self.nodes[idx];
         if !vad.contains(va) {
             return false;
         }
@@ -276,7 +308,7 @@ impl VadTree {
     /// Find the VAD starting strictly at `base`.
     pub fn get(&self, base: u64) -> Option<&Vad> {
         let idx = self.nodes.binary_search_by_key(&base, |v| v.start).ok()?;
-        Some(&self.nodes[idx])
+        self.nodes.get(idx)
     }
 
     /// Find the first VAD whose `start >= va`.
@@ -295,7 +327,9 @@ impl VadTree {
             return true;
         }
         let idx = self.nodes.partition_point(|v| v.start <= start);
-        if idx > 0 && self.nodes[idx - 1].end > start {
+        if let Some(prev) = idx.checked_sub(1).and_then(|p| self.nodes.get(p))
+            && prev.end > start
+        {
             return true;
         }
         if let Some(next) = self.nodes.get(idx)
@@ -362,7 +396,9 @@ impl VadTree {
         let Ok(idx) = self.nodes.binary_search_by_key(&vad_start, |v| v.start) else {
             return Err(VadError::BadRange);
         };
-        let vad = self.nodes[idx];
+        let Some(&vad) = self.nodes.get(idx) else {
+            return Err(VadError::BadRange);
+        };
         if release_start < vad.start
             || release_end > vad.end
             || release_start >= release_end
@@ -377,15 +413,18 @@ impl VadTree {
             self.nodes.try_reserve(1).map_err(|_| VadError::NoMemory)?;
             let g1 = self.next_gen();
             let g2 = self.next_gen();
-            self.nodes[idx] = Vad {
-                start: vad.start,
-                end: release_start,
-                committed_pages: prefix_committed,
-                generation: g1,
-                ..vad
-            };
+            let next_idx = idx.checked_add(1).ok_or(VadError::BadRange)?;
+            if let Some(slot) = self.nodes.get_mut(idx) {
+                *slot = Vad {
+                    start: vad.start,
+                    end: release_start,
+                    committed_pages: prefix_committed,
+                    generation: g1,
+                    ..vad
+                };
+            }
             self.nodes.insert(
-                idx + 1,
+                next_idx,
                 Vad {
                     start: release_end,
                     end: vad.end,
@@ -396,22 +435,26 @@ impl VadTree {
             );
         } else if has_prefix {
             let g = self.next_gen();
-            self.nodes[idx] = Vad {
-                start: vad.start,
-                end: release_start,
-                committed_pages: prefix_committed,
-                generation: g,
-                ..vad
-            };
+            if let Some(slot) = self.nodes.get_mut(idx) {
+                *slot = Vad {
+                    start: vad.start,
+                    end: release_start,
+                    committed_pages: prefix_committed,
+                    generation: g,
+                    ..vad
+                };
+            }
         } else if has_suffix {
             let g = self.next_gen();
-            self.nodes[idx] = Vad {
-                start: release_end,
-                end: vad.end,
-                committed_pages: suffix_committed,
-                generation: g,
-                ..vad
-            };
+            if let Some(slot) = self.nodes.get_mut(idx) {
+                *slot = Vad {
+                    start: release_end,
+                    end: vad.end,
+                    committed_pages: suffix_committed,
+                    generation: g,
+                    ..vad
+                };
+            }
         } else {
             self.nodes.remove(idx);
         }
@@ -435,7 +478,7 @@ impl VadTree {
         let size = align_up(size, PAGE_SIZE)?;
         let low = min_va.max(MIN_USER_VA);
         let high = max_va.min(USER_PROBE_VA);
-        if low >= high || size > high - low {
+        if low >= high || size > high.saturating_sub(low) {
             return None;
         }
 
@@ -531,11 +574,9 @@ fn try_gap_below(cursor: u64, limit: u64, size: u64, max_end: u64) -> Option<u64
 
 fn try_gap_above(floor: u64, ceiling: u64, size: u64, align: u64, min_start: u64) -> Option<u64> {
     let floor = floor.max(min_start);
-    if ceiling < size {
-        return None;
-    }
-    let cand = align_down(ceiling - size, align);
-    (cand >= floor && cand + size <= ceiling).then_some(cand)
+    let cand = align_down(ceiling.checked_sub(size)?, align);
+    let end = cand.checked_add(size)?;
+    (cand >= floor && end <= ceiling).then_some(cand)
 }
 
 #[cfg(test)]

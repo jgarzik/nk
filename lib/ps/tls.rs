@@ -381,7 +381,8 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        let mut buf = alloc::vec::Vec::with_capacity(128);
+        let mut buf = alloc::vec::Vec::new();
+        buf.try_reserve_exact(128).unwrap();
         for _ in 0..2_000 {
             buf.clear();
             let n = (next() as usize) % 128;
