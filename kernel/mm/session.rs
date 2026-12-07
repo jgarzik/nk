@@ -348,8 +348,7 @@ pub(crate) fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
         let sec = entry.section.clone_ref();
         (entry.base, sec, entry.first_page + page_idx)
     };
-    // SAFETY: `sec_ref` pins the section object outside `SessionViews`.
-    let pa = unsafe { view::section_share_if_committed(sec_ref.as_ptr(), sec_page) }?;
+    let pa = view::section_share_if_committed(&sec_ref, sec_page)?;
     let map_res = {
         let views = sess.views.lock();
         let still_live = views
@@ -693,8 +692,7 @@ pub(crate) fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), N
         let sec = entry.section.clone_ref();
         (entry.base, sec, page_idx)
     };
-    // SAFETY: `sec_ref` pins the section object outside `SYSTEM_VIEWS`.
-    let pa = unsafe { view::section_share_if_committed(sec_ref.as_ptr(), page_idx) }?;
+    let pa = view::section_share_if_committed(&sec_ref, page_idx)?;
     let map_res = {
         let views = SYSTEM_VIEWS.lock();
         let still_live = views
@@ -795,8 +793,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
         } else {
             // `SEC_RESERVE`: map only pages already committed; leave the rest
             // unmapped for demand resolution (`fault_system_view`).
-            // SAFETY: `held_section` pins the section object.
-            unsafe { view::section_share_if_committed(held_section.as_ptr(), i as u64) }
+            view::section_share_if_committed(&held_section, i as u64)
         };
         if let Some(pa) = pa_opt
             && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()

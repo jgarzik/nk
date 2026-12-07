@@ -1568,8 +1568,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
         let to_commit = commit_size.min(view_size).div_ceil(PAGE_SIZE as u64);
         let first_pg = section_offset / PAGE_SIZE as u64;
         for i in 0..to_commit {
-            // SAFETY: `section_body` is a live `SECTION_TYPE` object.
-            unsafe { section_commit_page(section_body, first_pg + i)? };
+            section_commit_page(section, first_pg + i)?;
         }
     }
 
@@ -1577,7 +1576,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
     if inner.is_closing() {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    if inner.vads.len() >= super::vm::MAX_VADS_PER_PROCESS {
+    if inner.vad_len() >= super::vm::MAX_VADS_PER_PROCESS {
         return Err(STATUS_COMMITMENT_LIMIT);
     }
     let (base, status) = if is_image {
@@ -1598,7 +1597,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
                 || aligned
                     .checked_add(view_size)
                     .is_none_or(|e| e > USER_PROBE_VA)
-                || inner.vads.overlaps(aligned, aligned + view_size)
+                || inner.vad_overlaps(aligned, aligned + view_size)
             {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
@@ -1612,7 +1611,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
             && img
                 .preferred_base
                 .checked_add(view_size)
-                .is_some_and(|e| e <= max_va && !inner.vads.overlaps(img.preferred_base, e))
+                .is_some_and(|e| e <= max_va && !inner.vad_overlaps(img.preferred_base, e))
         {
             // Deterministic base: prefer the PE image's own `ImageBase` when free!
             (img.preferred_base, STATUS_SUCCESS)
@@ -1624,12 +1623,9 @@ pub(crate) fn map_view_in_space_pending<'a>(
                 MIN_USER_VA
             };
             let found = inner
-                .vads
-                .find_gap(view_size, ALLOC_GRANULARITY, top_down, pref_min, max_va)
+                .vad_find_gap(view_size, ALLOC_GRANULARITY, top_down, pref_min, max_va)
                 .or_else(|| {
-                    inner
-                        .vads
-                        .find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
+                    inner.vad_find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
                 });
             let Some(found) = found else {
                 return Err(STATUS_NO_MEMORY);
@@ -1642,7 +1638,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
             || aligned
                 .checked_add(view_size)
                 .is_none_or(|e| e > USER_PROBE_VA)
-            || inner.vads.overlaps(aligned, aligned + view_size)
+            || inner.vad_overlaps(aligned, aligned + view_size)
         {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
@@ -1650,9 +1646,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
     } else {
         let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
         let Some(found) =
-            inner
-                .vads
-                .find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
+            inner.vad_find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
         else {
             return Err(STATUS_NO_MEMORY);
         };
@@ -1662,13 +1656,13 @@ pub(crate) fn map_view_in_space_pending<'a>(
     let end = base + view_size;
 
     // Take a counted `ObRef<Section>` owned by this VAD (stored in
-    // `AddressSpaceInner::mapped_sections` and released when `DetachedVad` is
-    // consumed by `unmap_vad_finish`).
+    // `AddressSpaceInner::mapped_sections` and released when `DetachedView` is
+    // consumed by `DetachedView::finish`).
     let sec_ref = section.clone();
 
     // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
-    // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
-    // a published user view while `user_refs == 0`.
+    // the VAD so a concurrent `MmPurgeSection` cannot observe a published user
+    // view while `user_refs == 0`.
     if let Some(ca) = sec_ref.ca()
         && let Err(st) = adjust_data_view_counts(ca, section_offset, view_size, share_write, true)
     {
@@ -1710,7 +1704,7 @@ pub(crate) fn map_view_in_space_pending<'a>(
         default_committed: !is_reserve_pf,
         generation: 0,
     };
-    let Ok(generation) = inner.insert_mapped_vad(vad, sec_ref) else {
+    let Ok(generation) = inner.insert_mapped(vad, sec_ref) else {
         drop(inner);
         if let Some(ca) = section.ca() {
             adjust_data_view_counts(ca, section_offset, view_size, share_write, false).ok();
@@ -1751,9 +1745,10 @@ pub(super) fn section_backing_ca_ref(sec: &section::Section) -> Option<&CaRef> {
 /// counts and free private CoW / relocated frames uniformly across `DataFile`,
 /// `Pagefile`, and `Image` sections (`M-10`).
 ///
-/// The caller must follow with [`unmap_vad_finish`] after dropping
-/// `space.lock()`.
-pub(crate) fn unmap_vad_ptes(
+/// Called only by [`super::space::AddressSpaceInner::detach_mapped`] and
+/// address-space teardown so callers always receive a `#[must_use]`
+/// [`super::space::DetachedView`] to complete via `DetachedView::finish`.
+pub(super) fn unmap_vad_ptes(
     inner: &mut super::space::AddressSpaceInner,
     vad: Vad,
     section: &section::Section,
@@ -1848,22 +1843,19 @@ pub(crate) fn unmap_vad_ptes(
 
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
 /// has been dropped: decrement `ControlArea` view counts and consume the VAD's
-/// owned `ObRef<Section>`.
-pub(crate) fn unmap_vad_finish(detached: super::space::DetachedVad) {
+/// owned `ObRef<Section>`. Called exclusively by [`super::space::DetachedView::finish`].
+pub(super) fn finish_detached_view(vad: Vad, section: crate::ob::object::ObRef<section::Section>) {
     let VadKind::Mapped {
         section: _,
         offset,
         is_image: _,
         share_write,
-    } = detached.vad.kind
+    } = vad.kind
     else {
         return;
     };
-    let Some(section) = detached.section else {
-        return;
-    };
     if let Some(ca) = section.ca() {
-        adjust_data_view_counts(ca, offset, detached.vad.len(), share_write, false).ok();
+        adjust_data_view_counts(ca, offset, vad.len(), share_write, false).ok();
     }
     if let Some(ica) = section.ica() {
         section::adjust_image_view_counts(ica, false);
@@ -2164,10 +2156,12 @@ fn vad_still_expected(
     if inner.torn_down {
         return false;
     }
-    let same_vad = inner
-        .vads
-        .find_containing(page)
-        .is_some_and(|v| v.start == vad.start && v.end == vad.end && v.kind == vad.kind);
+    let same_vad = inner.vad_containing(page).is_some_and(|v| {
+        v.start == vad.start
+            && v.end == vad.end
+            && v.kind == vad.kind
+            && v.generation == vad.generation
+    });
     same_vad && inner.read_pte(page) == expected_raw
 }
 
@@ -2965,12 +2959,12 @@ fn unmap_view_in_space_checked(
     expected_gen: Option<u64>,
 ) -> NTSTATUS {
     let va = base_va & !PAGE_MASK;
-    let vad = {
+    let detached = {
         let mut inner = space.lock();
         if inner.torn_down {
             return STATUS_PROCESS_IS_TERMINATING;
         }
-        let Some(found) = inner.vads.find_containing(va).copied() else {
+        let Some(found) = inner.vad_containing(va).copied() else {
             return STATUS_NOT_MAPPED_VIEW;
         };
         if !matches!(found.kind, VadKind::Mapped { .. }) {
@@ -2984,21 +2978,18 @@ fn unmap_view_in_space_checked(
         if inner.is_secured(found.start, found.end) {
             return STATUS_CONFLICTING_ADDRESSES;
         }
-        // Clear all PTEs, flush TLBs, and prune emptied page tables BEFORE
-        // removing the VAD and dropping `space.lock()`, preventing any
-        // concurrent map/allocate from reusing this VA range while old PTEs
-        // are still being torn down.
-        let Some(detached) = inner.remove_mapped_vad(found.start) else {
+        // Detach the VAD, clear all PTEs, flush TLBs, and prune emptied page
+        // tables BEFORE dropping `space.lock()`, preventing any concurrent
+        // map/allocate from reusing this VA range while old PTEs are still
+        // being torn down.
+        let Some(detached) = inner.detach_mapped(found.start, true) else {
             return STATUS_NOT_MAPPED_VIEW;
         };
-        if let Some(ref sec) = detached.section {
-            unmap_vad_ptes(&mut inner, detached.vad, sec, true);
-        }
         inner.prune_empty_tables(found.start, found.end, true);
         inner.clear_locks_in(found.start, found.end);
         detached
     };
-    unmap_vad_finish(vad);
+    detached.finish();
     STATUS_SUCCESS
 }
 
@@ -3046,10 +3037,7 @@ pub(crate) fn are_mapped_files_the_same(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
     let inner = space.read();
-    let (Some(v1), Some(v2)) = (
-        inner.vads.find_containing(va1),
-        inner.vads.find_containing(va2),
-    ) else {
+    let (Some(v1), Some(v2)) = (inner.vad_containing(va1), inner.vad_containing(va2)) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
     let (Some(b1), Some(b2)) = (inner.section_of(v1.start), inner.section_of(v2.start)) else {
@@ -3120,7 +3108,7 @@ pub(crate) fn flush_virtual_memory(
         if inner.torn_down {
             return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
         }
-        let Some(vad) = inner.vads.find_containing(start).copied() else {
+        let Some(vad) = inner.vad_containing(start).copied() else {
             return Err(nk_ntabi::nt_err!(STATUS_NOT_MAPPED_VIEW));
         };
         let end = if req_size == 0 {
@@ -3368,18 +3356,11 @@ pub(super) fn section_info(section_body: &section::Section) -> Option<(u64, bool
     }
 }
 
-/// True if 4 KiB page `page_index` of `section_body` is committed (always true
-/// for non-`SEC_RESERVE` sections; checks the prototype PTE for `SEC_RESERVE`
+/// True if 4 KiB page `page_index` of `section` is committed (always true for
+/// non-`SEC_RESERVE` sections; checks the prototype PTE for `SEC_RESERVE`
 /// pagefile sections).
-///
-/// # Safety
-/// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_is_page_committed(
-    section_body: *const section::Section,
-    page_index: u64,
-) -> bool {
-    // SAFETY: per the contract.
-    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+pub(super) fn section_is_page_committed(section: &section::Section, page_index: u64) -> bool {
+    let Some(user_sec) = section.user_section() else {
         return false;
     };
     let UserSection::Pagefile(pf) = user_sec else {
@@ -3405,15 +3386,11 @@ pub(super) unsafe fn section_is_page_committed(
 
 /// Ensure page `page_index` of a `SEC_RESERVE` pagefile section is backed by
 /// a committed prototype frame (without retaining an extra PFN share count).
-///
-/// # Safety
-/// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_commit_page(
-    section_body: *const section::Section,
+pub(super) fn section_commit_page(
+    section: &section::Section,
     page_index: u64,
 ) -> Result<(), NTSTATUS> {
-    // SAFETY: per the contract.
-    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+    let Some(user_sec) = section.user_section() else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     match user_sec {
@@ -3430,18 +3407,14 @@ pub(super) unsafe fn section_commit_page(
     }
 }
 
-/// If 4 KiB page `page_index` of `section_body` is already committed (resident
-/// or swapped out), take a PFN share count on it (paging it back in if needed)
+/// If 4 KiB page `page_index` of `section` is already committed (resident or
+/// swapped out), take a PFN share count on it (paging it back in if needed)
 /// and return its physical address. Balanced by [`section_unshare_frame`].
-///
-/// # Safety
-/// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_share_if_committed(
-    section_body: *const section::Section,
+pub(super) fn section_share_if_committed(
+    section: &section::Section,
     page_index: u64,
 ) -> Option<u64> {
-    // SAFETY: per the contract.
-    let user_sec = unsafe { section::user_section(section_body) }?;
+    let user_sec = section.user_section()?;
     match user_sec {
         UserSection::Pagefile(pf) => pf.share_page(page_index, false).ok().flatten(),
         _ => None,

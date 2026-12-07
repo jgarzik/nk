@@ -2036,21 +2036,18 @@ nk_harden_ss_end:
             .map_err(|_| "failed to create trap test process")?;
         let proc = proc_ref.as_ptr();
         let space = proc_ref.space().ok_or("no AddressSpace")?;
-        let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            return Err("OOM data_pa");
+        let code_frame = mm::OwnedFrame::alloc().ok_or("OOM code_pa")?;
+        let data_frame = mm::OwnedFrame::alloc().ok_or("OOM data_pa")?;
+        let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated, page-aligned
+        // frames owned by `code_frame`/`data_frame` and unmapped before drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
         };
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map trap test pages");
         }
 
@@ -2201,10 +2198,8 @@ nk_harden_ss_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         drop(proc_ref);
         res
     }

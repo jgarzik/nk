@@ -200,20 +200,46 @@ impl WriteWatchBitmap {
     }
 }
 
-/// A VAD detached from an [`AddressSpace`] together with its owned section
-/// reference (when `VadKind::Mapped`). Non-`Copy` so teardown
-/// ([`super::view::unmap_vad_finish`]) consumes ownership once and cannot
-/// double-dereference or use a stale section pointer.
-pub(crate) struct DetachedVad {
-    pub vad: nk_mm::vad::Vad,
-    pub section: Option<crate::ob::object::ObRef<super::section::Section>>,
+/// A mapped section view detached from an [`AddressSpace`] after its leaf PTEs
+/// have been cleared and shot down. Owns the view's counted [`Section`]
+/// reference and MUST be consumed by [`DetachedView::finish`] after releasing
+/// [`AddressSpace::lock`]; dropping it unfinished bugchecks so control-area
+/// view counts can never leak.
+#[must_use = "call DetachedView::finish after releasing AddressSpace::lock"]
+pub(crate) struct DetachedView {
+    vad: nk_mm::vad::Vad,
+    section: Option<crate::ob::object::ObRef<super::section::Section>>,
+}
+
+impl DetachedView {
+    /// Complete teardown of this detached mapped view after releasing
+    /// [`AddressSpace::lock`]: decrement `ControlArea` / `ImageControlArea`
+    /// view counts and drop the view's owned `ObRef<Section>`.
+    pub(crate) fn finish(mut self) {
+        if let Some(section) = self.section.take() {
+            super::view::finish_detached_view(self.vad, section);
+        }
+    }
+}
+
+impl Drop for DetachedView {
+    fn drop(&mut self) {
+        if self.section.is_some() {
+            crate::kd::bugcheck(format_args!(
+                "0x0000001A MEMORY_MANAGEMENT: DetachedView dropped without finish ({:#x}..{:#x})",
+                self.vad.start, self.vad.end
+            ));
+        }
+    }
 }
 
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub(crate) struct AddressSpaceInner {
     /// Physical address of the owning address space's root page table (immutable).
     root: u64,
-    pub vads: VadTree,
+    /// User VAD tree; private so every structural edit maintains the
+    /// `mapped_sections` / `VadKind::Mapped` bijection.
+    vads: VadTree,
     /// Owned section references for every `VadKind::Mapped` VAD in `vads`,
     /// keyed by `vad.start`.
     mapped_sections: BTreeMap<u64, crate::ob::object::ObRef<super::section::Section>>,
@@ -257,38 +283,165 @@ impl AddressSpaceInner {
         self.mapped_sections.get(&vad_start).cloned()
     }
 
+    /// True if `vad_start` is backed by the exact same `Section` object as
+    /// `other` (pointer-identity check using [`ObRef::ptr_eq`] while both
+    /// references are alive, preventing ABA on address reuse).
+    pub(crate) fn has_same_section(
+        &self,
+        vad_start: u64,
+        other: &crate::ob::object::ObRef<super::section::Section>,
+    ) -> bool {
+        self.mapped_sections
+            .get(&vad_start)
+            .is_some_and(|cur| cur.ptr_eq(other))
+    }
+
+    /// Number of VADs currently in this address space.
+    pub(crate) fn vad_len(&self) -> usize {
+        self.vads.len()
+    }
+
+    /// Find the VAD containing `va`, if any.
+    pub(crate) fn vad_containing(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+        self.vads.find_containing(va)
+    }
+
+    /// Find the first VAD whose `start >= va`.
+    pub(crate) fn vad_next(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+        self.vads.find_next(va)
+    }
+
+    /// True if `[start, end)` overlaps any existing VAD or the reserved
+    /// `KUSER_SHARED_DATA` window.
+    pub(crate) fn vad_overlaps(&self, start: u64, end: u64) -> bool {
+        self.vads.overlaps(start, end)
+    }
+
+    /// Find a free aligned gap of `size` bytes within `[min_va, max_va]`.
+    pub(crate) fn vad_find_gap(
+        &self,
+        size: u64,
+        align: u64,
+        top_down: bool,
+        min_va: u64,
+        max_va: u64,
+    ) -> Option<u64> {
+        self.vads.find_gap(size, align, top_down, min_va, max_va)
+    }
+
+    /// Iterate over all VADs in ascending start-VA order.
+    pub(crate) fn vad_iter(&self) -> impl Iterator<Item = &nk_mm::vad::Vad> {
+        self.vads.iter()
+    }
+
+    /// Fallibly reserve space for `additional` extra VAD entries.
+    pub(crate) fn vad_try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), nk_mm::vad::VadError> {
+        self.vads.try_reserve(additional)
+    }
+
+    /// Mark the VAD containing `va` as lazily whole-committed.
+    pub(crate) fn commit_whole_vad(&mut self, va: u64, protect: u32, committed_pages: u64) -> bool {
+        self.vads.commit_whole(va, protect, committed_pages)
+    }
+
+    /// Mark the VAD containing `va` as fully decommitted (reserved only).
+    pub(crate) fn decommit_whole_vad(&mut self, va: u64) -> bool {
+        self.vads.decommit_whole(va)
+    }
+
+    /// Increment `committed_pages` on the VAD containing `va` by `delta`.
+    pub(crate) fn add_vad_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        self.vads.add_committed_pages(va, delta)
+    }
+
+    /// Decrement `committed_pages` on the VAD containing `va` by `delta`.
+    pub(crate) fn sub_vad_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        self.vads.sub_committed_pages(va, delta)
+    }
+
+    /// Insert a `VadKind::Private` VAD into this address space.
+    pub(crate) fn insert_private(
+        &mut self,
+        vad: nk_mm::vad::Vad,
+    ) -> Result<u64, nk_mm::vad::VadError> {
+        debug_assert!(matches!(vad.kind, VadKind::Private));
+        if !matches!(vad.kind, VadKind::Private) {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
+        self.vads.insert_with_gen(vad)
+    }
+
+    /// Remove a `VadKind::Private` VAD starting at `start`.
+    pub(crate) fn remove_private(&mut self, start: u64) -> Option<nk_mm::vad::Vad> {
+        if !matches!(self.vads.get(start)?.kind, VadKind::Private) {
+            return None;
+        }
+        debug_assert!(!self.mapped_sections.contains_key(&start));
+        self.vads.remove(start)
+    }
+
+    /// Split/release `[release_start, release_end)` from the `VadKind::Private`
+    /// VAD starting at `vad_start`, keeping any surviving prefix and/or suffix.
+    pub(crate) fn split_private(
+        &mut self,
+        vad_start: u64,
+        release_start: u64,
+        release_end: u64,
+        prefix_committed: u64,
+        suffix_committed: u64,
+    ) -> Result<(), nk_mm::vad::VadError> {
+        if !self
+            .vads
+            .get(vad_start)
+            .is_some_and(|v| matches!(v.kind, VadKind::Private))
+        {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
+        debug_assert!(!self.mapped_sections.contains_key(&vad_start));
+        self.vads.split_release(
+            vad_start,
+            release_start,
+            release_end,
+            prefix_committed,
+            suffix_committed,
+        )
+    }
+
     /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
     /// returning the unique monotonic [`nk_mm::vad::Vad::generation`] assigned
     /// to the VAD.
-    pub(crate) fn insert_mapped_vad(
+    pub(crate) fn insert_mapped(
         &mut self,
         vad: nk_mm::vad::Vad,
         section: crate::ob::object::ObRef<super::section::Section>,
     ) -> Result<u64, nk_mm::vad::VadError> {
+        debug_assert!(matches!(vad.kind, VadKind::Mapped { .. }));
+        if !matches!(vad.kind, VadKind::Mapped { .. }) {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
         let generation = self.vads.insert_with_gen(vad)?;
         self.mapped_sections.insert(vad.start, section);
         Ok(generation)
     }
 
-    /// Remove the VAD starting at `start` along with its owned section
-    /// reference (if mapped), returning a non-`Copy` [`DetachedVad`].
-    pub(crate) fn remove_mapped_vad(&mut self, start: u64) -> Option<DetachedVad> {
+    /// Detach the `VadKind::Mapped` VAD starting at `start`, clear and flush
+    /// all of its leaf PTEs while `AddressSpace::lock` is held, and return a
+    /// `#[must_use]` [`DetachedView`] whose [`DetachedView::finish`] must be
+    /// called after dropping the lock.
+    pub(crate) fn detach_mapped(&mut self, start: u64, flush_tlb: bool) -> Option<DetachedView> {
+        if !matches!(self.vads.get(start)?.kind, VadKind::Mapped { .. }) {
+            return None;
+        }
         let vad = self.vads.remove(start)?;
-        let section = self.mapped_sections.remove(&start);
-        Some(DetachedVad { vad, section })
-    }
-
-    /// Drain every VAD and its owned section reference (if mapped) for address-
-    /// space teardown.
-    pub(crate) fn drain_all_vads(&mut self) -> Vec<DetachedVad> {
-        let vads = self.vads.drain_all();
-        let mut sections = core::mem::take(&mut self.mapped_sections);
-        vads.into_iter()
-            .map(|vad| {
-                let section = sections.remove(&vad.start);
-                DetachedVad { vad, section }
-            })
-            .collect()
+        let section = self.mapped_sections.remove(&start)?;
+        super::view::unmap_vad_ptes(self, vad, &section, flush_tlb);
+        Some(DetachedView {
+            vad,
+            section: Some(section),
+        })
     }
 
     /// Read the raw leaf PTE for low-half `va`.
@@ -668,13 +821,17 @@ impl AddressSpace {
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
-        if kusd_frame != 0
-            && space
-                .map_page(nk_ntabi::ke::USER_SHARED_DATA, kusd_frame, Prot::USER_RO)
+        if kusd_frame != 0 {
+            // SAFETY: `kusd_frame` is the permanent, page-aligned physical frame
+            // backing `KUSER_SHARED_DATA` for the lifetime of the kernel, and
+            // `space` is freshly created with no existing mapping at
+            // `USER_SHARED_DATA`.
+            if unsafe { space.map_page(nk_ntabi::ke::USER_SHARED_DATA, kusd_frame, Prot::USER_RO) }
                 .is_err()
-        {
-            // Drop frees intermediate tables and `root` cleanly.
-            return None;
+            {
+                // Drop frees intermediate tables and `root` cleanly.
+                return None;
+            }
         }
         Some(space)
     }
@@ -782,7 +939,13 @@ impl AddressSpace {
 
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
     /// `pa` with protection `prot`.
-    pub(crate) fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    ///
+    /// # Safety
+    /// `pa` must be a valid, page-aligned physical frame whose lifetime and
+    /// ownership outlive this mapping (or is reclaimed only after unmapping and
+    /// TLB shootdown), and `va` must not alias an existing live mapping or
+    /// violate Rust aliasing guarantees in this address space.
+    pub(crate) unsafe fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::map_page on kernel address {va:#x}"
@@ -840,7 +1003,7 @@ impl AddressSpace {
             return;
         }
         let arch_pt = arch::pt_arch();
-        let vads = {
+        let detached_views = {
             let mut inner = self.lock.lock();
             if inner.torn_down {
                 return;
@@ -852,10 +1015,12 @@ impl AddressSpace {
             inner.locked_pages.clear();
             inner.write_watch.clear();
             inner.secured.clear();
-            let vads = inner.drain_all_vads();
+            let vads = inner.vads.drain_all();
+            let mut sections = core::mem::take(&mut inner.mapped_sections);
+            let mut detached_views = Vec::new();
+            let had_vads = !vads.is_empty();
 
-            for dv in &vads {
-                let vad = dv.vad;
+            for vad in vads {
                 match vad.kind {
                     VadKind::Private => {
                         let mut batch = [0u64; 64];
@@ -917,21 +1082,23 @@ impl AddressSpace {
                         flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
                     }
                     VadKind::Mapped { .. } => {
-                        if let Some(ref sec) = dv.section {
-                            super::view::unmap_vad_ptes(&mut inner, vad, sec, flush_tlb);
+                        if let Some(sec) = sections.remove(&vad.start) {
+                            super::view::unmap_vad_ptes(&mut inner, vad, &sec, flush_tlb);
+                            detached_views.push(DetachedView {
+                                vad,
+                                section: Some(sec),
+                            });
                         }
                     }
                 }
             }
-            if !vads.is_empty() {
+            if had_vads {
                 inner.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
             }
-            vads
+            detached_views
         };
-        for dv in vads {
-            if matches!(dv.vad.kind, VadKind::Mapped { .. }) {
-                super::view::unmap_vad_finish(dv);
-            }
+        for view in detached_views {
+            view.finish();
         }
     }
 

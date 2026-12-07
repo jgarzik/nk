@@ -1531,7 +1531,7 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[
                     // so a concurrent `NtUnmapViewOfSection` cannot drop the VAD's
                     // section reference while we inspect it.
                     let inner = space.read();
-                    if let Some(&vad) = inner.vads.find_containing(frame.rip) {
+                    if let Some(&vad) = inner.vad_containing(frame.rip) {
                         mod_off = frame.rip.saturating_sub(vad.start);
                         if let Some(wname) = crate::mm::view::mapped_filename(&inner, vad) {
                             let start = wname

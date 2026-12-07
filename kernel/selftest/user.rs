@@ -1037,9 +1037,13 @@ nk_user_stub_cb_end:
             mm::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
         );
         let (code_pa, data_pa) = (code_frame.0, data_frame.0);
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated frames owned by
+        // `code_frame`/`data_frame` and unmapped before those drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
+        };
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
             return Err("failed to map user stub pages");
@@ -2455,7 +2459,11 @@ nk_user_stub_cb_end:
         )
         .map_err(|_| "PendingView uncontested map failed")?;
         drop(pending_uncontested);
-        if space.lock().vads.get(TARGET_VA).is_some() {
+        if space
+            .lock()
+            .vad_containing(TARGET_VA)
+            .is_some_and(|v| v.start == TARGET_VA)
+        {
             space.destroy();
             return Err("dropping uncommitted PendingView did not roll back uncontested view");
         }
@@ -2498,9 +2506,8 @@ nk_user_stub_cb_end:
         drop(pending_a);
         let survived = space
             .lock()
-            .vads
-            .get(TARGET_VA)
-            .is_some_and(|v| v.generation == gen_b);
+            .vad_containing(TARGET_VA)
+            .is_some_and(|v| v.start == TARGET_VA && v.generation == gen_b);
         space.destroy();
         if !survived {
             return Err("PendingView rollback unmapped replacement view at same VA");
@@ -3057,29 +3064,31 @@ nk_user_stub_cb_end:
             win32::clear_for_test();
             return Err("cbtest process has no AddressSpace");
         };
-        let Some(code_pa) = mm::alloc_frames(1) else {
+        let Some(code_frame) = mm::OwnedFrame::alloc() else {
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("OOM allocating cbtest code frame");
         };
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
+        let Some(data_frame) = mm::OwnedFrame::alloc() else {
+            drop(code_frame);
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("OOM allocating cbtest data frame");
         };
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated, page-aligned
+        // frames owned by `code_frame`/`data_frame` and unmapped before drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
+        };
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
+            drop(code_frame);
+            drop(data_frame);
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
@@ -3163,10 +3172,8 @@ nk_user_stub_cb_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         // Dropping `proc_ref` invokes `ps::process::deleted` -> `win32::on_process_exit`!
         drop(proc_ref);
 
@@ -5019,19 +5026,21 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
         r.fail("user.svc_trap", format_args!("no AddressSpace"));
         return;
     };
-    let (Some(code_pa), Some(stack_pa)) = (mm::alloc_frames(1), mm::alloc_frames(1)) else {
+    let (Some(code_frame), Some(stack_frame)) = (mm::OwnedFrame::alloc(), mm::OwnedFrame::alloc())
+    else {
         r.fail("user.svc_trap", format_args!("out of memory"));
         return;
     };
-    if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-        || space.map_page(STACK_VA, stack_pa, Prot::USER_RW).is_err()
-    {
+    let (code_pa, stack_pa) = (code_frame.pa(), stack_frame.pa());
+    // SAFETY: `code_pa` and `stack_pa` are freshly allocated, page-aligned
+    // frames owned by `code_frame`/`stack_frame` and unmapped before drop.
+    let mapped = unsafe {
+        space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+            && space.map_page(STACK_VA, stack_pa, Prot::USER_RW).is_ok()
+    };
+    if !mapped {
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(STACK_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(stack_pa, 1) };
         r.fail("user.svc_trap", format_args!("map_page failed"));
         return;
     }
@@ -5053,10 +5062,6 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     else {
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(STACK_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(stack_pa, 1) };
         r.fail("user.svc_trap", format_args!("create_unstarted failed"));
         return;
     };
@@ -5076,10 +5081,8 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     };
     let _ = space.unmap_page(CODE_VA);
     let _ = space.unmap_page(STACK_VA);
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(code_pa, 1) };
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(stack_pa, 1) };
+    drop(code_frame);
+    drop(stack_frame);
     drop(proc_ref);
 
     if ring3_status != STATUS_NOT_IMPLEMENTED {

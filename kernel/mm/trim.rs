@@ -120,7 +120,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         *batch_len = 0;
     };
 
-    for vad in inner.vads.iter() {
+    for vad in inner.vad_iter() {
         if trimmed >= target_pages {
             break;
         }
@@ -265,7 +265,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
                 let mut n_dirty_ww = 0usize;
 
-                for vad in inner.vads.iter() {
+                for vad in inner.vad_iter() {
                     if ncands >= want {
                         break;
                     }

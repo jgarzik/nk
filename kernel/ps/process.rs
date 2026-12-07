@@ -2805,10 +2805,15 @@ mod embedded_tests {
         if s1.root() == sys_root || s2.root() == sys_root || s1.root() == s2.root() {
             return Err("F7: processes do not have distinct root page tables");
         }
-        s1.map_page(TEST_VA, f1, Prot::USER_RW)
-            .map_err(|_| "F7: map_page failed for p1")?;
-        s2.map_page(TEST_VA, f2, Prot::USER_RW)
-            .map_err(|_| "F7: map_page failed for p2")?;
+        // SAFETY: `f1` and `f2` are freshly allocated, page-aligned frames
+        // owned by this selftest and mapped into distinct address spaces at
+        // an unused user VA.
+        unsafe {
+            s1.map_page(TEST_VA, f1, Prot::USER_RW)
+                .map_err(|_| "F7: map_page failed for p1")?;
+            s2.map_page(TEST_VA, f2, Prot::USER_RW)
+                .map_err(|_| "F7: map_page failed for p2")?;
+        }
         if s1.translate(TEST_VA) != Some(f1) || s2.translate(TEST_VA) != Some(f2) {
             return Err("F7: AddressSpace::translate did not return the mapped frame");
         }
