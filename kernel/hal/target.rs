@@ -7,7 +7,7 @@
 
 use super::platform;
 use crate::arch::InterruptVectors;
-use crate::ke::smp;
+use crate::kcore::smp;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STATUS_SUCCESS};
 
 /// What the routine fills in: 24 bytes.

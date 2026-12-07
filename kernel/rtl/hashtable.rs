@@ -15,7 +15,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::mm::pool::{self, PoolBox};
+use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;

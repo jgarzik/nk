@@ -6,7 +6,7 @@
 //! coalescing, [`fx`] is the runtime power framework, [`action`] takes
 //! a request to shut the system down, [`absent`]
 //! answers for what a machine that never sleeps or hibernates does not
-//! have. The rules are `nk_po`'s.
+//! have. The rules are `nk_power`'s.
 
 #![allow(non_snake_case)]
 
@@ -18,8 +18,8 @@ pub(crate) mod setting;
 pub(crate) mod thermal;
 pub(crate) mod umpo;
 
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::mm::pool::PoolBox;
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::status::{
@@ -27,9 +27,9 @@ use nk_ntabi::status::{
     STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
 };
-use nk_po::logging::{Logged, Reasons};
-use nk_po::request::Turns;
-use nk_po::setting::Registrations;
+use nk_power::logging::{Logged, Reasons};
+use nk_power::request::Turns;
+use nk_power::setting::Registrations;
 
 /// Pool tag of a device's power block.
 const TAG_DOPE: u32 = u32::from_le_bytes(*b"Dope");
@@ -254,11 +254,11 @@ const INTERNAL_SLEEP_STUDY_ROUTINES: u32 = 0x3F;
 ///
 /// Any other level, or internal request, stops the system naming it.
 pub(crate) fn power_information(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     level: i32,
-    input: crate::svc::capture::UserInBuf<'_>,
+    input: crate::syscall::capture::UserInBuf<'_>,
     input_length: u32,
-    mut output: crate::svc::capture::UserOutBuf<'_>,
+    mut output: crate::syscall::capture::UserOutBuf<'_>,
     output_length: u32,
 ) -> NtResult {
     let is_user = rq.is_user();
@@ -275,7 +275,7 @@ pub(crate) fn power_information(
     }
     // Helper to zero `output[..output_length]` safely under `rq` without
     // allocating unbounded pool memory or looping over multi-GiB user requests.
-    let zero_output = |dst: &mut crate::svc::capture::UserOutBuf<'_>, len: u32| -> NtResult {
+    let zero_output = |dst: &mut crate::syscall::capture::UserOutBuf<'_>, len: u32| -> NtResult {
         const MAX_ZERO_LEN: u32 = 64 * 1024;
         if dst.is_null() || len == 0 {
             return Ok(NtSuccess::SUCCESS);
@@ -320,7 +320,12 @@ pub(crate) fn power_information(
             Ok(NtSuccess::SUCCESS)
         }
         SYSTEM_POWER_LOGGING_ENTRY => {
-            if is_user && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
+            if is_user
+                && !crate::security::access::has_privilege_id(
+                    nk_security::token::SE_TCB_PRIVILEGE,
+                    rq,
+                )
+            {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             if input_length == 0 || output_length != 0 {
@@ -355,7 +360,7 @@ pub(crate) fn power_information(
             }
             let mut guid = [0u8; 16];
             input.copy_to_slice(&mut guid)?;
-            let name = crate::ex::wnf::get_or_create_power_setting_state(guid, is_user)?;
+            let name = crate::executive::wnf::get_or_create_power_setting_state(guid, is_user)?;
             output.write(name)?;
             Ok(NtSuccess::SUCCESS)
         }
@@ -484,27 +489,27 @@ pub(crate) fn power_information(
                 | 0x26 // PowerInternalBootStatUnlock
                 => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
                 request if is_user => {
-                    if crate::kd::trace_miss() {
-                        crate::kd::print(format_args!(
+                    if crate::debug::trace_miss() {
+                        crate::debug::print(format_args!(
                             "po: NtPowerInformation(INTERNAL, req={request:#x}) unimplemented for user\n"
                         ));
                     }
                     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
                 }
-                request => crate::kd::bugcheck(format_args!(
+                request => crate::debug::bugcheck(format_args!(
                     "ZwPowerInformation: NK does not implement internal request {request:#x}"
                 )),
             }
         }
         _ if is_user => {
-            if crate::kd::trace_miss() {
-                crate::kd::print(format_args!(
+            if crate::debug::trace_miss() {
+                crate::debug::print(format_args!(
                     "po: NtPowerInformation(level={level}) unimplemented for user\n"
                 ));
             }
             Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
         }
-        _ => crate::kd::bugcheck(format_args!(
+        _ => crate::debug::bugcheck(format_args!(
             "ZwPowerInformation: NK does not implement information level {level}"
         )),
     }
@@ -516,7 +521,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let mut platform = 0xFFu8;
     // SAFETY: a local of the size given.
     let status = unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             PLATFORM_INFORMATION,
             core::ptr::null_mut(),
             0,
@@ -529,7 +534,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     }
     // SAFETY: no buffer, and a length that says so.
     let status = unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             PLATFORM_INFORMATION,
             core::ptr::null_mut(),
             0,
@@ -543,7 +548,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let mut caps = [0u8; 76];
     // SAFETY: local buffer of exact `SYSTEM_POWER_CAPABILITIES` size.
     let status = unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             SYSTEM_POWER_CAPABILITIES,
             core::ptr::null_mut(),
             0,
@@ -561,7 +566,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let mut routines = 0usize;
     // SAFETY: locals of the sizes given.
     let status = unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             INTERNAL,
             request.as_mut_ptr().cast(),
             8,
@@ -574,7 +579,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     }
     // SAFETY: an internal request with no input.
     let status = unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             INTERNAL,
             core::ptr::null_mut(),
             0,
@@ -593,7 +598,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let mut log = |length: u32, output: *mut core::ffi::c_void, output_length: u32| {
         // SAFETY: a local of at least the length given.
         unsafe {
-            crate::svc::zw::ZwPowerInformation(
+            crate::syscall::zw::ZwPowerInformation(
                 SYSTEM_POWER_LOGGING_ENTRY,
                 entry.as_mut_ptr().cast(),
                 length,
@@ -622,7 +627,13 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let mut simple = |level: i32, length: u32| {
         // SAFETY: a local of at least the length given, and no output.
         unsafe {
-            crate::svc::zw::ZwPowerInformation(level, entry.as_mut_ptr().cast(), length, null, 0)
+            crate::syscall::zw::ZwPowerInformation(
+                level,
+                entry.as_mut_ptr().cast(),
+                length,
+                null,
+                0,
+            )
         }
     };
     if simple(FIRMWARE_TABLE_INFORMATION_REGISTERED, 0) != STATUS_SUCCESS
@@ -659,7 +670,7 @@ pub(crate) unsafe fn test_drips(
     let mut input = [u64::from(request), device as u64, u64::from(flags)];
     // SAFETY: a local of three pointers; the device per the contract.
     unsafe {
-        crate::svc::zw::ZwPowerInformation(
+        crate::syscall::zw::ZwPowerInformation(
             INTERNAL,
             input.as_mut_ptr().cast(),
             length,
@@ -672,11 +683,11 @@ pub(crate) unsafe fn test_drips(
 /// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state
 /// (`ARCH-C4`).
 pub(crate) fn set_thread_execution_state(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
     new_flags: u32,
-    previous_flags: crate::svc::capture::UserOut<'_, u32>,
+    previous_flags: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    let prev = crate::ke::thread::swap_execution_state(new_flags);
+    let prev = crate::kcore::thread::swap_execution_state(new_flags);
     previous_flags.write_opt(prev)?;
     Ok(NtSuccess::SUCCESS)
 }

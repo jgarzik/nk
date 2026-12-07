@@ -3,11 +3,11 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::PushLock;
-use crate::ke::wait;
-use crate::ob::handle;
-use crate::ob::object::{self, ObRef, TypeProcedures};
-use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
+use crate::executive::pushlock::PushLock;
+use crate::kcore::wait;
+use crate::object::handle;
+use crate::object::object::{self, ObRef, TypeProcedures};
+use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -113,10 +113,10 @@ struct RealtimeConsumer {
     /// Held only during buffer delivery to *this* consumer so a stalling user
     /// fault in one consumer never blocks unrelated deliveries or disconnects.
     delivery: Arc<PushLock<bool>>,
-    reserve: crate::svc::capture::DeferredUserRange,
-    bitmap: crate::svc::capture::DeferredUserRange,
-    buffer_list_head: Option<crate::svc::capture::DeferredUserRange>,
-    buffer_count: Option<crate::svc::capture::DeferredUserRange>,
+    reserve: crate::syscall::capture::DeferredUserRange,
+    bitmap: crate::syscall::capture::DeferredUserRange,
+    buffer_list_head: Option<crate::syscall::capture::DeferredUserRange>,
+    buffer_count: Option<crate::syscall::capture::DeferredUserRange>,
     disconnect_event: Option<ObRef<KEVENT>>,
     data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
@@ -234,7 +234,7 @@ impl TraceState {
 }
 
 static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::EtwState,
+    crate::executive::pushlock::PassiveRank::EtwState,
     TraceState::new(),
 );
 // ATOMIC(stat): monotonic ETW consumer ID generator
@@ -477,18 +477,20 @@ fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
         return true;
     }
-    if crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE, rq)
-        || crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
+    if crate::security::access::has_privilege_id(
+        nk_security::token::SE_SYSTEM_PROFILE_PRIVILEGE,
+        rq,
+    ) || crate::security::access::has_privilege_id(nk_security::token::SE_TCB_PRIVILEGE, rq)
     {
         return true;
     }
     // Check effective token for SYSTEM or enabled Administrators group.
-    crate::se::token::snapshot_current_effective().is_some_and(|tok| {
-        tok.user.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
+    crate::security::token::snapshot_current_effective().is_some_and(|tok| {
+        tok.user.sid.as_slice() == nk_security::token::LOCAL_SYSTEM
             || tok.groups.iter().any(|g| {
-                (g.attributes & nk_se::token::SE_GROUP_ENABLED) != 0
-                    && (g.sid.as_slice() == nk_se::token::ADMINISTRATORS
-                        || g.sid.as_slice() == nk_se::token::LOCAL_SYSTEM)
+                (g.attributes & nk_security::token::SE_GROUP_ENABLED) != 0
+                    && (g.sid.as_slice() == nk_security::token::ADMINISTRATORS
+                        || g.sid.as_slice() == nk_security::token::LOCAL_SYSTEM)
             })
     })
 }
@@ -528,7 +530,7 @@ fn handle_logger_control<'s>(
         None
     };
 
-    let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let caller_pid = crate::process::process::PsGetCurrentProcessId() as u64;
     let is_admin = caller_can_control_etw(rq);
     if operation == ETW_START_LOGGER && !is_admin {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
@@ -721,17 +723,21 @@ fn handle_realtime_connect(
     if reserve_size < 4096 || (reserve_size & 0xFFF) != 0 || reserve_size > MAX_RESERVE_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let cp = crate::ps::process::CurrentProcess::get()
+    let cp = crate::process::process::CurrentProcess::get()
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-    let reserve =
-        crate::svc::capture::DeferredUserRange::new(reserve_ptr, reserve_size as usize, 4096, &cp)?;
+    let reserve = crate::syscall::capture::DeferredUserRange::new(
+        reserve_ptr,
+        reserve_size as usize,
+        4096,
+        &cp,
+    )?;
     let total_pages = (reserve_size as usize) / 4096;
     let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
-    let bitmap = crate::svc::capture::DeferredUserRange::new(bitmap_ptr, bm_bytes, 4, &cp)?;
+    let bitmap = crate::syscall::capture::DeferredUserRange::new(bitmap_ptr, bm_bytes, 4, &cp)?;
     let buffer_list_head = if list_head_ptr.is_null() {
         None
     } else {
-        Some(crate::svc::capture::DeferredUserRange::new(
+        Some(crate::syscall::capture::DeferredUserRange::new(
             list_head_ptr,
             8,
             8,
@@ -741,7 +747,7 @@ fn handle_realtime_connect(
     let buffer_count = if buf_cnt_ptr.is_null() {
         None
     } else {
-        Some(crate::svc::capture::DeferredUserRange::new(
+        Some(crate::syscall::capture::DeferredUserRange::new(
             buf_cnt_ptr,
             4,
             4,
@@ -763,7 +769,7 @@ fn handle_realtime_connect(
     let disconnect_event = ref_event(disc_h)?;
     let data_available_event = ref_event(data_h)?;
 
-    let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
     let is_admin = caller_can_control_etw(rq);
     // Validate session existence, ownership, and capacity before allocating a
     // consumer object or touching the caller's output buffer.
@@ -788,7 +794,7 @@ fn handle_realtime_connect(
 
     let consumer_id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
     let delivery = Arc::new(PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        crate::executive::pushlock::PassiveRank::EtwDelivery,
         false,
     ));
     let Some(obj_ref) = object::create_in_place(object::InitValue(EtwConsumerObject {
@@ -804,7 +810,7 @@ fn handle_realtime_connect(
     let pending = match handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_CONSUMER_TYPE.generic_all(),
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit: false,
             protect_from_close: false,
         },
@@ -818,8 +824,8 @@ fn handle_realtime_connect(
     };
     let connect_handle = pending.handle().as_u64();
 
-    let sys_time = crate::ke::time::system_time();
-    let perf = crate::ke::time::performance_counter() as u64;
+    let sys_time = crate::kcore::time::system_time();
+    let perf = crate::kcore::time::performance_counter() as u64;
     write_u64_le(&mut ctx, 0x48, connect_handle);
     write_u64_le(&mut ctx, 0x50, sys_time);
     write_u64_le(&mut ctx, 0x58, perf);
@@ -924,7 +930,7 @@ fn handle_realtime_disconnect(
     let delivery = Arc::clone(&obj.delivery);
     drop(obj);
 
-    let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let caller_pid = crate::process::process::PsGetCurrentProcessId() as u64;
     let is_user = rq.is_user();
     let authorized = !is_user || owner_pid == caller_pid;
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
@@ -991,7 +997,7 @@ fn handle_register_proc_event(
         rq,
     )?
     .into_inner();
-    let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(pe) = g.try_proc_entry_mut(pid) {
@@ -1043,7 +1049,7 @@ fn handle_register_um_guid(
     guid.copy_from_slice(&in_bytes[0..16]);
     let reg_index = read_u32_le(&in_bytes, 20);
     let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
 
     let Some(obj_ref) = object::create_in_place(object::InitValue(EtwRegObject { reg_id })) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
@@ -1053,7 +1059,7 @@ fn handle_register_um_guid(
     let pending = handle::PendingHandle::reserve_typed(
         &obj_ref,
         object::ETW_REG_TYPE.generic_all(),
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit: false,
             protect_from_close: false,
         },
@@ -1188,7 +1194,7 @@ fn handle_receive_notification(
     out_len: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
     enum Dequeue {
         Empty,
         TooSmall(u32),
@@ -1295,7 +1301,7 @@ fn handle_send_notification(
                 raw_match_any
             };
 
-            let pid_caller = crate::ps::process::PsGetCurrentProcessId() as u64;
+            let pid_caller = crate::process::process::PsGetCurrentProcessId() as u64;
             let is_admin = caller_can_control_etw(rq);
             let mut g = TRACE_STATE.lock();
             let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
@@ -1423,10 +1429,10 @@ struct DeliveryTarget {
     buf_size_bytes: u32,
     seq: u64,
     delivery: Arc<PushLock<bool>>,
-    reserve: crate::svc::capture::DeferredUserRange,
-    bitmap: crate::svc::capture::DeferredUserRange,
-    list_head: Option<crate::svc::capture::DeferredUserRange>,
-    buf_cnt: Option<crate::svc::capture::DeferredUserRange>,
+    reserve: crate::syscall::capture::DeferredUserRange,
+    bitmap: crate::syscall::capture::DeferredUserRange,
+    list_head: Option<crate::syscall::capture::DeferredUserRange>,
+    buf_cnt: Option<crate::syscall::capture::DeferredUserRange>,
     data_ev: Option<ObRef<KEVENT>>,
 }
 
@@ -1742,9 +1748,9 @@ pub(crate) fn trace_event<'s>(
         write_u16_le(&mut rec, 0x00, unaligned_u16);
         rec[0x02] = 0x13;
         rec[0x03] = 0xC0;
-        let tid = crate::ps::process::PsGetCurrentThreadId() as u32;
-        let pid = crate::ps::process::PsGetCurrentProcessId() as u32;
-        let qpc = crate::ke::time::performance_counter();
+        let tid = crate::process::process::PsGetCurrentThreadId() as u32;
+        let pid = crate::process::process::PsGetCurrentProcessId() as u32;
+        let qpc = crate::kcore::time::performance_counter();
         write_u32_le(&mut rec, 0x08, tid);
         write_u32_le(&mut rec, 0x0C, pid);
         write_u64_le(&mut rec, 0x10, qpc as u64);
@@ -1757,7 +1763,7 @@ pub(crate) fn trace_event<'s>(
         return Ok(NtSuccess::SUCCESS);
     };
 
-    let qpc = crate::ke::time::performance_counter();
+    let qpc = crate::kcore::time::performance_counter();
     let targets: Vec<DeliveryTarget> = {
         let mut g = TRACE_STATE.lock();
         let enabled_loggers: Vec<u16> = g
@@ -1811,11 +1817,11 @@ pub(crate) fn trace_event<'s>(
 /// cross-process memory delivery cleanly.
 pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
     let d1 = Arc::new(PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        crate::executive::pushlock::PassiveRank::EtwDelivery,
         false,
     ));
     let d2 = Arc::new(PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::EtwDelivery,
+        crate::executive::pushlock::PassiveRank::EtwDelivery,
         false,
     ));
     if Arc::ptr_eq(&d1, &d2) {
@@ -1827,16 +1833,16 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         let _state = TRACE_STATE.read();
         *g1 = true;
     }
-    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
+    let Some(cp) = crate::process::process::CurrentProcess::get() else {
         return Err("failed to obtain CurrentProcess");
     };
     let Ok(reserve) =
-        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x10000), 4096, 4096, &cp)
+        crate::syscall::capture::DeferredUserRange::new(UserVa::from_u64(0x10000), 4096, 4096, &cp)
     else {
         return Err("failed to construct reserve DeferredUserRange");
     };
     let Ok(bitmap) =
-        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x20000), 4, 4, &cp)
+        crate::syscall::capture::DeferredUserRange::new(UserVa::from_u64(0x20000), 4, 4, &cp)
     else {
         return Err("failed to construct bitmap DeferredUserRange");
     };

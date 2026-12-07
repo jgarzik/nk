@@ -22,9 +22,9 @@
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
-use crate::ke::irql;
-use crate::ke::seh::{DriverCall, DriverFn, DriverSig, Guard, Unhandled};
-use crate::mm::pool;
+use crate::kcore::irql;
+use crate::kcore::seh::{DriverCall, DriverFn, DriverSig, Guard, Unhandled};
+use crate::memory::pool;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
@@ -39,7 +39,7 @@ pub(crate) use nk_ntabi::ob::{
     OB_OKAYTOCLOSE_METHOD, OB_OPEN_METHOD, OB_PARSE_METHOD, OB_QUERYNAME_METHOD, OB_SECURITY_METHOD,
 };
 use nk_ntabi::status::*;
-use nk_ob::header::{FIRST_TYPE_INDEX, type_index};
+use nk_object::header::{FIRST_TYPE_INDEX, type_index};
 
 /// Pool tag of object-manager allocations.
 const TAG: u32 = u32::from_le_bytes(*b"ObNK");
@@ -159,7 +159,7 @@ impl ObjectType {
         if self.is_driver_type()
             || proc
                 .addr()
-                .is_some_and(|addr| crate::ldr::is_external_address(addr as u64))
+                .is_some_and(|addr| crate::loader::is_external_address(addr as u64))
         {
             external_guard
         } else {
@@ -245,9 +245,9 @@ impl ObjectType {
     pub(crate) fn map_generic(&self, access: u32) -> u32 {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; copy POD `GENERIC_MAPPING`.
         let mapping = unsafe { (*self.raw_ptr()).TypeInfo.GenericMapping };
-        nk_se::access::map_generic(
+        nk_security::access::map_generic(
             access,
-            &nk_se::access::GenericMapping {
+            &nk_security::access::GenericMapping {
                 read: mapping.GenericRead,
                 write: mapping.GenericWrite,
                 execute: mapping.GenericExecute,
@@ -261,8 +261,8 @@ impl ObjectType {
     /// without a security descriptor).
     pub(crate) fn resolve_access(&self, access: u32) -> u32 {
         let mapped = self.map_generic(access);
-        if mapped & nk_se::access::MAXIMUM_ALLOWED != 0 {
-            (mapped & !nk_se::access::MAXIMUM_ALLOWED) | self.generic_all()
+        if mapped & nk_security::access::MAXIMUM_ALLOWED != 0 {
+            (mapped & !nk_security::access::MAXIMUM_ALLOWED) | self.generic_all()
         } else {
             mapped
         }
@@ -315,8 +315,8 @@ struct TypeMeta {
 const STATIC_TYPE_COUNT: usize = TYPES.len();
 
 /// Unified NK-private metadata table for every static built-in [`ObjectType`].
-static TYPE_META: [nk_ke::BootOnce<TypeMeta>; STATIC_TYPE_COUNT] =
-    [const { nk_ke::BootOnce::new() }; STATIC_TYPE_COUNT];
+static TYPE_META: [nk_kcore::BootOnce<TypeMeta>; STATIC_TYPE_COUNT] =
+    [const { nk_kcore::BootOnce::new() }; STATIC_TYPE_COUNT];
 
 const _: () = assert!(TYPE_META.len() == TYPES.len());
 
@@ -755,7 +755,7 @@ pub(crate) static WORKER_FACTORY_TYPE: ObjectType =
 pub(crate) static MUTANT_TYPE: ObjectType = ObjectType::new(
     FIRST_TYPE_INDEX + 19,
     &MUTANT_NAME,
-    Some(crate::ke::mutex::delete_mutant),
+    Some(crate::kcore::mutex::delete_mutant),
 )
 .rights(GENERIC_MAPPING {
     GenericRead: 0x0002_0001,
@@ -1005,8 +1005,8 @@ static MADE: [AtomicPtr<ObjectType>; DRIVER_TYPES] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; DRIVER_TYPES];
 
 /// Held while a type is made: no two types get one name or one index.
-static MAKING: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
+static MAKING: crate::kcore::spinlock::SpinLock<()> =
+    crate::kcore::spinlock::SpinLock::new(crate::kcore::spinlock::Rank::TableLeaf, ());
 
 /// The type a slot of [`MADE`] holds, if it holds one.
 fn type_at_ptr(slot: &AtomicPtr<ObjectType>) -> Option<&'static ObjectType> {
@@ -1112,7 +1112,7 @@ struct Cookies {
     header_cookie: u64,
 }
 
-static COOKIES: nk_ke::BootOnce<Cookies> = nk_ke::BootOnce::new();
+static COOKIES: nk_kcore::BootOnce<Cookies> = nk_kcore::BootOnce::new();
 
 #[inline]
 fn type_cookie() -> u8 {
@@ -1148,7 +1148,7 @@ pub(crate) fn init(seed: u64) {
     });
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
-        crate::ke::dpc::KeInitializeDpc(
+        crate::kcore::dpc::KeInitializeDpc(
             DEFERRED_DPC.0.get().cast(),
             Some(deferred_dpc_cb),
             core::ptr::null_mut(),
@@ -1305,13 +1305,13 @@ pub(crate) unsafe extern "C" fn ObCheckObjectAccess(
         Some(sd_bytes) => {
             // SAFETY: `subject_ctx` is a live subject security context inside `as_ptr`.
             let res = unsafe {
-                crate::se::access::check_subject_sd_slice(
+                crate::security::access::check_subject_sd_slice(
                     sd_bytes,
                     subject_ctx,
                     mapping,
                     desired,
                     prev_granted,
-                    crate::svc::capture::PreviousMode::from_raw(access_mode),
+                    crate::syscall::capture::PreviousMode::from_raw(access_mode),
                 )
             };
             match res {
@@ -1399,13 +1399,13 @@ pub(crate) unsafe extern "C" fn ObCheckCreateObjectAccess(
         Some(sd_bytes) => {
             // SAFETY: `subject_ctx` is a live subject security context inside `as_ptr`.
             let res = unsafe {
-                crate::se::access::check_subject_sd_slice(
+                crate::security::access::check_subject_sd_slice(
                     sd_bytes,
                     subject_ctx,
                     ty.generic_mapping_copy(),
                     create_access,
                     0,
-                    crate::svc::capture::PreviousMode::from_raw(access_mode),
+                    crate::syscall::capture::PreviousMode::from_raw(access_mode),
                 )
             };
             match res {
@@ -1472,7 +1472,7 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
     // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
     // descriptors; `subject_ctx` is a live subject security context.
     let st = unsafe {
-        crate::se::descriptor::SeAssignSecurity(
+        crate::security::descriptor::SeAssignSecurity(
             parent_descriptor,
             explicit_sd,
             &raw mut new_sd,
@@ -1486,9 +1486,9 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
         return st;
     }
     // SAFETY: `new_sd` is a pool block allocated by `SeAssignSecurity`.
-    let copied = unsafe { crate::se::Copies::of(new_sd.cast()) };
+    let copied = unsafe { crate::security::Copies::of(new_sd.cast()) };
     // SAFETY: free the temporary descriptor returned by `SeAssignSecurity`.
-    unsafe { crate::se::descriptor::SeDeassignSecurity(&raw mut new_sd) };
+    unsafe { crate::security::descriptor::SeDeassignSecurity(&raw mut new_sd) };
     let Some(copies) = copied else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -1505,7 +1505,7 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
         let mut rel = rel;
         let rel_ptr = rel.as_mut_ptr();
         let rel_len = rel.len() as u32;
-        return crate::ke::seh::drop_on_unwind(rel, |_| {
+        return crate::kcore::seh::drop_on_unwind(rel, |_| {
             let mut info = 0u32;
             let mut len = rel_len;
             let mut obj_sd = core::ptr::null_mut();
@@ -1576,13 +1576,13 @@ pub(crate) unsafe extern "C" fn ObSetHandleAttributes(
     let protect_from_close = unsafe { handle_flags.wrapping_add(1).read() } != 0;
     // SAFETY: `previous_mode` is the caller-supplied `KPROCESSOR_MODE`.
     let rq = unsafe {
-        crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
-            previous_mode,
-        ))
+        crate::syscall::capture::Requestor::from_mode(
+            crate::syscall::capture::PreviousMode::from_raw(previous_mode),
+        )
     };
     super::handle::set_attributes(
         handle.as_u64(),
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit,
             protect_from_close,
         },
@@ -1629,7 +1629,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                 if !cur.is_null() {
                     (cur, cur, false)
                 } else {
-                    let Some(def) = crate::se::default_device_sd() else {
+                    let Some(def) = crate::security::default_device_sd() else {
                         return STATUS_INSUFFICIENT_RESOURCES;
                     };
                     (core::ptr::null_mut(), def, true)
@@ -1639,7 +1639,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
             // allocates a new pool block in `working` on success without freeing `old_ref`.
             let st = unsafe {
-                crate::se::descriptor::SeSetSecurityDescriptorInfo(
+                crate::security::descriptor::SeSetSecurityDescriptorInfo(
                     object,
                     security_information,
                     security_descriptor,
@@ -1662,15 +1662,15 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             };
             if st != STATUS_SUCCESS {
                 release_old();
-                if crate::kd::trace_miss() {
-                    crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+                if crate::debug::trace_miss() {
+                    crate::debug::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
                 }
                 return st;
             }
             // Copy the newly constructed self-relative SD into the OB descriptor store
             // and free the temporary pool block returned by `SeSetSecurityDescriptorInfo`.
             // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
-            let copied = unsafe { crate::se::Copies::of(working.cast()) };
+            let copied = unsafe { crate::security::Copies::of(working.cast()) };
             // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
             unsafe { pool::ExFreePoolWithTag(working, 0) };
             let Some(copies) = copied else {
@@ -1701,7 +1701,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     // forward directly to `SeSetSecurityDescriptorInfo`.
     // SAFETY: per the contract.
     unsafe {
-        crate::se::descriptor::SeSetSecurityDescriptorInfo(
+        crate::security::descriptor::SeSetSecurityDescriptorInfo(
             object,
             security_information,
             security_descriptor,
@@ -1723,7 +1723,7 @@ pub(crate) unsafe extern "C" fn ObWaitForSingleObject(
     timeout: *const i64,
 ) -> NTSTATUS {
     // SAFETY: kernel-mode export runs in kernel context.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let timeout_val = (!timeout.is_null()).then(|| {
         // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
         unsafe { timeout.read_unaligned() }
@@ -1764,7 +1764,7 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     };
     // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
     // `ObWaitForSingleObject` (`Requestor::kernel()`).
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     for i in 0..n {
         // SAFETY: `handles` points to `count` kernel-accessible handle values (`i < count`).
         let h = unsafe { handles.wrapping_add(i).read_unaligned() };
@@ -1790,7 +1790,7 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
     // `timeout` is null or a kernel-accessible `LARGE_INTEGER` per the contract.
     let st = unsafe {
-        crate::ke::wait::KeWaitForMultipleObjects(
+        crate::kcore::wait::KeWaitForMultipleObjects(
             count,
             ptrs.as_ptr(),
             wait_type,
@@ -1835,9 +1835,9 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectSafe(object: *mut c_void) -> u8
 /// `target_handle` is null or writable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn ObDuplicateObject(
-    source_process: *mut crate::ps::process::Process,
+    source_process: *mut crate::process::process::Process,
     source_handle: nk_ntabi::ob::Handle,
-    target_process: *mut crate::ps::process::Process,
+    target_process: *mut crate::process::process::Process,
     target_handle: *mut nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
@@ -1847,11 +1847,11 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
     if source_process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let prev = crate::svc::capture::PreviousMode::from_raw(previous_mode);
+    let prev = crate::syscall::capture::PreviousMode::from_raw(previous_mode);
     // SAFETY: `previous_mode` is the caller-supplied trustworthiness mode of `ObDuplicateObject`.
-    let rq = unsafe { crate::svc::capture::Requestor::from_mode(prev) };
+    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(prev) };
     // SAFETY: `target_handle` is null or satisfies `previous_mode` per the contract.
-    let target = unsafe { crate::svc::capture::UserOut::new(target_handle, &rq) };
+    let target = unsafe { crate::syscall::capture::UserOut::new(target_handle, &rq) };
     // SAFETY: `source_process` and `target_process` are live `EPROCESS` pointers
     // (or `target_process` is null).
     match unsafe {
@@ -1874,7 +1874,7 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
 /// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
 /// same underlying kernel object, else `STATUS_NOT_SAME_OBJECT`.
 pub(crate) fn compare_objects(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     first_handle: nk_ntabi::ob::Handle,
     second_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
@@ -2066,7 +2066,7 @@ pub(crate) unsafe fn verified_block_of_type(
         return None;
     }
     let hdr = body.wrapping_sub(OBJECT_BODY);
-    if !crate::mm::is_direct_ram(hdr.addr(), OBJECT_BODY) {
+    if !crate::memory::is_direct_ram(hdr.addr(), OBJECT_BODY) {
         return None;
     }
     let hdr_ptr = hdr.cast::<OBJECT_HEADER>();
@@ -2096,7 +2096,7 @@ pub(crate) unsafe fn verified_block_of_type(
     };
     let front = expected.own_front() + extra + OBJECT_BODY;
     let candidate = body.wrapping_sub(front);
-    if !crate::mm::is_direct_ram(candidate.addr(), front) {
+    if !crate::memory::is_direct_ram(candidate.addr(), front) {
         return None;
     }
     Some(candidate)
@@ -2302,8 +2302,8 @@ pub(crate) unsafe fn permanent(body: *mut u8) -> bool {
 /// Map from exclusive object body pointer to owning process creation sequence
 /// number (`OBJ_EXCLUSIVE`, immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
-static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
-    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, None);
+static EXCLUSIVE_OWNERS: crate::kcore::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
+    crate::kcore::SpinLock::new(crate::kcore::spinlock::Rank::TableLeaf, None);
 
 /// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_seq` (from
 /// `ps::process::current_process_seq`). Call before namespace insertion.
@@ -2330,7 +2330,7 @@ pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn check_exclusive(
     body: *mut u8,
-    mode: crate::svc::capture::PreviousMode,
+    mode: crate::syscall::capture::PreviousMode,
 ) -> Result<(), NTSTATUS> {
     if mode.is_kernel() {
         return Ok(());
@@ -2342,7 +2342,7 @@ pub(crate) unsafe fn check_exclusive(
     if !is_excl {
         return Ok(());
     }
-    let caller = crate::ps::process::current_process_seq();
+    let caller = crate::process::process::current_process_seq();
     let owner = EXCLUSIVE_OWNERS
         .lock()
         .as_ref()
@@ -2392,7 +2392,7 @@ pub(crate) unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
                 .cast::<i64>();
             // SAFETY: reading diagnostic field from bad header.
             let hc = unsafe { hc_ptr.read_unaligned() };
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000189 BAD_OBJECT_HEADER: an object's header names no type \
                  (body={body:#p} stored={stored:#x} index={index} pc={pc} hc={hc})"
             ))
@@ -2424,7 +2424,7 @@ pub(crate) unsafe fn reference(body: *mut u8) -> i64 {
     // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow.
     let prev = unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel);
     if prev <= 0 || prev >= i64::MAX - 1 {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000018 REFERENCE_BY_POINTER: invalid PointerCount {prev} on reference (body={body:#p})"
         ));
     }
@@ -2506,7 +2506,7 @@ struct PendingCreate {
     path: alloc::vec::Vec<u16>,
     attributes: u32,
     sd: Option<alloc::vec::Vec<u8>>,
-    probe_mode: crate::svc::capture::PreviousMode,
+    probe_mode: crate::syscall::capture::PreviousMode,
 }
 
 /// [`ObCreateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obcreateobject):
@@ -2540,11 +2540,12 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
     if ty.is_nk_private() {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    let probe_mode = crate::svc::capture::PreviousMode::from_raw(probe_mode);
+    let probe_mode = crate::syscall::capture::PreviousMode::from_raw(probe_mode);
     // SAFETY: `probe_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq = unsafe { crate::svc::capture::Requestor::from_mode(probe_mode) };
+    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(probe_mode) };
     // SAFETY: `object_attributes` is null or validated by `UserIn::capture_oa`.
-    let oa = match unsafe { crate::svc::capture::UserIn::new(object_attributes, &rq) }.capture_oa()
+    let oa = match unsafe { crate::syscall::capture::UserIn::new(object_attributes, &rq) }
+        .capture_oa()
     {
         Ok(oa) => oa,
         Err(st) => return st,
@@ -2643,7 +2644,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             alloc::vec::Vec::new(),
             0,
             None,
-            crate::svc::capture::PreviousMode::Kernel,
+            crate::syscall::capture::PreviousMode::Kernel,
         ),
     };
     let start = if path.is_empty() {
@@ -2654,14 +2655,14 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             super::resolve_namespace_root(
                 root,
                 false,
-                &crate::svc::capture::Requestor::from_mode(probe_mode),
+                &crate::syscall::capture::Requestor::from_mode(probe_mode),
             )
         };
         match res {
             Ok(s) => s,
             Err(st) => {
-                if crate::kd::trace_miss() {
-                    crate::kd::print(format_args!(
+                if crate::debug::trace_miss() {
+                    crate::debug::print(format_args!(
                         "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
                         probe_mode.as_i8(),
                         st as u32
@@ -2673,7 +2674,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     };
     if attributes & OBJ_EXCLUSIVE != 0 {
         // SAFETY: `body` is a fresh object not yet visible in the namespace.
-        unsafe { set_exclusive(body, crate::ps::process::current_process_seq()) };
+        unsafe { set_exclusive(body, crate::process::process::current_process_seq()) };
     }
     let ty = creator_ref.object_type();
     if let Some(ref sd_bytes) = sd {
@@ -2690,7 +2691,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         let assigned = if parent.is_some() {
             // SAFETY: `parent` is a live referenced directory; `explicit` is null.
             match unsafe {
-                crate::se::assign_created_sd_with_parent(
+                crate::security::assign_created_sd_with_parent(
                     parent.as_ref().map(ObRef::cast),
                     core::ptr::null(),
                     is_dir,
@@ -2704,7 +2705,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             }
         } else {
             // SAFETY: `creator_ref` keeps `body` alive; assign default SD from creator token.
-            unsafe { crate::se::assign_default_sd(body, is_dir) }
+            unsafe { crate::security::assign_default_sd(body, is_dir) }
         };
         drop(parent);
         if !assigned {
@@ -2733,8 +2734,8 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         match inserted {
             Ok(existing) => existing,
             Err(st) => {
-                if crate::kd::trace_miss() {
-                    crate::kd::print(format_args!(
+                if crate::debug::trace_miss() {
+                    crate::debug::print(format_args!(
                         "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
                         alloc::string::String::from_utf16_lossy(&path),
                         st as u32
@@ -2823,7 +2824,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
             super::handle::is_kernel_handle_open_raw(probe_mode.is_kernel(), attributes);
         let opened = target_ref.open_handle_with_reason(
             granted,
-            nk_ob::handles::Attributes {
+            nk_object::handles::Attributes {
                 inherit: attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,
             },
@@ -2952,13 +2953,13 @@ fn has_deferred_work() -> bool {
 /// # Safety
 /// No Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
 unsafe fn schedule_deferred_work() {
-    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+    if crate::kcore::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
         // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
         if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
             // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
             // already-queued DPC is a safe no-op.
             unsafe {
-                crate::ke::dpc::KeInsertQueueDpc(
+                crate::kcore::dpc::KeInsertQueueDpc(
                     DEFERRED_DPC.0.get().cast(),
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
@@ -2969,7 +2970,9 @@ unsafe fn schedule_deferred_work() {
     } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
         // item is not currently on any queue.
-        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+        unsafe {
+            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
+        };
     }
 }
 
@@ -3028,7 +3031,9 @@ unsafe extern "C" fn deferred_dpc_cb(
     // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
-        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+        unsafe {
+            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
+        };
     }
 }
 
@@ -3112,7 +3117,9 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
-        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+        unsafe {
+            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
+        };
     }
     if !name_body.is_null() {
         // Clear `NAME_CHECK_QUEUED` before running the check so a concurrent
@@ -3157,11 +3164,11 @@ pub(crate) unsafe fn dereference(body: *mut u8) -> i64 {
         let level = irql::current();
         // SAFETY: `body` is a live object whose last reference just dropped.
         let passive_delete = unsafe { type_of(body) }.deletes_at_passive();
-        if crate::ke::spinlock::held_depth() > 0
+        if crate::kcore::spinlock::held_depth() > 0
             || level > irql::DISPATCH_LEVEL
             || (passive_delete
                 && (level != irql::PASSIVE_LEVEL
-                    || crate::ex::pushlock::holds_inner_passive_lock()))
+                    || crate::executive::pushlock::holds_inner_passive_lock()))
         {
             // SAFETY: nothing refers to `body` anymore; defer to worker/DPC.
             unsafe { defer(body) };
@@ -3172,7 +3179,7 @@ pub(crate) unsafe fn dereference(body: *mut u8) -> i64 {
     } else if left < 0 {
         // SAFETY: `body` is an OB object whose header we just read.
         let ty_name = alloc::string::String::from_utf16_lossy(unsafe { type_of(body).name() });
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced \
              (type={ty_name} body={body:#p} left={left})"
         ));
@@ -3420,31 +3427,31 @@ impl ObRef {
     }
 
     /// Whether this object currently has a namespace entry.
-    pub(in crate::ob) fn has_name(&self) -> bool {
+    pub(in crate::object) fn has_name(&self) -> bool {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { has_name(self.body) }
     }
 
     /// Set or clear the object's `OB_FLAG_PERMANENT` bit.
-    pub(in crate::ob) fn set_permanent(&self, permanent: bool) {
+    pub(in crate::object) fn set_permanent(&self, permanent: bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { set_permanent(self.body, permanent) };
     }
 
     /// Clear `OB_FLAG_PERMANENT` and remove the object's name if no handles
     /// remain open to it.
-    pub(in crate::ob) fn make_temporary(&self) {
+    pub(in crate::object) fn make_temporary(&self) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::make_temporary(self.body) };
     }
 
     /// Evaluate access checks on this object with optional previously-granted
     /// rights.
-    pub(in crate::ob) fn check_access_with_prev(
+    pub(in crate::object) fn check_access_with_prev(
         &self,
         desired: u32,
         previously_granted: u32,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
     ) -> Result<u32, NTSTATUS> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
@@ -3460,12 +3467,12 @@ impl ObRef {
     }
 
     /// Open a handle to this object in `child` at fixed handle table `index`.
-    pub(in crate::ob) fn open_in_at(
+    pub(in crate::object) fn open_in_at(
         &self,
-        child: &crate::ps::process::Process,
+        child: &crate::process::process::Process,
         index: usize,
         granted: u32,
-        attrs: nk_ob::handles::Attributes,
+        attrs: nk_object::handles::Attributes,
     ) -> Result<u64, NTSTATUS> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe {
@@ -3536,7 +3543,7 @@ impl<T> ObRef<T> {
     pub(crate) fn check_access(
         &self,
         desired: u32,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
         force_access_check: bool,
     ) -> Result<u32, NTSTATUS> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
@@ -3586,7 +3593,7 @@ impl<T> ObRef<T> {
     }
 
     /// Increment `HandleCount` by 1 and return the post-increment count.
-    pub(in crate::ob) fn increment_handle_count(&self) -> u32 {
+    pub(in crate::object) fn increment_handle_count(&self) -> u32 {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { handle_count(self.body) }
             .fetch_add(1, Ordering::AcqRel)
@@ -3594,7 +3601,7 @@ impl<T> ObRef<T> {
     }
 
     /// Decrement `HandleCount` by 1 and return `(previous_count, needs_name_check)`.
-    pub(in crate::ob) fn decrement_handle_count(&self) -> (usize, bool) {
+    pub(in crate::object) fn decrement_handle_count(&self) -> (usize, bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         let was = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel) as usize;
         // SAFETY: `self` owns a live OB reference to `self.body`.
@@ -3603,7 +3610,7 @@ impl<T> ObRef<T> {
     }
 
     /// Run deferred temporary-object namespace cleanup on this live referenced object.
-    pub(in crate::ob) fn check_deferred_name_delete(&self) {
+    pub(in crate::object) fn check_deferred_name_delete(&self) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
         unsafe { super::check_deferred_name_delete(self.body) };
     }
@@ -3613,7 +3620,7 @@ impl<T> ObRef<T> {
     pub(crate) fn open_handle_with_reason(
         &self,
         access: u32,
-        attrs: nk_ob::handles::Attributes,
+        attrs: nk_object::handles::Attributes,
         kernel_handle: bool,
         open_reason: u32,
     ) -> Result<u64, NTSTATUS> {
@@ -3734,7 +3741,7 @@ impl<T> Clone for ObRef<T> {
 ///
 /// # Safety
 /// Implementors must guarantee that for any [`Weak<Self, L>`] minted under a
-/// [`nk_ke::LockWitness<'_, L>`] with identity `lock_id`, `Self::TYPE`'s delete
+/// [`nk_kcore::LockWitness<'_, L>`] with identity `lock_id`, `Self::TYPE`'s delete
 /// procedure acquires that exact lock instance (`lock_id`) and removes/drops
 /// the weak entry before returning (preventing the object's pool block from
 /// being freed while any holder possesses a witness for `lock_id`).
@@ -3776,7 +3783,7 @@ impl<T: TypedBody, L> Eq for Weak<T, L> {}
 impl<T: WeakGuarded<L>, L> Weak<T, L> {
     /// Mint a weak reference to `obj` bound to the lock instance held by `witness`.
     #[inline]
-    pub(crate) fn new(obj: &ObRef<T>, witness: nk_ke::LockWitness<'_, L>) -> Self {
+    pub(crate) fn new(obj: &ObRef<T>, witness: nk_kcore::LockWitness<'_, L>) -> Self {
         let ptr = core::ptr::NonNull::new(obj.as_ptr()).expect("ObRef body is non-null");
         Self {
             ptr,
@@ -3799,7 +3806,7 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
     /// - `self` must still reside in that unlinked registry (never removed and
     ///   retained across a lock release) under the current hold of `witness`.
     #[inline]
-    pub(crate) unsafe fn upgrade(&self, witness: nk_ke::LockWitness<'_, L>) -> Option<ObRef<T>> {
+    pub(crate) unsafe fn upgrade(&self, witness: nk_kcore::LockWitness<'_, L>) -> Option<ObRef<T>> {
         assert_eq!(
             self.lock_id,
             witness.lock_id(),
@@ -3992,12 +3999,12 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
     ) {
         let ev = self.field_ptr(field(self.inner));
         let kind = if kind == 0 {
-            crate::ke::EventKind::Notification
+            crate::kcore::EventKind::Notification
         } else {
-            crate::ke::EventKind::Synchronization
+            crate::kcore::EventKind::Synchronization
         };
         // SAFETY: `ev` lies inside the unpublished, pinned OB slot.
-        unsafe { crate::ke::wait::init_event_raw(ev, kind, state != 0) };
+        unsafe { crate::kcore::wait::init_event_raw(ev, kind, state != 0) };
     }
 
     /// Initialize an embedded `Opaque<LIST_ENTRY>` as an empty self-linked list
@@ -4033,7 +4040,7 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
             "Pinned::init_resource called twice on the same ERESOURCE"
         );
         // SAFETY: `res` lies inside the unpublished, pinned OB slot and is not yet linked.
-        let st = unsafe { crate::ex::resource::ExInitializeResourceLite(res) };
+        let st = unsafe { crate::executive::resource::ExInitializeResourceLite(res) };
         if st == STATUS_SUCCESS
             && let Some(nn) = core::ptr::NonNull::new(res)
         {
@@ -4059,7 +4066,7 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
         let t = self.field_ptr(field(self.inner));
         // SAFETY: `t` lies inside the unpublished, pinned OB slot.
         unsafe {
-            crate::ke::timer2::KeInitializeTimer2(
+            crate::kcore::timer2::KeInitializeTimer2(
                 t,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -4140,7 +4147,8 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
                 let len = resources.len.get();
                 for res in ptrs[..len].iter().rev().flatten() {
                     // SAFETY: `res` was initialized by `Pinned::init_resource` in this unpublished slot.
-                    let _ = unsafe { crate::ex::resource::ExDeleteResourceLite(res.as_ptr()) };
+                    let _ =
+                        unsafe { crate::executive::resource::ExDeleteResourceLite(res.as_ptr()) };
                 }
                 // SAFETY: `self.slot` was written above and is being cleaned up on `pin_init` error.
                 unsafe { self.slot.assume_init_drop() };
@@ -4352,7 +4360,7 @@ pub(crate) unsafe extern "C" fn ObfDereferenceObject(object: *mut c_void) -> isi
 /// ([`REFERENCE_BY_POINTER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x18--reference-by-pointer)).
 fn referenced(count: i64) -> isize {
     if count <= 1 {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000018 REFERENCE_BY_POINTER: a reference was taken to an object that had none"
         ));
     }
@@ -4445,7 +4453,7 @@ pub(crate) unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_vo
     } else if left < 0 {
         // SAFETY: `body` is an OB object whose header we just read.
         let ty_name = alloc::string::String::from_utf16_lossy(unsafe { type_of(body).name() });
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced \
              (type={ty_name} body={body:#p} left={left})"
         ));
@@ -4527,7 +4535,7 @@ mod embedded_tests {
         let mut bodies = [core::ptr::null_mut::<u8>(); 4];
         let mut verdict = Ok(());
         for (pages, body) in bodies.iter_mut().enumerate() {
-            match create(&EVENT_TYPE, (pages + 1) * crate::mm::PAGE_SIZE) {
+            match create(&EVENT_TYPE, (pages + 1) * crate::memory::PAGE_SIZE) {
                 Some(new) => *body = new,
                 None => verdict = Err("no memory"),
             }

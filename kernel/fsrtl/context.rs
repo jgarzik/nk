@@ -4,9 +4,9 @@
 #![allow(non_snake_case)]
 
 use super::{lock_contexts, unlock_contexts};
-use crate::ex::pushlock::{PassiveRank, PushLock};
-use crate::ke::seh::{self, DriverCall, Guard};
-use crate::mm::pool;
+use crate::executive::pushlock::{PassiveRank, PushLock};
+use crate::kcore::seh::{self, DriverCall, Guard};
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};

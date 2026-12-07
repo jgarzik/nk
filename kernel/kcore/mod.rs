@@ -67,7 +67,9 @@ pub(crate) unsafe extern "C" fn KeInvalidateRangeAllCaches(
 
 /// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
 /// processor (imported by `d3d11.dll`).
-pub(crate) fn flush_process_write_buffers(_rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
+pub(crate) fn flush_process_write_buffers(
+    _rq: &crate::syscall::capture::Requestor<'_>,
+) -> NtResult {
     if smp::online_count() > 1 {
         ipi::call(
             u64::MAX,

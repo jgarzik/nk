@@ -11,15 +11,15 @@
 //! mapped; the processor's own interface is system registers.
 
 use crate::hal::platform::{self, MAX_CPUS};
-use crate::ke::interrupt;
-use crate::ke::irql::HIGH_LEVEL;
-use crate::mm::{self, io::Mmio};
+use crate::kcore::interrupt;
+use crate::kcore::irql::HIGH_LEVEL;
+use crate::memory::{self, io::Mmio};
 use core::arch::asm;
 use core::sync::atomic::{AtomicU8, Ordering};
 use nk_hal::arm::{
     acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
 };
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 
 #[cfg(feature = "selftest")]
 /// `(interrupt id, IRQL)` pairs the interrupt self-test uses: software
@@ -76,8 +76,8 @@ struct PrivateState {
     redistributors: [Option<Mmio<'static>>; MAX_CPUS],
 }
 
-static PRIVATE_STATE: crate::ke::SpinLock<PrivateState> = crate::ke::SpinLock::new(
-    crate::ke::Rank::GicPrivate,
+static PRIVATE_STATE: crate::kcore::SpinLock<PrivateState> = crate::kcore::SpinLock::new(
+    crate::kcore::Rank::GicPrivate,
     PrivateState {
         enabled: 1 << STOP,
         redistributors: [None; MAX_CPUS],
@@ -123,7 +123,7 @@ fn find_redistributor() -> Option<Mmio<'static>> {
         while frame + GICR_STRIDE <= region.address + region.length {
             // SAFETY: MADT-described GICv3 redistributor 128 KiB frame in the
             // permanent direct map.
-            let mmio = unsafe { Mmio::new(mm::phys_to_virt(frame), GICR_STRIDE as usize) }?;
+            let mmio = unsafe { Mmio::new(memory::phys_to_virt(frame), GICR_STRIDE as usize) }?;
             if mmio.read32(GICR_TYPER + 4) == me {
                 return Some(mmio);
             }
@@ -179,9 +179,13 @@ pub(crate) fn init() -> Result<(), &'static str> {
     }
     // SAFETY: MADT-described GICv3 distributor 64 KiB frame in the permanent
     // direct map.
-    let distributor =
-        unsafe { Mmio::new(mm::phys_to_virt(controllers.distributor), GICD_FRAME_SIZE) }
-            .ok_or("invalid GIC distributor MMIO address")?;
+    let distributor = unsafe {
+        Mmio::new(
+            memory::phys_to_virt(controllers.distributor),
+            GICD_FRAME_SIZE,
+        )
+    }
+    .ok_or("invalid GIC distributor MMIO address")?;
     // Firmware may have left device interrupts enabled; nothing here
     // handles them yet.
     let lines = distributor_lines(distributor.read32(GICD_TYPER)).min(INTERRUPTS as u32);
@@ -327,9 +331,9 @@ pub(super) fn interrupt() {
     let Some(vector) = acknowledged(id) else {
         return;
     };
-    if vector == STOP && crate::kd::stopping() {
+    if vector == STOP && crate::debug::stopping() {
         // Another processor is stopping the system and said so.
-        crate::kd::note_stopped();
+        crate::debug::note_stopped();
         super::halt();
     }
     let level = LEVELS

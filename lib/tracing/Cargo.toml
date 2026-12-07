@@ -1,5 +1,5 @@
 [package]
-name = "nk-etw"
+name = "nk-tracing"
 description = "Trace providers on a system where no trace session runs"
 version.workspace = true
 edition.workspace = true

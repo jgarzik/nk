@@ -6,10 +6,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::kspin;
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::kspin;
+use crate::kcore::{Rank, SpinLock};
 use core::ffi::c_void;
-use nk_ke::kdpower::{Handler, Handlers};
+use nk_kcore::kdpower::{Handler, Handlers};
 use nk_ntabi::ke::KSPIN_LOCK;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_DEBUGGER_INACTIVE, STATUS_INSUFFICIENT_RESOURCES, STATUS_NOT_FOUND,

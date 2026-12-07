@@ -10,6 +10,10 @@ pub(crate) mod create;
 pub(crate) mod info;
 pub(crate) mod job;
 pub(crate) mod notify;
+#[expect(
+    clippy::module_inception,
+    reason = "inner module retains pre-rename filename"
+)]
 pub(crate) mod process;
 pub(crate) mod session;
 pub(crate) mod silo;
@@ -17,15 +21,15 @@ pub(crate) mod sysdll;
 pub(crate) mod user;
 pub(crate) mod win32;
 
-use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::thread;
-use crate::ob::{handle, object};
-use crate::svc::capture;
+use crate::kcore::seh::{self, Guard, Unhandled};
+use crate::kcore::thread;
+use crate::object::{handle, object};
+use crate::syscall::capture;
 use core::ffi::c_void;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 /// Register process, silo-context, job, and Win32k object-type procedures
 /// with the object manager during early boot.
@@ -110,8 +114,8 @@ struct Start {
 
 /// Pending system-thread startup records indexed by slot number so
 /// `system_thread` never casts an integer argument back into a raw pointer.
-static PENDING_STARTS: crate::ke::SpinLock<alloc::vec::Vec<Option<Start>>> =
-    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, alloc::vec::Vec::new());
+static PENDING_STARTS: crate::kcore::SpinLock<alloc::vec::Vec<Option<Start>>> =
+    crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, alloc::vec::Vec::new());
 
 fn store_start(start: Start) -> Result<usize, NTSTATUS> {
     let mut slots = PENDING_STARTS.lock();
@@ -255,7 +259,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
             match handle::open_with(
                 thread,
                 desired_access,
-                nk_ob::handles::Attributes {
+                nk_object::handles::Attributes {
                     inherit: (oa_attrs & 0x2) != 0,
                     protect_from_close: false,
                 },
@@ -370,7 +374,7 @@ pub(crate) fn check_process_or_thread_access<T>(
     match obj.check_access(desired_access, rq.mode(), false) {
         Ok(g) => Ok(g),
         Err(STATUS_ACCESS_DENIED) => {
-            if rq.has_privilege(nk_se::token::SE_DEBUG_PRIVILEGE) {
+            if rq.has_privilege(nk_security::token::SE_DEBUG_PRIVILEGE) {
                 Ok(obj.object_type().resolve_access(desired_access))
             } else {
                 Err(STATUS_ACCESS_DENIED)
@@ -493,7 +497,7 @@ pub(crate) fn alert_thread(
 ) -> NtResult {
     let thread = handle::lookup::<thread::Thread, thread::ThreadAlert>(thread_handle, rq)?;
     // SAFETY: a thread, referenced by the look-up until the alert is made.
-    unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.mode()) };
+    unsafe { crate::kcore::wait::alert(thread.as_ptr(), rq.mode()) };
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -515,7 +519,7 @@ pub(crate) fn set_information_thread(
     information: capture::UserInBuf<'_>,
     length: u32,
 ) -> NtResult {
-    use nk_ps::info::{self, ThreadSet};
+    use nk_process::info::{self, ThreadSet};
     let Some(tset) = ThreadSet::from_raw(class) else {
         return if !info::can_be_set(class) {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
@@ -533,7 +537,7 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if priority >= 16 {
-                rq.require_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
                 thread.set_priority(priority as u8);
@@ -559,7 +563,7 @@ pub(crate) fn set_information_thread(
             }
             let token = information.read::<nk_ntabi::ob::Handle>()?;
             with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
-                crate::se::impersonate::set_thread_impersonation_token(rq, thread, token)
+                crate::security::impersonate::set_thread_impersonation_token(rq, thread, token)
             })
         }
         ThreadSet::HideFromDebugger => {
@@ -576,7 +580,7 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let slot = information.read::<u32>()?;
-            if !nk_ps::tls::valid_zero_tls_slot(slot) {
+            if !nk_process::tls::valid_zero_tls_slot(slot) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |target| {
@@ -604,7 +608,7 @@ pub(crate) fn set_information_thread(
                             continue;
                         }
                         let user = capture::UserHalf::attached(att);
-                        let exp_base = if slot >= nk_ps::tls::TLS_MINIMUM_AVAILABLE {
+                        let exp_base = if slot >= nk_process::tls::TLS_MINIMUM_AVAILABLE {
                             teb_va
                                 .checked_add(exp_off)
                                 .and_then(|va| user.user_in::<usize>(va).read().ok())
@@ -612,7 +616,7 @@ pub(crate) fn set_information_thread(
                             None
                         };
                         if let Some(cell_va) =
-                            nk_ps::tls::zero_tls_cell_va(slot, teb_va, tls_off, exp_base)
+                            nk_process::tls::zero_tls_cell_va(slot, teb_va, tls_off, exp_base)
                         {
                             user.user_out::<u64>(cell_va).write(0u64).ok();
                         }
@@ -627,7 +631,7 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let cpu = information.read::<u32>()?;
-            let online = crate::ke::smp::online_count() as u32;
+            let online = crate::kcore::smp::online_count() as u32;
             if cpu >= online && cpu != 64 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -645,7 +649,7 @@ pub(crate) fn set_information_thread(
             let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
             let cpu = u32::from(raw[2]);
-            let online = crate::ke::smp::online_count() as u32;
+            let online = crate::kcore::smp::online_count() as u32;
             if group != 0 || cpu >= online {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -675,7 +679,7 @@ pub(crate) fn set_information_thread(
 /// what it refuses, the thread being another one that waits. Returns
 /// the calls made.
 pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     use core::sync::atomic::{AtomicBool, Ordering};
     use nk_ntabi::thread::{BASE_PRIORITY, PRIORITY, SATURATION};
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -700,7 +704,7 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
         // SAFETY: the value is a local of four bytes; no call reads
         // more.
         unsafe {
-            crate::svc::zw::ZwSetInformationThread(to, class, (&raw const value).cast(), length)
+            crate::syscall::zw::ZwSetInformationThread(to, class, (&raw const value).cast(), length)
         }
     };
     // SAFETY: the referenced thread.
@@ -715,7 +719,7 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
             )
         }
     };
-    use nk_ps::info::{THREAD_BASE_PRIORITY as BASE, THREAD_PRIORITY as SET};
+    use nk_process::info::{THREAD_BASE_PRIORITY as BASE, THREAD_PRIORITY as SET};
     let normal = i32::from(thread::NORMAL_PRIORITY);
     // The priority, set through the handle, is what KeSetPriorityThread
     // then finds; the base priority is not touched by either.

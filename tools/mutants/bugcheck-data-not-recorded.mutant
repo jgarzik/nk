@@ -3,4 +3,4 @@
 scenario: x86_64-neg-bugcheck-callback
 fails: scenario
 file: kernel/debug/mod.rs
-remove:         crate::ke::bugcheck::record(data);
+remove:         crate::kcore::bugcheck::record(data);

@@ -15,31 +15,32 @@ pub(crate) use crate::rt::{unwatch, watch};
 /// caller was already in `USER_MODE`, restoring `old` leaves it in `USER_MODE`)
 /// and the internal guard cannot be leaked via `core::mem::forget`.
 pub(crate) fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(crate::svc::capture::PreviousMode);
+    struct Restore(crate::syscall::capture::PreviousMode);
     impl Drop for Restore {
         fn drop(&mut self) {
             // SAFETY: restoring prior `PreviousMode` saved in `with_user_previous_mode`.
-            unsafe { crate::ke::thread::set_previous_mode(self.0) };
+            unsafe { crate::kcore::thread::set_previous_mode(self.0) };
         }
     }
     // SAFETY: lowering `PreviousMode` to `USER_MODE` for the duration of `f`;
     // `drop_on_unwind` restores `old` on both normal return and SEH unwind.
     let guard = Restore(unsafe {
-        crate::ke::thread::set_previous_mode(crate::svc::capture::PreviousMode::User)
+        crate::kcore::thread::set_previous_mode(crate::syscall::capture::PreviousMode::User)
     });
-    crate::ke::seh::drop_on_unwind(guard, |_| f())
+    crate::kcore::seh::drop_on_unwind(guard, |_| f())
 }
 
 /// Build a minimal `UserProcessState` for selftest processes created via
 /// `ps::process::create_minimal`.
 #[allow(dead_code)] // Used by x86-64-only `selftest::hardening`.
-pub(crate) fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserProcessState> {
-    crate::ps::user::UserProcessState::minimal_for_test()
+pub(crate) fn minimal_user_process_state()
+-> alloc::boxed::Box<crate::process::user::UserProcessState> {
+    crate::process::user::UserProcessState::minimal_for_test()
 }
 
 /// Permanent GOP framebuffer console VRAM mapping metadata recorded once when
 /// `FbSink` attaches (`(base_addr, total_pixels)`).
-static FBCON_MAPPED_VRAM: nk_ke::BootOnce<(usize, usize)> = nk_ke::BootOnce::new();
+static FBCON_MAPPED_VRAM: nk_kcore::BootOnce<(usize, usize)> = nk_kcore::BootOnce::new();
 
 /// Record that the GOP framebuffer console sink attached to `kd::CONSOLE`.
 pub(crate) fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
@@ -66,7 +67,7 @@ pub(crate) fn fbcon_count_two_pixels(
     pixel_a: u32,
     pixel_b: u32,
 ) -> Option<(usize, usize)> {
-    let fb = crate::ex::bootgfx::framebuffer()?;
+    let fb = crate::executive::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
     let rows = scanlines.min(fb.height as usize);
     let width = fb.width as usize;
@@ -95,7 +96,7 @@ pub(crate) fn fbcon_count_two_pixels(
 /// Write a sentinel pixel into the bottom-right corner of the mapped GOP
 /// framebuffer (simulating a display driver drawing while it owns the screen).
 pub(crate) fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
-    let Some(fb) = crate::ex::bootgfx::framebuffer() else {
+    let Some(fb) = crate::executive::bootgfx::framebuffer() else {
         return false;
     };
     let Some((base, total)) = fbcon_mapped_vram() else {
@@ -113,7 +114,7 @@ pub(crate) fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
 
 /// Read the bottom-right corner pixel of the mapped GOP framebuffer.
 pub(crate) fn fbcon_read_corner_pixel() -> Option<u32> {
-    let fb = crate::ex::bootgfx::framebuffer()?;
+    let fb = crate::executive::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
     let idx = (fb.height as usize - 1) * (fb.stride as usize) + (fb.width as usize - 1);
     if idx >= total {
@@ -126,7 +127,7 @@ pub(crate) fn fbcon_read_corner_pixel() -> Option<u32> {
 /// FNV-1a checksum of the first character row (`0..GLYPH_HEIGHT`) of VRAM so
 /// `selftest::fbcon` can verify scrolling actually updated VRAM pixels.
 pub(crate) fn fbcon_top_row_checksum() -> Option<u64> {
-    let fb = crate::ex::bootgfx::framebuffer()?;
+    let fb = crate::executive::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
     let rows = nk_bootinfo::font8x16::GLYPH_HEIGHT.min(fb.height as usize);
     let width = fb.width as usize;

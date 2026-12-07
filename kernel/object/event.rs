@@ -13,15 +13,15 @@ use super::handle;
 #[cfg(feature = "selftest")]
 use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
-use crate::ke::wait;
-use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
+use crate::kcore::wait;
+use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 /// `SYNCHRONIZE`: the right to wait on an object.
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -75,7 +75,7 @@ pub(crate) fn create_event(
 
 fn create_event_core(
     rq: &Requestor<'_>,
-    oa: Option<crate::svc::capture::CapturedObjectAttributes>,
+    oa: Option<crate::syscall::capture::CapturedObjectAttributes>,
     desired_access: u32,
     event_type: u32,
     initial_state: u8,
@@ -104,7 +104,7 @@ fn create_event_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_oa(
+    let assigned_sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::EVENT_TYPE.generic_mapping_copy(),
@@ -207,7 +207,7 @@ pub(crate) fn open_event(
     ) {
         Ok(found) => found,
         Err(status) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
@@ -448,7 +448,7 @@ pub(crate) fn create_mutant(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::se::assign_created_sd_from_oa(
+    let assigned_sd = match crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::MUTANT_TYPE.generic_mapping_copy(),
@@ -502,13 +502,13 @@ pub(crate) fn create_mutant(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: fresh zeroed `KMUTANT` storage.
-    unsafe { crate::ke::mutex::init_mutant(body.cast(), initial_owner != 0) };
+    unsafe { crate::kcore::mutex::init_mutant(body.cast(), initial_owner != 0) };
     if let Some(ref bytes) = assigned_sd {
         // SAFETY: `body` is a freshly created mutant not yet in the namespace.
         if !unsafe { super::security::set(body, bytes) } {
             if initial_owner != 0 {
                 // SAFETY: `body` was initialized above.
-                unsafe { crate::ke::mutex::try_release_mutant(body.cast()) }.ok();
+                unsafe { crate::kcore::mutex::try_release_mutant(body.cast()) }.ok();
             }
             // SAFETY: releasing our only reference.
             unsafe { object::dereference(body) };
@@ -517,7 +517,7 @@ pub(crate) fn create_mutant(
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
         // SAFETY: `body` is a freshly created mutant not yet visible in the namespace.
-        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+        unsafe { object::set_exclusive(body, crate::process::process::current_process_seq()) };
     }
     // SAFETY: `body` is a fresh `MUTANT_TYPE` object with one caller reference.
     let created = unsafe { ObRef::adopt_typed(body.cast::<nk_ntabi::ke::KMUTANT>()) };
@@ -542,7 +542,7 @@ pub(crate) fn create_mutant(
                 // Existing object returned; release initial ownership on our unused mutant before dropping it.
                 if initial_owner != 0 {
                     // SAFETY: `created` was initialized above.
-                    unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) }.ok();
+                    unsafe { crate::kcore::mutex::try_release_mutant(created.as_ptr()) }.ok();
                 }
                 drop(created);
                 match existing.downcast::<nk_ntabi::ke::KMUTANT>() {
@@ -553,7 +553,7 @@ pub(crate) fn create_mutant(
             Err(st) => {
                 if initial_owner != 0 {
                     // SAFETY: `created` was initialized above.
-                    unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) }.ok();
+                    unsafe { crate::kcore::mutex::try_release_mutant(created.as_ptr()) }.ok();
                 }
                 drop(created);
                 return Err(st.into());
@@ -590,7 +590,7 @@ pub(crate) fn create_mutant(
         if !existed {
             if initial_owner != 0 {
                 // SAFETY: release initial ownership on the unused mutant.
-                unsafe { crate::ke::mutex::try_release_mutant(final_ob.as_ptr()) }.ok();
+                unsafe { crate::kcore::mutex::try_release_mutant(final_ob.as_ptr()) }.ok();
             }
             if !name.is_empty() {
                 super::make_temporary_ref(&final_ob);
@@ -630,7 +630,7 @@ pub(crate) fn open_mutant(
     ) {
         Ok(found) => found,
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
@@ -662,7 +662,7 @@ pub(crate) fn release_mutant(
 ) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KMUTANT, handle::NoAccess>(mutant_handle, rq)?;
     // SAFETY: `held` is a live `KMUTANT`.
-    let prev = unsafe { crate::ke::mutex::try_release_mutant(held.as_ptr()) }?;
+    let prev = unsafe { crate::kcore::mutex::try_release_mutant(held.as_ptr()) }?;
     previous_count.write_opt(prev)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -696,7 +696,7 @@ pub(crate) fn create_semaphore(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::se::assign_created_sd_from_oa(
+    let assigned_sd = match crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::SEMAPHORE_TYPE.generic_mapping_copy(),
@@ -764,7 +764,7 @@ pub(crate) fn create_semaphore(
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
         // SAFETY: `body` is a freshly created semaphore not yet visible in the namespace.
-        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+        unsafe { object::set_exclusive(body, crate::process::process::current_process_seq()) };
     }
     // SAFETY: `body` is a fresh `SEMAPHORE_TYPE` object with one caller reference.
     let created = unsafe { ObRef::<nk_ntabi::ke::KSEMAPHORE>::adopt_typed(body.cast()) };
@@ -830,7 +830,7 @@ pub(crate) fn open_semaphore(
     ) {
         Ok(found) => found,
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
@@ -928,17 +928,17 @@ pub(crate) fn signal_and_wait_for_single_object(
     match kind {
         SignalKind::Event => {
             // SAFETY: `sig` is a `KEVENT`.
-            unsafe { crate::ke::wait::set_event_raw(sig.cast(), 0) };
+            unsafe { crate::kcore::wait::set_event_raw(sig.cast(), 0) };
         }
         SignalKind::Semaphore => {
             // SAFETY: `sig` is a `KSEMAPHORE`; `try_release_semaphore` returns
             // `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking when full.
-            unsafe { crate::ke::wait::try_release_semaphore(sig.cast(), 1) }?;
+            unsafe { crate::kcore::wait::try_release_semaphore(sig.cast(), 1) }?;
         }
         SignalKind::Mutant => {
             // Windows does not require an extra modify right to release a mutant.
             // SAFETY: `sig` is a `KMUTANT`.
-            unsafe { crate::ke::mutex::try_release_mutant(sig.cast()) }?;
+            unsafe { crate::kcore::mutex::try_release_mutant(sig.cast()) }?;
         }
     }
     drop(sig);
@@ -982,14 +982,14 @@ pub(crate) fn query_mutant(
     }
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
-    let cur = crate::ke::thread::current().cast::<c_void>();
+    let cur = crate::kcore::thread::current().cast::<c_void>();
     let m = held.as_ptr();
     let hdr = m
         .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::ke::KMUTANT, Header))
         .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
     // SAFETY: `held` is a live `KMUTANT`; hold `ObjectLock` for a consistent
     // snapshot of `SignalState`, `OwnerThread`, and `MutantFlags`.
-    let lock = unsafe { crate::ke::object::ObjectLock::take(hdr) };
+    let lock = unsafe { crate::kcore::object::ObjectLock::take(hdr) };
     // SAFETY: `held` is a live `KMUTANT` and `ObjectLock` is held.
     let owner = unsafe { (*m).OwnerThread };
     let count = lock.signal_state();
@@ -1031,7 +1031,7 @@ pub(crate) fn query_event(
     let hdr_type = unsafe { (*hdr).Type.load(core::sync::atomic::Ordering::Relaxed) };
     let ev_type = u32::from((hdr_type & !nk_ntabi::ke::OBJECT_LOCK) != 0);
     // SAFETY: `held` is a live `KEVENT` whose `DISPATCHER_HEADER` is initialized.
-    let ev_state = unsafe { crate::ke::object::read_signal(hdr) };
+    let ev_state = unsafe { crate::kcore::object::read_signal(hdr) };
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());
     out[4..8].copy_from_slice(&ev_state.to_le_bytes());
@@ -1135,13 +1135,13 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
-    use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
+    use crate::syscall::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 
     /// Events made and waited on through handles, as a driver does it, and
     /// the other things a handle can be waited on for. Returns the waits
     /// made.
     pub(crate) fn self_test() -> Result<u32, &'static str> {
-        use crate::ke::{thread, time};
+        use crate::kcore::{thread, time};
         const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
         let attributes = |flags: u32| OBJECT_ATTRIBUTES {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -1268,7 +1268,7 @@ mod embedded_tests {
         if reopened_status != STATUS_SUCCESS {
             return Err("a permanent named event lost its name with its handle");
         }
-        let made_temp = crate::svc::zw::ZwMakeTemporaryObject(reopened);
+        let made_temp = crate::syscall::zw::ZwMakeTemporaryObject(reopened);
         close(reopened);
         let gone_after = open(&with_name(OBJ_KERNEL_HANDLE)).0;
         if made_temp != STATUS_SUCCESS || gone_after != STATUS_OBJECT_NAME_NOT_FOUND {
@@ -1336,7 +1336,7 @@ mod embedded_tests {
             return Err("no memory for an event");
         }
         let alerts = [
-            crate::svc::zw::ZwAlertThread(Handle::CURRENT_THREAD),
+            crate::syscall::zw::ZwAlertThread(Handle::CURRENT_THREAD),
             wait_on(event, 0, Some(0)),
             wait_on(event, 1, Some(0)),
             wait_on(event, 1, Some(0)),

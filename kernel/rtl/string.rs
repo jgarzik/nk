@@ -7,7 +7,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::mm::pool;
+use crate::memory::pool;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{ANSI_STRING, GUID};

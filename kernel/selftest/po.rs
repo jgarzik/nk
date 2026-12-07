@@ -7,9 +7,9 @@
 
 use super::stack::{self, FDO, PDO, layer};
 use crate::io::{device, irp};
-use crate::ke::wait;
-use crate::mm::pool;
-use crate::po::{request, setting};
+use crate::kcore::wait;
+use crate::memory::pool;
+use crate::power::{request, setting};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -20,7 +20,7 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
-use nk_po::setting::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
+use nk_power::setting::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 
 pub(super) static GROUP: Group = Group {
     names: &[
@@ -37,7 +37,7 @@ pub(super) static GROUP: Group = Group {
 };
 
 fn run(r: &mut Report, _: &BootInfo) {
-    r.check("po.information", crate::po::test);
+    r.check("po.information", crate::power::test);
     let mut numbered = |name: &str, result: Result<u32, &'static str>| match result {
         Ok(n) => r.ok_with(name, format_args!("{n} checked")),
         Err(why) => r.fail(name, format_args!("{why}")),
@@ -47,7 +47,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     numbered("po.setting-callback", setting_callback());
     numbered("po.setting-unregister", setting_unregister());
     numbered("po.coalescing", coalescing());
-    r.check("po.power-action", crate::po::action::test);
+    r.check("po.power-action", crate::power::action::test);
 }
 
 /// This file's test groups, in the order they run.
@@ -545,16 +545,16 @@ fn power_state() -> Result<u32, &'static str> {
         }
         // The same through `ZwPowerInformation`, as `storport.sys`
         // sets and clears them.
-        if crate::po::test_drips(true, pair.pdo, 0x10, 0x10) != STATUS_INVALID_PARAMETER
-            || crate::po::test_drips(true, pair.pdo, 0x40, 0x18) != STATUS_INVALID_PARAMETER
-            || crate::po::test_drips(true, pair.pdo, 0x10, 0x18) != STATUS_SUCCESS
+        if crate::power::test_drips(true, pair.pdo, 0x10, 0x10) != STATUS_INVALID_PARAMETER
+            || crate::power::test_drips(true, pair.pdo, 0x40, 0x18) != STATUS_INVALID_PARAMETER
+            || crate::power::test_drips(true, pair.pdo, 0x10, 0x18) != STATUS_SUCCESS
             || request::test_state(pair.pdo).1 != 0x35
         {
             return Err("the internal request did not set a device's flags");
         }
-        if crate::po::test_drips(false, core::ptr::null_mut(), 0x10, 0x18)
+        if crate::power::test_drips(false, core::ptr::null_mut(), 0x10, 0x18)
             != STATUS_INVALID_PARAMETER
-            || crate::po::test_drips(false, pair.pdo, 0x14, 0x18) != STATUS_SUCCESS
+            || crate::power::test_drips(false, pair.pdo, 0x14, 0x18) != STATUS_SUCCESS
             || request::test_state(pair.pdo).1 != 0x21
         {
             return Err("the internal request did not clear a device's flags");
@@ -660,8 +660,8 @@ fn reset_calls() {
     }
     // SAFETY: static storage for events nothing waits on.
     unsafe {
-        wait::init_event_raw(CALLED.ptr(), crate::ke::EventKind::Notification, false);
-        wait::init_event_raw(ENTERED.ptr(), crate::ke::EventKind::Notification, false);
+        wait::init_event_raw(CALLED.ptr(), crate::kcore::EventKind::Notification, false);
+        wait::init_event_raw(ENTERED.ptr(), crate::kcore::EventKind::Notification, false);
     }
 }
 
@@ -779,7 +779,7 @@ fn setting_unregister() -> Result<u32, &'static str> {
     unsafe {
         wait::init_event_raw(
             HANDLE_KNOWN.ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };

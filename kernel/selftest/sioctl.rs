@@ -14,8 +14,8 @@
 use super::resources;
 use crate::io::file::{self, IoError, IoResult};
 use crate::io::service;
-use crate::ldr;
-use crate::mm::{PAGE_SIZE, pool};
+use crate::loader;
+use crate::memory::{PAGE_SIZE, pool};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
@@ -300,7 +300,7 @@ fn user_buffers(file: u64) -> Check {
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
-    if ldr::boot_file("sioctl.sys").is_none() {
+    if loader::boot_file("sioctl.sys").is_none() {
         return r.skip_rest(format_args!("module sioctl.sys not provided"));
     }
     let before = resources();

@@ -20,7 +20,7 @@ pub(crate) mod x86bios;
 use crate::arch;
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 
 /// Physical address of the UEFI runtime services table, or 0.
 static EFI_RUNTIME: BootOnce<u64> = BootOnce::new();
@@ -99,7 +99,7 @@ pub(crate) fn runtime_services() -> RuntimeTable {
     if table == 0 {
         return RuntimeTable::default();
     }
-    let Some(rt_ptr) = crate::mm::try_phys_to_virt(table) else {
+    let Some(rt_ptr) = crate::memory::try_phys_to_virt(table) else {
         return RuntimeTable::default();
     };
     // SAFETY: firmware's runtime services table, reachable via the HHDM direct
@@ -153,13 +153,13 @@ pub(crate) fn init(info: &BootInfo) {
 /// so preemption during the firmware call cannot restore the caller's user
 /// `CR3`/`TTBR0_EL1` and unmap firmware's identity-mapped low half.
 fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
-    let cur_thread = crate::ke::pcr::current_thread();
-    if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+    let cur_thread = crate::kcore::pcr::current_thread();
+    if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL
         && !cur_thread.is_null()
-        && let Some(system) = crate::ps::process::system_opt()
-        && !crate::ps::process::in_address_space(system)
+        && let Some(system) = crate::process::process::system_opt()
+        && !crate::process::process::in_address_space(system)
     {
-        crate::ps::process::with_attached_process(system, |_| arch::firmware_call(call))
+        crate::process::process::with_attached_process(system, |_| arch::firmware_call(call))
     } else {
         arch::firmware_call(call)
     }
@@ -177,16 +177,16 @@ pub(crate) fn power_off_or_halt() -> ! {
                 unsafe { reset(RESET_SHUTDOWN, 0, 0, core::ptr::null()) }
             });
         };
-        if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
-            && !crate::ke::pcr::current_thread().is_null()
+        if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL
+            && !crate::kcore::pcr::current_thread().is_null()
         {
-            crate::ke::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
+            crate::kcore::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
         } else {
             do_reset();
         }
     }
     acpi_pm1_power_off();
-    crate::kd::halt()
+    crate::debug::halt()
 }
 
 /// Attempt ACPI S5 soft-off by setting `SLP_TYPx | SLP_EN` via read-modify-write
@@ -226,13 +226,13 @@ fn reset_or_halt(kind: u32) -> ! {
                 unsafe { reset(kind, 0, 0, core::ptr::null()) }
             });
         };
-        if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
-            && !crate::ke::pcr::current_thread().is_null()
+        if crate::kcore::irql::current() < crate::kcore::irql::DISPATCH_LEVEL
+            && !crate::kcore::pcr::current_thread().is_null()
         {
-            crate::ke::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
+            crate::kcore::seh::drop_on_unwind(variables::lock_firmware(), |_| do_reset());
         } else {
             do_reset();
         }
     }
-    crate::kd::halt()
+    crate::debug::halt()
 }

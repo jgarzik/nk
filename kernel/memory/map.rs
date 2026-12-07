@@ -1,7 +1,7 @@
 //! Kernel virtual mappings above the image: driver images and mapped
 //! buffers live here, with real per-page protections.
 //!
-//! Address space is handed out by `nk_mm::space`, which reuses freed
+//! Address space is handed out by `nk_memory::space`, which reuses freed
 //! ranges by exact size. That is enough for a driver loaded and
 //! unloaded repeatedly to land on the same addresses, so the cycle
 //! allocates no new page tables and leak checks can compare frame counts.
@@ -9,11 +9,11 @@
 
 use super::{PAGE_SIZE, alloc_frames, phys_to_virt};
 use crate::arch;
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pt::{self, MapError, Prot, TableMem};
-use nk_mm::space::{self, Space};
+use nk_memory::pt::{self, MapError, Prot, TableMem};
+use nk_memory::space::{self, Space};
 
 #[cfg(feature = "selftest")]
 /// Frames this module holds as page tables.
@@ -125,7 +125,7 @@ pub(crate) unsafe fn free_reserved(va: u64, tag: u32) {
         entry
     };
     let Some((_, pages, _)) = found else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "MmFreeMappingAddress: {va:#x} (tag {tag:#x}) is not a reserved mapping address"
         ));
     };
@@ -265,7 +265,7 @@ pub(crate) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
 /// is a position in its allocation bitmap, which NK does not have.)
 pub(crate) fn check_held(va: u64, pages: usize) {
     if space::holder(&LIVE.lock(), va, pages).is_none() {
-        crate::ke::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
+        crate::kcore::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
     }
 }
 
@@ -300,7 +300,7 @@ pub(crate) unsafe fn free_va(va: u64, pages: usize) {
         }
     };
     let Some(whole) = outcome else {
-        crate::ke::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
+        crate::kcore::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
     };
     if whole {
         NEXT_VA.lock().give_back(va, pages);

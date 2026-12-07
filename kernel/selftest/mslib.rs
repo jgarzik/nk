@@ -8,7 +8,7 @@
 
 use super::resources;
 use crate::export;
-use crate::ldr::{self, TestImporter};
+use crate::loader::{self, TestImporter};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
@@ -24,14 +24,14 @@ fn library(file: &str) -> Result<(), &'static str> {
     let absent = export::absent_lookups();
     let importer = TestImporter::of(file)
         .map_err(|_| "the library did not load, or its DllInitialize failed")?;
-    if ldr::module_named(file).is_none() {
+    if loader::module_named(file).is_none() {
         return Err("the library is not among the loaded images");
     }
     if export::absent_lookups() != absent {
         return Err("the library asked by name for a routine NK does not export");
     }
     drop(importer);
-    if ldr::module_named(file).is_some() {
+    if loader::module_named(file).is_some() {
         return Err("the library stayed loaded: it has no DllUnload, or its DllUnload failed");
     }
     if resources() != before {
@@ -42,7 +42,7 @@ fn library(file: &str) -> Result<(), &'static str> {
 
 /// Report on the library in `file`, if it is among the boot files.
 fn report(r: &mut Report, name: &str, file: &str) {
-    if ldr::boot_file(file).is_none() {
+    if loader::boot_file(file).is_none() {
         r.skip(name, format_args!("module {file} not provided"));
     } else {
         r.check(name, || library(file));
@@ -75,7 +75,7 @@ fn kdcom_load() -> Result<(), &'static str> {
     let absent = export::absent_lookups();
     let _importer =
         TestImporter::of("kdcom.dll").map_err(|_| "kdcom.dll failed to load or bind imports")?;
-    if ldr::module_named("kdcom.dll").is_none() {
+    if loader::module_named("kdcom.dll").is_none() {
         return Err("kdcom.dll is not among the loaded modules");
     }
     if export::absent_lookups() != absent {
@@ -86,7 +86,7 @@ fn kdcom_load() -> Result<(), &'static str> {
 
 fn run_kdcom(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if ldr::boot_file("kdcom.dll").is_none() {
+    if loader::boot_file("kdcom.dll").is_none() {
         r.skip("ms.kdcom", format_args!("module kdcom.dll not provided"));
     } else {
         r.check("ms.kdcom", kdcom_load);

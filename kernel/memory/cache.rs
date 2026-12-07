@@ -23,10 +23,10 @@ use super::{PAGE_SIZE, map};
 use crate::arch;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use nk_ke::PeekPtr;
-use nk_mm::pt::{Arch, Prot};
-use nk_mm::pte::{self, Proto};
-use nk_mm::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
+use nk_kcore::PeekPtr;
+use nk_memory::pt::{Arch, Prot};
+use nk_memory::pte::{self, Proto};
+use nk_memory::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
 use nk_ntabi::status::*;
 
 /// A view's size.
@@ -153,7 +153,7 @@ pub(crate) fn map_cache_view(
 ) -> Result<(), NTSTATUS> {
     let va = slot.va as u64;
     if !is_cache_va(va) || va % VIEW_BYTES as u64 != 0 {
-        crate::kd::bugcheck(format_args!("mm: {va:#x} is no system-cache slot"));
+        crate::debug::bugcheck(format_args!("mm: {va:#x} is no system-cache slot"));
     }
     if offset % SUBSECTION_BYTES != 0 || size as usize > VIEW_BYTES || offset >= s.size() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -193,7 +193,7 @@ pub(crate) fn map_cache_view(
 fn map_entries(g: &mut Guard, ss: &Subsection, va: u64, pages: usize) {
     let ss_ptr = core::ptr::from_ref(ss).cast_mut();
     if !OWNER[slot_index(va)].replace_release(g, ss_ptr).is_null() || ss.view_va.read(g) != 0 {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "mm: a system-cache slot or subsection is mapped twice"
         ));
     }
@@ -206,7 +206,7 @@ fn map_entries(g: &mut Guard, ss: &Subsection, va: u64, pages: usize) {
             Ordering::AcqRel,
         ) != 0
         {
-            crate::kd::bugcheck(format_args!("mm: a system-cache slot held a mapping"));
+            crate::debug::bugcheck(format_args!("mm: a system-cache slot held a mapping"));
         }
     }
 }
@@ -226,13 +226,13 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
         // SAFETY: a mapped view keeps its subsection; null is a slot never
         // mapped, a caller's bug.
         let Some(ss_ref) = (unsafe { ss.as_ref() }) else {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "mm: unmapping system-cache slot {va:#x}, which maps nothing"
             ));
         };
         let ca = ss_ref.ca;
         if !core::ptr::eq(ca, s.ca().as_ptr()) {
-            crate::kd::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
+            crate::debug::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
         }
         // Detach `view_va` and transfer hardware dirty bits + pin every present
         // frame BEFORE dropping `pfn::lock()` for cross-CPU TLB shootdown:
@@ -251,7 +251,7 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
                     dirty += 1;
                 }
                 if let Err(err) = db.reference(frame) {
-                    crate::kd::bugcheck(format_args!(
+                    crate::debug::bugcheck(format_args!(
                         "mm: pinning cache frame {frame:#x} during unmap: {}",
                         err.0
                     ));
@@ -280,11 +280,11 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
                 .db
                 .unshare(frame, no_write, front_of_list);
             match unshared {
-                Ok(nk_mm::pfn::Unshared::Transition | nk_mm::pfn::Unshared::Listed(_)) => {
+                Ok(nk_memory::pfn::Unshared::Transition | nk_memory::pfn::Unshared::Listed(_)) => {
                     ss.protos[i].set(&mut g, Proto::Transition(frame).encode());
                 }
-                Ok(nk_mm::pfn::Unshared::StillMapped) => {}
-                Err(e) => crate::kd::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
+                Ok(nk_memory::pfn::Unshared::StillMapped) => {}
+                Err(e) => crate::debug::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
             }
             // Drop the Phase-1 shootdown pin, moving unmapped frames to their
             // standby/modified list once all references reach zero.
@@ -292,7 +292,7 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
                 .db
                 .dereference(frame, no_write, front_of_list)
             {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "mm: unpinning cache frame {frame:#x} after unmap: {}",
                     err.0
                 ));
@@ -338,7 +338,7 @@ pub(crate) fn make_resident(va: usize, len: usize, mode: Resident) -> Result<boo
 /// Resolve the page at `va` of a mapped view.
 fn resolve(va: u64, mode: Mode) -> Result<Got, NTSTATUS> {
     if !is_cache_va(va) {
-        crate::kd::bugcheck(format_args!("mm: {va:#x} is not in the system cache"));
+        crate::debug::bugcheck(format_args!("mm: {va:#x} is not in the system cache"));
     }
     let index = ((va - BASE) as usize % VIEW_BYTES) / PAGE_SIZE;
     let hold = {
@@ -346,11 +346,11 @@ fn resolve(va: u64, mode: Mode) -> Result<Got, NTSTATUS> {
         let ss = OWNER[slot_index(va)].get(&g);
         // SAFETY: `OWNER[slot]` is cleared under `pfn::lock()` before reaping.
         let Some(ss_ref) = (unsafe { ss.as_ref() }) else {
-            crate::kd::bugcheck(format_args!("mm: {va:#x} is in no mapped view"));
+            crate::debug::bugcheck(format_args!("mm: {va:#x} is in no mapped view"));
         };
         section::SubsectionHold::from_locked(ss_ref, &mut g)
     };
-    crate::ke::seh::drop_on_unwind(hold, |hold| {
+    crate::kcore::seh::drop_on_unwind(hold, |hold| {
         fault::resolve(hold, index, Some(entry(va)), mode)
     })
 }
@@ -397,7 +397,7 @@ pub(crate) fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
         }
         let frame = a.addr(e) / PAGE_SIZE as u64;
         if let Err(e) = pfn::frames(&mut g).db.reference(frame) {
-            crate::kd::bugcheck(format_args!("mm: locking a cache page: {}", e.0));
+            crate::debug::bugcheck(format_args!("mm: locking a cache page: {}", e.0));
         }
         let (ss, _) = owner(va);
         // SAFETY: a mapped view keeps its subsection and control area.
@@ -424,11 +424,11 @@ pub(crate) unsafe fn lock_if_prototype(frame: u64) {
             return;
         }
         let e = *db.get(frame);
-        if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
+        if !e.has(nk_memory::pfn::flag::PROTOTYPE) {
             return;
         }
         if let Err(err) = db.reference(frame) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "mm: locking a prototype section page: {}",
                 err.0
             ));
@@ -459,7 +459,7 @@ pub(crate) unsafe fn unlock_page(frame: u64) -> bool {
             return false;
         }
         let e = *db.get(frame);
-        if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
+        if !e.has(nk_memory::pfn::flag::PROTOTYPE) {
             return false;
         }
         e
@@ -473,7 +473,7 @@ pub(crate) unsafe fn unlock_page(frame: u64) -> bool {
     ca.locked_pages.update(&mut g, |n| n - 1);
     let no_write = ca.no_write(&g);
     if let Err(e) = pfn::frames(&mut g).db.dereference(frame, no_write, false) {
-        crate::kd::bugcheck(format_args!("mm: unlocking a cache page: {}", e.0));
+        crate::debug::bugcheck(format_args!("mm: unlocking a cache page: {}", e.0));
     }
     true
 }
@@ -666,7 +666,7 @@ pub(crate) extern "C" fn MmSetAddressRangeModified(
     if va_u64 >= user_limit || end > user_limit {
         return 0;
     }
-    crate::ps::process::with_active_address_space(|proc| {
+    crate::process::process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return 0;
         };
@@ -712,7 +712,7 @@ pub(crate) fn prefetch_for_cc(
         let index = (at / SUBSECTION_BYTES) as usize;
         let ss = section::SubsectionHold::acquire(s.ca(), index)?;
         let stop = end.min((index as u64 + 1) * SUBSECTION_BYTES);
-        let result = crate::ke::seh::drop_on_unwind(ss, |ss| {
+        let result = crate::kcore::seh::drop_on_unwind(ss, |ss| {
             let mut result = Ok(());
             while at < stop && result.is_ok() {
                 let page = ((at % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
@@ -768,7 +768,7 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
         }
         // SAFETY: `header.file` is a live `FILE_OBJECT` per caller contract.
         let file_ref = unsafe {
-            crate::ob::object::ObRef::<nk_ntabi::io::FILE_OBJECT>::new_typed(header.file)
+            crate::object::object::ObRef::<nk_ntabi::io::FILE_OBJECT>::new_typed(header.file)
         };
         if header.is_image != 0 {
             let Some(img) = section::clone_image_backing(&file_ref) else {

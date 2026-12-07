@@ -17,14 +17,14 @@ use super::pfn::{self, Guard, PfnLock};
 use super::pool::PoolBox;
 use super::section::{self, ControlArea, FlushHold, Sop, SubsectionHold};
 use crate::arch;
-use crate::ob::object::ObRef;
+use crate::object::object::ObRef;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
-use nk_ke::PeekPtr;
-use nk_mm::pfn::{Location, flag};
-use nk_mm::pt::Arch;
-use nk_mm::pte::{self, Proto};
-use nk_mm::section::{self as rule, SUBSECTION_PAGES};
+use nk_kcore::PeekPtr;
+use nk_memory::pfn::{Location, flag};
+use nk_memory::pt::Arch;
+use nk_memory::pte::{self, Proto};
+use nk_memory::section::{self as rule, SUBSECTION_PAGES};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -140,7 +140,10 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
                             db.mark_modified(frame);
                         }
                         if let Err(e) = db.unshare(frame, no_write, false) {
-                            crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
+                            crate::debug::bugcheck(format_args!(
+                                "mm: purging a mapped page: {}",
+                                e.0
+                            ));
                         }
                     }
                     frame
@@ -154,7 +157,7 @@ unsafe fn purge(g: &mut Guard, ca_ptr: *mut ControlArea, range: Option<(u64, u32
             ));
             let original = match pfn::frames(g).db.release(frame) {
                 Ok((_, original)) => original,
-                Err(e) => crate::kd::bugcheck(format_args!("mm: purging a page: {}", e.0)),
+                Err(e) => crate::debug::bugcheck(format_args!("mm: purging a page: {}", e.0)),
             };
             proto.set(g, original);
             pfn::give_back_released(g, frame);
@@ -221,7 +224,7 @@ pub(crate) fn flush_section(
             unsafe { self.thread.add(CACHE_MANAGER_ACTIVE).write(self.was) };
         }
     }
-    let thread = crate::ke::pcr::current_thread();
+    let thread = crate::kcore::pcr::current_thread();
     // SAFETY: the current thread's own ETHREAD byte.
     let was = unsafe { thread.add(CACHE_MANAGER_ACTIVE).replace(1) };
     let active = CacheActiveGuard { thread, was };
@@ -230,7 +233,7 @@ pub(crate) fn flush_section(
     // restores `CACHE_MANAGER_ACTIVE`. `WriteMdl` intentionally stays uncovered
     // across `flush_subsection` because an in-flight paging write IRP points to
     // its MDL and must not see a freed buffer if a driver raises mid-I/O.
-    crate::ke::seh::drop_on_unwind((ca_hold, active), |(ca_hold, _active)| {
+    crate::kcore::seh::drop_on_unwind((ca_hold, active), |(ca_hold, _active)| {
         let Some(file) = ca_hold.as_ref().file_ref() else {
             return;
         };
@@ -289,7 +292,7 @@ impl FlushWaiters {
             // read `next` before waking.
             unsafe {
                 let next = (*head).next;
-                crate::ke::wait::set_event_raw((*head).event, 0);
+                crate::kcore::wait::set_event_raw((*head).event, 0);
                 head = next;
             }
         }
@@ -322,54 +325,57 @@ fn flush_subsection(
         hold
     };
     let first_page = ss_hold.as_ref().first_page;
-    let ss_hold = crate::ke::seh::drop_on_unwind(core::cell::RefCell::new(Some(ss_hold)), |slot| {
-        let (mut j, mut alone_until) = (lo, lo);
-        while j < hi {
-            let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
-            let mut event = MaybeUninit::<KEVENT>::uninit();
-            let mut waiter = FlushWaiter {
-                next: core::ptr::null_mut(),
-                event: event.as_mut_ptr(),
-            };
-            let (start, view_va, frames_buf, nframes) = {
-                let borrow = slot.borrow();
-                let ss_hold = borrow.as_ref().expect("SubsectionHold held");
-                match gather(ss_hold, j, hi, most, &mut event, &mut waiter) {
-                    Gathered::Run {
-                        start,
-                        view_va,
-                        frames,
-                        len,
-                    } => (start, view_va, frames, len),
-                    Gathered::Busy(at) => {
-                        drop(borrow);
-                        // Another write of the page is in flight: wait until it
-                        // clears `WRITE_IN_PROGRESS` and signals `event`.
-                        // SAFETY: `gather` initialised `event` and linked `waiter`
-                        // under the PFN lock before releasing it.
-                        unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
-                        j = at;
-                        continue;
+    let ss_hold =
+        crate::kcore::seh::drop_on_unwind(core::cell::RefCell::new(Some(ss_hold)), |slot| {
+            let (mut j, mut alone_until) = (lo, lo);
+            while j < hi {
+                let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
+                let mut event = MaybeUninit::<KEVENT>::uninit();
+                let mut waiter = FlushWaiter {
+                    next: core::ptr::null_mut(),
+                    event: event.as_mut_ptr(),
+                };
+                let (start, view_va, frames_buf, nframes) = {
+                    let borrow = slot.borrow();
+                    let ss_hold = borrow.as_ref().expect("SubsectionHold held");
+                    match gather(ss_hold, j, hi, most, &mut event, &mut waiter) {
+                        Gathered::Run {
+                            start,
+                            view_va,
+                            frames,
+                            len,
+                        } => (start, view_va, frames, len),
+                        Gathered::Busy(at) => {
+                            drop(borrow);
+                            // Another write of the page is in flight: wait until it
+                            // clears `WRITE_IN_PROGRESS` and signals `event`.
+                            // SAFETY: `gather` initialised `event` and linked `waiter`
+                            // under the PFN lock before releasing it.
+                            unsafe {
+                                crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None)
+                            };
+                            j = at;
+                            continue;
+                        }
+                        Gathered::Clean => break,
                     }
-                    Gathered::Clean => break,
+                };
+                let frames = &frames_buf[..nframes];
+                let status = write(ca, file, first_page, view_va, start, frames, mdl);
+                let bytes = (frames.len() * PAGE_SIZE) as u64;
+                if !nt_error(status) {
+                    result.Information += bytes as usize;
+                } else if frames.len() > 1 && rule::is_retry_status(status, bytes) {
+                    alone_until = start + frames.len();
+                    j = start;
+                    continue;
+                } else if !nt_error(result.Status) {
+                    result.Status = status;
                 }
-            };
-            let frames = &frames_buf[..nframes];
-            let status = write(ca, file, first_page, view_va, start, frames, mdl);
-            let bytes = (frames.len() * PAGE_SIZE) as u64;
-            if !nt_error(status) {
-                result.Information += bytes as usize;
-            } else if frames.len() > 1 && rule::is_retry_status(status, bytes) {
-                alone_until = start + frames.len();
-                j = start;
-                continue;
-            } else if !nt_error(result.Status) {
-                result.Status = status;
+                j = start + frames.len();
             }
-            j = start + frames.len();
-        }
-        slot.borrow_mut().take().expect("SubsectionHold held")
-    });
+            slot.borrow_mut().take().expect("SubsectionHold held")
+        });
     let mut g = pfn::lock();
     ss_hold.release_locked(&mut g);
 }
@@ -441,9 +447,9 @@ fn gather(
                     // SAFETY: `event` and `waiter` live on the caller's stack
                     // until signalled after `WRITE_IN_PROGRESS` clears.
                     unsafe {
-                        crate::ke::wait::init_event_raw(
+                        crate::kcore::wait::init_event_raw(
                             event.as_mut_ptr(),
-                            crate::ke::EventKind::Notification,
+                            crate::kcore::EventKind::Notification,
                             false,
                         );
                     }
@@ -455,7 +461,7 @@ fn gather(
             (Some(frame), Some(e)) if e.has(flag::MODIFIED) && !e.has(flag::READ_IN_PROGRESS) => {
                 let db = &mut pfn::frames(&mut g).db;
                 if let Err(e) = db.begin_write(frame, true) {
-                    crate::kd::bugcheck(format_args!("mm: flushing a page: {}", e.0));
+                    crate::debug::bugcheck(format_args!("mm: flushing a page: {}", e.0));
                 }
                 if nframes == 0 {
                     start = j;
@@ -508,9 +514,9 @@ fn write(
     // SAFETY: the flush's own `PagingMdl` describes frames pinned by `begin_write`;
     // the event and status block live on this stack until the event is signalled.
     let status = unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         let sent = crate::io::paging::synchronous_page_write(
@@ -522,7 +528,7 @@ fn write(
             0,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         iosb.Status
     };
@@ -534,7 +540,7 @@ fn write(
             let db = &mut pfn::frames(&mut g).db;
             db.finish_write(frame, nt_error(status));
             if let Err(e) = db.dereference(frame, no_write, false) {
-                crate::kd::bugcheck(format_args!("mm: a flush write finished: {}", e.0));
+                crate::debug::bugcheck(format_args!("mm: a flush write finished: {}", e.0));
             }
         }
         take_flush_waiters(&mut g)

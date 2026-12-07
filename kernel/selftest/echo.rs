@@ -6,7 +6,7 @@
 #![deny(unsafe_code)]
 
 use crate::io::{file, service};
-use crate::ldr;
+use crate::loader;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
@@ -106,7 +106,7 @@ fn io() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return;
     }

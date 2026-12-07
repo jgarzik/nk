@@ -14,10 +14,10 @@ use super::{
     STATE, alpc_err, current_ids, lookup_delivered_connect_port, port_max_message_total,
     record_delivered_sender, ref_port, remove_delivered_sender, reserve_port_handle,
 };
-use crate::mm::view;
-use crate::ob::handle;
-use crate::ob::object::ObRef;
-use crate::svc::capture::{
+use crate::memory::view;
+use crate::object::handle;
+use crate::object::object::ObRef;
+use crate::syscall::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
@@ -96,8 +96,8 @@ fn connect_port_inner(
         && pv.ViewSize > 0
     {
         let sec_ref = handle::lookup::<
-            crate::mm::section::Section,
-            crate::mm::section::SectionMapReadWrite,
+            crate::memory::section::Section,
+            crate::memory::section::SectionMapReadWrite,
         >(pv.SectionHandle, rq)?
         .into_inner();
         let sec_offset = u64::from(pv.SectionOffset);

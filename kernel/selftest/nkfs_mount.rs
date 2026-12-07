@@ -19,9 +19,9 @@
 use super::except;
 use crate::io::file::{self, OpenRequest};
 use crate::io::{device, fs, irp};
-use crate::ke::{self, expand};
-use crate::mm::pool;
-use crate::ob::object;
+use crate::kcore::{self, expand};
+use crate::memory::pool;
+use crate::object::object;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -288,7 +288,7 @@ fn driver(dispatch: DRIVER_DISPATCH) -> Option<*mut DRIVER_OBJECT> {
         (*driver).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*driver).DriverExtension = driver.add(1).cast();
         (*driver).MajorFunction =
-            [crate::ke::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
+            [crate::kcore::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     Some(driver)
 }
@@ -410,7 +410,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         "a stream file object's handle did not send its cleanup at once, or sent a close",
     );
     let segment = CREATE_STACK.load(Ordering::Acquire);
-    let own = ke::thread::current_stacks().next().map_or(0, |s| s.base);
+    let own = kcore::thread::current_stacks().next().map_or(0, |s| s.base);
     check(
         r,
         "io.mount.expanded",
@@ -524,7 +524,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
             // SAFETY: `disk` is live until this thread exits.
             let _ = unsafe { fs::mount_volume(disk, false) };
             RACE_MOUNTS.fetch_add(1, Ordering::Relaxed);
-            ke::thread::yield_now();
+            kcore::thread::yield_now();
         }
     }
 
@@ -541,17 +541,17 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
     RACE_MOUNTS.store(0, Ordering::Relaxed);
     RACE_ASKED.store(0, Ordering::Relaxed);
 
-    let before = ke::thread::count();
-    let worker = ke::thread::create_referenced(
+    let before = kcore::thread::count();
+    let worker = kcore::thread::create_referenced(
         mounter,
         disk.addr(),
-        ke::thread::NORMAL_PRIORITY,
-        ke::thread::ANYWHERE,
+        kcore::thread::NORMAL_PRIORITY,
+        kcore::thread::ANYWHERE,
     )?;
     // Ensure the mounter is running before starting the unregister loop so
     // it contends concurrently even under heavy SMP soak load.
     while RACE_MOUNTS.load(Ordering::Acquire) == 0 {
-        ke::thread::yield_now();
+        kcore::thread::yield_now();
     }
 
     let mut failed = None;
@@ -578,7 +578,7 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
             (*cdo).DeviceExtension.cast::<u64>().write(RACE_MAGIC);
             fs::IoRegisterFileSystem(cdo);
         }
-        ke::thread::yield_now();
+        kcore::thread::yield_now();
         // SAFETY: registered above, deleted once unregistered.
         unsafe {
             fs::IoUnregisterFileSystem(cdo);
@@ -589,12 +589,12 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
     RACE_STOP.store(true, Ordering::Release);
     // SAFETY: referenced thread object.
     unsafe {
-        ke::wait::wait(Some(worker.cast()), None);
+        kcore::wait::wait(Some(worker.cast()), None);
         object::dereference(worker.cast());
         device::IoDeleteDevice(disk);
         pool::free(race_driver.cast()).ok();
     }
-    ke::thread::settle(before);
+    kcore::thread::settle(before);
 
     if let Some(why) = failed {
         return Err(why);

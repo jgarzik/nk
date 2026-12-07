@@ -1,7 +1,7 @@
 //! What a machine that never hibernates and has nothing to shut down
 //! in order answers.
 
-use crate::ke::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck::KeBugCheckEx;
 use core::ffi::c_void;
 
 /// `INTERNAL_POWER_ERROR`.
@@ -26,11 +26,11 @@ pub(crate) extern "C" fn PoSetHiberRange(
     _length: usize,
     _tag: u32,
 ) {
-    if crate::kd::stopping() {
+    if crate::debug::stopping() {
         return;
     }
     if !memory_map.is_null() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "PoSetHiberRange: called with a memory map ({memory_map:p}); NK has no hibernation \
              for one to belong to"
         ));
@@ -77,7 +77,7 @@ pub(crate) unsafe extern "C" fn PoDisableSleepStates(
     if handle_out.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let block = crate::mm::pool::alloc_zeroed(24, TAG_PO_SLEEP);
+    let block = crate::memory::pool::alloc_zeroed(24, TAG_PO_SLEEP);
     if block.is_null() {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -94,7 +94,7 @@ pub(crate) unsafe extern "C" fn PoDisableSleepStates(
 pub(crate) unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(handle.cast()) }.ok();
+        unsafe { crate::memory::pool::free(handle.cast()) }.ok();
     }
 }
 
@@ -139,15 +139,19 @@ pub(crate) unsafe extern "C" fn PoRequestShutdownEvent(
     event: *mut *mut c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if !event.is_null() {
-        let Some(body) = crate::ob::object::create(
-            &crate::ob::object::EVENT_TYPE,
+        let Some(body) = crate::object::object::create(
+            &crate::object::object::EVENT_TYPE,
             size_of::<nk_ntabi::ke::KEVENT>(),
         ) else {
             return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
         };
         // SAFETY: freshly created `KEVENT` body initialized before publication.
         unsafe {
-            crate::ke::wait::init_event_raw(body.cast(), crate::ke::EventKind::Notification, false);
+            crate::kcore::wait::init_event_raw(
+                body.cast(),
+                crate::kcore::EventKind::Notification,
+                false,
+            );
         }
         // SAFETY: `event` is a non-null caller-supplied writable output pointer.
         unsafe { event.write_unaligned(body.cast()) };
@@ -185,7 +189,7 @@ pub(crate) unsafe extern "C" fn PoCreatePowerRequest(
     if power_request.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let raw = crate::mm::pool::alloc_zeroed(size_of::<PowerRequestObj>(), TAG_PO_REQ);
+    let raw = crate::memory::pool::alloc_zeroed(size_of::<PowerRequestObj>(), TAG_PO_REQ);
     if raw.is_null() {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -247,7 +251,7 @@ pub(crate) unsafe extern "C" fn PoClearPowerRequest(
 pub(crate) unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
     if !power_request.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(power_request.cast()) }.ok();
+        unsafe { crate::memory::pool::free(power_request.cast()) }.ok();
     }
 }
 

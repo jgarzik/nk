@@ -4,9 +4,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::rundown;
-use crate::ke::seh::{self, Guard};
-use crate::ke::spinlock::{Rank, SpinLock};
+use crate::executive::rundown;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::spinlock::{Rank, SpinLock};
 use alloc::sync::Arc;
 use core::ffi::c_void;
 use nk_ntabi::ex::EX_RUNDOWN_REF;
@@ -119,7 +119,7 @@ static TABLES: SpinLock<NotifyTables> = SpinLock::new(
 /// `MmVerifyCallbackFunctionCheckFlags`: whether `routine` is code of a
 /// loaded image, and, for an `Ex` registration, one linked with `/INTEGRITYCHECK`.
 fn verify(routine: usize, flags: u32) -> bool {
-    crate::ldr::with_module_view(routine as u64, |_module, image| {
+    crate::loader::with_module_view(routine as u64, |_module, image| {
         if flags & EX == 0 {
             return true;
         }

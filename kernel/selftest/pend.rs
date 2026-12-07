@@ -7,12 +7,12 @@
 //! I/O manager's side. Conformance drivers built with the WDK cover the
 //! same ground from the outside once they are listed.
 
-use crate::ex::work;
+use crate::executive::work;
 use crate::io::file::{self, IoResult, OpenRequest};
 use crate::io::{device, irp};
-use crate::ke::{dpc, thread, time, timer, wait};
-use crate::mm::pool;
-use crate::ob;
+use crate::kcore::{dpc, thread, time, timer, wait};
+use crate::memory::pool;
+use crate::object;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::fmt::Display;
@@ -202,7 +202,7 @@ unsafe extern "C" fn control(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
         } else if how == code(BY_WORKER) {
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
             (&raw mut (*WORK.ptr()).WorkerRoutine)
-                .write(crate::ke::seh::DriverFn::some(work_routine));
+                .write(crate::kcore::seh::DriverFn::some(work_routine));
             work::ExQueueWorkItem(WORK.ptr(), 1);
         } else if how != code(HOLD) {
             HELD.store(core::ptr::null_mut(), Ordering::Release);
@@ -233,16 +233,16 @@ fn with_driver(test: impl FnOnce(u64) -> Result<u32, &'static str>) -> Result<u3
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up; static storage for the driver's DPC and timer.
     let result = unsafe {
-        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+        (*driver).MajorFunction = [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
             IRP_MJ_MAXIMUM_FUNCTION + 1];
         (*driver).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-            crate::ke::seh::DriverFn::some(create_close);
+            crate::kcore::seh::DriverFn::some(create_close);
         (*driver).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-            crate::ke::seh::DriverFn::some(create_close);
+            crate::kcore::seh::DriverFn::some(create_close);
         (*driver).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-            crate::ke::seh::DriverFn::some(create_close);
+            crate::kcore::seh::DriverFn::some(create_close);
         (*driver).MajorFunction[usize::from(IRP_MJ_DEVICE_CONTROL)] =
-            crate::ke::seh::DriverFn::some(control);
+            crate::kcore::seh::DriverFn::some(control);
         dpc::KeInitializeDpc(DPC.ptr(), Some(dpc_routine), core::ptr::null_mut());
         timer::KeInitializeTimer(TIMER.ptr());
         if device::IoCreateDevice(
@@ -430,7 +430,7 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 &raw mut (*ctx).iosb,
                 file::Buffer::NONE,
                 file::Buffer::NONE,
-                &crate::svc::capture::Requestor::kernel(),
+                &crate::syscall::capture::Requestor::kernel(),
             ) {
                 Ok(s) => s.as_raw(),
                 Err(e) => e.as_raw(),
@@ -458,7 +458,13 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
         worker_exiting: AtomicBool::new(false),
     };
     // SAFETY: local KEVENT.
-    unsafe { wait::init_event_raw(&raw mut ctx.done, crate::ke::EventKind::Notification, false) };
+    unsafe {
+        wait::init_event_raw(
+            &raw mut ctx.done,
+            crate::kcore::EventKind::Notification,
+            false,
+        )
+    };
     let before_threads = thread::count();
     let cancelled_before = CANCELLED.load(Ordering::Acquire);
     let spawn = thread::create(
@@ -509,7 +515,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
             (*ctx)
                 .thread_ptr
                 .store(thread::current().addr(), Ordering::Release);
-            let st = crate::svc::nt::NtDeviceIoControlFile(
+            let st = crate::syscall::nt::NtDeviceIoControlFile(
                 nk_ntabi::ob::Handle::from_u64((*ctx).handle),
                 nk_ntabi::ob::Handle::NULL,
                 core::ptr::null_mut(),
@@ -559,7 +565,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     }
     // Open a kernel handle to the worker thread and invoke NtCancelSynchronousIoFile.
     // SAFETY: `worker_t` is a live thread object kept alive until `NtCancelSynchronousIoFile` wakes it.
-    let th_handle = unsafe { ob::handle::open(worker_t as *mut u8, 0x001F_FFFF) }
+    let th_handle = unsafe { object::handle::open(worker_t as *mut u8, 0x001F_FFFF) }
         .map_err(|_| "could not open handle to sync-cancel worker thread")?;
     let mut cancel_iosb = IO_STATUS_BLOCK {
         Status: STATUS_UNSUCCESSFUL,
@@ -567,13 +573,13 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     };
     // SAFETY: kernel-mode call with valid thread handle and local IOSBs.
     let cancel_st = unsafe {
-        crate::svc::nt::NtCancelSynchronousIoFile(
+        crate::syscall::nt::NtCancelSynchronousIoFile(
             nk_ntabi::ob::Handle::from_raw(th_handle as *mut c_void),
             (&raw mut ctx.iosb).cast(),
             &raw mut cancel_iosb,
         )
     };
-    let _ = ob::handle::close(th_handle);
+    let _ = object::handle::close(th_handle);
     thread::settle(before_threads);
     if cancel_st != STATUS_SUCCESS || cancel_iosb.Status != STATUS_SUCCESS {
         return Err("NtCancelSynchronousIoFile did not cancel the synchronous IRP");
@@ -604,7 +610,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
             for _ in 0..(*ctx).rounds {
                 if let Ok(_lock) = file::FileObjectLock::acquire(
                     (*ctx).file,
-                    crate::svc::capture::PreviousMode::Kernel,
+                    crate::syscall::capture::PreviousMode::Kernel,
                 ) {
                     time::stall(20);
                     drop(_lock);
@@ -622,7 +628,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
                 .store(thread::current().addr(), Ordering::Release);
             let st = match file::FileObjectLock::acquire(
                 (*ctx).file,
-                crate::svc::capture::PreviousMode::Kernel,
+                crate::syscall::capture::PreviousMode::Kernel,
             ) {
                 Ok(_lock) => STATUS_SUCCESS,
                 Err(st) => st,
@@ -639,7 +645,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
     // SAFETY: kernel-mode selftest inspecting the file object created above.
     let (fo_ref, _) = file::reference_file_for_io(
         h,
-        &unsafe { crate::svc::capture::Requestor::kernel() },
+        &unsafe { crate::syscall::capture::Requestor::kernel() },
         file::Needs::All(0),
     )
     .map_err(|_| "file ref")?;
@@ -655,9 +661,9 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
 
     // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
     // SAFETY: `fo_ref` keeps `fo` live.
-    let Ok(parent_lock) =
-        (unsafe { file::FileObjectLock::acquire(fo, crate::svc::capture::PreviousMode::Kernel) })
-    else {
+    let Ok(parent_lock) = (unsafe {
+        file::FileObjectLock::acquire(fo, crate::syscall::capture::PreviousMode::Kernel)
+    }) else {
         let _ = file::close(h);
         return Err("initial FileObjectLock::acquire failed");
     };
@@ -677,7 +683,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
             unsafe {
                 wait::alert(
                     t as *mut thread::Thread,
-                    crate::svc::capture::PreviousMode::Kernel,
+                    crate::syscall::capture::PreviousMode::Kernel,
                 )
             };
             break;

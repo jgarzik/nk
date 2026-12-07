@@ -122,14 +122,14 @@ static SYSTEM: Registry = Registry::new();
 pub(crate) struct Timing {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU tri-state entropy DPC gate callable at any IRQL
     gate: AtomicU8,
-    state: crate::ob::object::Opaque<KENTROPY_TIMING_STATE>,
+    state: crate::object::object::Opaque<KENTROPY_TIMING_STATE>,
 }
 
 impl Timing {
     pub(crate) const fn new() -> Self {
         Self {
             gate: AtomicU8::new(GATE_IDLE),
-            state: crate::ob::object::Opaque::zeroed(),
+            state: crate::object::object::Opaque::zeroed(),
         }
     }
 
@@ -380,14 +380,14 @@ mod embedded_tests {
             // SAFETY: referenced thread object.
             unsafe {
                 super::super::wait::wait(Some(t.cast()), None);
-                crate::ob::object::dereference(t.cast());
+                crate::object::object::dereference(t.cast());
             }
         }
         fx.stop_recording.store(true, Ordering::Release);
         // SAFETY: referenced thread object.
         unsafe {
             super::super::wait::wait(Some(t_rec.cast()), None);
-            crate::ob::object::dereference(t_rec.cast());
+            crate::object::object::dereference(t_rec.cast());
         }
         thread::settle(before);
 

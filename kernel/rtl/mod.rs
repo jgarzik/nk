@@ -64,7 +64,7 @@ pub(crate) unsafe extern "system" fn RtlCheckPortableOperatingSystem(
     portable: *mut u8,
 ) -> NTSTATUS {
     let set = matches!(
-        crate::cm::read(
+        crate::registry::read(
             "Machine\\System\\CurrentControlSet\\Control",
             "PortableOperatingSystem"
         ),
@@ -162,19 +162,19 @@ pub(crate) extern "C" fn RtlIsStateSeparationEnabled() -> u8 {
 /// [`RtlGetActiveConsoleId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetactiveconsoleid):
 /// session id of the active local console session.
 pub(crate) extern "C" fn RtlGetActiveConsoleId() -> u32 {
-    crate::ps::session::active_console_id()
+    crate::process::session::active_console_id()
 }
 
 /// `RtlSetActiveConsoleId`: set the active local console session ID and mirror
 /// it to `KUSER_SHARED_DATA.ActiveConsoleId`.
 pub(crate) extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
-    crate::ps::session::set_active_console_id(session_id);
+    crate::process::session::set_active_console_id(session_id);
 }
 
 /// `RtlSetConsoleSessionForegroundProcessId`: update the foreground process ID
 /// of the active console session in `KUSER_SHARED_DATA`.
 pub(crate) extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
-    crate::ps::session::set_console_foreground_pid(pid as u64);
+    crate::process::session::set_console_foreground_pid(pid as u64);
 }
 
 /// `RtlGetCurrentServiceSessionId`: session ID of the services session (0 in
@@ -330,7 +330,7 @@ const CAPABILITY_SID_ROOM: usize = 0x30;
 
 /// `RtlDeriveCapabilitySidsFromName` (exported, not documented): the
 /// group SID and the capability SID of the capability named `name`
-/// (`nk_se::capability`), written into the caller's buffers. A missing
+/// (`nk_security::capability`), written into the caller's buffers. A missing
 /// argument is a fast fail, as on Windows.
 ///
 /// # Safety
@@ -342,7 +342,7 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
     capability_sid: *mut u8,
 ) -> NTSTATUS {
     if name.is_null() || group_sid.is_null() || capability_sid.is_null() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: RtlDeriveCapabilitySidsFromName was given no buffer (parameter 1 0x0000000000000005)"
         ));
     }
@@ -351,7 +351,7 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
         .into_iter()
         .map(nk_rtl::upcase::upcase_char)
         .collect();
-    let (group, capability) = nk_se::capability::derive(&upper);
+    let (group, capability) = nk_security::capability::derive(&upper);
     // SAFETY: per the contract; each SID fits the room it is given.
     unsafe {
         group_sid.write_bytes(0, GROUP_SID_ROOM);
@@ -510,7 +510,7 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     let units: alloc::vec::Vec<u16> = PATH.encode_utf16().collect();
     let byte_len = units.len() * 2;
     let alloc_len = byte_len + 2;
-    let buf = crate::mm::pool::alloc(alloc_len, u32::from_le_bytes(*b"RtlU")).cast::<u16>();
+    let buf = crate::memory::pool::alloc(alloc_len, u32::from_le_bytes(*b"RtlU")).cast::<u16>();
     if buf.is_null() {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1276,26 +1276,26 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     let mut dacl = [0u8; 64];
     // SAFETY: local buffers and immutable `SeExports` SYSTEM SID.
     let sd_status = unsafe {
-        let mut st = crate::se::RtlCreateSecurityDescriptor(&raw mut sd, 1);
+        let mut st = crate::security::RtlCreateSecurityDescriptor(&raw mut sd, 1);
         if st == STATUS_SUCCESS {
-            st = crate::se::sid::RtlCreateAcl(
+            st = crate::security::sid::RtlCreateAcl(
                 dacl.as_mut_ptr().cast(),
                 dacl.len() as u32,
-                u32::from(nk_se::ACL_REVISION),
+                u32::from(nk_security::ACL_REVISION),
             );
         }
         if st == STATUS_SUCCESS {
-            let sys_sid = (*crate::se::SeExports.0.table()).SeLocalSystemSid;
-            st = crate::se::RtlAddAccessAllowedAceEx(
+            let sys_sid = (*crate::security::SeExports.0.table()).SeLocalSystemSid;
+            st = crate::security::RtlAddAccessAllowedAceEx(
                 dacl.as_mut_ptr(),
-                u32::from(nk_se::ACL_REVISION),
+                u32::from(nk_security::ACL_REVISION),
                 0x03,
                 0x001F_01FF,
                 sys_sid,
             );
         }
         if st == STATUS_SUCCESS {
-            st = crate::se::RtlSetDaclSecurityDescriptor(
+            st = crate::security::RtlSetDaclSecurityDescriptor(
                 &raw mut sd,
                 1,
                 dacl.as_mut_ptr().cast(),
@@ -1322,7 +1322,7 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     };
     let mut handle = nk_ntabi::ob::Handle::NULL;
     fn create_svi_inner(
-        rq: &crate::svc::capture::Requestor<'_>,
+        rq: &crate::syscall::capture::Requestor<'_>,
         handle_ptr: &mut nk_ntabi::ob::Handle,
         oa_ref: &OBJECT_ATTRIBUTES,
         iosb_ref: &mut IO_STATUS_BLOCK,
@@ -1330,9 +1330,9 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         // SAFETY: local stack structures valid for the duration of `create_file`.
         let (h_out, oa_in, iosb_out) = unsafe {
             (
-                crate::svc::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq),
-                crate::svc::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq),
-                crate::svc::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq),
+                crate::syscall::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq),
+                crate::syscall::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq),
+                crate::syscall::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq),
             )
         };
         let status = match crate::io::zwfile::create_file(
@@ -1341,19 +1341,19 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
             0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
             oa_in,
             iosb_out,
-            crate::svc::capture::UserIn::null(rq),
+            crate::syscall::capture::UserIn::null(rq),
             FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
             0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
             FILE_OPEN_IF,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            crate::svc::capture::UserInBuf::null(rq),
+            crate::syscall::capture::UserInBuf::null(rq),
             0,
         ) {
             Ok(s) => s.as_raw(),
             Err(e) => e.as_raw(),
         };
         if status == STATUS_SUCCESS && !handle_ptr.is_null() {
-            crate::ob::handle::close_for(handle_ptr.as_u64(), rq);
+            crate::object::handle::close_for(handle_ptr.as_u64(), rq);
         }
         status
     }
@@ -1362,9 +1362,9 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     // filesystem/filter drivers calling `ExGetPreviousMode()` or
     // `SeAssignSecurity` observe `KernelMode`.
     unsafe {
-        crate::ke::thread::with_kernel_previous_mode(|| {
+        crate::kcore::thread::with_kernel_previous_mode(|| {
             create_svi_inner(
-                &crate::svc::capture::Requestor::kernel(),
+                &crate::syscall::capture::Requestor::kernel(),
                 &mut handle,
                 &oa,
                 &mut iosb,

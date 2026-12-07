@@ -10,8 +10,8 @@
 //! judge accepts a bugcheck only after that line, so a crash on the way
 //! to the test is not mistaken for the one the test meant to cause.
 
-use crate::ke::{Rank, SpinLock, dpc, irql};
-use crate::mm;
+use crate::kcore::{Rank, SpinLock, dpc, irql};
+use crate::memory;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
@@ -38,7 +38,7 @@ pub(super) static FAULT: Group = Group {
 
 fn fault(r: &mut Report, _: &BootInfo) {
     // Address space that is reserved but has nothing mapped in it.
-    let Some(va) = mm::map::alloc_va(1) else {
+    let Some(va) = memory::map::alloc_va(1) else {
         return r.fail("neg.fault", format_args!("no kernel address space"));
     };
     kprintln!("NK-NEG-ARMED neg.fault");
@@ -80,14 +80,14 @@ pub(super) static LOW_MEMORY: Group = Group {
 };
 
 fn low_memory(r: &mut Report, _: &BootInfo) {
-    let Some(frame) = mm::alloc_frames(1) else {
+    let Some(frame) = memory::alloc_frames(1) else {
         return r.fail("neg.low-memory", format_args!("no frames"));
     };
     kprintln!("NK-NEG-ARMED neg.low-memory");
     // SAFETY: not safe, by design: the read must fault.
     let byte = unsafe { (frame as *const u8).read_volatile() };
     // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(frame, 1) };
+    unsafe { memory::free_frames(frame, 1) };
     r.fail(
         "neg.low-memory",
         format_args!("read of memory at its physical address {frame:#x} returned {byte:#x}"),
@@ -276,7 +276,7 @@ pub(super) static PROTECTED_CLOSE: Group = Group {
 };
 
 fn protected_close(r: &mut Report, _: &BootInfo) {
-    let why = crate::ob::handle::protected_close_test(|| {
+    let why = crate::object::handle::protected_close_test(|| {
         kprintln!("NK-NEG-ARMED neg.protected-close");
     });
     r.fail("neg.protected-close", format_args!("{why}"));
@@ -356,7 +356,7 @@ pub(super) static UNMAP_IO_SPACE: Group = Group {
 fn unmap_io_space(r: &mut Report, _: &BootInfo) {
     // A page of RAM, mapped for one page and unmapped for two: the
     // second page was never the mapping's.
-    let va = crate::mm::io::MmMapIoSpaceEx(0x10_0000, 4096, 0x04);
+    let va = crate::memory::io::MmMapIoSpaceEx(0x10_0000, 4096, 0x04);
     if va.is_null() {
         return r.fail(
             "neg.unmap-io-space",
@@ -365,7 +365,7 @@ fn unmap_io_space(r: &mut Report, _: &BootInfo) {
     }
     kprintln!("NK-NEG-ARMED neg.unmap-io-space");
     // SAFETY: negative test intentionally exercising bugcheck on oversized unmap.
-    unsafe { crate::mm::io::MmUnmapIoSpace(va, 2 * 4096) };
+    unsafe { crate::memory::io::MmUnmapIoSpace(va, 2 * 4096) };
     r.fail(
         "neg.unmap-io-space",
         format_args!("an unmapping of pages never mapped returned"),
@@ -382,13 +382,13 @@ pub(super) static SMAP_VIOLATION: Group = Group {
 };
 
 fn smap_violation(r: &mut Report, _: &BootInfo) {
-    const VA: u64 = crate::mm::user::USER_PROBE_ADDRESS - 4 * crate::mm::PAGE_SIZE as u64;
-    let Some(frame) = crate::mm::alloc_frames(1) else {
+    const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 4 * crate::memory::PAGE_SIZE as u64;
+    let Some(frame) = crate::memory::alloc_frames(1) else {
         return r.fail("neg.smap-violation", format_args!("cannot allocate frame"));
     };
-    if crate::mm::map::map(VA, frame, 1, nk_mm::pt::Prot::USER_RW).is_err() {
+    if crate::memory::map::map(VA, frame, 1, nk_memory::pt::Prot::USER_RW).is_err() {
         // SAFETY: unmapped frame.
-        unsafe { crate::mm::free_frames(frame, 1) };
+        unsafe { crate::memory::free_frames(frame, 1) };
         return r.fail(
             "neg.smap-violation",
             format_args!("cannot map Prot::USER_RW page"),
@@ -400,8 +400,8 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
     let val = unsafe { core::ptr::with_exposed_provenance::<u64>(VA as usize).read_volatile() };
     // SAFETY: unmap and free if SMAP/PAN failed to trap.
     unsafe {
-        crate::mm::map::unmap(VA, 1);
-        crate::mm::free_frames(frame, 1);
+        crate::memory::map::unmap(VA, 1);
+        crate::memory::free_frames(frame, 1);
     }
     r.fail(
         "neg.smap-violation",
@@ -421,7 +421,7 @@ pub(super) static SEH_UNDO_BLESSING: Group = Group {
 fn seh_undo_blessing(r: &mut Report, _: &BootInfo) {
     let _raised = irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
     kprintln!("NK-NEG-ARMED neg.seh-undo-blessing");
-    crate::ke::seh::drop_on_unwind((), |()| {
+    crate::kcore::seh::drop_on_unwind((), |()| {
         super::except::call_noop_nothing();
     });
     r.fail(

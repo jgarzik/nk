@@ -10,8 +10,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::mm::pool;
+use crate::kcore::seh::{self, Guard};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nk_ntabi::ke::LIST_ENTRY;
@@ -37,7 +37,7 @@ const TAG: u32 = u32::from_le_bytes(*b"RRle");
 
 mod adapter {
     use super::{Entry, TAG};
-    use crate::mm::pool;
+    use crate::memory::pool;
     use core::mem::{offset_of, size_of};
     use nk_ntabi::ke::LIST_ENTRY;
     use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST};

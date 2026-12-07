@@ -6,11 +6,11 @@ use super::{
     IoError, IoResult, NK_FILE_EXT_MAGIC, NkFileExt, alloc_file_object, clear_file_flags,
     related_device, request, set_file_flags, start, submit,
 };
-use crate::mm::pool;
-use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
-use crate::svc::capture::{PreviousMode, Requestor};
-use crate::{ke, ob, se};
+use crate::memory::pool;
+use crate::object::object::ObRef;
+use crate::object::{handle, object};
+use crate::syscall::capture::{PreviousMode, Requestor};
+use crate::{kcore, security};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -71,27 +71,27 @@ impl<'a> OpenRequest<'a> {
 /// RAII registration of an in-flight stack [`OpenPacket`] on the current
 /// thread's intrusive LIFO stack (zero lock, zero heap allocation).
 struct OpenPacketGuard {
-    prev: ke::thread::OpenPacketHead,
-    pkt: ke::thread::OpenPacketHead,
+    prev: kcore::thread::OpenPacketHead,
+    pkt: kcore::thread::OpenPacketHead,
 }
 
 impl OpenPacketGuard {
-    fn enter(pkt: ke::thread::OpenPacketHead) -> Self {
-        ke::thread::guard_enter();
-        let prev = ke::thread::swap_open_packet_head(pkt);
+    fn enter(pkt: kcore::thread::OpenPacketHead) -> Self {
+        kcore::thread::guard_enter();
+        let prev = kcore::thread::swap_open_packet_head(pkt);
         Self { prev, pkt }
     }
 }
 
 impl Drop for OpenPacketGuard {
     fn drop(&mut self) {
-        let popped = ke::thread::swap_open_packet_head(self.prev);
+        let popped = kcore::thread::swap_open_packet_head(self.prev);
         debug_assert_eq!(
             popped.addr(),
             self.pkt.addr(),
             "OpenPacketGuard dropped out of LIFO order"
         );
-        ke::thread::guard_leave();
+        kcore::thread::guard_leave();
     }
 }
 
@@ -101,7 +101,7 @@ fn is_active_open_packet_addr(addr: usize) -> bool {
     if addr == 0 {
         return false;
     }
-    let mut cur = ke::thread::open_packet_head();
+    let mut cur = kcore::thread::open_packet_head();
     while !cur.is_null() {
         if cur.addr() == addr {
             return true;
@@ -109,7 +109,7 @@ fn is_active_open_packet_addr(addr: usize) -> bool {
         // SAFETY: every node on this thread's `open_packet_head` chain is a
         // live `#[repr(C)] OpenPacket` on this thread's stack whose first field
         // is `prev: OpenPacketHead`, unlinked before its stack frame leaves.
-        cur = unsafe { cur.as_ptr().cast::<ke::thread::OpenPacketHead>().read() };
+        cur = unsafe { cur.as_ptr().cast::<kcore::thread::OpenPacketHead>().read() };
     }
     false
 }
@@ -129,7 +129,7 @@ const MAX_REPARSE: usize = 32;
 /// [`is_active_open_packet_addr`] can walk the per-thread intrusive chain.
 #[repr(C)]
 pub(crate) struct OpenPacket<'a> {
-    prev: ke::thread::OpenPacketHead,
+    prev: kcore::thread::OpenPacketHead,
     magic: u64,
     request: &'a OpenRequest<'a>,
     extra: &'a Extra,
@@ -241,7 +241,9 @@ pub(crate) unsafe extern "C" fn parse_device(
         kind: Kind::File,
     };
     let mut default_loc_flags = 0u8;
-    if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
+    if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
+        && !crate::registry::ob_case_insensitive()
+    {
         default_loc_flags |= SL_CASE_SENSITIVE;
     }
     if attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0 {
@@ -313,7 +315,12 @@ pub(crate) unsafe extern "C" fn parse_device(
     if itself || secure_open {
         // SAFETY: `device` is a live counted device object.
         if let Err(status) = unsafe {
-            ob::check_access(device.cast(), request.desired_access, req_mode, force_check)
+            crate::object::check_access(
+                device.cast(),
+                request.desired_access,
+                req_mode,
+                force_check,
+            )
         } {
             // SAFETY: the count taken above.
             unsafe { device::dereference(device) };
@@ -398,9 +405,9 @@ pub(crate) unsafe extern "C" fn parse_device(
                 },
             }
         };
-        let Ok(ctx_box) = crate::mm::pool::PoolBox::try_new(
+        let Ok(ctx_box) = crate::memory::pool::PoolBox::try_new(
             TAG_CREATE_CTX,
-            crate::ob::object::Opaque::new(zero_ctx),
+            crate::object::object::Opaque::new(zero_ctx),
         ) else {
             // SAFETY: sole unpublished reference to freshly allocated `body`.
             unsafe { object::dereference(body) };
@@ -422,7 +429,7 @@ pub(crate) unsafe extern "C" fn parse_device(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let file = body.cast::<FILE_OBJECT>();
-    let ctx = crate::ob::object::Opaque::as_ptr(&*ctx_box);
+    let ctx = crate::object::object::Opaque::as_ptr(&*ctx_box);
     // SAFETY: `ctx_box` is freshly allocated and exclusively owned before dispatch.
     let (state, aux, major, parameters) = unsafe {
         let state = &raw mut (*ctx).state;
@@ -489,19 +496,19 @@ pub(crate) unsafe extern "C" fn parse_device(
                 core::sync::atomic::Ordering::Relaxed,
             );
         }
-        ke::wait::init_event_raw(
+        kcore::wait::init_event_raw(
             &raw mut (*file).Lock,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             false,
         );
-        ke::wait::init_event_raw(
+        kcore::wait::init_event_raw(
             &raw mut (*file).Event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         (*file).IrpList.Flink = &raw mut (*file).IrpList;
         (*file).IrpList.Blink = &raw mut (*file).IrpList;
-        se::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
+        security::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
         let named = set_name(file, remainder);
         // SAFETY: `file` is freshly allocated and owned by this open path.
         if let Some(file_ext) = super::ext_raw(file) {
@@ -553,8 +560,8 @@ pub(crate) unsafe extern "C" fn parse_device(
         };
         let granted = (&raw const (*state).PreviouslyGrantedAccess).read()
             | (&raw const (*state).RemainingDesiredAccess).read();
-        se::token::SeDeleteAccessState(state);
-        drop(crate::mm::pool::PoolBox::from_raw(ctx_raw));
+        security::token::SeDeleteAccessState(state);
+        drop(crate::memory::pool::PoolBox::from_raw(ctx_raw));
         (*file).RelatedFileObject = core::ptr::null_mut();
         result.map(|r| (r, granted))
     };
@@ -715,7 +722,7 @@ pub(crate) unsafe extern "C" fn parse_file(
             };
             let mut loc_flags = 0u8;
             if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
-                && !crate::cm::ob_case_insensitive()
+                && !crate::registry::ob_case_insensitive()
             {
                 loc_flags |= SL_CASE_SENSITIVE;
             }
@@ -726,7 +733,7 @@ pub(crate) unsafe extern "C" fn parse_file(
                 location_flags: loc_flags,
                 ..Extra::default()
             };
-            let prev = ke::thread::open_packet_head();
+            let prev = kcore::thread::open_packet_head();
             let mut pkt = OpenPacket {
                 prev,
                 magic: OPEN_PACKET_MAGIC,
@@ -739,8 +746,8 @@ pub(crate) unsafe extern "C" fn parse_file(
                 reparse_name: None,
             };
             let pkt_ptr = &raw mut pkt;
-            let pkt_head = ke::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
-            ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
+            let pkt_head = kcore::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+            kcore::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
                 parse_device(
                     dev.cast(),
                     object_type,
@@ -807,14 +814,14 @@ unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NT
     }
     .addr()
     .unwrap_or(0) as u64;
-    match crate::ldr::module_containing(routine) {
-        Some(module) => crate::kd::bugcheck(format_args!(
+    match crate::loader::module_containing(routine) {
+        Some(module) => crate::debug::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
              it had not completed",
             core::str::from_utf8(module.name()).unwrap_or("?"),
             routine - module.base
         )),
-        None => crate::kd::bugcheck(format_args!(
+        None => crate::debug::bugcheck(format_args!(
             "a driver's dispatch routine at {routine:#x} returned {status:#x} for a create \
              request it had not completed"
         )),
@@ -953,8 +960,12 @@ impl KernelFile {
         rq: &Requestor<'_>,
     ) -> Result<Self, NTSTATUS> {
         let access = granted.granted_access();
-        let (handle, prev_flags) =
-            install_file_handle(granted, access, nk_ob::handles::Attributes::default(), true)?;
+        let (handle, prev_flags) = install_file_handle(
+            granted,
+            access,
+            nk_object::handles::Attributes::default(),
+            true,
+        )?;
         Ok(Self {
             handle,
             enforced_granted: rq.is_user().then_some(access),
@@ -1034,7 +1045,7 @@ pub(crate) fn open_object_as(
     };
     for _ in 0..=MAX_REPARSE {
         let cur_name = owned_name.as_deref().unwrap_or(name);
-        let prev = ke::thread::open_packet_head();
+        let prev = kcore::thread::open_packet_head();
         let pkt = core::cell::UnsafeCell::new(OpenPacket {
             prev,
             magic: OPEN_PACKET_MAGIC,
@@ -1049,13 +1060,13 @@ pub(crate) fn open_object_as(
         // Both `pkt_head` and `ParseContext::Io(&pkt)` share `&UnsafeCell<OpenPacket>`
         // so `ParseProcedure` mutating `*mut OpenPacket` never invalidates the
         // thread-linked `open_packet_head` pointer during nested opens.
-        let pkt_head = ke::thread::OpenPacketHead(pkt.get().cast::<u8>());
-        let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
+        let pkt_head = kcore::thread::OpenPacketHead(pkt.get().cast::<u8>());
+        let open_res = kcore::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
             // SAFETY: `access_state` is null; `pkt` stays live on this stack frame
             // and is linked on the current thread's `open_packet_head` chain until
             // `OpenPacketGuard` drops on return or SEH unwind.
             unsafe {
-                ob::open_by_name_with_state(
+                crate::object::open_by_name_with_state(
                     cur_root,
                     cur_name,
                     ob_attrs,
@@ -1063,7 +1074,7 @@ pub(crate) fn open_object_as(
                     request.desired_access,
                     rq.mode(),
                     core::ptr::null_mut(),
-                    ob::ParseContext::Io(&pkt),
+                    crate::object::ParseContext::Io(&pkt),
                 )
             }
         });
@@ -1116,7 +1127,7 @@ impl PendingFileHandle {
     fn reserve(
         file_ob: ObRef<FILE_OBJECT>,
         granted: u32,
-        attributes: nk_ob::handles::Attributes,
+        attributes: nk_object::handles::Attributes,
         kernel: bool,
     ) -> Result<Self, NTSTATUS> {
         let pending = handle::PendingHandle::reserve_typed(&file_ob, granted, attributes, kernel)?;
@@ -1172,7 +1183,7 @@ pub(crate) fn open_pending_as(
 fn install_file_handle(
     file_ob: &ObRef<FILE_OBJECT>,
     granted: u32,
-    attributes: nk_ob::handles::Attributes,
+    attributes: nk_object::handles::Attributes,
     kernel: bool,
 ) -> Result<(u64, u32), NTSTATUS> {
     PendingFileHandle::reserve(file_ob.clone(), granted, attributes, kernel)?.publish()
@@ -1191,7 +1202,7 @@ fn open_pending_inner(
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     let kernel =
         force_kernel || extra.force_kernel_handle || (rq.is_kernel() && !extra.process_handle);
-    let attributes = nk_ob::handles::Attributes {
+    let attributes = nk_object::handles::Attributes {
         inherit: extra.inherit,
         protect_from_close: false,
     };
@@ -1231,9 +1242,9 @@ unsafe fn request_must_succeed(file: *mut FILE_OBJECT, major: u8) -> irp::FreshI
         if let Ok(irp) = unsafe { request(file, major, [0; 4]) } {
             return irp;
         }
-        ke::thread::yield_now();
+        kcore::thread::yield_now();
     }
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "0x00000019 MUST_SUCCEED_POOL_EMPTY: failed to allocate IRP (major {major:#x}) for file {file:p}"
     ));
 }
@@ -1309,7 +1320,7 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
     unsafe {
         let device = (*file).DeviceObject;
         if !device.is_null() {
-            ke::irql::expect_passive("closing a file object");
+            kcore::irql::expect_passive("closing a file object");
             let fo_flags = (*file).Flags.load(core::sync::atomic::Ordering::Acquire);
             if fo_flags & FO_FILE_OPEN_CANCELLED == 0 {
                 if fo_flags & FO_HANDLE_CREATED == 0 {
@@ -1467,13 +1478,13 @@ pub(crate) unsafe extern "C" fn IoCancelFileOpen(
             & FO_HANDLE_CREATED
             != 0
         {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x000000E8 INVALID_CANCEL_OF_FILE_OPEN: handle already created for {file_object:p}"
             ));
         }
         send_direct_close_irp(device_object, file_object, IRP_MJ_CLEANUP);
         send_direct_close_irp(device_object, file_object, IRP_MJ_CLOSE);
-        ke::wait::reset_event_raw(&raw mut (*file_object).Event);
+        kcore::wait::reset_event_raw(&raw mut (*file_object).Event);
         set_file_flags(file_object, FO_FILE_OPEN_CANCELLED);
     }
 }
@@ -1511,8 +1522,8 @@ pub(crate) unsafe extern "C" fn IoGetDeviceObjectPointer(
     let kf = match KernelFile::open(&request, &rq) {
         Ok((kf, _)) => kf,
         Err(status) => {
-            if crate::kd::trace_miss() {
-                crate::kd::print(format_args!(
+            if crate::debug::trace_miss() {
+                crate::debug::print(format_args!(
                     "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
                 ));
             }
@@ -1520,7 +1531,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceObjectPointer(
         }
     };
     let Ok(ob) = kf.reference_file_object() else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoGetDeviceObjectPointer: a handle just opened names no file"
         ))
     };

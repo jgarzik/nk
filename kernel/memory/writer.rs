@@ -9,10 +9,10 @@ use super::pfn::{self, PfnLock};
 use super::section::{self, FlushHold, SubsectionHold};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ke::PeekU64;
-use nk_mm::pfn::{Location, flag};
-use nk_mm::pte::Proto;
-use nk_mm::section::SUBSECTION_PAGES;
+use nk_kcore::PeekU64;
+use nk_memory::pfn::{Location, flag};
+use nk_memory::pte::Proto;
+use nk_memory::section::SUBSECTION_PAGES;
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -22,15 +22,15 @@ const WRITE_CLUSTER: usize = 16;
 const WRITER_PRIORITY: u8 = 17;
 
 struct Events {
-    wake: crate::ke::StaticEvent,
-    progress: crate::ke::StaticEvent,
+    wake: crate::kcore::StaticEvent,
+    progress: crate::kcore::StaticEvent,
 }
 
 static EVENTS: Events = Events {
-    wake: crate::ke::StaticEvent::new(),
-    progress: crate::ke::StaticEvent::new(),
+    wake: crate::kcore::StaticEvent::new(),
+    progress: crate::kcore::StaticEvent::new(),
 };
-static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 // ATOMIC(stat): cumulative modified-page writer cluster counter
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative modified-page writer page counter
@@ -44,15 +44,15 @@ pub(crate) fn init() -> Result<(), &'static str> {
     }
     let _ = EVENTS
         .wake
-        .init(crate::ke::EventKind::Synchronization, false);
+        .init(crate::kcore::EventKind::Synchronization, false);
     let _ = EVENTS
         .progress
-        .init(crate::ke::EventKind::Synchronization, false);
-    crate::ke::thread::create(
+        .init(crate::kcore::EventKind::Synchronization, false);
+    crate::kcore::thread::create(
         writer_thread,
         0,
         WRITER_PRIORITY,
-        crate::ke::thread::ANYWHERE,
+        crate::kcore::thread::ANYWHERE,
     )
     .map(|_| ())
 }
@@ -185,7 +185,7 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
         .file_ref()
         .expect("gathered cluster has a FILE_OBJECT")
         .as_ptr();
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         (
             core::cell::Cell::new(Some(ca_hold)),
             core::cell::Cell::new(Some(ss_hold)),
@@ -208,9 +208,9 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
                         // SAFETY: `mdl` belongs exclusively to this writer thread and describes
                         // frames pinned by `db.begin_write`; `event` and `iosb` live until wait.
                         let st = unsafe {
-                            crate::ke::wait::init_event_raw(
+                            crate::kcore::wait::init_event_raw(
                                 event.as_mut_ptr(),
-                                crate::ke::EventKind::Notification,
+                                crate::kcore::EventKind::Notification,
                                 false,
                             );
                             let sent = crate::io::paging::synchronous_page_write(
@@ -222,7 +222,7 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
                                 0,
                             );
                             if sent == STATUS_PENDING {
-                                crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+                                crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
                             }
                             iosb.Status
                         };
@@ -244,7 +244,7 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
                     let db = &mut pfn::frames(&mut g).db;
                     db.finish_write(frame, nt_error(write_status));
                     if let Err(err) = db.dereference(frame, no_write, false) {
-                        crate::kd::bugcheck(format_args!(
+                        crate::debug::bugcheck(format_args!(
                             "mm: mapped-page writer finished: {}",
                             err.0
                         ));

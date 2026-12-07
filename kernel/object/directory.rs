@@ -6,13 +6,13 @@
 
 use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
-use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf};
+use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf};
 #[cfg(feature = "selftest")]
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 /// Object attributes (`wdm.h`).
 use nk_ntabi::ob::{
@@ -83,7 +83,7 @@ pub(crate) fn create_directory_object(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_oa(
+    let assigned_sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         true,
         &object::DIRECTORY_TYPE.generic_mapping_copy(),
@@ -219,7 +219,10 @@ pub(crate) fn make_temporary_object(rq: &Requestor<'_>, handle: Handle) -> NtRes
 /// mark the named object referenced by `handle` permanent (`OBJ_PERMANENT`).
 pub(crate) fn make_permanent_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     if rq.is_user()
-        && !crate::se::access::has_privilege_id(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE, rq)
+        && !crate::security::access::has_privilege_id(
+            nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE,
+            rq,
+        )
     {
         return Err(nk_ntabi::nt_err!(
             nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
@@ -292,7 +295,7 @@ pub(crate) fn open_directory_object(
     ) {
         Ok(res) => res,
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtOpenDirectoryObject(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
@@ -342,7 +345,7 @@ pub(crate) fn open_symbolic_link_object(
     ) {
         Ok(res) => res,
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
@@ -525,7 +528,7 @@ pub(crate) fn create_symbolic_link_object(
     if name.is_empty() || target.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         Some(&oa),
         false,
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
@@ -561,7 +564,7 @@ pub(crate) fn create_symbolic_link_object(
             (super::PendingName::untracked(existing), true, granted)
         }
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "ob-miss: NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
@@ -602,9 +605,9 @@ pub(crate) fn create_symbolic_link_object(
 /// `src_proc` is a live `EPROCESS`; `dst_proc` is null or a live `EPROCESS`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn duplicate_object_in(
-    src_proc: *mut crate::ps::process::Process,
+    src_proc: *mut crate::process::process::Process,
     source_handle: Handle,
-    dst_proc: *mut crate::ps::process::Process,
+    dst_proc: *mut crate::process::process::Process,
     target_handle: UserOut<'_, Handle>,
     desired_access: u32,
     handle_attributes: u32,
@@ -633,7 +636,7 @@ pub(super) unsafe fn duplicate_object_in(
     let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
         info.granted
     } else if !rq.is_user() {
-        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
+        if desired_access == nk_security::access::MAXIMUM_ALLOWED {
             info.granted
         } else {
             ty.map_generic(desired_access)
@@ -656,8 +659,8 @@ pub(super) unsafe fn duplicate_object_in(
             drop(_sd_ref);
             obj.check_access(requested, rq.mode(), false)
         };
-        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
-            match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
+        if desired_access == nk_security::access::MAXIMUM_ALLOWED {
+            match check_object_sd(nk_security::access::MAXIMUM_ALLOWED) {
                 Ok(sd_max) => info.granted | sd_max,
                 Err(_) => info.granted,
             }
@@ -683,12 +686,12 @@ pub(super) unsafe fn duplicate_object_in(
     };
     let kernel_handle = !rq.is_user()
         && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
-            || dst_proc == crate::ps::process::system());
-    let dst_target = if kernel_handle || dst_proc == crate::ps::process::system() {
+            || dst_proc == crate::process::process::system());
+    let dst_target = if kernel_handle || dst_proc == crate::process::process::system() {
         None
     } else {
         // SAFETY: `dst_proc` is a live non-null `EPROCESS` per caller contract.
-        Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(dst_proc) })
+        Some(unsafe { ObRef::<crate::process::process::Process>::new_typed(dst_proc) })
     };
     let pending = handle::PendingHandle::reserve_in_process(
         dst_target.as_ref(),
@@ -719,17 +722,17 @@ pub(crate) fn duplicate_object(
     options: u32,
 ) -> NtResult {
     let src_proc = handle::lookup::<
-        crate::ps::process::Process,
-        crate::ps::process::ProcessDupHandle,
+        crate::process::process::Process,
+        crate::process::process::ProcessDupHandle,
     >(source_process_handle, rq)?;
     let dst_proc = if target_process_handle.is_null() {
         None
     } else {
         Some(
-            handle::lookup::<crate::ps::process::Process, crate::ps::process::ProcessDupHandle>(
-                target_process_handle,
-                rq,
-            )?
+            handle::lookup::<
+                crate::process::process::Process,
+                crate::process::process::ProcessDupHandle,
+            >(target_process_handle, rq)?
             .into_inner(),
         )
     };
@@ -943,7 +946,7 @@ pub(crate) fn allocate_reserve_object(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
-    use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
+    use crate::syscall::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
     use nk_ntabi::io::UNICODE_STRING;
 
@@ -986,7 +989,7 @@ mod embedded_tests {
     /// `\Device\HarddiskN`: permanent and temporary names, what is in a
     /// directory, and what is refused. Returns the directories asked for.
     pub(crate) fn directory_test() -> Result<u32, &'static str> {
-        use crate::mm::pool;
+        use crate::memory::pool;
         const KERNEL: u32 = 0x240;
         const PERMANENT: u32 = KERNEL | OBJ_PERMANENT;
         const DISK: &str = "\\Device\\NkHarddisk7";
@@ -1077,7 +1080,7 @@ mod embedded_tests {
                 .map_or(core::ptr::null_mut(), |held| held.as_ptr().cast());
             // SAFETY: the running thread, an object nothing is below.
             let thread =
-                unsafe { handle::open(crate::ke::thread::current().cast(), 0) }.unwrap_or(0);
+                unsafe { handle::open(crate::kcore::thread::current().cast(), 0) }.unwrap_or(0);
             let refused = [
                 create("\\Device\\NkHarddisk7\\DR0\\x", 0, KERNEL).0,
                 create("\\Device\\NkHarddisk7\\DR0", 0, KERNEL | OBJ_OPENIF).0,

@@ -2,7 +2,7 @@
 //! whose 16-byte head is the driver's memory.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/singly-and-doubly-linked-lists>
 //!
-//! The header's fields and transitions are `nk_ex::slist`'s. Here each
+//! The header's fields and transitions are `nk_executive::slist`'s. Here each
 //! transition is stored with one 16-byte compare-and-swap
 //! (`arch::swap_pair`) and started over if the header changed meanwhile.
 //!
@@ -29,7 +29,7 @@
 
 use crate::arch;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ex::slist::{self, Header};
+use nk_executive::slist::{self, Header};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 
 /// The header as its two quadwords are now.
@@ -117,7 +117,7 @@ pub(crate) unsafe extern "C" fn ExpInterlockedPushEntrySList(
         unsafe {
             let old = load(header);
             let Ok((new, next)) = slist::push(old, entry as u64) else {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_DATATYPE_MISALIGNMENT \
                      (the list entry {entry:p} is not 16-byte aligned)"
                 ));
@@ -385,7 +385,7 @@ mod embedded_tests {
                     visits.write(visits.read() + 1);
                     pops += 1;
                     if round % 64 == 0 {
-                        crate::ke::thread::yield_now();
+                        crate::kcore::thread::yield_now();
                     }
                     ExpInterlockedPushEntrySList(list, taken);
                     taken = next;

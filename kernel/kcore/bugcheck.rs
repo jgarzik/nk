@@ -5,17 +5,17 @@
 //! A record is the driver's memory, linked into one list of the
 //! kernel's through its first field. The rules of a record (its states,
 //! its checksum, which the stop looks at before it calls anything) are
-//! `nk_ke::bugcheck`. What NK calls when it stops, and what it never
+//! `nk_kcore::bugcheck`. What NK calls when it stops, and what it never
 //! calls, is in `doc/design/system.md`, "Stopping the system".
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock};
-use crate::kd;
+use crate::debug;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_ke::bugcheck::{self as rules, Walk};
+use nk_kcore::bugcheck::{self as rules, Walk};
 use nk_ntabi::ke::{
     BUFFER_EMPTY, BUFFER_FINISHED, BUFFER_INCOMPLETE, BUFFER_INSERTED, KB_CALLBACK_RESERVED1,
     KB_CALLBACK_TRIAGE_DUMP_DATA, KBUGCHECK_CALLBACK_RECORD, KBUGCHECK_CALLBACK_ROUTINE,
@@ -43,7 +43,7 @@ pub(crate) fn record(data: [usize; 5]) {
 /// stop the system, with a code and four parameters.
 pub(crate) extern "C" fn KeBugCheckEx(code: u32, p1: usize, p2: usize, p3: usize, p4: usize) -> ! {
     let parameters = [p1, p2, p3, p4];
-    kd::bugcheck_with(
+    debug::bugcheck_with(
         [code as usize, p1, p2, p3, p4],
         format_args!("{}", rules::Stop { code, parameters }),
     )
@@ -57,7 +57,7 @@ pub(crate) extern "C" fn KeBugCheck(code: u32) -> ! {
 
 /// The head of the list of registered records. Its links are null until
 /// the first record is registered.
-struct Head(crate::ob::object::Opaque<LIST_ENTRY>);
+struct Head(crate::object::object::Opaque<LIST_ENTRY>);
 
 /// The registered records, linked through their `Entry`. Held at
 /// `HIGH_LEVEL`: a record is registered and taken back at any IRQL.
@@ -69,11 +69,11 @@ struct Lists {
 static RECORDS: SpinLock<Lists> = SpinLock::new(
     Rank::BugCheckCallbacks,
     Lists {
-        reason: Head(crate::ob::object::Opaque::new(LIST_ENTRY {
+        reason: Head(crate::object::object::Opaque::new(LIST_ENTRY {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         })),
-        plain: Head(crate::ob::object::Opaque::new(LIST_ENTRY {
+        plain: Head(crate::object::object::Opaque::new(LIST_ENTRY {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         })),

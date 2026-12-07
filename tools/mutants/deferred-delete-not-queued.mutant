@@ -4,4 +4,5 @@
 scenario: x86_64
 fails: io.close.deferred
 file: kernel/object/object.rs
-remove:         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+replace:     } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+with:     } else if false {

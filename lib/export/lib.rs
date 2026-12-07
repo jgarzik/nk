@@ -11,7 +11,7 @@
 //!   user pointers inside `__try`. `safe` rejects top-level raw pointer parameters
 //!   (`*const` / `*mut`) at build time unless marked `unsafe` or explicit `safe_key`.
 //! - `<state> svc <Name> => <target>` — system service export already wrapped by
-//!   `kernel/svc`'s `register_services!` SMAP-armed thunks.
+//!   `kernel/syscall`'s `register_services!` SMAP-armed thunks.
 //! - `<state> [leaf] entry <Name> => <target>` — raw assembly or variadic stub.
 //! - `<state> var <Name> => <target>` — exported global variable (`export::Variable<T>`).
 //! - `trap <Name>` — unimplemented routine that bugchecks naming itself if called.
@@ -773,7 +773,7 @@ pub fn generate_code(files: &[FileSpec]) -> Result<String, Error> {
             .unwrap();
             writeln!(
                 code,
-                "        crate::kd::bugcheck(format_args!(\"{name}: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"
+                "        crate::debug::bugcheck(format_args!(\"{name}: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"
             )
             .unwrap();
             writeln!(code, "    }}").unwrap();

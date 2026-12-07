@@ -17,13 +17,13 @@
 #![allow(non_snake_case)]
 
 use crate::io::device;
-use crate::ke::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock, irql, mutex, thread, wait};
-use crate::mm::pool;
+use crate::kcore::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
+use crate::kcore::{Rank, SpinLock, irql, mutex, thread, wait};
+use crate::memory::pool;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use nk_ex::work::Pool;
+use nk_executive::work::Pool;
 use nk_ntabi::ex::{IO_WORKITEM, WORK_QUEUE_ITEM, WORK_QUEUES, work_queue};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KSEMAPHORE, LIST_ENTRY};
@@ -55,7 +55,7 @@ struct QueueState {
     /// The items waiting, oldest first: a circular list through the
     /// items' list entries, with this head.
     head: LIST_ENTRY,
-    /// Dynamic worker counts (`nk_ex::work::Pool`).
+    /// Dynamic worker counts (`nk_executive::work::Pool`).
     pool: Pool,
 }
 
@@ -97,7 +97,7 @@ static QUEUE: [Queue; QUEUES] = [
 
 /// Wakes the spawner thread when a queue has work waiting with no idle
 /// worker to take it.
-static SPAWN_EVENT: crate::ke::StaticEvent = crate::ke::StaticEvent::new();
+static SPAWN_EVENT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::new();
 
 impl Queue {
     fn semaphore(&self) -> *mut KSEMAPHORE {
@@ -108,7 +108,7 @@ impl Queue {
 /// Start the base worker threads and the dynamic-worker spawner. Once,
 /// after every processor is running.
 pub(crate) fn init() -> Result<(), &'static str> {
-    let _ = SPAWN_EVENT.init(crate::ke::EventKind::Synchronization, false);
+    let _ = SPAWN_EVENT.init(crate::kcore::EventKind::Synchronization, false);
     for (index, queue) in QUEUE.iter().enumerate() {
         {
             let mut state = queue.state.lock();
@@ -211,7 +211,7 @@ fn worker(index: usize) {
             SPAWN_EVENT.get().set();
         }
         if routine.is_none() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x000000E4 WORKER_INVALID: a work item with no routine"
             ));
         }
@@ -222,7 +222,7 @@ fn worker(index: usize) {
         let _ = unsafe { routine.call((parameter,), &Guard::Base(Unhandled::SystemThread)) };
         let level = irql::current();
         if level != irql::PASSIVE_LEVEL || mutex::KeAreApcsDisabled() != 0 {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x000000E1 WORKER_THREAD_RETURNED_AT_BAD_IRQL: a work routine returned at \
                  IRQL {level}{}",
                 if level == irql::PASSIVE_LEVEL {
@@ -245,7 +245,7 @@ fn worker(index: usize) {
 /// stays valid until its routine is called.
 pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
     let Some(queue) = queue_of(queue_type) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x000000E4 WORKER_INVALID: a work item for queue {queue_type}"
         ));
     };
@@ -256,7 +256,7 @@ pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queu
         unsafe {
             let entry = item.cast::<LIST_ENTRY>();
             if !(*entry).Flink.is_null() {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "0x000000E4 WORKER_INVALID: a work item queued while already queued"
                 ));
             }
@@ -344,7 +344,7 @@ pub(crate) unsafe extern "C" fn IoInitializeWorkItem(
     unsafe {
         let kind = io_object.cast::<i16>().read();
         if kind != nk_ntabi::io::IO_TYPE_DEVICE && kind != nk_ntabi::io::IO_TYPE_DRIVER {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "IoInitializeWorkItem: {io_object:p} is neither a device nor a driver object"
             ));
         }
@@ -367,7 +367,7 @@ pub(crate) unsafe extern "C" fn IoInitializeWorkItem(
 pub(crate) unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
     // SAFETY: per the contract.
     if !unsafe { (&raw const (*item).WorkItem.List.Flink).read() }.is_null() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoUninitializeWorkItem: work item {item:p} is still queued"
         ));
     }
@@ -547,7 +547,7 @@ pub(crate) unsafe extern "C" fn IoTryQueueWorkItem(
 mod embedded_tests {
     use super::*;
 
-    use crate::ke::{dpc, time};
+    use crate::kcore::{dpc, time};
     use crate::test::Slot;
     use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use nk_ntabi::ke::KDPC;
@@ -738,7 +738,11 @@ mod embedded_tests {
         reset();
         // SAFETY: static storage for an event nothing waits on.
         unsafe {
-            wait::init_event_raw(FINISHED.ptr(), crate::ke::EventKind::Synchronization, false)
+            wait::init_event_raw(
+                FINISHED.ptr(),
+                crate::kcore::EventKind::Synchronization,
+                false,
+            )
         };
         let before = references();
         // SAFETY: the caller's device is live; the item is queued only
@@ -865,10 +869,14 @@ mod embedded_tests {
         unsafe {
             wait::init_event_raw(
                 BLOCK_RELEASE.ptr(),
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
-            wait::init_event_raw(EXTRA_RAN.ptr(), crate::ke::EventKind::Notification, false);
+            wait::init_event_raw(
+                EXTRA_RAN.ptr(),
+                crate::kcore::EventKind::Notification,
+                false,
+            );
         }
         for slot in &DYN_ITEMS[..blockers] {
             // SAFETY: static work item off any queue.
@@ -931,7 +939,7 @@ mod embedded_tests {
         /// # Safety
         /// Called as a work routine.
         unsafe extern "C" fn raise(_: *mut c_void) {
-            let _ = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+            let _ = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         }
         // SAFETY: static storage for an item that is on no queue.
         unsafe {

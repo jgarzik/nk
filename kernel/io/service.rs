@@ -10,8 +10,8 @@
 //! ([`start_boot_services`]).
 
 use super::driver::{self, DriverError};
-use crate::svc::capture::{Requestor, UserIn};
-use crate::{cm, ldr};
+use crate::syscall::capture::{Requestor, UserIn};
+use crate::{loader, registry};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -36,7 +36,7 @@ pub(crate) extern "C" fn IoCreateArcName(_device: *mut nk_ntabi::io::DEVICE_OBJE
 
 /// Whether the boot-start and system-start drivers have all been
 /// started: Windows' second phase of initialisation has begun.
-static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 /// Bytes of `BOOTDISK_INFORMATION_LITE` before its entries: the number
 /// of entries.
@@ -57,7 +57,7 @@ pub(crate) unsafe extern "C" fn IoGetBootDiskInformationLite(
     if STARTED.is_initialized() {
         return STATUS_TOO_LATE;
     }
-    let block = crate::mm::pool::alloc(BOOT_DISK_HEADER, u32::from_le_bytes(*b"IoBd"));
+    let block = crate::memory::pool::alloc(BOOT_DISK_HEADER, u32::from_le_bytes(*b"IoBd"));
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -125,7 +125,7 @@ pub(crate) fn create(name: &str, file: &str) -> Result<(), ServiceError> {
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    cm::write(
+    registry::write(
         &key(name),
         &[
             ("Type", REG_DWORD, &KERNEL_DRIVER.to_le_bytes()),
@@ -143,8 +143,8 @@ pub(crate) fn create(name: &str, file: &str) -> Result<(), ServiceError> {
 /// normalized under `\SystemRoot\`, defaulting to
 /// `\SystemRoot\System32\drivers\<name>.sys` when `ImagePath` is absent.
 fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
-    let Ok((_, raw)) = cm::read(&key(name), "ImagePath") else {
-        return if cm::exists(&key(name)) {
+    let Ok((_, raw)) = registry::read(&key(name), "ImagePath") else {
+        return if registry::exists(&key(name)) {
             let file = format!("{name}.sys");
             let full = format!("\\SystemRoot\\System32\\drivers\\{file}");
             Ok((full, file))
@@ -171,7 +171,7 @@ fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
     let full = if trimmed_str.starts_with('\\') {
         String::from(trimmed_str)
     } else {
-        let rel = nk_cm::regf::normalize_windows_relative(trimmed_str);
+        let rel = nk_registry::regf::normalize_windows_relative(trimmed_str);
         format!("\\SystemRoot\\{rel}")
     };
     Ok((full, file))
@@ -202,11 +202,11 @@ fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> 
     if driver::running(name).is_some() {
         return Err(ServiceError::Running);
     }
-    let Some(image) = ldr::read_service_image_bytes(Some(&full), &file) else {
+    let Some(image) = loader::read_service_image_bytes(Some(&full), &file) else {
         return Err(ServiceError::NoImage(file));
     };
     const FILE_SYSTEM_DRIVER: u32 = 2;
-    let is_fs = cm::read(&key(name), "Type")
+    let is_fs = registry::read(&key(name), "Type")
         .ok()
         .and_then(|(_, raw)| raw.try_into().ok().map(u32::from_le_bytes))
         == Some(FILE_SYSTEM_DRIVER);
@@ -253,13 +253,13 @@ fn start_service_list(services: &[(String, u32)], boot: bool) -> Result<(), &'st
 /// keep the single-pass boot order before any volume is mounted.
 pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     if info.is_flat() {
-        let phase0 = cm::boot_start_phase(0)?;
+        let phase0 = registry::boot_start_phase(0)?;
         start_service_list(&phase0, true)?;
         // In Windows/WinPE hives `Ntfs` and `Fastfat` are `Start=3`
         // (demand-start); winload preloads the boot volume's FS driver(s) and
         // the kernel starts them before mounting `\SystemRoot`.
         for fs_svc in ["Ntfs", "Fastfat"] {
-            if driver::running(fs_svc).is_none() && cm::exists(&key(fs_svc)) {
+            if driver::running(fs_svc).is_none() && registry::exists(&key(fs_svc)) {
                 match start_as(fs_svc, true) {
                     Ok(_) => {
                         kprintln!("io: boot-fs service {fs_svc} started");
@@ -274,16 +274,16 @@ pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'
         if info.is_ramdisk() {
             start_boot_ramdisk(info);
         }
-        if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+        if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
             kprintln!("io: ensure_system_root after Start=0 failed: {st:#010x}");
         } else {
-            crate::cm::hive::load_drivers_hive();
+            crate::registry::hive::load_drivers_hive();
         }
-        let phase1 = cm::boot_start_phase(1)?;
+        let phase1 = registry::boot_start_phase(1)?;
         start_service_list(&phase1, false)?;
         crate::pnp::engine::retry_deferred_after_sysroot();
     } else {
-        let all = cm::boot_start()?;
+        let all = registry::boot_start()?;
         start_service_list(&all, true)?;
         crate::pnp::boot_drivers_loaded();
         driver::reinitialize_boot_drivers();
@@ -294,7 +294,7 @@ pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'
     driver::reinitialize_drivers();
     // Nothing started from here on may have the loader's entropy: Windows
     // wipes it at this point if no driver asked for it.
-    crate::ex::entropy::wipe();
+    crate::executive::entropy::wipe();
     Ok(())
 }
 
@@ -315,7 +315,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
 
     let rd = info.ramdisk;
     // SAFETY: boot-time kernel open of `\Device\Ramdisk`.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let Ok((ram, _)) = KernelFile::open(&OpenRequest::new("\\Device\\Ramdisk"), &rq) else {
         kprintln!("io: start_boot_ramdisk: cannot open \\Device\\Ramdisk");
         return;
@@ -356,7 +356,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
             let target: Vec<u16> = "\\Device\\Ramdisk{d9b257fc-684e-4dcb-ab79-03cfa2f6b750}"
                 .encode_utf16()
                 .collect();
-            let _ = crate::ob::insert_link(&arc_link, &target);
+            let _ = crate::object::insert_link(&arc_link, &target);
         }
         other => {
             kprintln!("io: FSCTL_CREATE_RAM_DISK(BOOT_DISK) failed: {other:?}");
@@ -379,8 +379,8 @@ fn parse_service_key(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let path = driver_service_name.capture_unicode_string()?;
-    let (root, rest) = crate::ob::lookup(None, &path)?;
-    let is_key = root.is(&crate::ob::object::KEY_TYPE);
+    let (root, rest) = crate::object::lookup(None, &path)?;
+    let is_key = root.is(&crate::object::object::KEY_TYPE);
     drop(root);
     if !is_key {
         return Err(STATUS_OBJECT_TYPE_MISMATCH);
@@ -398,13 +398,13 @@ fn parse_service_key(
         .and_then(|(_, name)| String::from_utf16(name).ok());
     let Some(name) = name else {
         let rest = String::from_utf16_lossy(rest);
-        if !cm::exists(&rest) {
+        if !registry::exists(&rest) {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
         if rq.is_user() {
             return Err(STATUS_NOT_IMPLEMENTED);
         }
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "{routine}: key \\Registry\\{rest} is not under ...\\Services, which is not implemented"
         ));
     };
@@ -416,7 +416,8 @@ fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
     if !rq.is_user() {
         return Ok(());
     }
-    if !crate::se::access::has_privilege_id(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq) {
+    if !crate::security::access::has_privilege_id(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)
+    {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(())

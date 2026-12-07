@@ -1,5 +1,5 @@
 [package]
-name = "nk-po"
+name = "nk-power"
 description = "The power manager's rules for a machine that is on and stays on"
 version.workspace = true
 edition.workspace = true

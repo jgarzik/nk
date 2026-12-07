@@ -3,7 +3,7 @@
 //! segment is handled beneath the switch, however often.
 
 use super::except;
-use crate::ke::{expand, thread};
+use crate::kcore::{expand, thread};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};

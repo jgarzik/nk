@@ -31,8 +31,8 @@
 
 use super::irql;
 use crate::arch::unwind::{self, Regs};
-use crate::mm::stack::StackBounds;
-use crate::{arch, ldr};
+use crate::memory::stack::StackBounds;
+use crate::{arch, loader};
 use core::fmt;
 use nk_pe::modules::Module;
 use nk_unwind::UnwindError;
@@ -162,7 +162,7 @@ pub(crate) fn walk(
         if pc == 0 && !interrupted {
             return Ok(count);
         }
-        let view = ldr::pin_module(pc).ok_or(WalkError::NoImage { pc })?;
+        let view = loader::pin_module(pc).ok_or(WalkError::NoImage { pc })?;
         let module = *view.module();
         let offset = pc - module.base;
         let step = unwind::step(
@@ -258,7 +258,7 @@ pub(crate) unsafe extern "C" fn RtlCaptureStackBackTrace(
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub(crate) extern "C" fn KeCapturePersistentThreadState(
     _context: *mut core::ffi::c_void,
-    _thread: *mut crate::ke::thread::Thread,
+    _thread: *mut crate::kcore::thread::Thread,
     _bugcheck_code: u32,
     _param1: usize,
     _param2: usize,

@@ -18,7 +18,7 @@
 use super::{OwnedFrame, free_frames};
 use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
-use nk_mm::pt::{MapError, Prot};
+use nk_memory::pt::{MapError, Prot};
 
 /// Windows' `MmUserProbeAddress`: the first address beyond the user
 /// range. The same value on both architectures; either's low half is
@@ -285,10 +285,10 @@ impl<T> UserPtr<T> {
 #[inline]
 fn assert_copy_context() {
     debug_assert!(
-        crate::ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
-            && crate::ke::spinlock::held_depth() == 0
-            && crate::ke::thread::passive_ranks_max_rank()
-                < crate::ex::pushlock::PassiveRank::AddressSpace as u8,
+        crate::kcore::irql::current() <= nk_ntabi::pcr::APC_LEVEL
+            && crate::kcore::spinlock::held_depth() == 0
+            && crate::kcore::thread::passive_ranks_max_rank()
+                < crate::executive::pushlock::PassiveRank::AddressSpace as u8,
         "mm::user copy called at raised IRQL, under a spin lock, or while holding an AddressSpace-or-higher push lock"
     );
 }
@@ -327,7 +327,7 @@ pub(crate) fn copy_from_user(dst: &mut [u8], src: UserRange) -> Result<(), Fault
     if dst.len() != src.len {
         return Err(Fault {
             address: src.addr as u64,
-            access: crate::ke::seh::ACCESS_READ,
+            access: crate::kcore::seh::ACCESS_READ,
         });
     }
     // SAFETY: `dst` is a live mutable kernel slice of `src.len` bytes.
@@ -339,7 +339,7 @@ pub(crate) fn copy_to_user(dst: UserRange, src: &[u8]) -> Result<(), Fault> {
     if dst.len != src.len() {
         return Err(Fault {
             address: dst.addr as u64,
-            access: crate::ke::seh::ACCESS_WRITE,
+            access: crate::kcore::seh::ACCESS_WRITE,
         });
     }
     // SAFETY: `src` is a live kernel slice of `dst.len` bytes.
@@ -376,9 +376,11 @@ pub(crate) unsafe fn copy_to_user_raw(dst: UserRange, src: *const u8) -> Result<
         .map_err(|(address, access)| Fault { address, access })
 }
 
-/// Fault-protected read of a [`FromBytes`](crate::svc::pod::FromBytes) value
+/// Fault-protected read of a [`FromBytes`](crate::syscall::pod::FromBytes) value
 /// from a validated [`UserPtr<T>`].
-pub(crate) fn read_pod_user<T: crate::svc::pod::FromBytes>(src: UserPtr<T>) -> Result<T, Fault> {
+pub(crate) fn read_pod_user<T: crate::syscall::pod::FromBytes>(
+    src: UserPtr<T>,
+) -> Result<T, Fault> {
     let mut slot = core::mem::MaybeUninit::<T>::uninit();
     // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes;
     // `copy_from_user_raw` initializes every byte before `assume_init`.
@@ -387,9 +389,9 @@ pub(crate) fn read_pod_user<T: crate::svc::pod::FromBytes>(src: UserPtr<T>) -> R
     }
 }
 
-/// Fault-protected write of a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes)
+/// Fault-protected write of a padding-free [`IntoBytes`](crate::syscall::pod::IntoBytes)
 /// value to a validated [`UserPtr<T>`].
-pub(crate) fn write_pod_user<T: crate::svc::pod::IntoBytes>(
+pub(crate) fn write_pod_user<T: crate::syscall::pod::IntoBytes>(
     dst: UserPtr<T>,
     value: &T,
 ) -> Result<(), Fault> {
@@ -439,7 +441,7 @@ impl UserStackWriter {
                     .subrange((probe_addr - base) as usize, 1)
                     .ok_or(Fault {
                         address: probe_addr,
-                        access: crate::ke::seh::ACCESS_READ,
+                        access: crate::kcore::seh::ACCESS_READ,
                     })?;
             copy_from_user(&mut probe_byte, probe_range)?;
             if page == bot_page {
@@ -450,9 +452,9 @@ impl UserStackWriter {
         Ok(())
     }
 
-    /// Write a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes) value at
+    /// Write a padding-free [`IntoBytes`](crate::syscall::pod::IntoBytes) value at
     /// `offset` within the reserved user stack frame.
-    pub(crate) fn write_pod<T: crate::svc::pod::IntoBytes>(
+    pub(crate) fn write_pod<T: crate::syscall::pod::IntoBytes>(
         &self,
         offset: usize,
         value: &T,
@@ -462,7 +464,7 @@ impl UserStackWriter {
             .subrange(offset, core::mem::size_of::<T>())
             .ok_or(Fault {
                 address: self.new_sp().wrapping_add(offset as u64),
-                access: crate::ke::seh::ACCESS_WRITE,
+                access: crate::kcore::seh::ACCESS_WRITE,
             })?;
         copy_to_user(dst, value.as_bytes())
     }
@@ -484,7 +486,7 @@ impl UserStackWriter {
         }
         let dst = self.range.subrange(offset, len).ok_or(Fault {
             address: self.new_sp().wrapping_add(offset as u64),
-            access: crate::ke::seh::ACCESS_WRITE,
+            access: crate::kcore::seh::ACCESS_WRITE,
         })?;
         // SAFETY: per caller contract; `dst` is a validated user sub-range.
         unsafe { copy_to_user_raw(dst, src) }
@@ -497,7 +499,7 @@ impl UserStackWriter {
 mod embedded_tests {
     use super::*;
 
-    use crate::ke::{ipi, smp};
+    use crate::kcore::{ipi, smp};
     use core::sync::atomic::{AtomicU64, Ordering};
 
     /// Where the tests map: the bottom and the top of the range.
@@ -648,7 +650,7 @@ mod embedded_tests {
     /// A copy to or from memory that is not there fails, saying where and
     /// how, without disturbing the system; between mapped pages it copies.
     pub(crate) fn copy_test() -> Result<(), &'static str> {
-        use crate::ke::seh::{ACCESS_READ, ACCESS_WRITE};
+        use crate::kcore::seh::{ACCESS_READ, ACCESS_WRITE};
         let page = PAGE_SIZE as u64;
         map_pages(HIGH, 1).map_err(|_| "cannot map a user page")?;
         let mapped = HIGH as usize;

@@ -45,7 +45,7 @@ unsafe fn on_key(
             &[],
             Ok(None),
             None,
-            crate::svc::capture::PreviousMode::Kernel,
+            crate::syscall::capture::PreviousMode::Kernel,
         )
         .map(|(key, _)| key)
     } else {
@@ -145,7 +145,7 @@ pub(crate) unsafe extern "C" fn RtlWriteRegistryValue(
         alloc::vec::Vec::new()
     } else {
         // SAFETY: per the contract, `value_data` is readable for `len` bytes.
-        let Some(d) = (unsafe { crate::se::copied(value_data, len) }) else {
+        let Some(d) = (unsafe { crate::security::copied(value_data, len) }) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
         d

@@ -1,14 +1,14 @@
-# Exports implemented in `kernel/whea`.
+# Exports implemented in `kernel/hwerror`.
 
-impl unsafe WheaAddErrorSource(*const nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => whea::WheaAddErrorSource
-impl unsafe WheaAddErrorSourceDeviceDriverV1(*mut core::ffi::c_void, *const nk_ntabi::whea::WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1, u32, u32) -> nk_ntabi::status::NTSTATUS => whea::WheaAddErrorSourceDeviceDriverV1
-partial unsafe WheaConfigureErrorSource(u32, *const nk_ntabi::whea::WHEA_ERROR_SOURCE_CONFIGURATION) -> nk_ntabi::status::NTSTATUS => whea::WheaConfigureErrorSource
-impl safe WheaGetErrorSource(u32) -> *mut nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR => whea::WheaGetErrorSource
-impl unsafe WheaInitializeRecordHeader(*mut nk_ntabi::whea::WHEA_ERROR_RECORD_HEADER) -> nk_ntabi::status::NTSTATUS => whea::WheaInitializeRecordHeader
-partial unsafe WheaLogInternalEvent(*const nk_ntabi::whea::WHEA_EVENT_LOG_ENTRY_HEADER) => whea::WheaLogInternalEvent
-partial safe WheaRemoveErrorSource(u32) => whea::WheaRemoveErrorSource
-partial unsafe WheaReportFatalHwErrorDeviceDriverEx(u32, *const nk_ntabi::io::DEVICE_OBJECT, *const u8, u32, *const u8, u32, *const nk_ntabi::ex::GUID, usize, *const u8, usize, usize) -> nk_ntabi::status::NTSTATUS => whea::WheaReportFatalHwErrorDeviceDriverEx
-partial unsafe WheaReportHwError(*const nk_ntabi::whea::WHEA_ERROR_PACKET_V2) -> nk_ntabi::status::NTSTATUS => whea::WheaReportHwError
-partial unsafe WheaReportHwErrorDeviceDriverEx(u32, *const nk_ntabi::io::DEVICE_OBJECT, *const u8, u32, *const u8, u32, *const nk_ntabi::ex::GUID, usize, u32, *const u8) -> nk_ntabi::status::NTSTATUS => whea::WheaReportHwErrorDeviceDriverEx
-impl safe WheaUnconfigureErrorSource(u32) -> nk_ntabi::status::NTSTATUS => whea::WheaUnconfigureErrorSource
-impl safe WheaRemoveErrorSourceDeviceDriver(u32) -> nk_ntabi::status::NTSTATUS => whea::WheaRemoveErrorSourceDeviceDriver
+impl unsafe WheaAddErrorSource(*const nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hwerror::WheaAddErrorSource
+impl unsafe WheaAddErrorSourceDeviceDriverV1(*mut core::ffi::c_void, *const nk_ntabi::whea::WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1, u32, u32) -> nk_ntabi::status::NTSTATUS => hwerror::WheaAddErrorSourceDeviceDriverV1
+partial unsafe WheaConfigureErrorSource(u32, *const nk_ntabi::whea::WHEA_ERROR_SOURCE_CONFIGURATION) -> nk_ntabi::status::NTSTATUS => hwerror::WheaConfigureErrorSource
+impl safe WheaGetErrorSource(u32) -> *mut nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR => hwerror::WheaGetErrorSource
+impl unsafe WheaInitializeRecordHeader(*mut nk_ntabi::whea::WHEA_ERROR_RECORD_HEADER) -> nk_ntabi::status::NTSTATUS => hwerror::WheaInitializeRecordHeader
+partial unsafe WheaLogInternalEvent(*const nk_ntabi::whea::WHEA_EVENT_LOG_ENTRY_HEADER) => hwerror::WheaLogInternalEvent
+partial safe WheaRemoveErrorSource(u32) => hwerror::WheaRemoveErrorSource
+partial unsafe WheaReportFatalHwErrorDeviceDriverEx(u32, *const nk_ntabi::io::DEVICE_OBJECT, *const u8, u32, *const u8, u32, *const nk_ntabi::ex::GUID, usize, *const u8, usize, usize) -> nk_ntabi::status::NTSTATUS => hwerror::WheaReportFatalHwErrorDeviceDriverEx
+partial unsafe WheaReportHwError(*const nk_ntabi::whea::WHEA_ERROR_PACKET_V2) -> nk_ntabi::status::NTSTATUS => hwerror::WheaReportHwError
+partial unsafe WheaReportHwErrorDeviceDriverEx(u32, *const nk_ntabi::io::DEVICE_OBJECT, *const u8, u32, *const u8, u32, *const nk_ntabi::ex::GUID, usize, u32, *const u8) -> nk_ntabi::status::NTSTATUS => hwerror::WheaReportHwErrorDeviceDriverEx
+impl safe WheaUnconfigureErrorSource(u32) -> nk_ntabi::status::NTSTATUS => hwerror::WheaUnconfigureErrorSource
+impl safe WheaRemoveErrorSourceDeviceDriver(u32) -> nk_ntabi::status::NTSTATUS => hwerror::WheaRemoveErrorSourceDeviceDriver

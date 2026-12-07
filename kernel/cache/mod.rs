@@ -35,17 +35,17 @@ pub(crate) mod throttle;
 pub(crate) mod vacb;
 
 use crate::arch::seh::Context;
-use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
-use crate::ke::spinlock::{Guard as SpinGuard, Rank, SpinLock};
-use crate::mm::pool;
-use crate::mm::section::{SectionRef, Sop};
-use crate::ob::object::ObRef;
+use crate::kcore::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
+use crate::kcore::spinlock::{Guard as SpinGuard, Rank, SpinLock};
+use crate::memory::pool;
+use crate::memory::section::{SectionRef, Sop};
+use crate::object::object::ObRef;
 use core::cell::UnsafeCell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
-use nk_cc::mbcb::Mbcb;
-use nk_cc::vacbidx::VacbIndex;
-use nk_ke::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
+use nk_cache::mbcb::Mbcb;
+use nk_cache::vacbidx::VacbIndex;
+use nk_kcore::{LockRead, LockWrite, LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
@@ -102,7 +102,7 @@ pub(crate) struct Pcm {
     /// The next on the shared cache map's list, under [`MASTER`].
     next: LockedCell<*mut Pcm, CcMasterLock>,
     /// The last two reads, under [`MASTER`].
-    pub history: LockedCell<nk_cc::readahead::History, CcMasterLock>,
+    pub history: LockedCell<nk_cache::readahead::History, CcMasterLock>,
     /// The read-ahead granularity minus one, under [`MASTER`].
     pub read_ahead_mask: LockedCell<u32, CcMasterLock>,
 }
@@ -161,7 +161,7 @@ pub(crate) struct Scm {
     pub(super) flush_waiters: LockedCell<*mut flush::FlushWaiter, CcMasterLock>,
     /// Per-map shutdown drain retry/terminal state, independent of dirty
     /// bits; under [`MASTER`].
-    pub(super) drain: LockedCell<nk_cc::drain::MapDrainState, CcMasterLock>,
+    pub(super) drain: LockedCell<nk_cache::drain::MapDrainState, CcMasterLock>,
     /// Optional volume log handle + WAL flush-to-LSN callback (`CcSetLogHandleForFileEx`),
     /// guarded by [`MASTER`].
     pub log_handle: LockedCell<*mut core::ffi::c_void, CcMasterLock>,
@@ -183,7 +183,7 @@ pub(crate) struct Scm {
     /// Updated under [`DIRTY`]; lock-free peekable for query paths.
     pub dirty_pages: PeekU64<CcDirtyLock>,
     /// Guards `bcbs` and `mbcb` (`PassiveRank::CcBcb`).
-    bcb_lock: crate::ex::pushlock::RankedGuardedMutex,
+    bcb_lock: crate::executive::pushlock::RankedGuardedMutex,
     bcbs: UnsafeCell<alloc::vec::Vec<BcbSlot>>,
     mbcb: UnsafeCell<Mbcb>,
     /// The first file object's private map lives here.
@@ -257,7 +257,7 @@ pub(crate) unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
         // SAFETY: per caller contract; read `next` before waking.
         unsafe {
             let next = (*head).next;
-            crate::ke::wait::set_event_raw((*head).event, 0);
+            crate::kcore::wait::set_event_raw((*head).event, 0);
             head = next;
         }
     }
@@ -313,7 +313,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
 /// A line of `trace=cc`.
 pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
-    if crate::kd::trace_cc() {
+    if crate::debug::trace_cc() {
         kprintln!("NK-CC {what}");
     }
 }
@@ -321,7 +321,7 @@ pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
 /// Stop the system for a broken rule of the cache manager's
 /// (`CACHE_MANAGER`, 0x34), as Windows' internal checks do.
 pub(crate) fn cache_manager_bugcheck(why: core::fmt::Arguments<'_>) -> ! {
-    crate::kd::bugcheck(format_args!("0x00000034 CACHE_MANAGER: {why}"))
+    crate::debug::bugcheck(format_args!("0x00000034 CACHE_MANAGER: {why}"))
 }
 
 /// Raise `status` in the caller `context` describes.
@@ -712,13 +712,13 @@ impl Drop for ScmRef {
 
 /// Wait on [`MASTER`] for a `BEING_CREATED` or `BEING_DELETED` map on
 /// `sop` to finish its transition, dropping `m` while sleeping.
-pub(crate) fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
+pub(crate) fn wait_lifecycle(mut m: crate::kcore::spinlock::Guard<'_, Master>, sop: Sop) {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: stack event, signalled before this function returns.
     unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };
@@ -731,7 +731,7 @@ pub(crate) fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop:
     unsafe { m.enqueue_waiter(&raw mut waiter) };
     drop(m);
     // SAFETY: as above.
-    unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
 }
 
 /// Take a counted [`ScmRef`] on the stable shared cache map attached to `sop`.
@@ -862,6 +862,6 @@ unsafe fn free_in_pool<T>(block: *mut T) {
     unsafe { core::ptr::drop_in_place(block) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     if let Err(e) = unsafe { pool::free(block.cast()) } {
-        crate::kd::bugcheck(format_args!("cc: freeing {block:p}: {e:?}"));
+        crate::debug::bugcheck(format_args!("cc: freeing {block:p}: {e:?}"));
     }
 }

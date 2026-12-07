@@ -22,7 +22,7 @@ use super::object::{self, ObjectLock};
 use super::spinlock::{Rank, SpinLock};
 use super::{irql, thread, wait};
 use crate::arch;
-use crate::ob::object::ObRef;
+use crate::object::object::ObRef;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI16, AtomicI32, Ordering};
 use nk_ntabi::ke::{DISPATCHER_HEADER, FAST_MUTEX, KMUTANT, LIST_ENTRY, MUTANT_OBJECT};
@@ -132,7 +132,7 @@ pub(crate) unsafe fn check_none_held(thread: *mut thread::Thread) {
                     .sub(core::mem::offset_of!(KMUTANT, MutantListEntry))
                     .cast::<KMUTANT>();
                 if (&raw const (*mutant).ApcDisable).read() != 0 {
-                    crate::kd::bugcheck(format_args!(
+                    crate::debug::bugcheck(format_args!(
                         "0x0000004E THREAD_TERMINATE_HELD_MUTEX: a thread ended holding a mutex"
                     ));
                 }
@@ -287,7 +287,7 @@ pub(crate) unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -
         let (previous, woken) = {
             let lock = ObjectLock::take(header);
             if owner(mutex) != me {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_MUTANT_NOT_OWNED \
                      (a mutex released by a thread that does not own it)"
                 ));
@@ -575,7 +575,7 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
 pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
     let old = irql::current();
     if old > APC_LEVEL {
-        crate::kd::verify(format_args!("a fast mutex acquired at IRQL {old}"));
+        crate::debug::verify(format_args!("a fast mutex acquired at IRQL {old}"));
     }
     // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
     // raises to `APC_LEVEL` (or keeps higher).
@@ -643,7 +643,7 @@ pub(crate) unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX)
         (*mutex).Contention.store(0, Ordering::Relaxed);
         wait::init_event_raw(
             &raw mut (*mutex).Event,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             false,
         );
         (&raw mut (*mutex).OldIrql).write(0);
@@ -722,7 +722,7 @@ mod embedded_tests {
             (*fast).Contention.store(0, Ordering::Relaxed);
             wait::init_event_raw(
                 &raw mut (*fast).Event,
-                crate::ke::EventKind::Synchronization,
+                crate::kcore::EventKind::Synchronization,
                 false,
             );
         }
@@ -735,7 +735,7 @@ mod embedded_tests {
         // SAFETY: the thread is referenced until the dereference.
         unsafe {
             wait::wait(Some(other.cast()), None);
-            crate::ob::object::dereference(other.cast());
+            crate::object::object::dereference(other.cast());
         }
         // A thread seen to have ended is buried: what it used is back.
         if thread::count() != before {

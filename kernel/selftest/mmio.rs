@@ -8,20 +8,20 @@ use crate::io::mdl::{
     MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmProtectMdlSystemAddress,
     MmUnmapLockedPages,
 };
-use crate::mm::contig::{
+use crate::memory::contig::{
     MmAllocateContiguousMemorySpecifyCache, MmAllocateContiguousNodeMemory, MmFreeContiguousMemory,
     MmFreeContiguousMemorySpecifyCache,
 };
-use crate::mm::io::{
+use crate::memory::io::{
     MmGetPhysicalAddress, MmGetVirtualForPhysical, MmMapIoSpaceEx, MmUnmapIoSpace,
 };
-use crate::mm::pool::{ExAllocatePoolWithTag, ExFreePool};
-use crate::mm::{PAGE_SIZE, map};
+use crate::memory::pool::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::{PAGE_SIZE, map};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
 use nk_hal::pci::{PCI_CONFIGURATION, slot_number};
-use nk_mm::protect::{
+use nk_memory::protect::{
     MM_CACHED, MM_NON_CACHED, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY,
     PAGE_READWRITE, PAGE_WRITECOMBINE,
 };

@@ -3,7 +3,7 @@
 //! its own (`ExInterlocked...List`).
 //!
 //! An `EX_SPIN_LOCK` is a `LONG` the driver owns, with Windows' bits
-//! (`nk_ex::spinlock`); NK changes it only by single atomic operations
+//! (`nk_executive::spinlock`); NK changes it only by single atomic operations
 //! through the driver's pointer and keeps nothing about it. Nobody
 //! queues: readers and writers spin, a writer that has claimed the word
 //! keeping new readers out while those inside leave.
@@ -16,9 +16,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{irql, kspin};
+use crate::kcore::{irql, kspin};
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_ex::spinlock;
+use nk_executive::spinlock;
 use nk_ntabi::ex::EX_SPIN_LOCK;
 use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
 
@@ -520,9 +520,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
 
         // `ExAllocatePool` is the pool under the tag `None`.
-        let block = crate::mm::pool::ExAllocatePool(0, 40);
-        let labelled = crate::mm::pool::info(block.cast());
-        crate::mm::pool::ExFreePool(block);
+        let block = crate::memory::pool::ExAllocatePool(0, 40);
+        let labelled = crate::memory::pool::info(block.cast());
+        crate::memory::pool::ExFreePool(block);
         if labelled.map(|(_, tag)| tag) != Some(u32::from_le_bytes(*b"None")) {
             return Err("ExAllocatePool did not allocate under the tag None");
         }
@@ -530,13 +530,13 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     let (mut longest, mut shortest, mut current) = (0u32, 0u32, 0u32);
     // SAFETY: three locals.
     unsafe {
-        crate::ke::time::ExQueryTimerResolution(
+        crate::kcore::time::ExQueryTimerResolution(
             &raw mut longest,
             &raw mut shortest,
             &raw mut current,
         )
     };
-    let tick = crate::ke::time::KeQueryTimeIncrement();
+    let tick = crate::kcore::time::KeQueryTimeIncrement();
     if [longest, shortest, current] != [tick; 3] || tick == 0 {
         return Err("ExQueryTimerResolution is not the clock's tick");
     }

@@ -1,7 +1,7 @@
 //! Query tables: `RtlQueryRegistryValues` and
 //! `RtlQueryRegistryValuesEx`.
 //!
-//! `nk_cm::query` decides what a table asks for, one action at a time.
+//! `nk_registry::query` decides what a table asks for, one action at a time.
 //! This file copies the caller's table, reads the registry for the
 //! query, and does each action: calls the driver's routine, writes
 //! through an entry's pointer, deletes a value.
@@ -13,12 +13,10 @@
 //! the frames of this file hold nothing else across it.
 
 use super::{HIVE, Held, absolute, now, status};
-use crate::ke::seh::{DriverCall, DriverFn, Guard};
-use crate::mm::pool;
+use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_cm::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
-use nk_cm::{Error, Hive, KeyId};
 use nk_ntabi::cm::{
     REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_SZ, RTL_QUERY_REGISTRY_ROUTINE,
     RTL_QUERY_REGISTRY_TABLE, RTL_REGISTRY_ABSOLUTE, RTL_REGISTRY_CONTROL, RTL_REGISTRY_DEVICEMAP,
@@ -27,6 +25,8 @@ use nk_ntabi::cm::{
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
+use nk_registry::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
+use nk_registry::{Error, Hive, KeyId};
 
 /// The pool tag of a query's own blocks.
 const TAG: u32 = u32::from_le_bytes(*b"CmQt");
@@ -138,7 +138,7 @@ unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8
         (length, _) => length as usize,
     };
     // SAFETY: `data` is readable for `length` bytes as validated above.
-    unsafe { crate::se::copied(data, length) }
+    unsafe { crate::security::copied(data, length) }
 }
 
 /// The caller's table, up to the entry that ends it. `None` without
@@ -174,7 +174,7 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
         // drivers routinely leave default fields uninitialized on `SUBKEY`,
         // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows; clear the low
         // byte of `default_type` on those rows (preserving the upper
-        // `TYPECHECK` byte) so `nk_cm::query::take` never mistakes an existing
+        // `TYPECHECK` byte) so `nk_registry::query::take` never mistakes an existing
         // 0-byte value for a default fallback.
         let name = if name.is_null() {
             None
@@ -185,7 +185,7 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
             Some(unsafe { units(name, n) }?)
         };
         let uses_default = name.is_some()
-            && (flags & (nk_cm::query::SUBKEY | nk_cm::query::REQUIRED)) == 0
+            && (flags & (nk_registry::query::SUBKEY | nk_registry::query::REQUIRED)) == 0
             && (default_type & 0xFF) != REG_NONE;
         let (default_type, default_data) = if uses_default {
             (
@@ -280,7 +280,7 @@ impl RunState {
             // SAFETY: pool block is uniquely owned and no longer referenced.
             && let Err(error) = unsafe { pool::free(lent) }
         {
-            crate::kd::bugcheck(format_args!("a query routine's value: {error:?}"));
+            crate::debug::bugcheck(format_args!("a query routine's value: {error:?}"));
         }
     }
 }
@@ -292,7 +292,7 @@ impl Drop for RunState {
     }
 }
 
-/// Interior-mutable wrapper over [`RunState`] owned by [`crate::ke::seh::drop_on_unwind`].
+/// Interior-mutable wrapper over [`RunState`] owned by [`crate::kcore::seh::drop_on_unwind`].
 struct Run(core::cell::RefCell<RunState>);
 
 /// A query routine's arguments.
@@ -499,7 +499,7 @@ unsafe fn act(
                 .map_err(status);
             let met = deleted
                 .ok()
-                .map(|k| super::notify::changed(&hive, k, nk_cm::notify::CHANGE_LAST_SET));
+                .map(|k| super::notify::changed(&hive, k, nk_registry::notify::CHANGE_LAST_SET));
             if deleted.is_ok() {
                 hive.bump_write_seq();
             }
@@ -597,9 +597,9 @@ pub(super) unsafe fn relative(
     let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
     if by_handle(relative_to) {
         // SAFETY: `Rtl*RegistryValue*` is a kernel-mode DDI.
-        let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
         return Ok((
-            super::key_of::<crate::ob::handle::NoAccess>(
+            super::key_of::<crate::object::handle::NoAccess>(
                 &rq,
                 nk_ntabi::ob::Handle::from_raw(path.cast_mut().cast()),
             )?,
@@ -691,7 +691,7 @@ unsafe fn query_table(
         // SAFETY: per the contract; `run` is owned by `drop_on_unwind`.
         unsafe { work(run, context) }
     };
-    crate::ke::seh::drop_on_unwind(run, call_work)
+    crate::kcore::seh::drop_on_unwind(run, call_work)
 }
 
 /// [`RtlQueryRegistryValues`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):

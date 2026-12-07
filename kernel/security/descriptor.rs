@@ -1,7 +1,7 @@
 //! The security descriptor of an object a driver keeps: made for a new
 //! object, read part by part, and changed.
 //!
-//! The rules are `nk_se::assign` and `nk_se::descriptor`. A descriptor
+//! The rules are `nk_security::assign` and `nk_security::descriptor`. A descriptor
 //! these routines hand out is one self-relative pool block, the
 //! caller's to keep and to free (`SeDeassignSecurity`, `ExFreePool`),
 //! as [SeAssignSecurity] documents. Nothing here knows the object
@@ -13,14 +13,14 @@
 
 use super::access::mapping_of;
 use super::{Copies, token};
-use crate::mm::pool;
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::se::SECURITY_SUBJECT_CONTEXT;
 use nk_ntabi::status::*;
-use nk_se::assign::{AssignError, Creation, assign_security};
-use nk_se::descriptor::{SetError, query_security, set_security};
+use nk_security::assign::{AssignError, Creation, assign_security};
+use nk_security::descriptor::{SetError, query_security, set_security};
 
 /// Pool tag of the descriptors handed out, Windows' own (`SeSd`).
 const TAG: u32 = u32::from_le_bytes(*b"SeSd");
@@ -52,7 +52,7 @@ fn block(bytes: &[u8]) -> *mut c_void {
 /// [`SeAssignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity):
 /// the security descriptor of a new object, from its parent's, the one
 /// its creator supplied and the creator's token, by the rules of
-/// `nk_se::assign`. The creator is the captured subject: its client
+/// `nk_security::assign`. The creator is the captured subject: its client
 /// token if it has one, else its primary token.
 ///
 /// Windows lets a creator whose previous mode is kernel mode name any
@@ -99,7 +99,7 @@ pub(crate) unsafe extern "C" fn SeAssignSecurity(
         token: &snap,
         is_directory: is_directory != 0,
         mapping,
-        kernel_mode: crate::ke::thread::previous_mode().is_kernel(),
+        kernel_mode: crate::kcore::thread::previous_mode().is_kernel(),
     });
     match assigned {
         Ok(descriptor) => {
@@ -192,7 +192,7 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
 /// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):
 /// replace the parts of an object's descriptor that `information`
 /// names with those of `modification`, by the rules of
-/// `nk_se::descriptor`. The object's new descriptor is a pool block
+/// `nk_security::descriptor`. The object's new descriptor is a pool block
 /// `*object_descriptor` is made to name; the one it had is the
 /// caller's to free.
 ///
@@ -228,7 +228,7 @@ pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
             .cast::<u16>()
             .read_unaligned()
     };
-    if (control & nk_se::SE_SELF_RELATIVE) == 0 {
+    if (control & nk_security::SE_SELF_RELATIVE) == 0 {
         return STATUS_BAD_DESCRIPTOR_FORMAT;
     }
     // SAFETY: caller guarantees `*object_descriptor` is a valid security descriptor.
@@ -243,7 +243,7 @@ pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
         Err(st) => return st,
     };
     // The owner's validity is the caller's subject's to give.
-    if information & nk_se::OWNER_SECURITY_INFORMATION != 0
+    if information & nk_security::OWNER_SECURITY_INFORMATION != 0
         && let Some(owner) = new.parts().owner()
     {
         let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
@@ -323,13 +323,13 @@ pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *cons
     else {
         return 0;
     };
-    if bytes.get_u8(0) != Some(nk_se::SECURITY_DESCRIPTOR_REVISION) {
+    if bytes.get_u8(0) != Some(nk_security::SECURITY_DESCRIPTOR_REVISION) {
         return 0;
     }
     let Some(control) = bytes.get_u16_le(2) else {
         return 0;
     };
-    if control & nk_se::SE_SELF_RELATIVE == 0 {
+    if control & nk_security::SE_SELF_RELATIVE == 0 {
         return 0;
     }
     let (Some(owner_off), Some(group_off), Some(sacl_off), Some(dacl_off)) = (

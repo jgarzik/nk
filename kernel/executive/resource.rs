@@ -3,7 +3,7 @@
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/introduction-to-eresource-routines>
 //!
 //! Who gets in, and who is let in next, is decided by
-//! `nk_ex::resource`, one transition at a time. This file runs each
+//! `nk_executive::resource`, one transition at a time. This file runs each
 //! transition on the driver's `ERESOURCE` under the resource's own spin
 //! lock (`ERESOURCE.SpinLock`), and supplies the rest:
 //!
@@ -31,10 +31,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{kspin, thread, wait};
-use crate::mm::pool;
+use crate::kcore::{kspin, thread, wait};
+use crate::memory::pool;
 use core::mem::MaybeUninit;
-use nk_ex::resource::{Acquire, OwnerEntry, Release, Resource, Shared};
+use nk_executive::resource::{Acquire, OwnerEntry, Release, Resource, Shared};
 use nk_ntabi::ex::{ERESOURCE, OWNER_ENTRY};
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
@@ -100,7 +100,7 @@ impl ResourceGuard {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
-            crate::ke::thread::guard_enter();
+            crate::kcore::thread::guard_enter();
             Self {
                 resource,
                 _not_send: core::marker::PhantomData,
@@ -118,7 +118,7 @@ impl ResourceGuard {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
-            crate::ke::thread::guard_enter();
+            crate::kcore::thread::guard_enter();
             Self {
                 resource,
                 _not_send: core::marker::PhantomData,
@@ -130,7 +130,7 @@ impl ResourceGuard {
 impl Drop for ResourceGuard {
     #[inline]
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         // SAFETY: acquired in `acquire_exclusive` / `acquire_shared`.
         unsafe { ExReleaseResourceLite(self.resource) };
     }
@@ -320,7 +320,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                     }
                 }
                 Acquire::Wait => {
-                    wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
+                    wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
                     (&raw mut (*waiter).thread).write(me);
                     (&raw mut (*waiter).next).write(core::ptr::null_mut());
                     // Last in the queue: waiters are served in order of
@@ -341,7 +341,7 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                         && owner_id != me
                         && owner_id & 3 == 0
                         && let Some(owner_ref) =
-                            crate::ps::cid::try_reference_thread_by_body(owner_id)
+                            crate::process::cid::try_reference_thread_by_body(owner_id)
                     {
                         owner_ref.boost_to_floor(my_prio);
                     }
@@ -409,7 +409,7 @@ unsafe fn wake(mut waiters: *mut Waiter) {
 }
 
 fn not_owned(resource: *mut ERESOURCE, thread: usize) -> ! {
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "0x000000E3 RESOURCE_NOT_OWNED: the resource at {resource:p} is not owned by \
          thread {thread:#x} in the way it gives it up"
     ))
@@ -508,10 +508,10 @@ pub(crate) unsafe extern "C" fn ExAcquireResourceSharedLite(
 pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::enter_critical_region();
+    crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, None) };
-    crate::ps::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::PsGetCurrentThreadWin32Thread()
 }
 
 /// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
@@ -523,10 +523,10 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive
 pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::enter_critical_region();
+    crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::ps::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::PsGetCurrentThreadWin32Thread()
 }
 
 /// `ExEnterPriorityRegionAndAcquireResourceShared`: enter a priority/critical
@@ -537,10 +537,10 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
 pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
-    crate::ke::mutex::enter_critical_region();
+    crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::ps::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::PsGetCurrentThreadWin32Thread()
 }
 
 /// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):
@@ -551,7 +551,7 @@ pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
 pub(crate) unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
     unsafe { ExReleaseResourceLite(resource) };
-    crate::ke::mutex::leave_critical_region();
+    crate::kcore::mutex::leave_critical_region();
 }
 
 /// [`ExAcquireSharedStarveExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquiresharedstarveexclusive).
@@ -619,7 +619,7 @@ pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOUR
         let _lock = Locked::take(resource);
         if (&raw const (*resource).Flag).read() & 1 != 0 {
             drop(_lock);
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x000001C6 FAST_ERESOURCE_PRECONDITION_VIOLATION: (parameter 1 0xe) resource {resource:p}"
             ));
         }
@@ -812,10 +812,10 @@ mod embedded_tests {
     use super::*;
 
     use super::super::stress;
-    use crate::ke::mutex::{enter_critical_region, leave_critical_region};
+    use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
     use crate::test::Slot;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use nk_ex::resource::RESOURCE_OWNED_EXCLUSIVE;
+    use nk_executive::resource::RESOURCE_OWNED_EXCLUSIVE;
 
     /// The resource under test, as a driver would keep it.
     static RESOURCE: Slot<ERESOURCE> = Slot::new();
@@ -898,13 +898,13 @@ mod embedded_tests {
         // SAFETY: static storage nobody else is using.
         unsafe {
             res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>());
-            wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false);
+            wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false);
             ExInitializeResourceLite(res())
         }
     }
 
     /// Free what the resource holds; the pool must be as it was `before`.
-    fn delete(before: nk_mm::heap::Usage) -> Result<(), &'static str> {
+    fn delete(before: nk_memory::heap::Usage) -> Result<(), &'static str> {
         // SAFETY: the static resource, which no thread uses any more.
         if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
             return Err("deleting a resource failed");

@@ -5,7 +5,7 @@
 //! second block on that, whose key is `STATUS_TIMEOUT`: a time limit is
 //! just another object, and whichever is signalled first ends the wait.
 //! The race between the thread going to sleep and its wakers is the wait
-//! register's (`nk_ke::WaitRegister`).
+//! register's (`nk_kcore::WaitRegister`).
 //!
 //! The order of a wait:
 //!
@@ -36,10 +36,10 @@
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
 use crate::arch;
-use crate::svc::capture::PreviousMode;
+use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use nk_ke::wait::MAXIMUM_WAIT_OBJECTS;
+use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_NOTIFICATION_OBJECT, EVENT_SYNCHRONIZATION_OBJECT, KEVENT, KSEMAPHORE,
     KWAIT_BLOCK, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
@@ -72,11 +72,11 @@ fn must_be_able_to_block(irql_at_call: u8) {
         return;
     }
     if dpc::running() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a DPC routine waited"
         ));
     }
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "0x0000000A IRQL_NOT_LESS_OR_EQUAL: a wait that must block at IRQL {irql_at_call}"
     ));
 }
@@ -219,7 +219,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
 /// is a processor mode, 0 or 1.
 pub(crate) unsafe fn alert(
     thread: *mut thread::Thread,
-    mode: crate::svc::capture::PreviousMode,
+    mode: crate::syscall::capture::PreviousMode,
 ) -> bool {
     let raw = mode.as_i8();
     // SAFETY: per the contract. The thread's lock covers its alert
@@ -278,7 +278,7 @@ pub(crate) unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Optio
 pub(crate) unsafe fn wait_as(
     object: Option<*mut DISPATCHER_HEADER>,
     timeout: Option<i64>,
-    wait_mode: crate::svc::capture::PreviousMode,
+    wait_mode: crate::syscall::capture::PreviousMode,
     alertable: bool,
 ) -> u32 {
     let blocks = thread::CurrentThread::running_any_context().wait_block(0);
@@ -311,7 +311,7 @@ pub(crate) unsafe fn wait_objects(
     all: bool,
     timeout: Option<i64>,
     blocks: *mut KWAIT_BLOCK,
-    alert: Option<crate::svc::capture::PreviousMode>,
+    alert: Option<crate::syscall::capture::PreviousMode>,
 ) -> u32 {
     // SAFETY: per the contract.
     unsafe {
@@ -334,7 +334,7 @@ pub(crate) unsafe fn wait_objects(
 /// `me` is the live running thread; every element of `locks` is `Some` and
 /// available for `me`.
 unsafe fn satisfy_wait_all(
-    register: &nk_ke::WaitRegister,
+    register: &nk_kcore::WaitRegister,
     locks: &[Option<ObjectLock>],
     me: *mut thread::Thread,
 ) {
@@ -396,7 +396,7 @@ pub(crate) unsafe fn wait_objects_as(
     let my_timer = cur.timer();
     // A time limit is fixed once, as a system time, however often a
     // wait for all has to look again.
-    let deadline = timeout.map(|due| nk_ke::wait::deadline(due, time::system_time()));
+    let deadline = timeout.map(|due| nk_kcore::wait::deadline(due, time::system_time()));
     // The order in which a wait for all locks its objects.
     let mut by_address = [0usize; MAXIMUM_WAIT_OBJECTS];
     for (slot, index) in by_address.iter_mut().zip(0..objects.len()) {
@@ -614,9 +614,9 @@ pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
 /// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
 /// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
 pub(crate) fn delay_execution(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     alertable: u8,
-    delay_interval: crate::svc::capture::UserIn<'_, i64>,
+    delay_interval: crate::syscall::capture::UserIn<'_, i64>,
 ) -> nk_ntabi::status::NtResult {
     use nk_ntabi::status::NtSuccess;
     let interval = delay_interval.read()?;
@@ -639,7 +639,7 @@ pub(crate) fn delay_execution(
 
 /// `NtYieldExecution`: yield the current processor timeslice.
 pub(crate) fn yield_execution(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
 ) -> nk_ntabi::status::NtResult {
     thread::yield_now();
     Ok(nk_ntabi::status::NtSuccess::SUCCESS)
@@ -666,7 +666,7 @@ unsafe fn assert_event_no_waiters(event: *mut KEVENT) {
     // SAFETY: `event` is a live, initialized `KEVENT`.
     let empty = unsafe { ObjectLock::take(&raw mut (*event).Header).wait_list_empty() };
     if !empty {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ke::Event dropped with active waiters on {event:p}"
         ));
     }
@@ -676,7 +676,7 @@ unsafe fn assert_event_no_waiters(event: *mut KEVENT) {
 ///
 /// # Invariants
 /// - `raw` holds an initialized `KEVENT` whose `DISPATCHER_HEADER.WaitListHead`
-///   is linked at this pinned address (`!Unpin` via [`Opaque`](crate::ob::object::Opaque)).
+///   is linked at this pinned address (`!Unpin` via [`Opaque`](crate::object::object::Opaque)).
 /// - No safe by-value constructor exists; an `Event` is always constructed in a
 ///   pinned location ([`Event::boxed`], [`Event::try_boxed`], [`Event::arced`],
 ///   [`EventSlot::init`], [`StaticEvent::init`], or [`Event::init_at`]).
@@ -684,7 +684,7 @@ unsafe fn assert_event_no_waiters(event: *mut KEVENT) {
 ///   fail-stop if any waiter remains linked on `WaitListHead`.
 #[repr(transparent)]
 pub(crate) struct Event {
-    raw: crate::ob::object::Opaque<KEVENT>,
+    raw: crate::object::object::Opaque<KEVENT>,
 }
 
 impl Event {
@@ -765,7 +765,7 @@ impl Event {
     pub(crate) fn wait_as(
         self: core::pin::Pin<&Self>,
         timeout: Option<i64>,
-        wait_mode: crate::svc::capture::PreviousMode,
+        wait_mode: crate::syscall::capture::PreviousMode,
         alertable: bool,
     ) -> u32 {
         // SAFETY: `self` is a pinned, initialized `Event` that stays live for
@@ -801,7 +801,7 @@ impl Drop for Event {
 ///   `initialized` is `true`.
 /// - `Drop` verifies no waiters remain linked when `initialized` is `true`.
 pub(crate) struct EventSlot {
-    raw: crate::ob::object::Opaque<KEVENT>,
+    raw: crate::object::object::Opaque<KEVENT>,
     initialized: bool,
 }
 
@@ -815,7 +815,7 @@ impl EventSlot {
     /// Construct an uninitialized `EventSlot`.
     pub(crate) const fn new() -> Self {
         Self {
-            raw: crate::ob::object::Opaque::zeroed(),
+            raw: crate::object::object::Opaque::zeroed(),
             initialized: false,
         }
     }
@@ -853,7 +853,7 @@ impl Drop for EventSlot {
 }
 
 /// Static or `SafeBody`-embedded pinned [`Event`] initialized once via
-/// [`nk_ke::BootOnce`].
+/// [`nk_kcore::BootOnce`].
 ///
 /// # Invariants
 /// - `raw` holds an initialized `KEVENT` at this pinned address once `init`
@@ -861,8 +861,8 @@ impl Drop for EventSlot {
 /// - Because `'static` or `Pin<&Self>` is required for initialization, `raw`
 ///   can never move after its `WaitListHead` is initialized.
 pub(crate) struct StaticEvent {
-    raw: crate::ob::object::Opaque<KEVENT>,
-    init: nk_ke::BootOnce<()>,
+    raw: crate::object::object::Opaque<KEVENT>,
+    init: nk_kcore::BootOnce<()>,
 }
 
 impl Default for StaticEvent {
@@ -875,8 +875,8 @@ impl StaticEvent {
     /// Construct an uninitialized `StaticEvent`.
     pub(crate) const fn new() -> Self {
         Self {
-            raw: crate::ob::object::Opaque::zeroed(),
-            init: nk_ke::BootOnce::new(),
+            raw: crate::object::object::Opaque::zeroed(),
+            init: nk_kcore::BootOnce::new(),
         }
     }
 
@@ -1152,11 +1152,11 @@ pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
             let lock = ObjectLock::take(header);
             let previous = lock.signal_state();
             let limit = (&raw const (*semaphore).Limit).read();
-            match nk_ke::wait::semaphore_release(previous, adjustment, limit) {
+            match nk_kcore::wait::semaphore_release(previous, adjustment, limit) {
                 Some(count) => {
                     lock.set_signal_state(count);
                 }
-                None => crate::kd::bugcheck(format_args!(
+                None => crate::debug::bugcheck(format_args!(
                     "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_SEMAPHORE_LIMIT_EXCEEDED \
                      (count {previous}, release {adjustment}, limit {limit})"
                 )),
@@ -1187,7 +1187,7 @@ pub(crate) unsafe fn try_release_semaphore(
             let lock = ObjectLock::take(header);
             let previous = lock.signal_state();
             let limit = (&raw const (*semaphore).Limit).read();
-            let Some(count) = nk_ke::wait::semaphore_release(previous, adjustment, limit) else {
+            let Some(count) = nk_kcore::wait::semaphore_release(previous, adjustment, limit) else {
                 return Err(nk_ntabi::status::STATUS_SEMAPHORE_LIMIT_EXCEEDED);
             };
             lock.set_signal_state(count);
@@ -1231,7 +1231,7 @@ pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
         wait_as(
             Some(object.cast()),
             timeout,
-            crate::svc::capture::PreviousMode::from_raw(wait_mode),
+            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
             alertable != 0,
         ) as i32
     }
@@ -1257,8 +1257,8 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
     wait_block_array: *mut KWAIT_BLOCK,
 ) -> i32 {
     let count = count as usize;
-    if !nk_ke::wait::count_allowed(count, !wait_block_array.is_null()) {
-        crate::kd::bugcheck(format_args!(
+    if !nk_kcore::wait::count_allowed(count, !wait_block_array.is_null()) {
+        crate::debug::bugcheck(format_args!(
             "0x0000000C MAXIMUM_WAIT_OBJECTS_EXCEEDED: a wait on {count} objects"
         ));
     }
@@ -1270,7 +1270,7 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
         }
         let objects = &objects[..count];
         let all = wait_type == u32::from(WAIT_ALL);
-        if all && nk_ke::wait::repeated(objects) {
+        if all && nk_kcore::wait::repeated(objects) {
             // One object twice can never be taken twice at once.
             return nk_ntabi::status::STATUS_INVALID_PARAMETER;
         }
@@ -1301,7 +1301,7 @@ pub(crate) unsafe extern "C" fn KeDelayExecutionThread(
         wait_as(
             None,
             Some(interval.read_unaligned()),
-            crate::svc::capture::PreviousMode::from_raw(wait_mode),
+            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
             alertable != 0,
         )
     };
@@ -1324,7 +1324,7 @@ mod embedded_tests {
     use crate::test::Slot;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU64};
-    use nk_ke::TIME_INCREMENT;
+    use nk_kcore::TIME_INCREMENT;
 
     static EVENT: Slot<KEVENT> = Slot::new();
     static REPLY: Slot<KEVENT> = Slot::new();
@@ -1714,7 +1714,7 @@ mod embedded_tests {
             wait_as(
                 Some(event.ptr().cast()),
                 due,
-                crate::svc::capture::PreviousMode::from_raw(mode),
+                crate::syscall::capture::PreviousMode::from_raw(mode),
                 true,
             )
         }
@@ -1726,8 +1726,8 @@ mod embedded_tests {
     /// object or the time is looked at; waits that are not alertable never
     /// see one. Returns the waits made.
     pub(crate) fn alert_test() -> Result<u32, &'static str> {
-        use crate::ob::{handle, object};
-        use crate::svc::zw::ZwAlertThread;
+        use crate::object::{handle, object};
+        use crate::syscall::zw::ZwAlertThread;
         use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
         const UNSEEN: u32 = 0xAAAA_AAAA;
         fn alerted_waiting(_: usize) {
@@ -1879,7 +1879,7 @@ mod embedded_tests {
                 reason = "selftest initializes stack C ABI KAPC"
             )]
             let mut apc: nk_ntabi::ke::KAPC = core::mem::zeroed();
-            crate::ke::apc::KeInitializeApc(
+            crate::kcore::apc::KeInitializeApc(
                 &raw mut apc,
                 me,
                 0, // OriginalApcEnvironment
@@ -1895,14 +1895,14 @@ mod embedded_tests {
             reg.begin();
             let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
-            let empty_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
+            let empty_unclaimed = reg.status().is_none() && !crate::kcore::apc::user_pending();
             alertable_wait_over(me);
             reg.finish();
 
             // Queue a user APC while non-alertable, then verify `interrupt_for_user_apc`
             // ignores KernelMode alertable and non-alertable waits, claims a UserMode
             // alertable wait while the APC is queued, and stops claiming once removed.
-            let inserted = crate::ke::apc::KeInsertQueueApc(
+            let inserted = crate::kcore::apc::KeInsertQueueApc(
                 &raw mut apc,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -1923,7 +1923,7 @@ mod embedded_tests {
             let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = reg.claim_self(0);
             let _ = interrupt_for_user_apc(me);
-            let lost_race_not_pending = !crate::ke::apc::user_pending();
+            let lost_race_not_pending = !crate::kcore::apc::user_pending();
             alertable_wait_over(me);
             reg.finish();
 
@@ -1931,26 +1931,26 @@ mod embedded_tests {
             let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32)
-                && crate::ke::apc::user_pending();
+                && crate::kcore::apc::user_pending();
             alertable_wait_over(me);
             reg.finish();
 
             // Remove the queued user APC and clear pending; a subsequent
             // `interrupt_for_user_apc` (e.g. a late handoff after removal) must
             // NOT interrupt a new alertable UserMode wait.
-            let removed = crate::ke::apc::KeRemoveQueueApc(&raw mut apc) != 0;
+            let removed = crate::kcore::apc::KeRemoveQueueApc(&raw mut apc) != 0;
             drop(old);
-            let _ = crate::ke::apc::pop_user_apc();
+            let _ = crate::kcore::apc::pop_user_apc();
             let old2 = irql::raise_to(irql::DISPATCH_LEVEL);
             reg.begin();
             let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
-            let removed_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
+            let removed_unclaimed = reg.status().is_none() && !crate::kcore::apc::user_pending();
             alertable_wait_over(me);
             reg.finish();
             drop(old2);
             // Clear pending if anything lingered before returning.
-            let _ = crate::ke::apc::pop_user_apc();
+            let _ = crate::kcore::apc::pop_user_apc();
             (
                 status,
                 inserted
@@ -2013,7 +2013,7 @@ mod embedded_tests {
     /// wait, and no setting of the event is lost to one. Returns the
     /// alerts that took.
     pub(crate) fn alert_race_test() -> Result<u64, &'static str> {
-        use crate::ob::object;
+        use crate::object::object;
         static ALERTS: AtomicU64 = AtomicU64::new(0);
         static SIGNALS: AtomicU64 = AtomicU64::new(0);
         static SETS: AtomicU64 = AtomicU64::new(0);
@@ -2062,7 +2062,7 @@ mod embedded_tests {
         while time::interrupt_time() < until {
             for _ in 0..50 {
                 // SAFETY: a thread this test holds a reference to.
-                if !unsafe { alert(target, crate::svc::capture::PreviousMode::Kernel) } {
+                if !unsafe { alert(target, crate::syscall::capture::PreviousMode::Kernel) } {
                     took += 1;
                 }
                 core::hint::spin_loop();
@@ -2290,7 +2290,7 @@ mod embedded_tests {
         init_events();
         set_event(0);
         set_event(1);
-        let reg = nk_ke::WaitRegister::new();
+        let reg = nk_kcore::WaitRegister::new();
         reg.begin();
         let _ = reg.claim_self(STATUS_KERNEL_APC);
         let objs: [*mut DISPATCHER_HEADER; 2] = [EVENTS[0].ptr().cast(), EVENTS[1].ptr().cast()];

@@ -1,4 +1,4 @@
-//! The page-frame-number database (`nk_mm::pfn`) and the frame bitmap
+//! The page-frame-number database (`nk_memory::pfn`) and the frame bitmap
 //! beside it, behind one lock.
 //!
 //! The bitmap hands out frames, contiguous runs included; the database
@@ -12,11 +12,11 @@
 //! per frame up to the highest usable one.
 
 use super::{PAGE_SIZE, phys_to_virt};
-use crate::ke::spinlock::Guard as LockGuard;
-use crate::ke::{Rank, SpinLock};
-use nk_mm::frames::{FrameBitmap, Within};
-use nk_mm::pfn::{Location, Pfn, PfnDb};
-use nk_mm::pt::Arch as _;
+use crate::kcore::spinlock::Guard as LockGuard;
+use crate::kcore::{Rank, SpinLock};
+use nk_memory::frames::{FrameBitmap, Within};
+use nk_memory::pfn::{Location, Pfn, PfnDb};
+use nk_memory::pt::Arch as _;
 
 /// The allocator and the database.
 pub(crate) struct Frames {
@@ -56,9 +56,9 @@ impl core::ops::DerefMut for Guard {
 
 // SAFETY: `Guard` can only be constructed by [`lock`], which exclusively locks
 // the private singleton `PFN`.
-unsafe impl nk_ke::LockRead<PfnLock> for Guard {}
+unsafe impl nk_kcore::LockRead<PfnLock> for Guard {}
 // SAFETY: as above.
-unsafe impl nk_ke::LockWrite<PfnLock> for Guard {}
+unsafe impl nk_kcore::LockWrite<PfnLock> for Guard {}
 
 /// Take the PFN lock. Stops the system if called before [`init`].
 pub(crate) fn lock() -> Guard {
@@ -69,7 +69,7 @@ pub(crate) fn lock() -> Guard {
 pub(crate) fn frames(guard: &mut Guard) -> &mut Frames {
     match guard.as_mut() {
         Some(frames) => frames,
-        None => crate::kd::bugcheck(format_args!("the PFN database is used before it exists")),
+        None => crate::debug::bugcheck(format_args!("the PFN database is used before it exists")),
     }
 }
 
@@ -364,7 +364,10 @@ pub(crate) unsafe fn unpin_frame(pfn: u64) {
                 Ok(Some(Location::Modified)) => kick_writer = true,
                 Ok(_) => {}
                 Err(err) => {
-                    crate::kd::bugcheck(format_args!("mm: unpinning prototype frame: {}", err.0));
+                    crate::debug::bugcheck(format_args!(
+                        "mm: unpinning prototype frame: {}",
+                        err.0
+                    ));
                 }
             }
         } else {
@@ -376,7 +379,7 @@ pub(crate) unsafe fn unpin_frame(pfn: u64) {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    crate::kd::bugcheck(format_args!("mm: unpinning frame {pfn:#x}: {}", err.0));
+                    crate::debug::bugcheck(format_args!("mm: unpinning frame {pfn:#x}: {}", err.0));
                 }
             }
         }
@@ -392,7 +395,7 @@ pub(crate) fn mark_modified_if_prototype(pfn: u64) {
     let kick_writer = {
         let mut guard = lock();
         let db = &mut frames(&mut guard).db;
-        if pfn < db.len() && db.get(pfn).has(nk_mm::pfn::flag::PROTOTYPE) {
+        if pfn < db.len() && db.get(pfn).has(nk_memory::pfn::flag::PROTOTYPE) {
             db.mark_modified_relist(pfn, false)
         } else {
             false

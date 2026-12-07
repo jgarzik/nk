@@ -2,14 +2,14 @@
 //! driver's memory: its two header bytes say whether it is one and how
 //! long it is, so they are read first and the rest only then.
 
-use crate::mm::pool;
+use crate::memory::pool;
 use crate::rtl::string;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::se::PSID;
 use nk_ntabi::status::*;
-use nk_se::SID_MAX_SIZE;
-use nk_se::sid::AppContainerSidType;
+use nk_security::SID_MAX_SIZE;
+use nk_security::sid::AppContainerSidType;
 
 /// Pool tag of the SIDs these routines allocate.
 const TAG: u32 = u32::from_le_bytes(*b"SeSi");
@@ -26,7 +26,7 @@ unsafe fn valid(sid: PSID) -> bool {
     let rev = unsafe { sid.read() };
     // SAFETY: second header byte of a non-null SID pointer is readable.
     let sub_count = unsafe { sid.wrapping_add(1).read() };
-    nk_se::sid::valid_header(rev, sub_count)
+    nk_security::sid::valid_header(rev, sub_count)
 }
 
 /// A copy of the SID at `sid`, and its length; `None` if it is not a
@@ -64,7 +64,7 @@ pub(crate) unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
     // SAFETY: per the contract: the comparison reads neither SID past
     // the length its own header gives it.
     let byte = |sid: PSID| move |at: usize| unsafe { sid.wrapping_add(at).read() };
-    u8::from(nk_se::sid::equal(byte(a), byte(b)))
+    u8::from(nk_security::sid::equal(byte(a), byte(b)))
 }
 
 /// [`RtlCopySid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcopysid).
@@ -90,7 +90,7 @@ pub(crate) unsafe extern "C" fn RtlCopySid(
 
 /// [`RtlLengthRequiredSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtllengthrequiredsid).
 pub(crate) extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
-    (nk_se::sid_length(0) as u32).wrapping_add(sub_authorities.wrapping_mul(4))
+    (nk_security::sid_length(0) as u32).wrapping_add(sub_authorities.wrapping_mul(4))
 }
 
 /// [`RtlInitializeSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializesid):
@@ -103,11 +103,11 @@ pub(crate) unsafe extern "C" fn RtlInitializeSid(
     authority: *const u8,
     sub_authorities: u8,
 ) -> NTSTATUS {
-    if usize::from(sub_authorities) > nk_se::SID_MAX_SUB_AUTHORITIES {
+    if usize::from(sub_authorities) > nk_security::SID_MAX_SUB_AUTHORITIES {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `sid` is writable for 8 bytes.
-    unsafe { sid.write(nk_se::SID_REVISION) };
+    unsafe { sid.write(nk_security::SID_REVISION) };
     // SAFETY: caller guarantees `sid` is writable for 8 bytes.
     unsafe { sid.wrapping_add(1).write(sub_authorities) };
     // SAFETY: caller guarantees `sid + 2..8` is writable and `authority` is readable for 6 bytes.
@@ -194,7 +194,7 @@ pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
         text.push(ch);
         i += 1;
     }
-    let Ok(bytes) = nk_se::sddl::parse_sid(&text) else {
+    let Ok(bytes) = nk_security::sddl::parse_sid(&text) else {
         return STATUS_INVALID_SID;
     };
     let raw = pool::alloc(bytes.len(), TAG);
@@ -232,8 +232,8 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
         token_handle
     };
     // SAFETY: `RtlCheckTokenCapability` is a kernel-mode export.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
-    let tok_ref = match super::zwtoken::lookup_token::<crate::ob::handle::NoAccess>(eff, &rq) {
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let tok_ref = match super::zwtoken::lookup_token::<crate::object::handle::NoAccess>(eff, &rq) {
         Ok(g) => g,
         Err(st) => return st,
     };
@@ -275,7 +275,7 @@ pub(crate) unsafe extern "C" fn SeGetLinkedToken(
 /// [`RtlSubAuthoritySid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritysid):
 /// where sub-authority `index` of a SID is.
 pub(crate) extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
-    sid.wrapping_add(nk_se::sid_length(index as usize))
+    sid.wrapping_add(nk_security::sid_length(index as usize))
         .cast_mut()
         .cast()
 }
@@ -303,15 +303,15 @@ pub(crate) unsafe extern "C" fn RtlConvertSidToUnicodeString(
         return STATUS_INVALID_SID;
     };
     let sid = &bytes[..length];
-    let mut subs = [0u32; nk_se::SID_MAX_SUB_AUTHORITIES];
+    let mut subs = [0u32; nk_security::SID_MAX_SUB_AUTHORITIES];
     let count = usize::from(sid[1]);
-    for (slot, sub) in subs.iter_mut().zip(nk_se::sid::sub_authorities(sid)) {
+    for (slot, sub) in subs.iter_mut().zip(nk_security::sid::sub_authorities(sid)) {
         *slot = sub;
     }
     let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
     let Some(chars) = nk_rtl::string::sid_text(
         sid[0],
-        &nk_se::sid::authority(sid),
+        &nk_security::sid::authority(sid),
         &subs[..count],
         &mut out,
     ) else {
@@ -364,7 +364,7 @@ pub(crate) unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut 
     let Some((bytes, length)) = (unsafe { copy(sid) }) else {
         return STATUS_INVALID_SID;
     };
-    let found = nk_se::sid::app_container_sid_type(&bytes[..length]);
+    let found = nk_security::sid::app_container_sid_type(&bytes[..length]);
     // SAFETY: caller guarantees `kind` is writable.
     unsafe { kind.write_unaligned(found as u32) };
     match found {
@@ -386,7 +386,7 @@ pub(crate) unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut
         return STATUS_INVALID_SID;
     };
     let sid = &bytes[..length];
-    let Some((bytes, length)) = nk_se::sid::app_container_parent(sid) else {
+    let Some((bytes, length)) = nk_security::sid::app_container_parent(sid) else {
         return STATUS_INVALID_PARAMETER;
     };
     let block = pool::alloc(length, TAG);
@@ -410,8 +410,8 @@ pub(crate) unsafe extern "C" fn RtlCreateAcl(
     length: u32,
     revision: u32,
 ) -> NTSTATUS {
-    use nk_se::sid::NewAclError;
-    match nk_se::sid::new_acl(length, revision) {
+    use nk_security::sid::NewAclError;
+    match nk_security::sid::new_acl(length, revision) {
         Ok(header) => {
             for (at, &byte) in header.iter().enumerate() {
                 // SAFETY: per the contract; the header fits in `length`.

@@ -4,7 +4,7 @@
 
 use crate::io::file::{self, OpenRequest};
 use crate::io::service;
-use crate::ldr;
+use crate::loader;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
@@ -66,7 +66,8 @@ pub(super) fn verify_load() -> Result<(), &'static str> {
     if !service::running("Serial") || !service::running("serenum") {
         return Err("Serial or serenum service is not running");
     }
-    if ldr::module_named("serial.sys").is_none() || ldr::module_named("serenum.sys").is_none() {
+    if loader::module_named("serial.sys").is_none() || loader::module_named("serenum.sys").is_none()
+    {
         return Err("serial.sys or serenum.sys is not loaded");
     }
     let ports = com_ports();
@@ -192,7 +193,7 @@ pub(super) fn bidirectional_io() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if ldr::boot_file("serial.sys").is_none() || ldr::boot_file("serenum.sys").is_none() {
+    if loader::boot_file("serial.sys").is_none() || loader::boot_file("serenum.sys").is_none() {
         r.skip_rest(format_args!("serial.sys or serenum.sys not provided"));
         return;
     }

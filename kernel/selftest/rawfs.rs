@@ -37,7 +37,7 @@ fn open(name: &str, access: u32) -> Result<u64, NTSTATUS> {
 /// The test disk's device and its block's flags and mounted device.
 fn block() -> Option<(*mut DEVICE_OBJECT, u16, *mut DEVICE_OBJECT)> {
     let wide: alloc::vec::Vec<u16> = testdisk::NAME.encode_utf16().collect();
-    let (body, _) = crate::ob::lookup(None, &wide).ok()?;
+    let (body, _) = crate::object::lookup(None, &wide).ok()?;
     // SAFETY: the look-up's reference keeps the device while it is read.
     unsafe {
         let device = body.cast::<DEVICE_OBJECT>();
@@ -163,11 +163,11 @@ fn mount() -> Result<(), &'static str> {
             return Err("RAW FSCTL_UNLOCK_VOLUME did not succeed");
         }
         // F6: exercise `FO_SYNCHRONOUS_IO` per-file serialization lock.
-        let fo = crate::ob::handle::reference(handle, Some(&crate::ob::object::FILE_TYPE))
+        let fo = crate::object::handle::reference(handle, Some(&crate::object::object::FILE_TYPE))
             .map_err(|_| "could not reference file object for lock test")?;
         // SAFETY: `fo` holds a live `FILE_OBJECT`.
         let _lock = unsafe {
-            file::FileObjectLock::acquire(fo.cast(), crate::svc::capture::PreviousMode::Kernel)
+            file::FileObjectLock::acquire(fo.cast(), crate::syscall::capture::PreviousMode::Kernel)
         }
         .map_err(|_| "FileObjectLock::acquire failed on uncontended file")?;
         drop(_lock);
@@ -185,8 +185,9 @@ fn mount() -> Result<(), &'static str> {
     let (ah, _) = file::open(&async_req).map_err(|_| "async open on RAW disk failed")?;
     let mut ev = nk_ntabi::ob::Handle::NULL;
     // SAFETY: local handle pointer.
-    let ev_st =
-        unsafe { crate::svc::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0) };
+    let ev_st = unsafe {
+        crate::syscall::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
+    };
     if ev_st != STATUS_SUCCESS {
         file::close(ah);
         return Err("could not create event for async read test");
@@ -204,16 +205,16 @@ fn mount() -> Result<(), &'static str> {
             &raw mut async_iosb,
             file::Buffer::from_raw(async_buf.as_mut_ptr(), async_buf.len()),
             Some(0),
-            &crate::svc::capture::Requestor::kernel(),
+            &crate::syscall::capture::Requestor::kernel(),
         )
     };
     let waited = if st == Ok(NtSuccess::PENDING) {
         // SAFETY: `ev` is a valid event handle.
-        unsafe { crate::svc::zw::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
+        unsafe { crate::syscall::zw::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
     } else {
         STATUS_SUCCESS
     };
-    crate::ob::handle::close(ev.as_u64());
+    crate::object::handle::close(ev.as_u64());
     file::close(ah);
     if !matches!(st, Ok(NtSuccess::SUCCESS | NtSuccess::PENDING))
         || waited != STATUS_SUCCESS

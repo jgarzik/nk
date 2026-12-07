@@ -14,13 +14,13 @@
 
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
-use crate::ex::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
+use crate::executive::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pt::{self, Arch, MapError, Prot, TableMem};
-use nk_mm::pte::UserSwPte;
-use nk_mm::vad::{SecureRange, VadKind, VadTree};
+use nk_memory::pt::{self, Arch, MapError, Prot, TableMem};
+use nk_memory::pte::UserSwPte;
+use nk_memory::vad::{SecureRange, VadKind, VadTree};
 
 /// Page-table memory backed by individual frames that belong to one process
 /// and will be freed when its [`AddressSpace`] is destroyed (unlike
@@ -207,8 +207,8 @@ impl WriteWatchBitmap {
 /// view counts can never leak.
 #[must_use = "call DetachedView::finish after releasing AddressSpace::lock"]
 pub(crate) struct DetachedView {
-    vad: nk_mm::vad::Vad,
-    section: Option<crate::ob::object::ObRef<super::section::Section>>,
+    vad: nk_memory::vad::Vad,
+    section: Option<crate::object::object::ObRef<super::section::Section>>,
 }
 
 impl DetachedView {
@@ -225,7 +225,7 @@ impl DetachedView {
 impl Drop for DetachedView {
     fn drop(&mut self) {
         if self.section.is_some() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x0000001A MEMORY_MANAGEMENT: DetachedView dropped without finish ({:#x}..{:#x})",
                 self.vad.start, self.vad.end
             ));
@@ -242,7 +242,7 @@ pub(crate) struct AddressSpaceInner {
     vads: VadTree,
     /// Owned section references for every `VadKind::Mapped` VAD in `vads`,
     /// keyed by `vad.start`.
-    mapped_sections: BTreeMap<u64, crate::ob::object::ObRef<super::section::Section>>,
+    mapped_sections: BTreeMap<u64, crate::object::object::ObRef<super::section::Section>>,
     pub committed_pages: u64,
     pub peak_commit: u64,
     /// Ranges secured via `MmSecureVirtualMemory`.
@@ -279,7 +279,7 @@ impl AddressSpaceInner {
     pub(crate) fn section_ref_of(
         &self,
         vad_start: u64,
-    ) -> Option<crate::ob::object::ObRef<super::section::Section>> {
+    ) -> Option<crate::object::object::ObRef<super::section::Section>> {
         self.mapped_sections.get(&vad_start).cloned()
     }
 
@@ -289,7 +289,7 @@ impl AddressSpaceInner {
     pub(crate) fn has_same_section(
         &self,
         vad_start: u64,
-        other: &crate::ob::object::ObRef<super::section::Section>,
+        other: &crate::object::object::ObRef<super::section::Section>,
     ) -> bool {
         self.mapped_sections
             .get(&vad_start)
@@ -302,12 +302,12 @@ impl AddressSpaceInner {
     }
 
     /// Find the VAD containing `va`, if any.
-    pub(crate) fn vad_containing(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+    pub(crate) fn vad_containing(&self, va: u64) -> Option<&nk_memory::vad::Vad> {
         self.vads.find_containing(va)
     }
 
     /// Find the first VAD whose `start >= va`.
-    pub(crate) fn vad_next(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+    pub(crate) fn vad_next(&self, va: u64) -> Option<&nk_memory::vad::Vad> {
         self.vads.find_next(va)
     }
 
@@ -330,7 +330,7 @@ impl AddressSpaceInner {
     }
 
     /// Iterate over all VADs in ascending start-VA order.
-    pub(crate) fn vad_iter(&self) -> impl Iterator<Item = &nk_mm::vad::Vad> {
+    pub(crate) fn vad_iter(&self) -> impl Iterator<Item = &nk_memory::vad::Vad> {
         self.vads.iter()
     }
 
@@ -338,7 +338,7 @@ impl AddressSpaceInner {
     pub(crate) fn vad_try_reserve(
         &mut self,
         additional: usize,
-    ) -> Result<(), nk_mm::vad::VadError> {
+    ) -> Result<(), nk_memory::vad::VadError> {
         self.vads.try_reserve(additional)
     }
 
@@ -365,17 +365,17 @@ impl AddressSpaceInner {
     /// Insert a `VadKind::Private` VAD into this address space.
     pub(crate) fn insert_private(
         &mut self,
-        vad: nk_mm::vad::Vad,
-    ) -> Result<u64, nk_mm::vad::VadError> {
+        vad: nk_memory::vad::Vad,
+    ) -> Result<u64, nk_memory::vad::VadError> {
         debug_assert!(matches!(vad.kind, VadKind::Private));
         if !matches!(vad.kind, VadKind::Private) {
-            return Err(nk_mm::vad::VadError::BadRange);
+            return Err(nk_memory::vad::VadError::BadRange);
         }
         self.vads.insert_with_gen(vad)
     }
 
     /// Remove a `VadKind::Private` VAD starting at `start`.
-    pub(crate) fn remove_private(&mut self, start: u64) -> Option<nk_mm::vad::Vad> {
+    pub(crate) fn remove_private(&mut self, start: u64) -> Option<nk_memory::vad::Vad> {
         if !matches!(self.vads.get(start)?.kind, VadKind::Private) {
             return None;
         }
@@ -392,13 +392,13 @@ impl AddressSpaceInner {
         release_end: u64,
         prefix_committed: u64,
         suffix_committed: u64,
-    ) -> Result<(), nk_mm::vad::VadError> {
+    ) -> Result<(), nk_memory::vad::VadError> {
         if !self
             .vads
             .get(vad_start)
             .is_some_and(|v| matches!(v.kind, VadKind::Private))
         {
-            return Err(nk_mm::vad::VadError::BadRange);
+            return Err(nk_memory::vad::VadError::BadRange);
         }
         debug_assert!(!self.mapped_sections.contains_key(&vad_start));
         self.vads.split_release(
@@ -411,16 +411,16 @@ impl AddressSpaceInner {
     }
 
     /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
-    /// returning the unique monotonic [`nk_mm::vad::Vad::generation`] assigned
+    /// returning the unique monotonic [`nk_memory::vad::Vad::generation`] assigned
     /// to the VAD.
     pub(crate) fn insert_mapped(
         &mut self,
-        vad: nk_mm::vad::Vad,
-        section: crate::ob::object::ObRef<super::section::Section>,
-    ) -> Result<u64, nk_mm::vad::VadError> {
+        vad: nk_memory::vad::Vad,
+        section: crate::object::object::ObRef<super::section::Section>,
+    ) -> Result<u64, nk_memory::vad::VadError> {
         debug_assert!(matches!(vad.kind, VadKind::Mapped { .. }));
         if !matches!(vad.kind, VadKind::Mapped { .. }) {
-            return Err(nk_mm::vad::VadError::BadRange);
+            return Err(nk_memory::vad::VadError::BadRange);
         }
         let generation = self.vads.insert_with_gen(vad)?;
         self.mapped_sections.insert(vad.start, section);
@@ -515,7 +515,7 @@ impl AddressSpaceInner {
         if self.root == 0 || start >= end {
             return;
         }
-        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
         let arch_pt = arch::pt_arch();
         walk_ptes_level(&arch_pt, self.root, 3, 0, start, end, &mut f);
     }
@@ -533,7 +533,7 @@ impl AddressSpaceInner {
         if self.root == 0 || start >= end {
             return;
         }
-        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
         let arch_pt = arch::pt_arch();
         let root = self.root;
         let mut bm = self.write_watch.get_mut(&vad_start);
@@ -574,7 +574,7 @@ impl AddressSpaceInner {
         if self.root == 0 || start >= end {
             return;
         }
-        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
         let arch_pt = arch::pt_arch();
         let mut batch = PruneBatch {
             frames: [0u64; 64],
@@ -820,7 +820,7 @@ impl AddressSpace {
             ),
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
-        let kusd_frame = crate::ke::time::shared_data_frame();
+        let kusd_frame = crate::kcore::time::shared_data_frame();
         if kusd_frame != 0 {
             // SAFETY: `kusd_frame` is the permanent, page-aligned physical frame
             // backing `KUSER_SHARED_DATA` for the lifetime of the kernel, and
@@ -846,8 +846,8 @@ impl AddressSpace {
     /// pre-reserved and secured in the VAD tree so dynamic allocations never
     /// collide with firmware identity mappings.
     pub(crate) fn for_system() -> Self {
-        use nk_mm::protect::PAGE_NOACCESS;
-        use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad};
+        use nk_memory::protect::PAGE_NOACCESS;
+        use nk_memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad};
 
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for (region, _) in super::firmware_regions() {
@@ -1079,7 +1079,7 @@ impl AddressSpace {
                 }
             }
             if had_vads {
-                inner.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
+                inner.prune_empty_tables(0, nk_memory::vad::USER_PROBE_VA, flush_tlb);
             }
             detached_views
         };

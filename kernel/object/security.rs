@@ -4,7 +4,7 @@
 //! A stored descriptor is a self-relative copy in a pool block of its
 //! own, counted, and there is one copy per distinct descriptor: logging
 //! the same bytes again gives the same copy with more references
-//! (`nk_ob::descriptors`). File systems log the descriptors of their
+//! (`nk_object::descriptors`). File systems log the descriptors of their
 //! files and hold the copies (`ObLogSecurityDescriptor`), as Windows
 //! has them do. An object holds one reference to the copy in its
 //! header, and whoever reads it takes another for as long as it looks,
@@ -33,12 +33,12 @@
 #![allow(non_snake_case)]
 
 use super::object;
-use crate::ke::{Rank, Ranked, SpinLock};
-use crate::mm::pool;
+use crate::kcore::{Rank, Ranked, SpinLock};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
-use nk_ob::descriptors::{Entry, Released, Store, hash_iter};
+use nk_object::descriptors::{Entry, Released, Store, hash_iter};
 
 /// Pool tag of stored security descriptors, Windows' own for them.
 const TAG: u32 = u32::from_le_bytes(*b"ObSc");
@@ -90,7 +90,7 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
 /// A descriptor's count was not what its holder's reference implies.
 /// Windows stops here too (a fast fail, bugcheck `0x139`).
 fn corrupt() -> ! {
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: a security descriptor's reference count \
          went wrong (parameters 0xe, 0, 0, 0)"
     ))
@@ -149,7 +149,7 @@ pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `input` points to a self-relative security descriptor.
-    let length = unsafe { crate::se::RtlLengthSecurityDescriptor(input) } as usize;
+    let length = unsafe { crate::security::RtlLengthSecurityDescriptor(input) } as usize;
     if length == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -310,7 +310,7 @@ pub(crate) unsafe fn compare_and_set(
 ///
 /// # Invariants
 /// - `self.0` points to a live stored self-relative security descriptor
-///   preceded by its `nk_ob::descriptors::Entry`, with one owned `+1`
+///   preceded by its `nk_object::descriptors::Entry`, with one owned `+1`
 ///   reference count released by `Drop`.
 /// - Stored descriptors are immutable while referenced.
 #[must_use = "dropping SdRef immediately releases the security descriptor reference"]
@@ -397,7 +397,7 @@ pub(crate) const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
 /// `body` must be a live referenced object compatible with `proc`.
 pub(crate) unsafe fn query_via_procedure(
     body: *mut u8,
-    proc: crate::ke::seh::DriverFn<object::OB_SECURITY_METHOD>,
+    proc: crate::kcore::seh::DriverFn<object::OB_SECURITY_METHOD>,
     information: u32,
 ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
     let mut info = information;
@@ -405,8 +405,8 @@ pub(crate) unsafe fn query_via_procedure(
     let mut obj_sd = core::ptr::null_mut();
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let guard = ty.procedure_guard(proc, &crate::ke::seh::Guard::Nothing);
-    use crate::ke::seh::DriverCall;
+    let guard = ty.procedure_guard(proc, &crate::kcore::seh::Guard::Nothing);
+    use crate::kcore::seh::DriverCall;
     // SAFETY: sizing query with null output buffer and zero length.
     let st = unsafe {
         proc.call(
@@ -444,7 +444,7 @@ pub(crate) unsafe fn query_via_procedure(
         let ptr = buf.as_mut_ptr();
         let req_len = u32::try_from(len).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let (st2, cap, maybe_buf) =
-            crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
+            crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
                 let mut cap = req_len;
                 // SAFETY: `buf_slot` owns `cap` writable bytes at `ptr` and frees them on SEH unwind.
                 let st2 = unsafe {
@@ -562,7 +562,7 @@ pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
     }
     // Objects created without an explicit descriptor still carry Windows'
     // default self-relative security descriptor rather than a null pointer.
-    let Some(default_sd) = crate::se::default_device_sd() else {
+    let Some(default_sd) = crate::security::default_device_sd() else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: caller guarantees `security_descriptor` is writable.
@@ -617,7 +617,7 @@ mod embedded_tests {
 
     /// A self-relative descriptor that names `owner` and nothing else.
     fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let parts = nk_se::Parts::try_from_slices(0, Some(owner), None, None, None)
+        let parts = nk_security::Parts::try_from_slices(0, Some(owner), None, None, None)
             .map_err(|_| "invalid owner SID")?;
         let mut bytes = alloc::vec![0u8; parts.relative_length()];
         parts
@@ -644,9 +644,9 @@ mod embedded_tests {
     /// goes with its last reference and not before. Returns the
     /// descriptors logged.
     pub(crate) fn store_test() -> Result<u32, &'static str> {
-        let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
+        let first = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
         let elsewhere = first.clone();
-        let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
+        let second = owned_by(&nk_security::token::ADMINISTRATORS)?;
         let (blocks, entries) = (pool::usage().blocks, stored());
         let one = logged(&first, 1);
         if one.is_null() {
@@ -728,7 +728,7 @@ mod embedded_tests {
     /// once: while any holds it they all hold one copy, and it is gone
     /// when the last lets go. Returns the descriptors logged.
     pub(crate) fn store_smp_test() -> Result<u32, &'static str> {
-        use crate::ke::thread;
+        use crate::kcore::thread;
         const ROUNDS: u32 = 2000;
         fn body(_: usize) {
             // SAFETY: the test keeps the bytes until every thread has
@@ -755,11 +755,11 @@ mod embedded_tests {
                 unsafe { ObDereferenceSecurityDescriptor(stored.cast(), 1) };
             }
         }
-        let mut bytes = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
+        let mut bytes = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
         let (blocks, entries, threads_before) = (pool::usage().blocks, stored(), thread::count());
         LOG_BYTES.store(&raw mut bytes, Ordering::Release);
         LOG_WRONG.store(0, Ordering::Relaxed);
-        let processors = crate::ke::smp::online_count();
+        let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2);
         // The threads read `bytes`: whether or not all of them could be
         // made, those that were have ended before it goes.
@@ -784,8 +784,8 @@ mod embedded_tests {
     /// stored copy.
     pub(crate) fn self_test() -> Result<(), &'static str> {
         use nk_ntabi::ob::{OBJECT_BODY, OBJECT_HEADER};
-        let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
-        let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
+        let first = owned_by(&nk_security::token::LOCAL_SYSTEM)?;
+        let second = owned_by(&nk_security::token::ADMINISTRATORS)?;
         let before = pool::usage().blocks;
         let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
             .ok_or("no memory")?;

@@ -3,8 +3,8 @@
 
 #![deny(unsafe_code)]
 
+use crate::debug::variables;
 use crate::hal::dispatch;
-use crate::kd::variables;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

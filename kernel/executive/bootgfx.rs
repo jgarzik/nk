@@ -11,7 +11,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::{BootInfo, Framebuffer};
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::status::*;
 
 static BOOT_FB: BootOnce<Framebuffer> = BootOnce::new();
@@ -73,12 +73,12 @@ pub(crate) extern "C" fn InbvNotifyDisplayOwnershipChange(
         // Publish claim first, then take `kd::CONSOLE` to drain any CPU
         // currently mid-`write_str` before returning to `dxgkrnl.sys`.
         DISPLAY_OWNED_BY_DRIVER.store(true, Ordering::Release);
-        crate::kd::on_display_ownership_change(true);
+        crate::debug::on_display_ownership_change(true);
     } else {
         // Invalidate the GOP console shadow grid under `kd::CONSOLE` before
         // clearing `DISPLAY_OWNED_BY_DRIVER` so the first resumed write
         // cleanly clears the framebuffer.
-        crate::kd::on_display_ownership_change(false);
+        crate::debug::on_display_ownership_change(false);
         DISPLAY_OWNED_BY_DRIVER.store(false, Ordering::Release);
     }
     STATUS_SUCCESS

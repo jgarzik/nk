@@ -4,23 +4,25 @@
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-fn user_read_pod<T: crate::svc::pod::FromBytes>(addr: usize) -> Result<T, crate::mm::user::Fault> {
-    let ptr = crate::mm::user::UserPtr::<T>::new(addr).ok_or(crate::mm::user::Fault {
+fn user_read_pod<T: crate::syscall::pod::FromBytes>(
+    addr: usize,
+) -> Result<T, crate::memory::user::Fault> {
+    let ptr = crate::memory::user::UserPtr::<T>::new(addr).ok_or(crate::memory::user::Fault {
         address: addr as u64,
-        access: crate::ke::seh::ACCESS_READ,
+        access: crate::kcore::seh::ACCESS_READ,
     })?;
-    crate::mm::user::read_pod_user(ptr)
+    crate::memory::user::read_pod_user(ptr)
 }
 
-fn user_write_pod<T: crate::svc::pod::IntoBytes>(
+fn user_write_pod<T: crate::syscall::pod::IntoBytes>(
     addr: usize,
     val: &T,
-) -> Result<(), crate::mm::user::Fault> {
-    let ptr = crate::mm::user::UserPtr::<T>::new(addr).ok_or(crate::mm::user::Fault {
+) -> Result<(), crate::memory::user::Fault> {
+    let ptr = crate::memory::user::UserPtr::<T>::new(addr).ok_or(crate::memory::user::Fault {
         address: addr as u64,
-        access: crate::ke::seh::ACCESS_WRITE,
+        access: crate::kcore::seh::ACCESS_WRITE,
     })?;
-    crate::mm::user::write_pod_user(ptr, val)
+    crate::memory::user::write_pod_user(ptr, val)
 }
 
 pub(super) static GROUP: Group = Group {
@@ -198,12 +200,12 @@ fn run_win32_console(r: &mut Report, _info: &BootInfo) {
 mod x64 {
     use super::{user_read_pod, user_write_pod};
     use crate::arch;
-    use crate::ke::{thread, wait};
-    use crate::mm;
-    use crate::ob::object;
-    use crate::ps::process;
+    use crate::kcore::{thread, wait};
+    use crate::memory;
+    use crate::object::object;
+    use crate::process::process;
     use core::arch::global_asm;
-    use nk_mm::pt::Prot;
+    use nk_memory::pt::Prot;
     #[cfg(target_arch = "x86_64")]
     use nk_ntabi::ke::XSTATE_MASK_AVX;
     use nk_ntabi::status::{
@@ -995,11 +997,11 @@ nk_user_stub_cb_end:
         // `code_pa` is our owned physical code frame mapped at `CODE_VA`.
         unsafe {
             let len = end.offset_from(start) as usize;
-            assert!(len <= mm::PAGE_SIZE);
-            let dst = mm::phys_to_virt(code_pa);
-            core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+            assert!(len <= memory::PAGE_SIZE);
+            let dst = memory::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
-            arch::sync_icache(dst, mm::PAGE_SIZE);
+            arch::sync_icache(dst, memory::PAGE_SIZE);
         }
 
         let t =
@@ -1020,7 +1022,7 @@ nk_user_stub_cb_end:
     impl Drop for OwnedTestFrame {
         fn drop(&mut self) {
             // SAFETY: unmapped frame exclusively owned by this test.
-            unsafe { mm::free_frames(self.0, 1) };
+            unsafe { memory::free_frames(self.0, 1) };
         }
     }
 
@@ -1032,9 +1034,9 @@ nk_user_stub_cb_end:
             return Err("stub user process has no AddressSpace");
         };
         let code_frame =
-            OwnedTestFrame(mm::alloc_frames(1).ok_or("out of memory for user stub code page")?);
+            OwnedTestFrame(memory::alloc_frames(1).ok_or("out of memory for user stub code page")?);
         let data_frame = OwnedTestFrame(
-            mm::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
+            memory::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
         );
         let (code_pa, data_pa) = (code_frame.0, data_frame.0);
         // SAFETY: `code_pa` and `data_pa` are freshly allocated frames owned by
@@ -1058,7 +1060,7 @@ nk_user_stub_cb_end:
         // Populate fake TEB self pointer at TEB + 0x30 and AVX input at DATA + 0x80.
         // SAFETY: `data_pa` is our owned zeroed page reachable via the direct map.
         unsafe {
-            let base = mm::phys_to_virt(data_pa);
+            let base = memory::phys_to_virt(data_pa);
             base.add(0x130).cast::<u64>().write(TEB_VA);
             base.add(0x80).cast::<[u64; 4]>().write(avx_pattern);
         }
@@ -1088,7 +1090,7 @@ nk_user_stub_cb_end:
                 nonvol,
                 avx_out,
             ) = unsafe {
-                let b = mm::phys_to_virt(data_pa);
+                let b = memory::phys_to_virt(data_pa);
                 (
                     b.add(0x00).cast::<u32>().read(),
                     b.add(0x04).cast::<u32>().read(),
@@ -1144,7 +1146,7 @@ nk_user_stub_cb_end:
             arch::user::set_exception_observer(false);
             let (code, _, info0, info1) = arch::user::observed_exception();
             if code != STATUS_ACCESS_VIOLATION as u32
-                || info0 != crate::ke::seh::ACCESS_WRITE
+                || info0 != crate::kcore::seh::ACCESS_WRITE
                 || info1 != nk_ntabi::ke::USER_SHARED_DATA
             {
                 return Err("Ring 3 write to KUSER_SHARED_DATA did not raise write AV");
@@ -1162,7 +1164,7 @@ nk_user_stub_cb_end:
             arch::user::set_exception_observer(false);
             let (code, _, info0, info1) = arch::user::observed_exception();
             if code != STATUS_ACCESS_VIOLATION as u32
-                || info0 != crate::ke::seh::ACCESS_READ
+                || info0 != crate::kcore::seh::ACCESS_READ
                 || info1 != nk_ntabi::ke::SHARED_DATA
             {
                 return Err("Ring 3 read of kernel memory did not raise read AV");
@@ -1218,13 +1220,13 @@ nk_user_stub_cb_end:
                     let c_start = &raw const nk_user_stub_gs_clobber;
                     let c_len =
                         (&raw const nk_user_stub_gs_clobber_end).offset_from(c_start) as usize;
-                    assert!(w_len <= CLOBBER_OFF && CLOBBER_OFF + c_len <= mm::PAGE_SIZE);
-                    let dst = mm::phys_to_virt(code_pa);
-                    core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+                    assert!(w_len <= CLOBBER_OFF && CLOBBER_OFF + c_len <= memory::PAGE_SIZE);
+                    let dst = memory::phys_to_virt(code_pa);
+                    core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
                     core::ptr::copy_nonoverlapping(w_start, dst, w_len);
                     core::ptr::copy_nonoverlapping(c_start, dst.add(CLOBBER_OFF), c_len);
-                    arch::sync_icache(dst, mm::PAGE_SIZE);
-                    let data = mm::phys_to_virt(data_pa);
+                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    let data = memory::phys_to_virt(data_pa);
                     data.add(0x48).cast::<u64>().write(0);
                     data.add(0x50).cast::<u64>().write(0);
                 }
@@ -1248,7 +1250,7 @@ nk_user_stub_cb_end:
                     thread::assign_process(&clobber, &*proc);
                     thread::set_teb(&clobber, TEB_VA);
                     waiter.begin();
-                    let ev_slot = mm::phys_to_virt(data_pa)
+                    let ev_slot = memory::phys_to_virt(data_pa)
                         .add(0x48)
                         .cast::<core::sync::atomic::AtomicU64>();
                     while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
@@ -1259,7 +1261,7 @@ nk_user_stub_cb_end:
                     wait::wait(Some(waiter.as_ptr().cast()), None);
                     drop(clobber);
                     drop(waiter);
-                    mm::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
+                    memory::phys_to_virt(data_pa).add(0x50).cast::<u64>().read()
                 };
                 arch::user::set_exception_observer(false);
                 if seen_teb != TEB_VA {
@@ -1275,7 +1277,7 @@ nk_user_stub_cb_end:
             let mut ret_len = 0u32;
             // SAFETY: local 12-byte buffer in kernel mode.
             let st_info = unsafe {
-                crate::svc::nt::NtQuerySystemInformation(
+                crate::syscall::nt::NtQuerySystemInformation(
                     1,
                     proc_info.as_mut_ptr().cast(),
                     12,
@@ -1297,21 +1299,21 @@ nk_user_stub_cb_end:
                     process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr());
                 }
                 let mut guard_base: *mut core::ffi::c_void = core::ptr::null_mut();
-                let mut guard_size: usize = mm::PAGE_SIZE;
+                let mut guard_size: usize = memory::PAGE_SIZE;
                 // SAFETY: local pointers in kernel mode while attached to `proc`.
                 let st_alloc = unsafe {
-                    crate::svc::zw::ZwAllocateVirtualMemory(
+                    crate::syscall::zw::ZwAllocateVirtualMemory(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         &raw mut guard_base,
                         0,
                         &raw mut guard_size,
-                        nk_mm::protect::MEM_COMMIT | nk_mm::protect::MEM_RESERVE,
-                        nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_GUARD,
+                        nk_memory::protect::MEM_COMMIT | nk_memory::protect::MEM_RESERVE,
+                        nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_GUARD,
                     )
                 };
                 // SAFETY: valid user address for instruction cache flush.
                 let st_flush = unsafe {
-                    crate::svc::nt::NtFlushInstructionCache(
+                    crate::syscall::nt::NtFlushInstructionCache(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         core::ptr::with_exposed_provenance_mut(CODE_VA as usize),
                         64,
@@ -1329,7 +1331,7 @@ nk_user_stub_cb_end:
                 }
                 // SAFETY: `data_pa` is our owned page mapped at `DATA_VA`.
                 unsafe {
-                    mm::phys_to_virt(data_pa)
+                    memory::phys_to_virt(data_pa)
                         .cast::<u64>()
                         .write(guard_base.addr() as u64);
                 }
@@ -1356,10 +1358,12 @@ nk_user_stub_cb_end:
                     .dpcs()
                     .stack()
                     .base
-                    - mm::PAGE_SIZE as u64;
+                    - memory::PAGE_SIZE as u64;
                 // SAFETY: `data_pa` is our owned page mapped at `DATA_VA`.
                 unsafe {
-                    mm::phys_to_virt(data_pa).cast::<u64>().write(dpc_guard_va);
+                    memory::phys_to_virt(data_pa)
+                        .cast::<u64>()
+                        .write(dpc_guard_va);
                 }
                 arch::user::set_exception_observer(true);
                 run_user_snippet_on(
@@ -1372,7 +1376,7 @@ nk_user_stub_cb_end:
                 )?;
                 arch::user::set_exception_observer(false);
                 let (kcode, _, _, kinfo1) = arch::user::observed_exception();
-                if kcode != crate::ke::seh::STATUS_ACCESS_VIOLATION || kinfo1 != dpc_guard_va {
+                if kcode != crate::kcore::seh::STATUS_ACCESS_VIOLATION || kinfo1 != dpc_guard_va {
                     return Err(
                         "Ring 3 read of kernel-stack guard did not raise STATUS_ACCESS_VIOLATION",
                     );
@@ -1387,10 +1391,12 @@ nk_user_stub_cb_end:
                     let len = (&raw const nk_user_stub_spin_end)
                         .offset_from(&raw const nk_user_stub_spin)
                         as usize;
-                    let dst = mm::phys_to_virt(code_pa);
+                    let dst = memory::phys_to_virt(code_pa);
                     core::ptr::copy_nonoverlapping(&raw const nk_user_stub_spin, dst, len);
-                    arch::sync_icache(dst, mm::PAGE_SIZE);
-                    mm::phys_to_virt(data_pa).cast::<u32>().write_volatile(0);
+                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    memory::phys_to_virt(data_pa)
+                        .cast::<u32>()
+                        .write_volatile(0);
                 }
                 let t = thread::create_unstarted(
                     enter_user_trampoline,
@@ -1404,7 +1410,7 @@ nk_user_stub_cb_end:
                     t.begin();
                     // Wait up to 200 ms for EL0 to enter the spin loop.
                     for _ in 0..200 {
-                        if mm::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
+                        if memory::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
                             break;
                         }
                         let mut delay = -10_000i64;
@@ -1436,9 +1442,9 @@ nk_user_stub_cb_end:
 
     pub(super) fn run_vm() -> Result<(), &'static str> {
         use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
-        use crate::svc::zw;
+        use crate::syscall::zw;
         use core::ffi::c_void;
-        use nk_mm::protect::*;
+        use nk_memory::protect::*;
         use nk_ntabi::io::IO_WRITE_ACCESS;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
@@ -1464,7 +1470,7 @@ nk_user_stub_cb_end:
                 let cur = (-1isize) as *mut c_void;
                 // 1. Reserve 4 pages (16 KiB).
                 let mut base: *mut c_void = core::ptr::null_mut();
-                let mut size: usize = 4 * mm::PAGE_SIZE;
+                let mut size: usize = 4 * memory::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut base,
@@ -1473,7 +1479,7 @@ nk_user_stub_cb_end:
                     MEM_RESERVE,
                     PAGE_READWRITE,
                 );
-                if st != STATUS_SUCCESS || base.is_null() || size != 4 * mm::PAGE_SIZE {
+                if st != STATUS_SUCCESS || base.is_null() || size != 4 * memory::PAGE_SIZE {
                     return Err("ZwAllocateVirtualMemory(MEM_RESERVE) failed");
                 }
                 // Verify query reports MEM_RESERVE.
@@ -1489,15 +1495,15 @@ nk_user_stub_cb_end:
                 );
                 if st != STATUS_SUCCESS
                     || mbi.State != MEM_RESERVE
-                    || mbi.RegionSize != (4 * mm::PAGE_SIZE) as u64
+                    || mbi.RegionSize != (4 * memory::PAGE_SIZE) as u64
                     || mbi.Type != MEM_PRIVATE
                 {
                     return Err("ZwQueryVirtualMemory(MEM_RESERVE) mismatch");
                 }
 
                 // 2. Commit middle 2 pages (pages 1..3) as PAGE_READWRITE.
-                let mut cbase = base.wrapping_byte_add(mm::PAGE_SIZE);
-                let mut csize = 2 * mm::PAGE_SIZE;
+                let mut cbase = base.wrapping_byte_add(memory::PAGE_SIZE);
+                let mut csize = 2 * memory::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut cbase,
@@ -1506,7 +1512,7 @@ nk_user_stub_cb_end:
                     MEM_COMMIT,
                     PAGE_READWRITE,
                 );
-                if st != STATUS_SUCCESS || csize != 2 * mm::PAGE_SIZE {
+                if st != STATUS_SUCCESS || csize != 2 * memory::PAGE_SIZE {
                     return Err("ZwAllocateVirtualMemory(MEM_COMMIT) failed");
                 }
 
@@ -1522,7 +1528,7 @@ nk_user_stub_cb_end:
                 if st != STATUS_SUCCESS
                     || mbi.State != MEM_COMMIT
                     || mbi.Protect != PAGE_READWRITE
-                    || mbi.RegionSize != (2 * mm::PAGE_SIZE) as u64
+                    || mbi.RegionSize != (2 * memory::PAGE_SIZE) as u64
                 {
                     return Err("ZwQueryVirtualMemory(MEM_COMMIT) mismatch");
                 }
@@ -1542,7 +1548,7 @@ nk_user_stub_cb_end:
 
                 // 4. Protect to PAGE_WRITECOPY -> writing must CoW to a NEW frame!
                 let mut pbase = cbase;
-                let mut psize = mm::PAGE_SIZE;
+                let mut psize = memory::PAGE_SIZE;
                 let mut old_prot = 0u32;
                 let st = zw::ZwProtectVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -1621,9 +1627,12 @@ nk_user_stub_cb_end:
                     return Err("ZwProtectVirtualMemory(PAGE_GUARD) failed");
                 }
                 // First fault via `handle_fault` returns GuardViolation and clears PAGE_GUARD.
-                let first =
-                    mm::vm::handle_fault(cbase.addr() as u64, nk_mm::pte::Access::Read, true);
-                if first != mm::vm::UserFault::GuardViolation {
+                let first = memory::vm::handle_fault(
+                    cbase.addr() as u64,
+                    nk_memory::pte::Access::Read,
+                    true,
+                );
+                if first != memory::vm::UserFault::GuardViolation {
                     return Err("PAGE_GUARD first touch did not return GuardViolation");
                 }
                 let _ = STATUS_GUARD_PAGE_VIOLATION;
@@ -1637,14 +1646,15 @@ nk_user_stub_cb_end:
                 }
 
                 // 7. MmProbeAndLockPages on an untouched demand-zero committed page (page 2).
-                let page2 = cbase.wrapping_byte_add(mm::PAGE_SIZE);
-                let mdl = IoAllocateMdl(page2, mm::PAGE_SIZE as u32, 0, 0, core::ptr::null_mut());
+                let page2 = cbase.wrapping_byte_add(memory::PAGE_SIZE);
+                let mdl =
+                    IoAllocateMdl(page2, memory::PAGE_SIZE as u32, 0, 0, core::ptr::null_mut());
                 if mdl.is_null() {
                     return Err("IoAllocateMdl failed");
                 }
                 let lock_res = probe_and_lock(
                     mdl,
-                    crate::svc::capture::PreviousMode::User,
+                    crate::syscall::capture::PreviousMode::User,
                     IO_WRITE_ACCESS,
                 );
                 if lock_res.is_ok() {
@@ -1666,7 +1676,7 @@ nk_user_stub_cb_end:
                     Value: (&raw mut req).addr() as u64,
                 };
                 let mut ebase: *mut c_void = core::ptr::null_mut();
-                let mut esize: usize = mm::PAGE_SIZE;
+                let mut esize: usize = memory::PAGE_SIZE;
                 let st = zw::ZwAllocateVirtualMemoryEx(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ebase,
@@ -1712,7 +1722,7 @@ nk_user_stub_cb_end:
 
                 // 8b. MmCopyVirtualMemory round-trip across user pages.
                 let mut copied = 0usize;
-                let st_cpy = mm::vm::MmCopyVirtualMemory(
+                let st_cpy = memory::vm::MmCopyVirtualMemory(
                     proc.cast(),
                     ebase.cast_const(),
                     proc.cast(),
@@ -1735,7 +1745,8 @@ nk_user_stub_cb_end:
                 }
 
                 // 8c. MmSecureVirtualMemory blocks free and incompatible protect until released.
-                let sec_h = mm::vm::MmSecureVirtualMemory(ebase, mm::PAGE_SIZE, PAGE_READWRITE);
+                let sec_h =
+                    memory::vm::MmSecureVirtualMemory(ebase, memory::PAGE_SIZE, PAGE_READWRITE);
                 if sec_h.is_null() {
                     return Err("MmSecureVirtualMemory returned null");
                 }
@@ -1748,7 +1759,7 @@ nk_user_stub_cb_end:
                     MEM_RELEASE,
                 );
                 let mut prot_b = ebase;
-                let mut prot_s = mm::PAGE_SIZE;
+                let mut prot_s = memory::PAGE_SIZE;
                 let mut old_p = 0u32;
                 let prot_blocked = zw::ZwProtectVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -1757,7 +1768,7 @@ nk_user_stub_cb_end:
                     PAGE_READONLY,
                     &raw mut old_p,
                 );
-                mm::vm::MmUnsecureVirtualMemory(sec_h);
+                memory::vm::MmUnsecureVirtualMemory(sec_h);
                 if free_blocked != nk_ntabi::status::STATUS_UNABLE_TO_FREE_VM
                     || prot_blocked != nk_ntabi::status::STATUS_CONFLICTING_ADDRESSES
                 {
@@ -1767,7 +1778,7 @@ nk_user_stub_cb_end:
                 // 8d. ZwLockVirtualMemory / ZwUnlockVirtualMemory residency &
                 // idempotent MAP_PROCESS semantics + PAGE_NOACCESS rejection.
                 let mut lb = ebase;
-                let mut ls = mm::PAGE_SIZE;
+                let mut ls = memory::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1782,7 +1793,7 @@ nk_user_stub_cb_end:
                 // Fresh committed demand-zero page: locking must establish
                 // hardware residency (present PTE) without touching it first.
                 let mut dz_base: *mut c_void = core::ptr::null_mut();
-                let mut dz_size: usize = mm::PAGE_SIZE;
+                let mut dz_size: usize = memory::PAGE_SIZE;
                 if zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut dz_base,
@@ -1795,7 +1806,7 @@ nk_user_stub_cb_end:
                     return Err("ZwAllocateVirtualMemory for lock residency test failed");
                 }
                 lb = dz_base;
-                ls = mm::PAGE_SIZE;
+                ls = memory::PAGE_SIZE;
                 if zw::ZwLockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1806,24 +1817,25 @@ nk_user_stub_cb_end:
                     return Err("ZwLockVirtualMemory on demand-zero page failed");
                 }
                 // Verify PTE is now hardware-present!
-                let present_after_lock = crate::ps::process::with_active_address_space(|proc| {
-                    let sp = proc
-                        .space()
-                        .ok_or("no address space in lock residency check")?;
-                    let g = sp.lock();
-                    Ok(nk_mm::pt::Arch::present(
-                        &crate::arch::pt_arch(),
-                        g.read_pte(dz_base.addr() as u64),
-                    ))
-                })
-                .ok_or("no current process in lock residency check")??;
+                let present_after_lock =
+                    crate::process::process::with_active_address_space(|proc| {
+                        let sp = proc
+                            .space()
+                            .ok_or("no address space in lock residency check")?;
+                        let g = sp.lock();
+                        Ok(nk_memory::pt::Arch::present(
+                            &crate::arch::pt_arch(),
+                            g.read_pte(dz_base.addr() as u64),
+                        ))
+                    })
+                    .ok_or("no current process in lock residency check")??;
                 if !present_after_lock {
                     return Err("ZwLockVirtualMemory did not establish hardware residency");
                 }
                 // Second MAP_PROCESS lock is idempotent: a single unlock must
                 // clear it, and a second unlock must return STATUS_NOT_LOCKED.
                 lb = dz_base;
-                ls = mm::PAGE_SIZE;
+                ls = memory::PAGE_SIZE;
                 if zw::ZwLockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1834,7 +1846,7 @@ nk_user_stub_cb_end:
                     return Err("repeated ZwLockVirtualMemory(MAP_PROCESS) failed");
                 }
                 lb = dz_base;
-                ls = mm::PAGE_SIZE;
+                ls = memory::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1845,7 +1857,7 @@ nk_user_stub_cb_end:
                     return Err("ZwUnlockVirtualMemory after repeated lock failed");
                 }
                 lb = dz_base;
-                ls = mm::PAGE_SIZE;
+                ls = memory::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1857,7 +1869,7 @@ nk_user_stub_cb_end:
                 }
                 // PAGE_NOACCESS committed page must be rejected by ZwLockVirtualMemory.
                 let mut na_base = dz_base;
-                let mut na_size = mm::PAGE_SIZE;
+                let mut na_size = memory::PAGE_SIZE;
                 let mut old_prot = 0u32;
                 if zw::ZwProtectVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -1870,7 +1882,7 @@ nk_user_stub_cb_end:
                     return Err("ZwProtectVirtualMemory(PAGE_NOACCESS) failed");
                 }
                 lb = dz_base;
-                ls = mm::PAGE_SIZE;
+                ls = memory::PAGE_SIZE;
                 if zw::ZwLockVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut lb,
@@ -1891,13 +1903,13 @@ nk_user_stub_cb_end:
 
                 // 8e. MEM_WRITE_WATCH + ZwGetWriteWatch + ZwResetWriteWatch.
                 let mut ww_base: *mut c_void = core::ptr::null_mut();
-                let mut ww_size: usize = 2 * mm::PAGE_SIZE;
+                let mut ww_size: usize = 2 * memory::PAGE_SIZE;
                 let st_ww = zw::ZwAllocateVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut ww_base,
                     0,
                     &raw mut ww_size,
-                    MEM_RESERVE | MEM_COMMIT | nk_mm::protect::MEM_WRITE_WATCH,
+                    MEM_RESERVE | MEM_COMMIT | nk_memory::protect::MEM_WRITE_WATCH,
                     PAGE_READWRITE,
                 );
                 if st_ww != STATUS_SUCCESS || ww_base.is_null() {
@@ -1919,7 +1931,7 @@ nk_user_stub_cb_end:
                     nk_ntabi::ob::Handle::from_raw(cur),
                     1, // WRITE_WATCH_FLAG_RESET
                     ww_base,
-                    2 * mm::PAGE_SIZE,
+                    2 * memory::PAGE_SIZE,
                     addrs.as_mut_ptr().cast(),
                     &raw mut count,
                     &raw mut gran,
@@ -1929,7 +1941,7 @@ nk_user_stub_cb_end:
                     nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
-                    2 * mm::PAGE_SIZE,
+                    2 * memory::PAGE_SIZE,
                     addrs.as_mut_ptr().cast(),
                     &raw mut count2,
                     &raw mut gran,
@@ -1939,7 +1951,7 @@ nk_user_stub_cb_end:
                 // still reports `PAGE_READWRITE` on both clean page 0 (post-reset)
                 // and read-faulted page 1, and that `VirtualProtect` preserves
                 // both the reported `old_protect` and write-watch tracking.
-                user_read_pod::<u32>(ww_base.addr() + mm::PAGE_SIZE).ok();
+                user_read_pod::<u32>(ww_base.addr() + memory::PAGE_SIZE).ok();
                 let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
                 let mut ww_ret = 0usize;
                 let st_q0 = zw::ZwQueryVirtualMemory(
@@ -1952,12 +1964,12 @@ nk_user_stub_cb_end:
                 );
                 if st_q0 != STATUS_SUCCESS
                     || ww_mbi.Protect != PAGE_READWRITE
-                    || ww_mbi.RegionSize < 2 * mm::PAGE_SIZE as u64
+                    || ww_mbi.RegionSize < 2 * memory::PAGE_SIZE as u64
                 {
                     return Err("MEM_WRITE_WATCH VirtualQuery lost PAGE_READWRITE");
                 }
                 let mut prot_base = ww_base;
-                let mut prot_size = mm::PAGE_SIZE;
+                let mut prot_size = memory::PAGE_SIZE;
                 let mut prot_old = 0u32;
                 let st_pr = zw::ZwProtectVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
@@ -1981,7 +1993,7 @@ nk_user_stub_cb_end:
                     nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
-                    2 * mm::PAGE_SIZE,
+                    2 * memory::PAGE_SIZE,
                     addrs.as_mut_ptr().cast(),
                     &raw mut count3,
                     &raw mut gran,
@@ -1989,14 +2001,14 @@ nk_user_stub_cb_end:
                 let st_rw = zw::ZwResetWriteWatch(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     ww_base,
-                    2 * mm::PAGE_SIZE,
+                    2 * memory::PAGE_SIZE,
                 );
                 let mut count4 = addrs.len();
                 let st_gw4 = zw::ZwGetWriteWatch(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     0,
                     ww_base,
-                    2 * mm::PAGE_SIZE,
+                    2 * memory::PAGE_SIZE,
                     addrs.as_mut_ptr().cast(),
                     &raw mut count4,
                     &raw mut gran,
@@ -2010,7 +2022,7 @@ nk_user_stub_cb_end:
                 );
                 if st_gw1 != STATUS_SUCCESS
                     || count != 1
-                    || gran != mm::PAGE_SIZE as u32
+                    || gran != memory::PAGE_SIZE as u32
                     || st_gw2 != STATUS_SUCCESS
                     || count2 != 0
                     || st_gw3 != STATUS_SUCCESS
@@ -2023,19 +2035,20 @@ nk_user_stub_cb_end:
                 }
 
                 // 8f. MmMdlPagesAreZero.
-                let zbuf = mm::pool::alloc_zeroed(mm::PAGE_SIZE, u32::from_le_bytes(*b"TstZ"));
+                let zbuf =
+                    memory::pool::alloc_zeroed(memory::PAGE_SIZE, u32::from_le_bytes(*b"TstZ"));
                 if zbuf.is_null() {
                     return Err("pool alloc for MmMdlPagesAreZero failed");
                 }
                 let zmdl = crate::io::mdl::IoAllocateMdl(
                     zbuf.cast(),
-                    mm::PAGE_SIZE as u32,
+                    memory::PAGE_SIZE as u32,
                     0,
                     0,
                     core::ptr::null_mut(),
                 );
                 if zmdl.is_null() {
-                    mm::pool::free(zbuf).ok();
+                    memory::pool::free(zbuf).ok();
                     return Err("IoAllocateMdl for MmMdlPagesAreZero failed");
                 }
                 crate::io::mdl::MmBuildMdlForNonPagedPool(zmdl);
@@ -2043,14 +2056,14 @@ nk_user_stub_cb_end:
                 zbuf.add(123).write(0x5A);
                 let not_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
                 crate::io::mdl::IoFreeMdl(zmdl);
-                mm::pool::free(zbuf).ok();
+                memory::pool::free(zbuf).ok();
                 if all_zero != 1 || not_zero != 0 {
                     return Err("MmMdlPagesAreZero returned wrong result");
                 }
 
                 // 9. Decommit page 1 and release both VADs cleanly.
                 let mut dbase = cbase;
-                let mut dsize = mm::PAGE_SIZE;
+                let mut dsize = memory::PAGE_SIZE;
                 if zw::ZwFreeVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
                     &raw mut dbase,
@@ -2168,9 +2181,9 @@ nk_user_stub_cb_end:
     }
 
     pub(super) fn run_section() -> Result<(), &'static str> {
-        use crate::svc::zw;
+        use crate::syscall::zw;
         use core::ffi::c_void;
-        use nk_mm::protect::*;
+        use nk_memory::protect::*;
         use nk_ntabi::io::UNICODE_STRING;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
@@ -2211,7 +2224,7 @@ nk_user_stub_cb_end:
                     SecurityDescriptor: core::ptr::null_mut(),
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
-                let max_sz: i64 = (2 * mm::PAGE_SIZE) as i64;
+                let max_sz: i64 = (2 * memory::PAGE_SIZE) as i64;
                 let mut sec_h = nk_ntabi::ob::Handle::NULL;
                 let st = zw::ZwCreateSection(
                     &raw mut sec_h,
@@ -2322,9 +2335,9 @@ nk_user_stub_cb_end:
                 }
 
                 // Extend section and unmap all 3 views.
-                let mut new_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
+                let mut new_sz: i64 = (4 * memory::PAGE_SIZE) as i64;
                 if zw::ZwExtendSection(sec_h, &raw mut new_sz) != STATUS_SUCCESS
-                    || new_sz != (4 * mm::PAGE_SIZE) as i64
+                    || new_sz != (4 * memory::PAGE_SIZE) as i64
                 {
                     return Err("ZwExtendSection failed");
                 }
@@ -2345,7 +2358,7 @@ nk_user_stub_cb_end:
                 let pe_bytes = synthetic_pe_image(pref);
                 let img_name: alloc::vec::Vec<u16> =
                     "\\Device\\Test\\synth.exe".encode_utf16().collect();
-                let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
+                let img_sec = memory::view::create_image_section_from_bytes(&img_name, &pe_bytes)
                     .map_err(|_| "create_image_section_from_bytes failed")?;
                 // Crafted PE whose `.reloc` directory exceeds file size / cap must be
                 // rejected with `STATUS_INVALID_IMAGE_FORMAT` before allocating pool.
@@ -2353,12 +2366,12 @@ nk_user_stub_cb_end:
                 reloc_bomb[0x98 + 56..0x98 + 60].copy_from_slice(&0x0200_4000u32.to_le_bytes());
                 reloc_bomb[0x98 + 116 + 5 * 8..0x98 + 120 + 5 * 8]
                     .copy_from_slice(&0x0200_0000u32.to_le_bytes());
-                if mm::view::create_image_section_from_bytes(&img_name, &reloc_bomb).err()
+                if memory::view::create_image_section_from_bytes(&img_name, &reloc_bomb).err()
                     != Some(nk_ntabi::status::STATUS_INVALID_IMAGE_FORMAT)
                 {
                     return Err("oversized virtual .reloc directory was not rejected");
                 }
-                let img_info = mm::view::image_info(img_sec.as_ptr())
+                let img_info = memory::view::image_info(img_sec.as_ptr())
                     .ok_or("missing SECTION_IMAGE_INFORMATION")?;
                 if img_info.TransferAddress != pref + 0x1000
                     || img_info.SubSystemType != 1
@@ -2369,7 +2382,7 @@ nk_user_stub_cb_end:
                 let _ = SECTION_IMAGE_INFORMATION_CLASS;
 
                 // First mapping lands at preferred base (`STATUS_SUCCESS`).
-                let (base1, sz1, st1) = mm::view::map_view_in_space(
+                let (base1, sz1, st1) = memory::view::map_view_in_space(
                     img_sec.as_ptr(),
                     space,
                     0,
@@ -2377,14 +2390,14 @@ nk_user_stub_cb_end:
                     0,
                     0,
                     PAGE_EXECUTE_READ,
-                    nk_mm::vad::USER_PROBE_VA,
+                    nk_memory::vad::USER_PROBE_VA,
                 )
                 .map_err(|_| "map image view #1 failed")?;
                 if st1 != STATUS_SUCCESS || base1 != pref || sz1 != 0x4000 {
                     return Err("image view #1 did not land at preferred base");
                 }
                 // Second mapping cannot take `pref` -> relocated with `STATUS_IMAGE_NOT_AT_BASE`!
-                let (base2, sz2, st2) = mm::view::map_view_in_space(
+                let (base2, sz2, st2) = memory::view::map_view_in_space(
                     img_sec.as_ptr(),
                     space,
                     0,
@@ -2392,7 +2405,7 @@ nk_user_stub_cb_end:
                     0,
                     0,
                     PAGE_EXECUTE_READ,
-                    nk_mm::vad::USER_PROBE_VA,
+                    nk_memory::vad::USER_PROBE_VA,
                 )
                 .map_err(|_| "map image view #2 failed")?;
                 if st2 != STATUS_IMAGE_NOT_AT_BASE || base2 == pref || sz2 != 0x4000 {
@@ -2435,27 +2448,29 @@ nk_user_stub_cb_end:
     /// uncontested view, AND does not unmap a replacement view mapped at the
     /// same VA after a concurrent unmap + remap.
     fn check_pending_view_generation() -> Result<(), &'static str> {
-        use nk_mm::protect::PAGE_READWRITE;
+        use nk_memory::protect::PAGE_READWRITE;
 
-        let mut space = mm::space::AddressSpace::new()
+        let mut space = memory::space::AddressSpace::new()
             .ok_or("AddressSpace::new failed for PendingView test")?;
-        let sec_a = mm::view::create_pagefile_section(mm::PAGE_SIZE as u64, PAGE_READWRITE, true)
-            .map_err(|_| "PendingView test create_pagefile_section A failed")?;
-        let sec_b = mm::view::create_pagefile_section(mm::PAGE_SIZE as u64, PAGE_READWRITE, true)
-            .map_err(|_| "PendingView test create_pagefile_section B failed")?;
+        let sec_a =
+            memory::view::create_pagefile_section(memory::PAGE_SIZE as u64, PAGE_READWRITE, true)
+                .map_err(|_| "PendingView test create_pagefile_section A failed")?;
+        let sec_b =
+            memory::view::create_pagefile_section(memory::PAGE_SIZE as u64, PAGE_READWRITE, true)
+                .map_err(|_| "PendingView test create_pagefile_section B failed")?;
         const TARGET_VA: u64 = 0x1000_0000;
 
         // 1. Uncontested rollback: dropping `pending_uncontested` unmaps `TARGET_VA`.
-        let (pending_uncontested, _) = mm::view::map_view_in_space_pending(
+        let (pending_uncontested, _) = memory::view::map_view_in_space_pending(
             &sec_a,
             &space,
             TARGET_VA,
             0,
-            mm::PAGE_SIZE as u64,
+            memory::PAGE_SIZE as u64,
             0,
             0,
             PAGE_READWRITE,
-            nk_mm::vad::USER_PROBE_VA,
+            nk_memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView uncontested map failed")?;
         drop(pending_uncontested);
@@ -2470,33 +2485,33 @@ nk_user_stub_cb_end:
 
         // 2. Concurrent unmap + remap at the exact same VA before rollback:
         //    dropping `pending_a` must leave `sec_b` mapped intact.
-        let (pending_a, _) = mm::view::map_view_in_space_pending(
+        let (pending_a, _) = memory::view::map_view_in_space_pending(
             &sec_a,
             &space,
             TARGET_VA,
             0,
-            mm::PAGE_SIZE as u64,
+            memory::PAGE_SIZE as u64,
             0,
             0,
             PAGE_READWRITE,
-            nk_mm::vad::USER_PROBE_VA,
+            nk_memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView map A failed")?;
-        if mm::view::unmap_view_in_space(&space, TARGET_VA) != STATUS_SUCCESS {
+        if memory::view::unmap_view_in_space(&space, TARGET_VA) != STATUS_SUCCESS {
             drop(pending_a);
             space.destroy();
             return Err("simulated concurrent unmap of view A failed");
         }
-        let (pending_b, _) = mm::view::map_view_in_space_pending(
+        let (pending_b, _) = memory::view::map_view_in_space_pending(
             &sec_b,
             &space,
             TARGET_VA,
             0,
-            mm::PAGE_SIZE as u64,
+            memory::PAGE_SIZE as u64,
             0,
             0,
             PAGE_READWRITE,
-            nk_mm::vad::USER_PROBE_VA,
+            nk_memory::vad::USER_PROBE_VA,
         )
         .map_err(|_| "PendingView map B at same VA failed")?;
         let gen_b = pending_b.generation();
@@ -2517,16 +2532,16 @@ nk_user_stub_cb_end:
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn run_session() -> Result<(), &'static str> {
-        use crate::mm::session::{
+        use crate::memory::session::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
             SESSION_VIEW_BASE,
         };
-        use crate::mm::view::MmCreateSection;
-        use crate::ob::object;
-        use crate::ps::session as ps_session;
+        use crate::memory::view::MmCreateSection;
+        use crate::object::object;
+        use crate::process::session as ps_session;
         use crate::rtl::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
         use core::ffi::c_void;
-        use nk_mm::protect::PAGE_READWRITE;
+        use nk_memory::protect::PAGE_READWRITE;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{SEC_COMMIT, SEC_RESERVE};
         use nk_ntabi::status::STATUS_SUCCESS;
@@ -2580,9 +2595,9 @@ nk_user_stub_cb_end:
         }
 
         // Create two independent 2-page sections: one SEC_RESERVE (Session 1), one SEC_COMMIT (Session 2).
-        let max_sz = (2 * mm::PAGE_SIZE) as i64;
-        let mut sec1: *mut mm::section::Section = core::ptr::null_mut();
-        let mut sec2: *mut mm::section::Section = core::ptr::null_mut();
+        let max_sz = (2 * memory::PAGE_SIZE) as i64;
+        let mut sec1: *mut memory::section::Section = core::ptr::null_mut();
+        let mut sec2: *mut memory::section::Section = core::ptr::null_mut();
         // SAFETY: valid kernel pointers.
         let st1 = unsafe {
             MmCreateSection(
@@ -2636,7 +2651,7 @@ nk_user_stub_cb_end:
             let st = unsafe { MmMapViewInSessionSpace(sec1, &raw mut base1, &raw mut vs1) };
             let step1 = if st != STATUS_SUCCESS || base1.addr() as u64 != SESSION_VIEW_BASE {
                 Err("Session 1 MmMapViewInSessionSpace failed")
-            } else if MmCommitSessionMappedView(base1, mm::PAGE_SIZE) != STATUS_SUCCESS {
+            } else if MmCommitSessionMappedView(base1, memory::PAGE_SIZE) != STATUS_SUCCESS {
                 Err("Session 1 MmCommitSessionMappedView failed")
             } else {
                 // SAFETY: page 0 of `base1` was just committed in Session 1.
@@ -2702,8 +2717,8 @@ nk_user_stub_cb_end:
                     crate::rtl::heap::RtlCreateHeap(
                         0,
                         base2,
-                        2 * mm::PAGE_SIZE,
-                        2 * mm::PAGE_SIZE,
+                        2 * memory::PAGE_SIZE,
+                        2 * memory::PAGE_SIZE,
                         core::ptr::null_mut(),
                         core::ptr::null(),
                     )
@@ -2793,11 +2808,11 @@ nk_user_stub_cb_end:
     }
 
     pub(super) fn run_callback() -> Result<(), &'static str> {
-        use crate::ps::win32::{
+        use crate::process::win32::{
             self, CALLOUT_PROCESS, CALLOUT_THREAD, PsEstablishWin32Callouts,
             Win32ProcessCalloutParams, Win32ThreadCalloutParams,
         };
-        use crate::svc::shadow::{KeAddSystemServiceTable, KeRemoveSystemServiceTable};
+        use crate::syscall::shadow::{KeAddSystemServiceTable, KeRemoveSystemServiceTable};
         use core::ffi::c_void;
         use core::sync::atomic::{AtomicU32, Ordering};
         use nk_ntabi::status::{
@@ -3064,13 +3079,13 @@ nk_user_stub_cb_end:
             win32::clear_for_test();
             return Err("cbtest process has no AddressSpace");
         };
-        let Some(code_frame) = mm::OwnedFrame::alloc() else {
+        let Some(code_frame) = memory::OwnedFrame::alloc() else {
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("OOM allocating cbtest code frame");
         };
-        let Some(data_frame) = mm::OwnedFrame::alloc() else {
+        let Some(data_frame) = memory::OwnedFrame::alloc() else {
             drop(code_frame);
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
@@ -3113,7 +3128,7 @@ nk_user_stub_cb_end:
         arch::user::set_test_callback_dispatcher(0);
 
         let verify_res = run_res.and_then(|()| {
-            let data = mm::phys_to_virt(data_pa);
+            let data = memory::phys_to_virt(data_pa);
             // SAFETY: `data_pa` is our owned physical frame readable through HHDM.
             let (no_cb_st, d1_in, d1_ret, regs_ok, d2_ret) = unsafe {
                 (
@@ -3209,11 +3224,11 @@ nk_user_stub_cb_end:
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
     pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
-        use crate::mm::view::MmCreateSection;
-        use crate::svc::zw;
+        use crate::memory::view::MmCreateSection;
+        use crate::syscall::zw;
         use core::ffi::c_void;
         use core::mem::MaybeUninit;
-        use nk_mm::protect::{
+        use nk_memory::protect::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
         };
         use nk_ntabi::ke::KAPC_STATE;
@@ -3226,27 +3241,28 @@ nk_user_stub_cb_end:
         };
 
         // 1. M-16: `MmIsIoSpaceActive` tracks real active I/O space mappings.
-        if mm::MmIsIoSpaceActive(-1, 4096) != 0 || mm::MmIsIoSpaceActive(0x1000, 0) != 0 {
+        if memory::MmIsIoSpaceActive(-1, 4096) != 0 || memory::MmIsIoSpaceActive(0x1000, 0) != 0 {
             return Err("MmIsIoSpaceActive accepted invalid range");
         }
-        let test_pa = mm::alloc_frames(1).ok_or("no frame for MmIsIoSpaceActive test")?;
-        if mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE) != 0 {
+        let test_pa = memory::alloc_frames(1).ok_or("no frame for MmIsIoSpaceActive test")?;
+        if memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE) != 0 {
             // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(test_pa, 1) };
+            unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmIsIoSpaceActive reported unmapped PA as active");
         }
-        let mapped_io = mm::io::MmMapIoSpaceEx(test_pa as i64, mm::PAGE_SIZE, PAGE_READWRITE);
+        let mapped_io =
+            memory::io::MmMapIoSpaceEx(test_pa as i64, memory::PAGE_SIZE, PAGE_READWRITE);
         if mapped_io.is_null() {
             // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(test_pa, 1) };
+            unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmMapIoSpaceEx failed");
         }
-        let active_while_mapped = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
+        let active_while_mapped = memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE);
         // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
-        unsafe { mm::io::MmUnmapIoSpace(mapped_io, mm::PAGE_SIZE) };
-        let active_after_unmap = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
+        unsafe { memory::io::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
+        let active_after_unmap = memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE);
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(test_pa, 1) };
+        unsafe { memory::free_frames(test_pa, 1) };
         if active_while_mapped != 1 || active_after_unmap != 0 {
             return Err("MmIsIoSpaceActive did not reflect MmMapIoSpaceEx/MmUnmapIoSpace state");
         }
@@ -3262,7 +3278,7 @@ nk_user_stub_cb_end:
         let cur = (-1isize) as *mut c_void;
         let vm_res = (|| -> Result<(), &'static str> {
             // 2a. M-01: 64 TiB commit fails fast with STATUS_COMMITMENT_LIMIT and 0 frame churn.
-            let frames_before = mm::free_frame_count();
+            let frames_before = memory::free_frame_count();
             let mut huge_base: *mut c_void = core::ptr::null_mut();
             let mut huge_sz: usize = 64usize << 40; // 64 TiB
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
@@ -3279,7 +3295,7 @@ nk_user_stub_cb_end:
             if st_huge != STATUS_COMMITMENT_LIMIT {
                 return Err("64 TiB commit did not fail with STATUS_COMMITMENT_LIMIT");
             }
-            if mm::free_frame_count() != frames_before {
+            if memory::free_frame_count() != frames_before {
                 return Err("failed 64 TiB commit mutated free frame count");
             }
 
@@ -3306,7 +3322,7 @@ nk_user_stub_cb_end:
             }
 
             // 2b. M-02: 2 TiB reservation + O(1) query + sparse 1-page commit + release + PT prune.
-            let frames_pre_2tb = mm::free_frame_count();
+            let frames_pre_2tb = memory::free_frame_count();
             let mut tb_base: *mut c_void = core::ptr::null_mut();
             let mut tb_sz: usize = 2usize << 40; // 2 TiB
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
@@ -3368,7 +3384,7 @@ nk_user_stub_cb_end:
                 .cast::<u8>()
                 .wrapping_add(1usize << 30)
                 .cast::<c_void>();
-            let mut one_sz = mm::PAGE_SIZE;
+            let mut one_sz = memory::PAGE_SIZE;
             // SAFETY: committing 1 page inside 2 TiB VAD.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -3420,7 +3436,7 @@ nk_user_stub_cb_end:
             {
                 return Err("releasing 2 TiB VAD failed");
             }
-            if mm::free_frame_count() != frames_pre_2tb {
+            if memory::free_frame_count() != frames_pre_2tb {
                 return Err("2 TiB VAD release leaked data or intermediate page-table frames");
             }
 
@@ -3457,7 +3473,7 @@ nk_user_stub_cb_end:
             // SAFETY: both initialized above.
             let (m0, m1) = unsafe { (m0.assume_init(), m1.assume_init()) };
             if m0.State != MEM_COMMIT
-                || m0.RegionSize != mm::PAGE_SIZE as u64
+                || m0.RegionSize != memory::PAGE_SIZE as u64
                 || m0.Protect != PAGE_READONLY
             {
                 return Err("KUSD page 0 query did not report 4 KiB COMMIT RO");
@@ -3475,7 +3491,7 @@ nk_user_stub_cb_end:
 
             // 2d. M-03: VirtualLock working-set quota returns STATUS_WORKING_SET_QUOTA.
             let mut ql_base: *mut c_void = core::ptr::null_mut();
-            let mut ql_sz: usize = 300 * mm::PAGE_SIZE;
+            let mut ql_sz: usize = 300 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -3518,7 +3534,7 @@ nk_user_stub_cb_end:
             }
 
             // 2e. M-14: MEM_COMMIT rejected on non-SEC_RESERVE mapped view + section max-prot check.
-            let ro_sec_sz: i64 = mm::PAGE_SIZE as i64;
+            let ro_sec_sz: i64 = memory::PAGE_SIZE as i64;
             let mut ro_sec = nk_ntabi::ob::Handle::NULL;
             // SAFETY: kernel-mode ZwCreateSection(PAGE_READONLY | SEC_COMMIT).
             if unsafe {
@@ -3536,7 +3552,7 @@ nk_user_stub_cb_end:
                 return Err("creating RO SEC_COMMIT section failed");
             }
             let mut ro_view: *mut c_void = core::ptr::null_mut();
-            let mut ro_vsz: usize = mm::PAGE_SIZE;
+            let mut ro_vsz: usize = memory::PAGE_SIZE;
             // SAFETY: mapping RO view.
             let st_map = unsafe {
                 zw::ZwMapViewOfSection(
@@ -3557,7 +3573,7 @@ nk_user_stub_cb_end:
                 return Err("mapping RO view failed");
             }
             let mut c_va = ro_view;
-            let mut c_sz = mm::PAGE_SIZE;
+            let mut c_sz = memory::PAGE_SIZE;
             // SAFETY: MEM_COMMIT on SEC_COMMIT mapped view must fail.
             let st_mc = unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -3570,7 +3586,7 @@ nk_user_stub_cb_end:
                 )
             };
             let mut p_va = ro_view;
-            let mut p_sz = mm::PAGE_SIZE;
+            let mut p_sz = memory::PAGE_SIZE;
             let mut old_p = 0u32;
             // SAFETY: upgrading RO section view to RW must fail with STATUS_SECTION_PROTECTION.
             let st_prot = unsafe {
@@ -3597,8 +3613,8 @@ nk_user_stub_cb_end:
 
             // 2f. M-06: NtProtectVirtualMemory(RO) on a data-file view survives working-set trim.
             let vol = super::super::nkfs::Volume::new()?;
-            let mut df_sec: *mut mm::section::Section = core::ptr::null_mut();
-            let df_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
+            let mut df_sec: *mut memory::section::Section = core::ptr::null_mut();
+            let df_sz: i64 = (4 * memory::PAGE_SIZE) as i64;
             // SAFETY: `vol.file` is a live NkFs `FILE_OBJECT`.
             let st_df = unsafe {
                 MmCreateSection(
@@ -3617,10 +3633,10 @@ nk_user_stub_cb_end:
             }
             let df_res = (|| -> Result<(), &'static str> {
                 let mut df_view: *mut c_void = core::ptr::null_mut();
-                let mut df_vsz: usize = mm::PAGE_SIZE;
+                let mut df_vsz: usize = memory::PAGE_SIZE;
                 // SAFETY: mapping data-file view via `MmMapViewOfSection`.
                 if unsafe {
-                    mm::view::MmMapViewOfSection(
+                    memory::view::MmMapViewOfSection(
                         df_sec,
                         proc.cast(),
                         &raw mut df_view,
@@ -3645,7 +3661,7 @@ nk_user_stub_cb_end:
                     return Err("initial RW write to data-file view failed");
                 }
                 let mut pb = df_view;
-                let mut ps = mm::PAGE_SIZE;
+                let mut ps = memory::PAGE_SIZE;
                 let mut op = 0u32;
                 // SAFETY: downgrade page to PAGE_READONLY.
                 if unsafe {
@@ -3665,7 +3681,7 @@ nk_user_stub_cb_end:
                     return Err("ZwProtectVirtualMemory(RO) on data-file view failed");
                 }
                 // Force working-set trim to demote the resident PTE back to `Prototype`.
-                let _ = mm::trim::trim_pass(64, true);
+                let _ = memory::trim::trim_pass(64, true);
                 let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
                 if user_write_pod(df_view.addr(), &bad).is_ok() {
                     // SAFETY: valid mapped view VA in current process.
@@ -3691,15 +3707,15 @@ nk_user_stub_cb_end:
             })();
             // SAFETY: owned section reference from `MmCreateSection`.
             unsafe { object::dereference(df_sec.cast()) };
-            mm::writer::flush_all();
-            let _ = mm::flush::purge_section(vol.sop(), None, false);
+            memory::writer::flush_all();
+            let _ = memory::flush::purge_section(vol.sop(), None, false);
             drop(vol);
             df_res?;
 
             // 2g. M-04: Allocate & fault 64 private pages, then verify exit-time teardown
             // frees them immediately while `proc_ref` is still held!
             let mut priv_base: *mut c_void = core::ptr::null_mut();
-            let mut priv_sz: usize = 64 * mm::PAGE_SIZE;
+            let mut priv_sz: usize = 64 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode ZwAllocateVirtualMemory.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -3715,7 +3731,7 @@ nk_user_stub_cb_end:
                 return Err("allocating 64 private pages for M-04 test failed");
             }
             for i in 0..64usize {
-                let p = priv_base.addr() + i * mm::PAGE_SIZE;
+                let p = priv_base.addr() + i * memory::PAGE_SIZE;
                 let v = (i as u64) + 1;
                 if user_write_pod(p, &v).is_err() {
                     return Err("faulting 64 private pages for M-04 test failed");
@@ -3729,9 +3745,9 @@ nk_user_stub_cb_end:
         vm_res?;
 
         // Process still holds 64 private pages + intermediate page tables.
-        let frames_before_exit = mm::free_frame_count();
-        crate::ps::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
-        let frames_after_exit = mm::free_frame_count();
+        let frames_before_exit = memory::free_frame_count();
+        crate::process::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
+        let frames_after_exit = memory::free_frame_count();
         if frames_after_exit < frames_before_exit + 64 {
             drop(proc_ref);
             return Err(
@@ -3742,8 +3758,8 @@ nk_user_stub_cb_end:
         //    live on PFN prototype subsections, trim cleanly to `Standby` /
         //    `ModifiedNoWrite`, and soft-fault back to the same physical frame.
         {
-            use nk_mm::pfn::Location;
-            use nk_mm::protect::PAGE_EXECUTE_READ;
+            use nk_memory::pfn::Location;
+            use nk_memory::protect::PAGE_EXECUTE_READ;
             use nk_ntabi::mm::SECTION_ALL_ACCESS;
 
             let p_ref = process::create_minimal(b"mmproto", process::system_ref(), false)
@@ -3762,11 +3778,11 @@ nk_user_stub_cb_end:
                 let pe_bytes = synthetic_pe_image(pref);
                 let img_name: alloc::vec::Vec<u16> =
                     "\\Device\\Test\\proto_trim.exe".encode_utf16().collect();
-                let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
+                let img_sec = memory::view::create_image_section_from_bytes(&img_name, &pe_bytes)
                     .map_err(|_| "create_image_section_from_bytes(proto_trim) failed")?;
                 // SAFETY: `img_sec` is a live section object and `p_space` is `p_body`'s space.
                 let (img_base, _img_sz, img_st) = unsafe {
-                    mm::view::map_view_in_space(
+                    memory::view::map_view_in_space(
                         img_sec.as_ptr(),
                         p_space,
                         0,
@@ -3774,7 +3790,7 @@ nk_user_stub_cb_end:
                         0,
                         0,
                         PAGE_EXECUTE_READ,
-                        nk_mm::vad::USER_PROBE_VA,
+                        nk_memory::vad::USER_PROBE_VA,
                     )
                 }
                 .map_err(|_| "map preferred SEC_IMAGE for PFN trim test failed")?;
@@ -3795,7 +3811,7 @@ nk_user_stub_cb_end:
                 let img_pa = p_space
                     .translate(text_va)
                     .ok_or("SEC_IMAGE .text not mapped after fault")?;
-                if mm::pfn::state(img_pa) != (Location::Active, 1, 1) {
+                if memory::pfn::state(img_pa) != (Location::Active, 1, 1) {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(
@@ -3805,9 +3821,9 @@ nk_user_stub_cb_end:
                     };
                     return Err("SEC_IMAGE .text frame is not PFN Active(1, 1)");
                 }
-                let _ = mm::trim::trim_pass(512, true);
+                let _ = memory::trim::trim_pass(512, true);
                 if p_space.translate(text_va).is_some()
-                    || mm::pfn::state(img_pa).0 != Location::Standby
+                    || memory::pfn::state(img_pa).0 != Location::Standby
                 {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -3820,7 +3836,7 @@ nk_user_stub_cb_end:
                 }
                 if user_read_pod::<u64>(text_va as usize).ok() != Some(text_before)
                     || p_space.translate(text_va) != Some(img_pa)
-                    || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
+                    || memory::pfn::state(img_pa) != (Location::Active, 1, 1)
                 {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -3842,7 +3858,7 @@ nk_user_stub_cb_end:
 
                 // 9b. `Pagefile` section -> fault & write -> trim -> `ModifiedNoWrite` -> soft-fault.
                 let mut pf_sec = nk_ntabi::ob::Handle::NULL;
-                let pf_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
+                let pf_sz: i64 = (4 * memory::PAGE_SIZE) as i64;
                 // SAFETY: kernel-mode ZwCreateSection for anonymous pagefile section.
                 let st_pf = unsafe {
                     zw::ZwCreateSection(
@@ -3859,7 +3875,7 @@ nk_user_stub_cb_end:
                     return Err("ZwCreateSection(pagefile PFN trim) failed");
                 }
                 let mut pf_base: *mut c_void = core::ptr::null_mut();
-                let mut pf_view_sz: usize = 4 * mm::PAGE_SIZE;
+                let mut pf_view_sz: usize = 4 * memory::PAGE_SIZE;
                 // SAFETY: kernel-mode ZwMapViewOfSection into attached `mmproto`.
                 let st_map = unsafe {
                     zw::ZwMapViewOfSection(
@@ -3892,7 +3908,7 @@ nk_user_stub_cb_end:
                 let pf_pa = p_space
                     .translate(pf_va)
                     .ok_or("pagefile section page not mapped after write")?;
-                if mm::pfn::state(pf_pa) != (Location::Active, 1, 1) {
+                if memory::pfn::state(pf_pa) != (Location::Active, 1, 1) {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), pf_base)
@@ -3900,9 +3916,9 @@ nk_user_stub_cb_end:
                     let _ = zw::ZwClose(pf_sec);
                     return Err("pagefile section frame is not PFN Active(1, 1)");
                 }
-                let _ = mm::trim::trim_pass(512, true);
+                let _ = memory::trim::trim_pass(512, true);
                 if p_space.translate(pf_va).is_some()
-                    || mm::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
+                    || memory::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
                 {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -3913,7 +3929,7 @@ nk_user_stub_cb_end:
                 }
                 if user_read_pod::<u64>(pf_va as usize).ok() != Some(sentinel)
                     || p_space.translate(pf_va) != Some(pf_pa)
-                    || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
+                    || memory::pfn::state(pf_pa) != (Location::Active, 1, 1)
                 {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -3934,7 +3950,7 @@ nk_user_stub_cb_end:
             unsafe { process::KeUnstackDetachProcess(p_apc.as_mut_ptr()) };
             drop(p_ref);
             proto_res?;
-            mm::pfn::check()?;
+            memory::pfn::check()?;
         }
 
         // Further VM allocation against the terminated process must fail with
@@ -3942,7 +3958,7 @@ nk_user_stub_cb_end:
         // SAFETY: `proc` is live while `proc_ref` is held.
         unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
         let mut after_base: *mut c_void = core::ptr::null_mut();
-        let mut after_sz: usize = mm::PAGE_SIZE;
+        let mut after_sz: usize = memory::PAGE_SIZE;
         // SAFETY: kernel-mode ZwAllocateVirtualMemory against torn-down address space.
         let st_after = unsafe {
             zw::ZwAllocateVirtualMemory(
@@ -3968,7 +3984,7 @@ nk_user_stub_cb_end:
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run(r: &mut Report, _info: &BootInfo) {
-    match crate::ps::cid::verify_tombstone_rehash().and_then(|()| x64::run()) {
+    match crate::process::cid::verify_tombstone_rehash().and_then(|()| x64::run()) {
         Ok(()) => r.ok_with(
             "user.stub",
             format_args!("user-mode entry, KUSD RO, TEB, syscall (0..5 args), isolation"),
@@ -4032,12 +4048,12 @@ fn run_nkt_process(
     test_name: &str,
     cmdline: &str,
 ) -> Option<nk_ntabi::status::NTSTATUS> {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     use nk_ntabi::process as proc_layout;
     use nk_ntabi::status::NTSTATUS;
 
     let (proc_ref, _th_ref) =
-        match crate::ps::user::start_first(info, "\\SystemRoot\\System32\\nkt.exe", cmdline) {
+        match crate::process::user::start_first(info, "\\SystemRoot\\System32\\nkt.exe", cmdline) {
             Ok(pair) => pair,
             Err(st) => {
                 r.fail(test_name, format_args!("start_first failed: {st:#010x}"));
@@ -4079,12 +4095,12 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     crate::test::keeps_what_it_started();
     let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
     super::with_kernel_rq(|krq| {
-        crate::ob::create_directory_with_sd_ref(None, &kd_dir, true, true, None, krq)
+        crate::object::create_directory_with_sd_ref(None, &kd_dir, true, true, None, krq)
     })
     .ok();
     let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
     let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
-    let _ = crate::ob::insert_link(&kd_link, &kd_target);
+    let _ = crate::object::insert_link(&kd_link, &kd_target);
     let Some(exit_status) = run_nkt_process(
         r,
         info,
@@ -4175,7 +4191,7 @@ fn run_syscall_storm(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_autochk_common(r: &mut Report, info: &BootInfo, name: &str, expect_second_vol: bool) {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     use nk_ntabi::process as proc_layout;
     use nk_ntabi::status::NTSTATUS;
 
@@ -4185,7 +4201,7 @@ fn run_autochk_common(r: &mut Report, info: &BootInfo, name: &str, expect_second
         // Wait up to 10 seconds for `\Device\HarddiskVolume2` to be published.
         let vol2: alloc::vec::Vec<u16> = "\\Device\\HarddiskVolume2".encode_utf16().collect();
         for _ in 0..100 {
-            if crate::ob::lookup(None, &vol2).is_ok_and(|(_, rest)| rest.is_empty()) {
+            if crate::object::lookup(None, &vol2).is_ok_and(|(_, rest)| rest.is_empty()) {
                 break;
             }
             // SAFETY: delay wait with no dispatcher object.
@@ -4193,7 +4209,7 @@ fn run_autochk_common(r: &mut Report, info: &BootInfo, name: &str, expect_second
         }
     }
 
-    let (proc_ref, _th_ref) = match crate::ps::user::start_first(
+    let (proc_ref, _th_ref) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\autochk.exe",
         "autochk.exe *",
@@ -4262,15 +4278,15 @@ fn create_test_event(
     open_if: bool,
 ) -> Result<(*mut u8, bool), nk_ntabi::status::NTSTATUS> {
     super::with_kernel_rq(|krq| {
-        crate::ob::create_event_with_sd_ref(None, path, true, false, open_if, 0, 0, None, krq)
+        crate::object::create_event_with_sd_ref(None, path, true, false, open_if, 0, 0, None, krq)
             .map(|(ev, existed)| (ev.into_typed_raw().cast(), existed))
     })
 }
 
 #[cfg(target_arch = "x86_64")]
 fn run_smss(r: &mut Report, info: &BootInfo) {
-    use crate::ke::wait;
-    use crate::ob;
+    use crate::kcore::wait;
+    use crate::object;
     use nk_ntabi::status::STATUS_SUCCESS;
 
     crate::test::keeps_what_it_started();
@@ -4293,7 +4309,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
         }
     };
 
-    let (proc_ref, _th_ref) = match crate::ps::user::start_first(
+    let (proc_ref, _th_ref) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
         "\\SystemRoot\\System32\\smss.exe",
@@ -4301,7 +4317,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: `done_ev` holds one reference.
-            unsafe { ob::object::dereference(done_ev) };
+            unsafe { object::object::dereference(done_ev) };
             r.fail(
                 "user.smss",
                 format_args!("start_first(smss.exe) failed: {st:#010x}"),
@@ -4327,7 +4343,7 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
         )
     };
     // SAFETY: release our reference to `done_ev`.
-    unsafe { ob::object::dereference(done_ev) };
+    unsafe { object::object::dereference(done_ev) };
 
     if wait_st != STATUS_SUCCESS as u32 {
         let exit_code = proc_ref.exit_status();
@@ -4339,9 +4355,9 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
     }
 
     // Flush dirty registry + FAT32 cache buffers cleanly before shutdown.
-    crate::cc::lazy::shutdown_flush();
+    crate::cache::lazy::shutdown_flush();
     // Terminate `smss.exe` cleanly so shutdown doesn't race with background threads.
-    crate::ps::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
+    crate::process::user::mark_process_terminated(&proc_ref, STATUS_SUCCESS);
     kprintln!("");
     r.ok_with(
         "user.smss",
@@ -4353,14 +4369,14 @@ fn run_smss(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
-    use crate::ke::wait;
-    use crate::ob;
+    use crate::kcore::wait;
+    use crate::object;
     use nk_ntabi::status::STATUS_SUCCESS;
 
     crate::test::keeps_what_it_started();
 
     // Ensure `\SystemRoot` is resolved and verify extracted MUI data is present.
-    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+    if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
         r.fail(
             "user.win32.cmd",
             format_args!("ensure_system_root failed: {st:#010x}"),
@@ -4392,7 +4408,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
-            unsafe { ob::object::dereference(done_ev) };
+            unsafe { object::object::dereference(done_ev) };
             r.fail(
                 "user.win32.cmd",
                 format_args!("create_event(NkWin32Ok) failed: {st:#010x}"),
@@ -4405,7 +4421,7 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     // (`csrsrv` + `basesrv`), registers Session 0 via `SbCreateSession`, and
     // launches `wininit.exe` (`nkwin.exe`) to run the detached `cmd.exe`
     // proofs (including `kernel32!CreateProcessW` -> `basesrv` -> `cmd /c ver`).
-    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+    let (smss_proc, _smss_th) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
         "\\SystemRoot\\System32\\smss.exe",
@@ -4414,8 +4430,8 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
         Err(st) => {
             // SAFETY: release both events.
             unsafe {
-                ob::object::dereference(ok_ev);
-                ob::object::dereference(done_ev);
+                object::object::dereference(ok_ev);
+                object::object::dereference(done_ev);
             }
             r.fail(
                 "user.win32.cmd",
@@ -4442,16 +4458,16 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
+        crate::kcore::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
-        ob::object::dereference(ok_ev);
-        ob::object::dereference(done_ev);
+        object::object::dereference(ok_ev);
+        object::object::dereference(done_ev);
     }
 
-    crate::cc::lazy::shutdown_flush();
-    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+    crate::cache::lazy::shutdown_flush();
+    crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
@@ -4471,9 +4487,9 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_win32_gui(r: &mut Report, info: &BootInfo) {
-    use crate::ke::wait;
-    use crate::ldr;
-    use crate::ob;
+    use crate::kcore::wait;
+    use crate::loader;
+    use crate::object;
     use nk_ntabi::status::STATUS_SUCCESS;
 
     crate::test::keeps_what_it_started();
@@ -4491,7 +4507,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         "basicdisplay.sys",
         "basicrender.sys",
     ] {
-        if ldr::module_named(drv).is_none() {
+        if loader::module_named(drv).is_none() {
             r.fail(
                 "user.win32.gui",
                 format_args!("WDDM display driver {drv} not loaded"),
@@ -4499,7 +4515,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
             return;
         }
     }
-    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+    if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
         r.fail(
             "user.win32.gui",
             format_args!("ensure_system_root failed: {st:#010x}"),
@@ -4532,7 +4548,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
-            unsafe { ob::object::dereference(done_ev) };
+            unsafe { object::object::dereference(done_ev) };
             r.fail(
                 "user.win32.gui",
                 format_args!("create_event(NkGuiOk) failed: {st:#010x}"),
@@ -4541,7 +4557,7 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         }
     };
 
-    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+    let (smss_proc, _smss_th) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
         "\\SystemRoot\\System32\\smss.exe",
@@ -4550,8 +4566,8 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
         Err(st) => {
             // SAFETY: release both events.
             unsafe {
-                ob::object::dereference(ok_ev);
-                ob::object::dereference(done_ev);
+                object::object::dereference(ok_ev);
+                object::object::dereference(done_ev);
             }
             r.fail(
                 "user.win32.gui",
@@ -4578,20 +4594,20 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
+        crate::kcore::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
-        ob::object::dereference(ok_ev);
-        ob::object::dereference(done_ev);
+        object::object::dereference(ok_ev);
+        object::object::dereference(done_ev);
     }
 
-    crate::cc::lazy::shutdown_flush();
-    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+    crate::cache::lazy::shutdown_flush();
+    crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
-    let w32k = ldr::module_named("win32k.sys").is_some()
-        && ldr::module_named("win32kbase.sys").is_some()
-        && ldr::module_named("win32kfull.sys").is_some();
+    let w32k = loader::module_named("win32k.sys").is_some()
+        && loader::module_named("win32kbase.sys").is_some()
+        && loader::module_named("win32kfull.sys").is_some();
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok || !w32k {
         r.fail(
@@ -4613,9 +4629,9 @@ fn run_win32_gui(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_win32_console(r: &mut Report, info: &BootInfo) {
-    use crate::ke::wait;
-    use crate::ldr;
-    use crate::ob;
+    use crate::kcore::wait;
+    use crate::loader;
+    use crate::object;
     use crate::pnp::interface;
     use nk_ntabi::status::STATUS_SUCCESS;
 
@@ -4640,7 +4656,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
         "basicdisplay.sys",
         "basicrender.sys",
     ] {
-        if ldr::module_named(drv).is_none() {
+        if loader::module_named(drv).is_none() {
             r.fail(
                 "user.win32.console",
                 format_args!("WDDM display driver {drv} not loaded"),
@@ -4652,20 +4668,20 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
     // Wait up to 15s for the pre-attached QEMU xHCI USB HID keyboard to reach
     // Started and publish `GUID_DEVINTERFACE_KEYBOARD` via `kbdclass.sys`
     // before launching `smss.exe` / `win32k` RIT.
-    let deadline = crate::ke::time::interrupt_time() + 15_000 * 10_000;
+    let deadline = crate::kcore::time::interrupt_time() + 15_000 * 10_000;
     while interface::enabled_of(&GUID_DEVINTERFACE_KEYBOARD).is_empty() {
-        if crate::ke::time::interrupt_time() >= deadline {
+        if crate::kcore::time::interrupt_time() >= deadline {
             r.fail(
                 "user.win32.console",
                 format_args!("USB HID keyboard interface (GUID_DEVINTERFACE_KEYBOARD) not ready"),
             );
             return;
         }
-        crate::ke::thread::yield_now();
-        crate::ke::time::stall(10_000);
+        crate::kcore::thread::yield_now();
+        crate::kcore::time::stall(10_000);
     }
 
-    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+    if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
         r.fail(
             "user.win32.console",
             format_args!("ensure_system_root failed: {st:#010x}"),
@@ -4701,7 +4717,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
-            unsafe { ob::object::dereference(done_ev) };
+            unsafe { object::object::dereference(done_ev) };
             r.fail(
                 "user.win32.console",
                 format_args!("create_event(NkConOk) failed: {st:#010x}"),
@@ -4710,7 +4726,7 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
         }
     };
 
-    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+    let (smss_proc, _smss_th) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
         "\\SystemRoot\\System32\\smss.exe",
@@ -4719,8 +4735,8 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
         Err(st) => {
             // SAFETY: release both events.
             unsafe {
-                ob::object::dereference(ok_ev);
-                ob::object::dereference(done_ev);
+                object::object::dereference(ok_ev);
+                object::object::dereference(done_ev);
             }
             r.fail(
                 "user.win32.console",
@@ -4747,20 +4763,20 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
+        crate::kcore::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to both events.
     unsafe {
-        ob::object::dereference(ok_ev);
-        ob::object::dereference(done_ev);
+        object::object::dereference(ok_ev);
+        object::object::dereference(done_ev);
     }
 
-    crate::cc::lazy::shutdown_flush();
-    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+    crate::cache::lazy::shutdown_flush();
+    crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
-    let w32k = ldr::module_named("win32k.sys").is_some()
-        && ldr::module_named("win32kbase.sys").is_some()
-        && ldr::module_named("win32kfull.sys").is_some();
+    let w32k = loader::module_named("win32k.sys").is_some()
+        && loader::module_named("win32kbase.sys").is_some()
+        && loader::module_named("win32kfull.sys").is_some();
     let condrv = crate::io::driver::running("ConDrv").is_some();
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok || !w32k || !condrv {
@@ -4794,8 +4810,8 @@ fn run_net_stage4(r: &mut Report, info: &BootInfo) {
 #[cfg(target_arch = "x86_64")]
 fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     use crate::io::service;
-    use crate::ke::wait;
-    use crate::ob;
+    use crate::kcore::wait;
+    use crate::object;
     use nk_ntabi::status::STATUS_SUCCESS;
 
     let test_name = if stage4 {
@@ -4823,7 +4839,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
         return;
     }
 
-    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+    if let Err(st) = crate::process::sysdll::ensure_system_root(info) {
         r.fail(
             test_name,
             format_args!("ensure_system_root failed: {st:#010x}"),
@@ -4862,7 +4878,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
         Ok(pair) => pair,
         Err(st) => {
             // SAFETY: release `done_ev`.
-            unsafe { ob::object::dereference(done_ev) };
+            unsafe { object::object::dereference(done_ev) };
             r.fail(
                 test_name,
                 format_args!("create_event(NkWinsockOk) failed: {st:#010x}"),
@@ -4878,8 +4894,8 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
             Err(st) => {
                 // SAFETY: release both events.
                 unsafe {
-                    ob::object::dereference(ok_ev);
-                    ob::object::dereference(done_ev);
+                    object::object::dereference(ok_ev);
+                    object::object::dereference(done_ev);
                 }
                 r.fail(
                     test_name,
@@ -4895,7 +4911,7 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     // Boot `smss.exe` -> `csrss.exe` -> `wininit.exe` (`nkws.exe`), which
     // exercises unmodified Microsoft WinSock2 / IP Helper / DNS Client APIs
     // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys` (+ `nsiproxy.sys` in Stage 4).
-    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+    let (smss_proc, _smss_th) = match crate::process::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
         "\\SystemRoot\\System32\\smss.exe",
@@ -4905,10 +4921,10 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
             // SAFETY: release created events.
             unsafe {
                 if let Some(ev) = mode_ev {
-                    ob::object::dereference(ev);
+                    object::object::dereference(ev);
                 }
-                ob::object::dereference(ok_ev);
-                ob::object::dereference(done_ev);
+                object::object::dereference(ok_ev);
+                object::object::dereference(done_ev);
             }
             r.fail(
                 test_name,
@@ -4935,19 +4951,19 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     };
     // SAFETY: `ok_ev` is a live `KEVENT`.
     let all_ok = unsafe {
-        crate::ke::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
+        crate::kcore::object::read_signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>()) > 0
     };
     // SAFETY: release our references to created events.
     unsafe {
         if let Some(ev) = mode_ev {
-            ob::object::dereference(ev);
+            object::object::dereference(ev);
         }
-        ob::object::dereference(ok_ev);
-        ob::object::dereference(done_ev);
+        object::object::dereference(ok_ev);
+        object::object::dereference(done_ev);
     }
 
-    crate::cc::lazy::shutdown_flush();
-    crate::ps::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
+    crate::cache::lazy::shutdown_flush();
+    crate::process::user::mark_process_terminated(&smss_proc, STATUS_SUCCESS);
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
@@ -4977,13 +4993,13 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
-    use crate::ke::thread;
-    use crate::ke::wait;
-    use crate::mm;
-    use crate::ps::process;
-    use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
+    use crate::kcore::thread;
+    use crate::kcore::wait;
+    use crate::memory;
+    use crate::process::process;
+    use crate::syscall::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
     use crate::testhooks::with_user_previous_mode;
-    use nk_mm::pt::Prot;
+    use nk_memory::pt::Prot;
     use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};
 
     // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
@@ -5026,7 +5042,8 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
         r.fail("user.svc_trap", format_args!("no AddressSpace"));
         return;
     };
-    let (Some(code_frame), Some(stack_frame)) = (mm::OwnedFrame::alloc(), mm::OwnedFrame::alloc())
+    let (Some(code_frame), Some(stack_frame)) =
+        (memory::OwnedFrame::alloc(), memory::OwnedFrame::alloc())
     else {
         r.fail("user.svc_trap", format_args!("out of memory"));
         return;
@@ -5046,10 +5063,10 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     }
     // SAFETY: `code_pa` and `stack_pa` are our freshly allocated frames.
     unsafe {
-        let dst = mm::phys_to_virt(code_pa);
+        let dst = memory::phys_to_virt(code_pa);
         core::ptr::copy_nonoverlapping(STUB.as_ptr(), dst, STUB.len());
         arch::sync_icache(dst, STUB.len());
-        mm::phys_to_virt(stack_pa)
+        memory::phys_to_virt(stack_pa)
             .add(STACK_OFF)
             .cast::<i32>()
             .write(0);
@@ -5074,7 +5091,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     drop(t);
     // SAFETY: user thread has exited; `stack_pa` is exclusively ours.
     let ring3_status = unsafe {
-        mm::phys_to_virt(stack_pa)
+        memory::phys_to_virt(stack_pa)
             .add(STACK_OFF)
             .cast::<i32>()
             .read()
@@ -5102,18 +5119,18 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     let mut swept = 0u32;
     let sweep_err: Result<(), (u32, i32, bool)> = with_user_previous_mode(|| {
         for idx in 0..(SERVICE_COUNT as u32) {
-            if svc::is_registered(idx) {
+            if syscall::is_registered(idx) {
                 continue;
             }
             // SAFETY: `PreviousMode == UserMode` and `idx` is unregistered.
-            let st = unsafe { svc::dispatch(idx, &zero_args) };
+            let st = unsafe { syscall::dispatch(idx, &zero_args) };
             if st != STATUS_NOT_IMPLEMENTED {
                 return Err((idx, st, false));
             }
             swept += 1;
         }
         // SAFETY: out-of-range SSDT index returns `STATUS_INVALID_SYSTEM_SERVICE`.
-        let st_oor = unsafe { svc::dispatch(SERVICE_COUNT as u32, &zero_args) };
+        let st_oor = unsafe { syscall::dispatch(SERVICE_COUNT as u32, &zero_args) };
         if st_oor != STATUS_INVALID_SYSTEM_SERVICE {
             return Err((SERVICE_COUNT as u32, st_oor, true));
         }
@@ -5144,11 +5161,11 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
 #[cfg(target_arch = "x86_64")]
 fn run_lowmem(r: &mut Report, _info: &BootInfo) {
     use super::nkfs::{self, LARGE_DEVICE, LargeVolume, large_word};
-    use crate::mm;
-    use crate::ps::process;
-    use crate::svc::zw;
+    use crate::memory;
+    use crate::process::process;
+    use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_mm::protect::{PAGE_READONLY, PAGE_READWRITE};
+    use nk_memory::protect::{PAGE_READONLY, PAGE_READWRITE};
     use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
     use nk_ntabi::ke::KAPC_STATE;
     use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};
@@ -5168,11 +5185,11 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
 
     // Map 72 MiB (18,432 pages) in a 96 MiB VM — strictly larger than usable RAM!
     const VIEW_PAGES: usize = 18 * 1024;
-    const VIEW_BYTES: usize = VIEW_PAGES * mm::PAGE_SIZE;
+    const VIEW_BYTES: usize = VIEW_PAGES * memory::PAGE_SIZE;
 
-    let initial_free = mm::pfn::free_plus_standby();
-    let trimmed_before = mm::trim::trimmed_pages();
-    let (_, writer_pages_before) = mm::writer::stats();
+    let initial_free = memory::pfn::free_plus_standby();
+    let trimmed_before = memory::trim::trimmed_pages();
+    let (_, writer_pages_before) = memory::writer::stats();
 
     let res: Result<(), &'static str> = (|| {
         let proc_ref = process::create_minimal(b"lowmem.exe", process::system_ref(), false)
@@ -5276,13 +5293,13 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
                 for (w, slot) in page_buf.iter_mut().enumerate() {
                     *slot = large_word(p, w, tag);
                 }
-                let dst = rw_base.addr() + p * mm::PAGE_SIZE;
-                let ok = mm::user::UserRange::new(dst, mm::PAGE_SIZE)
+                let dst = rw_base.addr() + p * memory::PAGE_SIZE;
+                let ok = memory::user::UserRange::new(dst, memory::PAGE_SIZE)
                     .ok_or(())
                     .and_then(|r| {
                         // SAFETY: `page_buf` is a live initialized `[u32; 1024]` array.
                         unsafe {
-                            mm::user::copy_to_user_raw(r, page_buf.as_ptr().cast::<u8>())
+                            memory::user::copy_to_user_raw(r, page_buf.as_ptr().cast::<u8>())
                                 .map_err(|_| ())
                         }
                     });
@@ -5301,13 +5318,13 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             //    and written-back pages!) and verify every word matches its tag.
             for p in 0..VIEW_PAGES {
                 let tag = ((p as u32) ^ 0xA5A5_1234) | 1;
-                let src = rw_base.addr() + p * mm::PAGE_SIZE;
-                let ok = mm::user::UserRange::new(src, mm::PAGE_SIZE)
+                let src = rw_base.addr() + p * memory::PAGE_SIZE;
+                let ok = memory::user::UserRange::new(src, memory::PAGE_SIZE)
                     .ok_or(())
                     .and_then(|r| {
                         // SAFETY: `page_buf` is a live mutable `[u32; 1024]` array.
                         unsafe {
-                            mm::user::copy_from_user_raw(page_buf.as_mut_ptr().cast::<u8>(), r)
+                            memory::user::copy_from_user_raw(page_buf.as_mut_ptr().cast::<u8>(), r)
                                 .map_err(|_| ())
                         }
                     });
@@ -5364,7 +5381,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
             }
             for p in 0..VIEW_PAGES {
                 let tag = ((p as u32) ^ 0xA5A5_1234) | 1;
-                let src = ro_base.addr() + p * mm::PAGE_SIZE;
+                let src = ro_base.addr() + p * memory::PAGE_SIZE;
                 if user_read_pod::<u64>(src).ok() != Some(large_word(p, 0, tag)) {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -5391,15 +5408,15 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
     })();
 
     // Flush any remaining modified pages before dropping `LargeVolume` and checking PFN invariants.
-    mm::writer::flush_all();
+    memory::writer::flush_all();
     let (reads, writes, nkfs_pages_written, corruptions) = vol.stats();
-    let trimmed_delta = mm::trim::trimmed_pages().saturating_sub(trimmed_before);
-    let (_, writer_pages_after) = mm::writer::stats();
+    let trimmed_delta = memory::trim::trimmed_pages().saturating_sub(trimmed_before);
+    let (_, writer_pages_after) = memory::writer::stats();
     let writer_pages_delta = writer_pages_after.saturating_sub(writer_pages_before);
 
     // Purge cached standby pages on `\Device\NkFsLarge` so its ControlArea and
     // frames release cleanly before unmounting `LargeVolume`.
-    let _ = mm::flush::purge_section(vol.sop(), None, false);
+    let _ = memory::flush::purge_section(vol.sop(), None, false);
     drop(vol);
 
     if let Err(why) = res {
@@ -5431,7 +5448,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
         );
         return;
     }
-    if let Err(why) = mm::pfn::check() {
+    if let Err(why) = memory::pfn::check() {
         r.fail("user.lowmem", format_args!("pfn::check failed: {why}"));
         return;
     }

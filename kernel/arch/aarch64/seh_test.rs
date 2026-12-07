@@ -380,10 +380,10 @@ nk_seh_no_unwind:
     ldp x29, x30, [sp], #16
     ret
 "#,
-    c_handler = sym crate::ke::seh::__C_specific_handler,
+    c_handler = sym crate::kcore::seh::__C_specific_handler,
     filter = sym crate::selftest::except::filter,
     finally = sym crate::selftest::except::finally,
-    local_unwind = sym crate::ke::seh::_local_unwind,
+    local_unwind = sym crate::kcore::seh::_local_unwind,
     lost_low = const REGISTERS_LOST & 0xFFFF,
     lost_high = const REGISTERS_LOST >> 16,
 );

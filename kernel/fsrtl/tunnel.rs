@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 
 use super::limits;
-use crate::ke::mutex::KeInitializeGuardedMutex;
-use crate::ke::time;
-use crate::mm::pool;
+use crate::kcore::mutex::KeInitializeGuardedMutex;
+use crate::kcore::time;
+use crate::memory::pool;
 use crate::rtl::counted::RtlCopyUnicodeString;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;
@@ -39,7 +39,7 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
     // SAFETY: per the contract; `Cache` is null or the pool block this
     // module made for this cache, a `Tunnel`, used only under its mutex.
     unsafe {
-        let _fm = crate::ke::mutex::FastMutexGuard::acquire(&raw mut (*cache).Mutex);
+        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(&raw mut (*cache).Mutex);
         let slot = &raw mut (*cache).Cache;
         if slot.read_unaligned().is_null() {
             let record = pool::alloc(size_of::<Tunnel>(), TAG_RECORD).cast::<Tunnel>();

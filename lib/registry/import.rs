@@ -54,7 +54,7 @@ fn copy(
     charge_bytes(byte_budget, class.len())?;
     hive.set_class(key, class)?;
     let security = regf.security(node)?;
-    if !security.is_empty() && nk_se::parse_relative(security).is_none() {
+    if !security.is_empty() && nk_security::parse_relative(security).is_none() {
         return Err(RegfError::BadCell.into());
     }
     charge_bytes(byte_budget, security.len())?;

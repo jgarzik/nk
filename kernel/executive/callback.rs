@@ -34,10 +34,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, wait};
-use crate::mm::pool;
-use crate::ob::{self, object};
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock, wait};
+use crate::memory::pool;
+use crate::object::object;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
@@ -98,8 +98,8 @@ const SYSTEM: [&str; 3] = [
 
 /// Pointers to the permanent system callback objects created by [`init`],
 /// scanned by the driver unload sweep.
-static SYSTEM_OBJECTS: [nk_ke::BootOncePtr<Callback>; SYSTEM.len()] =
-    [const { nk_ke::BootOncePtr::new() }; SYSTEM.len()];
+static SYSTEM_OBJECTS: [nk_kcore::BootOncePtr<Callback>; SYSTEM.len()] =
+    [const { nk_kcore::BootOncePtr::new() }; SYSTEM.len()];
 
 fn wide(text: &str) -> alloc::vec::Vec<u16> {
     text.encode_utf16().collect()
@@ -127,11 +127,12 @@ fn create(leaf: Option<&[u16]>, allow_multiple: bool) -> Option<object::ObRef<Ca
 /// Make a callback object that has the name `path` for good. The
 /// namespace keeps the reference the object was made with.
 fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback, NTSTATUS> {
-    let obj = create(Some(ob::leaf(path)), allow_multiple).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let obj = create(Some(crate::object::leaf(path)), allow_multiple)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let raw = obj.as_ptr();
     // SAFETY: made above with the path's last component as its name;
     // its reference is never given up.
-    match unsafe { ob::insert(path, obj.into_typed_raw().cast()) } {
+    match unsafe { crate::object::insert(path, obj.into_typed_raw().cast()) } {
         STATUS_SUCCESS => Ok(raw),
         status => {
             // SAFETY: the creating reference; the object has no name.
@@ -214,15 +215,15 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
     let mut status = STATUS_UNSUCCESSFUL;
     if let Some(path) = &path {
         // SAFETY: `ExCreateCallback` is a kernel-mode driver export.
-        let rq = unsafe { crate::svc::capture::Requestor::kernel() };
-        match ob::open_by_name(
+        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+        match crate::object::open_by_name(
             nk_ntabi::ob::Handle::from_raw(root),
             path,
             attributes,
             Some(&object::CALLBACK_TYPE),
             0,
             &rq,
-            ob::ParseContext::None,
+            crate::object::ParseContext::None,
         ) {
             Ok((body, _)) => {
                 // SAFETY: per the contract; the reference is the driver's.
@@ -341,7 +342,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
                 }
                 // The frame stays until the last call under way sets
                 // the event.
-                wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
+                wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
                 (&raw mut (*registration).leaving).write(event);
             }
             wait::wait(Some(event.cast()), None);

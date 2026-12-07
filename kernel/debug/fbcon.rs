@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 
 use super::console::ConsoleSink;
-use crate::ex::bootgfx;
-use crate::mm::io::{IoMapping, Mmio};
+use crate::executive::bootgfx;
+use crate::memory::io::{IoMapping, Mmio};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};

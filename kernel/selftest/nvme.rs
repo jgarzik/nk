@@ -6,7 +6,7 @@
 #![deny(unsafe_code)]
 
 use crate::io::service;
-use crate::ldr;
+use crate::loader;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
@@ -42,7 +42,7 @@ fn load() -> Result<(), &'static str> {
     if !service::running("stornvme") {
         return Err("stornvme service is not running");
     }
-    if ldr::module_named("stornvme.sys").is_none() {
+    if loader::module_named("stornvme.sys").is_none() {
         return Err("stornvme.sys is not loaded");
     }
     Ok(())
@@ -120,7 +120,7 @@ pub(super) fn fat_read_and_write() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return;
     }
@@ -136,7 +136,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     use crate::hal::interrupt::{self as hal_int, Raw};
     use crate::hal::pci::{self as hal_pci, Function};
     use crate::io::interrupt as io_int;
-    use crate::ke::{kinterrupt, smp, thread};
+    use crate::kcore::{kinterrupt, smp, thread};
     use crate::pnp::engine;
     use nk_hal::pci::BridgeWindows;
     use nk_ntabi::io::DEVICE_OBJECT;
@@ -350,7 +350,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
 
 fn run_bridge_msix(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return;
     }

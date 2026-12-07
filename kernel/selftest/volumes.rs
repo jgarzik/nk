@@ -7,7 +7,7 @@
 //! disk's, which `doc/TESTING.md` states.
 
 use crate::io::file::{self, OpenRequest};
-use crate::ldr;
+use crate::loader;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::disk::*;
@@ -69,11 +69,11 @@ const SHARE_READ_WRITE: u32 = 0x3;
 pub(crate) fn arrives(name: &str) -> Result<(), &'static str> {
     let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
     for _ in 0..100 {
-        if crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
+        if crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
             return Ok(());
         }
         // SAFETY: no object is waited on; a relative tenth of a second.
-        unsafe { crate::ke::wait::wait(None, Some(-1_000_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-1_000_000)) };
     }
     kprintln!("vol: {name} did not appear");
     Err("the device did not appear")
@@ -232,7 +232,7 @@ unsafe fn send(
             .unwrap()
             .or_flags(SL_OVERRIDE_VERIFY_VOLUME);
         if crate::io::irp::IofCallDriver(top, request) == STATUS_PENDING {
-            crate::ke::wait::wait(Some(done.cast()), None);
+            crate::kcore::wait::wait(Some(done.cast()), None);
         }
         (
             core::ptr::read_volatile(&raw const status.Status),
@@ -253,7 +253,11 @@ unsafe fn partition_info(
     unsafe {
         let mut room = [0u8; core::mem::size_of::<PARTITION_INFORMATION_EX>()];
         let mut done: KEVENT = core::mem::zeroed();
-        crate::ke::wait::init_event_raw(&raw mut done, crate::ke::EventKind::Notification, false);
+        crate::kcore::wait::init_event_raw(
+            &raw mut done,
+            crate::kcore::EventKind::Notification,
+            false,
+        );
         let mut status = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
@@ -313,12 +317,12 @@ fn with_volume(
 ) -> Result<(), &'static str> {
     arrives(VOLUME)?;
     let wide: alloc::vec::Vec<u16> = VOLUME.encode_utf16().collect();
-    let (body, _) = crate::ob::lookup(None, &wide).map_err(|_| "the volume is not there")?;
+    let (body, _) = crate::object::lookup(None, &wide).map_err(|_| "the volume is not there")?;
     // SAFETY: the look-up's reference keeps the device; the top of its
     // stack is referenced for the requests and given back after.
     unsafe {
         let top = crate::io::device::IoGetAttachedDeviceReference(body.cast());
-        let top = crate::ob::object::ObRef::adopt(top.cast());
+        let top = crate::object::object::ObRef::adopt(top.cast());
         f(top.cast())
     }
 }
@@ -345,7 +349,7 @@ fn mount() -> Result<(), &'static str> {
         let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
         // The look-up's reference goes at once; only the address is
         // compared.
-        crate::ob::lookup(None, &wide)
+        crate::object::lookup(None, &wide)
             .ok()
             .map(|(body, rest)| (body.addr(), rest.is_empty()))
     };
@@ -359,7 +363,7 @@ fn mount() -> Result<(), &'static str> {
         return Err("C: or the volume's name does not lead to the volume");
     }
     let names: alloc::vec::Vec<alloc::string::String> =
-        crate::cm::values("Machine\\System\\MountedDevices")
+        crate::registry::values("Machine\\System\\MountedDevices")
             .iter()
             .map(|value| value.0.clone())
             .collect();
@@ -397,7 +401,7 @@ fn mount() -> Result<(), &'static str> {
 
 fn check_images(r: &mut Report) -> bool {
     crate::test::keeps_what_it_started();
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return false;
     }

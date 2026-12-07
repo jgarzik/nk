@@ -7,16 +7,16 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::completion::{self, FileIoCompletionInformation};
-use crate::ke::object::{self as ke_obj, ObjectLock, WAIT_WCP};
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ke::timer2;
-use crate::ob::{
+use crate::kcore::object::{self as ke_obj, ObjectLock, WAIT_WCP};
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::kcore::timer2;
+use crate::object::{
     handle,
     object::{self, ObRef},
 };
-use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
+use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -28,7 +28,7 @@ use nk_ntabi::ob::{
     Handle, OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
 };
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 /// Register wait-completion-packet, Timer2, and worker-factory delete
 /// procedures with the object manager.
@@ -205,7 +205,7 @@ pub(crate) fn create_wait_completion_packet(
             wait_block: object::Opaque::zeroed(),
             wake_link: AtomicPtr::new(core::ptr::null_mut()),
             wait_gen: AtomicU64::new(0),
-            op_lock: PushLock::ranked(crate::ex::pushlock::PassiveRank::WcpOp, ()),
+            op_lock: PushLock::ranked(crate::executive::pushlock::PassiveRank::WcpOp, ()),
             state: SpinLock::new(
                 Rank::WaitCompletion,
                 WcpPayload {
@@ -463,7 +463,7 @@ pub(crate) unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
     // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
     // nothing can re-arm it.
     unsafe {
-        crate::ke::timer::cancel_and_settle(body.cast::<nk_ntabi::ke::KTIMER>());
+        crate::kcore::timer::cancel_and_settle(body.cast::<nk_ntabi::ke::KTIMER>());
     }
 }
 
@@ -479,7 +479,7 @@ pub(crate) fn create_timer2(
     reserved1.ignore("NtCreateTimer2 Reserved1 is unused per NT contract");
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
@@ -489,7 +489,7 @@ pub(crate) fn create_timer2(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
-        && !crate::ob::security::set_typed(&held, sd_bytes)
+        && !crate::object::security::set_typed(&held, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
@@ -520,7 +520,7 @@ pub(crate) fn set_timer2(
     let per = period.read_opt()?.unwrap_or(0);
     // Validate `period` before calling `KeSetTimer2`, which bugchecks on
     // negative or out-of-range periods from trusted kernel callers.
-    if nk_ex::timer::period_ms(per).is_err() {
+    if nk_executive::timer::period_ms(per).is_err() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
@@ -607,31 +607,31 @@ pub(crate) fn create_timer(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TIMER_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = crate::ob::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
     let t2_attrs = if timer_type == 0 {
-        nk_ex::timer::NOTIFICATION
+        nk_executive::timer::NOTIFICATION
     } else {
         0
     };
-    let leaf = (!name.is_empty()).then(|| crate::ob::leaf(&name));
+    let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
     let Some(obj) = UserTimer2::create(leaf, t2_attrs) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     if let Some(ref sd_bytes) = sd
-        && !crate::ob::security::set_typed(&obj, sd_bytes)
+        && !crate::object::security::set_typed(&obj, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let inserted = if name.is_empty() {
-        crate::ob::Inserted::unnamed(obj)
+        crate::object::Inserted::unnamed(obj)
     } else {
-        crate::ob::insert_named_typed(
+        crate::object::insert_named_typed(
             start.as_ref(),
             &name,
             obj,
@@ -680,7 +680,7 @@ pub(crate) fn open_timer(
     let Some(wide) = oa.into_name() else {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     };
-    let (held, granted) = crate::ob::open_by_name_typed::<UserTimer2>(
+    let (held, granted) = crate::object::open_by_name_typed::<UserTimer2>(
         nk_ntabi::ob::Handle::from_raw(root),
         &wide,
         oa_attrs,
@@ -726,7 +726,7 @@ pub(crate) fn set_timer(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::ke::timer::KeSetTimerEx(
+        crate::kcore::timer::KeSetTimerEx(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
@@ -785,7 +785,7 @@ pub(crate) fn set_timer_ex<'s>(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::ke::timer::KeSetTimerEx(
+        crate::kcore::timer::KeSetTimerEx(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
@@ -887,7 +887,7 @@ impl WorkerFactoryState {
 /// Body of a `WORKER_FACTORY_TYPE` object.
 pub(crate) struct WorkerFactory {
     iocp: ObRef<completion::IoCompletion>,
-    process: ObRef<crate::ps::process::Process>,
+    process: ObRef<crate::process::process::Process>,
     start_routine: u64,
     start_param: u64,
     stack_reserve: u64,
@@ -901,7 +901,7 @@ impl WorkerFactory {
     /// Signal the factory's synchronization wake event outside `self.state`.
     fn signal_wake(&self) {
         // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
-        unsafe { crate::ke::wait::set_event_raw(self.wake.as_ptr(), 0) };
+        unsafe { crate::kcore::wait::set_event_raw(self.wake.as_ptr(), 0) };
     }
 }
 
@@ -942,7 +942,7 @@ const MAX_WORKER_FACTORY_THREADS: u32 = 128;
 /// Spawn one worker thread for which `st.spawning` was already reserved under
 /// `wf.state`. Always releases the `st.spawning` reservation before returning.
 fn spawn_reserved_worker(wf: &ObRef<WorkerFactory>) -> bool {
-    let spawned = crate::ps::user::create_thread(
+    let spawned = crate::process::user::create_thread(
         &wf.process,
         wf.start_routine,
         wf.start_param,
@@ -1055,7 +1055,7 @@ fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
 ///
 /// # Safety
 /// `thread` is the exiting running `Thread`.
-pub(crate) unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
+pub(crate) unsafe fn on_thread_exit(thread: *mut crate::kcore::thread::Thread) {
     // SAFETY: `thread` is the running thread; pairs with `bind_worker_factory`
     // under `Thread`'s `ObjectLock`.
     let Some(wf_ref) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
@@ -1115,7 +1115,7 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
         QueueWork,
     }
     // Sample caller IRQL before taking `wf_ref.state`, which raises to `DISPATCH_LEVEL`.
-    let at_passive = crate::ke::kspin::KeGetCurrentIrql() == 0;
+    let at_passive = crate::kcore::kspin::KeGetCurrentIrql() == 0;
     let action = {
         let mut st = wf_ref.state.lock();
         let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
@@ -1149,9 +1149,9 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
             unsafe {
                 (*item).List.Flink = core::ptr::null_mut();
                 (*item).List.Blink = core::ptr::null_mut();
-                (*item).WorkerRoutine = crate::ke::seh::DriverFn::some(wf_deferred_create);
+                (*item).WorkerRoutine = crate::kcore::seh::DriverFn::some(wf_deferred_create);
                 (*item).Parameter = raw.cast();
-                crate::ex::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
+                crate::executive::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
             }
         }
     }
@@ -1180,8 +1180,8 @@ pub(crate) fn create_worker_factory(
     )?
     .into_inner();
     let process = handle::lookup::<
-        crate::ps::process::Process,
-        crate::ps::process::ProcessCreateThread,
+        crate::process::process::Process,
+        crate::process::process::ProcessCreateThread,
     >(process_handle, rq)?
     .into_inner();
     let Some(held) = object::create_in_place(object::InitPinned::infallible(
@@ -1330,7 +1330,7 @@ pub(crate) fn query_information_worker_factory(
     }
     let wf: &WorkerFactory = &held;
     // SAFETY: `wf.process` is a live `EPROCESS`.
-    let pid = unsafe { crate::ps::process::PsGetProcessId(wf.process.as_ptr()) };
+    let pid = unsafe { crate::process::process::PsGetProcessId(wf.process.as_ptr()) };
     let info = {
         let st = wf.state.lock();
         WorkerFactoryBasicInformation {
@@ -1481,7 +1481,7 @@ pub(crate) fn release_worker_factory_worker(rq: &Requestor<'_>, wf_handle: Handl
 /// `NtWorkerFactoryWorkerReady`: called by a newly spawned worker thread before waiting.
 pub(crate) fn worker_factory_worker_ready(rq: &Requestor<'_>, wf_handle: Handle) -> NtResult {
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
-    let me = crate::ke::thread::current().addr();
+    let me = crate::kcore::thread::current().addr();
     let mut st = held.state.lock();
     if let Some(member) = st.member_mut(me)
         && member.phase == WorkerPhase::Starting
@@ -1535,25 +1535,26 @@ pub(crate) fn wait_for_work_via_worker_factory(
         {
             // SAFETY: `dw.alpc_send_message` comes from the single captured
             // `WorkerFactoryDeferredWork` snapshot `dw` with `Flags & 1 != 0`.
-            let send_msg =
-                unsafe { crate::svc::capture::UserInOut::new(dw.alpc_send_message.cast_mut(), rq) };
+            let send_msg = unsafe {
+                crate::syscall::capture::UserInOut::new(dw.alpc_send_message.cast_mut(), rq)
+            };
             crate::alpc::alpc_send_wait_receive_port(
                 rq,
                 Handle::from_raw(dw.alpc_send_message_port),
                 dw.alpc_send_message_flags,
                 send_msg,
-                crate::svc::capture::UserInOut::null(rq),
-                crate::svc::capture::UserMsgOut::null(rq),
-                crate::svc::capture::UserInOut::null(rq),
-                crate::svc::capture::UserInOut::null(rq),
-                crate::svc::capture::UserIn::null(rq),
+                crate::syscall::capture::UserInOut::null(rq),
+                crate::syscall::capture::UserMsgOut::null(rq),
+                crate::syscall::capture::UserInOut::null(rq),
+                crate::syscall::capture::UserInOut::null(rq),
+                crate::syscall::capture::UserIn::null(rq),
             )
             .ok();
         }
     }
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
-    let me = crate::ke::thread::current().addr();
+    let me = crate::kcore::thread::current().addr();
     let capped = (count as usize).min(64);
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let timeout = {
@@ -1568,8 +1569,8 @@ pub(crate) fn wait_for_work_via_worker_factory(
         }
         st.timeout
     };
-    let deadline =
-        (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
+    let deadline = (timeout != 0)
+        .then(|| nk_kcore::wait::deadline(timeout, crate::kcore::time::system_time()));
     let objs = [
         wf.iocp.ready_event(),
         wf.wake.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
@@ -1636,7 +1637,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
 
         // SAFETY: `objs` are live dispatcher headers; `blocks` has 2 slots.
         let st_wait = unsafe {
-            crate::ke::wait::wait_objects(
+            crate::kcore::wait::wait_objects(
                 &objs,
                 false,
                 deadline,

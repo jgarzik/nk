@@ -10,9 +10,9 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use crate::arch;
-use crate::ke::thread;
-use crate::mm::space::AddressSpace;
-use crate::ob::object;
+use crate::kcore::thread;
+use crate::memory::space::AddressSpace;
+use crate::object::object;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::ke::{KAPC_STATE, KAPC_STATE_NOT_ATTACHED, LIST_ENTRY};
@@ -84,7 +84,7 @@ pub(crate) struct Process {
     space: Option<AddressSpace>,
     /// Per-process user-mode metadata (`BootOnce` written at most once during
     /// user-process setup; dropped automatically by `Process`'s `Drop` glue).
-    user: nk_ke::BootOnce<alloc::boxed::Box<super::user::UserProcessState>>,
+    user: nk_kcore::BootOnce<alloc::boxed::Box<super::user::UserProcessState>>,
     /// Process Win32 callout state (`0` = uninitialized, `1` = in progress,
     /// `2` = initialized). Distinct from `EPROCESS.Win32Process`, which
     /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
@@ -104,7 +104,7 @@ pub(crate) struct Process {
     /// before closing handles or tearing down user mappings.
     exit_rundown: object::Opaque<nk_ntabi::ex::EX_RUNDOWN_REF>,
     /// Mutable per-process flags, priority class, and mitigation policies.
-    config: crate::ke::SpinLock<ProcessConfig>,
+    config: crate::kcore::SpinLock<ProcessConfig>,
 }
 
 // SAFETY: `PROCESS_TYPE` is registered through `Kind<Process>` and constructed
@@ -237,7 +237,7 @@ impl Process {
     #[inline]
     pub(crate) fn page_table_root(&self) -> arch::PageTableRoot {
         self.space()
-            .map(crate::mm::space::AddressSpace::root_cap)
+            .map(crate::memory::space::AddressSpace::root_cap)
             .unwrap_or_else(|| {
                 arch::kernel_address_space()
                     .expect("Process::page_table_root before kernel_address_space init")
@@ -314,13 +314,13 @@ impl Process {
 
     /// This process's handle table (`EPROCESS.ObjectTable`), if still present.
     #[inline]
-    pub(crate) fn object_table(&self) -> Option<&crate::ob::handle::HandleTable> {
+    pub(crate) fn object_table(&self) -> Option<&crate::object::handle::HandleTable> {
         // SAFETY: `ObjectTable` is initialized once before publication and only
         // freed in `process::deleted` after all references to `self` are gone.
         let ptr = unsafe {
             self.field_ptr(layout::field::OBJECT_TABLE)
                 .read()
-                .cast::<crate::ob::handle::HandleTable>()
+                .cast::<crate::object::handle::HandleTable>()
         };
         if ptr.is_null() {
             None
@@ -481,12 +481,12 @@ impl Process {
     }
 
     /// Owned reference to this process's primary token (`EPROCESS.Token`).
-    pub(crate) fn primary_token(&self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+    pub(crate) fn primary_token(&self) -> Option<object::ObRef<crate::security::token::TokenBody>> {
         let ptr = self
             .token_slot()
             .load(Ordering::Acquire)
             .map_addr(|a| a & !layout::FAST_REF_COUNT_MASK)
-            .cast::<crate::se::token::TokenBody>();
+            .cast::<crate::security::token::TokenBody>();
         if ptr.is_null() {
             return None;
         }
@@ -497,12 +497,12 @@ impl Process {
 
     /// Safely take a live [`object::ObRef`] on this process's assigned `Job`,
     /// synchronized against concurrent [`Process::take_job`] during process exit.
-    pub(crate) fn reference_job(&self) -> Option<object::ObRef<crate::ps::job::Job>> {
+    pub(crate) fn reference_job(&self) -> Option<object::ObRef<crate::process::job::Job>> {
         let _g = JOB_LINK_LOCK.lock();
         let ptr = self
             .job_slot()
             .load(Ordering::Acquire)
-            .cast::<crate::ps::job::Job>();
+            .cast::<crate::process::job::Job>();
         if ptr.is_null() {
             return None;
         }
@@ -581,7 +581,7 @@ impl Process {
         &self,
         peb_va: u64,
         image_base: u64,
-        section: object::ObRef<crate::mm::section::Section>,
+        section: object::ObRef<crate::memory::section::Section>,
     ) {
         self.atomic_u64(layout::field::PEB)
             .store(peb_va, Ordering::Release);
@@ -590,7 +590,7 @@ impl Process {
         let prev = self
             .section_object_slot()
             .swap(section.into_typed_raw().cast(), Ordering::AcqRel)
-            .cast::<crate::mm::section::Section>();
+            .cast::<crate::memory::section::Section>();
         if !prev.is_null() {
             // SAFETY: balances the reference previously owned by `EPROCESS.SectionObject`.
             drop(unsafe { object::ObRef::adopt_typed(prev) });
@@ -602,7 +602,7 @@ impl Process {
         let sec = self
             .section_object_slot()
             .swap(core::ptr::null_mut(), Ordering::AcqRel)
-            .cast::<crate::mm::section::Section>();
+            .cast::<crate::memory::section::Section>();
         if !sec.is_null() {
             // SAFETY: balances the reference owned by `EPROCESS.SectionObject`.
             drop(unsafe { object::ObRef::adopt_typed(sec) });
@@ -617,7 +617,7 @@ impl Process {
             .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         // SAFETY: `EPROCESS` begins with a `DISPATCHER_HEADER` initialized in place.
         let woken = unsafe {
-            let lock = crate::ke::object::ObjectLock::take(header);
+            let lock = crate::kcore::object::ObjectLock::take(header);
             lock.set_signal_state(1);
             lock.satisfy()
         };
@@ -628,7 +628,9 @@ impl Process {
     pub(crate) fn wait_exit_rundown(&self) {
         // SAFETY: `self.exit_rundown` was initialized in place before publication.
         unsafe {
-            crate::ex::rundown::ExWaitForRundownProtectionRelease(self.exit_rundown.as_ptr());
+            crate::executive::rundown::ExWaitForRundownProtectionRelease(
+                self.exit_rundown.as_ptr(),
+            );
         }
     }
 
@@ -711,7 +713,7 @@ pub(crate) fn new_id() -> u64 {
 fn init_eprocess_prefix(
     placed: object::Pinned<'_, Process>,
     dtb: u64,
-    token: object::ObRef<crate::se::token::TokenBody>,
+    token: object::ObRef<crate::security::token::TokenBody>,
     table: Option<EmptyTableGuard>,
     pid: u64,
     parent_pid: u64,
@@ -726,19 +728,19 @@ fn init_eprocess_prefix(
             g.0 = core::ptr::null_mut();
             ptr
         }
-        None => crate::ob::handle::kernel_table(),
+        None => crate::object::handle::kernel_table(),
     };
     // SAFETY: `placed` points to the freshly allocated, unshared, 16-byte-aligned
     // `Process` at its final pinned OB address before header publication.
     unsafe {
-        crate::ex::rundown::ExInitializeRundownProtection(p.exit_rundown.as_ptr());
+        crate::executive::rundown::ExInitializeRundownProtection(p.exit_rundown.as_ptr());
         p.field_ptr(layout::field::DIRECTORY_TABLE_BASE).write(dtb);
         p.token_slot()
             .store(token.into_typed_raw().cast(), Ordering::Relaxed);
         p.field_ptr(layout::field::OBJECT_TABLE)
             .write(table_ptr.cast());
         base.write(layout::PROCESS_OBJECT);
-        crate::ke::object::init_wait_list(base.cast());
+        crate::kcore::object::init_wait_list(base.cast());
         p.field_ptr(layout::field::UNIQUE_PROCESS_ID).write(pid);
         p.field_ptr(layout::field::INHERITED_FROM_UNIQUE_PROCESS_ID)
             .write(parent_pid);
@@ -763,40 +765,43 @@ fn init_eprocess_prefix(
     }
 }
 
-struct EmptyTableGuard(*mut crate::ob::handle::HandleTable);
+struct EmptyTableGuard(*mut crate::object::handle::HandleTable);
 impl Drop for EmptyTableGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` is a freshly created empty handle table never
             // attached to any process; `destroy_table` does not touch owner
             // when the table has zero entries.
-            unsafe { crate::ob::handle::destroy_table(core::ptr::null_mut(), self.0) };
+            unsafe { crate::object::handle::destroy_table(core::ptr::null_mut(), self.0) };
         }
     }
 }
 
 pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let sys_token = if winpe {
-        nk_se::token::Token::system_winpe()
+        nk_security::token::Token::system_winpe()
     } else {
-        nk_se::token::Token::system()
+        nk_security::token::Token::system()
     };
-    let token =
-        crate::se::token::create(sys_token).ok_or("no memory for the System process's token")?;
+    let token = crate::security::token::create(sys_token)
+        .ok_or("no memory for the System process's token")?;
     let token_raw = token.as_ptr();
-    crate::se::token::init()?;
+    crate::security::token::init()?;
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
     let dtb = arch::kernel_address_space_pa();
     let sys_ref = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
-            space: Some(crate::mm::space::AddressSpace::for_system()),
-            user: nk_ke::BootOnce::new(),
+            space: Some(crate::memory::space::AddressSpace::for_system()),
+            user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: object::Opaque::zeroed(),
-            config: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, ProcessConfig::new(0)),
+            config: crate::kcore::SpinLock::new(
+                crate::kcore::Rank::TableLeaf,
+                ProcessConfig::new(0),
+            ),
         },
         |placed| {
             init_eprocess_prefix(
@@ -818,8 +823,8 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     // SAFETY: `PsInitialSystemProcess` is live with the System token; assign
     // default security descriptors to both.
     unsafe {
-        let _ = crate::se::assign_default_sd(process.cast(), false);
-        let _ = crate::se::assign_default_sd(token_raw.cast(), false);
+        let _ = crate::security::assign_default_sd(process.cast(), false);
+        let _ = crate::security::assign_default_sd(token_raw.cast(), false);
         super::cid::insert_process(layout::SYSTEM_PROCESS_ID, &*process);
     }
     super::silo::init();
@@ -852,11 +857,12 @@ pub(crate) fn create_minimal_unpublished(
     name: &[u8],
     parent: &Process,
     inherit: bool,
-    explicit_token: Option<object::ObRef<crate::se::token::TokenBody>>,
+    explicit_token: Option<object::ObRef<crate::security::token::TokenBody>>,
     sd: Option<&[u8]>,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     let table_guard = EmptyTableGuard(
-        crate::ob::handle::create_table().ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?,
+        crate::object::handle::create_table()
+            .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?,
     );
     let space = AddressSpace::new().ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     let dtb = space.root();
@@ -870,24 +876,27 @@ pub(crate) fn create_minimal_unpublished(
                 .primary_token()
                 .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
             parent_token
-                .duplicate(nk_se::token::TokenType::Primary, 0, false)
+                .duplicate(nk_security::token::TokenType::Primary, 0, false)
                 .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?
         }
     };
     let parent_pid = parent.pid();
     let pid = new_id();
-    let now = crate::ke::time::system_time();
+    let now = crate::kcore::time::system_time();
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
     let held = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
             space: Some(space),
-            user: nk_ke::BootOnce::new(),
+            user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: object::Opaque::zeroed(),
-            config: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, ProcessConfig::new(0)),
+            config: crate::kcore::SpinLock::new(
+                crate::kcore::Rank::TableLeaf,
+                ProcessConfig::new(0),
+            ),
         },
         |placed| {
             init_eprocess_prefix(
@@ -910,13 +919,13 @@ pub(crate) fn create_minimal_unpublished(
     let sd_ok = match sd {
         Some(bytes) => held.set_security(bytes),
         // SAFETY: `held` is a live unpublished `PROCESS_TYPE` object.
-        None => unsafe { crate::se::assign_default_sd(held.as_ptr().cast(), false) },
+        None => unsafe { crate::security::assign_default_sd(held.as_ptr().cast(), false) },
     };
     if !sd_ok {
         return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     }
     if inherit {
-        crate::ob::handle::inherit_handles(parent, &held)?;
+        crate::object::handle::inherit_handles(parent, &held)?;
     }
     Ok(held)
 }
@@ -935,15 +944,17 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         super::win32::on_process_exit(proc_ref);
         super::job::on_process_exit(proc_ref);
         let pid = proc_ref.pid();
-        crate::tm::on_process_exit(pid as usize);
-        crate::ex::wnf::on_process_exit(pid);
-        crate::etw::trace::on_process_exit(pid);
+        crate::transaction::on_process_exit(pid as usize);
+        crate::executive::wnf::on_process_exit(pid);
+        crate::tracing::trace::on_process_exit(pid);
         super::cid::remove(pid);
         let table_slot = proc_ref.field_ptr(layout::field::OBJECT_TABLE);
-        let table = table_slot.read().cast::<crate::ob::handle::HandleTable>();
+        let table = table_slot
+            .read()
+            .cast::<crate::object::handle::HandleTable>();
         table_slot.write(core::ptr::null_mut());
         if !table.is_null() {
-            crate::ob::handle::destroy_table(proc_ptr, table);
+            crate::object::handle::destroy_table(proc_ptr, table);
         }
         let old_tok = proc_ref
             .token_slot()
@@ -988,7 +999,7 @@ pub(crate) fn system_ref() -> &'static Process {
 #[cfg(feature = "selftest")]
 /// The System process's primary token, with a reference for the caller
 /// to drop (`object::dereference`).
-pub(crate) fn reference_primary_token() -> *mut crate::se::token::TokenBody {
+pub(crate) fn reference_primary_token() -> *mut crate::security::token::TokenBody {
     // SAFETY: the System process, which lives for ever.
     unsafe { PsReferencePrimaryToken(system()) }
 }
@@ -1027,7 +1038,7 @@ impl CurrentProcess {
     }
 
     /// Owned reference to the current process's primary token.
-    pub(crate) fn primary_token(self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+    pub(crate) fn primary_token(self) -> Option<object::ObRef<crate::security::token::TokenBody>> {
         self.with(Process::primary_token)
     }
 
@@ -1054,7 +1065,7 @@ impl CurrentProcess {
 /// Owned reference to `process`'s primary token.
 pub(crate) fn primary_token_of(
     process: &object::ObRef<Process>,
-) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+) -> Option<object::ObRef<crate::security::token::TokenBody>> {
     process.primary_token()
 }
 
@@ -1166,11 +1177,11 @@ pub(crate) unsafe extern "C" fn KeStackAttachProcess(
     apc_state: *mut KAPC_STATE,
 ) {
     let current = current_ptr();
-    if crate::ke::dpc::running() || process.is_null() {
-        crate::kd::bugcheck(format_args!(
+    if crate::kcore::dpc::running() || process.is_null() {
+        crate::debug::bugcheck(format_args!(
             "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: invalid attach (parameters {process:p}, \
              {current:p}, 0, {})",
-            u8::from(crate::ke::dpc::running())
+            u8::from(crate::kcore::dpc::running())
         ));
     }
     if process == current {
@@ -1236,7 +1247,7 @@ pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STAT
         let _lock = (&*me).apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
         if index_ptr.read() == 0 {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: a detach by a thread that is not \
                  attached (saved process {saved_proc:p})"
             ));
@@ -1248,7 +1259,7 @@ pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STAT
             || (*kernel_head).Flink != kernel_head
             || (*user_head).Flink != user_head
         {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
             ));
         }
@@ -1288,7 +1299,7 @@ unsafe fn detach_process_unwind(ctx: *mut c_void) {
 /// address space inside [`with_attached_process`].
 ///
 /// `!Send` and `!Sync` so the witness cannot escape the attached closure.
-/// Required by [`crate::svc::capture::UserHalf::attached`] to access user
+/// Required by [`crate::syscall::capture::UserHalf::attached`] to access user
 /// memory belonging to the attached process while `ApcStateIndex != 0`.
 pub(crate) struct Attached<'a> {
     process: &'a Process,
@@ -1324,7 +1335,7 @@ pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attach
     };
     // SAFETY: `detach_process_unwind` detaches `apc_state` if SEH unwinds.
     let result = unsafe {
-        crate::ke::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), || {
+        crate::kcore::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), || {
             f(&witness)
         })
     };
@@ -1342,11 +1353,11 @@ pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attach
 /// `process` is a live process object.
 pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
     let current = current_ptr();
-    if crate::ke::dpc::running() || process.is_null() {
-        crate::kd::bugcheck(format_args!(
+    if crate::kcore::dpc::running() || process.is_null() {
+        crate::debug::bugcheck(format_args!(
             "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: invalid attach (parameters {process:p}, \
              {current:p}, 0, {})",
-            u8::from(crate::ke::dpc::running())
+            u8::from(crate::kcore::dpc::running())
         ));
     }
     let me = thread::current();
@@ -1355,7 +1366,7 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
         let _lock = (&*me).apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
         if index_ptr.read() != 0 {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: already attached (target {process:p}, \
                  current {current:p})"
             ));
@@ -1391,7 +1402,7 @@ pub(crate) extern "C" fn KeDetachProcess() {
             || (*kernel_head).Flink != kernel_head
             || (*user_head).Flink != user_head
         {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
             ));
         }
@@ -1549,8 +1560,8 @@ pub(crate) unsafe extern "C" fn PsGetProcessSessionId(process: *mut Process) -> 
 /// Serializes `EPROCESS.Job` reference acquisition against [`Process::take_job`]
 /// so concurrent readers can take an `ObRef` on a process's job without racing
 /// with `on_process_exit` dereferencing and freeing it.
-static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
+static JOB_LINK_LOCK: crate::kcore::spinlock::SpinLock<()> =
+    crate::kcore::spinlock::SpinLock::new(crate::kcore::spinlock::Rank::TableLeaf, ());
 
 /// `PsGetThreadSessionId` (exported, not in the kit's headers): the
 /// session of the process `thread` belongs to.
@@ -1755,7 +1766,7 @@ pub(crate) unsafe extern "C" fn PsSetThreadWin32Thread(
 /// `PsGetCurrentThreadWin32Thread`: `KTHREAD.Win32Thread` of current thread.
 pub(crate) extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
     // SAFETY: current thread is live.
-    unsafe { PsGetThreadWin32Thread(crate::ke::pcr::current_thread().cast()) }
+    unsafe { PsGetThreadWin32Thread(crate::kcore::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion`: write the current
@@ -1771,7 +1782,7 @@ pub(crate) unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalReg
         // SAFETY: per the contract.
         unsafe { out_process_id.write(PsGetCurrentProcessId()) };
     }
-    crate::ke::mutex::enter_critical_region();
+    crate::kcore::mutex::enter_critical_region();
     PsGetCurrentThreadWin32Thread()
 }
 
@@ -1807,18 +1818,18 @@ pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut P
 /// the attached process).
 pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
     // SAFETY: current thread is live.
-    unsafe { PsGetThreadProcess(crate::ke::pcr::current_thread().cast()) }
+    unsafe { PsGetThreadProcess(crate::kcore::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
 pub(crate) extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
     // SAFETY: current thread is live.
-    unsafe { PsGetThreadProcessId(crate::ke::pcr::current_thread().cast()) }
+    unsafe { PsGetThreadProcessId(crate::kcore::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadPreviousMode`: `PreviousMode` of the current thread.
 pub(crate) extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
-    crate::ke::thread::ExGetPreviousMode()
+    crate::kcore::thread::ExGetPreviousMode()
 }
 
 /// `PsGetThreadId`: unique thread ID of `thread`.
@@ -1896,11 +1907,11 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
         if p.is_terminating() {
             return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
         }
-        if crate::ex::rundown::ExAcquireRundownProtection(p.exit_rundown.as_ptr()) == 0 {
+        if crate::executive::rundown::ExAcquireRundownProtection(p.exit_rundown.as_ptr()) == 0 {
             return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
         }
         // Pin an object reference until `PsReleaseProcessExitSynchronization`.
-        crate::ob::object::reference(process.cast());
+        crate::object::object::reference(process.cast());
     }
     STATUS_SUCCESS
 }
@@ -1914,8 +1925,8 @@ pub(crate) unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mu
     if !process.is_null() {
         // SAFETY: balances `ExAcquireRundownProtection` and `reference`.
         unsafe {
-            crate::ex::rundown::ExReleaseRundownProtection((*process).exit_rundown.as_ptr());
-            crate::ob::object::dereference(process.cast());
+            crate::executive::rundown::ExReleaseRundownProtection((*process).exit_rundown.as_ptr());
+            crate::object::object::dereference(process.cast());
         }
     }
 }
@@ -1961,7 +1972,7 @@ pub(crate) extern "C" fn PsGetProcessDebugPort(_process: *mut Process) -> *mut c
 impl Process {
     /// Lock this process's mutable [`ProcessConfig`].
     #[inline]
-    pub(super) fn lock_config(&self) -> crate::ke::spinlock::Guard<'_, ProcessConfig> {
+    pub(super) fn lock_config(&self) -> crate::kcore::spinlock::Guard<'_, ProcessConfig> {
         self.config.lock()
     }
 }
@@ -2019,7 +2030,7 @@ pub(crate) unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thr
     let mut level = 0u32;
     // SAFETY: per the contract.
     let tok = unsafe {
-        crate::se::impersonate::PsReferenceImpersonationToken(
+        crate::security::impersonate::PsReferenceImpersonationToken(
             thread,
             &raw mut copy_on_open,
             &raw mut effective_only,
@@ -2030,7 +2041,7 @@ pub(crate) unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thr
         0
     } else {
         // SAFETY: balances `PsReferenceImpersonationToken`.
-        unsafe { crate::ob::object::dereference(tok.cast()) };
+        unsafe { crate::object::object::dereference(tok.cast()) };
         1
     }
 }
@@ -2248,7 +2259,7 @@ pub(crate) unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -
 /// `process` is a process object.
 pub(crate) unsafe extern "C" fn PsReferencePrimaryToken(
     process: *mut Process,
-) -> *mut crate::se::token::TokenBody {
+) -> *mut crate::security::token::TokenBody {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     unsafe { &*process }
         .primary_token()
@@ -2263,7 +2274,9 @@ pub(crate) unsafe extern "C" fn PsReferencePrimaryToken(
 /// # Safety
 /// `token` came from [`PsReferencePrimaryToken`] and the caller owns
 /// that reference.
-pub(crate) unsafe extern "C" fn PsDereferencePrimaryToken(token: *mut crate::se::token::TokenBody) {
+pub(crate) unsafe extern "C" fn PsDereferencePrimaryToken(
+    token: *mut crate::security::token::TokenBody,
+) {
     // SAFETY: per the contract.
     unsafe { object::dereference(token.cast()) };
 }
@@ -2427,7 +2440,7 @@ mod embedded_tests {
     /// The System process as a binary reading it would find it, and the
     /// calling thread's place in it.
     pub(crate) fn self_test() -> Result<(), &'static str> {
-        use crate::ob::handle;
+        use crate::object::handle;
         let process = system();
         // What a driver reads from the variable it imports, and what the
         // two names for "the current process" give it.
@@ -2447,7 +2460,7 @@ mod embedded_tests {
         {
             return Err("the current process is not the System process");
         }
-        let thread = crate::ke::thread::current().cast::<u8>();
+        let thread = crate::kcore::thread::current().cast::<u8>();
         let proc_raw = process.cast::<u8>();
         // SAFETY: the process is live for ever and the running thread for
         // the duration; the offsets are inside their blocks and aligned.
@@ -2493,8 +2506,8 @@ mod embedded_tests {
         // F4: per-process handle table isolation, OBJ_INHERIT duplication, and
         // clean process teardown with zero pool leak.
         {
-            use crate::mm::pool;
-            use nk_ob::handles::Attributes;
+            use crate::memory::pool;
+            use nk_object::handles::Attributes;
 
             let blocks = || pool::usage().blocks - handle::storage().0;
             let before = blocks();
@@ -2539,7 +2552,7 @@ mod embedded_tests {
                 )
             }
             .map_err(|_| "F4: could not open private handle in P1")?;
-            let user_rq = crate::svc::capture::Requestor::user();
+            let user_rq = crate::syscall::capture::Requestor::user();
             // P1's handle must resolve in P1 and must NOT resolve in a fresh empty P3.
             // SAFETY: `p1` is live.
             let (found_p1, _) = unsafe {
@@ -2627,7 +2640,7 @@ mod embedded_tests {
                 let mut h_p2 = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
-                    crate::svc::zw::ZwOpenProcess(
+                    crate::syscall::zw::ZwOpenProcess(
                         &raw mut h_p2,
                         PROCESS_QUERY_INFORMATION,
                         &raw const oa,
@@ -2645,7 +2658,7 @@ mod embedded_tests {
                 let mut h_th = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
                 let st = unsafe {
-                    crate::svc::zw::ZwOpenThread(
+                    crate::syscall::zw::ZwOpenThread(
                         &raw mut h_th,
                         THREAD_QUERY_INFORMATION,
                         &raw const oa,
@@ -2662,7 +2675,7 @@ mod embedded_tests {
                 };
                 // SAFETY: local pointers in kernel mode.
                 if unsafe {
-                    crate::svc::zw::ZwOpenProcess(
+                    crate::syscall::zw::ZwOpenProcess(
                         &raw mut h_p2,
                         PROCESS_QUERY_INFORMATION,
                         &raw const oa,
@@ -2720,7 +2733,7 @@ mod embedded_tests {
         // SAFETY: a thread this test holds a reference to, which it gives
         // up at the end; the wait is for that thread's end.
         let (waited, its_process, sessions) = unsafe {
-            let waited = crate::ke::wait::wait(Some(other.cast()), None);
+            let waited = crate::kcore::wait::wait(Some(other.cast()), None);
             let facts = (
                 PsGetThreadProcessId(other.cast()).addr(),
                 [
@@ -2756,7 +2769,7 @@ mod embedded_tests {
     /// teardown.
     pub(crate) fn attach_test() -> Result<(), &'static str> {
         let process = system();
-        let before = crate::ke::irql::current();
+        let before = crate::kcore::irql::current();
         let mut state = [0xAAu8; size_of::<KAPC_STATE>()];
         let at = core::mem::offset_of!(KAPC_STATE, Process);
         // SAFETY: the System process, and a local of a `KAPC_STATE`'s size.
@@ -2772,23 +2785,23 @@ mod embedded_tests {
         if !untouched {
             return Err("an attach that saved nothing wrote more than the mark");
         }
-        if current_ptr() != process || crate::ke::irql::current() != before {
+        if current_ptr() != process || crate::kcore::irql::current() != before {
             return Err("an attach to the thread's own process moved the thread or the IRQL");
         }
         // SAFETY: the state the attach filled in.
         unsafe { KeUnstackDetachProcess(state.as_mut_ptr().cast()) };
-        if current_ptr() != process || crate::ke::irql::current() != before {
+        if current_ptr() != process || crate::kcore::irql::current() != before {
             return Err("a detach moved the thread or the IRQL");
         }
 
         // F7: two isolated address spaces mapped at the same low-half VA, nested
         // attach/detach, firmware CR3 save/restore, and leak-free teardown.
-        use crate::mm::{self, pool};
-        use crate::ob::handle;
-        use nk_mm::pt::Prot;
+        use crate::memory::{self, pool};
+        use crate::object::handle;
+        use nk_memory::pt::Prot;
 
         const TEST_VA: u64 = 0x2000_0000;
-        let frames_before = mm::free_frame_count();
+        let frames_before = memory::free_frame_count();
         let pool_before = pool::usage().blocks - handle::storage().0;
         let sys_root = arch::kernel_address_space_pa();
 
@@ -2796,8 +2809,8 @@ mod embedded_tests {
             .map_err(|_| "F7: could not create process 1")?;
         let p2 = create_minimal(b"space2.exe", system_ref(), false)
             .map_err(|_| "F7: could not create process 2")?;
-        let f1 = mm::alloc_frames(1).ok_or("F7: no frame for p1")?;
-        let f2 = mm::alloc_frames(1).ok_or("F7: no frame for p2")?;
+        let f1 = memory::alloc_frames(1).ok_or("F7: no frame for p1")?;
+        let f2 = memory::alloc_frames(1).ok_or("F7: no frame for p2")?;
         let (s1, s2) = (
             p1.space().ok_or("F7: p1 has no address space")?,
             p2.space().ok_or("F7: p2 has no address space")?,
@@ -2820,7 +2833,7 @@ mod embedded_tests {
 
         let mut st1 = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
         let mut st2 = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
-        let test_ptr = crate::mm::user::UserPtr::<u64>::from_u64(TEST_VA)
+        let test_ptr = crate::memory::user::UserPtr::<u64>::from_u64(TEST_VA)
             .ok_or("F7: TEST_VA not in user range")?;
         // Attach to p1, write pattern A, nested attach to p2, write pattern B,
         // check isolation on both sides and across firmware_enter/leave.
@@ -2831,16 +2844,16 @@ mod embedded_tests {
             unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
             return Err("F7: top-level attach did not switch process/address space");
         }
-        crate::mm::user::write_pod_user(test_ptr, &0x1111_2222_3333_4444u64).ok();
+        crate::memory::user::write_pod_user(test_ptr, &0x1111_2222_3333_4444u64).ok();
 
         // Nested attach to p2.
         // SAFETY: `p2` is live.
         unsafe { KeStackAttachProcess(p2.as_ptr(), st2.as_mut_ptr()) };
         let nested_ok =
             current_ptr() == p2.as_ptr() && arch::current_address_space().pa() == s2.root();
-        let initial_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
-        crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64).ok();
-        let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
+        let initial_p2 = crate::memory::user::read_pod_user(test_ptr).unwrap_or(u64::MAX);
+        crate::memory::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64).ok();
+        let read_p2 = crate::memory::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // Firmware call while attached to p2 must switch to System and back.
         let in_fw = arch::firmware_call(|| arch::current_address_space().pa() == sys_root);
@@ -2850,7 +2863,7 @@ mod embedded_tests {
         unsafe { KeUnstackDetachProcess(st2.as_mut_ptr()) };
         let back_p1 =
             current_ptr() == p1.as_ptr() && arch::current_address_space().pa() == s1.root();
-        let read_p1 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
+        let read_p1 = crate::memory::user::read_pod_user(test_ptr).unwrap_or(0);
 
         // SAFETY: balances outer `KeStackAttachProcess(p1)` above.
         unsafe { KeUnstackDetachProcess(st1.as_mut_ptr()) };
@@ -2869,12 +2882,12 @@ mod embedded_tests {
             return Err("F7: unmap_page did not return the mapped frame");
         }
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(f1, 1) };
+        unsafe { memory::free_frames(f1, 1) };
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(f2, 1) };
+        unsafe { memory::free_frames(f2, 1) };
         drop(p2);
         drop(p1);
-        if mm::free_frame_count() != frames_before {
+        if memory::free_frame_count() != frames_before {
             return Err("F7: destroying process address spaces leaked frames");
         }
         if pool::usage().blocks - handle::storage().0 != pool_before {
@@ -2888,7 +2901,7 @@ mod embedded_tests {
     /// which it does not have.
     pub(crate) fn quota_test() -> Result<(), &'static str> {
         let process = system();
-        let pool = crate::mm::pool::usage().blocks;
+        let pool = crate::memory::pool::usage().blocks;
         // SAFETY: the System process, here and below.
         let block = || unsafe {
             process
@@ -2906,7 +2919,7 @@ mod embedded_tests {
                 PsReturnProcessPagedPoolQuota(process, amount);
             }
         }
-        if block() != 0 || crate::mm::pool::usage().blocks != pool {
+        if block() != 0 || crate::memory::pool::usage().blocks != pool {
             return Err("charging the System process left something behind");
         }
         Ok(())
@@ -2979,7 +2992,7 @@ mod embedded_tests {
         }
         TOKEN_WRONG.store(0, Ordering::Relaxed);
         let threads_before = thread::count();
-        let processors = crate::ke::smp::online_count();
+        let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2);
         for n in 0..threads {
             thread::create(

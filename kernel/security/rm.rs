@@ -10,15 +10,15 @@
 //! RM<->LSA initialization and logon-session commands over the paired ports.
 
 use crate::alpc;
-use crate::ex::rundown;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock};
-use crate::ob::{self, handle, object};
+use crate::executive::rundown;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock};
+use crate::object::{handle, object};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
@@ -302,12 +302,19 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
     // 1. Create permanent `\SECURITY` object directory.
     let sec_dir_name: Vec<u16> = "\\SECURITY".encode_utf16().collect();
-    let dir_sd = nk_se::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)").ok();
+    let dir_sd =
+        nk_security::sddl::parse("O:SYG:SYD:(A;;0x000F000F;;;SY)(A;;0x00020003;;;WD)").ok();
     // SAFETY: boot-time kernel creation of permanent `\SECURITY` directory.
-    let krq = unsafe { crate::svc::capture::Requestor::kernel() };
-    let _ =
-        ob::create_directory_with_sd_ref(None, &sec_dir_name, true, true, dir_sd.as_deref(), &krq)
-            .map_err(|_| "cannot create \\SECURITY directory")?;
+    let krq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let _ = crate::object::create_directory_with_sd_ref(
+        None,
+        &sec_dir_name,
+        true,
+        true,
+        dir_sd.as_deref(),
+        &krq,
+    )
+    .map_err(|_| "cannot create \\SECURITY directory")?;
 
     // 2. Create permanent notification event `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`.
     let ev_name: Vec<u16> = "\\SECURITY\\LSA_AUTHENTICATION_INITIALIZED"
@@ -322,16 +329,20 @@ pub(crate) fn init() -> Result<(), &'static str> {
     .ok_or("no memory for LSA_AUTHENTICATION_INITIALIZED event")?;
     // SAFETY: `ev_body` is a freshly allocated, zeroed `KEVENT` object body.
     unsafe {
-        crate::ke::wait::init_event_raw(ev_body.cast(), crate::ke::EventKind::Notification, false);
+        crate::kcore::wait::init_event_raw(
+            ev_body.cast(),
+            crate::kcore::EventKind::Notification,
+            false,
+        );
     }
-    if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
+    if let Ok(sd) = nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
         // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
-        let _ = unsafe { ob::security::set(ev_body, &sd) };
+        let _ = unsafe { crate::object::security::set(ev_body, &sd) };
     }
     // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
     unsafe { object::set_permanent(ev_body, true) };
     // SAFETY: `ev_body` is a live permanent `EVENT_TYPE` object.
-    if unsafe { ob::insert(&ev_name, ev_body) } != STATUS_SUCCESS {
+    if unsafe { crate::object::insert(&ev_name, ev_body) } != STATUS_SUCCESS {
         // SAFETY: failed to insert; drop creation reference.
         unsafe { object::dereference(ev_body) };
         return Err("cannot insert \\SECURITY\\LSA_AUTHENTICATION_INITIALIZED");
@@ -340,7 +351,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // 3. Create permanent `\SeRmCommandPort` LPC server port.
     let port_name_buf: Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
     // SAFETY: kernel-mode initialization of `\SeRmCommandPort`.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let Ok(port_h) = alpc::create_kernel_port(
         &rq,
         &port_name_buf,
@@ -356,7 +367,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
-        crate::ps::PsCreateSystemThread(
+        crate::process::PsCreateSystemThread(
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -375,20 +386,20 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
 /// Attempt to connect to `lsass.exe`'s `\SeLsaCommandPort` if it has been
 /// created and we have not yet connected.
-fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
+fn try_connect_lsa_port(rq: &crate::syscall::capture::Requestor<'_>) {
     if LSA_CLIENT_PORT.is_initialized() {
         return;
     }
     let lsa_name_buf: Vec<u16> = "\\SeLsaCommandPort".encode_utf16().collect();
     match alpc::connect_kernel_port(rq, &lsa_name_buf, nk_alpc::SECURITY_IMPERSONATION) {
         Ok(client_h) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!("se-rm: connect \\SeLsaCommandPort -> 0x0 h={client_h:?}");
             }
             LSA_CLIENT_PORT.try_init(client_h.as_usize()).ok();
         }
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!("se-rm: connect \\SeLsaCommandPort -> {st:#x}");
             }
         }
@@ -403,7 +414,7 @@ fn try_connect_lsa_port(rq: &crate::svc::capture::Requestor<'_>) {
 unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
     let port_h = nk_ntabi::ob::Handle::from_usize(*RM_PORT_HANDLE.get());
     // SAFETY: dedicated kernel-mode system thread servicing `\SeRmCommandPort`.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
     let mut active_clients: Vec<(usize, usize)> = Vec::new();
     let mut consecutive_errs: u32 = 0;
@@ -419,15 +430,15 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
             match alpc::send_wait_receive_kernel(&rq, port_h, flags, send, RM_MAX_MESSAGE_LENGTH) {
                 Ok(msg) => msg,
                 Err(st) => {
-                    if crate::kd::trace_miss() {
+                    if crate::debug::trace_miss() {
                         kprintln!("se-rm: reply_wait_receive_port -> {st:#x}");
                     }
                     consecutive_errs = consecutive_errs.saturating_add(1);
                     if consecutive_errs >= 16 {
                         // SAFETY: passive-level delay to avoid spinning on repeated ALPC errors.
-                        let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) };
+                        let _ = unsafe { crate::kcore::wait::wait(None, Some(-100_000)) };
                     } else {
-                        crate::ke::thread::yield_now();
+                        crate::kcore::thread::yield_now();
                     }
                     continue;
                 }
@@ -440,7 +451,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
 
         match msg_type {
             nk_ntabi::alpc::LPC_CONNECTION_REQUEST => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!(
                         "se-rm: connect pid={} tid={} len={} data={:02x?}",
                         client_pid,
@@ -456,7 +467,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                             Ok(s) => s.as_raw(),
                             Err(e) => e.as_raw(),
                         };
-                        if crate::kd::trace_miss() {
+                        if crate::debug::trace_miss() {
                             kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
                         }
                         if comp == STATUS_SUCCESS {
@@ -468,7 +479,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     }
                     Ok(_) => {}
                     Err(acc) => {
-                        if crate::kd::trace_miss() {
+                        if crate::debug::trace_miss() {
                             kprintln!("se-rm: accept_kernel_connect failed: {acc:#x}");
                         }
                     }
@@ -485,7 +496,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 } else {
                     0
                 };
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!(
                         "se-rm: request msg_id={} cmd={cmd} len={} data={:02x?}",
                         recv_hdr.MessageId,
@@ -549,7 +560,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 pending_reply = Some((hdr, payload));
             }
             nk_ntabi::alpc::LPC_PORT_CLOSED | 8 => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!("se-rm: client closed (type={msg_type}) pid={client_pid}");
                 }
                 if let Some(pos) = active_clients.iter().position(|&(p, _)| p == client_pid) {
@@ -558,7 +569,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 }
             }
             _ => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!("se-rm: unhandled msg_type={msg_type} len={data_len}");
                 }
             }

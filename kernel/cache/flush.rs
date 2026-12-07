@@ -12,12 +12,12 @@
 
 use super::{DIRTY, MASTER, Scm, ScmRef, trace};
 use crate::fsrtl::acquire::CC_FLUSH;
-use crate::ke::seh;
-use crate::mm::{PAGE_SIZE, flush};
+use crate::kcore::seh;
+use crate::memory::{PAGE_SIZE, flush};
 use core::cell::Cell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
-use nk_cc::mbcb::Run;
+use nk_cache::mbcb::Run;
 use nk_ntabi::io::{IO_STATUS_BLOCK, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -138,7 +138,7 @@ impl<'a> InFlightHold<'a> {
             // signalled; read `next` before waking.
             unsafe {
                 let next = (*w).next;
-                crate::ke::wait::set_event_raw((*w).event, 0);
+                crate::kcore::wait::set_event_raw((*w).event, 0);
                 w = next;
             }
         }
@@ -189,9 +189,9 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
             let next_waiter = scm.flush_waiters.read(&m);
             // SAFETY: stack event and waiter, signalled before we return.
             unsafe {
-                crate::ke::wait::init_event_raw(
+                crate::kcore::wait::init_event_raw(
                     event.as_mut_ptr(),
-                    crate::ke::EventKind::Notification,
+                    crate::kcore::EventKind::Notification,
                     false,
                 );
                 waiter.next = next_waiter;
@@ -204,7 +204,7 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
         return None;
     }
     // SAFETY: stack event initialised and linked above.
-    unsafe { crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
     Some(waiter.fatal.get())
 }
 
@@ -250,7 +250,7 @@ fn note(result: &mut IO_STATUS_BLOCK, written: &IO_STATUS_BLOCK) {
 
 /// Whether a failed write's run stays dirty: unless the error is fatal.
 fn keep_dirty(status: NTSTATUS) -> bool {
-    nt_error(status) && !nk_mm::section::is_write_error_fatal(true, false, status)
+    nt_error(status) && !nk_memory::section::is_write_error_fatal(true, false, status)
 }
 
 /// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]
@@ -483,7 +483,7 @@ pub(crate) unsafe extern "C" fn CcFlushCache(
     // SAFETY: per the contract, `sop` is live for this call and `offset` is readable when non-null.
     let (sop, range) = unsafe {
         (
-            crate::mm::section::Sop::from_driver(sop),
+            crate::memory::section::Sop::from_driver(sop),
             (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
         )
     };
@@ -514,7 +514,7 @@ pub(crate) unsafe extern "C" fn CcFlushCacheToLsn(
     // SAFETY: per caller contract, `sop` is live and `lsn` is readable when non-null.
     let (sop, target_lsn) = unsafe {
         (
-            crate::mm::section::Sop::from_driver(sop),
+            crate::memory::section::Sop::from_driver(sop),
             (!lsn.is_null()).then(|| lsn.read_unaligned()),
         )
     };
@@ -544,7 +544,7 @@ pub(crate) unsafe extern "C" fn CcFlushCacheToLsn(
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
 pub(crate) fn flush_sop(
-    sop: crate::mm::section::Sop,
+    sop: crate::memory::section::Sop,
     range: Option<(u64, u32)>,
 ) -> IO_STATUS_BLOCK {
     match super::acquire_map(sop) {

@@ -124,25 +124,25 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
         return STATUS_SUCCESS;
     }
     let sess_slot: Option<super::session::SessionRef> =
-        if crate::mm::session::is_session_address(raw.addr() as u64) {
+        if crate::memory::session::is_session_address(raw.addr() as u64) {
             let Some(sess) = super::session::current_session_ref() else {
                 return STATUS_SUCCESS;
             };
-            if !crate::ldr::is_session_image_mapped("win32k.sys", sess.session_id) {
+            if !crate::loader::is_session_image_mapped("win32k.sys", sess.session_id) {
                 return STATUS_SUCCESS;
             }
             Some(sess)
         } else {
             None
         };
-    crate::ke::seh::drop_on_unwind(sess_slot, |_| {
+    crate::kcore::seh::drop_on_unwind(sess_slot, |_| {
         // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
         // is owned by `drop_on_unwind` across the callout.
         unsafe {
-            crate::ke::seh::call(
+            crate::kcore::seh::call(
                 raw as usize,
                 [0, callout_type as usize, params as usize, 0],
-                &crate::ke::seh::Guard::Nothing,
+                &crate::kcore::seh::Guard::Nothing,
             ) as NTSTATUS
         }
     })
@@ -182,7 +182,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                     // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
                     // No `Drop` owners are live in this frame across `invoke_callout`.
                     let st = unsafe {
-                        crate::ke::seh::with_undo(
+                        crate::kcore::seh::with_undo(
                             reset_callout_state,
                             core::ptr::from_ref(state).cast_mut().cast(),
                             || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
@@ -190,7 +190,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                     };
                     if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
                         state.store(0, Ordering::Release);
-                        if crate::kd::trace_miss() {
+                        if crate::debug::trace_miss() {
                             kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
                         }
                         return st;
@@ -200,7 +200,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                 }
                 Err(2) => return STATUS_SUCCESS,
                 Err(_) => {
-                    crate::ke::thread::yield_now();
+                    crate::kcore::thread::yield_now();
                 }
             }
         }
@@ -208,7 +208,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     if !nt_success(init_st) {
         return init_st;
     }
-    let thread_ptr = crate::ke::pcr::current_thread().cast::<c_void>();
+    let thread_ptr = crate::kcore::pcr::current_thread().cast::<c_void>();
     let mut tparams = Win32ThreadCalloutParams {
         thread: thread_ptr,
         callout_type: 0, // PsW32ThreadCalloutInitialize
@@ -216,7 +216,7 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     };
     // SAFETY: `tparams` matches `CALLOUT_THREAD`.
     let st = unsafe { invoke_callout(CALLOUT_THREAD, (&raw mut tparams).cast()) };
-    if !nt_success(st) && crate::kd::trace_miss() {
+    if !nt_success(st) && crate::debug::trace_miss() {
         kprintln!("win32: CALLOUT_THREAD failed st={st:#x}");
     }
     st
@@ -231,11 +231,11 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
     if raw.is_null() {
         return core::ptr::null_mut();
     }
-    if crate::mm::session::is_session_address(raw.addr() as u64) {
+    if crate::memory::session::is_session_address(raw.addr() as u64) {
         let Some(sid) = super::session::current_session_id() else {
             return core::ptr::null_mut();
         };
-        if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
+        if !crate::loader::is_session_image_mapped("win32k.sys", sid) {
             return core::ptr::null_mut();
         }
     }
@@ -254,7 +254,7 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
 ///
 /// # Safety
 /// `thread` must be a live `ETHREAD` belonging to the exiting thread.
-pub(crate) unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
+pub(crate) unsafe fn on_thread_exit(thread: *mut crate::kcore::thread::Thread) {
     if thread.is_null() || current_callout_ptr().is_null() {
         return;
     }
@@ -316,7 +316,7 @@ struct Win32OkayToCloseParams {
     process: *mut c_void,
     object: *mut c_void,
     handle: *mut c_void,
-    previous_mode: crate::svc::capture::PreviousMode,
+    previous_mode: crate::syscall::capture::PreviousMode,
     _pad: [u8; 7],
 }
 
@@ -325,7 +325,7 @@ struct Win32ParseParams {
     parse_object: *mut c_void,
     object_type: *mut c_void,
     access_state: *mut c_void,
-    access_mode: crate::svc::capture::PreviousMode,
+    access_mode: crate::syscall::capture::PreviousMode,
     _pad: [u8; 3],
     attributes: u32,
     complete_name: *mut nk_ntabi::io::UNICODE_STRING,
@@ -403,7 +403,7 @@ unsafe fn win32_okay_to_close_common(
     process: *mut c_void,
     object: *mut c_void,
     handle: *mut c_void,
-    previous_mode: crate::svc::capture::PreviousMode,
+    previous_mode: crate::syscall::capture::PreviousMode,
 ) -> u8 {
     let mut params = Win32OkayToCloseParams {
         process,
@@ -483,7 +483,7 @@ macro_rules! win32_ob_procs {
                         process,
                         object,
                         handle,
-                        crate::svc::capture::PreviousMode::from_raw(previous_mode),
+                        crate::syscall::capture::PreviousMode::from_raw(previous_mode),
                     )
                 }
             }
@@ -519,7 +519,7 @@ pub(crate) unsafe extern "C" fn winsta_parse(
         parse_object,
         object_type,
         access_state,
-        access_mode: crate::svc::capture::PreviousMode::from_raw(access_mode),
+        access_mode: crate::syscall::capture::PreviousMode::from_raw(access_mode),
         _pad: [0; 3],
         attributes,
         complete_name,

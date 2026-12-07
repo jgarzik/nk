@@ -3,7 +3,7 @@
 //! list of loaded modules, the version, whether the verifier watches a
 //! driver, and whether a live dump can be taken.
 //!
-//! The length rules are `nk_ex::sysinfo`. `query_system_information`
+//! The length rules are `nk_executive::sysinfo`. `query_system_information`
 //! builds its answer into a kernel staging slice and copies back through
 //! `UserInOutBuf` (only `RtlQueryModuleInformation` writes directly into
 //! the caller's kernel buffer); nothing is written that Windows does not
@@ -11,14 +11,14 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{irql, smp, time};
-use crate::mm::user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
-use crate::svc::capture::{Requestor, UserInOutBuf, UserOut};
-use crate::{kd, ldr, mm, rtl};
+use crate::kcore::{irql, smp, time};
+use crate::memory::user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
+use crate::syscall::capture::{Requestor, UserInOutBuf, UserOut};
+use crate::{debug, loader, memory, rtl};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::offset_of;
-use nk_ex::sysinfo::{self as rules, AuxAnswer, Fixed, Origin};
+use nk_executive::sysinfo::{self as rules, AuxAnswer, Fixed, Origin};
 use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
@@ -44,7 +44,7 @@ struct Listed {
 /// `None` without memory for the list: the query fails
 /// (`STATUS_INSUFFICIENT_RESOURCES`), having written nothing.
 fn listed() -> Option<Vec<Listed>> {
-    let modules = ldr::modules()?;
+    let modules = loader::modules()?;
     let mut list = Vec::new();
     list.try_reserve_exact(modules.len() + 1).ok()?;
     for (index, module) in modules.iter().enumerate() {
@@ -126,7 +126,7 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
         threads: Vec<u64>,
     }
 
-    let (procs, threads) = crate::ps::cid::snapshot_all();
+    let (procs, threads) = crate::process::cid::snapshot_all();
     let mut entries: Vec<ProcSnap> = Vec::new();
     if entries.try_reserve_exact(procs.len()).is_err() {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
@@ -461,7 +461,7 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
 /// Class 0, written field by field: the bytes between and after the
 /// fields stay the caller's.
 fn basic(to: &mut [u8]) {
-    let (pages, lowest, highest) = mm::physical_memory();
+    let (pages, lowest, highest) = memory::physical_memory();
     let processors = smp::online_count();
     let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
     put_u32(to, offset_of!(SYSTEM_BASIC_INFORMATION, Reserved), 0);
@@ -473,7 +473,7 @@ fn basic(to: &mut [u8]) {
     put_u32(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, PageSize),
-        mm::PAGE_SIZE as u32,
+        memory::PAGE_SIZE as u32,
     );
     put_u32(
         to,
@@ -580,7 +580,7 @@ pub(crate) fn query_system_information(
             &|out| {
                 // Enabled and present go together: NK's debugger is
                 // either there and answering (`debug=on`) or not there.
-                let attached = kd::debugger_attached();
+                let attached = debug::debugger_attached();
                 out[0] = u8::from(attached);
                 out[1] = u8::from(!attached);
             },
@@ -641,7 +641,7 @@ pub(crate) fn query_system_information(
             }
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
-            if let Err(st) = require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq) {
+            if let Err(st) = require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq) {
                 (st, 0)
             } else {
                 let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
@@ -763,7 +763,7 @@ pub(crate) fn query_system_information(
         210 | 211 => (STATUS_NOT_IMPLEMENTED, 0),
         // `SystemPerformanceInformation` (2): 312+ bytes (Windows 10 `SYSTEM_PERFORMANCE_INFORMATION`).
         2 => fixed(&mut staged, Fixed::AtLeast(312), &|out| {
-            let free = crate::mm::free_frame_count() as u32;
+            let free = crate::memory::free_frame_count() as u32;
             out.fill(0);
             put_u32(out, 0x2C, free); // AvailablePages
             put_u32(out, 0x34, free.max(0x10000)); // CommitLimit
@@ -818,7 +818,7 @@ pub(crate) fn query_system_information(
         }),
         // `SystemPageFileInformation` (18): linked list of active paging files.
         SYSTEM_PAGEFILE_INFORMATION_CLASS => {
-            let files = crate::mm::pagefile::query_info();
+            let files = crate::memory::pagefile::query_info();
             if files.is_empty() {
                 (STATUS_SUCCESS, 0)
             } else {
@@ -897,7 +897,7 @@ pub(crate) fn query_system_information(
         }
         // `SystemMemoryListInformation` (80): 176-byte page-list counts.
         80 => fixed(&mut staged, Fixed::Exactly(176), &|out| {
-            let free = crate::mm::free_frame_count();
+            let free = crate::memory::free_frame_count();
             out[..176].fill(0);
             put_u64(out, 8, free); // FreePageCount
         }),
@@ -935,7 +935,7 @@ pub(crate) fn query_system_information(
                 let pid = usize::from_le_bytes(staged[0..8].try_into().unwrap_or([0; 8]));
                 let max_len = u16::from_le_bytes([staged[10], staged[11]]);
                 let dst_addr = usize::from_le_bytes(staged[16..24].try_into().unwrap_or([0; 8]));
-                match crate::ps::cid::lookup_process(pid as u64) {
+                match crate::process::cid::lookup_process(pid as u64) {
                     Err(st) => (st, 0),
                     Ok(proc_ref) => {
                         let units: Vec<u16> = if proc_ref.is_system() {
@@ -964,7 +964,7 @@ pub(crate) fn query_system_information(
                                 // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
                                 // (validated against `max_len >= byte_len` above).
                                 unsafe {
-                                    crate::svc::capture::UserOutBuf::new_result(
+                                    crate::syscall::capture::UserOutBuf::new_result(
                                         dst_buf,
                                         Ok(byte_len),
                                         rq,
@@ -989,7 +989,7 @@ pub(crate) fn query_system_information(
         // `SystemBasicPerformanceInformation` (123): 24 bytes (`AvailablePages`,
         // `CommittedPages`, `CommitLimit`).
         123 => fixed(&mut staged, Fixed::Exactly(24), &|out| {
-            let free = crate::mm::free_frame_count();
+            let free = crate::memory::free_frame_count();
             put_u64(out, 0, free);
             put_u64(out, 8, 0);
             put_u64(out, 16, free.max(0x10000));
@@ -1015,10 +1015,10 @@ pub(crate) fn query_system_information(
         // `CommittedBytes`, `SharedCommittedBytes`, `CommitLimitBytes`,
         // `PeakCommitmentBytes`).
         182 => fixed(&mut staged, Fixed::Exactly(56), &|out| {
-            let (total_pages, _, _) = mm::physical_memory();
-            let free_pages = crate::mm::free_frame_count();
-            let total_bytes = total_pages.saturating_mul(mm::PAGE_SIZE as u64);
-            let avail_bytes = free_pages.saturating_mul(mm::PAGE_SIZE as u64);
+            let (total_pages, _, _) = memory::physical_memory();
+            let free_pages = crate::memory::free_frame_count();
+            let total_bytes = total_pages.saturating_mul(memory::PAGE_SIZE as u64);
+            let avail_bytes = free_pages.saturating_mul(memory::PAGE_SIZE as u64);
             let committed_bytes = total_bytes.saturating_sub(avail_bytes);
             put_u64(out, 0, total_bytes);
             put_u64(out, 8, avail_bytes);
@@ -1037,15 +1037,15 @@ pub(crate) fn query_system_information(
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
         }
         other if rq.is_user() => {
-            if kd::trace_miss() {
-                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-                kd::print(format_args!(
+            if debug::trace_miss() {
+                let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                debug::print(format_args!(
                     "ex: NtQuerySystemInformation(class={other}, len={length}) unimplemented for user pid={pid}\n"
                 ));
             }
             (STATUS_NOT_IMPLEMENTED, 0)
         }
-        other => kd::bugcheck(format_args!(
+        other => debug::bugcheck(format_args!(
             "NtQuerySystemInformation: NK does not implement information class {other}"
         )),
     };
@@ -1216,7 +1216,7 @@ pub(crate) extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 
     // that is not names nothing, whatever a walk of the tables with its
     // low bits would find.
     let canonical = ((address as i64) << 16) >> 16 == address as i64;
-    u8::from(canonical && crate::mm::map::physical(address).is_some())
+    u8::from(canonical && crate::memory::map::physical(address).is_some())
 }
 
 #[cfg(feature = "selftest")]
@@ -1247,7 +1247,7 @@ pub(crate) fn answers_test() -> Result<(), &'static str> {
     if MmIsAddressValid(core::ptr::null()) != 0 || MmIsAddressValid(hole) != 0 {
         return Err("MmIsAddressValid says an address nothing maps is valid");
     }
-    crate::svc::self_test()?;
+    crate::syscall::self_test()?;
     Ok(())
 }
 
@@ -1298,7 +1298,7 @@ fn require_set_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> 
     if !rq.is_user() {
         return Ok(());
     }
-    if !crate::se::access::has_privilege_id(luid, rq) {
+    if !crate::security::access::has_privilege_id(luid, rq) {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
     }
     Ok(())
@@ -1337,7 +1337,7 @@ pub(crate) fn set_system_information(
         };
         // SAFETY: kernel-mode caller contract, the driver's routines.
         return NtSuccess::from_status(unsafe {
-            crate::ke::entropy::register(
+            crate::kcore::entropy::register(
                 request.EntropyRoutine.addr(),
                 request.InitializationRoutine.addr(),
                 request.InitializationContext.addr(),
@@ -1347,7 +1347,7 @@ pub(crate) fn set_system_information(
     // `SystemExtendServiceTableInformation` (38 / `0x26`): `smss.exe` loads
     // `\SystemRoot\System32\win32k.sys` (and initializes it per session).
     if class == 38 {
-        require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq)?;
+        require_set_privilege(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq)?;
         if information.is_null() || length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -1385,7 +1385,7 @@ pub(crate) fn set_system_information(
         let driver_name_ptr = unsafe { &raw const (*info_ptr).DriverName };
         // SAFETY: `driver_name_ptr` points to a valid kernel `UNICODE_STRING`.
         let st = unsafe {
-            crate::mm::MmLoadSystemImage(
+            crate::memory::MmLoadSystemImage(
                 driver_name_ptr,
                 core::ptr::null(),
                 core::ptr::null(),
@@ -1396,7 +1396,7 @@ pub(crate) fn set_system_information(
         };
         if !base.is_null() && (nt_success(st) || st == STATUS_IMAGE_ALREADY_LOADED) {
             let base_addr = base.addr() as u64;
-            let meta = crate::ldr::with_module_view(base_addr, |module, image| {
+            let meta = crate::loader::with_module_view(base_addr, |module, image| {
                 if module.base != base_addr {
                     return None;
                 }
@@ -1426,13 +1426,13 @@ pub(crate) fn set_system_information(
                 }
             }
         }
-        if crate::kd::trace_miss() {
+        if crate::debug::trace_miss() {
             // SAFETY: `driver_name_ptr` is a valid kernel `UNICODE_STRING`.
             let units = unsafe { crate::rtl::copy_unicode(driver_name_ptr) };
             let name = crate::rt::try_utf16_lossy(&units).unwrap_or_default();
             // SAFETY: `info_ptr` is readable.
             let img_addr = unsafe { (&raw const (*info_ptr).ImageAddress).read_unaligned() };
-            crate::kd::print(format_args!(
+            crate::debug::print(format_args!(
                 "gdi-load: class={class} {name} -> {st:#x} base={img_addr:p}\n",
             ));
         }
@@ -1449,13 +1449,13 @@ pub(crate) fn set_system_information(
         }
         let section = information.read::<*mut c_void>()?;
         // SAFETY: `section` came from class 26 / 54 (or is null).
-        return NtSuccess::from_status(unsafe { crate::mm::MmUnloadSystemImage(section) });
+        return NtSuccess::from_status(unsafe { crate::memory::MmUnloadSystemImage(section) });
     }
     // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): set a thread's
     // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` and
     // privileged services).
     if class == 82 {
-        require_set_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE, rq)?;
+        require_set_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE, rq)?;
         if information.is_null()
             || length as usize != size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
         {
@@ -1465,10 +1465,10 @@ pub(crate) fn set_system_information(
         if !(1..=31).contains(&req.Priority) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
-        let held = crate::ps::cid::lookup_thread(req.ClientId.UniqueThread.as_u64())?;
+        let held = crate::process::cid::lookup_thread(req.ClientId.UniqueThread.as_u64())?;
         if !req.ClientId.UniqueProcess.is_null() {
             // SAFETY: `held` owns a live reference to the thread object.
-            let owner_pid = unsafe { crate::ps::process::PsGetThreadProcessId(held.as_ptr()) };
+            let owner_pid = unsafe { crate::process::process::PsGetThreadProcessId(held.as_ptr()) };
             if owner_pid.addr() != req.ClientId.UniqueProcess.as_usize() {
                 return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INVALID_CID));
             }
@@ -1483,8 +1483,8 @@ pub(crate) fn set_system_information(
     // `SeLoadDriverPrivilege` in `UserMode`.
     if class == 132 {
         if rq.is_user()
-            && require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq).is_err()
-            && require_set_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, rq).is_err()
+            && require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq).is_err()
+            && require_set_privilege(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE, rq).is_err()
         {
             return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
         }
@@ -1501,7 +1501,7 @@ pub(crate) fn set_system_information(
     // `SystemPrioritySeperation` (39 / `0x27`): `winsrvext.dll` sets the
     // foreground quantum boost separation.
     if class == 39 {
-        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
+        require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -1511,15 +1511,15 @@ pub(crate) fn set_system_information(
     // `SystemSessionCreate` (47 / `0x2F`): `smss.exe` creates a new session,
     // attaches itself to it, and receives the assigned `SessionId`.
     if class == 47 {
-        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
+        require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
         if information.is_null() || length != 4 {
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
-        let sid = crate::ps::session::alloc_session_id();
-        let proc_ref = crate::ps::process::CurrentProcess::get()
+        let sid = crate::process::session::alloc_session_id();
+        let proc_ref = crate::process::process::CurrentProcess::get()
             .ok_or(STATUS_INVALID_HANDLE)?
             .reference();
-        let assign_st = crate::ps::session::set_process_session(&proc_ref, sid);
+        let assign_st = crate::process::session::set_process_session(&proc_ref, sid);
         if !nk_ntabi::status::nt_success(assign_st) {
             return Err(assign_st.into());
         }
@@ -1529,10 +1529,10 @@ pub(crate) fn set_system_information(
     // `SystemSessionDetach` (48 / `0x30`): `smss.exe` detaches from a session
     // after starting its initial processes, releasing its `process_refs` pin.
     if class == 48 {
-        require_set_privilege(nk_se::token::SE_TCB_PRIVILEGE, rq)?;
-        if let Some(cp) = crate::ps::process::CurrentProcess::get() {
+        require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+        if let Some(cp) = crate::process::process::CurrentProcess::get() {
             let proc_ref = cp.reference();
-            crate::ps::session::detach_process_session(&proc_ref);
+            crate::process::session::detach_process_session(&proc_ref);
         }
         return Ok(NtSuccess::SUCCESS);
     }
@@ -1551,14 +1551,14 @@ pub(crate) fn set_system_information(
         });
     }
     if rq.is_user() {
-        if crate::kd::trace_miss() {
-            crate::kd::print(format_args!(
+        if crate::debug::trace_miss() {
+            crate::debug::print(format_args!(
                 "ex: NtSetSystemInformation(class={class}) unimplemented for user\n"
             ));
         }
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "ZwSetSystemInformation: NK does not implement information class {class}"
     ));
 }

@@ -19,10 +19,10 @@
 use super::device::DevPtr;
 use super::irp::{self, DrvIrp};
 use super::{device, driver, share};
-use crate::ex::pushlock::PushLock;
-use crate::ob::object;
+use crate::executive::pushlock::PushLock;
+use crate::object::object;
 use core::ffi::c_void;
-use nk_ke::{BootOnce, BootOncePtr};
+use nk_kcore::{BootOnce, BootOncePtr};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
@@ -70,7 +70,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
         unsafe {
             let table = &raw mut (*object).MajorFunction;
             let set = |major: u8, routine: DRIVER_DISPATCH| {
-                (*table)[usize::from(major)] = crate::ke::seh::DriverFn::some(routine);
+                (*table)[usize::from(major)] = crate::kcore::seh::DriverFn::some(routine);
             };
             set(IRP_MJ_CREATE, create);
             set(IRP_MJ_CLEANUP, cleanup);
@@ -287,7 +287,7 @@ pub(crate) unsafe fn mount(
             vpb,
             target: target_ref.into_typed_raw(),
             state: PushLock::ranked(
-                crate::ex::pushlock::PassiveRank::RawVcb,
+                crate::executive::pushlock::PassiveRank::RawVcb,
                 VcbState {
                     share: SHARE_ACCESS {
                         OpenCount: 0,
@@ -636,7 +636,7 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
     next.copy_from(&current);
     next.clear_completion();
     // SAFETY: `vcb` holds a live reference to `target`.
-    unsafe { irp::call_driver((*vcb).target, request, &crate::ke::seh::Guard::Nothing) }
+    unsafe { irp::call_driver((*vcb).target, request, &crate::kcore::seh::Guard::Nothing) }
 }
 
 /// `IRP_MJ_SHUTDOWN`, sent to RAW's first control device the file

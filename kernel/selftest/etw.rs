@@ -8,20 +8,20 @@
 //! Each test calls the exports as a driver does, through their
 //! `extern "C"` signatures, with records and buffers of its own.
 
-use crate::etw::{
-    EtwRegister, EtwRegisterClassicProvider, EtwSetInformation, EtwUnregister, EtwWriteTransfer,
-    WmiQueryTraceInformation, WmiTraceMessage,
-};
-use crate::ex::sysinfo::{
+use crate::executive::sysinfo::{
     DbgkWerCaptureLiveKernelDump, MmIsDriverVerifying, PsGetVersion, RtlQueryModuleInformation,
 };
 use crate::io::wmi::{IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent};
-use crate::ke::bugcheck::{
+use crate::kcore::bugcheck::{
     KeBugCheckEx, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback,
     KiBugCheckData,
 };
-use crate::svc::nt::NtQuerySystemInformation;
+use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
+use crate::tracing::{
+    EtwRegister, EtwRegisterClassicProvider, EtwSetInformation, EtwUnregister, EtwWriteTransfer,
+    WmiQueryTraceInformation, WmiTraceMessage,
+};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_bootinfo::BootInfo;
@@ -382,7 +382,7 @@ fn system(r: &mut Report, _: &BootInfo) {
     r.check("ex.sysinfo.class", unknown_class);
     r.check("ex.sysinfo.modules", modules);
     r.check("ex.sysinfo.modules.short", modules_short);
-    if crate::ldr::boot_file("sioctl.sys").is_some() {
+    if crate::loader::boot_file("sioctl.sys").is_some() {
         r.check("ex.sysinfo.driver", driver_listed);
     } else {
         r.skip(
@@ -440,7 +440,7 @@ fn basic() -> Result<(), &'static str> {
     {
         return Err("page size, granularity or the user range is not Windows'");
     }
-    if usize::from(processors) != crate::ke::smp::online_count()
+    if usize::from(processors) != crate::kcore::smp::online_count()
         || u64_at(&buffer, 0x30).count_ones() != u32::from(processors)
     {
         return Err("the processors reported are not the ones running");
@@ -453,7 +453,7 @@ fn basic() -> Result<(), &'static str> {
     if pages == 0 || lowest > highest || u64::from(highest - lowest) + 1 < u64::from(pages) {
         return Err("the physical memory reported cannot be");
     }
-    if u32_at(&buffer, 0x04) != crate::ke::time::KeQueryTimeIncrement() {
+    if u32_at(&buffer, 0x04) != crate::kcore::time::KeQueryTimeIncrement() {
         return Err("the timer resolution is not the clock's increment");
     }
     // Padding inside and after the structure, and what follows it.
@@ -477,7 +477,7 @@ fn basic() -> Result<(), &'static str> {
 
 /// Whether a kernel debugger is there: enabled and present, or neither.
 fn debugger() -> Result<(), &'static str> {
-    let attached = crate::kd::debugger_attached();
+    let attached = crate::debug::debugger_attached();
     let mut buffer = [FILL; 4];
     if query(SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS, &mut buffer, 4) != (STATUS_SUCCESS, 2) {
         return Err("the debugger information was refused a larger buffer");
@@ -896,7 +896,7 @@ fn live_dump() -> Result<(), &'static str> {
     if capture() != STATUS_DEVICE_NOT_READY {
         return Err("a live dump was not refused as not ready");
     }
-    let raised = crate::ke::irql::at(crate::ke::irql::DISPATCH_LEVEL, capture);
+    let raised = crate::kcore::irql::at(crate::kcore::irql::DISPATCH_LEVEL, capture);
     if raised != STATUS_INVALID_LEVEL {
         return Err("a live dump asked for at DISPATCH_LEVEL was not refused for the level");
     }
@@ -1004,7 +1004,7 @@ fn etw_set(handle: REGHANDLE, class: u32, information: &[u8]) -> NTSTATUS {
 /// A provider registers, writes to nobody at any IRQL, and unregisters;
 /// its enable callback is never called.
 fn provider_registers() -> Result<(), &'static str> {
-    let before = crate::etw::registered();
+    let before = crate::tracing::registered();
     let (status, handle) = etw_register(true, core::ptr::null_mut());
     if status != STATUS_SUCCESS || handle == 0 {
         return Err("a provider was not registered");
@@ -1015,7 +1015,7 @@ fn provider_registers() -> Result<(), &'static str> {
     if status != STATUS_SUCCESS || second == 0 || second == handle {
         return Err("a second registration was not given a handle of its own");
     }
-    if crate::etw::registered() != before + 2 {
+    if crate::tracing::registered() != before + 2 {
         return Err("the registrations are not counted");
     }
     let value = 0x4E4Bu32;
@@ -1028,14 +1028,15 @@ fn provider_registers() -> Result<(), &'static str> {
         return Err("an event written to nobody was not taken");
     }
     // Events are written from anywhere: a DPC's level, and above.
-    let raised = crate::ke::irql::at(crate::ke::irql::HIGH_LEVEL, || etw_write(handle, &data));
+    let raised =
+        crate::kcore::irql::at(crate::kcore::irql::HIGH_LEVEL, || etw_write(handle, &data));
     if raised != STATUS_SUCCESS {
         return Err("an event written at HIGH_LEVEL was not taken");
     }
     if EtwUnregister(handle) != STATUS_SUCCESS || EtwUnregister(second) != STATUS_SUCCESS {
         return Err("a provider was not unregistered");
     }
-    if crate::etw::registered() != before {
+    if crate::tracing::registered() != before {
         return Err("an unregistered provider is still counted");
     }
     if ENABLE_CALLS.load(Ordering::Relaxed) != 0 {
@@ -1306,7 +1307,7 @@ unsafe extern "C" fn classic_enable(_: *const GUID, _: u8, _: *mut c_void, _: *m
 /// A classic provider needs a callback, registers with one, is not
 /// called, cannot have traits, and ends with `EtwUnregister`.
 fn classic_provider() -> Result<(), &'static str> {
-    let before = crate::etw::registered();
+    let before = crate::tracing::registered();
     let mut handle = u64::from(FILLED);
     // SAFETY: a GUID and a handle of the test's own.
     let status = unsafe {
@@ -1334,11 +1335,11 @@ fn classic_provider() -> Result<(), &'static str> {
     if status != STATUS_SUCCESS || handle == 0 || handle == u64::from(FILLED) {
         return Err("a classic provider was not registered");
     }
-    if crate::etw::registered() != before + 1 {
+    if crate::tracing::registered() != before + 1 {
         return Err("the registration is not counted");
     }
     let traits = etw_set(handle, EVENT_PROVIDER_SET_TRAITS, &TRAITS);
-    if EtwUnregister(handle) != STATUS_SUCCESS || crate::etw::registered() != before {
+    if EtwUnregister(handle) != STATUS_SUCCESS || crate::tracing::registered() != before {
         return Err("EtwUnregister did not end a classic registration");
     }
     if traits != STATUS_INVALID_PARAMETER {
@@ -1393,7 +1394,7 @@ fn trace_query(class: u32, length: u32, context: Option<u64>) -> (NTSTATUS, u32,
 /// A session's handle is taken apart; a provider never enabled has
 /// none; questions about sessions find none.
 fn trace_information() -> Result<(), &'static str> {
-    use nk_etw::logger::{
+    use nk_tracing::logger::{
         ALL_LOGGER_HANDLES, DISK_IO_NOTIFY_ROUTINES, TRACE_ENABLE_FLAGS, TRACE_ENABLE_LEVEL,
         TRACE_HANDLE, TRACE_ID,
     };
@@ -1683,8 +1684,8 @@ unsafe extern "C" fn system_control(device: *mut DEVICE_OBJECT, irp: *mut IRP) -
         DISPATCHED_TO.store(device, Ordering::Release);
         let seen = Seen {
             minor,
-            irql: crate::ke::irql::current(),
-            other_thread: crate::ke::pcr::current_thread().addr()
+            irql: crate::kcore::irql::current(),
+            other_thread: crate::kcore::pcr::current_thread().addr()
                 != REGISTRAR.load(Ordering::Relaxed),
             for_device: provider == device.addr() as u64,
             data_path,
@@ -1721,19 +1722,19 @@ unsafe extern "C" fn system_control(device: *mut DEVICE_OBJECT, irp: *mut IRP) -
                 let info = empty(1);
                 let entry = (&raw mut (*info).WmiRegGuid).cast::<WMIREGGUIDW>();
                 (&raw mut (*entry).Guid).write(PROVIDER);
-                (&raw mut (*entry).Flags).write(nk_etw::wmi::WMIREG_FLAG_INSTANCE_PDO);
+                (&raw mut (*entry).Flags).write(nk_tracing::wmi::WMIREG_FLAG_INSTANCE_PDO);
                 let pdo = PDO_DEVICE.load(Ordering::Relaxed);
                 (&raw mut (*entry).Pdo).write(pdo as *mut c_void);
                 if minor == IRP_MN_REGINFO_EX {
                     // As wmilib.sys does for the newer request.
-                    crate::ob::object::reference(pdo as *mut u8);
+                    crate::object::object::reference(pdo as *mut u8);
                 }
                 complete(irp, STATUS_SUCCESS, (*info).BufferSize as usize)
             }
             mode => {
                 if mode == SLOW {
                     SLOW_STAGE.store(1, Ordering::Release);
-                    crate::ke::wait::wait(None, Some(-2_000_000));
+                    crate::kcore::wait::wait(None, Some(-2_000_000));
                     SLOW_STAGE.store(2, Ordering::Release);
                 }
                 empty(0);
@@ -1749,8 +1750,8 @@ fn with_wmi_device(
     test: impl FnOnce(*mut DEVICE_OBJECT) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
-    let driver =
-        crate::mm::pool::alloc_zeroed(size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
+    let driver = crate::memory::pool::alloc_zeroed(size, u32::from_le_bytes(*b"Test"))
+        .cast::<DRIVER_OBJECT>();
     if driver.is_null() {
         return Err("no memory for a driver object");
     }
@@ -1759,13 +1760,16 @@ fn with_wmi_device(
     // device on; both are freed below.
     let status = unsafe {
         (*driver).MajorFunction[usize::from(IRP_MJ_SYSTEM_CONTROL)] =
-            crate::ke::seh::DriverFn::some(system_control);
+            crate::kcore::seh::DriverFn::some(system_control);
         crate::io::device::IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
     };
     let result = if status == STATUS_SUCCESS {
         SEEN_COUNT.store(0, Ordering::Release);
         MODE.store(ANSWER, Ordering::Relaxed);
-        REGISTRAR.store(crate::ke::pcr::current_thread().addr(), Ordering::Relaxed);
+        REGISTRAR.store(
+            crate::kcore::pcr::current_thread().addr(),
+            Ordering::Relaxed,
+        );
         let result = test(device);
         // Whatever the test left registered.
         wmi_control(device, 2);
@@ -1776,7 +1780,7 @@ fn with_wmi_device(
         Err("could not create a device object")
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { crate::mm::pool::free(driver.cast()) }.ok();
+    unsafe { crate::memory::pool::free(driver.cast()) }.ok();
     result
 }
 
@@ -1788,14 +1792,15 @@ fn wmi_control(device: *mut DEVICE_OBJECT, action: u32) -> NTSTATUS {
 /// Wait until `count` requests have arrived, then a little longer for
 /// any that should not: the requests seen.
 fn requests(count: usize) -> alloc::vec::Vec<Seen> {
-    let deadline = crate::ke::time::interrupt_time() + 50_000_000;
-    while SEEN_COUNT.load(Ordering::Acquire) < count && crate::ke::time::interrupt_time() < deadline
+    let deadline = crate::kcore::time::interrupt_time() + 50_000_000;
+    while SEEN_COUNT.load(Ordering::Acquire) < count
+        && crate::kcore::time::interrupt_time() < deadline
     {
         // SAFETY: no object is waited on.
-        unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
     }
     // SAFETY: no object is waited on.
-    unsafe { crate::ke::wait::wait(None, Some(-500_000)) };
+    unsafe { crate::kcore::wait::wait(None, Some(-500_000)) };
     SEEN.iter()
         .take(SEEN_COUNT.load(Ordering::Acquire))
         .map(|slot| Seen::unpack([0, 1, 2].map(|word| slot[word].load(Ordering::Acquire))))
@@ -1951,8 +1956,8 @@ fn wmi_pdo(device: *mut DEVICE_OBJECT) -> Result<(), &'static str> {
         // SAFETY: a live device object; the count after the pair is the
         // count before it.
         unsafe {
-            crate::ob::object::reference(device.cast());
-            crate::ob::object::dereference(device.cast())
+            crate::object::object::reference(device.cast());
+            crate::object::object::dereference(device.cast())
         }
     };
     let before = references();
@@ -1979,18 +1984,18 @@ fn wmi_deregister_waits(device: *mut DEVICE_OBJECT) -> Result<(), &'static str> 
     if wmi_control(device, 1) != STATUS_SUCCESS {
         return Err("a device was not registered");
     }
-    let deadline = crate::ke::time::interrupt_time() + 50_000_000;
+    let deadline = crate::kcore::time::interrupt_time() + 50_000_000;
     while SLOW_STAGE.load(Ordering::Acquire) == 0 {
-        if crate::ke::time::interrupt_time() > deadline {
+        if crate::kcore::time::interrupt_time() > deadline {
             return Err("the registration request never arrived");
         }
-        crate::ke::thread::yield_now();
+        crate::kcore::thread::yield_now();
     }
     let status = wmi_control(device, 2);
     let stage = SLOW_STAGE.load(Ordering::Acquire);
     // Whatever came of it, the device is not let go under the request.
     while SLOW_STAGE.load(Ordering::Acquire) != 2 {
-        crate::ke::thread::yield_now();
+        crate::kcore::thread::yield_now();
     }
     if status != STATUS_SUCCESS {
         return Err("a registered device was not deregistered");
@@ -2004,7 +2009,7 @@ fn wmi_deregister_waits(device: *mut DEVICE_OBJECT) -> Result<(), &'static str> 
 /// An event block from the pool whose header says `size` and `flags`.
 fn event_block(size: u32, flags: u32) -> *mut c_void {
     // The header states the size; the block is what the test needs.
-    let block = crate::mm::pool::alloc_zeroed(0x40, u32::from_le_bytes(*b"Test"));
+    let block = crate::memory::pool::alloc_zeroed(0x40, u32::from_le_bytes(*b"Test"));
     assert!(!block.is_null());
     let header = block.cast::<WNODE_HEADER>();
     // SAFETY: a fresh block at least as large as the header.
@@ -2020,21 +2025,21 @@ fn event_block(size: u32, flags: u32) -> *mut c_void {
 fn wmi_event() -> Result<(), &'static str> {
     /// `WNODE_FLAG_SINGLE_INSTANCE | WNODE_FLAG_EVENT_ITEM`.
     const EVENT: u32 = 0x2 | 0x8;
-    let before = crate::mm::pool::usage().blocks;
+    let before = crate::memory::pool::usage().blocks;
     // SAFETY: a pool block that begins with a header.
     if unsafe { IoWMIWriteEvent(event_block(0x40, EVENT)) } != STATUS_SUCCESS {
         return Err("an event nobody asked for was not taken");
     }
-    if crate::mm::pool::usage().blocks != before {
+    if crate::memory::pool::usage().blocks != before {
         return Err("the block of an event that was taken was not freed");
     }
     // From a DPC's level too.
     let block = event_block(0x40, EVENT);
-    let raised = crate::ke::irql::at(crate::ke::irql::DISPATCH_LEVEL, || {
+    let raised = crate::kcore::irql::at(crate::kcore::irql::DISPATCH_LEVEL, || {
         // SAFETY: as above.
         unsafe { IoWMIWriteEvent(block) }
     });
-    if raised != STATUS_SUCCESS || crate::mm::pool::usage().blocks != before {
+    if raised != STATUS_SUCCESS || crate::memory::pool::usage().blocks != before {
         return Err("an event fired at DISPATCH_LEVEL was not taken and freed");
     }
     // Trace events: refused, and still the caller's to free.
@@ -2048,11 +2053,11 @@ fn wmi_event() -> Result<(), &'static str> {
         let block = event_block(size, flags);
         // SAFETY: as above.
         let status = unsafe { IoWMIWriteEvent(block) };
-        if crate::mm::pool::usage().blocks != before + 1 {
+        if crate::memory::pool::usage().blocks != before + 1 {
             return Err("a refused event's block was freed");
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(block.cast()) }.ok();
+        unsafe { crate::memory::pool::free(block.cast()) }.ok();
         if status != expected {
             return Err("a trace event was not refused with Windows' status");
         }
@@ -2060,7 +2065,7 @@ fn wmi_event() -> Result<(), &'static str> {
     // A logged event of a size that passes is fired like any other.
     // SAFETY: as above.
     if unsafe { IoWMIWriteEvent(event_block(0x40, WNODE_FLAG_LOG_WNODE)) } != STATUS_SUCCESS
-        || crate::mm::pool::usage().blocks != before
+        || crate::memory::pool::usage().blocks != before
     {
         return Err("a logged event was not taken and freed");
     }

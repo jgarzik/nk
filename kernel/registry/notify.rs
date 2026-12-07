@@ -2,7 +2,7 @@
 //!
 //! The registry lives in memory and changes there: drivers and NK set
 //! and delete values and make and delete keys. A driver that watches a
-//! key (`nk_cm::notify`) is told once, by the change that meets its
+//! key (`nk_registry::notify`) is told once, by the change that meets its
 //! watch; the watch ends when the handle it was made through is closed.
 //! For asynchronous kernel-mode watches (`PostAsyncKernel`), Windows
 //! signals the event and queues the caller's work item without storing
@@ -14,18 +14,18 @@
 #![allow(non_snake_case)]
 
 use super::{HIVE, key_of};
-use crate::ex::work;
-use crate::ke::seh::{DriverCall, DriverFn, Guard};
-use crate::ke::{Rank, SpinLock, wait};
-use crate::mm::pool;
-use crate::ob::{handle, object};
-use crate::svc::capture::{DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa};
+use crate::executive::work;
+use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::kcore::{Rank, SpinLock, wait};
+use crate::memory::pool;
+use crate::object::{handle, object};
+use crate::syscall::capture::{
+    DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa,
+};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
-use nk_cm::notify::{self, Watch, Watches};
-use nk_cm::{Hive, KeyId};
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
@@ -34,6 +34,8 @@ use nk_ntabi::status::{
     STATUS_INVALID_PARAMETER, STATUS_KEY_DELETED, STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR,
     STATUS_PENDING,
 };
+use nk_registry::notify::{self, Watch, Watches};
+use nk_registry::{Hive, KeyId};
 
 const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
 
@@ -41,7 +43,7 @@ const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
 /// waiting thread so early termination of the waiter can never leave `WATCHES`
 /// holding a dangling stack `KEVENT` pointer.
 struct SyncNotify {
-    ev: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
+    ev: core::pin::Pin<alloc::boxed::Box<crate::kcore::Event>>,
     // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot completion status handoff from notifier to waiter
     status: AtomicI32,
 }
@@ -49,7 +51,7 @@ struct SyncNotify {
 impl SyncNotify {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            ev: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
+            ev: crate::kcore::Event::boxed(crate::kcore::EventKind::Notification, false),
             status: AtomicI32::new(STATUS_PENDING),
         })
     }
@@ -203,7 +205,7 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
     let cb: DriverFn<unsafe extern "C" fn(*mut c_void)> = DriverFn::some(callback);
     // SAFETY: per the contract; `handle_out` is writable before invoking `cb`.
     unsafe { handle_out.write_unaligned(cookie.cast()) };
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         UnwindCookie {
             cookie: core::cell::Cell::new(cookie),
             handle_out,
@@ -281,8 +283,8 @@ pub(crate) fn notify_change_key(
     } else {
         // The watch's reference from here: dropped automatically when
         // `Telling` completes or fails to register.
-        let ev =
-            handle::lookup::<KEVENT, crate::ob::object::EventModifyState>(event, rq)?.into_inner();
+        let ev = handle::lookup::<KEVENT, crate::object::object::EventModifyState>(event, rq)?
+            .into_inner();
         Some(ev)
     };
     // Validate UserMode `IoStatusBlock` up front so invalid/null pointers fail
@@ -295,7 +297,7 @@ pub(crate) fn notify_change_key(
         if status_block.is_null() {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
         }
-        let deferred = crate::ps::process::CurrentProcess::get()
+        let deferred = crate::process::process::CurrentProcess::get()
             .and_then(|cp| status_block.defer(&cp))
             .ok_or(STATUS_ACCESS_VIOLATION)?;
         NotifyIosb::User(deferred)
@@ -305,7 +307,7 @@ pub(crate) fn notify_change_key(
     if asynchronous == 0 {
         let sync = SyncNotify::new();
         if let Some(ref ev) = event {
-            crate::ob::event::reset_event_ref(ev);
+            crate::object::event::reset_event_ref(ev);
         }
         let watch = Watch {
             key: held.key().index(),
@@ -391,7 +393,7 @@ pub(crate) fn notify_change_key(
         0
     };
     if let Some(ref ev) = event {
-        crate::ob::event::reset_event_ref(ev);
+        crate::object::event::reset_event_ref(ev);
     }
     let watch = Watch {
         key: held.key().index(),

@@ -11,9 +11,9 @@ use super::{
     remove_delivered_sender_if_owned, reserve_port_handle, rollback_port,
 };
 use crate::io::completion;
-use crate::ob::object::ObRef;
-use crate::ob::{self, handle, object};
-use crate::svc::capture::{
+use crate::object::object::ObRef;
+use crate::object::{handle, object};
+use crate::syscall::capture::{
     CapturedObjectAttributes, Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf,
     UserSelfDelimited, UserVa,
 };
@@ -33,7 +33,7 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
     let should_signal = {
         let mut st = STATE.lock();
         let (state, witness) = st.split_mut();
-        let weak = crate::ob::object::Weak::new(obj, witness);
+        let weak = crate::object::object::Weak::new(obj, witness);
         state.set_port_body(port_id, weak);
         state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
@@ -162,7 +162,14 @@ fn create_port_core(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-) -> Result<(handle::PendingHandle, ob::PendingName<AlpcPort>, bool), NTSTATUS> {
+) -> Result<
+    (
+        handle::PendingHandle,
+        crate::object::PendingName<AlpcPort>,
+        bool,
+    ),
+    NTSTATUS,
+> {
     let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
@@ -176,13 +183,13 @@ fn create_port_core(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
-    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
-    let parent_dir = ob::resolve_parent_dir_ref(start.as_ref(), &name);
+    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let parent_dir = crate::object::resolve_parent_dir_ref(start.as_ref(), &name);
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,
         None => None,
     };
-    let sd = crate::se::assign_created_sd_from_copies(
+    let sd = crate::security::assign_created_sd_from_copies(
         parent_dir.as_ref(),
         explicit_copies,
         false,
@@ -197,7 +204,7 @@ fn create_port_core(
             .map_err(alpc_err)?
     };
 
-    let leaf = (!name.is_empty()).then(|| ob::leaf(&name));
+    let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
     let obj = match alloc_port_object(port_id, leaf) {
         Ok(o) => o,
         Err(st) => {
@@ -206,14 +213,14 @@ fn create_port_core(
         }
     };
     if let Some(ref sd_bytes) = sd
-        && !ob::security::set_typed(&obj, sd_bytes)
+        && !crate::object::security::set_typed(&obj, sd_bytes)
     {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     bind_port_body(port_id, &obj);
 
     let inserted = if !name.is_empty() {
-        match ob::insert_named_typed(
+        match crate::object::insert_named_typed(
             start.as_ref(),
             &name,
             obj,
@@ -223,7 +230,7 @@ fn create_port_core(
         ) {
             Ok(res) => res,
             Err(st) => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!(
                         "alpc-miss: create(\"{}\") -> {:#x}",
                         alloc::string::String::from_utf16_lossy(&name),
@@ -234,7 +241,7 @@ fn create_port_core(
             }
         }
     } else {
-        ob::Inserted::unnamed(obj)
+        crate::object::Inserted::unnamed(obj)
     };
 
     let (target_ref, granted, existed) = inserted.authorize_or_resolve(
@@ -269,7 +276,7 @@ pub(super) enum ServerIdentityCheck {
     Sid(Vec<u8>),
     /// Access check of the server's creator token against the client's
     /// `ServerSecurityRequirements` SD (`NtAlpcConnectPortEx`).
-    SecurityDescriptor(crate::se::Copies),
+    SecurityDescriptor(crate::security::Copies),
 }
 
 /// Parameters for [`connect_core`], shared between `NtAlpcConnectPort(Ex)` and
@@ -339,7 +346,7 @@ pub(super) fn connect_core(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     // Connecting requires `PORT_CONNECT`.
-    let (conn_obj, _) = match ob::open_by_name_typed::<AlpcPort>(
+    let (conn_obj, _) = match crate::object::open_by_name_typed::<AlpcPort>(
         nk_ntabi::ob::Handle::from_raw(root),
         name,
         oa_attrs,
@@ -348,7 +355,7 @@ pub(super) fn connect_core(
     ) {
         Ok(found) => found,
         Err(st) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "alpc-miss: connect(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(name),
@@ -556,7 +563,7 @@ fn connect_port_common<'s>(
     let (view_tx, msg_ctx) = if out_message_attributes.is_null() {
         (None, 0usize)
     } else {
-        let (conn_obj, _) = ob::open_by_name_typed::<AlpcPort>(
+        let (conn_obj, _) = crate::object::open_by_name_typed::<AlpcPort>(
             nk_ntabi::ob::Handle::from_raw(root),
             name,
             oa_attrs,
@@ -973,8 +980,8 @@ pub(crate) fn alpc_set_information(
             } else {
                 let cb_body = info.CallbackObject.cast::<u8>();
                 // SAFETY: kernel caller passes a live OB object pointer from `ExCreateCallback`.
-                let Ok(cb_ref) =
-                    (unsafe { ObRef::new(cb_body) }).downcast::<crate::ex::callback::Callback>()
+                let Ok(cb_ref) = (unsafe { ObRef::new(cb_body) })
+                    .downcast::<crate::executive::callback::Callback>()
                 else {
                     return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
                 };
@@ -1003,7 +1010,7 @@ pub(crate) fn alpc_set_information(
             if let Some((cb_held, ctx)) = post_cb {
                 // SAFETY: `cb_held` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
                 unsafe {
-                    crate::ex::callback::ExNotifyCallback(
+                    crate::executive::callback::ExNotifyCallback(
                         cb_held.as_ptr(),
                         core::ptr::with_exposed_provenance_mut(ctx),
                         core::ptr::null_mut(),
@@ -1080,7 +1087,7 @@ pub(crate) fn alpc_query_information(
 /// `LPC_CLIENT_DIED` notification when the current thread terminates.
 pub(crate) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Handle) -> NtResult {
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
-    let tid = crate::ke::pcr::current_thread().addr();
+    let tid = crate::kcore::pcr::current_thread().addr();
     let mut st = STATE.lock();
     crate::rt::try_push(&mut st.terminate_ports, (tid, port_id))?;
     Ok(NtSuccess::SUCCESS)

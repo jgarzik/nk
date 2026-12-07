@@ -2,7 +2,7 @@
 //! security descriptors, and the kernel's table of well-known values.
 //!
 //! The bytes of SIDs, ACLs and self-relative descriptors are handled by
-//! `nk_se`; here are the structures with pointers in them.
+//! `nk_security`; here are the structures with pointers in them.
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};

@@ -663,7 +663,7 @@ nk_fp_clobber:
 /// The kernel stack overflowed. Runs on the overflow stack; the registers
 /// of the interrupted code, other than these, are gone.
 extern "C" fn stack_overflow(sp: u64, pc: u64, far: u64) -> ! {
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "kernel stack overflow at pc={pc:#018x}\nsp={sp:#018x} far={far:#018x}"
     ))
 }
@@ -704,11 +704,11 @@ pub(crate) fn fp_trap_test() -> Result<(), &'static str> {
         fpcr: 0,
     };
     crate::testhooks::set_fp_clobber(true);
-    crate::kd::expect_breakpoint(true);
+    crate::debug::expect_breakpoint(true);
     // SAFETY: both blocks are live and of the size the probe reads and
     // writes; it preserves what the calling convention says it must.
     unsafe { nk_fp_trap_probe(&raw const load, &raw mut store) };
-    crate::kd::expect_breakpoint(false);
+    crate::debug::expect_breakpoint(false);
     crate::testhooks::set_fp_clobber(false);
     if crate::testhooks::handler_fp_state() != 0 {
         return Err("the handler ran with the interrupted code's FPCR");
@@ -764,7 +764,7 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     // SAFETY: the context is the interrupted code's, whose frames lie
     // beneath this one; this function and its callers hold nothing a
     // destructor would have to give back.
-    unsafe { crate::ke::seh::fault(&raw mut context, code, parameters) };
+    unsafe { crate::kcore::seh::fault(&raw mut context, code, parameters) };
     if enabled {
         super::disable_interrupts();
     }
@@ -773,7 +773,7 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
 }
 
 extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
-    use crate::ke::seh::{
+    use crate::kcore::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
@@ -784,11 +784,11 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
 
     if vector & 3 == 1 {
         super::gic::interrupt();
-        if from_user && let Some(me) = crate::ke::thread::CurrentThread::get() {
+        if from_user && let Some(me) = crate::kcore::thread::CurrentThread::get() {
             if me.is_terminating() {
                 return super::user::finish_user_trap_exit(frame);
             }
-            if crate::ke::apc::user_pending() {
+            if crate::kcore::apc::user_pending() {
                 // SAFETY: returning to EL0 at PASSIVE_LEVEL to push user APC frame.
                 unsafe { super::enable_interrupts() };
                 let _ = super::user::deliver_user_apc(frame);
@@ -835,7 +835,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                     _ if frame.esr & ABORT_WRITE != 0 => ACCESS_WRITE,
                     _ => ACCESS_READ,
                 };
-                match crate::mm::fault::page_fault(
+                match crate::memory::fault::page_fault(
                     frame.far,
                     access,
                     true,
@@ -882,8 +882,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 unsafe { super::enable_interrupts() };
                 // Distinguish privileged EL1 system instructions (MSR/MRS, 0xD5xx_xxxx)
                 // from genuinely undefined opcodes.
-                let code = if crate::mm::user::UserPtr::<u32>::from_u64(frame.elr)
-                    .and_then(|p| crate::mm::user::read_pod_user(p).ok())
+                let code = if crate::memory::user::UserPtr::<u32>::from_u64(frame.elr)
+                    .and_then(|p| crate::memory::user::read_pod_user(p).ok())
                     .is_some_and(|insn| (insn & 0xFFC0_0000) == 0xD500_0000)
                 {
                     STATUS_PRIVILEGED_INSTRUCTION as u32
@@ -916,7 +916,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
 
     let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
     if brk == Some(BRK_BREAKPOINT) {
-        if crate::kd::breakpoint(frame.elr) {
+        if crate::debug::breakpoint(frame.elr) {
             // `brk` is a fault: going on means stepping past the 4-byte
             // instruction.
             frame.elr += 4;
@@ -944,12 +944,12 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
             const SPSR_PAN: u64 = 1 << 22;
             if abort == EC_DATA_ABORT
                 && (frame.esr & 0x3C) == 0x0C
-                && frame.far < crate::mm::user::USER_PROBE_ADDRESS
+                && frame.far < crate::memory::user::USER_PROBE_ADDRESS
                 && (frame.spsr & SPSR_PAN) != 0
                 && super::cpu::has_pan()
                 && seh::fixup(frame.elr).is_none()
             {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "PAN violation: kernel access to user address {:#018x} at pc={:#018x} (esr={:#x})",
                     frame.far, frame.elr, frame.esr
                 ));
@@ -960,7 +960,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 _ => ACCESS_READ,
             };
             // A page of a file the memory manager can bring in.
-            let in_page = match crate::mm::fault::page_fault(
+            let in_page = match crate::memory::fault::page_fault(
                 frame.far,
                 access,
                 frame.spsr & SPSR_M == 0,
@@ -973,8 +973,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
             // The kernel's own access to user memory that may not be there:
             // return an error for a user VA, and bugcheck on a kernel VA.
             if let Some(resume) = seh::fixup(frame.elr) {
-                if frame.far >= crate::mm::user::USER_PROBE_ADDRESS {
-                    crate::kd::bugcheck(format_args!(
+                if frame.far >= crate::memory::user::USER_PROBE_ADDRESS {
+                    crate::debug::bugcheck(format_args!(
                         "user-copy fixup faulted on kernel address {:#018x} at pc={:#018x}",
                         frame.far, frame.elr
                     ));
@@ -996,7 +996,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                     &[access, frame.far, u64::from(status as u32)],
                 );
             }
-            stop = crate::ke::seh::memory_fault(frame.far, access, frame.elr);
+            stop = crate::kcore::seh::memory_fault(frame.far, access, frame.elr);
             if stop.is_none() {
                 return deliver(frame, STATUS_ACCESS_VIOLATION, &[access, frame.far]);
             }
@@ -1008,9 +1008,9 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
         _ => ["synchronous exception", "IRQ", "FIQ", "SError"][(vector & 3) as usize],
     };
     let x = &frame.x;
-    let image = crate::ldr::FatalLocation::new(frame.elr);
-    let stop = crate::ke::seh::StopLine(stop);
-    crate::kd::bugcheck(format_args!(
+    let image = crate::loader::FatalLocation::new(frame.elr);
+    let stop = crate::kcore::seh::StopLine(stop);
+    crate::debug::bugcheck(format_args!(
         "{stop}{kind} (vector {vector}, esr {:#x}) at pc={:#018x} in {image}\n\
          far={:#018x} sp={:#018x} spsr={:#x} x18={:#018x}\n\
          x0 ={:#018x} x1 ={:#018x} x2 ={:#018x} x3 ={:#018x}\n\
@@ -1052,10 +1052,10 @@ pub(super) fn init() {
 #[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
 pub(crate) fn breakpoint() {
-    crate::kd::expect_breakpoint(true);
+    crate::debug::expect_breakpoint(true);
     // SAFETY: `brk` traps to the handler above, which resumes after it.
     unsafe { core::arch::asm!("brk #0xf000", options(nomem, nostack)) };
-    crate::kd::expect_breakpoint(false);
+    crate::debug::expect_breakpoint(false);
 }
 
 /// Execute a breakpoint instruction the way a driver's `DbgBreakPoint`

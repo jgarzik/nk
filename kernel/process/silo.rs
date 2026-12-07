@@ -27,16 +27,16 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::{PassiveRank, RankedMutex};
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, thread};
-use crate::mm::pool;
-use crate::ob::object;
+use crate::executive::pushlock::{PassiveRank, RankedMutex};
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock, thread};
+use crate::memory::pool;
+use crate::object::object;
 use core::ffi::c_void;
 use nk_ntabi::silo::{SILO_MONITOR_REGISTRATION, THREAD_NOT_ATTACHED};
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
-use nk_ps::silo::{SLOTS, Slots};
+use nk_process::silo::{SLOTS, Slots};
 
 /// Pool tag of silo monitors, Windows' own for them.
 const MONITOR_TAG: u32 = u32::from_le_bytes(*b"SilM");
@@ -47,7 +47,7 @@ const NON_PAGED_POOL_NX: u32 = 0x200;
 
 /// Stop: `silo` is not null, and there is no silo but the host.
 fn no_such_silo(routine: &str, silo: *mut c_void) -> ! {
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "{routine}: {silo:p} is not a silo: there is none but the host silo, which is null"
     ))
 }
@@ -159,7 +159,7 @@ pub(crate) extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_v
 /// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
 /// `_thread` is unused because NK has only the host silo (`null`).
 pub(crate) extern "C" fn PsGetThreadServerSilo(
-    _thread: *mut crate::ke::thread::Thread,
+    _thread: *mut crate::kcore::thread::Thread,
 ) -> *mut c_void {
     core::ptr::null_mut()
 }
@@ -308,7 +308,7 @@ pub(crate) unsafe extern "C" fn PsSetJobProperty(
 /// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
 /// under `key`, or null if absent.
 pub(crate) extern "C" fn PsGetThreadProperty(
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
     key: *const c_void,
     flags: u32,
 ) -> *mut c_void {
@@ -324,7 +324,7 @@ pub(crate) extern "C" fn PsGetThreadProperty(
 /// # Safety
 /// `value` is null or a live OB-managed object that the caller holds a reference to.
 pub(crate) unsafe extern "C" fn PsSetThreadProperty(
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
     key: *const c_void,
     value: *mut c_void,
 ) -> NTSTATUS {
@@ -535,7 +535,7 @@ pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
     let placed = {
         let mut host = HOST.lock();
         if !host.slots.allocated(slot) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: a silo context for slot {slot}, \
                  which is not allocated (parameters 0x5, 0, 0, 0)"
             ));
@@ -811,7 +811,7 @@ pub(crate) extern "C" fn IoGetSiloParameters(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
-    use crate::ke::{mutex, wait};
+    use crate::kcore::{mutex, wait};
 
     use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -832,7 +832,7 @@ mod embedded_tests {
     fn seen(silo: *mut c_void) {
         let starter = STARTER.load(Ordering::Acquire);
         if !silo.is_null()
-            || crate::ke::irql::current() != crate::ke::irql::PASSIVE_LEVEL
+            || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
             || (!starter.is_null() && thread::current() != starter)
             || mutex::KeAreApcsDisabled() == 0
             || PsGetCurrentSilo() != silo
@@ -917,7 +917,7 @@ mod embedded_tests {
         }
         // Non-job object must fail with STATUS_OBJECT_TYPE_MISMATCH, not bugcheck.
         // SAFETY: System process is a live OB-managed object (not a job).
-        if unsafe { PsGetJobSilo(crate::ps::process::system().cast(), &raw mut silo) }
+        if unsafe { PsGetJobSilo(crate::process::process::system().cast(), &raw mut silo) }
             != STATUS_OBJECT_TYPE_MISMATCH
             || silo != core::ptr::dangling_mut()
         {
@@ -927,16 +927,16 @@ mod embedded_tests {
         let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode job creation and cleanup.
         let jst = unsafe {
-            crate::svc::zw::ZwCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
+            crate::syscall::zw::ZwCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
         };
         if jst != STATUS_SUCCESS {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");
         }
-        let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&object::JOB_TYPE));
-        let _ = crate::ob::handle::close(job_h.as_u64());
+        let jref = crate::object::handle::reference(job_h.as_u64(), Some(&object::JOB_TYPE));
+        let _ = crate::object::handle::close(job_h.as_u64());
         let job_ob = jref
             .map_err(|_| "PsGetJobSilo test failed to ref job")?
-            .downcast::<crate::ps::job::Job>()
+            .downcast::<crate::process::job::Job>()
             .map_err(|_| "PsGetJobSilo test job ref wrong type")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
         if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_SUCCESS
@@ -1305,7 +1305,7 @@ mod embedded_tests {
         WRONG.store(0, Ordering::Relaxed);
         STARTER.store(core::ptr::null_mut(), Ordering::Release);
         CREATE_STATUS.store(0, Ordering::Release);
-        let processors = crate::ke::smp::online_count();
+        let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2) as u32;
         for n in 0..threads as usize {
             thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;

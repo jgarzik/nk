@@ -5,16 +5,17 @@
 //! NK's and says what state the source is really in. An error a source
 //! reports becomes an error record, whose summary goes to the boot log;
 //! a fatal one stops the system. The rules and the numbers are
-//! `nk_whea`'s; `doc/design/system.md` ("Hardware errors") says what NK does.
+//! `nk_hwerror`'s; `doc/design/system.md` ("Hardware errors") says what NK does.
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, bugcheck, irql, time, wait};
-use crate::mm::pool;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock, bugcheck, irql, time, wait};
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
+use nk_hwerror::{Configurations, Packet, Report, Retire, Routines, Table};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::status::{
@@ -28,7 +29,6 @@ use nk_ntabi::whea::{
     WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1, WHEA_ERROR_SOURCE_DESCRIPTOR,
     WHEA_EVENT_LOG_ENTRY_HEADER,
 };
-use nk_whea::{Configurations, Packet, Report, Retire, Routines, Table};
 
 /// The pool tag of a source's descriptor: Windows' tag for a source.
 const TAG_SOURCE: u32 = u32::from_le_bytes(*b"Whea");
@@ -121,7 +121,7 @@ unsafe extern "C" fn correct_device_driver(
     // SAFETY: per the contract; `descriptor` is readable.
     let raw = unsafe { max_raw_ptr.read_unaligned() };
     // SAFETY: per the contract; `section_length` is writable.
-    unsafe { section_length.write_unaligned(nk_whea::device_driver_section_length(raw)) };
+    unsafe { section_length.write_unaligned(nk_hwerror::device_driver_section_length(raw)) };
     STATUS_SUCCESS
 }
 
@@ -170,7 +170,7 @@ fn add(
 ) -> (NTSTATUS, *mut WHEA_ERROR_SOURCE_DESCRIPTOR) {
     let none = core::ptr::null_mut();
     let kind = descriptor.Type;
-    if !nk_whea::is_non_hest(kind) {
+    if !nk_hwerror::is_non_hest(kind) {
         return (STATUS_NOT_SUPPORTED, none);
     }
     if kind > WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
@@ -259,7 +259,7 @@ fn add_device_driver(
 ) -> NTSTATUS {
     let correct = correct_device_driver as *mut c_void;
     let (mut descriptor, packets) =
-        match nk_whea::device_driver_descriptor(config, buffers, correct) {
+        match nk_hwerror::device_driver_descriptor(config, buffers, correct) {
             Ok(built) => built,
             Err(status) => return status,
         };
@@ -320,7 +320,7 @@ pub(crate) unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
 ) -> NTSTATUS {
     // SAFETY: per the contract; a copy, since the driver may write it.
     let v1 = unsafe { config.read_unaligned() };
-    match nk_whea::v2_of_v1(&v1, max_data_length) {
+    match nk_hwerror::v2_of_v1(&v1, max_data_length) {
         Ok(v2) => add_device_driver(context.addr(), &v2, num_buffers),
         Err(status) => status,
     }
@@ -529,7 +529,7 @@ fn next_record_id() -> u64 {
 pub(crate) unsafe extern "C" fn WheaInitializeRecordHeader(
     header: *mut WHEA_ERROR_RECORD_HEADER,
 ) -> NTSTATUS {
-    let fresh = nk_whea::record_header(time::system_time(), next_record_id());
+    let fresh = nk_hwerror::record_header(time::system_time(), next_record_id());
     // SAFETY: per the contract.
     unsafe { header.write_unaligned(fresh) };
     STATUS_SUCCESS
@@ -580,7 +580,7 @@ impl Drop for SourcePin {
 
 /// Pin a started error source in `SOURCES`, returning both its metadata and an
 /// RAII [`SourcePin`] so every exit path (including kind mismatch) releases it.
-fn enter_started_pin(id: u32) -> Option<(nk_whea::Source, SourcePin)> {
+fn enter_started_pin(id: u32) -> Option<(nk_hwerror::Source, SourcePin)> {
     let source = SOURCES.lock().table.enter_started(id)?;
     Some((source, SourcePin(id)))
 }
@@ -598,7 +598,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     if source.kind != WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if report.log_length > nk_whea::MAX_LOG_DATA {
+    if report.log_length > nk_hwerror::MAX_LOG_DATA {
         // Windows' routine copies the log data to nowhere then.
         bugcheck::KeBugCheckEx(0x50, 0, 1, 0, 0);
     }
@@ -616,8 +616,12 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     let driver = unsafe { driver_ptr.read_unaligned() };
     // SAFETY: descriptor of a started source pinned by `_pin`.
     let max_raw = unsafe { max_raw_ptr.read_unaligned() };
-    if !nk_whea::device_driver_report_fits(&driver, max_raw, report.data_length, report.log_length)
-    {
+    if !nk_hwerror::device_driver_report_fits(
+        &driver,
+        max_raw,
+        report.data_length,
+        report.log_length,
+    ) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: caller supplied `report.data` readable for `report.data_length` bytes.
@@ -672,7 +676,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     let Some(data) = data_view.try_to_vec() else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let Some(record) = nk_whea::device_driver_record(&Report {
+    let Some(record) = nk_hwerror::device_driver_record(&Report {
         driver: &driver,
         severity: report.severity,
         section_type,
@@ -717,7 +721,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
 /// `WheaReportHwErrorDeviceDriverEx` (the
 /// [`WheaReportHwErrorDeviceDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheareporthwerrordevicedriver)
 /// of later headers, with log data): report an error of the device
-/// driver source `id`. The record is made (`nk_whea`) and its summary
+/// driver source `id`. The record is made (`nk_hwerror`) and its summary
 /// logged; the log data is not kept.
 ///
 /// | Refusal | Status |
@@ -812,7 +816,7 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
     let head = unsafe { packet.read_unaligned() };
     let (id, kind) = (head.ErrorSourceId, head.ErrorSourceType);
     let source = SOURCES.lock().table.started(id);
-    match nk_whea::packet(head.ErrorSeverity, head.Flags, source.is_some()) {
+    match nk_hwerror::packet(head.ErrorSeverity, head.Flags, source.is_some()) {
         Packet::Status(status) => status,
         Packet::NoSourceStop => {
             bugcheck::KeBugCheckEx(0x122, 9, kind as i32 as usize, id as usize, 0)
@@ -822,7 +826,7 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
             if severity == WHEA_ERR_SEV_FATAL {
                 bugcheck::KeBugCheckEx(0x124, src_kind as usize, id as usize, 0, 0);
             }
-            crate::kd::print(format_args!(
+            crate::debug::print(format_args!(
                 "whea: non-fatal hardware error recorded (source={id} type={src_kind} severity={severity})\n"
             ));
             STATUS_SUCCESS

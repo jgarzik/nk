@@ -2,7 +2,7 @@
 //!
 //! Rules:
 //! - When `PreviousMode == UserMode`, every caller pointer is probed against
-//!   `MmUserProbeAddress` (`nk_mm::probe`) and copied through `mm::user::copy`
+//!   `MmUserProbeAddress` (`nk_memory::probe`) and copied through `mm::user::copy`
 //!   (fault-protected). A fault returns `STATUS_ACCESS_VIOLATION`; misalignment
 //!   returns `STATUS_DATATYPE_MISALIGNMENT`.
 //! - When `PreviousMode == KernelMode`, caller pointers are trusted directly,
@@ -20,13 +20,13 @@
 )]
 
 use super::pod::{FromBytes, IntoBytes};
-use crate::ke::thread;
-use crate::mm::user::{self, USER_PROBE_ADDRESS};
+use crate::kcore::thread;
+use crate::memory::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use nk_mm::probe::{self, ProbeError};
+use nk_memory::probe::{self, ProbeError};
 use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
@@ -89,7 +89,7 @@ pub(crate) struct Requestor<'s> {
     /// Address space (`ApcState.Process`) active when this `Requestor` was
     /// minted (`null` for `const fn Requestor::user()`, which requires
     /// `ApcStateIndex == 0`).
-    entry_process: *const crate::ps::process::Process,
+    entry_process: *const crate::process::process::Process,
     _scope: PhantomData<&'s ()>,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -101,10 +101,10 @@ impl<'s> Requestor<'s> {
     /// `ke::thread::set_previous_mode` (or `with_kernel_previous_mode`), so safe
     /// service code cannot forge `PreviousMode::Kernel` during a `UserMode` call.
     #[inline]
-    pub(in crate::svc) fn from_current_thread() -> Self {
+    pub(in crate::syscall) fn from_current_thread() -> Self {
         Self {
             mode: thread::previous_mode(),
-            entry_process: crate::ps::process::current_ptr().cast_const(),
+            entry_process: crate::process::process::current_ptr().cast_const(),
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -121,7 +121,7 @@ impl<'s> Requestor<'s> {
     pub(crate) unsafe fn from_mode(mode: PreviousMode) -> Self {
         Self {
             mode,
-            entry_process: crate::ps::process::current_ptr().cast_const(),
+            entry_process: crate::process::process::current_ptr().cast_const(),
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -176,7 +176,7 @@ impl<'s> Requestor<'s> {
                 if thread::is_attached() {
                     return Err(STATUS_ACCESS_VIOLATION);
                 }
-            } else if crate::ps::process::current_ptr().cast_const() != self.entry_process {
+            } else if crate::process::process::current_ptr().cast_const() != self.entry_process {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
         }
@@ -199,7 +199,7 @@ impl<'s> Requestor<'s> {
     /// `KernelMode`; checks the calling thread's effective token for `UserMode`).
     #[inline]
     pub(crate) fn has_privilege(&self, luid: u64) -> bool {
-        !self.is_user() || crate::se::access::has_privilege_id(luid, self)
+        !self.is_user() || crate::security::access::has_privilege_id(luid, self)
     }
 
     /// Whether this requestor holds any privilege in `luids` (always `true` for
@@ -209,7 +209,7 @@ impl<'s> Requestor<'s> {
         !self.is_user()
             || luids
                 .iter()
-                .any(|&luid| crate::se::access::has_privilege_id(luid, self))
+                .any(|&luid| crate::security::access::has_privilege_id(luid, self))
     }
 
     /// Require privilege `luid` for `UserMode` callers, returning
@@ -263,7 +263,7 @@ fn map_probe(err: ProbeError) -> NTSTATUS {
 }
 
 /// Probe `[addr, addr + len)` for reading by `mode`.
-pub(in crate::svc) fn probe_read(
+pub(in crate::syscall) fn probe_read(
     addr: usize,
     len: usize,
     align: usize,
@@ -283,7 +283,7 @@ pub(in crate::svc) fn probe_read(
 
 /// Probe `[addr, addr + len)` for writing by `mode`, touching each page on
 /// `UserMode` as Windows' `ProbeForWrite` does.
-pub(in crate::svc) fn probe_write(
+pub(in crate::syscall) fn probe_write(
     addr: usize,
     len: usize,
     align: usize,
@@ -303,7 +303,7 @@ pub(in crate::svc) fn probe_write(
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for reading `size_of::<T>()` bytes.
-pub(in crate::svc) unsafe fn read<T: FromBytes>(
+pub(in crate::syscall) unsafe fn read<T: FromBytes>(
     ptr: *const T,
     mode: PreviousMode,
 ) -> Result<T, NTSTATUS> {
@@ -327,7 +327,7 @@ pub(in crate::svc) unsafe fn read<T: FromBytes>(
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be null or valid for writing `size_of::<T>()` bytes.
-pub(in crate::svc) unsafe fn write<T: IntoBytes>(
+pub(in crate::syscall) unsafe fn write<T: IntoBytes>(
     ptr: *mut T,
     value: T,
     mode: PreviousMode,
@@ -389,7 +389,7 @@ pub(crate) fn encode_unicode_string(us: UNICODE_STRING) -> [u8; 16] {
 /// # Safety
 /// `dst` must be valid for writing `len` bytes (non-overlapping with `src`).
 /// For `KernelMode`, `src` must be null or readable for `len` bytes.
-pub(in crate::svc) unsafe fn copy_from_caller_raw(
+pub(in crate::syscall) unsafe fn copy_from_caller_raw(
     dst: *mut u8,
     src: *const u8,
     len: usize,
@@ -420,7 +420,7 @@ pub(in crate::svc) unsafe fn copy_from_caller_raw(
 ///
 /// # Safety
 /// For `KernelMode`, `src` must be null or readable for `dst.len()` bytes.
-pub(in crate::svc) unsafe fn copy_from_caller(
+pub(in crate::syscall) unsafe fn copy_from_caller(
     dst: &mut [u8],
     src: *const u8,
     mode: PreviousMode,
@@ -437,7 +437,7 @@ pub(in crate::svc) unsafe fn copy_from_caller(
 /// # Safety
 /// `src` must be valid for reading `len` bytes (non-overlapping with `dst`).
 /// For `KernelMode`, `dst` must be null or writable for `len` bytes.
-pub(in crate::svc) unsafe fn copy_to_caller_raw(
+pub(in crate::syscall) unsafe fn copy_to_caller_raw(
     dst: *mut u8,
     src: *const u8,
     len: usize,
@@ -468,7 +468,7 @@ pub(in crate::svc) unsafe fn copy_to_caller_raw(
 ///
 /// # Safety
 /// For `KernelMode`, `dst` must be null or writable for `src.len()` bytes.
-pub(in crate::svc) unsafe fn copy_to_caller(
+pub(in crate::syscall) unsafe fn copy_to_caller(
     dst: *mut u8,
     src: &[u8],
     mode: PreviousMode,
@@ -481,7 +481,7 @@ pub(in crate::svc) unsafe fn copy_to_caller(
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` must be readable for `len` bytes (when `len > 0`).
-pub(in crate::svc) unsafe fn capture_bytes(
+pub(in crate::syscall) unsafe fn capture_bytes(
     ptr: *const u8,
     len: usize,
     mode: PreviousMode,
@@ -515,7 +515,7 @@ pub(in crate::svc) unsafe fn capture_bytes(
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` is null or points to a valid `UNICODE_STRING`.
-pub(in crate::svc) unsafe fn capture_unicode_string(
+pub(in crate::syscall) unsafe fn capture_unicode_string(
     ptr: *const UNICODE_STRING,
     mode: PreviousMode,
 ) -> Result<Vec<u16>, NTSTATUS> {
@@ -564,13 +564,13 @@ pub(in crate::svc) unsafe fn capture_unicode_string(
 /// Kernel-owned copy of a caller's `OBJECT_ATTRIBUTES`.
 ///
 /// All fields are private and `SecurityDescriptor` is captured eagerly into
-/// kernel-owned [`crate::se::Copies`] at `capture_object_attributes` time so
+/// kernel-owned [`crate::security::Copies`] at `capture_object_attributes` time so
 /// no raw caller pointer or mismatched `PreviousMode` survives capture.
 pub(crate) struct CapturedObjectAttributes {
     root: *mut c_void,
     name: Option<Vec<u16>>,
     attributes: u32,
-    security_descriptor: Option<Result<crate::se::Copies, NTSTATUS>>,
+    security_descriptor: Option<Result<crate::security::Copies, NTSTATUS>>,
     qos: Option<SECURITY_QUALITY_OF_SERVICE>,
     mode: PreviousMode,
 }
@@ -599,7 +599,7 @@ impl CapturedObjectAttributes {
 ///
 /// # Safety
 /// For `KernelMode`, `ptr` is null or points to a valid `OBJECT_ATTRIBUTES`.
-pub(in crate::svc) unsafe fn capture_object_attributes(
+pub(in crate::syscall) unsafe fn capture_object_attributes(
     ptr: *const OBJECT_ATTRIBUTES,
     rq: &Requestor<'_>,
 ) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
@@ -632,7 +632,7 @@ pub(in crate::svc) unsafe fn capture_object_attributes(
         // Errors are stored rather than returned eagerly so operations that
         // ignore creation SDs (e.g. `NtCreateKey` opening an existing key)
         // match Windows error precedence without retaining any raw pointer.
-        Some(unsafe { crate::se::capture_sd(raw.SecurityDescriptor, rq) })
+        Some(unsafe { crate::security::capture_sd(raw.SecurityDescriptor, rq) })
     };
     let qos = if raw.SecurityQualityOfService.is_null() {
         None
@@ -695,7 +695,7 @@ impl CapturedObjectAttributes {
 
     /// Eagerly captured `SecurityDescriptor`, if present.
     #[inline]
-    pub(crate) fn security_descriptor(&self) -> Result<Option<&crate::se::Copies>, NTSTATUS> {
+    pub(crate) fn security_descriptor(&self) -> Result<Option<&crate::security::Copies>, NTSTATUS> {
         match &self.security_descriptor {
             None => Ok(None),
             Some(Ok(sd)) => Ok(Some(sd)),
@@ -999,14 +999,14 @@ macro_rules! nested_in {
         $crate::nested_in!(@build $S, $f, $U)
     }};
     ($S:ty, $f:ident : UserVa => $U:ty) => {{
-        const _: fn(&$S) -> $crate::svc::capture::UserVa = |s| s.$f;
+        const _: fn(&$S) -> $crate::syscall::capture::UserVa = |s| s.$f;
         $crate::nested_in!(@build $S, $f, $U)
     }};
     (@build $S:ty, $f:ident, $U:ty) => {{
         // SAFETY: statically verified to project `S.$f` with exact field type above.
         unsafe {
-            $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| {
-                $crate::svc::capture::FieldPtr::<$U>::into_field_ptr(s.$f)
+            $crate::syscall::capture::Field::<$S, $U>::new(|s: &$S| {
+                $crate::syscall::capture::FieldPtr::<$U>::into_field_ptr(s.$f)
             })
         }
     }};
@@ -1019,7 +1019,7 @@ macro_rules! nested_out {
     ($S:ty, $f:ident : *mut $U:ty) => {{
         const _: fn(&$S) -> *mut $U = |s| s.$f;
         // SAFETY: statically verified to project `S.$f: *mut U` above.
-        unsafe { $crate::svc::capture::OutField::<$S, $U>::new(|s: &$S| s.$f) }
+        unsafe { $crate::syscall::capture::OutField::<$S, $U>::new(|s: &$S| s.$f) }
     }};
 }
 
@@ -1029,7 +1029,9 @@ macro_rules! nested_out {
 macro_rules! nested_self_delimited {
     ($S:ty, $f:ident) => {{
         // SAFETY: statically verified to project security pointer field `S.$f`.
-        unsafe { $crate::svc::capture::SelfDelimitedField::<$S>::new(|s: &$S| s.$f.cast::<u8>()) }
+        unsafe {
+            $crate::syscall::capture::SelfDelimitedField::<$S>::new(|s: &$S| s.$f.cast::<u8>())
+        }
     }};
 }
 
@@ -1156,7 +1158,7 @@ impl<T> core::ops::Deref for Captured<'_, T> {
 /// completion attaches and fault-copies.
 pub(crate) struct DeferredUserOut<T> {
     va: UserVa,
-    process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    process: crate::object::object::ObRef<crate::process::process::Process>,
     _marker: PhantomData<fn(T)>,
 }
 
@@ -1184,15 +1186,15 @@ impl DeferredIosb {
     }
 
     /// Construct a user-mode `DeferredIosb` from a raw user pointer and
-    /// [`crate::ps::process::CurrentProcess`] capability (for selftests).
+    /// [`crate::process::process::CurrentProcess`] capability (for selftests).
     #[cfg(feature = "selftest")]
     #[inline]
     pub(crate) fn from_user_raw(
         raw: *mut IO_STATUS_BLOCK,
-        process: &crate::ps::process::CurrentProcess,
+        process: &crate::process::process::CurrentProcess,
     ) -> Self {
         let deferred = (!raw.is_null())
-            .then(|| crate::mm::user::UserRange::new(raw.addr(), size_of::<IO_STATUS_BLOCK>()))
+            .then(|| crate::memory::user::UserRange::new(raw.addr(), size_of::<IO_STATUS_BLOCK>()))
             .flatten()
             .map(|_| DeferredUserOut {
                 va: UserVa::from_usize(raw.addr()),
@@ -1228,7 +1230,7 @@ impl DeferredIosb {
 #[derive(Clone)]
 pub(crate) struct DeferredUserRange {
     range: user::UserRange,
-    process: crate::ob::object::ObRef<crate::ps::process::Process>,
+    process: crate::object::object::ObRef<crate::process::process::Process>,
 }
 
 impl DeferredUserRange {
@@ -1238,7 +1240,7 @@ impl DeferredUserRange {
         va: UserVa,
         len: usize,
         align: usize,
-        process: &crate::ps::process::CurrentProcess,
+        process: &crate::process::process::CurrentProcess,
     ) -> Result<Self, NTSTATUS> {
         let mask = align.checked_sub(1).ok_or(STATUS_INVALID_PARAMETER)?;
         if !align.is_power_of_two() || va.is_null() || (va.addr() & mask) != 0 {
@@ -1270,7 +1272,7 @@ impl DeferredUserRange {
             .range
             .subrange(offset, dst.len())
             .ok_or(STATUS_ACCESS_VIOLATION)?;
-        crate::mm::vm::read_process_bytes(&self.process, sub.start() as u64, dst)
+        crate::memory::vm::read_process_bytes(&self.process, sub.start() as u64, dst)
     }
 
     /// Fault-protected cross-process write of `src` at `offset`.
@@ -1279,7 +1281,7 @@ impl DeferredUserRange {
             .range
             .subrange(offset, src.len())
             .ok_or(STATUS_ACCESS_VIOLATION)?;
-        crate::mm::vm::write_process_bytes(&self.process, sub.start() as u64, src)
+        crate::memory::vm::write_process_bytes(&self.process, sub.start() as u64, src)
     }
 
     /// Commit `[offset, offset + len)` within the owning process's address space.
@@ -1288,7 +1290,7 @@ impl DeferredUserRange {
             .range
             .subrange(offset, len)
             .ok_or(STATUS_ACCESS_VIOLATION)?;
-        crate::mm::vm::commit_process_range(&self.process, sub.start() as u64, len as u64)
+        crate::memory::vm::commit_process_range(&self.process, sub.start() as u64, len as u64)
     }
 
     /// Atomic bitwise OR of a 4-byte aligned `u32` at `offset`.
@@ -1300,7 +1302,7 @@ impl DeferredUserRange {
         if sub.start() & 3 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        crate::mm::vm::atomic_or_u32(&self.process, sub.start() as u64, mask)
+        crate::memory::vm::atomic_or_u32(&self.process, sub.start() as u64, mask)
     }
 
     /// Atomic bitwise AND of a 4-byte aligned `u32` at `offset`.
@@ -1312,7 +1314,7 @@ impl DeferredUserRange {
         if sub.start() & 3 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        crate::mm::vm::atomic_and_u32(&self.process, sub.start() as u64, mask)
+        crate::memory::vm::atomic_and_u32(&self.process, sub.start() as u64, mask)
     }
 
     /// Atomic increment of a 4-byte aligned `u32` at `offset`.
@@ -1324,7 +1326,7 @@ impl DeferredUserRange {
         if sub.start() & 3 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        crate::mm::vm::atomic_inc_u32(&self.process, sub.start() as u64)
+        crate::memory::vm::atomic_inc_u32(&self.process, sub.start() as u64)
     }
 
     /// Atomic SLIST push of `entry_va` into an 8-byte aligned `u64` head at `offset`.
@@ -1340,7 +1342,7 @@ impl DeferredUserRange {
         if sub.start() & 7 != 0 {
             return Err(STATUS_DATATYPE_MISALIGNMENT);
         }
-        crate::mm::vm::atomic_push_slist_u64(&self.process, sub.start() as u64, entry_va)
+        crate::memory::vm::atomic_push_slist_u64(&self.process, sub.start() as u64, entry_va)
     }
 }
 
@@ -1352,7 +1354,7 @@ impl DeferredUserRange {
 /// `PreviousMode::User`, so addresses are always probed against
 /// `USER_PROBE_ADDRESS` and fault-copied through `mm::user::copy`.
 /// Accesses while attached to a foreign process require [`Self::attached`]
-/// carrying an [`crate::ps::process::Attached`] witness.
+/// carrying an [`crate::process::process::Attached`] witness.
 pub(crate) struct UserHalf<'a> {
     rq: Requestor<'a>,
 }
@@ -1372,7 +1374,7 @@ impl<'a> UserHalf<'a> {
     /// Construct a `UserHalf` accessor bound to the attached process witnessed
     /// by `att`.
     #[inline(always)]
-    pub(crate) fn attached(att: &'a crate::ps::process::Attached<'_>) -> Self {
+    pub(crate) fn attached(att: &'a crate::process::process::Attached<'_>) -> Self {
         Self {
             rq: Requestor {
                 mode: PreviousMode::User,
@@ -1430,11 +1432,11 @@ impl<'a> UserHalf<'a> {
 impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Fault-copy `iosb` with zeroed inter-field padding while already running
     /// in `self.process()`'s address space (directly when unattached, or under
-    /// an [`crate::ps::process::Attached`] witness).
+    /// an [`crate::process::process::Attached`] witness).
     pub(crate) fn write_iosb_in_context(
         self,
         iosb: IO_STATUS_BLOCK,
-        att: Option<&crate::ps::process::Attached<'_>>,
+        att: Option<&crate::process::process::Attached<'_>>,
     ) -> Result<(), NTSTATUS> {
         match att {
             Some(a) => UserHalf::attached(a)
@@ -1447,10 +1449,10 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Attach to the owning process (if not already current) and fault-copy
     /// `iosb` with zeroed inter-field padding to the deferred user address.
     pub(crate) fn complete_iosb(self, iosb: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
-        if crate::ps::process::in_address_space(&self.process) {
+        if crate::process::process::in_address_space(&self.process) {
             UserHalf::new().user_out(self.va.addr()).write_iosb(iosb)
         } else {
-            crate::ps::process::with_attached_process(&self.process, |att| {
+            crate::process::process::with_attached_process(&self.process, |att| {
                 UserHalf::attached(att)
                     .user_out(self.va.addr())
                     .write_iosb(iosb)
@@ -1670,7 +1672,7 @@ impl<'s, T> UserOut<'s, T> {
     #[inline]
     pub(crate) fn defer(
         self,
-        process: &crate::ps::process::CurrentProcess,
+        process: &crate::process::process::CurrentProcess,
     ) -> Option<DeferredUserOut<T>> {
         if !self.rq.is_user() || self.ptr.is_null() {
             return None;
@@ -1742,7 +1744,7 @@ impl<'s> UserOut<'s, IO_STATUS_BLOCK> {
     #[inline]
     pub(crate) fn into_deferred_iosb(
         self,
-        process: &crate::ps::process::CurrentProcess,
+        process: &crate::process::process::CurrentProcess,
     ) -> DeferredIosb {
         if self.rq.is_user() {
             let raw = self.ptr;
@@ -2082,26 +2084,26 @@ impl<'s> UserSelfDelimited<'s> {
 
     /// Consuming capture of a binary Windows SID via `se::capture_sid`.
     #[inline]
-    pub(crate) fn capture_sid(self) -> Result<nk_se::Sid, NTSTATUS> {
+    pub(crate) fn capture_sid(self) -> Result<nk_security::Sid, NTSTATUS> {
         let _ = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sid` probes/validates for user.
-        unsafe { crate::se::capture_sid(self.ptr, self.rq) }
+        unsafe { crate::security::capture_sid(self.ptr, self.rq) }
     }
 
     /// Consuming capture of an `ACL` via `se::capture_acl`.
     #[inline]
-    pub(crate) fn capture_acl(self) -> Result<nk_se::Acl, NTSTATUS> {
+    pub(crate) fn capture_acl(self) -> Result<nk_security::Acl, NTSTATUS> {
         let _ = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_acl` probes/validates for user.
-        unsafe { crate::se::capture_acl(self.ptr, self.rq) }
+        unsafe { crate::security::capture_acl(self.ptr, self.rq) }
     }
 
     /// Consuming capture of a security descriptor via `se::capture_sd`.
     #[inline]
-    pub(crate) fn capture_sd(self) -> Result<crate::se::Copies, NTSTATUS> {
+    pub(crate) fn capture_sd(self) -> Result<crate::security::Copies, NTSTATUS> {
         let _ = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sd` probes/validates for user.
-        unsafe { crate::se::capture_sd(self.ptr.cast(), self.rq) }
+        unsafe { crate::security::capture_sd(self.ptr.cast(), self.rq) }
     }
 }
 
@@ -3001,8 +3003,8 @@ impl<'s> UserCounted<'s, ProcessParamsSpec> {
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.
 pub(crate) fn self_test() -> Result<(), &'static str> {
-    let va =
-        user::USER_PROBE_ADDRESS.saturating_sub((crate::mm::PAGE_SIZE as u64).saturating_mul(2));
+    let va = user::USER_PROBE_ADDRESS
+        .saturating_sub((crate::memory::PAGE_SIZE as u64).saturating_mul(2));
     user::map_pages(va, 1).map_err(|_| "capture test: cannot map user page")?;
     let result = (|| {
         let va_usize = usize::try_from(va).map_err(|_| "64-bit VA")?;
@@ -3027,7 +3029,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         // 3. Unmapped user page rejected with STATUS_ACCESS_VIOLATION.
         let unmapped = core::ptr::with_exposed_provenance::<u32>(
-            va_usize.saturating_add(crate::mm::PAGE_SIZE),
+            va_usize.saturating_add(crate::memory::PAGE_SIZE),
         );
         // SAFETY: probed in UserMode.
         if unsafe { read(unmapped, PreviousMode::User) } != Err(STATUS_ACCESS_VIOLATION) {
@@ -3349,33 +3351,33 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         //     `KTHREAD.Process` while attached, unattached `User*` rejects
         //     access while attached with `STATUS_ACCESS_VIOLATION`, and
         //     `UserHalf::attached(&Attached)` succeeds in the attached process.
-        let (ct_hi, cp_hi) = crate::ke::irql::at(nk_ntabi::pcr::HIGH_LEVEL, || {
+        let (ct_hi, cp_hi) = crate::kcore::irql::at(nk_ntabi::pcr::HIGH_LEVEL, || {
             (
                 thread::CurrentThread::get().is_some(),
-                crate::ps::process::CurrentProcess::get().is_some(),
+                crate::process::process::CurrentProcess::get().is_some(),
             )
         });
         if ct_hi || cp_hi {
             return Err("CurrentThread/CurrentProcess::get succeeded above DISPATCH_LEVEL");
         }
-        let own_proc = crate::ps::process::CurrentProcess::get()
+        let own_proc = crate::process::process::CurrentProcess::get()
             .ok_or("no CurrentProcess in capture selftest")?;
-        let other = crate::ps::process::create_minimal(
+        let other = crate::process::process::create_minimal(
             b"cap-att.exe",
-            crate::ps::process::system_ref(),
+            crate::process::process::system_ref(),
             false,
         )
         .map_err(|_| "create_minimal failed in capture selftest")?;
         // SAFETY: `PreviousMode::User` is the least-privileged mode; captures `own_proc` entry address space.
         let rq_entry = unsafe { Requestor::from_mode(PreviousMode::User) };
         let attach_res: Result<(), &'static str> =
-            crate::ps::process::with_attached_process(&other, |att| {
-                let cp_inside = crate::ps::process::CurrentProcess::get()
+            crate::process::process::with_attached_process(&other, |att| {
+                let cp_inside = crate::process::process::CurrentProcess::get()
                     .ok_or("no CurrentProcess while attached")?;
                 if !cp_inside.ptr_eq(&own_proc.reference()) {
                     return Err("CurrentProcess changed to attached process");
                 }
-                if !crate::ps::process::in_address_space(&other) {
+                if !crate::process::process::in_address_space(&other) {
                     return Err("in_address_space false while attached");
                 }
                 let va_u = usize::try_from(va).map_err(|_| "va usize overflow")?;
@@ -3388,11 +3390,11 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 {
                     return Err("outer UserIn succeeded while attached to foreign process");
                 }
-                let (other_va, _) = crate::mm::vm::allocate_in_current_process(
+                let (other_va, _) = crate::memory::vm::allocate_in_current_process(
                     0,
-                    crate::mm::PAGE_SIZE as u64,
-                    nk_mm::protect::MEM_COMMIT | nk_mm::protect::MEM_RESERVE,
-                    nk_mm::protect::PAGE_READWRITE,
+                    crate::memory::PAGE_SIZE as u64,
+                    nk_memory::protect::MEM_COMMIT | nk_memory::protect::MEM_RESERVE,
+                    nk_memory::protect::PAGE_READWRITE,
                 )
                 .map_err(|_| "allocate in attached process failed")?;
                 let other_u = usize::try_from(other_va).map_err(|_| "other_va usize overflow")?;

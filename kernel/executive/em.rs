@@ -2,7 +2,7 @@
 //! supply facts for (providers) and ask about (clients).
 //!
 //! Windows reads its database from an errata file at boot. NK reads
-//! none and applies no errata (`nk_ex::em`): the entry types and
+//! none and applies no errata (`nk_executive::em`): the entry types and
 //! callbacks of its database are those providers register, and every
 //! rule a client asks about is reported as defined and not applying,
 //! which is what Windows says of a rule whose conditions do not hold on
@@ -11,12 +11,12 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{Rank, SpinLock};
-use crate::mm::pool;
-use crate::ob::object;
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::pool;
+use crate::object::object;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_ex::em::{self, Callback, Database, Entry};
+use nk_executive::em::{self, Callback, Database, Entry};
 use nk_ntabi::em::{EM_CALLBACK_REGISTRATION, EM_ENTRY_REGISTRATION};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{

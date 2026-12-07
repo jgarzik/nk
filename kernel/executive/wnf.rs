@@ -10,19 +10,19 @@
 
 #![allow(non_snake_case)]
 
-use crate::cm;
-use crate::ex::pushlock::PushLock;
-use crate::ke::wait;
-use crate::mm::pool;
-use crate::ob::object::ObRef;
-use crate::svc::capture::{
+use crate::executive::pushlock::PushLock;
+use crate::kcore::wait;
+use crate::memory::pool;
+use crate::object::object::ObRef;
+use crate::registry;
+use crate::syscall::capture::{
     Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ex::wnf;
+use nk_executive::wnf;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
@@ -134,8 +134,10 @@ impl WnfTable {
     }
 }
 
-static WNF_TABLE: PushLock<WnfTable> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::WnfTable, WnfTable::new());
+static WNF_TABLE: PushLock<WnfTable> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::WnfTable,
+    WnfTable::new(),
+);
 // ATOMIC(stat): monotonic WNF change stamp and subscription ID generator
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -185,26 +187,27 @@ pub(crate) fn get_or_create_power_setting_state(
 }
 
 fn caller_pid() -> u64 {
-    crate::ps::process::PsGetCurrentProcessId() as u64
+    crate::process::process::PsGetCurrentProcessId() as u64
 }
 
 /// Windows WNF write access right (`WNF_STATE_NAME_WRITE_DATA`) checked against
 /// the self-relative `SECURITY_DESCRIPTOR` stored in `Control\Notifications`.
 const WNF_WRITE_ACCESS: u32 = 0x0002;
-const WNF_GENERIC_MAPPING: nk_se::access::GenericMapping = nk_se::access::GenericMapping {
-    read: 0x0002_0001,
-    write: 0x0002_0002,
-    execute: 0x0002_0000,
-    all: 0x001F_0003,
-};
+const WNF_GENERIC_MAPPING: nk_security::access::GenericMapping =
+    nk_security::access::GenericMapping {
+        read: 0x0002_0001,
+        write: 0x0002_0002,
+        execute: 0x0002_0000,
+        all: 0x001F_0003,
+    };
 
 fn caller_is_privileged(kernel: bool) -> bool {
     if kernel {
         return true;
     }
-    crate::se::token::snapshot_current_effective().is_some_and(|tok| {
-        tok.has_sid(&nk_se::token::LOCAL_SYSTEM, false)
-            || tok.has_sid(&nk_se::token::ADMINISTRATORS, false)
+    crate::security::token::snapshot_current_effective().is_some_and(|tok| {
+        tok.has_sid(&nk_security::token::LOCAL_SYSTEM, false)
+            || tok.has_sid(&nk_security::token::ADMINISTRATORS, false)
     })
 }
 
@@ -216,7 +219,7 @@ fn read_listed_sd(state_name: u64) -> Option<Vec<u8>> {
     }
     let digits = wnf::value_name(state_name);
     let digits = core::str::from_utf8(&digits).ok()?;
-    cm::read(LISTED, digits).ok().map(|(_, data)| data)
+    registry::read(LISTED, digits).ok().map(|(_, data)| data)
 }
 
 /// Evaluate whether the current caller may modify a registry-listed
@@ -229,15 +232,15 @@ fn can_modify_listed(sd_bytes: Option<&[u8]>, privileged: bool) -> bool {
     let Some(bytes) = sd_bytes else {
         return false;
     };
-    let Some(parts) =
-        nk_se::parse_relative(bytes).or_else(|| bytes.get(4..).and_then(nk_se::parse_relative))
+    let Some(parts) = nk_security::parse_relative(bytes)
+        .or_else(|| bytes.get(4..).and_then(nk_security::parse_relative))
     else {
         return false;
     };
-    let Some(tok) = crate::se::token::snapshot_current_effective() else {
+    let Some(tok) = crate::security::token::snapshot_current_effective() else {
         return false;
     };
-    let outcome = nk_se::access::access_check(&nk_se::access::Request {
+    let outcome = nk_security::access::access_check(&nk_security::access::Request {
         token: &tok,
         impersonation_level: None,
         descriptor: &parts,
@@ -246,7 +249,7 @@ fn can_modify_listed(sd_bytes: Option<&[u8]>, privileged: bool) -> bool {
         mapping: WNF_GENERIC_MAPPING,
         kernel_mode: false,
     });
-    outcome.status == nk_se::access::Status::Success
+    outcome.status == nk_security::access::Status::Success
 }
 
 fn can_read_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
@@ -377,7 +380,7 @@ fn is_listed(state_name: u64) -> bool {
     let Ok(digits) = core::str::from_utf8(&digits) else {
         return false;
     };
-    cm::read(LISTED, digits).is_ok()
+    registry::read(LISTED, digits).is_ok()
 }
 
 /// `ZwQueryWnfStateData` (undocumented; `NtQueryWnfStateData`): read
@@ -415,7 +418,7 @@ pub(crate) fn query_wnf_state_data(
         return Ok(NtSuccess::SUCCESS);
     }
     if !is_listed(name) {
-        if crate::kd::trace_miss() {
+        if crate::debug::trace_miss() {
             let digits = wnf::value_name(name);
             let digits = core::str::from_utf8(&digits).unwrap_or("?");
             kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
@@ -483,14 +486,14 @@ pub(crate) unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c
         return;
     }
     if pool::info(subscription.cast()) != Some((size_of::<Subscription>(), TAG_WNF)) {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
     // SAFETY: validated live pool allocation of `Subscription`.
     let magic = unsafe { (&raw const (*subscription.cast::<Subscription>()).magic).read() };
     if magic != SUB_MAGIC {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
@@ -516,7 +519,7 @@ pub(crate) unsafe extern "C" fn ExQueryWnfStateData(
         return STATUS_INVALID_PARAMETER;
     }
     if pool::info(subscription.cast()) != Some((size_of::<Subscription>(), TAG_WNF)) {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExQueryWnfStateData: {subscription:p} is not a WNF subscription"
         ));
     }
@@ -1059,9 +1062,9 @@ pub(crate) fn set_wnf_process_notification_event(
         drop(old);
         return Ok(NtSuccess::SUCCESS);
     }
-    let ev_ref = crate::ob::handle::lookup::<
+    let ev_ref = crate::object::handle::lookup::<
         nk_ntabi::ke::KEVENT,
-        crate::ob::object::EventModifyState,
+        crate::object::object::EventModifyState,
     >(notification_event, rq)?
     .into_inner();
     let (old, wake) = {

@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::mm::pool;
+use crate::memory::pool;
 use core::ffi::c_void;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND,

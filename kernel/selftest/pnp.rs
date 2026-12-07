@@ -10,10 +10,9 @@
 //! happens when a start fails or a device goes.
 
 use crate::arch::InterruptTestSource;
-use crate::cm;
 use crate::hal::interrupt as routing;
 use crate::io::{device, driver, file, irp};
-use crate::ke::{thread, time};
+use crate::kcore::{thread, time};
 use crate::pnp::node::{self, State};
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, query, registry};
@@ -284,7 +283,7 @@ unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
             }
             IRP_MN_QUERY_RESOURCE_REQUIREMENTS => {
                 let bytes = child_requirements(number, settings_installed(device)).to_bytes();
-                let block = crate::mm::pool::alloc(bytes.len(), pnp::TAG);
+                let block = crate::memory::pool::alloc(bytes.len(), pnp::TAG);
                 if !block.is_null() {
                     block.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
                 }
@@ -400,7 +399,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
             }
             Role::Layer => {
                 if minor == IRP_MN_START_DEVICE && (*own).number == 2 {
-                    let child = crate::ob::object::ObRef::adopt(
+                    let child = crate::object::object::ObRef::adopt(
                         device::IoGetDeviceAttachmentBaseRef(device).cast(),
                     );
                     let number = (*extension(child.cast())).number;
@@ -521,7 +520,8 @@ fn write_registry() -> Result<(), &'static str> {
             .iter()
             .map(|(name, kind, data)| (*name, *kind, &data[..]))
             .collect();
-        cm::write_path(key, &values).map_err(|_| "the test's registry could not be written")?;
+        crate::registry::write_path(key, &values)
+            .map_err(|_| "the test's registry could not be written")?;
     }
     Ok(())
 }
@@ -539,11 +539,11 @@ fn delete_registry(bus_prefix: Option<&str>) {
         format!("{control_set}\\Control\\DeviceClasses\\{CLASS}"),
         registry::service_key(FUNCTION),
     ] {
-        cm::delete_tree(&key).ok();
+        crate::registry::delete_tree(&key).ok();
     }
     if bus_prefix.is_some() {
         let hash = ids::parent_hash(&format!("ROOT\\{BUS}\\0000"));
-        cm::delete_value(
+        crate::registry::delete_value(
             &format!("{control_set}\\Enum"),
             &ids::next_parent_id_value(1, hash),
         );
@@ -580,13 +580,13 @@ impl Bench {
                 // SAFETY: the driver object being set up.
                 unsafe {
                     (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                        crate::ke::seh::DriverFn::some(dispatch);
+                        crate::kcore::seh::DriverFn::some(dispatch);
                     (*object).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-                        crate::ke::seh::DriverFn::some(dispatch_file);
+                        crate::kcore::seh::DriverFn::some(dispatch_file);
                     (*object).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-                        crate::ke::seh::DriverFn::some(dispatch_file);
+                        crate::kcore::seh::DriverFn::some(dispatch_file);
                     (*object).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-                        crate::ke::seh::DriverFn::some(dispatch_file);
+                        crate::kcore::seh::DriverFn::some(dispatch_file);
                     let extension = (*object).DriverExtension;
                     (*extension).Count = number;
                     if number != 0 {
@@ -771,7 +771,7 @@ fn enumerate(bench: &Bench) -> Result<(), &'static str> {
     {
         return Err("the child's key does not hold its identity");
     }
-    match cm::read(&format!("{key}\\LogConf"), "BasicConfigVector") {
+    match crate::registry::read(&format!("{key}\\LogConf"), "BasicConfigVector") {
         // Asked again once installed, when its settings were there.
         Ok((10, bytes)) if bytes == child_requirements(1, true).to_bytes() => {}
         _ => return Err("LogConf\\BasicConfigVector is not the child's requirements as installed"),
@@ -960,7 +960,9 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
         "{key}\\Properties\\{CLASS}\\000C",
         key = registry::enum_key(&found.instance)
     );
-    if cm::read(&stored, "") != Ok((0xFFFF_0007, 0x1234_5678u32.to_le_bytes().to_vec())) {
+    if crate::registry::read(&stored, "")
+        != Ok((0xFFFF_0007, 0x1234_5678u32.to_le_bytes().to_vec()))
+    {
         return Err("the property is not kept where Windows keeps it");
     }
     if get(4) != (STATUS_SUCCESS, 4, 7, 0x1234_5678u32.to_le_bytes().to_vec()) {
@@ -994,7 +996,8 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
     // the settings were copied into.
     let key = registry::enum_key(&found.instance);
     let parameters = format!("{key}\\Device Parameters");
-    let before = cm::open_count(&parameters).ok_or("there is no Device Parameters key")?;
+    let before =
+        crate::registry::open_count(&parameters).ok_or("there is no Device Parameters key")?;
     for (kind, path) in [(1, parameters.clone()), (2, driver_key_of(&key)?)] {
         let mut handle = nk_ntabi::ob::Handle::NULL;
         // SAFETY: a live device object and a handle to write.
@@ -1003,13 +1006,13 @@ fn properties(bench: &Bench) -> Result<(), &'static str> {
         if status != STATUS_SUCCESS || handle.is_null() {
             return Err("a key of the device did not open");
         }
-        let opened = cm::open_count(&path);
-        crate::ob::handle::close(handle.as_u64());
-        if opened.is_none_or(|count| count == 0) || cm::open_count(&path) >= opened {
+        let opened = crate::registry::open_count(&path);
+        crate::object::handle::close(handle.as_u64());
+        if opened.is_none_or(|count| count == 0) || crate::registry::open_count(&path) >= opened {
             return Err("the handle is not one to the device's key");
         }
     }
-    if cm::open_count(&parameters) != Some(before) {
+    if crate::registry::open_count(&parameters) != Some(before) {
         return Err("a handle to the device key was left open");
     }
     let mut handle = nk_ntabi::ob::Handle::NULL;
@@ -1060,7 +1063,7 @@ unsafe extern "C" fn notified(
             || (*structure).Version != 1
             || usize::from((*structure).Size) != size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>()
             || Some((*structure).InterfaceClassGuid) != class
-            || crate::ke::irql::current() != 0
+            || crate::kcore::irql::current() != 0
         {
             NOTIFIED_WRONG.fetch_add(1, Ordering::AcqRel);
         }
@@ -1147,7 +1150,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
             }
         };
         if set(&raw const name) != STATUS_SUCCESS
-            || cm::read(&format!("{key}\\#\\Properties\\{CLASS}\\0003"), "")
+            || crate::registry::read(&format!("{key}\\#\\Properties\\{CLASS}\\0003"), "")
                 != Ok((0xFFFF_0007, 7u32.to_le_bytes().to_vec()))
         {
             return Err("the interface's property was not kept with its record");
@@ -1193,7 +1196,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
             seen() == target
         };
         let linked = || {
-            crate::ob::lookup(None, &wide_link)
+            crate::object::lookup(None, &wide_link)
                 .is_ok_and(|(body, rest)| body.addr() == pdo.addr() && rest.is_empty())
         };
         let checks = (|| {
@@ -1298,7 +1301,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
                 // Sleep rather than yield_now so a higher-priority worker
                 // thread never starves NORMAL_PRIORITY threads on SMP=1.
                 // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
-                unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+                unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
             }
             STATUS_SUCCESS
         }
@@ -1307,7 +1310,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
                 thread::yield_now();
             }
             // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
-            unsafe { crate::ke::wait::wait(None, Some(-200_000)) };
+            unsafe { crate::kcore::wait::wait(None, Some(-200_000)) };
             RACE_RELEASE.store(true, Ordering::Release);
             RACE_UNREG_DONE.store(true, Ordering::Release);
         }
@@ -1467,7 +1470,7 @@ fn interface(bench: &Bench) -> Result<(), &'static str> {
             let tag = if event == GUID_DEVICE_INTERFACE_ARRIVAL {
                 // Delay arrival so an unserialized second worker would overtake it with removal.
                 // SAFETY: relative delay wait at PASSIVE_LEVEL.
-                unsafe { crate::ke::wait::wait(None, Some(-150_000)) };
+                unsafe { crate::kcore::wait::wait(None, Some(-150_000)) };
                 1u32
             } else if event == GUID_DEVICE_INTERFACE_REMOVAL {
                 2u32
@@ -1579,7 +1582,7 @@ fn start_resources() -> Result<(u32, u32), &'static str> {
         return Err("the device was not given what it requires as an installed device");
     }
     let key = registry::enum_key(&found.instance);
-    match cm::read(&format!("{key}\\Control"), "AllocConfig") {
+    match crate::registry::read(&format!("{key}\\Control"), "AllocConfig") {
         Ok((8, bytes)) if bytes == raw.to_bytes() => {}
         _ => return Err("Control\\AllocConfig is not the raw list"),
     }
@@ -1613,7 +1616,7 @@ fn start_resources() -> Result<(u32, u32), &'static str> {
         &nk_pnp::connection::CONNECTION_DATA_CATEGORY,
         nk_pnp::connection::CONNECTION_DATA_NUMBER,
     );
-    let Ok((_, data)) = cm::read(&property, "") else {
+    let Ok((_, data)) = crate::registry::read(&property, "") else {
         return Err("the device has no interrupt connection data");
     };
     let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
@@ -1644,7 +1647,7 @@ fn failed_start() -> Result<(), &'static str> {
         return Err("the failed device still holds resources");
     }
     let key = registry::enum_key(&found.instance);
-    if cm::read(&format!("{key}\\Control"), "AllocConfig").is_ok() {
+    if crate::registry::read(&format!("{key}\\Control"), "AllocConfig").is_ok() {
         return Err("Control\\AllocConfig outlived the failed start");
     }
     // The first child shares the line and still has it.
@@ -1762,10 +1765,10 @@ fn run(r: &mut Report, _: &BootInfo) {
         }
         let first = child(1).ok_or("the first child has no node")?;
         let key = registry::enum_key(&first.instance);
-        if cm::values(&format!("{key}\\Control"))
+        if crate::registry::values(&format!("{key}\\Control"))
             .iter()
             .any(|(name, _, _)| name == "Capabilities")
-            || cm::subkeys(&key).len() != 4
+            || crate::registry::subkeys(&key).len() != 4
         {
             return Err("the identifier was used as a path into the first child's key");
         }
@@ -1817,14 +1820,14 @@ fn run(r: &mut Report, _: &BootInfo) {
             &nk_pnp::connection::CONNECTION_DATA_CATEGORY,
             nk_pnp::connection::CONNECTION_DATA_NUMBER,
         );
-        if cm::exists(&property) {
+        if crate::registry::exists(&property) {
             return Err("the failed device still has interrupt connection data");
         }
         // Its interface, left enabled, is disabled with it.
         let link: Vec<u16> = format!("\\??\\{}#{CLASS}", found.instance.replace('\\', "#"))
             .encode_utf16()
             .collect();
-        if crate::ob::lookup(None, &link).is_ok() {
+        if crate::object::lookup(None, &link).is_ok() {
             return Err("the failed device's interface is still linked");
         }
         Ok(())
@@ -1837,7 +1840,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         if child(1).is_some() || child(2).is_some() {
             return Err("the children the bus no longer reports still have nodes");
         }
-        if !cm::subkeys(&format!(
+        if !crate::registry::subkeys(&format!(
             "Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\{CLASS}"
         ))
         .is_empty()
@@ -1936,10 +1939,10 @@ fn run(r: &mut Report, _: &BootInfo) {
                         let mut fobj: *mut core::ffi::c_void = core::ptr::null_mut();
                         // SAFETY: open file handle.
                         let ref_st = unsafe {
-                            crate::ob::handle::ObReferenceObjectByHandle(
+                            crate::object::handle::ObReferenceObjectByHandle(
                                 nk_ntabi::ob::Handle::from_u64(fh),
                                 0,
-                                crate::ob::object::IoFileObjectType.value(),
+                                crate::object::object::IoFileObjectType.value(),
                                 KERNEL_MODE,
                                 &raw mut fobj,
                                 core::ptr::null_mut(),
@@ -1962,7 +1965,7 @@ fn run(r: &mut Report, _: &BootInfo) {
                                 )
                             };
                             // SAFETY: balance ObReferenceObjectByHandle.
-                            unsafe { crate::ob::object::dereference(fobj.cast()) };
+                            unsafe { crate::object::object::dereference(fobj.cast()) };
                             if nr == STATUS_SUCCESS {
                                 TD_NOTIFY_HANDLE.store(nh, Ordering::Release);
                             } else {

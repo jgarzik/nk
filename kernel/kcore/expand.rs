@@ -44,8 +44,8 @@ use super::seh::{self, Guard};
 use super::{Rank, SpinLock, irql, thread};
 use crate::arch;
 #[cfg(feature = "selftest")]
-use crate::mm::stack::StackBounds;
-use crate::mm::stack::{self, KernelStack};
+use crate::memory::stack::StackBounds;
+use crate::memory::stack::{self, KernelStack};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -122,7 +122,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     }
     let level = irql::current();
     if level > irql::DISPATCH_LEVEL {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeExpandKernelStackAndCalloutEx at IRQL {level}"
         ));
     }

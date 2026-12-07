@@ -12,9 +12,9 @@
 
 use crate::arch;
 use crate::io::{device, driver, irp};
-use crate::mm::pool;
+use crate::memory::pool;
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
-use nk_ke::BootOncePtr;
+use nk_kcore::BootOncePtr;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
@@ -304,9 +304,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
         // SAFETY: the driver object being set up.
         unsafe {
             (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                crate::ke::seh::DriverFn::some(dispatch_pnp);
+                crate::kcore::seh::DriverFn::some(dispatch_pnp);
             (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
-                crate::ke::seh::DriverFn::some(dispatch_power);
+                crate::kcore::seh::DriverFn::some(dispatch_power);
         }
     })
     .map_err(|_| "the HAL's driver object could not be made")?;

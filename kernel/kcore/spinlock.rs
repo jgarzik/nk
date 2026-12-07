@@ -18,7 +18,7 @@ use super::irql;
 use crate::arch;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use nk_ke::TicketLock;
+use nk_kcore::TicketLock;
 
 /// The order in which locks may nest: a lock may be taken only while every
 /// lock held has a lower rank. See `doc/LOCKING.md`.
@@ -409,7 +409,7 @@ pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8, 
     let err = {
         let irq = arch::InterruptsOff::new();
         if super::percpu::PerCpu::irql_depth(&irq) as u8 != irql_depth {
-            Some(nk_ke::Violation::NotInnermost)
+            Some(nk_kcore::Violation::NotInnermost)
         } else {
             super::percpu::PerCpu::spin_guard_leave_masked(&irq);
             super::percpu::PerCpu::held_release_same_sorted(&irq, id, prev_id).err()
@@ -476,7 +476,7 @@ fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
         let depth_mismatch = expected_irql_depth
             .is_some_and(|expected| super::percpu::PerCpu::irql_depth(&irq) as u8 != expected);
         if depth_mismatch {
-            Some(nk_ke::Violation::NotInnermost)
+            Some(nk_kcore::Violation::NotInnermost)
         } else {
             super::percpu::PerCpu::spin_guard_leave_masked(&irq);
             super::percpu::PerCpu::held_release(&irq, id).err()
@@ -577,7 +577,7 @@ impl<T> SpinLock<T> {
     /// Raw pointer to the guarded value (for pre-publication in-place
     /// initialization of `Opaque<T>` fields before the owning object is shared).
     #[inline(always)]
-    pub(in crate::ke) fn data_ptr(&self) -> *mut T {
+    pub(in crate::kcore) fn data_ptr(&self) -> *mut T {
         self.value.get()
     }
 
@@ -616,7 +616,7 @@ impl SpinLock<()> {
 
 // SAFETY: holding `&Guard<'_, T>` proves the `SpinLock<T>` at `self.lock.id()`
 // is exclusively locked for the borrow lifetime.
-unsafe impl<T> nk_ke::LockGuard<T> for Guard<'_, T> {
+unsafe impl<T> nk_kcore::LockGuard<T> for Guard<'_, T> {
     #[inline]
     fn lock_id(&self) -> usize {
         self.lock.id()
@@ -624,23 +624,23 @@ unsafe impl<T> nk_ke::LockGuard<T> for Guard<'_, T> {
 }
 
 impl<T> Guard<'_, T> {
-    /// Borrow a [`nk_ke::LockWitness`] proving this `SpinLock<T>` instance is held.
+    /// Borrow a [`nk_kcore::LockWitness`] proving this `SpinLock<T>` instance is held.
     #[inline]
-    pub(crate) fn witness(&self) -> nk_ke::LockWitness<'_, T> {
-        nk_ke::LockWitness::from_guard(self)
+    pub(crate) fn witness(&self) -> nk_kcore::LockWitness<'_, T> {
+        nk_kcore::LockWitness::from_guard(self)
     }
 
     /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
     /// can mutate the payload while passing the lock witness to weak upgrades.
     #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_kcore::LockWitness<'_, T>) {
         let id = self.lock.id();
         // SAFETY: holding `&mut self` holds the spinlock exclusively for the
         // returned borrow lifetime.
         unsafe {
             (
                 &mut *self.lock.value.get(),
-                nk_ke::LockWitness::from_raw_id(id),
+                nk_kcore::LockWitness::from_raw_id(id),
             )
         }
     }

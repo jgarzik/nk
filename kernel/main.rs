@@ -11,21 +11,12 @@ extern crate alloc;
 
 #[macro_use]
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "debug/mod.rs"]
-mod kd;
+mod debug;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod alpc;
 mod arch;
-#[path = "cache/mod.rs"]
-mod cc;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "registry/mod.rs"]
-mod cm;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "tracing/mod.rs"]
-mod etw;
-#[path = "executive/mod.rs"]
-mod ex;
+mod cache;
+mod executive;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
@@ -33,39 +24,35 @@ pub(crate) mod foreign;
 mod fsrtl;
 mod hal;
 mod io;
-#[path = "kcore/mod.rs"]
-mod ke;
+mod kcore;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "loader/mod.rs"]
-mod ldr;
-#[path = "memory/mod.rs"]
-mod mm;
+mod loader;
+mod memory;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "object/mod.rs"]
-mod ob;
+mod object;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "power/mod.rs"]
-mod po;
-#[path = "process/mod.rs"]
-mod ps;
+mod power;
+mod process;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
+mod registry;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
 mod rtl;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "security/mod.rs"]
-mod se;
+mod security;
 #[cfg(feature = "selftest")]
 #[allow(clippy::disallowed_methods)]
 mod selftest;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "syscall/mod.rs"]
-mod svc;
+mod syscall;
 #[cfg(feature = "selftest")]
 mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
+mod tracing;
 #[cfg(not(feature = "selftest"))]
 pub mod testhooks {
     //! Zero-cost no-op stubs when built without `selftest`.
@@ -138,22 +125,20 @@ mod test {
     use core::fmt;
 
     pub(crate) fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
-        crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
+        crate::debug::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "transaction/mod.rs"]
-mod tm;
+mod hwerror;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
-#[path = "hwerror/mod.rs"]
-mod whea;
+mod transaction;
 
 use nk_bootinfo::BootInfo;
 pub(crate) use nk_pod::{impl_from_bytes_struct, impl_pod_struct};
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
-static OS_BOOT: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static OS_BOOT: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 pub fn os_boot_active() -> bool {
     OS_BOOT.is_initialized()
@@ -177,34 +162,34 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     if !info.is_valid() {
         arch::halt();
     }
-    kd::console_init(info);
+    debug::console_init(info);
     hal::init(info);
     kprintln!("NK {} ({})", env!("CARGO_PKG_VERSION"), arch::NAME);
     arch::mm_init(info);
-    ex::bootgfx::init(info);
-    if let Err(why) = mm::init(info) {
+    executive::bootgfx::init(info);
+    if let Err(why) = memory::init(info) {
         test::abort("mm.init", format_args!("{why}"));
     }
-    ex::entropy::seed_csprng(info);
-    kprintln!("memory: {} MiB free", mm::free_frame_count() * 4 / 1024);
-    if let Err(why) = mm::map::init() {
+    executive::entropy::seed_csprng(info);
+    kprintln!("memory: {} MiB free", memory::free_frame_count() * 4 / 1024);
+    if let Err(why) = memory::map::init() {
         test::abort("mm.map", format_args!("{why}"));
     }
-    kd::init_framebuffer();
+    debug::init_framebuffer();
     // SAFETY: single-threaded early boot on the System address space.
     if let Err(why) = unsafe { arch::low_half_init() } {
         test::abort("mm.low-half", format_args!("{why}"));
     }
-    if let Err(why) = ldr::init(info) {
+    if let Err(why) = loader::init(info) {
         test::abort("ldr.init", format_args!("{why}"));
     }
 
     // Leave the loader's stack, which lies in the direct map with ordinary
     // memory below it, for one with nothing mapped below.
-    let Some(stack) = mm::stack::alloc() else {
+    let Some(stack) = memory::stack::alloc() else {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
-    let bounds = ke::smp::set_stack(0, stack);
+    let bounds = kcore::smp::set_stack(0, stack);
     // SAFETY: `bounds` is a freshly allocated exclusive boot stack; no destructors
     // live on the loader stack being abandoned.
     unsafe {
@@ -224,45 +209,45 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     }
     // Threads are objects: the object manager comes first, followed by
     // subsystem-owned ObjectType procedure registrations.
-    ob::object::init(ex::entropy::random_u64());
-    ke::thread::register_object_types();
-    ps::register_object_types();
-    se::token::register_object_types();
+    object::object::init(executive::entropy::random_u64());
+    kcore::thread::register_object_types();
+    process::register_object_types();
+    security::token::register_object_types();
     io::register_object_types();
-    cm::register_object_types();
-    mm::section::register_object_types();
-    ex::tp::register_object_types();
-    ex::callback::register_object_types();
+    registry::register_object_types();
+    memory::section::register_object_types();
+    executive::tp::register_object_types();
+    executive::callback::register_object_types();
     alpc::register_object_types();
-    tm::register_object_types();
-    if let Err(why) = ps::process::init(info.boot_time, info.is_winpe()) {
+    transaction::register_object_types();
+    if let Err(why) = process::process::init(info.boot_time, info.is_winpe()) {
         test::abort("ps.process", format_args!("{why}"));
     }
     // What this processor is running becomes its idle thread.
-    if let Err(why) = ke::thread::init_cpu(ke::smp::take_stack(0)) {
+    if let Err(why) = kcore::thread::init_cpu(kcore::smp::take_stack(0)) {
         test::abort("ke.thread", format_args!("{why}"));
     }
     // From here on interrupts are held back by the IRQL alone.
     // SAFETY: IDT/vectors, APIC/GIC, and idle thread are initialized; no
     // masked-IRQ guard is held.
     unsafe { arch::enable_interrupts() };
-    if let Err(why) = ke::time::init(info) {
+    if let Err(why) = kcore::time::init(info) {
         test::abort("ke.time", format_args!("{why}"));
     }
-    ke::ipi::init();
-    if let Err(why) = ke::dpc::init(info) {
+    kcore::ipi::init();
+    if let Err(why) = kcore::dpc::init(info) {
         test::abort("ke.dpc", format_args!("{why}"));
     }
-    ke::apc::init();
-    match ke::smp::start_all(info) {
+    kcore::apc::init();
+    match kcore::smp::start_all(info) {
         Ok(running) => {
-            ke::time::update_processor_count(running);
+            kcore::time::update_processor_count(running);
             kprintln!("ke: {running} processors running");
         }
         Err(why) => {
             // Non-fatal BSP-only fallback: keep booting on processor 0
             // if secondary processor bring-up fails on unusual hardware.
-            ke::time::update_processor_count(1);
+            kcore::time::update_processor_count(1);
             kprintln!("ke: SMP bring-up failed ({why}); continuing BSP-only");
         }
     }
@@ -271,62 +256,62 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     // worker threads or acquire blocking PushLocks must run on a schedulable
     // thread, never on CPU 0's idle thread.
     BOOT_INFO.init(info);
-    if let Err(why) = ke::thread::create(system_thread, 0, ke::thread::NORMAL_PRIORITY, 1) {
+    if let Err(why) = kcore::thread::create(system_thread, 0, kcore::thread::NORMAL_PRIORITY, 1) {
         test::abort("ke.thread", format_args!("{why}"));
     }
-    ke::thread::idle_loop()
+    kcore::thread::idle_loop()
 }
 
 /// Loader hand-off block published once in [`boot_main`] for [`system_thread`].
-static BOOT_INFO: nk_ke::BootOnce<&'static BootInfo> = nk_ke::BootOnce::new();
+static BOOT_INFO: nk_kcore::BootOnce<&'static BootInfo> = nk_kcore::BootOnce::new();
 
 /// The first thread: finish Phase-1 kernel initialization, start the drivers
 /// that start at boot, run the OS or tests, then power off.
 fn system_thread(_: usize) {
     let info = *BOOT_INFO.get();
-    if let Err(why) = ex::work::init() {
+    if let Err(why) = executive::work::init() {
         test::abort("ex.work", format_args!("{why}"));
     }
-    if let Err(why) = ob::init() {
+    if let Err(why) = object::init() {
         test::abort("ob", format_args!("{why}"));
     }
-    if let Err(why) = tm::init() {
+    if let Err(why) = transaction::init() {
         test::abort("tm", format_args!("{why}"));
     }
-    etw::trace::init();
-    mm::view::init_physical_memory_section();
-    if let Err(why) = ex::callback::init() {
+    tracing::trace::init();
+    memory::view::init_physical_memory_section();
+    if let Err(why) = executive::callback::init() {
         test::abort("ex.callback", format_args!("{why}"));
     }
-    if let Err(why) = se::rm::init() {
+    if let Err(why) = security::rm::init() {
         test::abort("se.rm", format_args!("{why}"));
     }
-    if let Err(why) = po::umpo::init() {
+    if let Err(why) = power::umpo::init() {
         test::abort("po.umpo", format_args!("{why}"));
     }
-    if let Err(why) = cm::init(info) {
+    if let Err(why) = registry::init(info) {
         test::abort("cm", format_args!("{why}"));
     }
     fsrtl::init();
-    if let Err(why) = cc::init() {
+    if let Err(why) = cache::init() {
         test::abort("cc.init", format_args!("{why}"));
     }
-    if let Err(why) = mm::writer::init() {
+    if let Err(why) = memory::writer::init() {
         test::abort("mm.writer", format_args!("{why}"));
     }
-    if let Err(why) = mm::trim::init() {
+    if let Err(why) = memory::trim::init() {
         test::abort("mm.trim", format_args!("{why}"));
     }
     if let Err(why) = fsrtl::overflow::init() {
         test::abort("fsrtl.overflow", format_args!("{why}"));
     }
-    ex::timezone::init();
-    ex::entropy::init(info);
+    executive::timezone::init();
+    executive::entropy::init(info);
     if let Err(why) = hal::description::publish() {
         test::abort("hal.description", format_args!("{why}"));
     }
     export::print_all();
-    svc::print_all();
+    syscall::print_all();
     if let Err(why) = io::raw::init()
         .and_then(|()| pnp::init())
         .and_then(|()| hal::bus::init())
@@ -368,7 +353,7 @@ fn run_os_boot(info: &BootInfo) -> ! {
         .find_map(|w| w.strip_prefix("init="))
         .unwrap_or("\\SystemRoot\\System32\\smss.exe");
 
-    let (init_proc, _init_th) = match ps::user::start_first(info, init_path, init_path) {
+    let (init_proc, _init_th) = match process::user::start_first(info, init_path, init_path) {
         Ok(pair) => pair,
         Err(st) => test::abort(
             "os-boot",
@@ -379,9 +364,9 @@ fn run_os_boot(info: &BootInfo) -> ! {
 
     // Wait until the initial process terminates (or `NtShutdownSystem` powers off).
     // SAFETY: `init_proc` is a live `EPROCESS` dispatcher object.
-    unsafe { ke::wait::wait(Some(init_proc.as_ptr().cast()), None) };
+    unsafe { kcore::wait::wait(Some(init_proc.as_ptr().cast()), None) };
     let exit = init_proc.exit_status();
-    cc::lazy::shutdown_flush();
+    cache::lazy::shutdown_flush();
     io::shutdown::shutdown_system();
     kprintln!("NK-OS-BOOT exit={:#010x}", exit as u32);
     hal::power_off_or_halt()

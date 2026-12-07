@@ -76,7 +76,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
             return;
         }
     }
-    if let Err(why) = crate::mm::pfn::check() {
+    if let Err(why) = crate::memory::pfn::check() {
         r.fail("user.hardening", format_args!("pfn::check: {why}"));
         return;
     }
@@ -91,20 +91,20 @@ mod x64 {
     use super::super::nkfs;
     use crate::arch;
     use crate::io::{device, irp, mdl};
-    use crate::ke::{thread, wait};
-    use crate::mm;
-    use crate::ob::{handle, object};
-    use crate::ps::{process, user as ps_user};
+    use crate::kcore::{thread, wait};
+    use crate::memory;
+    use crate::object::{handle, object};
+    use crate::process::{process, user as ps_user};
     use crate::rt;
-    use crate::svc::{self, zw};
+    use crate::syscall::{self, zw};
     use alloc::vec::Vec;
     use core::arch::global_asm;
     use core::ffi::c_void;
     use core::mem::{MaybeUninit, size_of};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use nk_mm::pfn::Location;
-    use nk_mm::protect::*;
-    use nk_mm::pt::Prot;
+    use nk_memory::pfn::Location;
+    use nk_memory::protect::*;
+    use nk_memory::pt::Prot;
     use nk_ntabi::io::*;
     use nk_ntabi::ke::KAPC_STATE;
     use nk_ntabi::mm::{
@@ -114,7 +114,7 @@ mod x64 {
     use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL};
     use nk_ntabi::status::*;
     use nk_ntabi::user::*;
-    use nk_ob::handles::Attributes;
+    use nk_object::handles::Attributes;
 
     const CODE_VA: u64 = 0x0040_0000;
     const DATA_VA: u64 = 0x0041_0000;
@@ -150,10 +150,10 @@ mod x64 {
         process::with_attached_process(&proc_ref, |_| {
             // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
             unsafe {
-                crate::ke::seh::call(
+                crate::kcore::seh::call(
                     run_harness::<R, F> as *const () as usize,
                     [proc as usize, (&raw mut slot) as usize, 0, 0],
-                    &crate::ke::seh::Guard::Nothing,
+                    &crate::kcore::seh::Guard::Nothing,
                 );
             }
         });
@@ -186,13 +186,13 @@ mod x64 {
     ///    object directory, impersonation, and process/thread open.
     pub(super) fn check_previous_mode_and_sd() -> Result<(), &'static str> {
         with_attached_proc(b"h-sec.exe", |_proc| -> Result<(), &'static str> {
-            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            let user_page = alloc_user_buf(memory::PAGE_SIZE)?;
             // Create a user-process event handle with only SYNCHRONIZE (no WRITE_DAC).
             let ev_handle_slot = user_page.cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_handle_slot` is a valid writable user VA.
                 unsafe {
-                    crate::svc::nt::NtCreateEvent(
+                    crate::syscall::nt::NtCreateEvent(
                         ev_handle_slot,
                         0x0010_0000, // SYNCHRONIZE only
                         core::ptr::null(),
@@ -211,7 +211,7 @@ mod x64 {
             let bad_sd = as_user_mode(|| {
                 // SAFETY: testing UserMode fault-safe SD capture on invalid pointer.
                 unsafe {
-                    crate::svc::nt::NtSetSecurityObject(
+                    crate::syscall::nt::NtSetSecurityObject(
                         ev_h,
                         0x0000_0004, // DACL_SECURITY_INFORMATION
                         core::ptr::with_exposed_provenance(1),
@@ -219,7 +219,7 @@ mod x64 {
                 }
             });
             if bad_sd != STATUS_ACCESS_VIOLATION {
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_h));
                 return Err(
                     "NtSetSecurityObject(bad user ptr) did not return STATUS_ACCESS_VIOLATION",
                 );
@@ -236,9 +236,9 @@ mod x64 {
             }
             let denied_sd = as_user_mode(|| {
                 // SAFETY: `sd_buf` is a valid user-mode SD.
-                unsafe { crate::svc::nt::NtSetSecurityObject(ev_h, 0x0000_0004, sd_buf.cast()) }
+                unsafe { crate::syscall::nt::NtSetSecurityObject(ev_h, 0x0000_0004, sd_buf.cast()) }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_h));
             if denied_sd != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtSetSecurityObject without WRITE_DAC did not return STATUS_ACCESS_DENIED",
@@ -250,7 +250,7 @@ mod x64 {
             let st_dir = as_user_mode(|| {
                 // SAFETY: `dir_h_slot` is writable user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateDirectoryObject(
+                    crate::syscall::nt::NtCreateDirectoryObject(
                         dir_h_slot,
                         0x0001, // DIRECTORY_QUERY only (no DELETE)
                         core::ptr::null(),
@@ -262,8 +262,8 @@ mod x64 {
             }
             // SAFETY: readable user slot.
             let dir_h = unsafe { dir_h_slot.read() };
-            let st_tmp = as_user_mode(|| crate::svc::nt::NtMakeTemporaryObject(dir_h));
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(dir_h));
+            let st_tmp = as_user_mode(|| crate::syscall::nt::NtMakeTemporaryObject(dir_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
             if st_tmp != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtMakeTemporaryObject without DELETE did not return STATUS_ACCESS_DENIED",
@@ -299,7 +299,7 @@ mod x64 {
             let st_key = as_user_mode(|| {
                 // SAFETY: all pointers are in our user page.
                 unsafe {
-                    crate::svc::nt::NtOpenKey(key_h_slot, 0x20019 /* KEY_READ */, oa_ptr)
+                    crate::syscall::nt::NtOpenKey(key_h_slot, 0x20019 /* KEY_READ */, oa_ptr)
                 }
             });
             if st_key == STATUS_SUCCESS {
@@ -311,10 +311,10 @@ mod x64 {
                 let st_set = as_user_mode(|| {
                     // SAFETY: valid user pointers.
                     unsafe {
-                        crate::svc::nt::NtSetValueKey(key_h, us_ptr, 0, 4, val_data.cast(), 4)
+                        crate::syscall::nt::NtSetValueKey(key_h, us_ptr, 0, 4, val_data.cast(), 4)
                     }
                 });
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(key_h));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(key_h));
                 if st_set != STATUS_ACCESS_DENIED {
                     return Err(
                         "NtSetValueKey on KEY_READ handle did not return STATUS_ACCESS_DENIED",
@@ -343,7 +343,7 @@ mod x64 {
             let st_ot = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtOpenThread(
+                    crate::syscall::nt::NtOpenThread(
                         th_h_slot,
                         THREAD_QUERY_LIMITED_INFORMATION,
                         oa_ptr,
@@ -356,8 +356,8 @@ mod x64 {
             }
             // SAFETY: reading handle written above.
             let th_h = unsafe { th_h_slot.read() };
-            let st_term = as_user_mode(|| crate::svc::nt::NtTerminateThread(th_h, 0));
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(th_h));
+            let st_term = as_user_mode(|| crate::syscall::nt::NtTerminateThread(th_h, 0));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(th_h));
             if st_term != STATUS_ACCESS_DENIED {
                 return Err(
                     "NtTerminateThread on query-only handle did not return STATUS_ACCESS_DENIED",
@@ -453,13 +453,13 @@ mod x64 {
             irp::release_system_buffer_charge(i2);
             irp::release_system_buffer_charge(i3);
             if !b1.is_null() {
-                mm::pool::free(b1).ok();
+                memory::pool::free(b1).ok();
             }
             if !b2.is_null() {
-                mm::pool::free(b2).ok();
+                memory::pool::free(b2).ok();
             }
             if !b3.is_null() {
-                mm::pool::free(b3).ok();
+                memory::pool::free(b3).ok();
             }
             irp::IoFreeIrp(i1);
             irp::IoFreeIrp(i2);
@@ -471,7 +471,7 @@ mod x64 {
 
         // 2b. Mount a temporary DO_BUFFERED_IO test device `\Device\NkHardenMsg`.
         const TAG_HD: u32 = u32::from_le_bytes(*b"HdDr");
-        let drv = mm::pool::alloc_zeroed(
+        let drv = memory::pool::alloc_zeroed(
             size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>(),
             TAG_HD,
         )
@@ -490,17 +490,18 @@ mod x64 {
         unsafe {
             (*drv).DriverExtension = drv.add(1).cast();
             (*(*drv).DriverExtension).DriverObject = drv;
-            (*drv).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            (*drv).MajorFunction = [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
                 IRP_MJ_MAXIMUM_FUNCTION + 1];
             for m in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-                (*drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(msg_create_close);
+                (*drv).MajorFunction[m as usize] =
+                    crate::kcore::seh::DriverFn::some(msg_create_close);
             }
-            (*drv).MajorFunction[IRP_MJ_READ as usize] = crate::ke::seh::DriverFn::some(msg_rw);
-            (*drv).MajorFunction[IRP_MJ_WRITE as usize] = crate::ke::seh::DriverFn::some(msg_rw);
+            (*drv).MajorFunction[IRP_MJ_READ as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
+            (*drv).MajorFunction[IRP_MJ_WRITE as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
             if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
                 != STATUS_SUCCESS
             {
-                mm::pool::free(drv.cast()).ok();
+                memory::pool::free(drv.cast()).ok();
                 return Err("failed to create test device");
             }
             (*dev).Flags.fetch_or(DO_BUFFERED_IO, Ordering::AcqRel);
@@ -540,7 +541,7 @@ mod x64 {
             let st_open = as_user_mode(|| {
                 // SAFETY: all pointers are in our user buffer.
                 unsafe {
-                    crate::svc::nt::NtOpenFile(
+                    crate::syscall::nt::NtOpenFile(
                         fh_slot,
                         FILE_READ_DATA | 0x0010_0000,
                         oa_ptr,
@@ -561,7 +562,7 @@ mod x64 {
             let st_wr = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtWriteFile(
+                    crate::syscall::nt::NtWriteFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         nk_ntabi::ob::Handle::NULL,
                         core::ptr::null_mut(),
@@ -575,8 +576,9 @@ mod x64 {
                 }
             });
             if st_wr != STATUS_ACCESS_DENIED {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err("NtWriteFile on read-only handle did not return STATUS_ACCESS_DENIED");
             }
 
@@ -584,7 +586,7 @@ mod x64 {
             let st_bad_h = as_user_mode(|| {
                 // SAFETY: testing invalid handle + huge length.
                 unsafe {
-                    crate::svc::nt::NtReadFile(
+                    crate::syscall::nt::NtReadFile(
                         nk_ntabi::ob::Handle::from_raw(core::ptr::with_exposed_provenance_mut(
                             0xDEAD,
                         )),
@@ -600,8 +602,9 @@ mod x64 {
                 }
             });
             if st_bad_h != STATUS_INVALID_HANDLE {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err(
                     "NtReadFile(bad handle, u32::MAX) did not return STATUS_INVALID_HANDLE",
                 );
@@ -611,7 +614,7 @@ mod x64 {
             let st_unmapped = as_user_mode(|| {
                 // SAFETY: testing oversized transfer on smaller user buffer.
                 unsafe {
-                    crate::svc::nt::NtReadFile(
+                    crate::syscall::nt::NtReadFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         nk_ntabi::ob::Handle::NULL,
                         core::ptr::null_mut(),
@@ -625,8 +628,9 @@ mod x64 {
                 }
             });
             if st_unmapped != STATUS_ACCESS_VIOLATION {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err(
                     "NtReadFile(32 MiB on 124 KiB buf) did not fail probe with STATUS_ACCESS_VIOLATION",
                 );
@@ -652,8 +656,9 @@ mod x64 {
                 )
             };
             if st_cap != STATUS_INSUFFICIENT_RESOURCES {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err(
                     "ZwReadFile(> max_system_buffer) did not return STATUS_INSUFFICIENT_RESOURCES",
                 );
@@ -666,7 +671,7 @@ mod x64 {
             let st_ev = as_user_mode(|| {
                 // SAFETY: valid user slot.
                 unsafe {
-                    crate::svc::nt::NtCreateEvent(
+                    crate::syscall::nt::NtCreateEvent(
                         ev_h_slot,
                         0x001F_0003,
                         core::ptr::null(),
@@ -676,8 +681,9 @@ mod x64 {
                 }
             });
             if st_ev != STATUS_SUCCESS {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err("NtCreateEvent for I/O event failed");
             }
             // SAFETY: reading handle stored above.
@@ -685,7 +691,7 @@ mod x64 {
             let st_96k = as_user_mode(|| {
                 // SAFETY: `io_buf` has 124 KiB room.
                 unsafe {
-                    crate::svc::nt::NtReadFile(
+                    crate::syscall::nt::NtReadFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         nk_ntabi::ob::Handle::from_raw(ev_h),
                         core::ptr::null_mut(),
@@ -698,7 +704,8 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ev_h)));
+            let _ =
+                as_user_mode(|| crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ev_h)));
             // SAFETY: `io_buf` is our mapped user page.
             let first_byte = unsafe { io_buf.read() };
             if st_96k != STATUS_SUCCESS
@@ -706,8 +713,9 @@ mod x64 {
                 || MSG_LAST_LEN.load(Ordering::Acquire) != 96 * 1024
                 || first_byte != 0x5A
             {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err("96 KiB buffered read was split or did not deliver single IRP");
             }
 
@@ -718,7 +726,7 @@ mod x64 {
             let st_neg = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtReadFile(
+                    crate::syscall::nt::NtReadFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         nk_ntabi::ob::Handle::NULL,
                         core::ptr::null_mut(),
@@ -732,8 +740,9 @@ mod x64 {
                 }
             });
             if st_neg != STATUS_INVALID_PARAMETER {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err("NtReadFile(offset=-3) did not return STATUS_INVALID_PARAMETER");
             }
 
@@ -744,7 +753,7 @@ mod x64 {
             let st_bad_mode = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtSetInformationFile(
+                    crate::syscall::nt::NtSetInformationFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         iosb_ptr,
                         mode_ptr.cast(),
@@ -754,8 +763,9 @@ mod x64 {
                 }
             });
             if st_bad_mode != STATUS_INVALID_PARAMETER {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h))
+                });
                 return Err(
                     "FileModeInformation with invalid bits did not return STATUS_INVALID_PARAMETER",
                 );
@@ -767,7 +777,7 @@ mod x64 {
             let st_set_mode = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtSetInformationFile(
+                    crate::syscall::nt::NtSetInformationFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         iosb_ptr,
                         mode_ptr.cast(),
@@ -781,7 +791,7 @@ mod x64 {
             let st_qry_mode = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtQueryInformationFile(
+                    crate::syscall::nt::NtQueryInformationFile(
                         nk_ntabi::ob::Handle::from_raw(ro_h),
                         iosb_ptr,
                         mode_ptr.cast(),
@@ -792,7 +802,8 @@ mod x64 {
             });
             // SAFETY: valid user slot.
             let read_mode = unsafe { mode_ptr.read() };
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
+            let _ =
+                as_user_mode(|| crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(ro_h)));
             if st_set_mode != STATUS_SUCCESS || st_qry_mode != STATUS_SUCCESS || read_mode != 0x20 {
                 return Err(
                     "FileModeInformation did not persist or read back FILE_SYNCHRONOUS_IO_NONALERT",
@@ -805,7 +816,13 @@ mod x64 {
             let st_ev2 = as_user_mode(|| {
                 // SAFETY: valid user slot.
                 unsafe {
-                    crate::svc::nt::NtCreateEvent(ev2_slot, 0x001F_0003, core::ptr::null(), 0, 0)
+                    crate::syscall::nt::NtCreateEvent(
+                        ev2_slot,
+                        0x001F_0003,
+                        core::ptr::null(),
+                        0,
+                        0,
+                    )
                 }
             });
             if st_ev2 != STATUS_SUCCESS {
@@ -818,7 +835,7 @@ mod x64 {
             let st_oom = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtQuerySecurityObject(
+                    crate::syscall::nt::NtQuerySecurityObject(
                         ev2_h,
                         0x0000_0007,
                         io_buf.cast(),
@@ -828,7 +845,7 @@ mod x64 {
                 }
             });
             let _ = rt::unwatch();
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev2_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev2_h));
             if st_oom != STATUS_INSUFFICIENT_RESOURCES && st_oom != STATUS_SUCCESS {
                 return Err("NtQuerySecurityObject under OOM returned unexpected status");
             }
@@ -837,7 +854,7 @@ mod x64 {
             let st_open_w = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtOpenFile(
+                    crate::syscall::nt::NtOpenFile(
                         fh_slot,
                         FILE_APPEND_DATA | 0x0010_0000,
                         oa_ptr,
@@ -858,7 +875,7 @@ mod x64 {
             let st_app = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtWriteFile(
+                    crate::syscall::nt::NtWriteFile(
                         nk_ntabi::ob::Handle::from_raw(wr_h),
                         nk_ntabi::ob::Handle::NULL,
                         core::ptr::null_mut(),
@@ -871,7 +888,8 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(wr_h)));
+            let _ =
+                as_user_mode(|| crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(wr_h)));
             if st_app != STATUS_SUCCESS || MSG_LAST_OFFSET.load(Ordering::Acquire) != usize::MAX {
                 return Err("NtWriteFile append (-1) did not preserve FILE_WRITE_TO_END_OF_FILE");
             }
@@ -888,12 +906,12 @@ mod x64 {
                 let mut obj_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::ob::ObReferenceObjectByName(
+                    crate::object::ObReferenceObjectByName(
                         &raw const dev_us,
                         0x40,
                         core::ptr::null_mut(),
                         0,
-                        &raw const crate::ob::object::DEVICE_TYPE,
+                        &raw const crate::object::object::DEVICE_TYPE,
                         KERNEL_MODE,
                         core::ptr::null_mut(),
                         &raw mut obj_out,
@@ -903,7 +921,7 @@ mod x64 {
                     return Err("ObReferenceObjectByName(IoDeviceObjectType) failed");
                 }
                 // SAFETY: release reference returned above.
-                unsafe { crate::ob::object::dereference(obj_out.cast()) };
+                unsafe { crate::object::object::dereference(obj_out.cast()) };
             }
             // (b) `ObOpenObjectByName` with `IoFileObjectType` and null `ParseContext`
             // opens a real `FILE_OBJECT` handle through `parse_device`.
@@ -925,9 +943,9 @@ mod x64 {
                 let mut h_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::ob::ObOpenObjectByName(
+                    crate::object::ObOpenObjectByName(
                         &raw const oa_k,
-                        &raw const crate::ob::object::FILE_TYPE,
+                        &raw const crate::object::object::FILE_TYPE,
                         KERNEL_MODE,
                         core::ptr::null_mut(),
                         0x0010_0000,
@@ -967,9 +985,9 @@ mod x64 {
                     st_ioc_user,
                     st_ioc_nocheck,
                 ) = unsafe {
-                    let st_sd = crate::ob::object::ObCreateObject(
+                    let st_sd = crate::object::object::ObCreateObject(
                         USER_MODE,
-                        &raw const crate::ob::object::EVENT_TYPE,
+                        &raw const crate::object::object::EVENT_TYPE,
                         bad_sd_oa,
                         USER_MODE,
                         core::ptr::null_mut(),
@@ -984,24 +1002,24 @@ mod x64 {
                         size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>() as u32;
                     kparams.Length = kparams.MaximumLength;
                     let mut out_u: *mut c_void = core::ptr::null_mut();
-                    let prev = crate::ke::thread::set_previous_mode(
-                        crate::svc::capture::PreviousMode::User,
+                    let prev = crate::kcore::thread::set_previous_mode(
+                        crate::syscall::capture::PreviousMode::User,
                     );
-                    let st_u = crate::ps::create::PsCaptureUserProcessParameters(
+                    let st_u = crate::process::create::PsCaptureUserProcessParameters(
                         &raw mut out_u,
                         (&raw const kparams).cast(),
                     );
-                    crate::ke::thread::set_previous_mode(prev);
+                    crate::kcore::thread::set_previous_mode(prev);
                     if !out_u.is_null() {
-                        crate::mm::pool::ExFreePoolWithTag(out_u, 0);
+                        crate::memory::pool::ExFreePoolWithTag(out_u, 0);
                     }
                     let mut out_k: *mut c_void = core::ptr::null_mut();
-                    let st_k = crate::ps::create::PsCaptureUserProcessParameters(
+                    let st_k = crate::process::create::PsCaptureUserProcessParameters(
                         &raw mut out_k,
                         (&raw const kparams).cast(),
                     );
                     if !out_k.is_null() {
-                        crate::mm::pool::ExFreePoolWithTag(out_k, 0);
+                        crate::memory::pool::ExFreePoolWithTag(out_k, 0);
                     }
                     let null_utf16: [u16; 12] = [
                         u16::from(b'\\'),
@@ -1036,8 +1054,8 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let prev2 = crate::ke::thread::set_previous_mode(
-                        crate::svc::capture::PreviousMode::User,
+                    let prev2 = crate::kcore::thread::set_previous_mode(
+                        crate::syscall::capture::PreviousMode::User,
                     );
                     let st_ioc_u = crate::io::zwfile::IoCreateFile(
                         &raw mut h_u,
@@ -1056,7 +1074,7 @@ mod x64 {
                         0, // no IO_NO_PARAMETER_CHECKING
                     );
                     if h_u != nk_ntabi::ob::Handle::NULL {
-                        let _ = crate::svc::zw::ZwClose(h_u);
+                        let _ = crate::syscall::zw::ZwClose(h_u);
                     }
                     let mut h_nc = nk_ntabi::ob::Handle::NULL;
                     let mut iosb_nc = IO_STATUS_BLOCK {
@@ -1080,7 +1098,7 @@ mod x64 {
                         0x0100, // IO_NO_PARAMETER_CHECKING
                     );
                     if h_nc != nk_ntabi::ob::Handle::NULL {
-                        let _ = crate::svc::zw::ZwClose(h_nc);
+                        let _ = crate::syscall::zw::ZwClose(h_nc);
                     }
                     // `IoCreateFileEx` implicitly applies `IO_NO_PARAMETER_CHECKING`
                     // (matching Windows 10 `fltmgr.sys` calling with `options=0x800`
@@ -1107,9 +1125,9 @@ mod x64 {
                         0x0800, // IO_IGNORE_SHARE_ACCESS_CHECK only
                         core::ptr::null_mut(),
                     );
-                    crate::ke::thread::set_previous_mode(prev2);
+                    crate::kcore::thread::set_previous_mode(prev2);
                     if h_ex != nk_ntabi::ob::Handle::NULL {
-                        let _ = crate::svc::zw::ZwClose(h_ex);
+                        let _ = crate::syscall::zw::ZwClose(h_ex);
                     }
                     (
                         st_sd,
@@ -1160,9 +1178,9 @@ mod x64 {
                 };
                 // SAFETY: `dev` is live; local event/iosb/buffer.
                 let built = unsafe {
-                    crate::ke::wait::init_event_raw(
+                    crate::kcore::wait::init_event_raw(
                         ev_k.as_mut_ptr(),
-                        crate::ke::EventKind::Notification,
+                        crate::kcore::EventKind::Notification,
                         false,
                     );
                     crate::io::build::IoBuildDeviceIoControlRequest(
@@ -1186,7 +1204,7 @@ mod x64 {
                     let ok = !sb.is_null()
                         && core::slice::from_raw_parts(sb, 16).iter().all(|&b| b == 0);
                     if !sb.is_null() {
-                        mm::pool::free(sb).ok();
+                        memory::pool::free(sb).ok();
                     }
                     irp::free(built);
                     ok
@@ -1243,7 +1261,7 @@ mod x64 {
                     }
                 }
                 REPARSE_CLEANUP_OR_CLOSE.store(0, Ordering::Release);
-                let rdrv = mm::pool::alloc_zeroed(size_of::<DRIVER_OBJECT>(), 0x7052_6B4E)
+                let rdrv = memory::pool::alloc_zeroed(size_of::<DRIVER_OBJECT>(), 0x7052_6B4E)
                     .cast::<DRIVER_OBJECT>();
                 if rdrv.is_null() {
                     return Err("no pool for reparse test driver");
@@ -1251,11 +1269,11 @@ mod x64 {
                 // SAFETY: freshly allocated driver object.
                 unsafe {
                     (*rdrv).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-                        crate::ke::seh::DriverFn::some(reparse_dispatch);
+                        crate::kcore::seh::DriverFn::some(reparse_dispatch);
                     (*rdrv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-                        crate::ke::seh::DriverFn::some(reparse_dispatch);
+                        crate::kcore::seh::DriverFn::some(reparse_dispatch);
                     (*rdrv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-                        crate::ke::seh::DriverFn::some(reparse_dispatch);
+                        crate::kcore::seh::DriverFn::some(reparse_dispatch);
                 }
                 let mut rname: Vec<u16> = "\\Device\\NkReparseSrc".encode_utf16().collect();
                 let rus = UNICODE_STRING {
@@ -1270,7 +1288,7 @@ mod x64 {
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { mm::pool::free(rdrv.cast()) }.ok();
+                    unsafe { memory::pool::free(rdrv.cast()) }.ok();
                     return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
                 }
                 // SAFETY: clear initializing flag on freshly created device.
@@ -1292,7 +1310,7 @@ mod x64 {
                 // SAFETY: no handles remain on `rdev`.
                 unsafe { device::IoDeleteDevice(rdev) };
                 // SAFETY: pool block is uniquely owned and no longer referenced.
-                unsafe { mm::pool::free(rdrv.cast()) }.ok();
+                unsafe { memory::pool::free(rdrv.cast()) }.ok();
                 if !reparse_ok {
                     return Err(
                         "STATUS_REPARSE redirection failed or sent cleanup/close to reparsing device",
@@ -1308,7 +1326,7 @@ mod x64 {
                 let st_pseudo_dup = as_user_mode(|| {
                     // SAFETY: valid user out-pointer; testing pseudo-handle `-4` access cap.
                     unsafe {
-                        crate::svc::nt::NtFilterToken(
+                        crate::syscall::nt::NtFilterToken(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                             0,
                             core::ptr::null_mut(),
@@ -1336,7 +1354,7 @@ mod x64 {
                 let timeout_0: i64 = 0;
                 // SAFETY: kernel-mode KTM calls with stack locals.
                 let tm_ok = unsafe {
-                    let s1 = crate::svc::nt::NtCreateTransactionManager(
+                    let s1 = crate::syscall::nt::NtCreateTransactionManager(
                         &raw mut tm_h,
                         0x001F_003F,
                         core::ptr::null(),
@@ -1345,7 +1363,7 @@ mod x64 {
                         0,
                     );
                     let s2 = if s1 == STATUS_SUCCESS {
-                        crate::svc::nt::NtCreateResourceManager(
+                        crate::syscall::nt::NtCreateResourceManager(
                             &raw mut rm_h,
                             0x001F_007F,
                             tm_h,
@@ -1358,7 +1376,7 @@ mod x64 {
                         s1
                     };
                     let s3 = if s2 == STATUS_SUCCESS {
-                        crate::svc::nt::NtCreateTransaction(
+                        crate::syscall::nt::NtCreateTransaction(
                             &raw mut tx_h,
                             0x001F_003F,
                             core::ptr::null(),
@@ -1374,7 +1392,7 @@ mod x64 {
                         s2
                     };
                     let s4 = if s3 == STATUS_SUCCESS {
-                        crate::svc::nt::NtCreateEnlistment(
+                        crate::syscall::nt::NtCreateEnlistment(
                             &raw mut en_h,
                             0x001F_001F,
                             rm_h,
@@ -1389,10 +1407,10 @@ mod x64 {
                     };
                     // Close the sole handle to the active transaction without committing/rolling back.
                     if !tx_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(tx_h);
+                        let _ = crate::syscall::nt::NtClose(tx_h);
                     }
                     let got_rb = if s4 == STATUS_SUCCESS {
-                        let st_n = crate::svc::nt::NtGetNotificationResourceManager(
+                        let st_n = crate::syscall::nt::NtGetNotificationResourceManager(
                             rm_h,
                             notif_buf.as_mut_ptr().cast(),
                             notif_buf.len() as u32,
@@ -1412,13 +1430,13 @@ mod x64 {
                         false
                     };
                     if !en_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(en_h);
+                        let _ = crate::syscall::nt::NtClose(en_h);
                     }
                     if !rm_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(rm_h);
+                        let _ = crate::syscall::nt::NtClose(rm_h);
                     }
                     if !tm_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(tm_h);
+                        let _ = crate::syscall::nt::NtClose(tm_h);
                     }
                     got_rb
                 };
@@ -1433,21 +1451,22 @@ mod x64 {
             {
                 // SAFETY: testing null rejection and non-System process pointer.
                 unsafe {
-                    if crate::ps::process::PsChargeProcessPagedPoolQuota(
+                    if crate::process::process::PsChargeProcessPagedPoolQuota(
                         core::ptr::null_mut(),
                         4096,
                     ) != STATUS_INVALID_PARAMETER
                     {
                         return Err("PsChargeProcessPagedPoolQuota accepted null process");
                     }
-                    let fake_non_sys =
-                        core::ptr::without_provenance_mut::<crate::ps::process::Process>(0x1000);
-                    if crate::ps::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
+                    let fake_non_sys = core::ptr::without_provenance_mut::<
+                        crate::process::process::Process,
+                    >(0x1000);
+                    if crate::process::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
                         != STATUS_SUCCESS
                     {
                         return Err("PsChargeProcessPagedPoolQuota failed for non-System process");
                     }
-                    crate::ps::process::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
+                    crate::process::process::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
                 }
             }
             // (b) `NtSetThreadExecutionState` is per-thread, not process/system global.
@@ -1457,31 +1476,34 @@ mod x64 {
                     let mut p = 0u32;
                     // SAFETY: kernel-mode local pointer.
                     let _ = unsafe {
-                        crate::svc::nt::NtSetThreadExecutionState(0x8000_0001, &raw mut p)
+                        crate::syscall::nt::NtSetThreadExecutionState(0x8000_0001, &raw mut p)
                     };
                     CHILD_PREV.store(p, Ordering::Release);
                 }
                 let mut parent_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st1 = unsafe {
-                    crate::svc::nt::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
+                    crate::syscall::nt::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
                 };
                 CHILD_PREV.store(0, Ordering::Release);
-                let child = crate::ke::thread::create_referenced(
+                let child = crate::kcore::thread::create_referenced(
                     child_exec_state,
                     0,
-                    crate::ke::thread::NORMAL_PRIORITY,
-                    crate::ke::thread::ANYWHERE,
+                    crate::kcore::thread::NORMAL_PRIORITY,
+                    crate::kcore::thread::ANYWHERE,
                 )?;
                 // SAFETY: waiting on live spawned thread object.
                 unsafe {
-                    crate::ke::wait::wait(Some(child.cast()), None);
-                    crate::ob::object::dereference(child.cast());
+                    crate::kcore::wait::wait(Some(child.cast()), None);
+                    crate::object::object::dereference(child.cast());
                 }
                 let mut restored_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st2 = unsafe {
-                    crate::svc::nt::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
+                    crate::syscall::nt::NtSetThreadExecutionState(
+                        parent_prev,
+                        &raw mut restored_prev,
+                    )
                 };
                 if st1 != STATUS_SUCCESS
                     || st2 != STATUS_SUCCESS
@@ -1497,9 +1519,9 @@ mod x64 {
                 let mut vsz = 0usize;
                 // SAFETY: System process is a live `PROCESS_TYPE` object, not a `SECTION_TYPE`.
                 let st_bad_sec = unsafe {
-                    crate::mm::view::MmMapViewOfSection(
-                        crate::ps::process::system().cast(),
-                        crate::ps::process::system().cast(),
+                    crate::memory::view::MmMapViewOfSection(
+                        crate::process::process::system().cast(),
+                        crate::process::process::system().cast(),
                         &raw mut base,
                         0,
                         0,
@@ -1526,7 +1548,7 @@ mod x64 {
             device::IoDeleteDevice(dev);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { mm::pool::free(drv.cast()) }.ok();
+        unsafe { memory::pool::free(drv.cast()) }.ok();
         res?
     }
 
@@ -1534,7 +1556,7 @@ mod x64 {
     pub(super) fn check_section_access_and_sparse() -> Result<(), &'static str> {
         let vol = nkfs::Volume::new()?;
         let res = with_attached_proc(b"h-sec2.exe", |_proc| -> Result<(), &'static str> {
-            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            let user_page = alloc_user_buf(memory::PAGE_SIZE)?;
             let name_w: Vec<u16> = "\\Device\\NkFs".encode_utf16().collect();
             let name_dst = user_page.cast::<u16>();
             // SAFETY: valid user page.
@@ -1564,7 +1586,7 @@ mod x64 {
             let st_open = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtOpenFile(
+                    crate::syscall::nt::NtOpenFile(
                         fh_slot,
                         FILE_READ_DATA | 0x0010_0000,
                         oa_ptr,
@@ -1584,7 +1606,7 @@ mod x64 {
             let st_rw = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtCreateSection(
+                    crate::syscall::nt::NtCreateSection(
                         sh_slot,
                         SECTION_ALL_ACCESS,
                         core::ptr::null(),
@@ -1596,8 +1618,9 @@ mod x64 {
                 }
             });
             if st_rw != STATUS_ACCESS_DENIED {
-                let _ =
-                    as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
+                let _ = as_user_mode(|| {
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh))
+                });
                 return Err("NtCreateSection(PAGE_READWRITE) on read-only file was not denied");
             }
 
@@ -1605,7 +1628,7 @@ mod x64 {
             let st_ro = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtCreateSection(
+                    crate::syscall::nt::NtCreateSection(
                         sh_slot,
                         SECTION_ALL_ACCESS,
                         core::ptr::null(),
@@ -1616,13 +1639,14 @@ mod x64 {
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
+            let _ =
+                as_user_mode(|| crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(fh)));
             if st_ro != STATUS_SUCCESS {
                 return Err("NtCreateSection(PAGE_READONLY) on read-only file failed");
             }
             // SAFETY: reading handle stored above.
             let ro_sec = unsafe { sh_slot.read() };
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(ro_sec));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(ro_sec));
 
             // Finding 7: absurd MaximumSize -> STATUS_SECTION_TOO_BIG (no OOM abort!).
             // SAFETY: valid user slot.
@@ -1630,7 +1654,7 @@ mod x64 {
             let st_big = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtCreateSection(
+                    crate::syscall::nt::NtCreateSection(
                         sh_slot,
                         SECTION_ALL_ACCESS,
                         core::ptr::null(),
@@ -1651,7 +1675,7 @@ mod x64 {
             let st_4g = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtCreateSection(
+                    crate::syscall::nt::NtCreateSection(
                         sh_slot,
                         SECTION_ALL_ACCESS,
                         core::ptr::null(),
@@ -1671,9 +1695,9 @@ mod x64 {
             unsafe { max_sz_ptr.write(8i64 << 30) };
             let st_ext = as_user_mode(|| {
                 // SAFETY: valid user pointers.
-                unsafe { crate::svc::nt::NtExtendSection(sec_4g, max_sz_ptr) }
+                unsafe { crate::syscall::nt::NtExtendSection(sec_4g, max_sz_ptr) }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(sec_4g));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(sec_4g));
             if st_ext != STATUS_SUCCESS {
                 return Err("NtExtendSection to 8 GiB failed");
             }
@@ -1682,7 +1706,7 @@ mod x64 {
             let st_mit = as_user_mode(|| {
                 // SAFETY: testing oversized length rejection.
                 unsafe {
-                    crate::svc::nt::NtQueryInformationProcess(
+                    crate::syscall::nt::NtQueryInformationProcess(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         PROCESS_MITIGATION_POLICY_CLASS,
                         user_page.cast(),
@@ -1698,7 +1722,7 @@ mod x64 {
             }
             Ok(())
         });
-        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        let _ = memory::flush::purge_section(vol.sop(), None, false);
         drop(vol);
         res?
     }
@@ -1706,18 +1730,18 @@ mod x64 {
     /// 4. Finding 8: checked arithmetic across VM/section/process/thread syscalls.
     pub(super) fn check_arithmetic_overflows() -> Result<(), &'static str> {
         with_attached_proc(b"h-ovf.exe", |_proc| -> Result<(), &'static str> {
-            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            let user_page = alloc_user_buf(memory::PAGE_SIZE)?;
             let sh_slot = user_page.cast::<nk_ntabi::ob::Handle>();
             let max_sz_ptr = user_page.wrapping_add(0x10).cast::<i64>();
             let base_ptr = user_page.wrapping_add(0x20).cast::<*mut c_void>();
             let sz_ptr = user_page.wrapping_add(0x30).cast::<usize>();
             let iosb_ptr = user_page.wrapping_add(0x40).cast::<IO_STATUS_BLOCK>();
             // SAFETY: valid user slots.
-            unsafe { max_sz_ptr.write(mm::PAGE_SIZE as i64) };
+            unsafe { max_sz_ptr.write(memory::PAGE_SIZE as i64) };
             let st_sec = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtCreateSection(
+                    crate::syscall::nt::NtCreateSection(
                         sh_slot,
                         SECTION_ALL_ACCESS,
                         core::ptr::null(),
@@ -1743,7 +1767,7 @@ mod x64 {
             let st_map = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtMapViewOfSection(
+                    crate::syscall::nt::NtMapViewOfSection(
                         sh,
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         base_ptr,
@@ -1758,7 +1782,7 @@ mod x64 {
                 }
             });
             if st_map != STATUS_INVALID_VIEW_SIZE {
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(sh));
                 return Err(
                     "NtMapViewOfSection(usize::MAX) did not return STATUS_INVALID_VIEW_SIZE",
                 );
@@ -1773,7 +1797,7 @@ mod x64 {
             let st_map_ok = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtMapViewOfSection(
+                    crate::syscall::nt::NtMapViewOfSection(
                         sh,
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         base_ptr,
@@ -1788,7 +1812,7 @@ mod x64 {
                 }
             });
             if st_map_ok != STATUS_SUCCESS {
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(sh));
                 return Err("NtMapViewOfSection(normal) failed");
             }
             // SAFETY: reading mapped base.
@@ -1800,7 +1824,7 @@ mod x64 {
             let st_flush = as_user_mode(|| {
                 // SAFETY: valid user pointers.
                 unsafe {
-                    crate::svc::nt::NtFlushVirtualMemory(
+                    crate::syscall::nt::NtFlushVirtualMemory(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         base_ptr,
                         sz_ptr,
@@ -1811,13 +1835,13 @@ mod x64 {
             let _ = as_user_mode(|| {
                 // SAFETY: valid mapped user base address.
                 unsafe {
-                    crate::svc::nt::NtUnmapViewOfSection(
+                    crate::syscall::nt::NtUnmapViewOfSection(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         mapped,
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(sh));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(sh));
             if st_flush != STATUS_SUCCESS {
                 return Err("NtFlushVirtualMemory(usize::MAX) failed");
             }
@@ -1826,7 +1850,7 @@ mod x64 {
             let st_qproc = as_user_mode(|| {
                 // SAFETY: testing pointer wraparound probe.
                 unsafe {
-                    crate::svc::nt::NtQueryInformationProcess(
+                    crate::syscall::nt::NtQueryInformationProcess(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         PROCESS_IMAGE_FILE_NAME_CLASS,
                         core::ptr::with_exposed_provenance_mut(usize::MAX - 4),
@@ -1845,7 +1869,7 @@ mod x64 {
             let st_qvm = as_user_mode(|| {
                 // SAFETY: testing pointer wraparound probe.
                 unsafe {
-                    crate::svc::nt::NtQueryVirtualMemory(
+                    crate::syscall::nt::NtQueryVirtualMemory(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         user_page.cast(),
                         MEMORY_MAPPED_FILENAME_INFORMATION_CLASS,
@@ -1864,7 +1888,7 @@ mod x64 {
             let st_ct = as_user_mode(|| {
                 // SAFETY: testing stack reserve overflow handling.
                 unsafe {
-                    crate::svc::nt::NtCreateThreadEx(
+                    crate::syscall::nt::NtCreateThreadEx(
                         th_slot,
                         0x001F_FFFF,
                         core::ptr::null(),
@@ -1980,8 +2004,8 @@ nk_harden_ss:
 nk_harden_ss_end:
     .text
 "#,
-        nr_continue = const svc::nr::NtContinue,
-        nr_term_thread = const svc::nr::NtTerminateThread,
+        nr_continue = const syscall::nr::NtContinue,
+        nr_term_thread = const syscall::nr::NtTerminateThread,
     );
 
     unsafe extern "C" {
@@ -2011,8 +2035,8 @@ nk_harden_ss_end:
         // SAFETY: `start..end` is a valid `.rdata` stub; `code_pa` is owned by caller.
         unsafe {
             let len = end.offset_from(start) as usize;
-            let dst = mm::phys_to_virt(code_pa);
-            core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+            let dst = memory::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
         }
         fn enter(_: usize) {
@@ -2036,8 +2060,8 @@ nk_harden_ss_end:
             .map_err(|_| "failed to create trap test process")?;
         let proc = proc_ref.as_ptr();
         let space = proc_ref.space().ok_or("no AddressSpace")?;
-        let code_frame = mm::OwnedFrame::alloc().ok_or("OOM code_pa")?;
-        let data_frame = mm::OwnedFrame::alloc().ok_or("OOM data_pa")?;
+        let code_frame = memory::OwnedFrame::alloc().ok_or("OOM code_pa")?;
+        let data_frame = memory::OwnedFrame::alloc().ok_or("OOM data_pa")?;
         let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
         // SAFETY: `code_pa` and `data_pa` are freshly allocated, page-aligned
         // frames owned by `code_frame`/`data_frame` and unmapped before drop.
@@ -2061,8 +2085,8 @@ nk_harden_ss_end:
             for (bad_rip, bad_rsp) in bad_cases {
                 // SAFETY: `data_pa` is exclusively ours between runs.
                 unsafe {
-                    let base = mm::phys_to_virt(data_pa);
-                    core::ptr::write_bytes(base, 0, mm::PAGE_SIZE);
+                    let base = memory::phys_to_virt(data_pa);
+                    core::ptr::write_bytes(base, 0, memory::PAGE_SIZE);
                     let mut ctx = core::mem::zeroed::<CONTEXT>();
                     ctx.ContextFlags = CONTEXT_CONTROL;
                     ctx.Rip = bad_rip;
@@ -2077,7 +2101,7 @@ nk_harden_ss_end:
                     &raw const nk_harden_ntcontinue_end,
                 )?;
                 // SAFETY: thread exited; read NTSTATUS written at DATA_VA + 0.
-                let st = unsafe { mm::phys_to_virt(data_pa).cast::<NTSTATUS>().read() };
+                let st = unsafe { memory::phys_to_virt(data_pa).cast::<NTSTATUS>().read() };
                 if st != STATUS_ACCESS_VIOLATION {
                     return Err(
                         "Ring 3 NtContinue with invalid Rip/Rsp did not return STATUS_ACCESS_VIOLATION",
@@ -2130,7 +2154,7 @@ nk_harden_ss_end:
             // verify the exact fallthrough address + `MXCSR` and `simd_exception_code`.
             // SAFETY: `data_pa` is exclusively ours between runs.
             unsafe {
-                mm::phys_to_virt(data_pa).add(4).cast::<u32>().write(0);
+                memory::phys_to_virt(data_pa).add(4).cast::<u32>().write(0);
             }
             arch::user::set_exception_observer(true);
             run_snippet(
@@ -2147,7 +2171,7 @@ nk_harden_ss_end:
             };
             let after_va = CODE_VA + after_off;
             // SAFETY: thread exited; read saved MXCSR at DATA_VA + 4.
-            let post_mxcsr = unsafe { mm::phys_to_virt(data_pa).add(4).cast::<u32>().read() };
+            let post_mxcsr = unsafe { memory::phys_to_virt(data_pa).add(4).cast::<u32>().read() };
             let xm_ok = xm_obs.0 == 0xC000_008E
                 || (xm_obs.0 == 0xC000_001D
                     && xm_obs.1 == after_va
@@ -2208,21 +2232,31 @@ nk_harden_ss_end:
     ///    until `MmUnlockPages`, with zero frame leaks.
     pub(super) fn check_pfn_pinning_mdl() -> Result<(), &'static str> {
         with_attached_proc(b"h-pin.exe", |_proc| -> Result<(), &'static str> {
-            let va = alloc_user_buf(mm::PAGE_SIZE)?;
+            let va = alloc_user_buf(memory::PAGE_SIZE)?;
             let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
             // SAFETY: `va` is a committed RW user page.
             unsafe { va.cast::<u64>().write(sentinel) };
 
             // SAFETY: valid user VA and length.
             let m = unsafe {
-                mdl::IoAllocateMdl(va.cast(), mm::PAGE_SIZE as u32, 0, 0, core::ptr::null_mut())
+                mdl::IoAllocateMdl(
+                    va.cast(),
+                    memory::PAGE_SIZE as u32,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                )
             };
             if m.is_null() {
                 return Err("IoAllocateMdl failed");
             }
             // SAFETY: `m` is a newly allocated unlocked MDL.
             if unsafe {
-                mdl::probe_and_lock(m, crate::svc::capture::PreviousMode::User, IO_READ_ACCESS)
+                mdl::probe_and_lock(
+                    m,
+                    crate::syscall::capture::PreviousMode::User,
+                    IO_READ_ACCESS,
+                )
             }
             .is_err()
             {
@@ -2232,7 +2266,7 @@ nk_harden_ss_end:
             }
             // SAFETY: `m` is locked; first PFN follows the MDL header.
             let pfn = unsafe { m.add(1).cast::<u64>().read() };
-            let pa = pfn * mm::PAGE_SIZE as u64;
+            let pa = pfn * memory::PAGE_SIZE as u64;
 
             // Release the user VA while the MDL is STILL locked!
             let mut free_base: *mut c_void = va.cast();
@@ -2256,17 +2290,17 @@ nk_harden_ss_end:
             }
 
             // Frame MUST still be pinned in Transition (NOT Free) and retain sentinel!
-            let (loc_while_locked, refs_while_locked, _) = mm::pfn::state(pa);
+            let (loc_while_locked, refs_while_locked, _) = memory::pfn::state(pa);
             // SAFETY: frame is pinned until `MmUnlockPages`.
-            let read_while_locked = unsafe { mm::phys_to_virt(pa).cast::<u64>().read() };
-            let pfn_ok_locked = mm::pfn::check().is_ok();
+            let read_while_locked = unsafe { memory::phys_to_virt(pa).cast::<u64>().read() };
+            let pfn_ok_locked = memory::pfn::check().is_ok();
 
             // SAFETY: unlocking & freeing MDL drops final ref and frees frame.
             unsafe {
                 mdl::MmUnlockPages(m);
                 mdl::IoFreeMdl(m);
             }
-            let (loc_after_unlock, _, _) = mm::pfn::state(pa);
+            let (loc_after_unlock, _, _) = memory::pfn::state(pa);
 
             if loc_while_locked != Location::Transition
                 || refs_while_locked != 1
@@ -2339,7 +2373,7 @@ nk_harden_ss_end:
             }
             let cur = (-1isize) as *mut c_void;
             let mut base: *mut c_void = core::ptr::null_mut();
-            let mut vsz: usize = 2 * mm::PAGE_SIZE;
+            let mut vsz: usize = 2 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode `ZwMapViewOfSection`.
             let st_map = unsafe {
                 zw::ZwMapViewOfSection(
@@ -2364,11 +2398,11 @@ nk_harden_ss_end:
             // Write distinct sentinels to page 0 and page 1 through the user PTEs.
             let s0: u64 = 0x1122_3344_5566_7788;
             let s1: u64 = 0x8877_6655_4433_2211;
-            let write_ok = mm::user::UserPtr::<u64>::new(base.addr())
-                .and_then(|p| mm::user::write_pod_user(p, &s0).ok())
+            let write_ok = memory::user::UserPtr::<u64>::new(base.addr())
+                .and_then(|p| memory::user::write_pod_user(p, &s0).ok())
                 .is_some()
-                && mm::user::UserPtr::<u64>::new(base.addr() + mm::PAGE_SIZE)
-                    .and_then(|p| mm::user::write_pod_user(p, &s1).ok())
+                && memory::user::UserPtr::<u64>::new(base.addr() + memory::PAGE_SIZE)
+                    .and_then(|p| memory::user::write_pod_user(p, &s1).ok())
                     .is_some();
             if !write_ok {
                 // SAFETY: valid mapped view VA in current process.
@@ -2381,13 +2415,13 @@ nk_harden_ss_end:
 
             // Immediately downgrade page 0 -> PAGE_READONLY and page 1 -> PAGE_NOACCESS!
             let mut p0 = base;
-            let mut len0 = mm::PAGE_SIZE;
+            let mut len0 = memory::PAGE_SIZE;
             let mut old0 = 0u32;
             let mut p1 = base
                 .cast::<u8>()
-                .wrapping_add(mm::PAGE_SIZE)
+                .wrapping_add(memory::PAGE_SIZE)
                 .cast::<c_void>();
-            let mut len1 = mm::PAGE_SIZE;
+            let mut len1 = memory::PAGE_SIZE;
             let mut old1 = 0u32;
             // SAFETY: kernel-mode `ZwProtectVirtualMemory`.
             let st_p0 = unsafe {
@@ -2420,16 +2454,16 @@ nk_harden_ss_end:
         });
 
         // Flush modified pages back to nkfs and verify BOTH sentinels persisted!
-        mm::writer::flush_all();
-        let _ = mm::flush::flush_section(vol.sop(), None, None);
+        memory::writer::flush_all();
+        let _ = memory::flush::flush_section(vol.sop(), None, None);
         let data = nkfs::data();
         let got0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
         let got1 = u64::from_le_bytes(
-            data[mm::PAGE_SIZE..mm::PAGE_SIZE + 8]
+            data[memory::PAGE_SIZE..memory::PAGE_SIZE + 8]
                 .try_into()
                 .unwrap_or([0; 8]),
         );
-        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        let _ = memory::flush::purge_section(vol.sop(), None, false);
         drop(vol);
         res??;
         if got0 != 0x1122_3344_5566_7788 || got1 != 0x8877_6655_4433_2211 {
@@ -2462,9 +2496,9 @@ nk_harden_ss_end:
                 let b = RACE_BASE.load(Ordering::Acquire);
                 if b != 0 {
                     for pg in 0..8usize {
-                        let va = b + pg * mm::PAGE_SIZE;
-                        if let Some(r) = mm::user::UserRange::new(va, 1) {
-                            mm::user::copy_from_user(&mut byte, r).ok();
+                        let va = b + pg * memory::PAGE_SIZE;
+                        if let Some(r) = memory::user::UserRange::new(va, 1) {
+                            memory::user::copy_from_user(&mut byte, r).ok();
                         }
                     }
                 }
@@ -2534,7 +2568,7 @@ nk_harden_ss_end:
                     return Err("ZwCreateSection in race loop failed");
                 }
                 let mut base: *mut c_void = core::ptr::null_mut();
-                let mut vsz: usize = 8 * mm::PAGE_SIZE;
+                let mut vsz: usize = 8 * memory::PAGE_SIZE;
                 // SAFETY: kernel-mode `ZwMapViewOfSection`.
                 let st = unsafe {
                     zw::ZwMapViewOfSection(
@@ -2575,7 +2609,7 @@ nk_harden_ss_end:
             object::dereference(worker.cast());
         }
         drop(proc_ref);
-        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        let _ = memory::flush::purge_section(vol.sop(), None, false);
         drop(vol);
         race_res
     }
@@ -2587,7 +2621,7 @@ nk_harden_ss_end:
             let cur = (-1isize) as *mut c_void;
             // Reserve 8 pages for a fake user stack (pages 0..8).
             let mut stack_base: *mut c_void = core::ptr::null_mut();
-            let mut stack_sz = 8 * mm::PAGE_SIZE;
+            let mut stack_sz = 8 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode `ZwAllocateVirtualMemory`.
             let st_res = unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -2603,13 +2637,13 @@ nk_harden_ss_end:
                 return Err("reserve fake stack failed");
             }
             let lo = stack_base.addr() as u64;
-            let hi = lo + 8 * mm::PAGE_SIZE as u64;
-            let guard_va = lo + 5 * mm::PAGE_SIZE as u64;
-            let limit_va = lo + 6 * mm::PAGE_SIZE as u64;
+            let hi = lo + 8 * memory::PAGE_SIZE as u64;
+            let guard_va = lo + 5 * memory::PAGE_SIZE as u64;
+            let limit_va = lo + 6 * memory::PAGE_SIZE as u64;
 
             // Commit top 2 pages RW and page 5 as RW | PAGE_GUARD.
             let mut c_base = core::ptr::with_exposed_provenance_mut::<c_void>(limit_va as usize);
-            let mut c_sz = 2 * mm::PAGE_SIZE;
+            let mut c_sz = 2 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode commit.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -2625,7 +2659,7 @@ nk_harden_ss_end:
                 return Err("commit stack top failed");
             }
             let mut g_base = core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
-            let mut g_sz = mm::PAGE_SIZE;
+            let mut g_sz = memory::PAGE_SIZE;
             // SAFETY: kernel-mode guard commit.
             if unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -2642,7 +2676,7 @@ nk_harden_ss_end:
             }
 
             // Allocate a user TEB page and populate StackBase, StackLimit, DeallocationStack.
-            let teb_ptr = alloc_user_buf(mm::PAGE_SIZE)?;
+            let teb_ptr = alloc_user_buf(memory::PAGE_SIZE)?;
             let teb_va = teb_ptr.addr() as u64;
             // SAFETY: `teb_ptr` is a committed RW page.
             unsafe {
@@ -2651,7 +2685,7 @@ nk_harden_ss_end:
                 teb_ptr.add(0x1478 / 2).cast::<u8>().write(0); // ensure page is resident
             }
             // Wait: TEB.DeallocationStack is at offset 0x1478 (> 4096 bytes), so allocate 2 pages for TEB!
-            let teb2 = alloc_user_buf(2 * mm::PAGE_SIZE)?;
+            let teb2 = alloc_user_buf(2 * memory::PAGE_SIZE)?;
             let teb2_va = teb2.addr() as u64;
             // SAFETY: `teb2` is 2 committed RW pages; touch both pages so they are resident.
             unsafe {
@@ -2669,9 +2703,9 @@ nk_harden_ss_end:
             unsafe { thread::set_teb(&me, teb2_va) };
             let payload: u64 = 0x55AA_1234_5678_9ABC;
             // Touch the guard page from KERNEL mode via `mm::user::write_pod_user`!
-            let copy_ok = mm::user::UserPtr::<u64>::from_u64(guard_va)
+            let copy_ok = memory::user::UserPtr::<u64>::from_u64(guard_va)
                 .ok_or(())
-                .and_then(|p| mm::user::write_pod_user(p, &payload).map_err(|_| ()));
+                .and_then(|p| memory::user::write_pod_user(p, &payload).map_err(|_| ()));
             // SAFETY: restoring previous TEB.
             unsafe { thread::set_teb(&me, old_teb) };
 
@@ -2689,7 +2723,7 @@ nk_harden_ss_end:
             }
             // Verify a new PAGE_GUARD was placed one page below `guard_va`.
             let mut mbi = MaybeUninit::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>::zeroed();
-            let next_guard = guard_va - mm::PAGE_SIZE as u64;
+            let next_guard = guard_va - memory::PAGE_SIZE as u64;
             // SAFETY: kernel-mode `ZwQueryVirtualMemory`.
             let st_q = unsafe {
                 zw::ZwQueryVirtualMemory(
@@ -2730,7 +2764,7 @@ nk_harden_ss_end:
                 .ok_or("OOM event")?;
             // SAFETY: freshly created event object.
             unsafe {
-                wait::init_event_raw(body.cast(), crate::ke::EventKind::Notification, false);
+                wait::init_event_raw(body.cast(), crate::kcore::EventKind::Notification, false);
                 let h = handle::open_in_reason(
                     parent,
                     body,
@@ -2791,7 +2825,10 @@ nk_harden_ss_end:
             // Non-alertable infinite wait via `NtWaitForAlertByThreadId`.
             // SAFETY: null timeout = infinite wait.
             let _ = unsafe {
-                crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null_mut(), core::ptr::null())
+                crate::syscall::nt::NtWaitForAlertByThreadId(
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                )
             };
             // If woken for termination, record exit and exit cleanly.
             let st = thread::CurrentThread::current().exit_status();
@@ -2819,7 +2856,7 @@ nk_harden_ss_end:
         // Call `NtTerminateProcess(NULL, 0x1234)` while attached to `child`.
         // SAFETY: attaching to `child`.
         unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
-        let st_null = crate::svc::nt::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
+        let st_null = crate::syscall::nt::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
         // SAFETY: detaching from `child`.
         unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
@@ -2861,7 +2898,7 @@ nk_harden_ss_end:
                 let _ = wait::wait_as(
                     None,
                     Some(-50_000_000),
-                    crate::svc::capture::PreviousMode::User,
+                    crate::syscall::capture::PreviousMode::User,
                     true,
                 );
                 let st = thread::CurrentThread::current().exit_status();
@@ -2897,7 +2934,7 @@ nk_harden_ss_end:
             EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
             EXIT_CALLER_PROC.store(0, Ordering::Release);
             EXIT_THREAD_READY.store(false, Ordering::Release);
-            let reg_st = crate::ps::notify::PsSetCreateProcessNotifyRoutine(
+            let reg_st = crate::process::notify::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 0,
             );
@@ -2907,7 +2944,7 @@ nk_harden_ss_end:
             }
             let _ = wait::wait(None, Some(-100_000));
             ps_user::mark_process_terminated(&child2_ref, 0x9999);
-            let _ = crate::ps::notify::PsSetCreateProcessNotifyRoutine(
+            let _ = crate::process::notify::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 1,
             );
@@ -2938,7 +2975,7 @@ nk_harden_ss_end:
         let cur_th = (-2isize) as *mut c_void;
         // SAFETY: testing mismatched length rejection on kernel-mode call.
         let bad_len = unsafe {
-            crate::svc::nt::NtSetInformationThread(
+            crate::syscall::nt::NtSetInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_HIDE_FROM_DEBUGGER_CLASS,
                 (&raw const before_term_handles).cast(),
@@ -2950,7 +2987,7 @@ nk_harden_ss_end:
         }
         // SAFETY: length 0.
         let st_hide = unsafe {
-            crate::svc::nt::NtSetInformationThread(
+            crate::syscall::nt::NtSetInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_HIDE_FROM_DEBUGGER_CLASS,
                 core::ptr::null(),
@@ -2960,7 +2997,7 @@ nk_harden_ss_end:
         let mut hide_out = 0u8;
         // SAFETY: valid kernel buffer.
         let st_qhide = unsafe {
-            crate::svc::nt::NtQueryInformationThread(
+            crate::syscall::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_HIDE_FROM_DEBUGGER_CLASS,
                 (&raw mut hide_out).cast(),
@@ -2975,7 +3012,7 @@ nk_harden_ss_end:
         let ideal: u32 = 0;
         // SAFETY: valid kernel u32.
         let st_ideal = unsafe {
-            crate::svc::nt::NtSetInformationThread(
+            crate::syscall::nt::NtSetInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_IDEAL_PROCESSOR_CLASS,
                 (&raw const ideal).cast(),
@@ -2985,7 +3022,7 @@ nk_harden_ss_end:
         let mut ideal_out = 99u32;
         // SAFETY: valid kernel buffer.
         let st_qideal = unsafe {
-            crate::svc::nt::NtQueryInformationThread(
+            crate::syscall::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_IDEAL_PROCESSOR_CLASS,
                 (&raw mut ideal_out).cast(),
@@ -3005,7 +3042,7 @@ nk_harden_ss_end:
         };
         // SAFETY: valid kernel `UNICODE_STRING`.
         let st_tname = unsafe {
-            crate::svc::nt::NtSetInformationThread(
+            crate::syscall::nt::NtSetInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_NAME_INFORMATION_CLASS,
                 (&raw const tname_us).cast(),
@@ -3016,7 +3053,7 @@ nk_harden_ss_end:
         let mut ret_len = 0u32;
         // SAFETY: valid kernel output buffer.
         let st_qtname = unsafe {
-            crate::svc::nt::NtQueryInformationThread(
+            crate::syscall::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_NAME_INFORMATION_CLASS,
                 name_buf.as_mut_ptr().cast(),
@@ -3032,7 +3069,7 @@ nk_harden_ss_end:
         };
         // SAFETY: clearing thread name back to empty Vec (0 heap bytes).
         let _ = unsafe {
-            crate::svc::nt::NtSetInformationThread(
+            crate::syscall::nt::NtSetInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_NAME_INFORMATION_CLASS,
                 (&raw const empty_us).cast(),
@@ -3061,11 +3098,19 @@ nk_harden_ss_end:
         let mut port_b = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_a = unsafe {
-            crate::svc::nt::NtAlpcCreatePort(&raw mut port_a, core::ptr::null(), core::ptr::null())
+            crate::syscall::nt::NtAlpcCreatePort(
+                &raw mut port_a,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
         };
         // SAFETY: valid kernel pointers.
         let st_b = unsafe {
-            crate::svc::nt::NtAlpcCreatePort(&raw mut port_b, core::ptr::null(), core::ptr::null())
+            crate::syscall::nt::NtAlpcCreatePort(
+                &raw mut port_b,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
         };
         if st_a != STATUS_SUCCESS || st_b != STATUS_SUCCESS {
             if !port_a.is_null() {
@@ -3083,7 +3128,7 @@ nk_harden_ss_end:
             let mut actual: usize = 0;
             // SAFETY: valid kernel pointers.
             let st_max = unsafe {
-                crate::svc::nt::NtAlpcCreatePortSection(
+                crate::syscall::nt::NtAlpcCreatePortSection(
                     port_a,
                     0,
                     nk_ntabi::ob::Handle::NULL,
@@ -3097,7 +3142,7 @@ nk_harden_ss_end:
             }
             // SAFETY: valid kernel pointers.
             let st_zero = unsafe {
-                crate::svc::nt::NtAlpcCreatePortSection(
+                crate::syscall::nt::NtAlpcCreatePortSection(
                     port_a,
                     0,
                     nk_ntabi::ob::Handle::NULL,
@@ -3113,7 +3158,7 @@ nk_harden_ss_end:
             // 3. Cross-port section view must be rejected (`port_b` cannot map `port_a`'s section).
             // SAFETY: valid kernel pointers.
             let st_sec = unsafe {
-                crate::svc::nt::NtAlpcCreatePortSection(
+                crate::syscall::nt::NtAlpcCreatePortSection(
                     port_a,
                     0,
                     nk_ntabi::ob::Handle::NULL,
@@ -3134,24 +3179,25 @@ nk_harden_ss_end:
             };
             // SAFETY: valid kernel pointer.
             let st_cross =
-                unsafe { crate::svc::nt::NtAlpcCreateSectionView(port_b, 0, &raw mut dv) };
+                unsafe { crate::syscall::nt::NtAlpcCreateSectionView(port_b, 0, &raw mut dv) };
             // SAFETY: valid ALPC port section handle.
-            let _ = unsafe { crate::svc::nt::NtAlpcDeletePortSection(port_a, 0, sec_h) };
+            let _ = unsafe { crate::syscall::nt::NtAlpcDeletePortSection(port_a, 0, sec_h) };
             if st_cross != STATUS_INVALID_HANDLE {
                 return Err("NtAlpcCreateSectionView allowed cross-port section");
             }
 
             // 4. Forged `MessageId` / `ClientId` must be rejected by all sender queries.
-            let mut forged: PORT_MESSAGE = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
-                &[0u8; size_of::<PORT_MESSAGE>()],
-            )
-            .ok_or("zero PORT_MESSAGE")?;
+            let mut forged: PORT_MESSAGE =
+                <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                    &[0u8; size_of::<PORT_MESSAGE>()],
+                )
+                .ok_or("zero PORT_MESSAGE")?;
             forged.MessageId = 0xDEAD_BEEF;
             forged.ClientId.UniqueProcess = nk_ntabi::ob::Handle::from_usize(4);
             forged.ClientId.UniqueThread = nk_ntabi::ob::Handle::from_usize(8);
             // SAFETY: valid kernel pointer.
             if unsafe {
-                crate::svc::nt::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0)
+                crate::syscall::nt::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0)
             } != STATUS_INVALID_PARAMETER
             {
                 return Err("NtAlpcImpersonateClientOfPort accepted forged MessageId");
@@ -3159,7 +3205,7 @@ nk_harden_ss_end:
             let mut out_proc = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             if unsafe {
-                crate::svc::nt::NtAlpcOpenSenderProcess(
+                crate::syscall::nt::NtAlpcOpenSenderProcess(
                     &raw mut out_proc,
                     port_a,
                     &raw const forged,
@@ -3177,7 +3223,7 @@ nk_harden_ss_end:
             let mut out_thr = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             if unsafe {
-                crate::svc::nt::NtAlpcOpenSenderThread(
+                crate::syscall::nt::NtAlpcOpenSenderThread(
                     &raw mut out_thr,
                     port_a,
                     &raw const forged,
@@ -3195,7 +3241,7 @@ nk_harden_ss_end:
             let mut sid_buf = [0u8; 16];
             // SAFETY: valid kernel pointers.
             if unsafe {
-                crate::svc::nt::NtAlpcQueryInformationMessage(
+                crate::syscall::nt::NtAlpcQueryInformationMessage(
                     port_a,
                     &raw const forged,
                     ALPC_MESSAGE_SID_INFORMATION,
@@ -3210,17 +3256,18 @@ nk_harden_ss_end:
 
             // 5. Disconnect on a port makes a receive-only call return
             //    `STATUS_PORT_DISCONNECTED` immediately instead of hanging.
-            if crate::svc::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
+            if crate::syscall::nt::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
                 return Err("NtAlpcDisconnectPort failed");
             }
-            let mut rmsg: PORT_MESSAGE = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
-                &[0u8; size_of::<PORT_MESSAGE>()],
-            )
-            .ok_or("zero PORT_MESSAGE")?;
+            let mut rmsg: PORT_MESSAGE =
+                <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
+                    &[0u8; size_of::<PORT_MESSAGE>()],
+                )
+                .ok_or("zero PORT_MESSAGE")?;
             let mut rlen = size_of::<PORT_MESSAGE>();
             // SAFETY: valid kernel pointers.
             let st_disc = unsafe {
-                crate::svc::nt::NtAlpcSendWaitReceivePort(
+                crate::syscall::nt::NtAlpcSendWaitReceivePort(
                     port_b,
                     0,
                     core::ptr::null_mut(),
@@ -3245,7 +3292,7 @@ nk_harden_ss_end:
                 let st_up = as_user_mode(|| {
                     // SAFETY: `uport_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtAlpcCreatePort(
+                        crate::syscall::nt::NtAlpcCreatePort(
                             uport_ptr,
                             core::ptr::null(),
                             core::ptr::null(),
@@ -3258,15 +3305,16 @@ nk_harden_ss_end:
                 // SAFETY: `uport_ptr` was written by `NtAlpcCreatePort`.
                 let uport = unsafe { *uport_ptr };
 
-                let sec_obj = crate::mm::view::create_pagefile_section(4096, PAGE_READWRITE, true)
-                    .map_err(|_| "create_pagefile_section failed")?;
+                let sec_obj =
+                    crate::memory::view::create_pagefile_section(4096, PAGE_READWRITE, true)
+                        .map_err(|_| "create_pagefile_section failed")?;
                 // Open user handle with only `SECTION_QUERY` (0x0001), no `SECTION_MAP_READ`.
                 // SAFETY: `sec_obj` is live.
                 let ro_h = unsafe {
                     handle::open_with(
                         sec_obj.as_ptr().cast(),
                         0x0001,
-                        nk_ob::handles::Attributes {
+                        nk_object::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
@@ -3280,7 +3328,7 @@ nk_harden_ss_end:
                 let st_deny = as_user_mode(|| {
                     // SAFETY: `sec_out` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtAlpcCreatePortSection(
+                        crate::syscall::nt::NtAlpcCreatePortSection(
                             uport,
                             0,
                             nk_ntabi::ob::Handle::from_u64(ro_h),
@@ -3290,10 +3338,12 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = handle::close_for(ro_h, &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(ro_h, &crate::syscall::capture::Requestor::user());
                 if st_deny != STATUS_ACCESS_DENIED {
-                    let _ =
-                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
+                    let _ = handle::close_for(
+                        uport.as_u64(),
+                        &crate::syscall::capture::Requestor::user(),
+                    );
                     return Err(
                         "NtAlpcCreatePortSection accepted section without SECTION_MAP_READ",
                     );
@@ -3305,13 +3355,13 @@ nk_harden_ss_end:
                     uport.as_u64(),
                     Some(&object::ALPC_PORT_TYPE),
                     0,
-                    &crate::svc::capture::Requestor::user(),
+                    &crate::syscall::capture::Requestor::user(),
                 )
                 .map_err(|_| "ref uport failed")?;
                 let no_access_port = uport_ob
                     .open_handle_with_reason(
                         0,
-                        nk_ob::handles::Attributes {
+                        nk_object::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
@@ -3320,15 +3370,18 @@ nk_harden_ss_end:
                     )
                     .map_err(|_| "open zero-access port handle failed")?;
                 let st_no_port = as_user_mode(|| {
-                    crate::svc::nt::NtAlpcDisconnectPort(
+                    crate::syscall::nt::NtAlpcDisconnectPort(
                         nk_ntabi::ob::Handle::from_u64(no_access_port),
                         0,
                     )
                 });
-                let _ = handle::close_for(no_access_port, &crate::svc::capture::Requestor::user());
+                let _ =
+                    handle::close_for(no_access_port, &crate::syscall::capture::Requestor::user());
                 if st_no_port != STATUS_ACCESS_DENIED {
-                    let _ =
-                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
+                    let _ = handle::close_for(
+                        uport.as_u64(),
+                        &crate::syscall::capture::Requestor::user(),
+                    );
                     return Err("NtAlpcDisconnectPort accepted port handle without PORT_CONNECT");
                 }
 
@@ -3337,7 +3390,7 @@ nk_harden_ss_end:
                 let mut iocp_k = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode IOCP creation.
                 let st_iocp = unsafe {
-                    crate::svc::nt::NtCreateIoCompletion(
+                    crate::syscall::nt::NtCreateIoCompletion(
                         &raw mut iocp_k,
                         0x001F_0003,
                         core::ptr::null(),
@@ -3345,8 +3398,10 @@ nk_harden_ss_end:
                     )
                 };
                 if st_iocp != STATUS_SUCCESS {
-                    let _ =
-                        handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
+                    let _ = handle::close_for(
+                        uport.as_u64(),
+                        &crate::syscall::capture::Requestor::user(),
+                    );
                     return Err("NtCreateIoCompletion failed in ALPC hardening test");
                 }
                 let iocp_ob = handle::reference(iocp_k.as_u64(), Some(&object::IO_COMPLETION_TYPE));
@@ -3356,7 +3411,7 @@ nk_harden_ss_end:
                 let ro_iocp = iocp_ob
                     .open_handle_with_reason(
                         crate::io::completion::IO_COMPLETION_QUERY_STATE,
-                        nk_ob::handles::Attributes {
+                        nk_object::handles::Attributes {
                             inherit: false,
                             protect_from_close: false,
                         },
@@ -3377,7 +3432,7 @@ nk_harden_ss_end:
                 let st_iocp_deny = as_user_mode(|| {
                     // SAFETY: `assoc_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtAlpcSetInformation(
+                        crate::syscall::nt::NtAlpcSetInformation(
                             uport,
                             ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
                             assoc_ptr.cast(),
@@ -3385,8 +3440,9 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = handle::close_for(ro_iocp, &crate::svc::capture::Requestor::user());
-                let _ = handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(ro_iocp, &crate::syscall::capture::Requestor::user());
+                let _ =
+                    handle::close_for(uport.as_u64(), &crate::syscall::capture::Requestor::user());
                 if st_iocp_deny != STATUS_ACCESS_DENIED {
                     return Err(
                         "NtAlpcSetInformation accepted IOCP without IO_COMPLETION_MODIFY_STATE",
@@ -3417,7 +3473,7 @@ nk_harden_ss_end:
                 let mut srv_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode pointers.
                 let st_sp = unsafe {
-                    crate::svc::nt::NtAlpcCreatePort(
+                    crate::syscall::nt::NtAlpcCreatePort(
                         &raw mut srv_port,
                         &raw const poa,
                         core::ptr::null(),
@@ -3427,13 +3483,13 @@ nk_harden_ss_end:
                     return Err("NtAlpcCreatePort(\\NkAlpcImpCapTest) failed");
                 }
                 // Impersonate at `SecurityIdentification` (1) before async connect.
-                let cur_thr = crate::ke::thread::current();
+                let cur_thr = crate::kcore::thread::current();
                 // SAFETY: `cur_thr` and System primary token are live.
                 let st_imp_set = unsafe {
-                    let sys_tok = crate::ps::process::PsReferencePrimaryToken(
-                        crate::ps::process::system().cast(),
+                    let sys_tok = crate::process::process::PsReferencePrimaryToken(
+                        crate::process::process::system().cast(),
                     );
-                    let st = crate::se::impersonate::PsImpersonateClient(
+                    let st = crate::security::impersonate::PsImpersonateClient(
                         cur_thr, sys_tok, 0, 0, 1, // SecurityIdentification
                     );
                     object::dereference(sys_tok.cast());
@@ -3445,7 +3501,7 @@ nk_harden_ss_end:
                 }
                 // Request `SecurityImpersonation` (2) in `ALPC_PORT_ATTRIBUTES.SecurityQos`.
                 let mut pa: ALPC_PORT_ATTRIBUTES =
-                    <ALPC_PORT_ATTRIBUTES as crate::svc::pod::FromBytes>::read_from(
+                    <ALPC_PORT_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
                     )
                     .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
@@ -3455,7 +3511,7 @@ nk_harden_ss_end:
                 let mut cli_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel-mode async connect (flags = 0 -> no SYNC_REQUEST).
                 let st_conn = unsafe {
-                    crate::svc::nt::NtAlpcConnectPort(
+                    crate::syscall::nt::NtAlpcConnectPort(
                         &raw mut cli_port,
                         &raw const pus,
                         core::ptr::null(),
@@ -3469,11 +3525,11 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                crate::se::impersonate::PsRevertToSelf();
+                crate::security::impersonate::PsRevertToSelf();
                 let mut imp_ok = false;
                 if st_conn == STATUS_SUCCESS {
                     let mut req_msg: PORT_MESSAGE =
-                        <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                             &[0u8; size_of::<PORT_MESSAGE>()],
                         )
                         .ok_or("zero PORT_MESSAGE")?;
@@ -3481,7 +3537,7 @@ nk_harden_ss_end:
                     let zero_to = 0i64;
                     // SAFETY: kernel-mode receive + impersonate.
                     let st_rcv = unsafe {
-                        crate::svc::nt::NtAlpcSendWaitReceivePort(
+                        crate::syscall::nt::NtAlpcSendWaitReceivePort(
                             srv_port,
                             0,
                             core::ptr::null_mut(),
@@ -3495,7 +3551,7 @@ nk_harden_ss_end:
                     if st_rcv == STATUS_SUCCESS {
                         // SAFETY: kernel-mode impersonate.
                         let st_imp = unsafe {
-                            crate::svc::nt::NtAlpcImpersonateClientOfPort(
+                            crate::syscall::nt::NtAlpcImpersonateClientOfPort(
                                 srv_port,
                                 &raw const req_msg,
                                 0,
@@ -3504,11 +3560,13 @@ nk_harden_ss_end:
                         if st_imp == STATUS_SUCCESS {
                             // SAFETY: current thread is live.
                             if let Some(worn) = unsafe {
-                                crate::se::impersonate::reference(crate::ke::thread::current())
+                                crate::security::impersonate::reference(
+                                    crate::kcore::thread::current(),
+                                )
                             } {
                                 imp_ok = worn.level <= 1;
                             }
-                            crate::se::impersonate::PsRevertToSelf();
+                            crate::security::impersonate::PsRevertToSelf();
                         }
                     }
                     let _ = zw::ZwClose(cli_port);
@@ -3533,7 +3591,7 @@ nk_harden_ss_end:
     ///     check on `NtUnloadKey2`, and live `NtAdjustPrivilegesToken` toggling.
     pub(super) fn check_registry_hardening() -> Result<(), &'static str> {
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES};
-        use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
+        use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
 
         with_attached_proc(b"reg-hard", |_proc| {
             let ubuf = alloc_user_buf(4096)?;
@@ -3589,14 +3647,14 @@ nk_harden_ss_end:
             //    `NtUnloadKey2` must return `STATUS_PRIVILEGE_NOT_HELD`.
             let st_load = as_user_mode(|| {
                 // SAFETY: `oa_reg` and `oa_file` are mapped user memory.
-                unsafe { crate::svc::nt::NtLoadKey2(oa_reg, oa_file, 0) }
+                unsafe { crate::syscall::nt::NtLoadKey2(oa_reg, oa_file, 0) }
             });
             if st_load != STATUS_PRIVILEGE_NOT_HELD {
                 return Err("NtLoadKey2 succeeded without SeRestorePrivilege");
             }
             let st_unload = as_user_mode(|| {
                 // SAFETY: `oa_reg` is mapped user memory.
-                unsafe { crate::svc::nt::NtUnloadKey2(oa_reg, 0) }
+                unsafe { crate::syscall::nt::NtUnloadKey2(oa_reg, 0) }
             });
             if st_unload != STATUS_PRIVILEGE_NOT_HELD {
                 return Err("NtUnloadKey2 succeeded without SeRestorePrivilege");
@@ -3633,7 +3691,7 @@ nk_harden_ss_end:
                 let en = mk(SE_PRIVILEGE_ENABLED);
                 // SAFETY: valid kernel buffer passed in `KernelMode`.
                 let adj_dis = unsafe {
-                    crate::svc::nt::NtAdjustPrivilegesToken(
+                    crate::syscall::nt::NtAdjustPrivilegesToken(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                         0,
                         (&raw const dis).cast(),
@@ -3658,12 +3716,12 @@ nk_harden_ss_end:
                 }
                 let st_pf = as_user_mode(|| {
                     // SAFETY: `us_file`, `min_pf`, `max_pf` are mapped user memory.
-                    unsafe { crate::svc::nt::NtCreatePagingFile(us_file, min_pf, max_pf, 0) }
+                    unsafe { crate::syscall::nt::NtCreatePagingFile(us_file, min_pf, max_pf, 0) }
                 });
                 let st_sys_lock = as_user_mode(|| {
                     // SAFETY: `lk_base` and `lk_size` are mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtLockVirtualMemory(
+                        crate::syscall::nt::NtLockVirtualMemory(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             lk_base,
                             lk_size,
@@ -3673,7 +3731,7 @@ nk_harden_ss_end:
                 });
                 // SAFETY: restore both privileges unconditionally.
                 let _ = unsafe {
-                    crate::svc::nt::NtAdjustPrivilegesToken(
+                    crate::syscall::nt::NtAdjustPrivilegesToken(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                         0,
                         (&raw const en).cast(),
@@ -3702,7 +3760,7 @@ nk_harden_ss_end:
                 let st_tx_create = as_user_mode(|| {
                     // SAFETY: mapped writable user memory for output handle.
                     unsafe {
-                        crate::svc::nt::NtCreateTransaction(
+                        crate::syscall::nt::NtCreateTransaction(
                             tx_h_out,
                             0x0001, // TRANSACTION_QUERY_INFORMATION only
                             core::ptr::null(),
@@ -3724,7 +3782,7 @@ nk_harden_ss_end:
                 let st_q = as_user_mode(|| {
                     // SAFETY: mapped user buffers.
                     unsafe {
-                        crate::svc::nt::NtQueryInformationTransaction(
+                        crate::syscall::nt::NtQueryInformationTransaction(
                             tx_h,
                             0,
                             tx_info.cast(),
@@ -3733,9 +3791,10 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let st_commit = as_user_mode(|| crate::svc::nt::NtCommitTransaction(tx_h, 0));
-                let st_rb = as_user_mode(|| crate::svc::nt::NtRollbackTransaction(tx_h, 0));
-                let _ = handle::close_for(tx_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let st_commit = as_user_mode(|| crate::syscall::nt::NtCommitTransaction(tx_h, 0));
+                let st_rb = as_user_mode(|| crate::syscall::nt::NtRollbackTransaction(tx_h, 0));
+                let _ =
+                    handle::close_for(tx_h.as_u64(), &crate::syscall::capture::Requestor::user());
                 if st_q != STATUS_SUCCESS {
                     return Err(
                         "UserMode NtQueryInformationTransaction on QUERY_ONLY handle failed",
@@ -3749,10 +3808,13 @@ nk_harden_ss_end:
                 let st_freeze = as_user_mode(|| {
                     // SAFETY: null optional timeouts.
                     unsafe {
-                        crate::svc::nt::NtFreezeTransactions(core::ptr::null(), core::ptr::null())
+                        crate::syscall::nt::NtFreezeTransactions(
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
                     }
                 });
-                let st_thaw = as_user_mode(|| crate::svc::nt::NtThawTransactions());
+                let st_thaw = as_user_mode(|| crate::syscall::nt::NtThawTransactions());
                 if st_freeze != STATUS_PRIVILEGE_NOT_HELD || st_thaw != STATUS_PRIVILEGE_NOT_HELD {
                     return Err("UserMode NtFreeze/ThawTransactions bypassed SeBackupPrivilege");
                 }
@@ -3762,7 +3824,7 @@ nk_harden_ss_end:
             let key_out = ubuf.wrapping_add(800).cast::<nk_ntabi::ob::Handle>();
             let st_open_k = as_user_mode(|| {
                 // SAFETY: valid user pointers.
-                unsafe { crate::svc::nt::NtOpenKey(key_out, 0x0002_0019, oa_reg) }
+                unsafe { crate::syscall::nt::NtOpenKey(key_out, 0x0002_0019, oa_reg) }
             });
             if st_open_k != STATUS_SUCCESS {
                 return Err("NtOpenKey(Control) failed");
@@ -3777,7 +3839,7 @@ nk_harden_ss_end:
                     desired_access: 0x0001, // FILE_READ_DATA only
                     ..crate::io::file::OpenRequest::new("\\Device\\Null")
                 },
-                &crate::svc::capture::Requestor::user(),
+                &crate::syscall::capture::Requestor::user(),
             ) {
                 file_h = fh;
             }
@@ -3785,15 +3847,16 @@ nk_harden_ss_end:
             // 3. Without `SeBackupPrivilege` enabled, UserMode `NtSaveKey` fails
             //    with `STATUS_PRIVILEGE_NOT_HELD`.
             let st_save_nopriv = as_user_mode(|| {
-                crate::svc::nt::NtSaveKey(
+                crate::syscall::nt::NtSaveKey(
                     nk_ntabi::ob::Handle::from_raw(key_h),
                     nk_ntabi::ob::Handle::from_raw(file_h as *mut c_void),
                 )
             });
             if st_save_nopriv != STATUS_PRIVILEGE_NOT_HELD {
-                let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
+                let _ =
+                    handle::close_for(key_h as u64, &crate::syscall::capture::Requestor::user());
                 if file_h != 0 {
-                    let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
+                    let _ = handle::close_for(file_h, &crate::syscall::capture::Requestor::user());
                 }
                 return Err("NtSaveKey did not require SeBackupPrivilege");
             }
@@ -3842,7 +3905,7 @@ nk_harden_ss_end:
             };
             // SAFETY: valid kernel buffer passed in `KernelMode` to adjust token.
             let st_adj = unsafe {
-                crate::svc::nt::NtAdjustPrivilegesToken(
+                crate::syscall::nt::NtAdjustPrivilegesToken(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                     0,
                     (&raw const enable_req).cast(),
@@ -3852,9 +3915,10 @@ nk_harden_ss_end:
                 )
             };
             if st_adj != STATUS_SUCCESS {
-                let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
+                let _ =
+                    handle::close_for(key_h as u64, &crate::syscall::capture::Requestor::user());
                 if file_h != 0 {
-                    let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
+                    let _ = handle::close_for(file_h, &crate::syscall::capture::Requestor::user());
                 }
                 return Err("NtAdjustPrivilegesToken enable failed");
             }
@@ -3864,7 +3928,7 @@ nk_harden_ss_end:
                 // still be rejected with `STATUS_ACCESS_DENIED`.
                 if file_h != 0 {
                     let st_save_ro = as_user_mode(|| {
-                        crate::svc::nt::NtSaveKey(
+                        crate::syscall::nt::NtSaveKey(
                             nk_ntabi::ob::Handle::from_raw(key_h),
                             nk_ntabi::ob::Handle::from_raw(file_h as *mut c_void),
                         )
@@ -3879,7 +3943,7 @@ nk_harden_ss_end:
                 // the key intact!
                 let st_unload_nonmount = as_user_mode(|| {
                     // SAFETY: `oa_reg` is mapped user memory.
-                    unsafe { crate::svc::nt::NtUnloadKey2(oa_reg, 0) }
+                    unsafe { crate::syscall::nt::NtUnloadKey2(oa_reg, 0) }
                 });
                 if st_unload_nonmount != STATUS_INVALID_PARAMETER {
                     return Err("NtUnloadKey2 did not reject unmounted key");
@@ -3888,22 +3952,24 @@ nk_harden_ss_end:
                 let verify_out = ubuf.wrapping_add(832).cast::<nk_ntabi::ob::Handle>();
                 let st_verify = as_user_mode(|| {
                     // SAFETY: valid user pointers.
-                    unsafe { crate::svc::nt::NtOpenKey(verify_out, 0x0002_0019, oa_reg) }
+                    unsafe { crate::syscall::nt::NtOpenKey(verify_out, 0x0002_0019, oa_reg) }
                 });
                 if st_verify != STATUS_SUCCESS {
                     return Err("NtUnloadKey2 deleted unmounted Control key");
                 }
                 // SAFETY: `verify_out` was written by `NtOpenKey`.
                 let verify_h = unsafe { *verify_out };
-                let _ =
-                    handle::close_for(verify_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    verify_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 Ok(())
             })();
 
             // Restore SYSTEM token privileges to their default disabled state.
             // SAFETY: valid kernel buffer.
             let _ = unsafe {
-                crate::svc::nt::NtAdjustPrivilegesToken(
+                crate::syscall::nt::NtAdjustPrivilegesToken(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS_TOKEN,
                     0,
                     (&raw const disable_req).cast(),
@@ -3912,9 +3978,9 @@ nk_harden_ss_end:
                     core::ptr::null_mut(),
                 )
             };
-            let _ = handle::close_for(key_h as u64, &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(key_h as u64, &crate::syscall::capture::Requestor::user());
             if file_h != 0 {
-                let _ = handle::close_for(file_h, &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(file_h, &crate::syscall::capture::Requestor::user());
             }
             inner_res
         })?
@@ -3938,7 +4004,9 @@ nk_harden_ss_end:
             let job_q_out = ubuf.cast::<nk_ntabi::ob::Handle>();
             let st_jq = as_user_mode(|| {
                 // SAFETY: `job_q_out` is mapped user memory.
-                unsafe { crate::svc::nt::NtCreateJobObject(job_q_out, 0x0004, core::ptr::null()) }
+                unsafe {
+                    crate::syscall::nt::NtCreateJobObject(job_q_out, 0x0004, core::ptr::null())
+                }
             });
             if st_jq != STATUS_SUCCESS {
                 return Err("NtCreateJobObject(QUERY) failed");
@@ -3950,7 +4018,7 @@ nk_harden_ss_end:
             let st_q = as_user_mode(|| {
                 // SAFETY: `acct_buf` is mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtQueryInformationJobObject(
+                    crate::syscall::nt::NtQueryInformationJobObject(
                         job_q_h,
                         1,
                         acct_buf.cast(),
@@ -3960,27 +4028,34 @@ nk_harden_ss_end:
                 }
             });
             if st_q != STATUS_SUCCESS {
-                let _ =
-                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    job_q_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 return Err("NtQueryInformationJobObject failed on QUERY handle");
             }
             let st_assign_deny = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_q_h,
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 )
             });
             let st_set_deny = as_user_mode(|| {
                 // SAFETY: `acct_buf` is mapped user memory.
-                unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf.cast(), 4) }
+                unsafe {
+                    crate::syscall::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf.cast(), 4)
+                }
             });
-            let st_term_deny = as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_q_h, 0));
+            let st_term_deny =
+                as_user_mode(|| crate::syscall::nt::NtTerminateJobObject(job_q_h, 0));
             if st_assign_deny != STATUS_ACCESS_DENIED
                 || st_set_deny != STATUS_ACCESS_DENIED
                 || st_term_deny != STATUS_ACCESS_DENIED
             {
-                let _ =
-                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    job_q_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 return Err("query-only job handle allowed mutating operation");
             }
 
@@ -3991,22 +4066,28 @@ nk_harden_ss_end:
             let st_sj = as_user_mode(|| {
                 // SAFETY: `sync_job_out` is mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateJobObject(sync_job_out, 0x0010_0000, core::ptr::null())
+                    crate::syscall::nt::NtCreateJobObject(
+                        sync_job_out,
+                        0x0010_0000,
+                        core::ptr::null(),
+                    )
                 }
             });
             if st_sj != STATUS_SUCCESS {
-                let _ =
-                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    job_q_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 return Err("NtCreateJobObject(SYNCHRONIZE) failed");
             }
             // SAFETY: `sync_job_out` was written by `NtCreateJobObject`.
             let sync_job_h = unsafe { *sync_job_out };
             // SAFETY: `parent_proc` is a live `Process` object.
             let sync_proc_h = match unsafe {
-                crate::ob::handle::open_with(
+                crate::object::handle::open_with(
                     parent_proc.cast(),
                     0x0010_0000, // SYNCHRONIZE only
-                    nk_ob::handles::Attributes::default(),
+                    nk_object::handles::Attributes::default(),
                     false,
                 )
             } {
@@ -4014,31 +4095,39 @@ nk_harden_ss_end:
                 Err(_) => {
                     let _ = handle::close_for(
                         sync_job_h.as_u64(),
-                        &crate::svc::capture::Requestor::user(),
+                        &crate::syscall::capture::Requestor::user(),
                     );
                     let _ = handle::close_for(
                         job_q_h.as_u64(),
-                        &crate::svc::capture::Requestor::user(),
+                        &crate::syscall::capture::Requestor::user(),
                     );
                     return Err("open SYNCHRONIZE process handle failed");
                 }
             };
             let st_in_job_bad_proc = as_user_mode(|| {
-                crate::svc::nt::NtIsProcessInJob(sync_proc_h, nk_ntabi::ob::Handle::NULL)
+                crate::syscall::nt::NtIsProcessInJob(sync_proc_h, nk_ntabi::ob::Handle::NULL)
             });
             let st_in_job_bad_job = as_user_mode(|| {
-                crate::svc::nt::NtIsProcessInJob(nk_ntabi::ob::Handle::CURRENT_PROCESS, sync_job_h)
+                crate::syscall::nt::NtIsProcessInJob(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    sync_job_h,
+                )
             });
             let _ = handle::close_for(
                 sync_proc_h.as_u64(),
-                &crate::svc::capture::Requestor::user(),
+                &crate::syscall::capture::Requestor::user(),
             );
-            let _ = handle::close_for(sync_job_h.as_u64(), &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(
+                sync_job_h.as_u64(),
+                &crate::syscall::capture::Requestor::user(),
+            );
             if st_in_job_bad_proc != STATUS_ACCESS_DENIED
                 || st_in_job_bad_job != STATUS_ACCESS_DENIED
             {
-                let _ =
-                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    job_q_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 return Err("NtIsProcessInJob allowed SYNCHRONIZE-only process or job handle");
             }
 
@@ -4048,18 +4137,20 @@ nk_harden_ss_end:
             let st_ja = as_user_mode(|| {
                 // SAFETY: mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateJobObject(job_a_out, 0x001F_001F, core::ptr::null())
+                    crate::syscall::nt::NtCreateJobObject(job_a_out, 0x001F_001F, core::ptr::null())
                 }
             });
             let st_jb = as_user_mode(|| {
                 // SAFETY: mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateJobObject(job_b_out, 0x001F_001F, core::ptr::null())
+                    crate::syscall::nt::NtCreateJobObject(job_b_out, 0x001F_001F, core::ptr::null())
                 }
             });
             if st_ja != STATUS_SUCCESS || st_jb != STATUS_SUCCESS {
-                let _ =
-                    handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
+                let _ = handle::close_for(
+                    job_q_h.as_u64(),
+                    &crate::syscall::capture::Requestor::user(),
+                );
                 return Err("NtCreateJobObject(ALL) failed");
             }
             // SAFETY: written above.
@@ -4080,7 +4171,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x0400, // PROCESS_QUERY_INFORMATION only
-                    nk_ob::handles::Attributes {
+                    nk_object::handles::Attributes {
                         inherit: false,
                         protect_from_close: false,
                     },
@@ -4089,7 +4180,7 @@ nk_harden_ss_end:
             }
             .map_err(|_| "open query child handle failed")?;
             let st_ch_deny = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_a_h,
                     nk_ntabi::ob::Handle::from_u64(ch_q_h),
                 )
@@ -4102,7 +4193,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_body,
                     0x001F_FFFF,
-                    nk_ob::handles::Attributes {
+                    nk_object::handles::Attributes {
                         inherit: false,
                         protect_from_close: false,
                     },
@@ -4111,13 +4202,13 @@ nk_harden_ss_end:
             }
             .map_err(|_| "open all child handle failed")?;
             let st_ass_a = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_a_h,
                     nk_ntabi::ob::Handle::from_u64(ch_all_h),
                 )
             });
             let st_ass_b = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_b_h,
                     nk_ntabi::ob::Handle::from_u64(ch_all_h),
                 )
@@ -4127,9 +4218,9 @@ nk_harden_ss_end:
             // then verify assigning the now-terminated child to Job B fails with
             // `STATUS_PROCESS_IS_TERMINATING`.
             let st_term_a =
-                as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_a_h, STATUS_SUCCESS));
+                as_user_mode(|| crate::syscall::nt::NtTerminateJobObject(job_a_h, STATUS_SUCCESS));
             let st_ass_dead = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_b_h,
                     nk_ntabi::ob::Handle::from_u64(ch_all_h),
                 )
@@ -4149,7 +4240,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0008, // TOKEN_QUERY only (no TOKEN_ADJUST_SESSIONID)
-                    nk_ob::handles::Attributes {
+                    nk_object::handles::Attributes {
                         inherit: false,
                         protect_from_close: false,
                     },
@@ -4162,7 +4253,7 @@ nk_harden_ss_end:
                 handle::open_with(
                     child_tok,
                     0x0108, // TOKEN_QUERY | TOKEN_ADJUST_SESSIONID
-                    nk_ob::handles::Attributes {
+                    nk_object::handles::Attributes {
                         inherit: false,
                         protect_from_close: false,
                     },
@@ -4176,7 +4267,7 @@ nk_harden_ss_end:
             let st_tok_deny = as_user_mode(|| {
                 // SAFETY: `sid_buf` is mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtSetInformationToken(
+                    crate::syscall::nt::NtSetInformationToken(
                         nk_ntabi::ob::Handle::from_u64(tok_ro_h),
                         12, // TokenSessionId
                         sid_buf.cast(),
@@ -4187,7 +4278,7 @@ nk_harden_ss_end:
             let st_tok_ok = as_user_mode(|| {
                 // SAFETY: `sid_buf` is mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtSetInformationToken(
+                    crate::syscall::nt::NtSetInformationToken(
                         nk_ntabi::ob::Handle::from_u64(tok_rw_h),
                         12, // TokenSessionId
                         sid_buf.cast(),
@@ -4198,8 +4289,8 @@ nk_harden_ss_end:
             // SAFETY: both tokens are live.
             let (child_sid, parent_sid) = unsafe {
                 (
-                    (&*child_tok.cast::<crate::se::token::TokenBody>()).session_id(),
-                    (&*parent_tok.cast::<crate::se::token::TokenBody>()).session_id(),
+                    (&*child_tok.cast::<crate::security::token::TokenBody>()).session_id(),
+                    (&*parent_tok.cast::<crate::security::token::TokenBody>()).session_id(),
                 )
             };
             // SAFETY: drop temporary primary-token references.
@@ -4257,7 +4348,7 @@ nk_harden_ss_end:
                 as_user_mode(|| {
                     // SAFETY: user pointers point into mapped `ubuf`.
                     unsafe {
-                        crate::svc::nt::NtCreateUserProcess(
+                        crate::syscall::nt::NtCreateUserProcess(
                             out_ph,
                             out_th,
                             0x001F_FFFF,
@@ -4278,13 +4369,22 @@ nk_harden_ss_end:
             let st_cup_job = run_cup_with(19, job_arr_ptr.addr(), size_of::<usize>());
 
             // Clean up all user handles before checking assertions so zero resources leak.
-            let _ = handle::close_for(tok_ro_h, &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(tok_rw_h, &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(ch_q_h, &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(ch_all_h, &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(job_q_h.as_u64(), &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(job_a_h.as_u64(), &crate::svc::capture::Requestor::user());
-            let _ = handle::close_for(job_b_h.as_u64(), &crate::svc::capture::Requestor::user());
+            let _ = handle::close_for(tok_ro_h, &crate::syscall::capture::Requestor::user());
+            let _ = handle::close_for(tok_rw_h, &crate::syscall::capture::Requestor::user());
+            let _ = handle::close_for(ch_q_h, &crate::syscall::capture::Requestor::user());
+            let _ = handle::close_for(ch_all_h, &crate::syscall::capture::Requestor::user());
+            let _ = handle::close_for(
+                job_q_h.as_u64(),
+                &crate::syscall::capture::Requestor::user(),
+            );
+            let _ = handle::close_for(
+                job_a_h.as_u64(),
+                &crate::syscall::capture::Requestor::user(),
+            );
+            let _ = handle::close_for(
+                job_b_h.as_u64(),
+                &crate::syscall::capture::Requestor::user(),
+            );
             drop(child_ref);
 
             if st_ch_deny != STATUS_ACCESS_DENIED {
@@ -4322,7 +4422,7 @@ nk_harden_ss_end:
     pub(super) fn check_ring3_security_boundary() -> Result<(), &'static str> {
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
         with_attached_proc(b"h-secb.exe", |proc| -> Result<(), &'static str> {
-            let ubuf = alloc_user_buf(mm::PAGE_SIZE)?;
+            let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
 
             // 1. `NtDuplicateObject` must deny access escalation in UserMode when
             //    the caller's effective token is denied by the object's default SD
@@ -4331,7 +4431,7 @@ nk_harden_ss_end:
             let st = as_user_mode(|| {
                 // SAFETY: `ev_slot` is writable mapped user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateEvent(ev_slot, 0x0010_0000, core::ptr::null(), 0, 0)
+                    crate::syscall::nt::NtCreateEvent(ev_slot, 0x0010_0000, core::ptr::null(), 0, 0)
                 }
             });
             if st != STATUS_SUCCESS {
@@ -4339,16 +4439,17 @@ nk_harden_ss_end:
             }
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
-            let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
-                .ok_or("failed to create anonymous token for duplicate escalation test")?;
-            let cur_thr = crate::ke::thread::current();
+            let anon_tok =
+                crate::security::token::create(nk_security::token::Token::anonymous())
+                    .ok_or("failed to create anonymous token for duplicate escalation test")?;
+            let cur_thr = crate::kcore::thread::current();
             // SAFETY: `cur_thr` is current thread; `Worn` transfers `anon_tok` ref.
             unsafe {
-                crate::se::impersonate::set(
+                crate::security::impersonate::set(
                     cur_thr,
-                    Some(crate::se::impersonate::Worn {
+                    Some(crate::security::impersonate::Worn {
                         token: anon_tok.clone(),
-                        level: nk_se::token::SECURITY_IMPERSONATION,
+                        level: nk_security::token::SECURITY_IMPERSONATION,
                         effective_only: false,
                         copy_on_open: false,
                     }),
@@ -4358,7 +4459,7 @@ nk_harden_ss_end:
             let st_esc = as_user_mode(|| {
                 // SAFETY: valid user pointer.
                 unsafe {
-                    crate::svc::nt::NtDuplicateObject(
+                    crate::syscall::nt::NtDuplicateObject(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         ev_h,
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
@@ -4371,10 +4472,10 @@ nk_harden_ss_end:
             });
             // SAFETY: revert impersonation.
             unsafe {
-                crate::se::impersonate::set(cur_thr, None);
+                crate::security::impersonate::set(cur_thr, None);
             }
             drop(anon_tok);
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(ev_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
             }
@@ -4385,7 +4486,7 @@ nk_harden_ss_end:
             let st = as_user_mode(|| {
                 // SAFETY: `dir_slot` is writable user memory.
                 unsafe {
-                    crate::svc::nt::NtCreateDirectoryObject(
+                    crate::syscall::nt::NtCreateDirectoryObject(
                         dir_slot,
                         0x001F_000F,
                         core::ptr::null(),
@@ -4399,9 +4500,9 @@ nk_harden_ss_end:
             let dir_h = unsafe { dir_slot.read() };
             let st_wait = as_user_mode(|| {
                 // SAFETY: null timeout.
-                unsafe { crate::svc::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
+                unsafe { crate::syscall::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(dir_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
             if st_wait != STATUS_INVALID_HANDLE {
                 return Err(
                     "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
@@ -4413,7 +4514,7 @@ nk_harden_ss_end:
             let st_po41 = as_user_mode(|| {
                 // SAFETY: mapped user buffer.
                 unsafe {
-                    crate::svc::nt::NtPowerInformation(
+                    crate::syscall::nt::NtPowerInformation(
                         41,
                         core::ptr::null_mut(),
                         0,
@@ -4425,7 +4526,7 @@ nk_harden_ss_end:
             let st_po_unk = as_user_mode(|| {
                 // SAFETY: null buffers.
                 unsafe {
-                    crate::svc::nt::NtPowerInformation(
+                    crate::syscall::nt::NtPowerInformation(
                         9999,
                         core::ptr::null_mut(),
                         0,
@@ -4437,7 +4538,7 @@ nk_harden_ss_end:
             let st_po_bad = as_user_mode(|| {
                 // SAFETY: intentionally invalid user output pointer.
                 unsafe {
-                    crate::svc::nt::NtPowerInformation(
+                    crate::syscall::nt::NtPowerInformation(
                         5, // SYSTEM_POWER_CAPABILITIES
                         core::ptr::null_mut(),
                         0,
@@ -4458,7 +4559,7 @@ nk_harden_ss_end:
             let call_ssi = |class: u32, ptr: *mut c_void, len: u32| {
                 as_user_mode(|| {
                     // SAFETY: caller supplies a mapped user buffer or null pointer.
-                    unsafe { crate::svc::nt::NtSetSystemInformation(class, ptr, len) }
+                    unsafe { crate::syscall::nt::NtSetSystemInformation(class, ptr, len) }
                 })
             };
             let st_ssi_26 = call_ssi(26, ubuf.cast(), 64);
@@ -4475,10 +4576,10 @@ nk_harden_ss_end:
                     info_ptr.write(nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
                         ClientId: nk_ntabi::user::CLIENT_ID {
                             UniqueProcess: nk_ntabi::ob::Handle::from_raw(
-                                crate::ps::process::PsGetCurrentProcessId(),
+                                crate::process::process::PsGetCurrentProcessId(),
                             ),
                             UniqueThread: nk_ntabi::ob::Handle::from_raw(
-                                crate::ps::process::PsGetCurrentThreadId(),
+                                crate::process::process::PsGetCurrentThreadId(),
                             ),
                         },
                         Priority: bad_prio,
@@ -4499,7 +4600,7 @@ nk_harden_ss_end:
             let st_qsi_huge = as_user_mode(|| {
                 // SAFETY: `length = u32::MAX` must be rejected before allocation.
                 unsafe {
-                    crate::svc::nt::NtQuerySystemInformation(
+                    crate::syscall::nt::NtQuerySystemInformation(
                         0,
                         ubuf.cast(),
                         u32::MAX,
@@ -4510,7 +4611,7 @@ nk_harden_ss_end:
             let st_qsie_unk = as_user_mode(|| {
                 // SAFETY: non-null 4-byte user input so we reach the unknown-class arm.
                 unsafe {
-                    crate::svc::nt::NtQuerySystemInformationEx(
+                    crate::syscall::nt::NtQuerySystemInformationEx(
                         9999,
                         ubuf.cast(),
                         4,
@@ -4527,7 +4628,7 @@ nk_harden_ss_end:
             // 6. `NtLoadDriver` without `SeLoadDriverPrivilege` enabled -> `STATUS_PRIVILEGE_NOT_HELD`.
             let st_ld = as_user_mode(|| {
                 // SAFETY: privilege check runs before dereferencing pointer.
-                unsafe { crate::svc::nt::NtLoadDriver(core::ptr::null()) }
+                unsafe { crate::syscall::nt::NtLoadDriver(core::ptr::null()) }
             });
             if st_ld != STATUS_PRIVILEGE_NOT_HELD {
                 return Err("NtLoadDriver in UserMode did not enforce SeLoadDriverPrivilege");
@@ -4535,12 +4636,12 @@ nk_harden_ss_end:
 
             // 7. `\Device\PhysicalMemory` denied to non-SYSTEM (anonymous impersonation),
             //    and `PsImpersonateClient` does not leak token pointer references.
-            let anon = crate::se::token::anonymous();
+            let anon = crate::security::token::anonymous();
             // SAFETY: `anon` is the live eternal anonymous token.
             let refs_before = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             // SAFETY: current thread and `anon` are live.
             let st_imp = unsafe {
-                crate::se::impersonate::PsImpersonateClient(
+                crate::security::impersonate::PsImpersonateClient(
                     thread::current().cast(),
                     anon.cast(),
                     0,
@@ -4576,10 +4677,13 @@ nk_harden_ss_end:
             let st_pm = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
                 unsafe {
-                    crate::svc::nt::NtOpenSection(pm_h, 0x0004 /* SECTION_MAP_READ */, pm_oa)
+                    crate::syscall::nt::NtOpenSection(
+                        pm_h, 0x0004, /* SECTION_MAP_READ */
+                        pm_oa,
+                    )
                 }
             });
-            crate::se::impersonate::PsRevertToSelf();
+            crate::security::impersonate::PsRevertToSelf();
             // SAFETY: `anon` is live.
             let refs_after = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             if st_pm != STATUS_ACCESS_DENIED {
@@ -4595,7 +4699,7 @@ nk_harden_ss_end:
             let st_opt = as_user_mode(|| {
                 // SAFETY: mapped user pointer.
                 unsafe {
-                    crate::svc::nt::NtOpenProcessTokenEx(
+                    crate::syscall::nt::NtOpenProcessTokenEx(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         0x0002 | 0x0008 | 0x0020, // DUPLICATE | QUERY | ADJUST_PRIVILEGES
                         0,
@@ -4611,7 +4715,7 @@ nk_harden_ss_end:
             let st_dt = as_user_mode(|| {
                 // SAFETY: mapped user pointer.
                 unsafe {
-                    crate::svc::nt::NtDuplicateToken(
+                    crate::syscall::nt::NtDuplicateToken(
                         tok_h,
                         0x0008 | 0x0020,
                         core::ptr::null(),
@@ -4621,7 +4725,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(tok_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(tok_h));
             if st_dt != STATUS_SUCCESS {
                 return Err("NtDuplicateToken failed");
             }
@@ -4636,7 +4740,7 @@ nk_harden_ss_end:
                     Control: 1, // PRIVILEGE_SET_ALL_NECESSARY
                     Privilege: [LUID_AND_ATTRIBUTES {
                         Luid: LUID {
-                            LowPart: nk_se::token::SE_CHANGE_NOTIFY_PRIVILEGE as u32,
+                            LowPart: nk_security::token::SE_CHANGE_NOTIFY_PRIVILEGE as u32,
                             HighPart: 0,
                         },
                         Attributes: 0,
@@ -4645,7 +4749,7 @@ nk_harden_ss_end:
             }
             let st_pc1 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
+                unsafe { crate::syscall::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_before = unsafe { res_ptr.read() };
@@ -4660,7 +4764,7 @@ nk_harden_ss_end:
             let st_small = as_user_mode(|| {
                 // SAFETY: mapped user pointers; buffer_length=0 is too small.
                 unsafe {
-                    crate::svc::nt::NtAdjustPrivilegesToken(
+                    crate::syscall::nt::NtAdjustPrivilegesToken(
                         dup_tok_h,
                         1, // disable_all_privileges
                         core::ptr::null(),
@@ -4674,7 +4778,7 @@ nk_harden_ss_end:
             let small_needed = unsafe { ret_len_ptr.read() };
             let st_pc_after_small = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
+                unsafe { crate::syscall::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after_small = unsafe { res_ptr.read() };
@@ -4683,14 +4787,14 @@ nk_harden_ss_end:
                 || st_pc_after_small != STATUS_SUCCESS
                 || held_after_small != 1
             {
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(dup_tok_h));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(dup_tok_h));
                 return Err("NtAdjustPrivilegesToken mutated token on STATUS_BUFFER_TOO_SMALL");
             }
 
             let st_adj = as_user_mode(|| {
                 // SAFETY: disable all privileges on the duplicate token.
                 unsafe {
-                    crate::svc::nt::NtAdjustPrivilegesToken(
+                    crate::syscall::nt::NtAdjustPrivilegesToken(
                         dup_tok_h,
                         1, // disable_all_privileges
                         core::ptr::null(),
@@ -4702,11 +4806,11 @@ nk_harden_ss_end:
             });
             let st_pc2 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
+                unsafe { crate::syscall::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after = unsafe { res_ptr.read() };
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(dup_tok_h));
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(dup_tok_h));
             if st_pc1 != STATUS_SUCCESS
                 || held_before != 1
                 || st_adj != STATUS_SUCCESS
@@ -4718,10 +4822,10 @@ nk_harden_ss_end:
 
             // 9. `NtAllocateLocallyUniqueId` shares `se::token::allocate_luid`.
             let luid_ptr = ubuf.wrapping_add(0x480).cast::<u64>();
-            let k_luid = crate::se::token::allocate_luid();
+            let k_luid = crate::security::token::allocate_luid();
             let st_luid = as_user_mode(|| {
                 // SAFETY: mapped user slot.
-                unsafe { crate::svc::nt::NtAllocateLocallyUniqueId(luid_ptr) }
+                unsafe { crate::syscall::nt::NtAllocateLocallyUniqueId(luid_ptr) }
             });
             // SAFETY: mapped user slot.
             let u_luid = unsafe { luid_ptr.read() };
@@ -4734,7 +4838,7 @@ nk_harden_ss_end:
             let st_job = as_user_mode(|| {
                 // SAFETY: mapped user slot.
                 unsafe {
-                    crate::svc::nt::NtCreateJobObject(job_slot, 0x001F_001F, core::ptr::null())
+                    crate::syscall::nt::NtCreateJobObject(job_slot, 0x001F_001F, core::ptr::null())
                 }
             });
             if st_job != STATUS_SUCCESS {
@@ -4743,13 +4847,13 @@ nk_harden_ss_end:
             // SAFETY: mapped user slot.
             let job_h = unsafe { job_slot.read() };
             let st_assign = as_user_mode(|| {
-                crate::svc::nt::NtAssignProcessToJobObject(
+                crate::syscall::nt::NtAssignProcessToJobObject(
                     job_h,
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 )
             });
-            let silo = crate::ps::silo::PsGetCurrentSilo();
-            let _ = as_user_mode(|| crate::svc::nt::NtClose(job_h));
+            let silo = crate::process::silo::PsGetCurrentSilo();
+            let _ = as_user_mode(|| crate::syscall::nt::NtClose(job_h));
             let _ = proc;
             if st_assign != STATUS_SUCCESS || !silo.is_null() {
                 return Err("PsGetCurrentSilo failed or returned non-null in a regular job");
@@ -4759,7 +4863,7 @@ nk_harden_ss_end:
             //     permissive SD allows upgrading SYNCHRONIZE -> EVENT_ALL_ACCESS,
             //     while restrictive SD denies it with `STATUS_ACCESS_DENIED`.
             let test_dup_sd = |sddl: &str, expect_ok: bool| -> Result<(), &'static str> {
-                let sd_bytes = nk_se::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
+                let sd_bytes = nk_security::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
                 let sd_ptr = ubuf.wrapping_add(0x500);
                 let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
                 let ev_out = ubuf.wrapping_add(0x640).cast::<nk_ntabi::ob::Handle>();
@@ -4778,7 +4882,7 @@ nk_harden_ss_end:
                 }
                 let st_c = as_user_mode(|| {
                     // SAFETY: mapped user pointers.
-                    unsafe { crate::svc::nt::NtCreateEvent(ev_out, 0x0010_0000, oa_ptr, 0, 0) }
+                    unsafe { crate::syscall::nt::NtCreateEvent(ev_out, 0x0010_0000, oa_ptr, 0, 0) }
                 });
                 if st_c != STATUS_SUCCESS {
                     return Err("NtCreateEvent with explicit SD failed");
@@ -4788,7 +4892,7 @@ nk_harden_ss_end:
                 let st_d = as_user_mode(|| {
                     // SAFETY: mapped user pointers.
                     unsafe {
-                        crate::svc::nt::NtDuplicateObject(
+                        crate::syscall::nt::NtDuplicateObject(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             h,
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
@@ -4799,11 +4903,11 @@ nk_harden_ss_end:
                         )
                     }
                 });
-                let _ = as_user_mode(|| crate::svc::nt::NtClose(h));
+                let _ = as_user_mode(|| crate::syscall::nt::NtClose(h));
                 if st_d == STATUS_SUCCESS {
                     // SAFETY: mapped user memory.
                     let dh = unsafe { dup_out.read() };
-                    let _ = as_user_mode(|| crate::svc::nt::NtClose(dh));
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(dh));
                 }
                 if expect_ok && st_d != STATUS_SUCCESS {
                     return Err("NtDuplicateObject denied UserMode upgrade allowed by object SD");
@@ -4819,7 +4923,7 @@ nk_harden_ss_end:
             // 12. `OBJ_OPENIF` on existing named Job, IoCompletion, and Timer
             //     objects must check caller access against the object's SD.
             {
-                let sd_bytes = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x00100000;;;WD)")
+                let sd_bytes = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x00100000;;;WD)")
                     .map_err(|_| "sddl parse failed")?;
                 let sd_ptr = ubuf.wrapping_add(0x500);
                 let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
@@ -4853,26 +4957,36 @@ nk_harden_ss_end:
                         out1.write(nk_ntabi::ob::Handle::NULL);
                         out2.write(nk_ntabi::ob::Handle::NULL);
                         let st_c = as_user_mode(|| match kind {
-                            0 => crate::svc::nt::NtCreateJobObject(out1, 0, oa_ptr),
-                            1 => crate::svc::nt::NtCreateIoCompletion(out1, 0x001F_0003, oa_ptr, 0),
-                            _ => crate::svc::nt::NtCreateTimer(out1, 0x001F_0003, oa_ptr, 0),
+                            0 => crate::syscall::nt::NtCreateJobObject(out1, 0, oa_ptr),
+                            1 => crate::syscall::nt::NtCreateIoCompletion(
+                                out1,
+                                0x001F_0003,
+                                oa_ptr,
+                                0,
+                            ),
+                            _ => crate::syscall::nt::NtCreateTimer(out1, 0x001F_0003, oa_ptr, 0),
                         });
                         let h1 = out1.read();
                         (*oa_ptr).Attributes |= nk_ntabi::ob::OBJ_OPENIF;
                         (*oa_ptr).SecurityDescriptor = core::ptr::null_mut();
                         let st_o = as_user_mode(|| match kind {
-                            0 => crate::svc::nt::NtCreateJobObject(out2, 0, oa_ptr),
-                            1 => crate::svc::nt::NtCreateIoCompletion(out2, 0x001F_0003, oa_ptr, 0),
-                            _ => crate::svc::nt::NtCreateTimer(out2, 0x001F_0003, oa_ptr, 0),
+                            0 => crate::syscall::nt::NtCreateJobObject(out2, 0, oa_ptr),
+                            1 => crate::syscall::nt::NtCreateIoCompletion(
+                                out2,
+                                0x001F_0003,
+                                oa_ptr,
+                                0,
+                            ),
+                            _ => crate::syscall::nt::NtCreateTimer(out2, 0x001F_0003, oa_ptr, 0),
                         });
                         let h2 = out2.read();
                         (st_c, h1, st_o, h2)
                     };
                     if h2 != nk_ntabi::ob::Handle::NULL {
-                        let _ = as_user_mode(|| crate::svc::nt::NtClose(h2));
+                        let _ = as_user_mode(|| crate::syscall::nt::NtClose(h2));
                     }
                     if h1 != nk_ntabi::ob::Handle::NULL {
-                        let _ = as_user_mode(|| crate::svc::nt::NtClose(h1));
+                        let _ = as_user_mode(|| crate::syscall::nt::NtClose(h1));
                     }
                     if st_create != STATUS_SUCCESS {
                         return Err("OBJ_OPENIF test initial named create failed");
@@ -4918,7 +5032,7 @@ nk_harden_ss_end:
                         name.len(),
                     );
                     let st_s = as_user_mode(|| {
-                        crate::svc::nt::NtTraceControl(
+                        crate::syscall::nt::NtTraceControl(
                             1,
                             in_ptr.cast(),
                             total,
@@ -4928,7 +5042,7 @@ nk_harden_ss_end:
                         )
                     });
                     let st_q = as_user_mode(|| {
-                        crate::svc::nt::NtTraceControl(
+                        crate::syscall::nt::NtTraceControl(
                             3,
                             in_ptr.cast(),
                             total,
@@ -4938,7 +5052,7 @@ nk_harden_ss_end:
                         )
                     });
                     let _ = as_user_mode(|| {
-                        crate::svc::nt::NtTraceControl(
+                        crate::syscall::nt::NtTraceControl(
                             2,
                             in_ptr.cast(),
                             total,
@@ -4967,13 +5081,14 @@ nk_harden_ss_end:
                 // `execute_flags`, and `cookie` are backed by real per-process state.
                 // SAFETY: `proc` is our freshly created minimal process with no user state yet.
                 unsafe { &*proc }.set_user_state(crate::testhooks::minimal_user_process_state());
-                let cur_thr = crate::ke::thread::current();
-                let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
-                    .ok_or("failed to create anonymous token for hardening test")?;
+                let cur_thr = crate::kcore::thread::current();
+                let unpriv_tok =
+                    crate::security::token::create(nk_security::token::Token::anonymous())
+                        .ok_or("failed to create anonymous token for hardening test")?;
                 // Prepare a SYSTEM-only directory + symlink to `\Device\Null` so we
                 // can verify an unprivileged UserMode `NtCreateTransactionManager`
                 // cannot open a privileged log path as KernelMode.
-                let tm_dir_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x000F000F;;;SY)")
+                let tm_dir_sd = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x000F000F;;;SY)")
                     .map_err(|_| "sddl parse for TM log ACL test failed")?;
                 let tm_dir_name: alloc::vec::Vec<u16> =
                     "\\BaseNamedObjects\\nk_tm_priv".encode_utf16().collect();
@@ -4999,7 +5114,7 @@ nk_harden_ss_end:
                         SecurityQualityOfService: core::ptr::null_mut(),
                     };
                     let mut dir_h = nk_ntabi::ob::Handle::NULL;
-                    let s_dir = crate::svc::nt::NtCreateDirectoryObject(
+                    let s_dir = crate::syscall::nt::NtCreateDirectoryObject(
                         &raw mut dir_h,
                         0x000F_000F,
                         &raw mut dir_oa,
@@ -5024,7 +5139,7 @@ nk_harden_ss_end:
                     };
                     let mut link_h = nk_ntabi::ob::Handle::NULL;
                     let s_link = if s_dir == STATUS_SUCCESS {
-                        crate::svc::nt::NtCreateSymbolicLinkObject(
+                        crate::syscall::nt::NtCreateSymbolicLinkObject(
                             &raw mut link_h,
                             0x000F_0001,
                             &raw mut link_oa,
@@ -5054,7 +5169,7 @@ nk_harden_ss_end:
                     };
                     let mut st_rm_dup = STATUS_SUCCESS;
                     let mut st_tx_dup = STATUS_SUCCESS;
-                    if crate::svc::zw::ZwCreateTransactionManager(
+                    if crate::syscall::zw::ZwCreateTransactionManager(
                         &raw mut vtm_h,
                         0x001F_003F,
                         core::ptr::null(),
@@ -5062,9 +5177,9 @@ nk_harden_ss_end:
                         1, // TRANSACTION_MANAGER_VOLATILE
                         0,
                     ) == STATUS_SUCCESS
-                        && crate::svc::zw::ZwRecoverTransactionManager(vtm_h) == STATUS_SUCCESS
+                        && crate::syscall::zw::ZwRecoverTransactionManager(vtm_h) == STATUS_SUCCESS
                     {
-                        if crate::svc::zw::ZwCreateResourceManager(
+                        if crate::syscall::zw::ZwCreateResourceManager(
                             &raw mut rm1_h,
                             0x001F_003F,
                             vtm_h,
@@ -5074,7 +5189,7 @@ nk_harden_ss_end:
                             core::ptr::null(),
                         ) == STATUS_SUCCESS
                         {
-                            st_rm_dup = crate::svc::zw::ZwCreateResourceManager(
+                            st_rm_dup = crate::syscall::zw::ZwCreateResourceManager(
                                 &raw mut rm2_h,
                                 0x001F_003F,
                                 vtm_h,
@@ -5084,7 +5199,7 @@ nk_harden_ss_end:
                                 core::ptr::null(),
                             );
                         }
-                        if crate::svc::zw::ZwCreateTransaction(
+                        if crate::syscall::zw::ZwCreateTransaction(
                             &raw mut tx1_h,
                             0x001F_003F,
                             core::ptr::null(),
@@ -5097,7 +5212,7 @@ nk_harden_ss_end:
                             core::ptr::null(),
                         ) == STATUS_SUCCESS
                         {
-                            st_tx_dup = crate::svc::zw::ZwCreateTransaction(
+                            st_tx_dup = crate::syscall::zw::ZwCreateTransaction(
                                 &raw mut tx2_h,
                                 0x001F_003F,
                                 core::ptr::null(),
@@ -5113,27 +5228,27 @@ nk_harden_ss_end:
                     }
                     for h in [tx2_h, tx1_h, rm2_h, rm1_h, vtm_h] {
                         if !h.is_null() {
-                            let _ = crate::svc::zw::ZwClose(h);
+                            let _ = crate::syscall::zw::ZwClose(h);
                         }
                     }
                     if st_rm_dup != STATUS_OBJECT_NAME_COLLISION
                         || st_tx_dup != STATUS_OBJECT_NAME_COLLISION
                     {
                         if !link_h.is_null() {
-                            let _ = crate::svc::nt::NtClose(link_h);
+                            let _ = crate::syscall::nt::NtClose(link_h);
                         }
                         if !dir_h.is_null() {
-                            let _ = crate::svc::nt::NtClose(dir_h);
+                            let _ = crate::syscall::nt::NtClose(dir_h);
                         }
                         return Err(
                             "KTM registry allowed duplicate RM/TX GUID instead of STATUS_OBJECT_NAME_COLLISION",
                         );
                     }
-                    crate::se::impersonate::set(
+                    crate::security::impersonate::set(
                         cur_thr,
-                        Some(crate::se::impersonate::Worn {
+                        Some(crate::security::impersonate::Worn {
                             token: unpriv_tok.clone(),
-                            level: nk_se::token::SECURITY_IMPERSONATION,
+                            level: nk_security::token::SECURITY_IMPERSONATION,
                             effective_only: false,
                             copy_on_open: false,
                         }),
@@ -5155,7 +5270,7 @@ nk_harden_ss_end:
                     });
                     tm_h_u.write(nk_ntabi::ob::Handle::NULL);
                     let s_tm = as_user_mode(|| {
-                        crate::svc::nt::NtCreateTransactionManager(
+                        crate::syscall::nt::NtCreateTransactionManager(
                             tm_h_u,
                             0x000F_003F,
                             core::ptr::null(),
@@ -5166,13 +5281,13 @@ nk_harden_ss_end:
                     });
                     let th = tm_h_u.read();
                     if !th.is_null() {
-                        let _ = as_user_mode(|| crate::svc::nt::NtClose(th));
+                        let _ = as_user_mode(|| crate::syscall::nt::NtClose(th));
                     }
                     if !link_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(link_h);
+                        let _ = crate::syscall::nt::NtClose(link_h);
                     }
                     if !dir_h.is_null() {
-                        let _ = crate::svc::nt::NtClose(dir_h);
+                        let _ = crate::syscall::nt::NtClose(dir_h);
                     }
                     (
                         if s_dir == STATUS_SUCCESS {
@@ -5194,7 +5309,7 @@ nk_harden_ss_end:
                     brk_ptr.write(1);
                     po_log_ptr.write([0xDEAD_BEEF, 1]);
                     as_user_mode(|| {
-                        crate::svc::nt::NtPowerInformation(
+                        crate::syscall::nt::NtPowerInformation(
                             24, // SystemPowerLoggingEntry
                             po_log_ptr.cast(),
                             8,
@@ -5211,9 +5326,9 @@ nk_harden_ss_end:
                 let st_rt_thr = as_user_mode(|| {
                     // SAFETY: `prio_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtSetInformationThread(
+                        crate::syscall::nt::NtSetInformationThread(
                             nk_ntabi::ob::Handle::CURRENT_THREAD,
-                            nk_ps::info::THREAD_PRIORITY,
+                            nk_process::info::THREAD_PRIORITY,
                             prio_ptr.cast(),
                             4,
                         )
@@ -5222,7 +5337,7 @@ nk_harden_ss_end:
                 let st_rt_proc = as_user_mode(|| {
                     // SAFETY: `cls_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtSetInformationProcess(
+                        crate::syscall::nt::NtSetInformationProcess(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             18, // ProcessPriorityClass
                             cls_ptr.cast(),
@@ -5233,7 +5348,7 @@ nk_harden_ss_end:
                 let st_brk = as_user_mode(|| {
                     // SAFETY: `brk_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtSetInformationProcess(
+                        crate::syscall::nt::NtSetInformationProcess(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             29, // ProcessBreakOnTermination
                             brk_ptr.cast(),
@@ -5243,7 +5358,7 @@ nk_harden_ss_end:
                 });
                 // SAFETY: revert impersonation.
                 unsafe {
-                    crate::se::impersonate::set(cur_thr, None);
+                    crate::security::impersonate::set(cur_thr, None);
                 }
                 drop(unpriv_tok);
                 if st_tm_setup != STATUS_SUCCESS {
@@ -5271,7 +5386,7 @@ nk_harden_ss_end:
                 let st_mit_set = as_user_mode(|| {
                     // SAFETY: `mit_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtSetInformationProcess(
+                        crate::syscall::nt::NtSetInformationProcess(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             52, // ProcessMitigationPolicy
                             mit_ptr.cast(),
@@ -5284,7 +5399,7 @@ nk_harden_ss_end:
                 let st_mit_clr = as_user_mode(|| {
                     // SAFETY: `mit_ptr` is mapped user memory.
                     unsafe {
-                        crate::svc::nt::NtSetInformationProcess(
+                        crate::syscall::nt::NtSetInformationProcess(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             52, // ProcessMitigationPolicy
                             mit_ptr.cast(),
@@ -5301,7 +5416,7 @@ nk_harden_ss_end:
                 let st_self_cookie = as_user_mode(|| {
                     // SAFETY: `cookie_ptr` is mapped writable user memory.
                     unsafe {
-                        crate::svc::nt::NtQueryInformationProcess(
+                        crate::syscall::nt::NtQueryInformationProcess(
                             nk_ntabi::ob::Handle::CURRENT_PROCESS,
                             36, // ProcessCookie
                             cookie_ptr.cast(),
@@ -5312,10 +5427,10 @@ nk_harden_ss_end:
                 });
                 // SAFETY: `process::system()` is live forever.
                 let other_h = unsafe {
-                    crate::ob::handle::open_with(
+                    crate::object::handle::open_with(
                         process::system().cast(),
                         0x001F_FFFF,
-                        nk_ob::handles::Attributes::default(),
+                        nk_object::handles::Attributes::default(),
                         false,
                     )
                 }
@@ -5323,7 +5438,7 @@ nk_harden_ss_end:
                 let st_other_cookie = as_user_mode(|| {
                     // SAFETY: `cookie_ptr` is mapped writable user memory.
                     unsafe {
-                        crate::svc::nt::NtQueryInformationProcess(
+                        crate::syscall::nt::NtQueryInformationProcess(
                             nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void),
                             36, // ProcessCookie
                             cookie_ptr.cast(),
@@ -5333,7 +5448,9 @@ nk_harden_ss_end:
                     }
                 });
                 let _ = as_user_mode(|| {
-                    crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_raw(other_h as *mut c_void))
+                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_raw(
+                        other_h as *mut c_void,
+                    ))
                 });
                 if st_self_cookie != STATUS_SUCCESS || st_other_cookie != STATUS_INVALID_PARAMETER {
                     return Err("ProcessCookie was not restricted to current process");
@@ -5344,7 +5461,7 @@ nk_harden_ss_end:
                 let st_ent = as_user_mode(|| {
                     // SAFETY: `ent_ptr` is mapped writable user memory.
                     unsafe {
-                        crate::svc::nt::NtQuerySystemInformation(
+                        crate::syscall::nt::NtQuerySystemInformation(
                             nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS,
                             ent_ptr.cast(),
                             nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32,
@@ -5365,7 +5482,7 @@ nk_harden_ss_end:
                     let st_qe = as_user_mode(|| {
                         // SAFETY: mapped user pointer.
                         unsafe {
-                            crate::svc::nt::NtCreateEvent(
+                            crate::syscall::nt::NtCreateEvent(
                                 qobj_ev_slot,
                                 0x001F_0003,
                                 core::ptr::null(),
@@ -5384,7 +5501,7 @@ nk_harden_ss_end:
                     let st_qobj_oom = as_user_mode(|| {
                         // SAFETY: mapped writable user buffer.
                         unsafe {
-                            crate::svc::nt::NtQueryObject(
+                            crate::syscall::nt::NtQueryObject(
                                 qobj_ev,
                                 1, // ObjectNameInformation
                                 out_buf.cast(),
@@ -5394,7 +5511,7 @@ nk_harden_ss_end:
                         }
                     });
                     let _ = crate::testhooks::unwatch();
-                    let _ = as_user_mode(|| crate::svc::nt::NtClose(qobj_ev));
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(qobj_ev));
                     if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
                         return Err(
                             "NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
@@ -5406,7 +5523,7 @@ nk_harden_ss_end:
                     let st_pimg_oom = as_user_mode(|| {
                         // SAFETY: mapped writable user buffer.
                         unsafe {
-                            crate::svc::nt::NtQueryInformationProcess(
+                            crate::syscall::nt::NtQueryInformationProcess(
                                 nk_ntabi::ob::Handle::CURRENT_PROCESS,
                                 27, // ProcessImageFileName
                                 out_buf.cast(),
@@ -5434,7 +5551,7 @@ nk_harden_ss_end:
                     crate::testhooks::watch(1);
                     let st_atom_oom = as_user_mode(|| {
                         // SAFETY: mapped user pointers.
-                        unsafe { crate::svc::nt::NtAddAtomEx(atom_name.cast(), 4, atom_out, 0) }
+                        unsafe { crate::syscall::nt::NtAddAtomEx(atom_name.cast(), 4, atom_out, 0) }
                     });
                     let _ = crate::testhooks::unwatch();
                     if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
@@ -5451,7 +5568,7 @@ nk_harden_ss_end:
                     let st_wait_oom = as_user_mode(|| {
                         // SAFETY: mapped user pointers.
                         unsafe {
-                            crate::svc::nt::NtWaitForMultipleObjects(
+                            crate::syscall::nt::NtWaitForMultipleObjects(
                                 1,
                                 wait_arr.cast(),
                                 1,
@@ -5515,7 +5632,7 @@ nk_harden_ss_end:
                                 SecurityQualityOfService: core::ptr::null_mut(),
                             });
                             let st_ck = as_user_mode(|| {
-                                crate::svc::nt::NtCreateKey(
+                                crate::syscall::nt::NtCreateKey(
                                     k_h,
                                     0x000F_003F,
                                     k_oa,
@@ -5537,7 +5654,14 @@ nk_harden_ss_end:
                             });
                             core::ptr::write_bytes(v_data, 0x5A, 256);
                             let st_sv = as_user_mode(|| {
-                                crate::svc::nt::NtSetValueKey(kh, v_us, 0, 3, v_data.cast(), 256)
+                                crate::syscall::nt::NtSetValueKey(
+                                    kh,
+                                    v_us,
+                                    0,
+                                    3,
+                                    v_data.cast(),
+                                    256,
+                                )
                             });
                             let mut err = (st_sv != STATUS_SUCCESS)
                                 .then_some("NtSetValueKey for QMVK OOM test failed");
@@ -5560,7 +5684,7 @@ nk_harden_ss_end:
                                         req_ptr.write(0);
                                         crate::testhooks::watch(k);
                                         let st = as_user_mode(|| {
-                                            crate::svc::nt::NtQueryMultipleValueKey(
+                                            crate::syscall::nt::NtQueryMultipleValueKey(
                                                 kh,
                                                 entries_ptr.cast(),
                                                 2,
@@ -5582,8 +5706,8 @@ nk_harden_ss_end:
                                     }
                                 }
                             }
-                            let _ = as_user_mode(|| crate::svc::nt::NtDeleteKey(kh));
-                            let _ = as_user_mode(|| crate::svc::nt::NtClose(kh));
+                            let _ = as_user_mode(|| crate::syscall::nt::NtDeleteKey(kh));
+                            let _ = as_user_mode(|| crate::syscall::nt::NtClose(kh));
                             match err {
                                 Some(e) => Err(e),
                                 None => Ok(()),
@@ -5662,7 +5786,7 @@ nk_harden_ss_end:
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
                 let mut pattr: ALPC_PORT_ATTRIBUTES =
-                    <ALPC_PORT_ATTRIBUTES as crate::svc::pod::FromBytes>::read_from(
+                    <ALPC_PORT_ATTRIBUTES as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<ALPC_PORT_ATTRIBUTES>()],
                     )
                     .ok_or("zero ALPC_PORT_ATTRIBUTES")?;
@@ -5670,7 +5794,7 @@ nk_harden_ss_end:
                 let mut srv_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel pointers.
                 if unsafe {
-                    crate::svc::nt::NtAlpcCreatePort(
+                    crate::syscall::nt::NtAlpcCreatePort(
                         &raw mut srv_port,
                         &raw const oa_srv,
                         &raw const pattr,
@@ -5686,7 +5810,7 @@ nk_harden_ss_end:
                 fn accept_worker(srv_addr: usize) {
                     let srv = nk_ntabi::ob::Handle::from_usize(srv_addr);
                     let Some(mut conn_msg) =
-                        <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                             &[0u8; size_of::<PORT_MESSAGE>()],
                         )
                     else {
@@ -5695,7 +5819,7 @@ nk_harden_ss_end:
                     let mut rlen = size_of::<PORT_MESSAGE>();
                     // SAFETY: kernel pointers.
                     let st = unsafe {
-                        crate::svc::nt::NtAlpcSendWaitReceivePort(
+                        crate::syscall::nt::NtAlpcSendWaitReceivePort(
                             srv,
                             0,
                             core::ptr::null_mut(),
@@ -5718,7 +5842,7 @@ nk_harden_ss_end:
                         let mut comm = nk_ntabi::ob::Handle::NULL;
                         // SAFETY: kernel pointers.
                         let _ = unsafe {
-                            crate::svc::nt::NtAlpcAcceptConnectPort(
+                            crate::syscall::nt::NtAlpcAcceptConnectPort(
                                 &raw mut comm,
                                 srv,
                                 0,
@@ -5736,11 +5860,11 @@ nk_harden_ss_end:
                 // Before accepting, verify mismatched `RequiredServerSid` and
                 // `ServerSecurityRequirements` are rejected with `STATUS_SERVER_SID_MISMATCH`.
                 {
-                    let bad_sid = nk_se::token::Token::anonymous().user.sid;
+                    let bad_sid = nk_security::token::Token::anonymous().user.sid;
                     // `NtAlpcConnectPortEx` evaluates `ServerSecurityRequirements`
                     // as a DACL access check against the server port's creator token
                     // (`PORT_CONNECT`): allowing only Anonymous denies our SYSTEM port.
-                    let bad_sd = nk_se::sddl::parse("O:SYG:SYD:(A;;0x1;;;AN)")
+                    let bad_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x1;;;AN)")
                         .map_err(|_| "sddl parse D:(A;;0x1;;;AN) failed")?;
                     let mut conn_oa = OBJECT_ATTRIBUTES {
                         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -5759,8 +5883,9 @@ nk_harden_ss_end:
                         ContextTrackingMode: 0,
                         EffectiveOnly: 0,
                     };
-                    let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
-                        .ok_or("failed to create anonymous token for ALPC spoof test")?;
+                    let anon_tok =
+                        crate::security::token::create(nk_security::token::Token::anonymous())
+                            .ok_or("failed to create anonymous token for ALPC spoof test")?;
                     let spoof_name: Vec<u16> = "\\NkAlpcImpSpoofTest".encode_utf16().collect();
                     let spoof_us = nk_ntabi::io::UNICODE_STRING {
                         Length: (spoof_name.len() * 2) as u16,
@@ -5778,10 +5903,10 @@ nk_harden_ss_end:
                     let mut spoof_srv = nk_ntabi::ob::Handle::NULL;
                     let mut spoof_cli1 = nk_ntabi::ob::Handle::NULL;
                     let mut spoof_cli2 = nk_ntabi::ob::Handle::NULL;
-                    let cur_thr = crate::ke::thread::current();
+                    let cur_thr = crate::kcore::thread::current();
                     // SAFETY: local kernel buffers for connect calls with mismatched server SID.
                     let (st_bad_alpc, st_bad_ex, st_bad_lpc, st_spoof_sid, st_spoof_sd) = unsafe {
-                        let s1 = crate::svc::nt::NtAlpcConnectPort(
+                        let s1 = crate::syscall::nt::NtAlpcConnectPort(
                             &raw mut dummy_h,
                             &raw const name_us,
                             core::ptr::null(),
@@ -5794,7 +5919,7 @@ nk_harden_ss_end:
                             core::ptr::null_mut(),
                             core::ptr::null(),
                         );
-                        let s2 = crate::svc::nt::NtAlpcConnectPortEx(
+                        let s2 = crate::syscall::nt::NtAlpcConnectPortEx(
                             &raw mut dummy_h2,
                             &raw mut conn_oa,
                             core::ptr::null(),
@@ -5807,7 +5932,7 @@ nk_harden_ss_end:
                             core::ptr::null_mut(),
                             core::ptr::null(),
                         );
-                        let s3 = crate::svc::nt::NtSecureConnectPort(
+                        let s3 = crate::syscall::nt::NtSecureConnectPort(
                             &raw mut dummy_h3,
                             &raw const name_us,
                             &raw const qos,
@@ -5821,20 +5946,20 @@ nk_harden_ss_end:
                         // Creating a port while impersonating at `SecurityIdentification`
                         // must NOT adopt the impersonation token as the server port's
                         // identity for `RequiredServerSid` or `ServerSecurityRequirements`.
-                        let _ = crate::se::impersonate::PsImpersonateClient(
+                        let _ = crate::security::impersonate::PsImpersonateClient(
                             cur_thr,
                             anon_tok.as_ptr(),
                             0,
                             0,
                             1, // SecurityIdentification
                         );
-                        let _ = crate::svc::nt::NtAlpcCreatePort(
+                        let _ = crate::syscall::nt::NtAlpcCreatePort(
                             &raw mut spoof_srv,
                             &raw const spoof_oa,
                             &raw const pattr,
                         );
-                        crate::se::impersonate::PsRevertToSelf();
-                        let s4 = crate::svc::nt::NtAlpcConnectPort(
+                        crate::security::impersonate::PsRevertToSelf();
+                        let s4 = crate::syscall::nt::NtAlpcConnectPort(
                             &raw mut spoof_cli1,
                             &raw const spoof_us,
                             core::ptr::null(),
@@ -5847,7 +5972,7 @@ nk_harden_ss_end:
                             core::ptr::null_mut(),
                             core::ptr::null(),
                         );
-                        let s5 = crate::svc::nt::NtAlpcConnectPortEx(
+                        let s5 = crate::syscall::nt::NtAlpcConnectPortEx(
                             &raw mut spoof_cli2,
                             &raw mut spoof_oa,
                             core::ptr::null(),
@@ -5866,14 +5991,14 @@ nk_harden_ss_end:
                         dummy_h, dummy_h2, dummy_h3, spoof_cli1, spoof_cli2, spoof_srv,
                     ] {
                         if !h.is_null() {
-                            let _ = crate::svc::nt::NtClose(h);
+                            let _ = crate::syscall::nt::NtClose(h);
                         }
                     }
                     if st_bad_alpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_bad_ex != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_bad_lpc != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                     {
-                        let _ = crate::svc::nt::NtClose(srv_port);
+                        let _ = crate::syscall::nt::NtClose(srv_port);
                         return Err(
                             "ALPC/LPC connect ignored mismatched RequiredServerSid/ServerSecurityRequirements",
                         );
@@ -5881,24 +6006,24 @@ nk_harden_ss_end:
                     if st_spoof_sid != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                         || st_spoof_sd != nk_ntabi::status::STATUS_SERVER_SID_MISMATCH
                     {
-                        let _ = crate::svc::nt::NtClose(srv_port);
+                        let _ = crate::syscall::nt::NtClose(srv_port);
                         return Err(
                             "ALPC server port adopted SecurityIdentification impersonation token as server identity",
                         );
                     }
                 }
-                let before_t = crate::ke::thread::count();
-                let _ = crate::ke::thread::create(
+                let before_t = crate::kcore::thread::count();
+                let _ = crate::kcore::thread::create(
                     accept_worker,
                     srv_port.as_usize(),
-                    crate::ke::thread::NORMAL_PRIORITY,
-                    crate::ke::thread::ANYWHERE,
+                    crate::kcore::thread::NORMAL_PRIORITY,
+                    crate::kcore::thread::ANYWHERE,
                 )
                 .map_err(|_| "ALPC abandon test: thread create failed")?;
                 let mut cli_port = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: kernel pointers.
                 let st_conn = unsafe {
-                    crate::svc::nt::NtAlpcConnectPort(
+                    crate::syscall::nt::NtAlpcConnectPort(
                         &raw mut cli_port,
                         &raw const name_us,
                         core::ptr::null(),
@@ -5912,22 +6037,22 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                crate::ke::thread::settle(before_t);
+                crate::kcore::thread::settle(before_t);
                 let comm_port =
                     nk_ntabi::ob::Handle::from_usize(ACCEPT_DONE.load(Ordering::Acquire));
                 if st_conn != STATUS_SUCCESS || comm_port.is_null() {
                     if !cli_port.is_null() {
-                        let _ = crate::svc::nt::NtClose(cli_port);
+                        let _ = crate::syscall::nt::NtClose(cli_port);
                     }
                     if !comm_port.is_null() {
-                        let _ = crate::svc::nt::NtClose(comm_port);
+                        let _ = crate::syscall::nt::NtClose(comm_port);
                     }
-                    let _ = crate::svc::nt::NtClose(srv_port);
+                    let _ = crate::syscall::nt::NtClose(srv_port);
                     return Err("ALPC abandon test: connect failed");
                 }
                 // Client sends a sync request with a 1ms timeout and abandons it.
                 let mut req: PORT_MESSAGE =
-                    <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                    <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<PORT_MESSAGE>()],
                     )
                     .ok_or("zero PORT_MESSAGE")?;
@@ -5937,7 +6062,7 @@ nk_harden_ss_end:
                 let short_to: i64 = -10_000; // 1 ms
                 // SAFETY: kernel pointers.
                 let st_req = unsafe {
-                    crate::svc::nt::NtAlpcSendWaitReceivePort(
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         cli_port,
                         ALPC_MSGFLG_SYNC_REQUEST,
                         &raw mut req,
@@ -5950,14 +6075,14 @@ nk_harden_ss_end:
                 };
                 // Server receives the now-abandoned request and tries to reply.
                 let mut srv_msg: PORT_MESSAGE =
-                    <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                    <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<PORT_MESSAGE>()],
                     )
                     .ok_or("zero PORT_MESSAGE")?;
                 let mut srv_len = size_of::<PORT_MESSAGE>();
                 // SAFETY: kernel pointers.
                 let st_recv = unsafe {
-                    crate::svc::nt::NtAlpcSendWaitReceivePort(
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         srv_port,
                         0,
                         core::ptr::null_mut(),
@@ -5973,7 +6098,7 @@ nk_harden_ss_end:
                     // and MUST remove the `DELIVERED_SENDERS` entry.
                     // SAFETY: kernel pointers.
                     let _ = unsafe {
-                        crate::svc::nt::NtAlpcSendWaitReceivePort(
+                        crate::syscall::nt::NtAlpcSendWaitReceivePort(
                             comm_port,
                             ALPC_MSGFLG_REPLY_MESSAGE,
                             &raw mut srv_msg,
@@ -5994,7 +6119,7 @@ nk_harden_ss_end:
                     payload: [u8; 240],
                 }
                 let mut big_msg = OversizedMsg {
-                    hdr: <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                    hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                         &[0u8; size_of::<PORT_MESSAGE>()],
                     )
                     .ok_or("zero PORT_MESSAGE")?,
@@ -6004,7 +6129,7 @@ nk_harden_ss_end:
                 big_msg.hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 240) as u16;
                 // SAFETY: kernel stack buffer matching `TotalLength`.
                 let st_big = unsafe {
-                    crate::svc::nt::NtAlpcSendWaitReceivePort(
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
                         cli_port,
                         0,
                         &raw mut big_msg.hdr,
@@ -6015,9 +6140,9 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                let _ = crate::svc::nt::NtClose(cli_port);
-                let _ = crate::svc::nt::NtClose(comm_port);
-                let _ = crate::svc::nt::NtClose(srv_port);
+                let _ = crate::syscall::nt::NtClose(cli_port);
+                let _ = crate::syscall::nt::NtClose(comm_port);
+                let _ = crate::syscall::nt::NtClose(srv_port);
                 if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
                     return Err(
                         "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",
@@ -6050,7 +6175,7 @@ nk_harden_ss_end:
                     let mut cap_srv = nk_ntabi::ob::Handle::NULL;
                     // SAFETY: kernel pointers; null `PortAttributes` gives default 65536 max.
                     if unsafe {
-                        crate::svc::nt::NtAlpcCreatePort(
+                        crate::syscall::nt::NtAlpcCreatePort(
                             &raw mut cap_srv,
                             &raw const cap_oa,
                             core::ptr::null(),
@@ -6069,7 +6194,7 @@ nk_harden_ss_end:
                             data: [u8; 32],
                         }
                         let srv = nk_ntabi::ob::Handle::from_usize(srv_addr);
-                        let Some(hdr) = <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        let Some(hdr) = <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                             &[0u8; size_of::<PORT_MESSAGE>()],
                         ) else {
                             return;
@@ -6081,7 +6206,7 @@ nk_harden_ss_end:
                         let mut rlen = size_of::<ReplyMsg>();
                         // SAFETY: kernel pointers.
                         let st = unsafe {
-                            crate::svc::nt::NtAlpcSendWaitReceivePort(
+                            crate::syscall::nt::NtAlpcSendWaitReceivePort(
                                 srv,
                                 0,
                                 core::ptr::null_mut(),
@@ -6107,7 +6232,7 @@ nk_harden_ss_end:
                             let mut comm = nk_ntabi::ob::Handle::NULL;
                             // SAFETY: kernel pointers.
                             let _ = unsafe {
-                                crate::svc::nt::NtAlpcAcceptConnectPort(
+                                crate::syscall::nt::NtAlpcAcceptConnectPort(
                                     &raw mut comm,
                                     srv,
                                     0,
@@ -6122,12 +6247,12 @@ nk_harden_ss_end:
                             CAP_COMM.store(comm.as_usize(), Ordering::Release);
                         }
                     }
-                    let before_cap_t = crate::ke::thread::count();
-                    let _ = crate::ke::thread::create(
+                    let before_cap_t = crate::kcore::thread::count();
+                    let _ = crate::kcore::thread::create(
                         cap_accept_worker,
                         cap_srv.as_usize(),
-                        crate::ke::thread::NORMAL_PRIORITY,
-                        crate::ke::thread::ANYWHERE,
+                        crate::kcore::thread::NORMAL_PRIORITY,
+                        crate::kcore::thread::ANYWHERE,
                     )
                     .map_err(|_| "ALPC connect cap test: thread create failed")?;
                     #[repr(C)]
@@ -6137,7 +6262,7 @@ nk_harden_ss_end:
                         sentinel: [u8; 32],
                     }
                     let mut small_conn = GuardedSmallConn {
-                        hdr: <PORT_MESSAGE as crate::svc::pod::FromBytes>::read_from(
+                        hdr: <PORT_MESSAGE as crate::syscall::pod::FromBytes>::read_from(
                             &[0u8; size_of::<PORT_MESSAGE>()],
                         )
                         .ok_or("zero PORT_MESSAGE")?,
@@ -6149,7 +6274,7 @@ nk_harden_ss_end:
                     let mut cap_cli = nk_ntabi::ob::Handle::NULL;
                     // SAFETY: kernel pointers; null `BufferLength` must fall back to `TotalLength`.
                     let st_cap = unsafe {
-                        crate::svc::nt::NtAlpcConnectPort(
+                        crate::syscall::nt::NtAlpcConnectPort(
                             &raw mut cap_cli,
                             &raw const cap_us,
                             core::ptr::null(),
@@ -6163,16 +6288,16 @@ nk_harden_ss_end:
                             core::ptr::null(),
                         )
                     };
-                    crate::ke::thread::settle(before_cap_t);
+                    crate::kcore::thread::settle(before_cap_t);
                     let cap_comm =
                         nk_ntabi::ob::Handle::from_usize(CAP_COMM.load(Ordering::Acquire));
                     if !cap_cli.is_null() {
-                        let _ = crate::svc::nt::NtClose(cap_cli);
+                        let _ = crate::syscall::nt::NtClose(cap_cli);
                     }
                     if !cap_comm.is_null() {
-                        let _ = crate::svc::nt::NtClose(cap_comm);
+                        let _ = crate::syscall::nt::NtClose(cap_comm);
                     }
-                    let _ = crate::svc::nt::NtClose(cap_srv);
+                    let _ = crate::syscall::nt::NtClose(cap_srv);
                     if st_cap != nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
                         || small_conn.sentinel != [0xCC; 32]
                     {
@@ -6241,7 +6366,7 @@ nk_harden_ss_end:
                                 &raw const (*sc).pattr,
                             );
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcCreatePort(srv_h_p, oa_p, pattr_p)
+                                crate::syscall::nt::NtAlpcCreatePort(srv_h_p, oa_p, pattr_p)
                             }) != STATUS_SUCCESS
                             {
                                 return Err("ALPC handle-type test: NtAlpcCreatePort failed");
@@ -6252,7 +6377,7 @@ nk_harden_ss_end:
                                 &raw const (*sc).to,
                             );
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcConnectPort(
+                                crate::syscall::nt::NtAlpcConnectPort(
                                     cli_h_p,
                                     name_us_p,
                                     core::ptr::null(),
@@ -6273,7 +6398,7 @@ nk_harden_ss_end:
                             let (srv_h, rmsg_p, rlen_p) =
                                 ((*sc).srv_h, &raw mut (*sc).rmsg, &raw mut (*sc).rlen);
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                crate::syscall::nt::NtAlpcSendWaitReceivePort(
                                     srv_h,
                                     0,
                                     core::ptr::null_mut(),
@@ -6289,7 +6414,7 @@ nk_harden_ss_end:
                             }
                             let comm_h_p = &raw mut (*sc).comm_h;
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcAcceptConnectPort(
+                                crate::syscall::nt::NtAlpcAcceptConnectPort(
                                     comm_h_p,
                                     srv_h,
                                     0,
@@ -6306,7 +6431,7 @@ nk_harden_ss_end:
                             }
                             let ev_h_p = &raw mut (*sc).ev_h;
                             if as_user_mode(|| {
-                                crate::svc::nt::NtCreateEvent(
+                                crate::syscall::nt::NtCreateEvent(
                                     ev_h_p,
                                     0x001F_0003,
                                     core::ptr::null(),
@@ -6341,7 +6466,7 @@ nk_harden_ss_end:
                                 &raw mut (*sc).r_hdr,
                             );
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                crate::syscall::nt::NtAlpcSendWaitReceivePort(
                                     cli_h,
                                     0,
                                     smsg_p,
@@ -6356,7 +6481,7 @@ nk_harden_ss_end:
                                 return Err("ALPC handle-type test: send failed");
                             }
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcSendWaitReceivePort(
+                                crate::syscall::nt::NtAlpcSendWaitReceivePort(
                                     srv_h,
                                     0,
                                     core::ptr::null_mut(),
@@ -6373,7 +6498,7 @@ nk_harden_ss_end:
                             let (hi_p, hi_ret_p) =
                                 ((&raw mut (*sc).hi).cast(), &raw mut (*sc).hi_ret);
                             if as_user_mode(|| {
-                                crate::svc::nt::NtAlpcQueryInformationMessage(
+                                crate::syscall::nt::NtAlpcQueryInformationMessage(
                                     srv_h,
                                     rmsg_p,
                                     nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_INFORMATION,
@@ -6389,7 +6514,7 @@ nk_harden_ss_end:
                             let dup_h = (*sc).hi.Handle;
                             if dup_h != 0 {
                                 let _ = as_user_mode(|| {
-                                    crate::svc::nt::NtClose(nk_ntabi::ob::Handle::from_u64(
+                                    crate::syscall::nt::NtClose(nk_ntabi::ob::Handle::from_u64(
                                         u64::from(dup_h),
                                     ))
                                 });
@@ -6400,7 +6525,7 @@ nk_harden_ss_end:
                         as_user_mode(|| {
                             for h in handles {
                                 if !h.is_null() {
-                                    let _ = crate::svc::nt::NtClose(h);
+                                    let _ = crate::syscall::nt::NtClose(h);
                                 }
                             }
                         });
@@ -6417,16 +6542,16 @@ nk_harden_ss_end:
 
         // 14. Cross-process `thaw_transactions`: a process holding no freeze must
         //     receive `STATUS_NOT_LOCKED` and must NOT release another process's hold.
-        crate::tm::freeze_transactions(None, false);
+        crate::transaction::freeze_transactions(None, false);
         let cross_thaw =
             with_attached_proc(b"h-thaw.exe", |_other_proc| -> Result<(), &'static str> {
-                let st = crate::tm::thaw_transactions();
+                let st = crate::transaction::thaw_transactions();
                 if st != STATUS_NOT_LOCKED {
                     return Err("thaw_transactions released another process's freeze hold");
                 }
                 Ok(())
             });
-        let owner_thaw = crate::tm::thaw_transactions();
+        let owner_thaw = crate::transaction::thaw_transactions();
         cross_thaw??;
         if owner_thaw != STATUS_SUCCESS {
             return Err("owner process could not thaw its own freeze hold");
@@ -6443,7 +6568,7 @@ nk_harden_ss_end:
         // 1. Concurrent/repeat `fault_system_view` on an already-mapped page
         //    must return `Some(Ok(()))` without `AlreadyMapped` or share leaks.
         let mut sec_h = nk_ntabi::ob::Handle::NULL;
-        let max_sz: i64 = (2 * mm::PAGE_SIZE) as i64;
+        let max_sz: i64 = (2 * memory::PAGE_SIZE) as i64;
         // SAFETY: kernel pointers for `ZwCreateSection`.
         let st = unsafe {
             zw::ZwCreateSection(
@@ -6461,33 +6586,33 @@ nk_harden_ss_end:
         }
         let sec_obj = handle::reference(sec_h.as_u64(), Some(&object::SECTION_TYPE))
             .map_err(|_| "reference SEC_RESERVE section failed")?
-            .downcast::<mm::section::Section>()
+            .downcast::<memory::section::Section>()
             .map_err(|_| "SEC_RESERVE section wrong type")?;
         let mut view_base: *mut c_void = core::ptr::null_mut();
         let mut view_sz: usize = 0;
         // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
         let st = unsafe {
-            mm::session::MmMapViewInSystemSpace(
+            memory::session::MmMapViewInSystemSpace(
                 sec_obj.as_ptr().cast(),
                 &raw mut view_base,
                 &raw mut view_sz,
             )
         };
         if st != STATUS_SUCCESS {
-            let _ = crate::svc::nt::NtClose(sec_h);
+            let _ = crate::syscall::nt::NtClose(sec_h);
             return Err("MmMapViewInSystemSpace(SEC_RESERVE) failed");
         }
         // Commit page 0 via `section_share_frame` then release our temporary share,
         // leaving page 0 committed in the section's backing table.
         // SAFETY: `sec_obj` pins the section object.
-        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.as_ptr(), 0) }
+        let committed_pa = unsafe { memory::view::section_share_frame(sec_obj.as_ptr(), 0) }
             .map_err(|_| "section_share_frame(0) failed")?;
         // SAFETY: `sec_obj` pins the section object.
-        unsafe { mm::view::section_unshare_frame(sec_obj.as_ptr(), 0, committed_pa) };
+        unsafe { memory::view::section_unshare_frame(sec_obj.as_ptr(), 0, committed_pa) };
 
         let va0 = view_base.addr() as u64;
-        let f1 = mm::session::fault_system_view(va0, false);
-        let f2 = mm::session::fault_system_view(va0, false);
+        let f1 = memory::session::fault_system_view(va0, false);
+        let f2 = memory::session::fault_system_view(va0, false);
         // Regression: `MmProbeAndLockPages` + `MmUnlockPages` on a
         // committed `PROTOTYPE` system-space view page must balance
         // `ControlArea.locked_pages` and PFN refcount without underflowing.
@@ -6496,7 +6621,7 @@ nk_harden_ss_end:
             let mdl = unsafe {
                 crate::io::mdl::IoAllocateMdl(
                     view_base,
-                    mm::PAGE_SIZE as u32,
+                    memory::PAGE_SIZE as u32,
                     0,
                     0,
                     core::ptr::null_mut(),
@@ -6509,7 +6634,7 @@ nk_harden_ss_end:
                 let ok = unsafe {
                     crate::io::mdl::probe_and_lock(
                         mdl,
-                        crate::svc::capture::PreviousMode::Kernel,
+                        crate::syscall::capture::PreviousMode::Kernel,
                         0,
                     )
                     .is_ok()
@@ -6523,9 +6648,9 @@ nk_harden_ss_end:
                 ok
             }
         };
-        let unmap_st = mm::session::MmUnmapViewInSystemSpace(view_base);
+        let unmap_st = memory::session::MmUnmapViewInSystemSpace(view_base);
         drop(sec_obj);
-        let _ = crate::svc::nt::NtClose(sec_h);
+        let _ = crate::syscall::nt::NtClose(sec_h);
         if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
             return Err("repeat fault_system_view on already-mapped page failed");
         }
@@ -6540,9 +6665,9 @@ nk_harden_ss_end:
         // permanently closed so post-termination handle inserts fail with
         // `STATUS_PROCESS_IS_TERMINATING` (preventing self-ref leaks).
         {
-            let dead = crate::ps::process::create_minimal(
+            let dead = crate::process::process::create_minimal(
                 b"ob1.exe",
-                crate::ps::process::system_ref(),
+                crate::process::process::system_ref(),
                 false,
             )
             .map_err(|_| "create_minimal failed")?;
@@ -6553,7 +6678,7 @@ nk_harden_ss_end:
                     dead.as_ptr(),
                     dead.as_ptr().cast(),
                     0x001F_FFFF,
-                    nk_ob::handles::Attributes::default(),
+                    nk_object::handles::Attributes::default(),
                     false,
                     0,
                 )
@@ -6567,9 +6692,9 @@ nk_harden_ss_end:
         // 2. Rollback of a >64-page system view (130 pages) must unshare every
         //    mapped page (pages 64..129 must not leak their share counts).
         const ROLLBACK_PAGES: usize = 130;
-        let frames_before = mm::pfn::free_plus_standby();
+        let frames_before = memory::pfn::free_plus_standby();
         let mut big_h = nk_ntabi::ob::Handle::NULL;
-        let big_sz: i64 = (ROLLBACK_PAGES * mm::PAGE_SIZE) as i64;
+        let big_sz: i64 = (ROLLBACK_PAGES * memory::PAGE_SIZE) as i64;
         // SAFETY: kernel pointers for `ZwCreateSection`.
         let st = unsafe {
             zw::ZwCreateSection(
@@ -6587,19 +6712,19 @@ nk_harden_ss_end:
         }
         let big_obj = handle::reference(big_h.as_u64(), Some(&object::SECTION_TYPE))
             .map_err(|_| "reference 130-page section failed")?
-            .downcast::<mm::section::Section>()
+            .downcast::<memory::section::Section>()
             .map_err(|_| "130-page section wrong type")?;
-        let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
+        let base = memory::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
         for i in 0..ROLLBACK_PAGES {
             // SAFETY: `big_obj` pins the section object.
-            let pa = unsafe { mm::view::section_share_frame(big_obj.as_ptr(), i as u64) }
+            let pa = unsafe { memory::view::section_share_frame(big_obj.as_ptr(), i as u64) }
                 .map_err(|_| "section_share_frame(rollback) failed")?;
-            mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
+            memory::map::map(base + (i * memory::PAGE_SIZE) as u64, pa, 1, Prot::RW)
                 .map_err(|_| "map::map(rollback) failed")?;
         }
         // SAFETY: we exclusively own the unpublished `base` VA reservation and pin `big_obj`.
         unsafe {
-            mm::session::unmap_and_unshare_system_range(
+            memory::session::unmap_and_unshare_system_range(
                 base,
                 ROLLBACK_PAGES,
                 ROLLBACK_PAGES,
@@ -6607,8 +6732,8 @@ nk_harden_ss_end:
             );
         }
         drop(big_obj);
-        let _ = crate::svc::nt::NtClose(big_h);
-        let frames_after = mm::pfn::free_plus_standby();
+        let _ = crate::syscall::nt::NtClose(big_h);
+        let frames_after = memory::pfn::free_plus_standby();
         if frames_after + 8 < frames_before {
             return Err("rollback of >64-page system view leaked physical frames");
         }
@@ -6617,7 +6742,7 @@ nk_harden_ss_end:
         //    decommit markers and uncharges commit accurately.
         with_attached_proc(b"h-decom.exe", |_proc| -> Result<(), &'static str> {
             let mut base: *mut c_void = core::ptr::null_mut();
-            let mut sz: usize = 8 * mm::PAGE_SIZE;
+            let mut sz: usize = 8 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode ZwAllocateVirtualMemory in attached process.
             let st = unsafe {
                 zw::ZwAllocateVirtualMemory(
@@ -6633,8 +6758,8 @@ nk_harden_ss_end:
                 return Err("ZwAllocateVirtualMemory(8 pages) failed");
             }
             // Decommit the middle 4 pages (without touching them first so PT is allocated).
-            let mut d_base = base.wrapping_byte_add(2 * mm::PAGE_SIZE);
-            let mut d_sz: usize = 4 * mm::PAGE_SIZE;
+            let mut d_base = base.wrapping_byte_add(2 * memory::PAGE_SIZE);
+            let mut d_sz: usize = 4 * memory::PAGE_SIZE;
             // SAFETY: kernel-mode ZwFreeVirtualMemory(MEM_DECOMMIT).
             let st_decom = unsafe {
                 zw::ZwFreeVirtualMemory(
@@ -6654,7 +6779,7 @@ nk_harden_ss_end:
             let st_q = unsafe {
                 zw::ZwQueryVirtualMemory(
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                    base.wrapping_byte_add(3 * mm::PAGE_SIZE),
+                    base.wrapping_byte_add(3 * memory::PAGE_SIZE),
                     0,
                     mbi.as_mut_ptr().cast(),
                     size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
@@ -6680,7 +6805,7 @@ nk_harden_ss_end:
             proc_ref.set_user_state(crate::testhooks::minimal_user_process_state());
             let state = proc_ref.user_state().ok_or("minimal user state missing")?;
             let _ = state.drain_thread_creation();
-            let res = crate::ps::user::create_thread(proc_ref, 0, 0, 0, 0, false, true, None);
+            let res = crate::process::user::create_thread(proc_ref, 0, 0, 0, 0, false, true, None);
             if res.err() != Some(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
                 return Err("create_thread did not return STATUS_PROCESS_IS_TERMINATING");
             }
@@ -6698,19 +6823,24 @@ nk_harden_ss_end:
             let mut h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: local kernel-stack buffers while attached to the test user process.
             let (st_open, st_protect, st_kclose) = unsafe {
-                let st_o =
-                    crate::svc::nt::NtCreateEvent(&raw mut h, 0x001F_0003, core::ptr::null(), 0, 0);
+                let st_o = crate::syscall::nt::NtCreateEvent(
+                    &raw mut h,
+                    0x001F_0003,
+                    core::ptr::null(),
+                    0,
+                    0,
+                );
                 let mut flags = [0u8, 1u8]; // Inherit = 0, ProtectFromClose = 1
-                let st_p = crate::svc::nt::NtSetInformationObject(
+                let st_p = crate::syscall::nt::NtSetInformationObject(
                     h,
                     4, // ObjectHandleFlagInformation
                     flags.as_ptr().cast(),
                     2,
                 );
-                let st_kc = crate::ob::handle::close(h.as_u64());
+                let st_kc = crate::object::handle::close(h.as_u64());
                 flags[1] = 0;
-                let _ = crate::svc::nt::NtSetInformationObject(h, 4, flags.as_ptr().cast(), 2);
-                let _ = crate::ob::handle::close(h.as_u64());
+                let _ = crate::syscall::nt::NtSetInformationObject(h, 4, flags.as_ptr().cast(), 2);
+                let _ = crate::object::handle::close(h.as_u64());
                 (st_o, st_p, st_kc)
             };
             if st_open != STATUS_SUCCESS || st_protect != STATUS_SUCCESS {
@@ -6731,7 +6861,7 @@ nk_harden_ss_end:
         //        clean up membership so subsequent work spawns a replacement.
         with_attached_proc(b"h-wfac.exe", |proc| -> Result<(), &'static str> {
             let mut stub_base: *mut c_void = core::ptr::null_mut();
-            let mut stub_sz: usize = mm::PAGE_SIZE;
+            let mut stub_sz: usize = memory::PAGE_SIZE;
             // SAFETY: attached to our fresh minimal test process; all pointers
             // are kernel-stack locals and `proc` is kept alive by `with_attached_proc`.
             let err: Result<(), &'static str> = unsafe {
@@ -6861,7 +6991,7 @@ nk_harden_ss_end:
                     // `NtWorkerFactoryWorkerReady`. Membership cleanup on thread
                     // exit must drop `total_worker_count` to 0 and clear the
                     // starting state so posting an IOCP packet spawns a replacement.
-                    if !crate::ps::user::terminate_other_threads(&*proc, 0) {
+                    if !crate::process::user::terminate_other_threads(&*proc, 0) {
                         return Err("terminate_other_threads did not reap initial worker");
                     }
                     if query_total(wf_h)? != 0 {
@@ -6891,10 +7021,10 @@ nk_harden_ss_end:
                         if create == 0 || pid != SD_NOTIFY_TARGET_PID.load(Ordering::Acquire) {
                             return;
                         }
-                        let mut th: *mut crate::ke::thread::Thread = core::ptr::null_mut();
+                        let mut th: *mut crate::kcore::thread::Thread = core::ptr::null_mut();
                         // SAFETY: `tid` was just published into PspCidTable.
                         let ok = unsafe {
-                            if crate::ps::cid::PsLookupThreadByThreadId(
+                            if crate::process::cid::PsLookupThreadByThreadId(
                                 core::ptr::without_provenance_mut(tid),
                                 &raw mut th,
                             ) != STATUS_SUCCESS
@@ -6904,26 +7034,28 @@ nk_harden_ss_end:
                             } else {
                                 // An empty DACL denies THREAD_TERMINATE (0x1) even for SYSTEM,
                                 // whereas the default SD grants SYSTEM THREAD_ALL_ACCESS.
-                                let denied = crate::ob::check_access(
+                                let denied = crate::object::check_access(
                                     th.cast(),
                                     0x1,
-                                    crate::svc::capture::PreviousMode::User,
+                                    crate::syscall::capture::PreviousMode::User,
                                     true,
                                 ) == Err(STATUS_ACCESS_DENIED);
-                                crate::ob::object::dereference(th.cast());
+                                crate::object::object::dereference(th.cast());
                                 denied
                             }
                         };
                         SD_NOTIFY_OBSERVED.store(if ok { 1 } else { 2 }, Ordering::Release);
                     }
 
-                    let empty_dacl_sd = nk_se::sddl::parse("O:SYG:SYD:P")
+                    let empty_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:P")
                         .map_err(|_| "SDDL parse failed for empty DACL")?;
                     SD_NOTIFY_TARGET_PID
                         .store(process::PsGetProcessId(proc).addr(), Ordering::Release);
                     SD_NOTIFY_OBSERVED.store(0, Ordering::Release);
                     let cb_ptr = sd_check_thread_notify as *const () as *mut c_void;
-                    if crate::ps::notify::PsSetCreateThreadNotifyRoutine(cb_ptr) != STATUS_SUCCESS {
+                    if crate::process::notify::PsSetCreateThreadNotifyRoutine(cb_ptr)
+                        != STATUS_SUCCESS
+                    {
                         return Err("PsSetCreateThreadNotifyRoutine failed");
                     }
                     let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
@@ -6948,7 +7080,7 @@ nk_harden_ss_end:
                         0,
                         core::ptr::null_mut(),
                     );
-                    let _ = crate::ps::notify::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
+                    let _ = crate::process::notify::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
                     if !th_h.is_null() {
                         let _ = zw::ZwTerminateThread(th_h, STATUS_SUCCESS);
                         let _ = zw::ZwClose(th_h);
@@ -6965,7 +7097,7 @@ nk_harden_ss_end:
                 })();
 
                 let _ = zw::ZwShutdownWorkerFactory(wf_h, core::ptr::null_mut());
-                let _ = crate::ps::user::terminate_other_threads(&*proc, 0);
+                let _ = crate::process::user::terminate_other_threads(&*proc, 0);
                 if let Some(s) = (&*proc).user_state() {
                     s.active_threads
                         .store(0, core::sync::atomic::Ordering::Release);

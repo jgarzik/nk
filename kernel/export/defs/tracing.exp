@@ -1,14 +1,14 @@
-# Exports implemented in `kernel/etw`.
+# Exports implemented in `kernel/tracing`.
 
-impl unsafe EtwActivityIdControl(u32, *mut nk_ntabi::etw::GUID) -> nk_ntabi::status::NTSTATUS => etw::EtwActivityIdControl
-impl safe_key EtwEventEnabled(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR) -> u8 => etw::EtwEventEnabled
-impl safe EtwProviderEnabled(nk_ntabi::etw::REGHANDLE, u8, u64) -> u8 => etw::EtwProviderEnabled
-impl unsafe EtwRegister(*const nk_ntabi::etw::GUID, Option<nk_ntabi::etw::ETW_ENABLE_CALLBACK>, *mut core::ffi::c_void, *mut nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => etw::EtwRegister
-impl unsafe EtwRegisterClassicProvider(*const nk_ntabi::etw::GUID, u32, Option<nk_ntabi::etw::ETW_CLASSIC_CALLBACK>, *mut core::ffi::c_void, *mut nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => etw::EtwRegisterClassicProvider
-impl unsafe EtwSetInformation(nk_ntabi::etw::REGHANDLE, u32, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => etw::EtwSetInformation
-impl safe EtwUnregister(nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => etw::EtwUnregister
-impl safe_key EtwWrite(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => etw::EtwWrite
-impl safe_key EtwWriteTransfer(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => etw::EtwWriteTransfer
-impl unsafe WmiQueryTraceInformation(u32, *mut core::ffi::c_void, u32, *mut u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => etw::WmiQueryTraceInformation
-impl safe_key WmiTraceMessage(u64, u32, *const nk_ntabi::etw::GUID, u16) -> nk_ntabi::status::NTSTATUS => etw::WmiTraceMessage
-impl safe_key WmiTraceMessageVa(u64, u32, *const nk_ntabi::etw::GUID, u16, *const u64) -> nk_ntabi::status::NTSTATUS => etw::WmiTraceMessageVa
+impl unsafe EtwActivityIdControl(u32, *mut nk_ntabi::etw::GUID) -> nk_ntabi::status::NTSTATUS => tracing::EtwActivityIdControl
+impl safe_key EtwEventEnabled(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR) -> u8 => tracing::EtwEventEnabled
+impl safe EtwProviderEnabled(nk_ntabi::etw::REGHANDLE, u8, u64) -> u8 => tracing::EtwProviderEnabled
+impl unsafe EtwRegister(*const nk_ntabi::etw::GUID, Option<nk_ntabi::etw::ETW_ENABLE_CALLBACK>, *mut core::ffi::c_void, *mut nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => tracing::EtwRegister
+impl unsafe EtwRegisterClassicProvider(*const nk_ntabi::etw::GUID, u32, Option<nk_ntabi::etw::ETW_CLASSIC_CALLBACK>, *mut core::ffi::c_void, *mut nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => tracing::EtwRegisterClassicProvider
+impl unsafe EtwSetInformation(nk_ntabi::etw::REGHANDLE, u32, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => tracing::EtwSetInformation
+impl safe EtwUnregister(nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => tracing::EtwUnregister
+impl safe_key EtwWrite(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => tracing::EtwWrite
+impl safe_key EtwWriteTransfer(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => tracing::EtwWriteTransfer
+impl unsafe WmiQueryTraceInformation(u32, *mut core::ffi::c_void, u32, *mut u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => tracing::WmiQueryTraceInformation
+impl safe_key WmiTraceMessage(u64, u32, *const nk_ntabi::etw::GUID, u16) -> nk_ntabi::status::NTSTATUS => tracing::WmiTraceMessage
+impl safe_key WmiTraceMessageVa(u64, u32, *const nk_ntabi::etw::GUID, u16, *const u64) -> nk_ntabi::status::NTSTATUS => tracing::WmiTraceMessageVa

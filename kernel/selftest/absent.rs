@@ -1,7 +1,7 @@
 //! Services of Windows that NK does not have, where the routine's own
 //! contract has an answer for "not here": the answer is that one.
 
-use crate::ex::shim;
+use crate::executive::shim;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
@@ -24,14 +24,15 @@ fn licence_values() -> Result<(), &'static str> {
     };
     let none = core::ptr::null_mut();
     // SAFETY: a counted string over a local; nothing is written.
-    let status =
-        unsafe { crate::svc::zw::ZwQueryLicenseValue(&raw const name, none, none.cast(), 0, none) };
+    let status = unsafe {
+        crate::syscall::zw::ZwQueryLicenseValue(&raw const name, none, none.cast(), 0, none)
+    };
     if status != STATUS_OBJECT_NAME_NOT_FOUND {
         return Err("a licence value NK does not hold was not reported as unknown");
     }
     // SAFETY: no string at all.
     let status = unsafe {
-        crate::svc::zw::ZwQueryLicenseValue(core::ptr::null(), none, none.cast(), 0, none)
+        crate::syscall::zw::ZwQueryLicenseValue(core::ptr::null(), none, none.cast(), 0, none)
     };
     if status != STATUS_INVALID_PARAMETER {
         return Err("a licence value without a name was not refused");
@@ -54,7 +55,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.licence-values", licence_values);
     r.check("ex.shim-engine", shim_engine);
     r.check("ex.secure-kernel", || {
-        if crate::ex::vsl::VslGetSecurePciEnabled() != 0 {
+        if crate::executive::vsl::VslGetSecurePciEnabled() != 0 {
             return Err("PCI devices were reported as guarded by a secure kernel");
         }
         Ok(())

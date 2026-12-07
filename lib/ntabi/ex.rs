@@ -7,15 +7,15 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
 
 /// `EX_PUSH_LOCK`: one atomic word the driver owns, zero when the lock is
-/// free. Its bits are `nk_ex::pushlock`'s.
+/// free. Its bits are `nk_executive::pushlock`'s.
 pub type EX_PUSH_LOCK = AtomicU64;
 
 /// `EX_RUNDOWN_REF`: one atomic word the driver owns, zero when new. Its
-/// bits are `nk_ex::rundown`'s.
+/// bits are `nk_executive::rundown`'s.
 pub type EX_RUNDOWN_REF = AtomicUsize;
 
 /// `EX_SPIN_LOCK`: an atomic 32-bit `LONG` the driver owns, zero when free.
-/// Its bits are `nk_ex::spinlock`'s.
+/// Its bits are `nk_executive::spinlock`'s.
 pub type EX_SPIN_LOCK = AtomicU32;
 
 /// `EX_RUNDOWN_REF_CACHE_AWARE`: run-down protection with a word a
@@ -48,7 +48,7 @@ pub struct SLIST_ENTRY {
 
 /// `SLIST_HEADER`: the head of a sequenced list, as its two atomic quadwords.
 /// The fields inside them (`HeaderX64`, and `HeaderArm64`, which has the
-/// same ones at the same bits) are `nk_ex::slist`'s.
+/// same ones at the same bits) are `nk_executive::slist`'s.
 #[repr(C, align(16))]
 pub struct SLIST_HEADER {
     pub Alignment: AtomicU64,

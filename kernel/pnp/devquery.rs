@@ -16,8 +16,8 @@
 
 use super::{node, registry};
 use crate::io::irp;
-use crate::ke::{Rank, SpinLock};
-use crate::svc::capture;
+use crate::kcore::{Rank, SpinLock};
+use crate::syscall::capture;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -27,14 +27,14 @@ use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, Subsection, SubsectionHold};
 use super::{PAGE_SIZE, phys_to_virt, pool};
 use crate::io::paging;
-use crate::ke::wait;
-use crate::ob::object::Opaque;
+use crate::kcore::wait;
+use crate::object::object::Opaque;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use nk_ke::LockedCell;
-use nk_mm::pfn::flag;
-use nk_mm::pte::Proto;
-use nk_mm::section::SUBSECTION_PAGES;
+use nk_kcore::LockedCell;
+use nk_memory::pfn::flag;
+use nk_memory::pte::Proto;
+use nk_memory::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{
     IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED,
 };
@@ -80,14 +80,14 @@ pub(crate) fn page_fault(
     user_mode: bool,
     interrupts: bool,
 ) -> Option<Result<(), NTSTATUS>> {
-    use crate::ke::seh::{ACCESS_EXECUTE, ACCESS_WRITE};
-    if !interrupts || crate::ke::irql::current() >= crate::ke::irql::DISPATCH_LEVEL {
+    use crate::kcore::seh::{ACCESS_EXECUTE, ACCESS_WRITE};
+    if !interrupts || crate::kcore::irql::current() >= crate::kcore::irql::DISPATCH_LEVEL {
         return None;
     }
     let access = match access {
-        ACCESS_WRITE => nk_mm::pte::Access::Write,
-        ACCESS_EXECUTE => nk_mm::pte::Access::Execute,
-        _ => nk_mm::pte::Access::Read,
+        ACCESS_WRITE => nk_memory::pte::Access::Write,
+        ACCESS_EXECUTE => nk_memory::pte::Access::Execute,
+        _ => nk_memory::pte::Access::Read,
     };
     // Run a fault resolver with interrupts re-enabled (safe because the fault
     // arrived below DISPATCH_LEVEL with interrupts previously enabled).
@@ -294,12 +294,12 @@ impl InPageOwned {
         unsafe {
             wait::init_event_raw(
                 (*block).event.as_ptr(),
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             wait::init_event_raw(
                 (*block).io_event.as_ptr(),
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             (*block).refs.store(1, Ordering::Relaxed);
@@ -322,7 +322,7 @@ impl Drop for InPageOwned {
             unsafe {
                 core::ptr::drop_in_place(&raw mut (*block).mdl);
                 if let Err(e) = pool::free(block.cast()) {
-                    crate::kd::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
+                    crate::debug::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
                 }
             }
         }
@@ -383,7 +383,7 @@ fn resolve_inner(
         let mut g = pfn::lock();
         let a = crate::arch::pt_arch();
         if let ResolveTarget::CacheView(v) = target
-            && nk_mm::pt::Arch::present(&a, v.load(Ordering::Acquire))
+            && nk_memory::pt::Arch::present(&a, v.load(Ordering::Acquire))
         {
             break Ok(Got::Resident);
         }
@@ -450,7 +450,7 @@ fn resolve_inner(
                     break hard_fault(g, ss_ref, index, target, taken);
                 }
             },
-            Proto::Zero | Proto::Pagefile { .. } => crate::kd::bugcheck(format_args!(
+            Proto::Zero | Proto::Pagefile { .. } => crate::debug::bugcheck(format_args!(
                 "mm: a prototype PTE of file subsection {:p} is empty or pagefile",
                 ss.as_ptr()
             )),
@@ -470,7 +470,7 @@ fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
                 section::trace(format_args!("soft fault frame {frame:#x}"));
             }
         }
-        Err(e) => crate::kd::bugcheck(format_args!("mm: sharing a section's page: {}", e.0)),
+        Err(e) => crate::debug::bugcheck(format_args!("mm: sharing a section's page: {}", e.0)),
     }
     proto.set(g, Proto::Valid(frame).encode());
 }
@@ -513,7 +513,7 @@ fn zero_fill(
     view: Option<&AtomicU64>,
 ) -> Result<Got, NTSTATUS> {
     let Some(view) = view else {
-        crate::kd::bugcheck(format_args!("mm: a page is zero-filled with no view"));
+        crate::debug::bugcheck(format_args!("mm: a page is zero-filled with no view"));
     };
     let frame = take_frame(g).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: the frame is ours; the direct map covers it.
@@ -523,7 +523,7 @@ fn zero_fill(
     // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
     // descriptor encodes `ss` and stays live while this frame is resident.
     let backing = unsafe {
-        nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+        nk_memory::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
     };
     pfn::frames(g).db.allocate(frame, backing, false);
     proto.set(g, Proto::Valid(frame).encode());
@@ -575,7 +575,10 @@ fn hard_fault(
             // SAFETY: `proto` is a live prototype PTE inside `ss`, whose
             // `original` descriptor encodes `ss` and stays live while resident.
             let backing = unsafe {
-                nk_mm::pfn::ProtoBacking::new(core::ptr::from_ref(proto).addr() as u64, original)
+                nk_memory::pfn::ProtoBacking::new(
+                    core::ptr::from_ref(proto).addr() as u64,
+                    original,
+                )
             };
             let db = &mut pfn::frames(&mut g).db;
             db.allocate(frame, backing, true);
@@ -652,7 +655,7 @@ fn hard_fault(
                 db.mark_in_page_error(frame);
                 match db.release(frame) {
                     Ok((_, original)) => original,
-                    Err(e) => crate::kd::bugcheck(format_args!("mm: a failed read: {}", e.0)),
+                    Err(e) => crate::debug::bugcheck(format_args!("mm: a failed read: {}", e.0)),
                 }
             };
             proto.set(&mut g, original);
@@ -672,7 +675,7 @@ fn hard_fault(
             }
         }
         if let Err(e) = pfn::frames(&mut g).db.dereference(frame, no_write, false) {
-            crate::kd::bugcheck(format_args!("mm: a read finished: {}", e.0));
+            crate::debug::bugcheck(format_args!("mm: a read finished: {}", e.0));
         }
     }
     // SAFETY: `block_owned` keeps `block` live until dropped below.

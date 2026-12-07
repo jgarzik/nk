@@ -15,9 +15,9 @@
 #![allow(non_snake_case)]
 
 use crate::io::{irp, mdl, service};
-use crate::ke::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
-use crate::ldr;
-use crate::mm::pool;
+use crate::kcore::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
+use crate::loader;
+use crate::memory::pool;
 use crate::test::{Group, Report};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -218,7 +218,7 @@ impl WskApi {
         unsafe {
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
-                    core::mem::transmute::<u64, $ty>(ldr::module_export("netio.sys", $name)?)
+                    core::mem::transmute::<u64, $ty>(loader::module_export("netio.sys", $name)?)
                 };
             }
             Some(Self {
@@ -263,7 +263,13 @@ impl WskIrp {
         // SAFETY: `KEVENT` is all-zeros valid before `KeInitializeEvent`.
         let mut event = Box::new(unsafe { core::mem::zeroed::<KEVENT>() });
         // SAFETY: initialize as NotificationEvent (0), unsignaled (0).
-        unsafe { init_event_raw(&raw mut *event, crate::ke::EventKind::Notification, false) };
+        unsafe {
+            init_event_raw(
+                &raw mut *event,
+                crate::kcore::EventKind::Notification,
+                false,
+            )
+        };
         Some(Self { irp: ptr, event })
     }
 
@@ -277,7 +283,7 @@ impl WskIrp {
                 .next_location()
                 .unwrap()
                 .as_ptr();
-            (*loc).CompletionRoutine = crate::ke::seh::DriverFn::some(wsk_complete);
+            (*loc).CompletionRoutine = crate::kcore::seh::DriverFn::some(wsk_complete);
             (*loc).Context = ev_ptr;
             (*loc).Control = SL_INVOKE_ALL;
         }
@@ -620,7 +626,7 @@ fn test_external(provider: &WskProviderNpi) -> Result<String, String> {
                     let mut delay = -(200 * 10_000i64);
                     // SAFETY: sleep 200ms at PASSIVE_LEVEL before retrying WskBind.
                     let _ =
-                        unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw mut delay) };
+                        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw mut delay) };
                 }
             }
         }
@@ -696,7 +702,7 @@ fn test_external(provider: &WskProviderNpi) -> Result<String, String> {
 
 fn exists(name: &str) -> bool {
     let wide: Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
@@ -711,7 +717,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         "e1g6032e.sys",
     ]
     .iter()
-    .any(|file| ldr::boot_file(file).is_none())
+    .any(|file| loader::boot_file(file).is_none())
     {
         r.skip_rest(format_args!("Stage 2 networking binaries not provided"));
         return;
@@ -725,9 +731,9 @@ fn run(r: &mut Report, _: &BootInfo) {
     let tcpip_ok = service::running("Tcpip");
     let afd_ok = service::running("AFD");
     let e1g60_ok = service::running("E1G60");
-    let netio_ok = ldr::module_named("netio.sys").is_some();
-    let fwp_ok = ldr::module_named("fwpkclnt.sys").is_some();
-    let tdi_ok = ldr::module_named("tdi.sys").is_some();
+    let netio_ok = loader::module_named("netio.sys").is_some();
+    let fwp_ok = loader::module_named("fwpkclnt.sys").is_some();
+    let tdi_ok = loader::module_named("tdi.sys").is_some();
     let ale_ok = exists("\\Device\\WfpAle");
     let wfp_ok = exists("\\Device\\WFP");
 

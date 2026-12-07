@@ -20,9 +20,9 @@
 //! process, whose token holds that privilege: nothing is lowered.
 
 use super::{token, zwtoken};
-use crate::ke::thread::{self, Thread};
-use crate::ke::{Rank, SpinLock};
-use crate::ob::{handle, object};
+use crate::kcore::thread::{self, Thread};
+use crate::kcore::{Rank, SpinLock};
+use crate::object::{handle, object};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::se::{
@@ -32,7 +32,9 @@ use nk_ntabi::status::*;
 use nk_ntabi::thread::{
     ACTIVE_IMPERSONATION_INFO, CLIENT_SECURITY, COPY_TOKEN_ON_OPEN, CROSS_THREAD_FLAGS,
 };
-use nk_se::token::{SECURITY_ANONYMOUS, SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType};
+use nk_security::token::{
+    SECURITY_ANONYMOUS, SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType,
+};
 
 /// Guards every thread's `ClientSecurity` and its two flags.
 static IMPERSONATION: SpinLock<()> = SpinLock::new(Rank::Impersonation, ());
@@ -316,9 +318,9 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurity(
         }
         None => {
             // SAFETY: caller guarantees `thread` is a live `ETHREAD`.
-            let proc = unsafe { crate::ps::process::IoThreadToProcess(thread) };
+            let proc = unsafe { crate::process::process::IoThreadToProcess(thread) };
             // SAFETY: `proc` is the owning `EPROCESS` of `thread`.
-            let prim = unsafe { crate::ps::process::PsReferencePrimaryToken(proc) };
+            let prim = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
             if prim.is_null() {
                 return STATUS_NO_TOKEN;
             }
@@ -585,12 +587,12 @@ pub(crate) fn cap_impersonation_level(
     target_thread: &Thread,
     imp_token: &token::TokenBody,
     requested_level: u32,
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
 ) -> u32 {
     if requested_level < SECURITY_IMPERSONATION
         || rq.has_any_privilege(&[
-            nk_se::token::SE_IMPERSONATE_PRIVILEGE,
-            nk_se::token::SE_TCB_PRIVILEGE,
+            nk_security::token::SE_IMPERSONATE_PRIVILEGE,
+            nk_security::token::SE_TCB_PRIVILEGE,
         ])
     {
         return requested_level;
@@ -600,13 +602,13 @@ pub(crate) fn cap_impersonation_level(
     }
     // SAFETY: `target_thread` is a live `Thread`.
     let proc = unsafe {
-        crate::ps::process::IoThreadToProcess(core::ptr::from_ref(target_thread).cast_mut())
+        crate::process::process::IoThreadToProcess(core::ptr::from_ref(target_thread).cast_mut())
     };
     let prim = if proc.is_null() {
         None
     } else {
         // SAFETY: `proc` is a live `EPROCESS`; returns a +1 referenced token or null.
-        let raw = unsafe { crate::ps::process::PsReferencePrimaryToken(proc) };
+        let raw = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
         (!raw.is_null()).then(|| {
             // SAFETY: adopts the +1 reference returned by `PsReferencePrimaryToken`.
             unsafe { object::ObRef::adopt_typed(raw) }
@@ -622,7 +624,7 @@ pub(crate) fn cap_impersonation_level(
     if allowed {
         requested_level
     } else {
-        nk_se::token::SECURITY_IDENTIFICATION
+        nk_security::token::SECURITY_IDENTIFICATION
     }
 }
 
@@ -632,18 +634,19 @@ pub(crate) fn cap_impersonation_level(
 /// its token copies it: so the pinned kernel. Refuses a user-mode
 /// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`).
 pub(crate) fn impersonate_anonymous_token(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
     if rq.is_user() {
-        let restricted = crate::ps::process::CurrentProcess::get()
+        let restricted = crate::process::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
             .is_some_and(|prim| !prim.token().restricted_sids.is_empty());
         if restricted {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
-    let thread = handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(thread_handle, rq)?;
+    let thread =
+        handle::lookup::<Thread, crate::kcore::thread::ThreadImpersonate>(thread_handle, rq)?;
     let anon = token::anonymous_ref().ok_or(STATUS_NO_TOKEN)?;
     // SAFETY: `thread` keeps the target `Thread` alive; `anon` owns a token ref.
     unsafe {
@@ -667,7 +670,7 @@ pub(crate) fn impersonate_anonymous_token(
 /// own level (subject to `SeTokenCanImpersonate` downgrade in `UserMode`),
 /// and opening the thread's token then opens that token itself.
 pub(crate) fn set_thread_impersonation_token(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     thread: &Thread,
     token_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
@@ -759,17 +762,17 @@ impl Drop for SuspendedImpersonation {
 /// made with. An open by kernel mode is not checked, so it changes
 /// nothing here.
 pub(crate) fn open_thread_token_ex(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     open_as_self: u8,
     handle_attributes: u32,
-    token_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+    token_handle: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> NtResult {
     let me = thread::current();
     let suspended = (open_as_self != 0).then(SuspendedImpersonation::suspend_current);
     let thread =
-        handle::lookup_any::<Thread, crate::ke::thread::ThreadQueryAny>(thread_handle, rq)?;
+        handle::lookup_any::<Thread, crate::kcore::thread::ThreadQueryAny>(thread_handle, rq)?;
     let target_imp = if let Some(guard) = suspended.as_ref()
         && core::ptr::eq(thread.as_ptr(), me)
     {
@@ -837,10 +840,10 @@ pub(crate) fn open_thread_token_ex(
 /// context (effective impersonation token or owning process primary token)
 /// at the level requested in `security_qos`.
 pub(crate) fn impersonate_thread(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,
-    security_qos: crate::svc::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+    security_qos: crate::syscall::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
 ) -> NtResult {
     if security_qos.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -849,9 +852,11 @@ pub(crate) fn impersonate_thread(
     if qos.ImpersonationLevel > SECURITY_DELEGATION {
         return Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL));
     }
-    let server =
-        handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(server_thread_handle, rq)?;
-    let client = handle::lookup::<Thread, crate::ke::thread::ThreadDirectImpersonation>(
+    let server = handle::lookup::<Thread, crate::kcore::thread::ThreadImpersonate>(
+        server_thread_handle,
+        rq,
+    )?;
+    let client = handle::lookup::<Thread, crate::kcore::thread::ThreadDirectImpersonation>(
         client_thread_handle,
         rq,
     )?;
@@ -861,9 +866,9 @@ pub(crate) fn impersonate_thread(
         (worn.token, eff_level)
     } else {
         // SAFETY: `client` keeps the client `ETHREAD` alive.
-        let proc = unsafe { crate::ps::process::IoThreadToProcess(client.as_ptr()) };
+        let proc = unsafe { crate::process::process::IoThreadToProcess(client.as_ptr()) };
         // SAFETY: `proc` is the live owning `EPROCESS` of `client`.
-        let raw = unsafe { crate::ps::process::PsReferencePrimaryToken(proc) };
+        let raw = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
         let prim = (!raw.is_null())
             .then(|| {
                 // SAFETY: adopts the +1 reference returned by `PsReferencePrimaryToken`.

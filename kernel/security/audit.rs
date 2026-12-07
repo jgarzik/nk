@@ -433,12 +433,12 @@ pub(crate) extern "C" fn SeAuditingFileEventsWithContext(
 /// kernel checks `SeAuditPrivilege` against the server process's primary token
 /// rather than the client's impersonation token.
 pub(super) fn check_audit_privilege(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<(), NTSTATUS> {
     if rq.is_user() {
-        let held = crate::ps::process::CurrentProcess::get()
+        let held = crate::process::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
-            .is_some_and(|tok| tok.privilege_enabled(nk_se::token::SE_AUDIT_PRIVILEGE));
+            .is_some_and(|tok| tok.privilege_enabled(nk_security::token::SE_AUDIT_PRIVILEGE));
         if !held {
             return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
         }
@@ -450,9 +450,9 @@ pub(super) fn check_audit_privilege(
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
 pub(crate) fn close_object_audit_alarm(
-    rq: &crate::svc::capture::Requestor<'_>,
-    subsystem_name: crate::svc::capture::Unsupported,
-    handle_id: crate::svc::capture::UserVa,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    subsystem_name: crate::syscall::capture::Unsupported,
+    handle_id: crate::syscall::capture::UserVa,
     _generate_on_close: u8,
 ) -> NtResult {
     subsystem_name.ignore("audit logging is disabled; close-object alarm is a no-op");
@@ -465,9 +465,9 @@ pub(crate) fn close_object_audit_alarm(
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
 pub(crate) fn delete_object_audit_alarm(
-    rq: &crate::svc::capture::Requestor<'_>,
-    subsystem_name: crate::svc::capture::Unsupported,
-    handle_id: crate::svc::capture::UserVa,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    subsystem_name: crate::syscall::capture::Unsupported,
+    handle_id: crate::syscall::capture::UserVa,
     _generate_on_close: u8,
 ) -> NtResult {
     subsystem_name.ignore("audit logging is disabled; delete-object alarm is a no-op");
@@ -479,12 +479,12 @@ pub(crate) fn delete_object_audit_alarm(
 /// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
 pub(crate) fn privilege_object_audit_alarm(
-    rq: &crate::svc::capture::Requestor<'_>,
-    subsystem_name: crate::svc::capture::Unsupported,
-    handle_id: crate::svc::capture::UserVa,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    subsystem_name: crate::syscall::capture::Unsupported,
+    handle_id: crate::syscall::capture::UserVa,
     _client_token: nk_ntabi::ob::Handle,
     _desired_access: u32,
-    privileges: crate::svc::capture::Unsupported,
+    privileges: crate::syscall::capture::Unsupported,
     _access_granted: u8,
 ) -> NtResult {
     subsystem_name.ignore("audit logging is disabled; privilege-object alarm is a no-op");
@@ -497,11 +497,11 @@ pub(crate) fn privilege_object_audit_alarm(
 /// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
 pub(crate) fn privileged_service_audit_alarm(
-    rq: &crate::svc::capture::Requestor<'_>,
-    subsystem_name: crate::svc::capture::Unsupported,
-    service_name: crate::svc::capture::Unsupported,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    subsystem_name: crate::syscall::capture::Unsupported,
+    service_name: crate::syscall::capture::Unsupported,
     _client_token: nk_ntabi::ob::Handle,
-    privileges: crate::svc::capture::Unsupported,
+    privileges: crate::syscall::capture::Unsupported,
     _access_granted: u8,
 ) -> NtResult {
     subsystem_name.ignore("audit logging is disabled; privileged-service alarm is a no-op");

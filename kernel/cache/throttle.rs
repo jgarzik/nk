@@ -14,9 +14,9 @@
 
 use super::DIRTY;
 use super::lazy::{schedule_scan, threshold};
-use crate::ke::seh::{self, Guard};
-use crate::ke::wait;
-use crate::mm::{PAGE_SIZE, pool};
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::wait;
+use crate::memory::{PAGE_SIZE, pool};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use nk_ntabi::io::FILE_OBJECT;
@@ -179,20 +179,20 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
 ) -> u8 {
     const MIN_AVAIL_FRAMES: u64 = 256;
     let want = pages(bytes);
-    let avail = crate::mm::pfn::free_plus_standby();
+    let avail = crate::memory::pfn::free_plus_standby();
     if avail < MIN_AVAIL_FRAMES {
         if wait_for_it == 0 {
             schedule_scan();
             return 0;
         }
-        let safe_to_trim = crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
-            && crate::ke::mutex::KeAreApcsDisabled() == 0
-            && crate::ke::thread::passive_ranks_depth() == 0;
+        let safe_to_trim = crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL
+            && crate::kcore::mutex::KeAreApcsDisabled() == 0
+            && crate::kcore::thread::passive_ranks_depth() == 0;
         if safe_to_trim {
-            crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
+            crate::memory::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
         } else {
             schedule_scan();
-            crate::mm::writer::kick();
+            crate::memory::writer::kick();
         }
     }
     {
@@ -209,7 +209,7 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
     unsafe {
         wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };

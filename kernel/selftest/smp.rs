@@ -2,7 +2,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::ke::{ipi, smp, spinlock};
+use crate::kcore::{ipi, smp, spinlock};
 use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;

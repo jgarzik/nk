@@ -8,15 +8,15 @@ use crate::io::mdl::{
     IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
     MmUnmapLockedPages,
 };
-use crate::ke::kspin::{KeGetCurrentIrql, KeLowerIrql, KfRaiseIrql};
-use crate::mm::io::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
-use crate::mm::pool::{ExAllocatePoolWithTag, ExFreePool};
-use crate::mm::{self, PAGE_SIZE};
+use crate::kcore::kspin::{KeGetCurrentIrql, KeLowerIrql, KfRaiseIrql};
+use crate::memory::io::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
+use crate::memory::pool::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::{self, PAGE_SIZE};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use nk_bootinfo::BootInfo;
-use nk_mm::protect::MM_CACHED;
+use nk_memory::protect::MM_CACHED;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{KERNEL_MODE, MDL, MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::pcr::DISPATCH_LEVEL;
@@ -673,7 +673,7 @@ fn scatter_gather() -> Result<usize, &'static str> {
 /// but reaches some of it: its address width, if there is one.
 fn narrow_width() -> Option<u32> {
     // The highest frame of memory NK allocates from.
-    let (_, _, highest) = mm::physical_memory();
+    let (_, _, highest) = memory::physical_memory();
     let width = 63 - (highest * PAGE as u64).leading_zeros();
     // Memory must be free on both sides of the limit.
     let below = Buffer::new(0, 1)?;
@@ -1014,7 +1014,7 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
         if sgl_buf.is_null() {
             return Err("no pool for DMA v3 SGL");
         }
-        let free_before = mm::physical_memory().1;
+        let free_before = memory::physical_memory().1;
         let mut v3_base = core::ptr::null_mut();
         let st_alloc = alloc_ex(
             a.adapter,
@@ -1059,7 +1059,7 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
         let st_flush = flush_ex(a.adapter, buffer.mdl, v3_base, v3_offset, v3_len, 0);
         free_obj(a.adapter, DEALLOCATE_OBJECT);
         ExFreePool(sgl_buf);
-        let free_after = mm::physical_memory().1;
+        let free_after = memory::physical_memory().1;
         if !v3_within {
             return Err("MapTransferEx gave an address beyond the device's reach");
         }

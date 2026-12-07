@@ -30,7 +30,7 @@ use super::seh::{self, DriverCall, DriverFn};
 use super::{Rank, SpinLock, interrupt, irql, kspin};
 use crate::arch;
 use crate::hal;
-use crate::mm::pool;
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nk_hal::interrupt::{Polarity, Trigger};
@@ -402,7 +402,7 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
 unsafe fn free(interrupt: *mut KINTERRUPT) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     if unsafe { pool::free(interrupt.cast()) }.is_err() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "{interrupt:p} is not an interrupt object to free"
         ));
     }

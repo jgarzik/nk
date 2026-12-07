@@ -4,9 +4,9 @@
 
 use crate::{arch, efi};
 use nk_bootinfo::entropy::{self, Outcome};
-use nk_cm::regf::{Lookup, Regf};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
+use nk_registry::regf::{Lookup, Regf};
 
 /// The value `RNG\<name>` of the SYSTEM hive, read into `out`, or the
 /// status winload's look-up gives for its absence.

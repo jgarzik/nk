@@ -5,10 +5,10 @@
 //! The drivers are the test's own, made as `stack` makes them.
 
 use super::stack;
-use crate::ex::work;
+use crate::executive::work;
 use crate::io::driver;
-use crate::ke::wait;
-use crate::mm::pool;
+use crate::kcore::wait;
+use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -177,7 +177,7 @@ unsafe extern "C" fn work_plain(device: *mut DEVICE_OBJECT, context: *mut c_void
 unsafe fn run_ex(object: *mut c_void, context: usize) -> bool {
     // SAFETY: per the contract; static storage for the event.
     unsafe {
-        wait::init_event_raw(RAN.ptr(), crate::ke::EventKind::Notification, false);
+        wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
         work::IoQueueWorkItemEx(ITEM.ptr(), Some(work_ex), 1, context as *mut c_void);
         wait::wait(Some(RAN.ptr().cast()), None);
     }
@@ -197,7 +197,7 @@ unsafe fn run_ex(object: *mut c_void, context: usize) -> bool {
 unsafe fn settle(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
     while unsafe { (&raw const (*device).ReferenceCount).read_volatile() } != 0 {
-        crate::ke::thread::yield_now();
+        crate::kcore::thread::yield_now();
     }
 }
 
@@ -242,7 +242,7 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                 }
                 // The older call, on the same item: nothing is handed
                 // in the item's place.
-                wait::init_event_raw(RAN.ptr(), crate::ke::EventKind::Notification, false);
+                wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
                 work::IoQueueWorkItem(item, Some(work_plain), 1, 0x2000 as *mut c_void);
                 wait::wait(Some(RAN.ptr().cast()), None);
                 if HANDED[1].load(Ordering::Acquire) != 0x2000
@@ -279,7 +279,7 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
 /// writing it frees it. Returns the facts checked.
 fn error_log() -> Result<u32, &'static str> {
     use crate::io::errlog;
-    use crate::ob::object;
+    use crate::object::object;
     let driver_object = stack::make_driver(refuse)?;
     let result = (|| {
         let device = stack::make_device(driver_object, stack::PDO, Some("\\Device\\NkErrorLog"))?;

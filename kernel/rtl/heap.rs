@@ -10,9 +10,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::PushLock;
-use crate::ke::seh::{DriverCall, DriverFn, Guard};
-use crate::mm::pool::{self, PoolBox};
+use crate::executive::pushlock::PushLock;
+use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, nt_success};
@@ -77,8 +77,10 @@ struct KernelHeap {
 /// Non-session region-backed heap metadata (`(heap_base, KernelHeap ptr)`).
 /// Session-space region heaps live directly on `ps::session::Session::region_heaps`
 /// so they are automatically torn down when their owning session exits.
-static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, usize)>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::RegionHeaps, Vec::new());
+static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, usize)>> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::RegionHeaps,
+    Vec::new(),
+);
 
 /// Free all out-of-band [`KernelHeap`] metadata boxes still registered on a
 /// session being torn down (their backing session views are torn down separately
@@ -96,10 +98,10 @@ pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
 
 fn lookup_heap(
     heap_handle: *mut c_void,
-    sess: Option<&crate::ps::session::SessionRef>,
+    sess: Option<&crate::process::session::SessionRef>,
 ) -> *const KernelHeap {
     let addr = heap_handle.addr();
-    if crate::mm::session::is_session_address(addr as u64)
+    if crate::memory::session::is_session_address(addr as u64)
         && let Some(s) = sess
     {
         let table = s.region_heaps.read();
@@ -216,7 +218,10 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
         HEAP_TAG,
         KernelHeap {
             flags,
-            backing: PushLock::ranked(crate::ex::pushlock::PassiveRank::HeapBacking, backing),
+            backing: PushLock::ranked(
+                crate::executive::pushlock::PassiveRank::HeapBacking,
+                backing,
+            ),
         },
     ) else {
         return core::ptr::null_mut();
@@ -225,8 +230,8 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
     if !heap_base.is_null() {
         let base_addr = heap_base.addr();
         let meta_addr = raw.expose_provenance();
-        let registered = if crate::mm::session::is_session_address(base_addr as u64)
-            && let Some(sess) = crate::ps::session::current_session_ref()
+        let registered = if crate::memory::session::is_session_address(base_addr as u64)
+            && let Some(sess) = crate::process::session::current_session_ref()
         {
             let mut table = sess.region_heaps.lock();
             if table.try_reserve(1).is_ok() {
@@ -267,10 +272,10 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
-        .then(crate::ps::session::current_session_ref)
+    let sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::process::session::current_session_ref)
         .flatten();
-    crate::ke::seh::drop_on_unwind(sess, |sess| {
+    crate::kcore::seh::drop_on_unwind(sess, |sess| {
         // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
         let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
         let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
@@ -437,8 +442,8 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
     if base_address.is_null() {
         return 1;
     }
-    let _sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
-        .then(crate::ps::session::current_session_ref)
+    let _sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::process::session::current_session_ref)
         .flatten();
     // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
     let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
@@ -482,8 +487,8 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
     let addr = heap_handle.addr();
     let meta = {
         let mut found = None;
-        if crate::mm::session::is_session_address(addr as u64)
-            && let Some(sess) = crate::ps::session::current_session_ref()
+        if crate::memory::session::is_session_address(addr as u64)
+            && let Some(sess) = crate::process::session::current_session_ref()
         {
             let mut table = sess.region_heaps.lock();
             if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {

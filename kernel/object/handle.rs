@@ -6,7 +6,7 @@
 //! handle table (handles tagged with `OBJ_KERNEL_HANDLE` / high bit set).
 //! Every handle holds a pointer reference and a handle count on its target
 //! object until closed, and records its granted access mask and attributes
-//! (`nk_ob::handles`).
+//! (`nk_object::handles`).
 //!
 //! `UserMode` references are rejected for kernel handles (`STATUS_INVALID_HANDLE`)
 //! and enforced against the handle's granted access mask (matching Windows'
@@ -18,14 +18,14 @@
 #![allow(non_snake_case)]
 
 use super::object::{self, ObRef, ObjectType};
-use crate::ex::pushlock::PushLock;
-use crate::ke::seh::{DriverCall, Guard};
-use crate::mm::pool;
-use crate::svc::capture::Requestor;
+use crate::executive::pushlock::PushLock;
+use crate::kcore::seh::{DriverCall, Guard};
+use crate::memory::pool;
+use crate::syscall::capture::Requestor;
 use core::ffi::c_void;
 use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
 use nk_ntabi::status::*;
-use nk_ob::handles::{Attributes, HandleError, Handles, Mode};
+use nk_object::handles::{Attributes, HandleError, Handles, Mode};
 
 /// `NtCurrentThread()` and `NtCurrentProcess()`: not entries of any
 /// table, they name whichever thread uses them and its process.
@@ -65,7 +65,7 @@ impl HandleTable {
     /// An empty handle table.
     pub(crate) const fn new() -> Self {
         Self(PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::HandleTable,
+            crate::executive::pushlock::PassiveRank::HandleTable,
             TableInner {
                 handles: Handles::new(),
                 closed: false,
@@ -115,7 +115,7 @@ pub(crate) fn create_table() -> Option<*mut HandleTable> {
 /// `process` is the owning `EPROCESS`; `table` was returned by [`create_table`]
 /// and is no longer reachable from any live thread.
 pub(crate) unsafe fn destroy_table(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     table: *mut HandleTable,
 ) {
     if table.is_null() || core::ptr::eq(table, &raw const TABLE) {
@@ -144,7 +144,7 @@ pub(crate) unsafe fn destroy_table(
 /// `process` is a live `EPROCESS` and every entry in `entries` owns one
 /// handle-table reference and one handle count.
 unsafe fn close_drained_entries(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     mut entries: alloc::vec::Vec<Entry>,
 ) {
     struct DrainedEntries {
@@ -193,7 +193,7 @@ unsafe fn close_drained_entries(
         return;
     }
     entries.reverse();
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         DrainedEntries {
             remaining: core::cell::RefCell::new(entries),
             current: core::cell::Cell::new(None),
@@ -223,7 +223,7 @@ unsafe fn close_drained_entries(
 /// Close every open handle in `process`'s handle table immediately (e.g. on
 /// process termination), leaving the empty `HandleTable` in place until
 /// `destroy_table` frees it in `PROCESS_TYPE`'s delete procedure.
-pub(crate) fn close_all_handles(process: &crate::ps::process::Process) {
+pub(crate) fn close_all_handles(process: &crate::process::process::Process) {
     if process.is_system() {
         return;
     }
@@ -243,8 +243,8 @@ pub(crate) fn close_all_handles(process: &crate::ps::process::Process) {
 /// `child`'s handle table, preserving each handle's exact slot index (and thus
 /// exact numeric handle value) as Windows `ObInitProcess` does.
 pub(crate) fn inherit_handles(
-    parent: &crate::ps::process::Process,
-    child: &crate::ps::process::Process,
+    parent: &crate::process::process::Process,
+    child: &crate::process::process::Process,
 ) -> Result<(), NTSTATUS> {
     let Some(src) = parent.object_table() else {
         return Ok(());
@@ -286,8 +286,8 @@ pub(crate) fn inherit_handles(
 /// in `child`. Used by `NtCreateUserProcess` for `ConsoleHandle`, standard I/O
 /// handles, and `PS_ATTRIBUTE_HANDLE_LIST`.
 pub(crate) fn duplicate_into_child_same_slot(
-    parent: &crate::ps::process::Process,
-    child: &crate::ps::process::Process,
+    parent: &crate::process::process::Process,
+    child: &crate::process::process::Process,
     raw_handle: u64,
     require_inherit: bool,
 ) -> Result<(), NTSTATUS> {
@@ -328,10 +328,10 @@ pub(crate) fn duplicate_into_child_same_slot(
 }
 
 /// The current thread's attached process (`EPROCESS`).
-fn current_process() -> *mut crate::ps::process::Process {
-    let p = crate::ps::process::current_ptr();
+fn current_process() -> *mut crate::process::process::Process {
+    let p = crate::process::process::current_ptr();
     if p.is_null() {
-        crate::ps::process::system()
+        crate::process::process::system()
     } else {
         p
     }
@@ -342,8 +342,10 @@ fn current_process() -> *mut crate::ps::process::Process {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-unsafe fn process_table<'a>(process: *mut crate::ps::process::Process) -> Option<&'a HandleTable> {
-    if process.is_null() || process == crate::ps::process::system() {
+unsafe fn process_table<'a>(
+    process: *mut crate::process::process::Process,
+) -> Option<&'a HandleTable> {
+    if process.is_null() || process == crate::process::process::system() {
         return Some(&TABLE);
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
@@ -357,7 +359,7 @@ unsafe fn process_table<'a>(process: *mut crate::ps::process::Process) -> Option
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 unsafe fn table_for<'a>(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     handle: u64,
 ) -> Option<&'a HandleTable> {
     if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE {
@@ -432,7 +434,7 @@ mod selftest_api {
 pub(crate) use selftest_api::*;
 
 /// Number of open handles in `process`'s handle table.
-pub(crate) fn process_handle_count(process: &crate::ps::process::Process) -> u32 {
+pub(crate) fn process_handle_count(process: &crate::process::process::Process) -> u32 {
     if process.is_system() {
         return TABLE.count() as u32;
     }
@@ -456,7 +458,7 @@ pub(super) fn is_kernel_handle_open_raw(is_kernel: bool, attributes: u32) -> boo
         return true;
     }
     let proc = current_process();
-    proc.is_null() || proc == crate::ps::process::system()
+    proc.is_null() || proc == crate::process::process::system()
 }
 
 /// Whether a handle opened with `attributes` under `rq` belongs in
@@ -528,14 +530,14 @@ pub(crate) unsafe fn open_with_reason(
 /// open (`post_count == 1`).
 fn undo_handle_claim(
     obj: ObRef,
-    target: Option<ObRef<crate::ps::process::Process>>,
+    target: Option<ObRef<crate::process::process::Process>>,
     ty: &object::ObjectType,
     open_called: bool,
     close_on_last: bool,
 ) {
     struct UndoCloseGuard {
         obj: ObRef,
-        _target: Option<ObRef<crate::ps::process::Process>>,
+        _target: Option<ObRef<crate::process::process::Process>>,
         check_name: bool,
     }
     impl Drop for UndoCloseGuard {
@@ -547,11 +549,11 @@ fn undo_handle_claim(
     }
     let owner = target
         .as_ref()
-        .map_or_else(crate::ps::process::system, ObRef::as_ptr);
+        .map_or_else(crate::process::process::system, ObRef::as_ptr);
     let (was, check_name) = obj.decrement_handle_count();
     let close_proc = ty.close_procedure();
     if close_proc.is_some() && (open_called || (close_on_last && was == 1)) {
-        crate::ke::seh::drop_on_unwind(
+        crate::kcore::seh::drop_on_unwind(
             UndoCloseGuard {
                 obj,
                 _target: target,
@@ -582,15 +584,15 @@ fn undo_handle_claim(
 /// refuses the open or unwinds via SEH.
 fn claim_handle_open(
     obj: ObRef,
-    target: Option<ObRef<crate::ps::process::Process>>,
+    target: Option<ObRef<crate::process::process::Process>>,
     ty: &object::ObjectType,
     kernel: bool,
     open_reason: u32,
     granted: &mut u32,
-) -> Result<(ObRef, Option<ObRef<crate::ps::process::Process>>, bool), NTSTATUS> {
+) -> Result<(ObRef, Option<ObRef<crate::process::process::Process>>, bool), NTSTATUS> {
     struct OpenClaimGuard {
         obj: core::cell::Cell<Option<ObRef>>,
-        target: core::cell::Cell<Option<ObRef<crate::ps::process::Process>>>,
+        target: core::cell::Cell<Option<ObRef<crate::process::process::Process>>>,
         armed: core::cell::Cell<bool>,
     }
     impl Drop for OpenClaimGuard {
@@ -618,14 +620,14 @@ fn claim_handle_open(
     }
     let owner = target
         .as_ref()
-        .map_or_else(crate::ps::process::system, ObRef::as_ptr);
+        .map_or_else(crate::process::process::system, ObRef::as_ptr);
     let mode = if kernel {
         nk_ntabi::io::KERNEL_MODE
     } else {
         nk_ntabi::io::USER_MODE
     };
     let granted_ptr = core::ptr::from_mut(granted);
-    let (open_result, obj, target) = crate::ke::seh::drop_on_unwind(
+    let (open_result, obj, target) = crate::kcore::seh::drop_on_unwind(
         OpenClaimGuard {
             obj: core::cell::Cell::new(Some(obj)),
             target: core::cell::Cell::new(target),
@@ -675,7 +677,7 @@ fn claim_handle_open(
 #[must_use = "publish a PendingHandle or drop it explicitly to cancel"]
 pub(crate) struct PendingHandle {
     /// Target process keeping its `HandleTable` alive (`None` => global kernel `&TABLE`).
-    target: Option<ObRef<crate::ps::process::Process>>,
+    target: Option<ObRef<crate::process::process::Process>>,
     index: usize,
     kernel: bool,
     /// Owned pointer reference to the object (`None` once published or dropped).
@@ -688,7 +690,7 @@ pub(crate) struct PendingHandle {
 impl PendingHandle {
     /// Resolve the handle table for `target`/`kernel`.
     fn resolve_table(
-        target: &Option<ObRef<crate::ps::process::Process>>,
+        target: &Option<ObRef<crate::process::process::Process>>,
         kernel: bool,
     ) -> Option<&HandleTable> {
         if kernel {
@@ -707,7 +709,7 @@ impl PendingHandle {
     /// `kernel` is true or `target` is `None`), incrementing `HandleCount` and
     /// running `OpenProcedure`.
     fn reserve_in(
-        target: Option<ObRef<crate::ps::process::Process>>,
+        target: Option<ObRef<crate::process::process::Process>>,
         obj: ObRef,
         access: u32,
         attributes: Attributes,
@@ -764,11 +766,11 @@ impl PendingHandle {
         open_reason: u32,
     ) -> Result<Self, NTSTATUS> {
         let proc = current_process();
-        let target = if kernel || proc.is_null() || proc == crate::ps::process::system() {
+        let target = if kernel || proc.is_null() || proc == crate::process::process::system() {
             None
         } else {
             // SAFETY: `proc` is a live non-null `EPROCESS`.
-            Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(proc) })
+            Some(unsafe { ObRef::<crate::process::process::Process>::new_typed(proc) })
         };
         Self::reserve_in(target, obj, access, attributes, kernel, open_reason)
     }
@@ -799,7 +801,7 @@ impl PendingHandle {
     /// kernel table when `kernel` is true or `target` is `None`), supplying
     /// `open_reason` (`OB_OPEN_REASON`) to `OpenProcedure`.
     pub(crate) fn reserve_in_process(
-        target: Option<&ObRef<crate::ps::process::Process>>,
+        target: Option<&ObRef<crate::process::process::Process>>,
         obj: &ObRef,
         access: u32,
         attributes: Attributes,
@@ -899,7 +901,7 @@ impl PendingHandle {
     /// `self` drops and cancels the reservation without ever publishing a handle.
     pub(crate) fn publish_to(
         self,
-        out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+        out: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     ) -> Result<(), NTSTATUS> {
         let handle = self.handle();
         out.write(handle).and_then(|()| self.publish().map(|_| ()))
@@ -908,7 +910,7 @@ impl PendingHandle {
     /// As [`Self::publish_to`], allowing a null optional `out` pointer.
     pub(crate) fn publish_to_opt(
         self,
-        out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+        out: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     ) -> Result<(), NTSTATUS> {
         let handle = self.handle();
         out.write_opt(handle)
@@ -1001,18 +1003,18 @@ impl Drop for PendingHandle {
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
 pub(crate) unsafe fn open_in_reason(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     body: *mut u8,
     access: u32,
     attributes: Attributes,
     kernel: bool,
     open_reason: u32,
 ) -> Result<u64, NTSTATUS> {
-    let target = if kernel || process.is_null() || process == crate::ps::process::system() {
+    let target = if kernel || process.is_null() || process == crate::process::process::system() {
         None
     } else {
         // SAFETY: `process` is a live non-System `EPROCESS`.
-        Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(process) })
+        Some(unsafe { ObRef::<crate::process::process::Process>::new_typed(process) })
     };
     // SAFETY: `body` is a live object the caller holds a reference to.
     let owned_obj = unsafe { ObRef::new(body) };
@@ -1027,15 +1029,15 @@ pub(crate) unsafe fn open_in_reason(
 /// # Safety
 /// `process` is a live non-System `EPROCESS`; `body` is a live object the
 /// caller holds a reference to.
-pub(in crate::ob) unsafe fn open_in_at(
-    process: *mut crate::ps::process::Process,
+pub(in crate::object) unsafe fn open_in_at(
+    process: *mut crate::process::process::Process,
     index: usize,
     body: *mut u8,
     access: u32,
     attributes: Attributes,
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: `process` is a live non-System `EPROCESS`.
-    let target = unsafe { ObRef::<crate::ps::process::Process>::new_typed(process) };
+    let target = unsafe { ObRef::<crate::process::process::Process>::new_typed(process) };
     // SAFETY: `body` is a live object the caller holds a reference to.
     let owned_obj = unsafe { ObRef::new(body) };
     // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
@@ -1154,7 +1156,7 @@ macro_rules! define_right {
     ($body:ty => $( $(#[$meta:meta])* $vis:vis struct $name:ident = $mask:expr; )+) => {
         $(
             $(#[$meta])*
-            $vis type $name = $crate::ob::handle::AccessRight<$body, { $mask }>;
+            $vis type $name = $crate::object::handle::AccessRight<$body, { $mask }>;
         )+
     };
 }
@@ -1209,7 +1211,7 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     #[inline]
     pub(crate) fn check<R2: Right<T>>(
         self,
-        rq: &crate::svc::capture::Requestor<'_>,
+        rq: &crate::syscall::capture::Requestor<'_>,
     ) -> Result<Granted<T, R2>, NTSTATUS> {
         if rq.is_user() && (self.info.granted & R2::MASK) != R2::MASK {
             return Err(STATUS_ACCESS_DENIED);
@@ -1227,7 +1229,7 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     #[inline]
     pub(crate) fn check_any<R2: Right<T>>(
         self,
-        rq: &crate::svc::capture::Requestor<'_>,
+        rq: &crate::syscall::capture::Requestor<'_>,
     ) -> Result<Granted<T, AnyOf<R2>>, NTSTATUS> {
         if rq.is_user() && R2::MASK != 0 && (self.info.granted & R2::MASK) == 0 {
             return Err(STATUS_ACCESS_DENIED);
@@ -1253,7 +1255,7 @@ impl<T: object::TypedBody, C: Capability<T>> core::ops::Deref for Granted<T, C> 
 /// verifying object type `T` and ALL access bits in `R::MASK`.
 pub(crate) fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<Granted<T, R>, NTSTATUS> {
     let (obj, info) = reference_for(handle.as_u64(), Some(T::TYPE), R::MASK, rq)?;
     let typed = obj
@@ -1270,7 +1272,7 @@ pub(crate) fn lookup<T: object::TypedBody, R: Right<T>>(
 /// granted in `PreviousMode::User`, returning [`Granted<T, AnyOf<R>>`].
 pub(crate) fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<Granted<T, AnyOf<R>>, NTSTATUS> {
     let base = lookup::<T, NoAccess>(handle, rq)?;
     base.check_any::<R>(rq)
@@ -1282,7 +1284,7 @@ pub(crate) fn lookup_any<T: object::TypedBody, R: Right<T>>(
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub(crate) unsafe fn reference_in(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     handle: u64,
     ty: Option<*const ObjectType>,
     desired: u32,
@@ -1291,12 +1293,12 @@ pub(crate) unsafe fn reference_in(
     let mode = to_mode(rq);
     let current = match handle {
         CURRENT_THREAD => Some((
-            crate::ke::thread::current().cast::<u8>(),
+            crate::kcore::thread::current().cast::<u8>(),
             &raw const object::THREAD_TYPE,
         )),
         CURRENT_PROCESS => Some((
             if process.is_null() {
-                crate::ps::process::system().cast::<u8>()
+                crate::process::process::system().cast::<u8>()
             } else {
                 process.cast::<u8>()
             },
@@ -1326,7 +1328,7 @@ pub(crate) unsafe fn reference_in(
     const TOKEN_PSEUDO_GRANTED: u32 = 0x0018;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let eff_process = if process.is_null() {
-        crate::ps::process::system()
+        crate::process::process::system()
     } else {
         process
     };
@@ -1337,14 +1339,14 @@ pub(crate) unsafe fn reference_in(
         && ty.is_some_and(|t| core::ptr::eq(t, &raw const object::TOKEN_TYPE))
     {
         let tok = match handle {
-            CURRENT_PROCESS_TOKEN => crate::ps::process::CurrentProcess::get()
+            CURRENT_PROCESS_TOKEN => crate::process::process::CurrentProcess::get()
                 .and_then(|p| p.primary_token())
                 .ok_or(STATUS_NO_TOKEN)?,
-            CURRENT_THREAD_TOKEN => crate::ke::thread::CurrentThread::get()
+            CURRENT_THREAD_TOKEN => crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.impersonation_token())
                 .map(|(t, _)| t)
                 .ok_or(STATUS_NO_TOKEN)?,
-            CURRENT_THREAD_EFFECTIVE_TOKEN => crate::ke::thread::CurrentThread::get()
+            CURRENT_THREAD_EFFECTIVE_TOKEN => crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .map(|(t, _)| t)
                 .ok_or(STATUS_NO_TOKEN)?,
@@ -1417,8 +1419,11 @@ pub(crate) extern "C" fn ObCloseHandle(
 ) -> NTSTATUS {
     // SAFETY: `ObCloseHandle` is a kernel DDI whose `previous_mode` specifies
     // the caller's access mode.
-    let rq =
-        unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(previous_mode)) };
+    let rq = unsafe {
+        Requestor::from_mode(crate::syscall::capture::PreviousMode::from_raw(
+            previous_mode,
+        ))
+    };
     close_for(handle.as_u64(), &rq)
 }
 
@@ -1443,7 +1448,7 @@ pub(crate) fn close_for(handle: u64, rq: &Requestor<'_>) -> NTSTATUS {
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub(crate) unsafe fn close_in(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     handle: u64,
     rq: &Requestor<'_>,
 ) -> NTSTATUS {
@@ -1457,7 +1462,7 @@ pub(crate) unsafe fn close_in(
     let owner = if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE
         || process.is_null()
     {
-        crate::ps::process::system()
+        crate::process::process::system()
     } else {
         process
     };
@@ -1479,7 +1484,7 @@ pub(crate) unsafe fn close_in(
     };
     let expected_body = if let Some((held, ty, okay_to_close)) = veto_check {
         let prev = rq.mode().as_i8();
-        let (allowed, body_ptr) = crate::ke::seh::drop_on_unwind(held, |held| {
+        let (allowed, body_ptr) = crate::kcore::seh::drop_on_unwind(held, |held| {
             let body_ptr = held.cast::<u8>();
             // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`
             // and drops its OB reference on both normal return and SEH unwind.
@@ -1515,7 +1520,7 @@ pub(crate) unsafe fn close_in(
     let body = match closed {
         Ok(Entry(body)) => body,
         Err(HandleError::Protected) if rq.is_kernel() && is_kernel_handle => {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
                  from close (parameters {handle:#x}, 0, 0, 0)"
             ))
@@ -1541,7 +1546,7 @@ pub(crate) unsafe fn close_in(
     let ty = held_body.object_type();
     let closed = ty.close_procedure();
     if closed.is_some() {
-        crate::ke::seh::drop_on_unwind(
+        crate::kcore::seh::drop_on_unwind(
             CloseGuard {
                 body: held_body,
                 check_name,
@@ -1600,8 +1605,9 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
     }
     let wanted = (!object_type.is_null()).then_some(object_type);
     // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq =
-        unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode)) };
+    let rq = unsafe {
+        Requestor::from_mode(crate::syscall::capture::PreviousMode::from_raw(access_mode))
+    };
     // SAFETY: current process is live for the duration of the call.
     match unsafe {
         reference_in(
@@ -1725,7 +1731,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
             object.cast(),
             eff_desired,
             prev_granted,
-            crate::svc::capture::PreviousMode::from_raw(access_mode),
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             force_access_check,
         )
     } {
@@ -1778,7 +1784,7 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
 /// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn ObFindHandleForObject(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     object: *mut c_void,
     object_type: *const object::ObjectType,
     _handle_info: *const c_void,
@@ -1794,7 +1800,7 @@ pub(crate) unsafe extern "C" fn ObFindHandleForObject(
             return 0;
         }
     }
-    let is_system = process.is_null() || process == crate::ps::process::system();
+    let is_system = process.is_null() || process == crate::process::process::system();
     let table: &HandleTable = if is_system {
         &TABLE
     } else {
@@ -1854,8 +1860,8 @@ pub(crate) unsafe extern "C" fn ObQueryObjectAuditingByHandle(
 mod embedded_tests {
     use super::*;
 
-    use crate::ke::{thread, time, wait};
-    use crate::mm::pool;
+    use crate::kcore::{thread, time, wait};
+    use crate::memory::pool;
     use core::sync::atomic::Ordering;
     use nk_ntabi::ke::KEVENT;
 
@@ -1867,7 +1873,9 @@ mod embedded_tests {
     fn new_event() -> Result<*mut u8, &'static str> {
         let body = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
         // SAFETY: fresh storage of an event's size.
-        unsafe { wait::init_event_raw(body.cast(), crate::ke::EventKind::Synchronization, false) };
+        unsafe {
+            wait::init_event_raw(body.cast(), crate::kcore::EventKind::Synchronization, false)
+        };
         Ok(body)
     }
 
@@ -1954,7 +1962,7 @@ mod embedded_tests {
         let shared = new_event()?;
         SHARED.store(shared, Ordering::Release);
         SHARED_WRONG.store(0, Ordering::Relaxed);
-        let processors = crate::ke::smp::online_count();
+        let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2) as u32;
         for n in 0..threads as usize {
             thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
@@ -2263,7 +2271,7 @@ mod embedded_tests {
             looked += 1;
             let (status, found, information) = by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
             if status != STATUS_SUCCESS
-                || found != crate::ke::thread::current().cast()
+                || found != crate::kcore::thread::current().cast()
                 || information != [0, ALL_ACCESS]
             {
                 return Err("NtCurrentThread() is not a handle with every access");
@@ -2291,8 +2299,9 @@ mod embedded_tests {
         };
         let mut key = nk_ntabi::ob::Handle::NULL;
         // SAFETY: locals that outlive the call.
-        let opened =
-            unsafe { crate::svc::zw::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
+        let opened = unsafe {
+            crate::syscall::zw::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes)
+        };
         // Asked of the entry by the name user mode can use.
         let own = key.as_u64() & !nk_ntabi::ob::KERNEL_HANDLE;
         let information = by_handle(own, 0x0002_0019, USER_MODE);
@@ -2311,7 +2320,7 @@ mod embedded_tests {
         // reservation without ever publishing a live handle.
         {
             let user_rq = Requestor::user();
-            let (ev_ref, _) = crate::ob::create_event_with_sd_ref(
+            let (ev_ref, _) = crate::object::create_event_with_sd_ref(
                 None,
                 &[],
                 false,
@@ -2345,7 +2354,7 @@ mod embedded_tests {
             }
             // SAFETY: intentionally unmapped user VA to force copy-out failure.
             let bad_out = unsafe {
-                crate::svc::capture::UserOut::<nk_ntabi::ob::Handle>::new(
+                crate::syscall::capture::UserOut::<nk_ntabi::ob::Handle>::new(
                     core::ptr::with_exposed_provenance_mut(0x1000),
                     &user_rq,
                 )
@@ -2367,7 +2376,7 @@ mod embedded_tests {
             let expected_h = pending_ok.handle();
             let mut written_h = nk_ntabi::ob::Handle::NULL;
             let krq_ok = crate::selftest::with_kernel_rq(|krq| {
-                let good_out = crate::svc::capture::UserOut::from_local(&mut written_h, krq);
+                let good_out = crate::syscall::capture::UserOut::from_local(&mut written_h, krq);
                 pending_ok.publish_to(good_out).is_ok()
                     && written_h == expected_h
                     && reference_for(written_h.as_u64(), None, 0, krq).is_ok()

@@ -3,7 +3,7 @@
 //! The first dirt arms the scan timer for 3 s (`CcFirstDelay`); while
 //! dirt remains it is armed again every second (`CcIdleDelay`). Its DPC
 //! wakes a worker to run a scan (`CcLazyWriteScan`): how many pages to
-//! write (`nk_cc::pages`), and a write-behind queued for each map with
+//! write (`nk_cache::pages`), and a write-behind queued for each map with
 //! dirty data that is not already queued, and for each that no file
 //! object has open any more. A write-behind (`CcWriteBehind`) takes the
 //! file through the file system's `AcquireForLazyWrite`, flushes its
@@ -24,18 +24,18 @@
 
 use super::flush::flush_scm;
 use super::{DIRTY, MASTER, Scm, ScmRef, flag, map, trace};
-use crate::ke::seh::{DriverCall, DriverFn, Guard, Unhandled};
-use crate::ke::wait;
-use crate::mm::pool;
-use crate::ob::object::{ObRef, Opaque};
+use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
+use crate::kcore::wait;
+use crate::memory::pool;
+use crate::object::object::{ObRef, Opaque};
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
-use nk_cc::drain::{Attempt, DrainSummary, Outcome};
-use nk_cc::pages::{self, Scan};
-use nk_ke::BootOnce;
+use nk_cache::drain::{Attempt, DrainSummary, Outcome};
+use nk_cache::pages::{self, Scan};
+use nk_kcore::BootOnce;
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};
@@ -51,7 +51,7 @@ const SCAN_ROOM: usize = 64;
 const MAX_WORKERS: usize = 8;
 const TAG_WORK: u32 = u32::from_le_bytes(*b"CcWk");
 
-/// The dirty-page threshold and target (`nk_cc::pages::thresholds`).
+/// The dirty-page threshold and target (`nk_cache::pages::thresholds`).
 #[derive(Clone, Copy)]
 struct DirtyLimits {
     threshold: u64,
@@ -115,7 +115,7 @@ impl WorkEntry {
         let work = unsafe { core::ptr::read(&raw const (*ptr).work) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
         if let Err(e) = unsafe { pool::free(ptr.cast()) } {
-            crate::kd::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
+            crate::debug::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
         }
         work
     }
@@ -313,14 +313,14 @@ static STATICS: Statics = Statics {
 /// slots. Runs on `ex::work`'s critical work queue, so no threads of
 /// its own are created.
 pub(crate) fn init() -> Result<(), &'static str> {
-    let (threshold, target) = pages::thresholds(crate::mm::physical_memory().0);
+    let (threshold, target) = pages::thresholds(crate::memory::physical_memory().0);
     LIMITS.init(DirtyLimits { threshold, target });
-    let limit = (2 + crate::ke::smp::online_count() / 4).min(MAX_WORKERS);
+    let limit = (2 + crate::kcore::smp::online_count() / 4).min(MAX_WORKERS);
     DIRTY.lock().queue.limit = limit;
     // SAFETY: static storage nothing uses yet.
     unsafe {
-        crate::ke::timer::KeInitializeTimer(STATICS.timer.as_ptr());
-        crate::ke::dpc::KeInitializeDpc(
+        crate::kcore::timer::KeInitializeTimer(STATICS.timer.as_ptr());
+        crate::kcore::dpc::KeInitializeDpc(
             STATICS.dpc.as_ptr(),
             Some(scan_dpc),
             core::ptr::null_mut(),
@@ -350,7 +350,10 @@ fn wake() {
         // SAFETY: `slot` is exclusively owned by this claim until
         // `worker_item` clears its bit in `active_mask`.
         unsafe {
-            crate::ex::work::ExQueueWorkItem(STATICS.items[slot].as_ptr(), CRITICAL_WORK_QUEUE)
+            crate::executive::work::ExQueueWorkItem(
+                STATICS.items[slot].as_ptr(),
+                CRITICAL_WORK_QUEUE,
+            )
         };
     }
 }
@@ -397,7 +400,7 @@ fn sync_timer() {
             Some(delay) => {
                 // SAFETY: the static timer and DPC, initialised at start.
                 unsafe {
-                    crate::ke::timer::KeSetTimer(
+                    crate::kcore::timer::KeSetTimer(
                         STATICS.timer.as_ptr(),
                         delay,
                         STATICS.dpc.as_ptr(),
@@ -406,7 +409,7 @@ fn sync_timer() {
             }
             None => {
                 // SAFETY: the static timer, initialised at start.
-                unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.as_ptr()) };
+                unsafe { crate::kcore::timer::KeCancelTimer(STATICS.timer.as_ptr()) };
             }
         }
         let mut d = DIRTY.lock();
@@ -528,7 +531,7 @@ fn run(work: Work) {
             offset,
             length,
         } => {
-            crate::ke::seh::drop_on_unwind((scm, file), |(scm, _file)| {
+            crate::kcore::seh::drop_on_unwind((scm, file), |(scm, _file)| {
                 read_ahead(scm.as_ref(), offset, length);
             });
         }
@@ -564,7 +567,7 @@ fn lazy_write_scan() {
         let everything = core::mem::replace(&mut d.queue.everything, false) || drain_gen != 0;
         (d.pages, everything, drain_gen)
     };
-    let available = crate::mm::flush::available_pages() as u64;
+    let available = crate::memory::flush::available_pages() as u64;
     let mut budget = pages::pages_to_write(&Scan {
         dirty: total,
         pending: super::throttle::pending_pages(),
@@ -870,71 +873,72 @@ fn write_behind(scm_ref: ScmRef) {
             )
         }
     };
-    let finished = crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(scm_ref)), |slot| {
-        // SAFETY: `slot` owns `ScmRef` until `slot.take()` below.
-        let scm = unsafe { &*scm_ptr };
-        let drain_gen = {
-            let d = DIRTY.lock();
-            if d.queue.drain_active {
-                d.queue.drain_gen
-            } else {
-                0
-            }
-        };
-        let dirty_before = {
-            let d = DIRTY.lock();
-            scm.dirty_pages.get(&d)
-        };
-        if dirty_before != 0 {
-            if !acquire(scm, acq_lazy) {
+    let finished =
+        crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(scm_ref)), |slot| {
+            // SAFETY: `slot` owns `ScmRef` until `slot.take()` below.
+            let scm = unsafe { &*scm_ptr };
+            let drain_gen = {
+                let d = DIRTY.lock();
+                if d.queue.drain_active {
+                    d.queue.drain_gen
+                } else {
+                    0
+                }
+            };
+            let dirty_before = {
+                let d = DIRTY.lock();
+                scm.dirty_pages.get(&d)
+            };
+            if dirty_before != 0 {
+                if !acquire(scm, acq_lazy) {
+                    if drain_gen != 0 {
+                        record_drain_attempt(
+                            scm,
+                            drain_gen,
+                            Attempt::AcquireFailed {
+                                dirty: dirty_before,
+                                status: STATUS_FILE_LOCK_CONFLICT,
+                            },
+                            0,
+                        );
+                    }
+                    // Not now: the next scan tries again (unless terminal for this drain).
+                    if let Some(scm_ref) = slot.take() {
+                        unqueue(scm_ref);
+                    }
+                    return None;
+                }
+                let share = scm.pages_to_write.peek_acquire();
+                let result = flush_scm(scm, None, Some(share.max(1)));
+                release(scm, rel_lazy);
+                trace(format_args!(
+                    "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
+                    result.Status, result.Information
+                ));
                 if drain_gen != 0 {
+                    let dirty_after = {
+                        let d = DIRTY.lock();
+                        scm.dirty_pages.get(&d)
+                    };
+                    let fatal = nt_error(result.Status)
+                        && nk_memory::section::is_write_error_fatal(true, false, result.Status);
+                    let pages_written =
+                        (result.Information as u64).div_ceil(crate::memory::PAGE_SIZE as u64);
                     record_drain_attempt(
                         scm,
                         drain_gen,
-                        Attempt::AcquireFailed {
-                            dirty: dirty_before,
-                            status: STATUS_FILE_LOCK_CONFLICT,
+                        Attempt::Write {
+                            dirty_before,
+                            dirty_after,
+                            status: result.Status,
+                            fatal,
                         },
-                        0,
+                        pages_written,
                     );
                 }
-                // Not now: the next scan tries again (unless terminal for this drain).
-                if let Some(scm_ref) = slot.take() {
-                    unqueue(scm_ref);
-                }
-                return None;
             }
-            let share = scm.pages_to_write.peek_acquire();
-            let result = flush_scm(scm, None, Some(share.max(1)));
-            release(scm, rel_lazy);
-            trace(format_args!(
-                "write-behind {scm_ptr:p}: {:#x}, {:#x} bytes",
-                result.Status, result.Information
-            ));
-            if drain_gen != 0 {
-                let dirty_after = {
-                    let d = DIRTY.lock();
-                    scm.dirty_pages.get(&d)
-                };
-                let fatal = nt_error(result.Status)
-                    && nk_mm::section::is_write_error_fatal(true, false, result.Status);
-                let pages_written =
-                    (result.Information as u64).div_ceil(crate::mm::PAGE_SIZE as u64);
-                record_drain_attempt(
-                    scm,
-                    drain_gen,
-                    Attempt::Write {
-                        dirty_before,
-                        dirty_after,
-                        status: result.Status,
-                        fatal,
-                    },
-                    pages_written,
-                );
-            }
-        }
-        slot.take()
-    });
+            slot.take()
+        });
     let Some(scm_ref) = finished else {
         return;
     };
@@ -970,7 +974,7 @@ fn lazy_close(scm_ref: ScmRef) {
     // deletion until the file is given back.
     // SAFETY: the map's file object, live while `scm_ref` keeps the map alive.
     let file = unsafe { ObRef::<FILE_OBJECT>::new_typed(file_raw) };
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         (core::cell::Cell::new(Some(scm_ref)), file),
         |(scm_slot, file)| {
             // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
@@ -1019,9 +1023,9 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
     let end = (offset + u64::from(length)).min(scm.file_size.peek_acquire() as u64);
     if offset < end
         && let Ok(p) =
-            crate::mm::cache::prefetch_for_cc(scm.section(), offset, (end - offset) as u32, 0)
+            crate::memory::cache::prefetch_for_cc(scm.section(), offset, (end - offset) as u32, 0)
     {
-        let status = crate::mm::cache::wait_prefetch(p);
+        let status = crate::memory::cache::wait_prefetch(p);
         trace(format_args!(
             "read-ahead {:p} {offset:#x}+{:#x}: {status:#x}",
             core::ptr::from_ref(scm),
@@ -1039,12 +1043,12 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
 pub(crate) unsafe fn schedule_read_ahead(
     file: *mut FILE_OBJECT,
     scm: &Scm,
-    before: nk_cc::readahead::History,
+    before: nk_cache::readahead::History,
     offset: u64,
     length: u32,
     mask: u32,
 ) {
-    use nk_cc::readahead::{pattern, plan};
+    use nk_cache::readahead::{pattern, plan};
     if scm.flags() & flag::DISABLE_READ_AHEAD != 0 {
         return;
     }
@@ -1073,13 +1077,13 @@ pub(crate) unsafe fn schedule_read_ahead(
 /// run a scan now and wait until its work and everything queued before
 /// is done. NK's scan here writes every dirty page.
 pub(crate) extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
-    crate::ke::irql::expect_passive("CcWaitForCurrentLazyWriterActivity");
+    crate::kcore::irql::expect_passive("CcWaitForCurrentLazyWriterActivity");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
     unsafe {
         wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };
@@ -1110,13 +1114,13 @@ pub(crate) extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
 /// no-progress retries per map, preserving dirty bits on unsuccessful
 /// writeback, and emitting lost-delayed-write and summary diagnostics.
 pub(crate) fn drain_dirty_for_shutdown() -> DrainSummary {
-    crate::ke::irql::expect_passive("shutdown_flush");
+    crate::kcore::irql::expect_passive("shutdown_flush");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
     unsafe {
         wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };
@@ -1174,6 +1178,6 @@ pub(crate) fn drain_dirty_for_shutdown() -> DrainSummary {
 /// its shutdown request: drain all dirty cache maps across as many
 /// bounded batches as needed without waiting on the lazy-writer timer.
 pub(crate) fn shutdown_flush() {
-    crate::mm::writer::flush_all();
+    crate::memory::writer::flush_all();
     let _ = drain_dirty_for_shutdown();
 }

@@ -83,7 +83,7 @@ impl IpiCaller {
                 return;
             }
             if time::interrupt_time() > deadline {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "processor {} did not answer an interprocessor interrupt",
                     pending.trailing_zeros()
                 ));
@@ -163,7 +163,7 @@ fn broadcast(packet: &Broadcast) {
         let deadline = time::interrupt_time() + TIMEOUT;
         while packet.waiting.load(Ordering::Acquire) != 1 {
             if time::interrupt_time() > deadline {
-                crate::kd::bugcheck(format_args!(
+                crate::debug::bugcheck(format_args!(
                     "KeIpiGenericCall timed out waiting for {} remote processor(s) at IPI_LEVEL",
                     packet.waiting.load(Ordering::Acquire).saturating_sub(1)
                 ));
@@ -212,7 +212,7 @@ pub(crate) unsafe extern "C" fn KeIpiGenericCall(
 ) -> usize {
     let old = irql::current();
     if old > irql::DISPATCH_LEVEL {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeIpiGenericCall at IRQL {old}"
         ));
     }
@@ -349,17 +349,17 @@ mod embedded_tests {
     /// After a page is unmapped and another mapped in its place, no
     /// processor still sees the old one. Returns the processors checked.
     pub(crate) fn tlb_test() -> Result<usize, &'static str> {
-        use crate::mm::{self, map};
-        use nk_mm::pt::Prot;
+        use crate::memory::{self, map};
+        use nk_memory::pt::Prot;
         const OLD: u64 = 0x1111_1111_1111_1111;
         const NEW: u64 = 0x2222_2222_2222_2222;
         let cpus = smp::online_count();
-        let frames = mm::alloc_frames(2).ok_or("no frames")?;
+        let frames = memory::alloc_frames(2).ok_or("no frames")?;
         let va = map::alloc_va(1).ok_or("no address space")?;
         // SAFETY: two fresh frames in the direct map.
         unsafe {
-            mm::phys_to_virt(frames).cast::<u64>().write(OLD);
-            mm::phys_to_virt(frames + 4096).cast::<u64>().write(NEW);
+            memory::phys_to_virt(frames).cast::<u64>().write(OLD);
+            memory::phys_to_virt(frames + 4096).cast::<u64>().write(NEW);
         }
         let check = || {
             map::map(va, frames, 1, Prot::RO).map_err(|_| "map failed")?;
@@ -392,7 +392,7 @@ mod embedded_tests {
             map::free_va(va, 1);
         }
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(frames, 2) };
+        unsafe { memory::free_frames(frames, 2) };
         verdict.map(|()| cpus)
     }
 

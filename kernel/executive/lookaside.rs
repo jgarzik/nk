@@ -5,7 +5,7 @@
 //! headers, compiled into the driver: it pops and pushes `ListHead`,
 //! counts in the structure, and on a miss calls the structure's
 //! `Allocate` or `Free` routine itself. The kernel's part is to fill
-//! the structure in (`nk_ex::lookaside` says with what) and, when the
+//! the structure in (`nk_executive::lookaside` says with what) and, when the
 //! list is deleted, to hand every block it still keeps to `Free`.
 //!
 //! `Allocate` and `Free` are therefore always callable: the driver's
@@ -19,10 +19,10 @@
 #![allow(non_snake_case)]
 
 use super::slist;
-use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
-use crate::mm::pool;
+use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
+use crate::memory::pool;
 use core::ffi::c_void;
-use nk_ex::lookaside::{self, Fields};
+use nk_executive::lookaside::{self, Fields};
 use nk_ntabi::ex::{
     ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL, LOOKASIDE_LIST_EX,
     NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
@@ -100,7 +100,7 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
     unsafe {
         let free = (&raw const (*list).Free).read();
         if free.is_none() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "a lookaside list at {list:p} was deleted with no Free routine: \
                  it was never initialised"
             ));
@@ -192,7 +192,7 @@ pub(crate) unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LO
 /// as the paged and non-paged forms, with the pool type given, flags
 /// that join it, an optional maximum depth, and routines that take the
 /// list too. Arguments are checked as the pinned kernel checks them
-/// (`nk_ex::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`, `_5` or `_8`
+/// (`nk_executive::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`, `_5` or `_8`
 /// for the one that is wrong. The default routines are the pool's,
 /// which ignore the list.
 ///

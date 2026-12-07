@@ -14,14 +14,14 @@
 #![allow(non_snake_case)]
 
 use super::interrupt;
-use crate::{arch, mm};
+use crate::{arch, memory};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
-use nk_ke::{
+use nk_kcore::{
     BootOnce, TICK_MULTIPLIER, TIME_INCREMENT, counter_to_time, micros_to_counter,
     plausible_frequency, ticks_in,
 };
-use nk_mm::pt::Prot;
+use nk_memory::pt::Prot;
 use nk_ntabi::ke::{
     SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_COOKIE,
     SHARED_CYCLES_PER_YIELD, SHARED_DATA, SHARED_IMAGE_NUMBER_HIGH, SHARED_IMAGE_NUMBER_LOW,
@@ -73,7 +73,7 @@ pub(crate) fn set_shared_active_console_id(session_id: u32) {
     if frame != 0 {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
-            let p = crate::mm::phys_to_virt(frame)
+            let p = crate::memory::phys_to_virt(frame)
                 .add(ACTIVE_CONSOLE_ID_OFFSET)
                 .cast::<u32>();
             core::sync::atomic::AtomicU32::from_ptr(p).store(session_id, Ordering::Release);
@@ -89,7 +89,7 @@ pub(crate) fn set_shared_console_foreground_pid(pid: u64) {
     if frame != 0 {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
-            let p = crate::mm::phys_to_virt(frame)
+            let p = crate::memory::phys_to_virt(frame)
                 .add(FOREGROUND_PID_OFFSET)
                 .cast::<u64>();
             core::sync::atomic::AtomicU64::from_ptr(p).store(pid, Ordering::Release);
@@ -109,14 +109,14 @@ static CLOCK_LOCK: super::SpinLock<ClockState> =
     super::SpinLock::new(super::Rank::Clock, ClockState);
 
 // SAFETY: `CLOCK_LOCK` is the singleton lock for `ClockLock`.
-unsafe impl nk_ke::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+unsafe impl nk_kcore::LockRead<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
 // SAFETY: as above.
-unsafe impl nk_ke::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
+unsafe impl nk_kcore::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockState> {}
 
 /// Wall-clock time at the epoch, 100 ns units since 1601 (updated under
 /// [`CLOCK_LOCK`], lock-free peekable on wall-clock reads and bugcheck
 /// callbacks).
-static BOOT_TIME: nk_ke::PeekU64<ClockLock> = nk_ke::PeekU64::new(0);
+static BOOT_TIME: nk_kcore::PeekU64<ClockLock> = nk_kcore::PeekU64::new(0);
 
 /// The counter's ticks per second.
 pub(crate) fn frequency() -> u64 {
@@ -226,8 +226,9 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         BOOT_TIME.set(&mut clock, info.boot_time);
     }
 
-    let frame = mm::alloc_frames(1).ok_or("no memory for the shared data page")?;
-    mm::map::map(SHARED_DATA, frame, 1, Prot::RW).map_err(|_| "cannot map the shared data page")?;
+    let frame = memory::alloc_frames(1).ok_or("no memory for the shared data page")?;
+    memory::map::map(SHARED_DATA, frame, 1, Prot::RW)
+        .map_err(|_| "cannot map the shared data page")?;
     CLOCK.init(ClockConfig {
         shared_data_frame: frame,
         frequency,
@@ -300,7 +301,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_CYCLES_PER_YIELD)
             .cast::<u16>()
             .write_volatile(10);
-        let (phys_pages, _, _) = mm::physical_memory();
+        let (phys_pages, _, _) = memory::physical_memory();
         page.add(SHARED_NUMBER_OF_PHYSICAL_PAGES)
             .cast::<u32>()
             .write_volatile(phys_pages.min(u64::from(u32::MAX)) as u32);
@@ -311,7 +312,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
             .cast::<u64>()
             .write_volatile(frequency);
         page.add(SHARED_SYSTEM_CALL).cast::<u32>().write_volatile(0);
-        let cookie = crate::ex::entropy::random_u32() | 1;
+        let cookie = crate::executive::entropy::random_u32() | 1;
         page.add(SHARED_COOKIE).cast::<u32>().write_volatile(cookie);
         page.add(SHARED_UNPARKED_PROCESSOR_COUNT)
             .cast::<u16>()
@@ -389,10 +390,10 @@ pub(crate) extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolutio
 /// `NtQueryTimerResolution`: return maximum, minimum, and current timer
 /// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
 pub(crate) fn query_timer_resolution(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    maximum_time: crate::svc::capture::UserOut<'_, u32>,
-    minimum_time: crate::svc::capture::UserOut<'_, u32>,
-    current_time: crate::svc::capture::UserOut<'_, u32>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    maximum_time: crate::syscall::capture::UserOut<'_, u32>,
+    minimum_time: crate::syscall::capture::UserOut<'_, u32>,
+    current_time: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
     let res = TIME_INCREMENT as u32;
     for out in [maximum_time, minimum_time, current_time] {
@@ -404,10 +405,10 @@ pub(crate) fn query_timer_resolution(
 /// `NtSetTimerResolution`: request a timer resolution and report the active
 /// resolution in 100 ns units (imported by `kernel32.dll`).
 pub(crate) fn set_timer_resolution(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
     _desired_time: u32,
     _set_resolution: u8,
-    current_time: crate::svc::capture::UserOut<'_, u32>,
+    current_time: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
     current_time.write(TIME_INCREMENT as u32)?;
     Ok(NtSuccess::SUCCESS)
@@ -484,9 +485,9 @@ pub(crate) fn performance_counter() -> i64 {
 /// [`NtQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kequeryperformancecounter):
 /// return the monotonic performance counter and optionally its frequency.
 pub(crate) fn query_performance_counter(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    counter: crate::svc::capture::UserOut<'_, i64>,
-    frequency_out: crate::svc::capture::UserOut<'_, i64>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    counter: crate::syscall::capture::UserOut<'_, i64>,
+    frequency_out: crate::syscall::capture::UserOut<'_, i64>,
 ) -> NtResult {
     let count = performance_counter();
     counter.write(count)?;
@@ -496,8 +497,8 @@ pub(crate) fn query_performance_counter(
 
 /// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
 pub(crate) fn query_system_time(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    current_time: crate::svc::capture::UserOut<'_, i64>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    current_time: crate::syscall::capture::UserOut<'_, i64>,
 ) -> NtResult {
     let now = system_time() as i64;
     current_time.write(now)?;
@@ -508,9 +509,9 @@ pub(crate) fn query_system_time(
 /// set the current UTC system wall clock (100 ns since 1601-01-01) and
 /// optionally return the prior wall-clock time in `previous_time`.
 pub(crate) fn set_system_time(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    new_time: crate::svc::capture::UserIn<'_, i64>,
-    previous_time: crate::svc::capture::UserOut<'_, i64>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    new_time: crate::syscall::capture::UserIn<'_, i64>,
+    previous_time: crate::syscall::capture::UserOut<'_, i64>,
 ) -> NtResult {
     let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
     if requested < 0 {
@@ -623,7 +624,7 @@ pub(crate) unsafe extern "C" fn KeSaveExtendedProcessorState(
     let area_size = arch::xstate_area_size();
     let ptr = if area_size > 0 {
         let Ok(mut area) =
-            mm::pool::PoolBox::try_new(u32::from_le_bytes(*b"XSta"), arch::XSaveArea::zeroed())
+            memory::pool::PoolBox::try_new(u32::from_le_bytes(*b"XSta"), arch::XSaveArea::zeroed())
         else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
@@ -673,7 +674,7 @@ pub(crate) unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mu
         (&raw mut (*xstate_save).XStateContext.Area).write(core::ptr::null_mut());
         (&raw mut (*xstate_save).XStateContext.Buffer).write(core::ptr::null_mut());
         if !raw.is_null() {
-            let area = mm::pool::PoolBox::from_raw(raw);
+            let area = memory::pool::PoolBox::from_raw(raw);
             area.restore_mask(mask);
         }
     }

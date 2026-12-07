@@ -1,7 +1,7 @@
 //! The kernel core's smaller routines, through the exports: queued spin
 //! locks, guarded mutexes, the processor queries and the precise times.
 
-use crate::ke::{bugcheck, dpc, irql, kspin, mutex, smp, time, timer, wait};
+use crate::kcore::{bugcheck, dpc, irql, kspin, mutex, smp, time, timer, wait};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -55,7 +55,7 @@ fn small_routines() -> Result<(), &'static str> {
         }
 
         let mut event = core::mem::zeroed::<KEVENT>();
-        wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, true);
+        wait::init_event_raw(&raw mut event, crate::kcore::EventKind::Notification, true);
         wait::clear_event_raw(&raw mut event);
         if wait::read_state_event_raw(&raw mut event) != 0 {
             return Err("KeClearEvent left the event signalled");
@@ -118,7 +118,7 @@ fn small_routines() -> Result<(), &'static str> {
     // `KQUEUE` concurrency limit (`MaximumCount = 1`) and `KeRundownQueue`
     // waking blocked `KeRemoveQueue` waiters with `STATUS_ABANDONED`.
     {
-        use crate::ke::{queue, thread};
+        use crate::kcore::{queue, thread};
         use core::sync::atomic::AtomicUsize;
         use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
         use nk_ntabi::status::STATUS_ABANDONED_WAIT_0;
@@ -138,17 +138,17 @@ fn small_routines() -> Result<(), &'static str> {
             queue::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
             wait::init_event_raw(
                 &raw mut ctx.w1_got,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             wait::init_event_raw(
                 &raw mut ctx.w1_release,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             wait::init_event_raw(
                 &raw mut ctx.w3_ready,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
         }
@@ -246,7 +246,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         Err(why) => r.fail("ke.processors", format_args!("{why}")),
     }
     r.check("ke.small-routines", small_routines);
-    r.check("mm.answers", crate::ex::sysinfo::answers_test);
+    r.check("mm.answers", crate::executive::sysinfo::answers_test);
 }
 
 /// This file's test groups, in the order they run.

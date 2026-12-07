@@ -1,5 +1,5 @@
 [package]
-name = "nk-ke"
+name = "nk-kcore"
 description = "Kernel-core logic that needs no hardware: lock and IRQL rules"
 version.workspace = true
 edition.workspace = true

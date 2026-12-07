@@ -4,7 +4,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::svc::capture::{Requestor, Unsupported, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
+use crate::syscall::capture::{
+    Requestor, Unsupported, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa,
+};
 use alloc::string::String;
 use core::mem::size_of;
 use nk_ntabi::io::UNICODE_STRING;
@@ -83,10 +85,10 @@ pub(crate) fn initialize_nls_files(
     default_casing_table_size: UserOut<'_, i64>,
 ) -> NtResult {
     default_locale_id.write_opt(0x0409u32)?;
-    let me = crate::ps::process::CurrentProcess::get()
+    let me = crate::process::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
-    let (base, size) = crate::ps::sysdll::map_locale_nls_into(&me)?;
+    let (base, size) = crate::process::sysdll::map_locale_nls_into(&me)?;
     base_address.write_opt(UserVa::from_u64(base))?;
     default_casing_table_size.write_opt(size as i64)?;
     Ok(NtSuccess::SUCCESS)
@@ -103,10 +105,10 @@ pub(crate) fn get_nls_section_ptr(
     section_size: UserOut<'_, u32>,
 ) -> NtResult {
     context_data.ignore("NLS section mapping does not use caller context data");
-    let me = crate::ps::process::CurrentProcess::get()
+    let me = crate::process::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
-    let (base, size) = crate::ps::sysdll::map_nls_section_into(&me, nls_type, code_page)?;
+    let (base, size) = crate::process::sysdll::map_nls_section_into(&me, nls_type, code_page)?;
     section_pointer.write_opt(UserVa::from_u64(base))?;
     section_size.write_opt(size)?;
     Ok(NtSuccess::SUCCESS)
@@ -129,7 +131,7 @@ pub(crate) fn serialize_boot(_rq: &Requestor<'_>) -> NtResult {
 
 /// `NtAllocateLocallyUniqueId`: allocate a fresh monotonic `LUID`.
 pub(crate) fn allocate_locally_unique_id(_rq: &Requestor<'_>, luid: UserOut<'_, u64>) -> NtResult {
-    let id = crate::se::token::allocate_luid();
+    let id = crate::security::token::allocate_luid();
     luid.write(id)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -152,15 +154,15 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
     if action > 2 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
+    if !crate::security::access::check_privilege(rq, nk_security::token::SE_SHUTDOWN_PRIVILEGE) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
-    crate::cc::lazy::shutdown_flush();
+    crate::cache::lazy::shutdown_flush();
     if crate::os_boot_active() {
         crate::io::shutdown::shutdown_system();
         kprintln!("NK-OS-BOOT shutdown={action}");
         match action {
-            0 => crate::kd::halt(),
+            0 => crate::debug::halt(),
             1 => crate::hal::reboot_or_halt(),
             _ => crate::hal::power_off_or_halt(),
         }

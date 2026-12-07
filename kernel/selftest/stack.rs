@@ -8,11 +8,11 @@
 //! side: the bookkeeping of a stack, where a request opened by name
 //! goes, and how it travels down and completes back up.
 
-use crate::ex::work;
+use crate::executive::work;
 use crate::io::file::{self, IoResult};
 use crate::io::{device, irp};
-use crate::ke::dpc;
-use crate::ob::object;
+use crate::kcore::dpc;
+use crate::object::object;
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -431,7 +431,7 @@ unsafe extern "C" fn passed_back(
             TAKEN.store(irp, Ordering::Release);
             (&raw mut (*WORK.ptr()).List.Flink).write(core::ptr::null_mut());
             (&raw mut (*WORK.ptr()).WorkerRoutine)
-                .write(crate::ke::seh::DriverFn::some(recomplete));
+                .write(crate::kcore::seh::DriverFn::some(recomplete));
             (&raw mut (*WORK.ptr()).Parameter).write(core::ptr::null_mut());
             work::ExQueueWorkItem(WORK.ptr(), 1);
             return STATUS_MORE_PROCESSING_REQUIRED;
@@ -472,7 +472,7 @@ unsafe extern "C" fn pass_down(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
             core::mem::offset_of!(IO_STACK_LOCATION, CompletionRoutine),
         );
         // `IoSetCompletionRoutine(Irp, PassedBack, Layer, TRUE, TRUE, TRUE)`.
-        (*next).CompletionRoutine = crate::ke::seh::DriverFn::some(passed_back);
+        (*next).CompletionRoutine = crate::kcore::seh::DriverFn::some(passed_back);
         (*next).Context = own.cast();
         (*next).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         let held =
@@ -503,7 +503,7 @@ pub(super) fn make_driver(dispatch: DRIVER_DISPATCH) -> Result<*mut DRIVER_OBJEC
         (*driver).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*driver).DriverExtension = extension;
         (*driver).MajorFunction =
-            [crate::ke::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
+            [crate::kcore::seh::DriverFn::some(dispatch); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     Ok(driver)
 }
@@ -789,7 +789,7 @@ fn open_goes_to_the_top() -> Result<u32, &'static str> {
         }
         // SAFETY: the file is open: its object names its device.
         unsafe {
-            let file = crate::ob::handle::reference(opened, Some(&object::FILE_TYPE))
+            let file = crate::object::handle::reference(opened, Some(&object::FILE_TYPE))
                 .map_err(|_| "the handle names no file")?;
             let named = (*file.cast::<FILE_OBJECT>()).DeviceObject;
             drop(file);
@@ -1086,7 +1086,7 @@ fn fast_io_detach_test() -> Result<u32, &'static str> {
 fn send_synchronous() -> Result<u32, &'static str> {
     use crate::io::stack::send_synchronous as send;
     let stack = Stack::build()?;
-    let blocks = crate::mm::pool::usage().blocks;
+    let blocks = crate::memory::pool::usage().blocks;
     let through = |major: u8| {
         alloc::vec![
             event(ARRIVED, FILTER, major),
@@ -1230,7 +1230,7 @@ fn send_synchronous() -> Result<u32, &'static str> {
     if result? != (STATUS_INVALID_DEVICE_REQUEST, 0) {
         return Err("a driver's default dispatch routine did not fail a Plug and Play request");
     }
-    if crate::mm::pool::usage().blocks != blocks {
+    if crate::memory::pool::usage().blocks != blocks {
         return Err("a synchronous request was not freed");
     }
     Ok(requests.len() as u32 * 4 + 2)

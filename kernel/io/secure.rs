@@ -8,7 +8,7 @@
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_se::sddl::{self, SddlError};
+use nk_security::sddl::{self, SddlError};
 
 /// The parts of a descriptor `ObSetSecurityObjectByPointer` is told to
 /// set.
@@ -22,7 +22,7 @@ const DACL_SECURITY_INFORMATION: u32 = 0x4;
 /// `IopDevObjApplyPostCreationSettings` sets them. No string is
 /// `STATUS_INVALID_PARAMETER`; one that is not SDDL is
 /// `STATUS_INVALID_PARAMETER` and makes no device; SDDL NK does not
-/// understand (`nk_se::sddl`) stops the system naming it.
+/// understand (`nk_security::sddl`) stops the system naming it.
 ///
 /// With a class GUID, Windows first reads the class's settings
 /// (`Control\Class\{guid}\Properties`), which may override the type
@@ -58,26 +58,26 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
             "Machine\\System\\CurrentControlSet\\Control\\Class\\{}\\Properties",
             alloc::string::String::from_utf16_lossy(&text)
         );
-        if crate::cm::exists(&key) {
-            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "DeviceType")
+        if crate::registry::exists(&key) {
+            if let Ok((REG_DWORD, data)) = crate::registry::read(&key, "DeviceType")
                 && data.len() >= 4
             {
                 device_type = u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4]));
             }
-            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "DeviceCharacteristics")
+            if let Ok((REG_DWORD, data)) = crate::registry::read(&key, "DeviceCharacteristics")
                 && data.len() >= 4
             {
                 let override_chars = u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4]));
                 characteristics |= override_chars;
             }
-            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "Exclusive")
+            if let Ok((REG_DWORD, data)) = crate::registry::read(&key, "Exclusive")
                 && data.len() >= 4
             {
                 exclusive =
                     u8::from(u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4])) != 0);
             }
-            if let Ok((REG_BINARY, data)) = crate::cm::read(&key, "Security")
-                && nk_se::parse_relative(&data).is_some()
+            if let Ok((REG_BINARY, data)) = crate::registry::read(&key, "Security")
+                && nk_security::parse_relative(&data).is_some()
             {
                 class_security = Some(data);
             }
@@ -94,7 +94,7 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
         match sddl::parse(&text) {
             Ok(descriptor) => descriptor,
             Err(SddlError::Invalid) => return STATUS_INVALID_PARAMETER,
-            Err(SddlError::Unsupported(part)) => crate::kd::bugcheck(format_args!(
+            Err(SddlError::Unsupported(part)) => crate::debug::bugcheck(format_args!(
                 "IoCreateDeviceSecure: NK does not understand `{part}` in the SDDL string {text}"
             )),
         }
@@ -102,18 +102,18 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     // Map generic rights in the SDDL DACL against `FILE_GENERIC_MAPPING`, as
     // Windows' `IopDevObjApplyPostCreationSettings` does via
     // `SeSetSecurityDescriptorInfo`.
-    if let Some(parts) = nk_se::parse_relative(&descriptor)
+    if let Some(parts) = nk_security::parse_relative(&descriptor)
         && let Some(dacl) = parts.dacl()
     {
         let map = FILE_GENERIC_MAPPING;
-        let mapping = nk_se::access::GenericMapping {
+        let mapping = nk_security::access::GenericMapping {
             read: map.GenericRead,
             write: map.GenericWrite,
             execute: map.GenericExecute,
             all: map.GenericAll,
         };
-        if let Some(mapped_dacl) = nk_se::acl::applied(dacl, &mapping)
-            && let Some(mapped_ref) = nk_se::AclRef::parse(&mapped_dacl)
+        if let Some(mapped_dacl) = nk_security::acl::applied(dacl, &mapping)
+            && let Some(mapped_ref) = nk_security::AclRef::parse(&mapped_dacl)
         {
             let updated = parts.with_dacl(Some(mapped_ref));
             let mut rebuilt = alloc::vec![0u8; updated.relative_length()];
@@ -138,7 +138,7 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     if status < 0 {
         return status;
     }
-    let parts = nk_se::parse_relative(&descriptor);
+    let parts = nk_security::parse_relative(&descriptor);
     let information = parts.map_or(0, |p| {
         (if p.owner().is_some() {
             OWNER_SECURITY_INFORMATION
@@ -157,7 +157,7 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     // SAFETY: the device just made, referenced by its creation; the
     // descriptor is self-relative and whole.
     let status = unsafe {
-        crate::se::ObSetSecurityObjectByPointer(
+        crate::security::ObSetSecurityObjectByPointer(
             device.cast(),
             information,
             descriptor.as_ptr().cast::<c_void>(),

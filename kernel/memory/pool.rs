@@ -1,9 +1,9 @@
 //! The executive pool: the memory behind `ExAllocatePoolWithTag`.
 //!
-//! Small requests come from 1 MiB arenas managed by `nk_mm::heap`, as
+//! Small requests come from 1 MiB arenas managed by `nk_memory::heap`, as
 //! many as the pool needs, tried next fit; a request of a page or more
 //! gets its own page-aligned run of frames, as drivers expect of
-//! Windows, noted in a table (`nk_mm::pooltab`) that grows with them.
+//! Windows, noted in a table (`nk_memory::pooltab`) that grows with them.
 //! Both live in the direct map, so pool memory is non-paged and
 //! physically contiguous. The pool's own records are in frames of their
 //! own, never in the pool.
@@ -12,17 +12,17 @@
 //! check compares, and a bad or overrunning free is reported, not obeyed.
 
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_mm::frames::Within;
+use nk_memory::frames::Within;
 #[cfg(feature = "selftest")]
-use nk_mm::heap::Usage;
-use nk_mm::heap::{Arena, HeapError};
-use nk_mm::pooltab::{self, Entry};
+use nk_memory::heap::Usage;
+use nk_memory::heap::{Arena, HeapError};
+use nk_memory::pooltab::{self, Entry};
 use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
 
 const ARENA_PAGES: usize = 256;
@@ -379,18 +379,18 @@ pub(crate) fn usage() -> Usage {
 /// running after `work::GROUPS` are not skewed by a worker's idle retirement.
 pub(crate) fn usage_excluding_workers() -> Usage {
     loop {
-        let (gen_before, in_flight_before) = crate::ke::thread::uncounted_state();
+        let (gen_before, in_flight_before) = crate::kcore::thread::uncounted_state();
         if in_flight_before != 0 {
-            if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL {
-                crate::ke::thread::yield_now();
+            if crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL {
+                crate::kcore::thread::yield_now();
             } else {
                 core::hint::spin_loop();
             }
             continue;
         }
         let total = usage();
-        let (worker_blocks, worker_bytes, _) = crate::ke::thread::uncounted_storage();
-        let (gen_after, in_flight_after) = crate::ke::thread::uncounted_state();
+        let (worker_blocks, worker_bytes, _) = crate::kcore::thread::uncounted_storage();
+        let (gen_after, in_flight_after) = crate::kcore::thread::uncounted_state();
         if in_flight_after == 0 && gen_after == gen_before {
             return Usage {
                 blocks: total.blocks - worker_blocks,
@@ -521,7 +521,7 @@ fn raise_no_memory() -> ! {
     unsafe {
         crate::arch::seh::nk_entry_ExRaiseStatus(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     }
-    crate::kd::bugcheck(format_args!("ExRaiseStatus returned"))
+    crate::debug::bugcheck(format_args!("ExRaiseStatus returned"))
 }
 
 /// [`ExAllocatePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithtag).
@@ -569,7 +569,7 @@ pub(crate) extern "C" fn ExAllocatePool2(
     let unsupported = flags & (USE_QUOTA | SESSION | CACHE_ALIGNED);
     let types = flags & (NON_PAGED | NON_PAGED_EXECUTE | PAGED);
     if unsupported != 0 || types.count_ones() != 1 {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExAllocatePool2: NK does not implement the pool flags {flags:#x}"
         ));
     }
@@ -620,10 +620,10 @@ pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
 fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
     match res {
         Ok(_) => {}
-        Err(PoolError::NotAllocated) => crate::kd::bugcheck(format_args!(
+        Err(PoolError::NotAllocated) => crate::debug::bugcheck(format_args!(
             "0x000000C2 BAD_POOL_CALLER: free of {addr:#x}, which is not a live pool block"
         )),
-        Err(PoolError::Overrun { tag, size }) => crate::kd::bugcheck(format_args!(
+        Err(PoolError::Overrun { tag, size }) => crate::debug::bugcheck(format_args!(
             "0x00000019 BAD_POOL_HEADER: block {addr:#x} (tag {tag:#x}, {size} bytes) was overrun"
         )),
     }
@@ -849,7 +849,7 @@ impl<T> Clone for PoolArc<T> {
             .count
             .fetch_add(1, Ordering::Relaxed);
         if prev > isize::MAX as usize {
-            crate::kd::bugcheck(format_args!("PoolArc reference count overflow"));
+            crate::debug::bugcheck(format_args!("PoolArc reference count overflow"));
         }
         Self {
             inner: self.inner,

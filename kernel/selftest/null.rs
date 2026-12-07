@@ -6,8 +6,8 @@
 use super::resources;
 use crate::io::file::{self, IoResult};
 use crate::io::service::{self, ServiceError};
-use crate::ldr;
-use crate::ob;
+use crate::loader;
+use crate::object;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
@@ -20,13 +20,13 @@ const SECURE_OPEN: u32 = 0x100;
 
 fn device_checks() -> Result<(), &'static str> {
     let name: alloc::vec::Vec<u16> = DEVICE.encode_utf16().collect();
-    let (body, _) = ob::lookup(None, &name).map_err(|_| "\\Device\\Null was not created")?;
+    let (body, _) = object::lookup(None, &name).map_err(|_| "\\Device\\Null was not created")?;
     // SAFETY: the look-up's reference keeps the object's memory, and is
     // given up once the fields are read; they are read only if it is a
     // device.
     let (kind, characteristics, flags) = unsafe {
         let device = body.cast::<nk_ntabi::io::DEVICE_OBJECT>();
-        let fields = body.is(&ob::object::DEVICE_TYPE).then(|| {
+        let fields = body.is(&object::object::DEVICE_TYPE).then(|| {
             (
                 (*device).DeviceType,
                 (*device).Characteristics,
@@ -107,7 +107,7 @@ pub(super) static GROUP: Group = Group {
 };
 
 fn run(r: &mut Report, _: &BootInfo) {
-    if ldr::boot_file("null.sys").is_none() {
+    if loader::boot_file("null.sys").is_none() {
         return r.skip_rest(format_args!("module null.sys not provided"));
     }
     // Null starts at boot when the hive says so. It is stopped for the

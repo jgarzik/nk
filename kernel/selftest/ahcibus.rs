@@ -470,7 +470,7 @@ fn boot_configuration(function: Function) -> Option<ResourceList> {
 /// A copy of `bytes` in a pool block the receiver frees; zero without
 /// memory.
 fn pool_copy(bytes: &[u8]) -> usize {
-    let block = crate::mm::pool::alloc(bytes.len(), pnp::TAG);
+    let block = crate::memory::pool::alloc(bytes.len(), pnp::TAG);
     if !block.is_null() {
         // SAFETY: a fresh block of that many bytes.
         unsafe { block.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
@@ -650,8 +650,8 @@ unsafe fn query_interface(request: *mut IRP, parameters: [u64; 4]) -> NTSTATUS {
                 Size: size_of::<BUS_INTERFACE_STANDARD>() as u16,
                 Version: 1,
                 Context: CHILD.load(Ordering::Acquire).cast(),
-                InterfaceReference: crate::ke::seh::DriverFn::some(interface_reference),
-                InterfaceDereference: crate::ke::seh::DriverFn::some(interface_dereference),
+                InterfaceReference: crate::kcore::seh::DriverFn::some(interface_reference),
+                InterfaceDereference: crate::kcore::seh::DriverFn::some(interface_dereference),
             },
             TranslateBusAddress: translate_bus_address as PVOID,
             GetDmaAdapter: get_dma_adapter as PVOID,
@@ -999,9 +999,9 @@ impl Bus {
             // SAFETY: the driver object being set up.
             unsafe {
                 (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                    crate::ke::seh::DriverFn::some(dispatch_pnp);
+                    crate::kcore::seh::DriverFn::some(dispatch_pnp);
                 (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
-                    crate::ke::seh::DriverFn::some(dispatch_power);
+                    crate::kcore::seh::DriverFn::some(dispatch_power);
             }
         })
         .map_err(|_| "the bus's driver object could not be made")?;
@@ -1114,6 +1114,6 @@ impl Drop for Bus {
         if !made.is_null() {
             driver::remove_builtin(made);
         }
-        crate::cm::delete_tree(&registry::enum_key(&format!("ROOT\\{BUS}"))).ok();
+        crate::registry::delete_tree(&registry::enum_key(&format!("ROOT\\{BUS}"))).ok();
     }
 }

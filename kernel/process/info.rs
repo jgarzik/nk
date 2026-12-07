@@ -4,10 +4,10 @@
 #![allow(non_snake_case)]
 
 use super::{process, user};
-use crate::ke::thread;
-use crate::ob::{handle, object};
-use crate::svc::capture;
-use crate::svc::pod::IntoBytes;
+use crate::kcore::thread;
+use crate::object::{handle, object};
+use crate::syscall::capture;
+use crate::syscall::pod::IntoBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -17,7 +17,7 @@ use nk_ntabi::process as proc_layout;
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
 use nk_ntabi::user::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 use nk_ntabi::ob::OBJ_INHERIT;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x1;
@@ -198,11 +198,11 @@ pub(crate) fn query_information_process(
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let lock_cfg = || target.lock_config();
-    let Some(query) = nk_ps::info::ProcessQuery::from_raw(class) else {
+    let Some(query) = nk_process::info::ProcessQuery::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     match query {
-        nk_ps::info::ProcessQuery::Basic => {
+        nk_process::info::ProcessQuery::Basic => {
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
             const EXT_LEN: u32 = BASIC_LEN + 16; // `PROCESS_EXTENDED_BASIC_INFORMATION` (64 bytes)
             if length != BASIC_LEN && length != EXT_LEN {
@@ -214,7 +214,7 @@ pub(crate) fn query_information_process(
                 ExitStatus: target.exit_status(),
                 _pad0: 0,
                 PebBaseAddress: nk_ntabi::UserVa::from_u64(target.peb()),
-                AffinityMask: crate::ke::smp::online() as usize,
+                AffinityMask: crate::kcore::smp::online() as usize,
                 BasePriority: i32::from(target.base_priority() as i8),
                 _pad1: 0,
                 UniqueProcessId: target.pid() as usize,
@@ -231,79 +231,82 @@ pub(crate) fn query_information_process(
                 write_info_struct(out_buf, length, return_length, pbi)
             }
         }
-        nk_ps::info::ProcessQuery::Times => {
+        nk_process::info::ProcessQuery::Times => {
             let times: [i64; 4] = [target.create_time(), 0, 0, 0];
             write_info_struct(information.into_out(), length, return_length, times)
         }
-        nk_ps::info::ProcessQuery::DebugPort | nk_ps::info::ProcessQuery::Wow64Information => {
+        nk_process::info::ProcessQuery::DebugPort
+        | nk_process::info::ProcessQuery::Wow64Information => {
             let zero = 0u64.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &zero)
         }
-        nk_ps::info::ProcessQuery::DebugObjectHandle => Err(nk_ntabi::nt_err!(STATUS_PORT_NOT_SET)),
-        nk_ps::info::ProcessQuery::DebugFlags => {
+        nk_process::info::ProcessQuery::DebugObjectHandle => {
+            Err(nk_ntabi::nt_err!(STATUS_PORT_NOT_SET))
+        }
+        nk_process::info::ProcessQuery::DebugFlags => {
             let val = 1u32.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::DefaultHardErrorMode => {
+        nk_process::info::ProcessQuery::DefaultHardErrorMode => {
             let v = lock_cfg().default_hard_error_mode;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::BreakOnTermination => {
+        nk_process::info::ProcessQuery::BreakOnTermination => {
             let v = lock_cfg().break_on_termination;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::SessionInformation => {
+        nk_process::info::ProcessQuery::SessionInformation => {
             let sid = target.session_id_opt().unwrap_or(0);
             let val = sid.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::SubsystemInformation => {
+        nk_process::info::ProcessQuery::SubsystemInformation => {
             let val = 0u32.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::DeviceMap => {
-            let (drive_map, drive_type) = crate::ob::query_dos_device_map();
+        nk_process::info::ProcessQuery::DeviceMap => {
+            let (drive_map, drive_type) = crate::object::query_dos_device_map();
             let mut dm = [0u8; size_of::<proc_layout::PROCESS_DEVICEMAP_INFORMATION_QUERY>()];
             dm[0..4].copy_from_slice(&drive_map.to_le_bytes());
             dm[4..36].copy_from_slice(&drive_type);
             write_info_out(information.into_out(), length, return_length, &dm)
         }
-        nk_ps::info::ProcessQuery::LuidDeviceMapsEnabled => {
+        nk_process::info::ProcessQuery::LuidDeviceMapsEnabled => {
             let val = 0u32.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::ExecuteFlags => {
+        nk_process::info::ProcessQuery::ExecuteFlags => {
             let v = lock_cfg().execute_flags;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::PriorityClass => {
+        nk_process::info::ProcessQuery::PriorityClass => {
             let packed = lock_cfg().priority_class;
             let val = packed.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::HandleCount => {
+        nk_process::info::ProcessQuery::HandleCount => {
             let cnt = handle::process_handle_count(&target);
             let val = cnt.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::ConsoleHostProcess => {
+        nk_process::info::ProcessQuery::ConsoleHostProcess => {
             let v = lock_cfg().console_host_process;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::RaiseOnInvalidHandleClose => {
+        nk_process::info::ProcessQuery::RaiseOnInvalidHandleClose => {
             let v = lock_cfg().raise_on_invalid_handle_close;
             let val = v.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::SequenceNumber => {
+        nk_process::info::ProcessQuery::SequenceNumber => {
             let val = target.pid().to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::QuotaLimits => {
+        nk_process::info::ProcessQuery::QuotaLimits => {
             if length != 48 && length != 88 {
                 return_length.write_opt(48u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -325,7 +328,7 @@ pub(crate) fn query_information_process(
                 &out[..length as usize],
             )
         }
-        nk_ps::info::ProcessQuery::VmCounters => {
+        nk_process::info::ProcessQuery::VmCounters => {
             if length != 88 && length != 96 && length != 112 {
                 return_length.write_opt(88u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -347,7 +350,7 @@ pub(crate) fn query_information_process(
                 &out[..length as usize],
             )
         }
-        nk_ps::info::ProcessQuery::Cookie => {
+        nk_process::info::ProcessQuery::Cookie => {
             if rq.is_user() && !process::in_address_space(&target) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -355,15 +358,15 @@ pub(crate) fn query_information_process(
             let val = cookie.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
-        nk_ps::info::ProcessQuery::ImageInformation => {
+        nk_process::info::ProcessQuery::ImageInformation => {
             let info = target
                 .user_state()
                 .map(|s| s.image_info)
                 .ok_or(STATUS_INVALID_INFO_CLASS)?;
             write_info_struct(information.into_out(), length, return_length, info)
         }
-        nk_ps::info::ProcessQuery::ImageFileName
-        | nk_ps::info::ProcessQuery::ImageFileNameWin32 => {
+        nk_process::info::ProcessQuery::ImageFileName
+        | nk_process::info::ProcessQuery::ImageFileNameWin32 => {
             let path: &[u16] = target.user_state().map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes + 2;
@@ -372,7 +375,7 @@ pub(crate) fn query_information_process(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info_addr = information.addr();
-            if rq.is_user() && crate::mm::user::UserRange::new(info_addr, total).is_none() {
+            if rq.is_user() && crate::memory::user::UserRange::new(info_addr, total).is_none() {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             }
             let buf_va = info_addr
@@ -395,7 +398,7 @@ pub(crate) fn query_information_process(
             out_buf.write_struct_then_tail(us, &tail)?;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessQuery::MitigationPolicy => {
+        nk_process::info::ProcessQuery::MitigationPolicy => {
             if !(8..=64).contains(&length) {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -411,7 +414,7 @@ pub(crate) fn query_information_process(
             buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
             write_info_out(out_buf, length, return_length, &buf[..length as usize])
         }
-        nk_ps::info::ProcessQuery::ProtectionInformation => {
+        nk_process::info::ProcessQuery::ProtectionInformation => {
             if length != 1 {
                 return_length.write_opt(1u32).ok();
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -435,11 +438,11 @@ pub(crate) fn set_information_process(
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let lock_cfg = || target.lock_config();
-    let Some(set_class) = nk_ps::info::ProcessSet::from_raw(class) else {
+    let Some(set_class) = nk_process::info::ProcessSet::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     };
     match set_class {
-        nk_ps::info::ProcessSet::DefaultHardErrorMode => {
+        nk_process::info::ProcessSet::DefaultHardErrorMode => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -447,22 +450,23 @@ pub(crate) fn set_information_process(
             lock_cfg().default_hard_error_mode = val;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::PriorityClass => {
+        nk_process::info::ProcessSet::PriorityClass => {
             if length != 2 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let bytes = information.read::<[u8; 2]>()?;
-            let Some((packed, needs_priv)) = nk_ps::info::validate_priority_class(bytes) else {
+            let Some((packed, needs_priv)) = nk_process::info::validate_priority_class(bytes)
+            else {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             };
             if needs_priv {
-                rq.require_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
+                rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
             lock_cfg().priority_class = packed;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::BreakOnTermination => {
-            rq.require_privilege(nk_se::token::SE_DEBUG_PRIVILEGE)?;
+        nk_process::info::ProcessSet::BreakOnTermination => {
+            rq.require_privilege(nk_security::token::SE_DEBUG_PRIVILEGE)?;
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -470,15 +474,15 @@ pub(crate) fn set_information_process(
             lock_cfg().break_on_termination = u32::from(val != 0);
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::SessionInformation => {
-            rq.require_privilege(nk_se::token::SE_TCB_PRIVILEGE)?;
+        nk_process::info::ProcessSet::SessionInformation => {
+            rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let sid = information.read::<u32>()?;
             NtSuccess::from_status(super::session::set_process_session(&target, sid))
         }
-        nk_ps::info::ProcessSet::ExecuteFlags => {
+        nk_process::info::ProcessSet::ExecuteFlags => {
             const MEM_EXECUTE_OPTION_PERMANENT: u32 = 0x08;
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -491,7 +495,7 @@ pub(crate) fn set_information_process(
             cfg.execute_flags = val;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::MitigationPolicy => {
+        nk_process::info::ProcessSet::MitigationPolicy => {
             if !(8..=64).contains(&length) {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -509,19 +513,19 @@ pub(crate) fn set_information_process(
             let new_val = u64::from_le_bytes(payload);
             let mut cfg = lock_cfg();
             let old = cfg.mitigation_policies[policy];
-            if !nk_ps::info::mitigation_update_allowed(old, new_val, rq.is_user()) {
+            if !nk_process::info::mitigation_update_allowed(old, new_val, rq.is_user()) {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             cfg.mitigation_policies[policy] = new_val;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::BasePriority => {
+        nk_process::info::ProcessSet::BasePriority => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let prio = information.read::<i32>()?;
             let clamped = prio.clamp(1, 31) as u8;
-            let allow_raise = rq.has_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE);
+            let allow_raise = rq.has_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE);
             let atom = target.base_priority_atomic();
             if allow_raise {
                 atom.store(clamped, core::sync::atomic::Ordering::Release);
@@ -544,7 +548,7 @@ pub(crate) fn set_information_process(
             }
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::ExceptionPort => {
+        nk_process::info::ProcessSet::ExceptionPort => {
             if length != size_of::<*mut c_void>() as u32
                 && length != (size_of::<*mut c_void>() * 2) as u32
             {
@@ -556,17 +560,17 @@ pub(crate) fn set_information_process(
             }
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::PriorityBoost => {
+        nk_process::info::ProcessSet::PriorityBoost => {
             if length < 1 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u8>()?;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::TlsInformation => {
+        nk_process::info::ProcessSet::TlsInformation => {
             set_process_tls_information(rq, &target, information, length)
         }
-        nk_ps::info::ProcessSet::ConsoleHostProcess => {
+        nk_process::info::ProcessSet::ConsoleHostProcess => {
             if length != size_of::<u64>() as u32 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -574,15 +578,15 @@ pub(crate) fn set_information_process(
             lock_cfg().console_host_process = val;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::FaultInformation => {
+        nk_process::info::ProcessSet::FaultInformation => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u32>()?;
             Ok(NtSuccess::SUCCESS)
         }
-        nk_ps::info::ProcessSet::TelemetryCoverage => Ok(NtSuccess::SUCCESS),
-        nk_ps::info::ProcessSet::RaiseOnInvalidHandleClose => {
+        nk_process::info::ProcessSet::TelemetryCoverage => Ok(NtSuccess::SUCCESS),
+        nk_process::info::ProcessSet::RaiseOnInvalidHandleClose => {
             if length != 4 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -600,7 +604,7 @@ fn set_process_tls_information(
     information: capture::UserInOutBuf<'_>,
     length: u32,
 ) -> NtResult {
-    use nk_ps::tls::{self, ThreadTlsStep, TlsError, TlsRequestHeader};
+    use nk_process::tls::{self, ThreadTlsStep, TlsError, TlsRequestHeader};
 
     let map_tls_err = |e: TlsError| match e {
         TlsError::InfoLengthMismatch => STATUS_INFO_LENGTH_MISMATCH,
@@ -768,11 +772,11 @@ pub(crate) fn query_information_thread(
     return_length: capture::UserOut<'_, u32>,
 ) -> NtResult {
     let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
-    let Some(tquery) = nk_ps::info::ThreadQuery::from_raw(class) else {
+    let Some(tquery) = nk_process::info::ThreadQuery::from_raw(class) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     };
     match tquery {
-        nk_ps::info::ThreadQuery::Basic => {
+        nk_process::info::ThreadQuery::Basic => {
             let state = target.state();
             let cid = target.cid();
             let teb = target
@@ -804,27 +808,27 @@ pub(crate) fn query_information_thread(
             };
             write_info_struct(information, length, return_length, tbi)
         }
-        nk_ps::info::ThreadQuery::Times => {
+        nk_process::info::ThreadQuery::Times => {
             let zeros = [0u8; 32];
             write_info_out(information, length, return_length, &zeros)
         }
-        nk_ps::info::ThreadQuery::QuerySetWin32StartAddress => {
+        nk_process::info::ThreadQuery::QuerySetWin32StartAddress => {
             // SAFETY: `target` keeps the `ETHREAD` live; `START_ADDRESS` is initialized before start.
             let addr = unsafe { target.field_ptr(thread_layout::field::START_ADDRESS).read() };
             let val = addr.to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::IsIoPending => {
+        nk_process::info::ThreadQuery::IsIoPending => {
             let val = 0u32.to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::IsTerminated => {
+        nk_process::info::ThreadQuery::IsTerminated => {
             let term =
                 target.state() == thread_layout::state::TERMINATED || target.is_terminating();
             let val = u32::from(term).to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::AmILastThread => {
+        nk_process::info::ThreadQuery::AmILastThread => {
             let proc = target
                 .atomic_ptr(thread_layout::field::PROCESS)
                 .load(core::sync::atomic::Ordering::Acquire)
@@ -841,15 +845,15 @@ pub(crate) fn query_information_thread(
             let val = is_last.to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::HideFromDebugger => {
+        nk_process::info::ThreadQuery::HideFromDebugger => {
             let val = [u8::from(target.hide_from_debugger())];
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::IdealProcessor => {
+        nk_process::info::ThreadQuery::IdealProcessor => {
             let val = target.ideal_processor().to_le_bytes();
             write_info_out(information, length, return_length, &val)
         }
-        nk_ps::info::ThreadQuery::NameInformation => {
+        nk_process::info::ThreadQuery::NameInformation => {
             let name = target.name();
             let str_bytes = name.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes;
@@ -857,7 +861,8 @@ pub(crate) fn query_information_thread(
             if (length as usize) < total {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
-            if rq.is_user() && crate::mm::user::UserRange::new(information.addr(), total).is_none()
+            if rq.is_user()
+                && crate::memory::user::UserRange::new(information.addr(), total).is_none()
             {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             }
@@ -961,7 +966,7 @@ pub(crate) fn create_thread_ex<'s>(
     let assigned_sd = if let Some(ref a) = oa
         && a.has_security_descriptor()
     {
-        crate::se::assign_created_sd_from_oa(
+        crate::security::assign_created_sd_from_oa(
             Some(a),
             false,
             &object::THREAD_TYPE.generic_mapping_copy(),

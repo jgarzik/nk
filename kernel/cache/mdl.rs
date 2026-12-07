@@ -13,8 +13,8 @@ use super::vacb;
 use super::{MASTER, Scm, cached, io_status, or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
-use crate::ke::seh::{self, Guard};
-use crate::mm::cache::{self, Resident};
+use crate::kcore::seh::{self, Guard};
+use crate::memory::cache::{self, Resident};
 use nk_ntabi::cc::FO_WRITE_THROUGH;
 use nk_ntabi::io::{
     FAST_IO_DISPATCH, FILE_OBJECT, IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, MDL,
@@ -68,7 +68,11 @@ fn lock_range(
                     }
                     // SAFETY: a fresh MDL of the view's pages.
                     match unsafe {
-                        probe_and_lock(mdl, crate::svc::capture::PreviousMode::Kernel, operation)
+                        probe_and_lock(
+                            mdl,
+                            crate::syscall::capture::PreviousMode::Kernel,
+                            operation,
+                        )
                     } {
                         Ok(()) => Ok(mdl),
                         Err(status) => {

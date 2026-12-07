@@ -3,7 +3,7 @@
 //! for with a limit; the end of the threads themselves is waited for
 //! without one, as [`thread::settle`] says.
 
-use crate::ke::{thread, time, wait};
+use crate::kcore::{thread, time, wait};
 
 /// Sleep for about a millisecond.
 pub(super) fn nap() {

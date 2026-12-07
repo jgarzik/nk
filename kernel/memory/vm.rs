@@ -9,23 +9,23 @@
 use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
 use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
 use crate::arch;
-use crate::ke::thread;
-use crate::ob::{handle, object};
-use crate::ps::process;
-use crate::svc::capture::{
+use crate::kcore::thread;
+use crate::object::{handle, object};
+use crate::process::process;
+use crate::syscall::capture::{
     Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
 };
 use core::ffi::c_void;
-use nk_mm::protect::{
+use nk_memory::protect::{
     self, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
     MEM_TOP_DOWN, MEM_WRITE_WATCH, MM_PROT_EMPTY, MM_PROT_EXECUTE, MM_PROT_EXECUTE_READ,
     MM_PROT_EXECUTE_READWRITE, MM_PROT_EXECUTE_WRITECOPY, MM_PROT_GUARD, MM_PROT_NOACCESS,
     MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_NOACCESS, mm_break_cow, mm_is_cow,
     mm_is_guard, mm_to_user_hw, mm_to_win32, user_hw_to_mm, win32_to_mm,
 };
-use nk_mm::pt::Arch;
-use nk_mm::pte::{Access, UserSwPte};
-use nk_mm::vad::{
+use nk_memory::pt::Arch;
+use nk_memory::pte::{Access, UserSwPte};
+use nk_memory::vad::{
     ALLOC_GRANULARITY, KUSD_WINDOW_END, KUSD_WINDOW_START, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind,
 };
 use nk_ntabi::mm::{
@@ -165,7 +165,7 @@ pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NTSTATUS> {
 /// Build a valid user leaf PTE, arming write-watch tracking when `arm_ww` is
 /// set (no-op on fresh x86-64 PTEs; sets `AP_RO | ARM64_WW_BIT` on writable
 /// arm64 pages).
-fn valid_user_pte_for_vad(pa: u64, prot: nk_mm::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
+fn valid_user_pte_for_vad(pa: u64, prot: nk_memory::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
     let pte = valid_user_pte(pa, prot, cow);
     if arm_ww {
         arch::pt_arch().arm_write_watch(pte)
@@ -557,7 +557,7 @@ fn allocate_vm(
 
     // Declared before `inner` so Rust's LIFO drop order always releases
     // `space.lock()` before dropping any retained section reference.
-    let mut _held_sec_ref: Option<crate::ob::object::ObRef<super::section::Section>> = None;
+    let mut _held_sec_ref: Option<crate::object::object::ObRef<super::section::Section>> = None;
     let mut inner = space.lock();
     if inner.is_closing() {
         return Err(STATUS_PROCESS_IS_TERMINATING);
@@ -818,7 +818,7 @@ fn allocate_vm(
             inner.uncharge_commit(pages);
         }
         return Err(match e {
-            nk_mm::vad::VadError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            nk_memory::vad::VadError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
             _ => STATUS_CONFLICTING_ADDRESSES,
         });
     }
@@ -877,7 +877,7 @@ pub(crate) fn allocate_virtual_memory(
     ) {
         Ok(res) => res,
         Err(st) => {
-            if crate::kd::trace_miss() && !rq.is_user() {
+            if crate::debug::trace_miss() && !rq.is_user() {
                 kprintln!(
                     "mm-miss: NtAllocateVirtualMemory(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
                 );
@@ -965,7 +965,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
     ) {
         Ok(res) => res,
         Err(st) => {
-            if crate::kd::trace_miss() && !rq.is_user() {
+            if crate::debug::trace_miss() && !rq.is_user() {
                 kprintln!(
                     "mm-miss: NtAllocateVirtualMemoryEx(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={page_protection:#x}) -> {st:#x}"
                 );
@@ -1590,7 +1590,7 @@ pub(crate) fn query_virtual_memory(
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
             }
             if rq.is_user()
-                && crate::mm::user::UserRange::new(memory_information.addr(), needed).is_none()
+                && crate::memory::user::UserRange::new(memory_information.addr(), needed).is_none()
             {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             }
@@ -1666,7 +1666,7 @@ fn lock_or_unlock_range(
     if base_address.is_null() || region_size.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    if (map_type & MAP_SYSTEM) != 0 && !crate::se::access::has_privilege_id(4, rq) {
+    if (map_type & MAP_SYSTEM) != 0 && !crate::security::access::has_privilege_id(4, rq) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
@@ -2062,22 +2062,22 @@ pub(crate) fn open_partition(
     let kernel_h = object_attributes
         .capture_oa()?
         .is_some_and(|oa| oa.attributes() & 0x200 != 0);
-    let Some(part) = crate::ob::object::create_in_place(crate::ob::object::InitValue(
-        crate::ob::object::PartitionBody::zeroed(),
+    let Some(part) = crate::object::object::create_in_place(crate::object::object::InitValue(
+        crate::object::object::PartitionBody::zeroed(),
     )) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let pending = crate::ob::handle::PendingHandle::reserve_typed(
+    let pending = crate::object::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit: false,
             protect_from_close: false,
         },
-        crate::ob::handle::is_kernel_handle_open(
+        crate::object::handle::is_kernel_handle_open(
             rq,
             if kernel_h {
-                crate::ob::handle::OBJ_KERNEL_HANDLE
+                crate::object::handle::OBJ_KERNEL_HANDLE
             } else {
                 0
             },
@@ -2105,7 +2105,7 @@ pub(crate) fn read_virtual_memory(
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if rq.is_user()
-        && crate::mm::user::UserRange::new(buffer.addr(), number_of_bytes_to_read).is_none()
+        && crate::memory::user::UserRange::new(buffer.addr(), number_of_bytes_to_read).is_none()
     {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
@@ -2163,7 +2163,7 @@ pub(crate) fn write_virtual_memory(
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if rq.is_user()
-        && crate::mm::user::UserRange::new(buffer.addr(), number_of_bytes_to_write).is_none()
+        && crate::memory::user::UserRange::new(buffer.addr(), number_of_bytes_to_write).is_none()
     {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
@@ -2486,9 +2486,9 @@ fn resolve_in_space(
     // acquires other processes' `AddressSpace` push locks (rank 5) and may wait
     // on the modified-page writer (which could deadlock on FS resources/fast
     // mutexes or trigger a passive-lock rank violation).
-    if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
-        && crate::ke::mutex::KeAreApcsDisabled() == 0
-        && crate::ke::thread::passive_ranks_depth() == 0
+    if crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL
+        && crate::kcore::mutex::KeAreApcsDisabled() == 0
+        && crate::kcore::thread::passive_ranks_depth() == 0
     {
         super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);
     }
@@ -2893,7 +2893,7 @@ pub(crate) fn create_paging_file(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // SeCreatePagefilePrivilege (15)
-    if !crate::se::access::has_privilege_id(15, rq) {
+    if !crate::security::access::has_privilege_id(15, rq) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let name = page_file_name.capture_unicode_string()?;
@@ -2955,7 +2955,7 @@ pub(crate) extern "C" fn MmSecureVirtualMemory(
         if inner.torn_down {
             return core::ptr::null_mut();
         }
-        let probe_check = nk_mm::vad::SecureRange {
+        let probe_check = nk_memory::vad::SecureRange {
             id: 0,
             start,
             end,
@@ -3222,7 +3222,7 @@ pub(crate) fn flush_instruction_cache(
     base_address: UserVa,
     length: usize,
 ) -> NtResult {
-    use nk_mm::pt::Arch;
+    use nk_memory::pt::Arch;
     let target = TargetProcess::resolve::<process::ProcessVmWrite>(rq, process_handle)?;
     if base_address.is_null() || length == 0 {
         crate::arch::flush_icache_all();
@@ -3232,7 +3232,7 @@ pub(crate) fn flush_instruction_cache(
     let Some(end) = start.checked_add(length as u64) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
-    if crate::mm::user::UserRange::new(start as usize, length).is_none() {
+    if crate::memory::user::UserRange::new(start as usize, length).is_none() {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if let Ok(space) = target.space() {
@@ -3282,21 +3282,21 @@ pub(crate) fn manage_partition(
     let is_query = matches!(partition_information_class, 0 | 5 | 7);
     if !target_handle.is_null() && !is_partition_pseudo(target_handle) {
         if is_query {
-            crate::ob::handle::lookup::<
-                crate::ob::object::PartitionBody,
-                crate::ob::object::PartitionQueryAccess,
+            crate::object::handle::lookup::<
+                crate::object::object::PartitionBody,
+                crate::object::object::PartitionQueryAccess,
             >(target_handle, rq)?;
         } else {
-            crate::ob::handle::lookup::<
-                crate::ob::object::PartitionBody,
-                crate::ob::object::PartitionModifyAccess,
+            crate::object::handle::lookup::<
+                crate::object::object::PartitionBody,
+                crate::object::object::PartitionModifyAccess,
             >(target_handle, rq)?;
         }
     }
     if !source_handle.is_null() && !is_partition_pseudo(source_handle) {
-        crate::ob::handle::lookup::<
-            crate::ob::object::PartitionBody,
-            crate::ob::object::PartitionQueryAccess,
+        crate::object::handle::lookup::<
+            crate::object::object::PartitionBody,
+            crate::object::object::PartitionQueryAccess,
         >(source_handle, rq)?;
     }
     if partition_information_length > 0 && partition_information.is_null() {

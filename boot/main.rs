@@ -27,9 +27,9 @@ use nk_bootinfo::{
     OVERLAY_MODULE, Ramdisk, Serial, block_ram_kind, has_firmware_mem, has_ram, ram_top, regions,
     stack_top_in, windows_time,
 };
-use nk_cm::regf::Regf;
-use nk_mm::pt::{self, Prot, TableMem};
+use nk_memory::pt::{self, Prot, TableMem};
 use nk_pe::Pe;
+use nk_registry::regf::Regf;
 
 #[global_allocator]
 static POOL: efi::Pool = efi::Pool;

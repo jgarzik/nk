@@ -18,9 +18,9 @@ use super::{
     find_tm_by_guid, find_tx_by_guid, freeze_transactions, guid_key, new_guid, register_rm,
     register_tm, register_tx, tx_err_status, wait_until_thawed,
 };
-use crate::ke;
-use crate::ob::{handle, object};
-use crate::svc::capture::{
+use crate::kcore;
+use crate::object::{handle, object};
+use crate::syscall::capture::{
     CapturedObjectAttributes, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa,
 };
 use alloc::vec::Vec;
@@ -46,8 +46,8 @@ fn finish_ktm_create<T: object::TypedBody>(
 ) -> NtResult {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
     if let Some(sd_bytes) =
-        crate::se::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq)?
-        && !crate::ob::security::set_typed(&ob, &sd_bytes)
+        crate::security::assign_created_sd_from_oa(oa, false, &T::TYPE.generic_mapping_copy(), rq)?
+        && !crate::object::security::set_typed(&ob, &sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
@@ -69,7 +69,7 @@ fn finish_ktm_open<T: object::TypedBody>(
     out_handle: UserOut<'_, Handle>,
 ) -> NtResult {
     let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
-    let granted = crate::ob::check_access_typed(&ob, desired_access, rq, force_check)?;
+    let granted = crate::object::check_access_typed(&ob, desired_access, rq, force_check)?;
     let pending = reserve_ktm_handle(rq, &ob, granted, oa_attrs)?;
     drop(ob);
     pending.publish_to(out_handle)?;
@@ -84,7 +84,7 @@ fn reserve_ktm_handle<T: object::TypedBody>(
     oa_attrs: u32,
 ) -> Result<handle::PendingHandle, NTSTATUS> {
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let h_attrs = nk_ob::handles::Attributes {
+    let h_attrs = nk_object::handles::Attributes {
         inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
@@ -383,7 +383,7 @@ pub(crate) fn get_notification_resource_manager(
     let abs_deadline_interrupt: Option<u64> = match to {
         None => None,
         Some(0) => Some(0),
-        Some(v) if v < 0 => Some(ke::time::interrupt_time().saturating_add(v.unsigned_abs())),
+        Some(v) if v < 0 => Some(kcore::time::interrupt_time().saturating_add(v.unsigned_abs())),
         Some(_) => None,
     };
     let n = loop {
@@ -411,7 +411,7 @@ pub(crate) fn get_notification_resource_manager(
             (Some(0), _) => return Ok(NtSuccess::TIMEOUT),
             (Some(v), None) => Some(v),
             (Some(_), Some(due)) => {
-                let now = ke::time::interrupt_time();
+                let now = kcore::time::interrupt_time();
                 if now >= due {
                     return Ok(NtSuccess::TIMEOUT);
                 }
@@ -419,7 +419,7 @@ pub(crate) fn get_notification_resource_manager(
             }
         };
         let wst = rm.wait_notify(step_to, rq.mode());
-        if wst == ke::wait::STATUS_TIMEOUT {
+        if wst == kcore::wait::STATUS_TIMEOUT {
             return Ok(NtSuccess::TIMEOUT);
         }
         if wst != 0 {
@@ -531,7 +531,7 @@ pub(crate) fn commit_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: u8
     }
     let res = tx.state.lock().machine.begin_commit();
     match res {
-        Ok(actions) => ke::seh::drop_on_unwind(tx, |tx| {
+        Ok(actions) => kcore::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
             if !nt_success(dst) {
                 Err(dst.into())
@@ -541,7 +541,7 @@ pub(crate) fn commit_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: u8
                     NtSuccess::from_status(wst as NTSTATUS)
                 } else {
                     let outcome = tx.state.lock().machine.outcome();
-                    if outcome == nk_tm::state::Outcome::Aborted {
+                    if outcome == nk_transaction::state::Outcome::Aborted {
                         Err(nk_ntabi::nt_err!(STATUS_TRANSACTION_ALREADY_ABORTED))
                     } else {
                         Ok(NtSuccess::SUCCESS)
@@ -560,7 +560,7 @@ pub(crate) fn rollback_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: 
     let tx = ref_handle::<Transaction, TxRollback>(rq, tx_handle)?;
     let res = tx.state.lock().machine.begin_rollback();
     match res {
-        Ok(actions) => ke::seh::drop_on_unwind(tx, |tx| {
+        Ok(actions) => kcore::seh::drop_on_unwind(tx, |tx| {
             let dst = tx.dispatch_actions(actions);
             if !nt_success(dst) {
                 Err(dst.into())
@@ -589,7 +589,7 @@ pub(crate) fn create_registry_transaction<'s>(
     create_options: u32,
 ) -> NtResult {
     let eff_access = if desired_access == 0 {
-        use crate::ob::handle::Right;
+        use crate::object::handle::Right;
         TxCommit::MASK | TxRollback::MASK | TxQueryInfo::MASK
     } else {
         desired_access
@@ -756,7 +756,8 @@ pub(crate) fn enumerate_transaction_object(
                     root_object_handle,
                 )?)
             } else {
-                if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
+                if rq.is_user() && !crate::security::access::has_privilege(SE_BACKUP_PRIVILEGE, rq)
+                {
                     return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
                 }
                 None
@@ -769,7 +770,7 @@ pub(crate) fn enumerate_transaction_object(
             if !root_object_handle.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
+            if rq.is_user() && !crate::security::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             enumerate_tm_guids()
@@ -820,7 +821,7 @@ pub(crate) fn freeze_transactions_svc(
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
+    if rq.is_user() && !crate::security::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let thaw_opt = thaw_timeout.read_opt()?;
@@ -834,7 +835,7 @@ pub(crate) fn thaw_transactions(rq: &Requestor<'_>) -> NtResult {
         LowPart: 17,
         HighPart: 0,
     };
-    if rq.is_user() && !crate::se::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
+    if rq.is_user() && !crate::security::access::has_privilege(SE_BACKUP_PRIVILEGE, rq) {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     NtSuccess::from_status(super::thaw_transactions())
@@ -957,7 +958,7 @@ fn enlistment_handle_op<R: handle::Right<Enlistment>>(
 ) -> NtResult {
     let clk_opt = tm_virtual_clock.read_opt()?;
     let body = ref_handle::<Enlistment, R>(rq, en_handle)?;
-    NtSuccess::from_status(ke::seh::drop_on_unwind(body, |body| {
+    NtSuccess::from_status(kcore::seh::drop_on_unwind(body, |body| {
         body.complete(op, clk_opt)
     }))
 }
@@ -1066,7 +1067,9 @@ pub(crate) fn recover_enlistment(
 ) -> NtResult {
     enlistment_key.ignore("enlistment key is retained from creation; recovery uses handle state");
     let body = ref_handle::<Enlistment, EnRecover>(rq, en_handle)?;
-    NtSuccess::from_status(ke::seh::drop_on_unwind(body, |body| body.request_outcome()))
+    NtSuccess::from_status(kcore::seh::drop_on_unwind(body, |body| {
+        body.request_outcome()
+    }))
 }
 
 /// `NtPrePrepareEnlistment` (slot 308): superior-TM pre-prepare initiation is

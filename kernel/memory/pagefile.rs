@@ -1,17 +1,17 @@
 //! Disk-backed paging files (`NtCreatePagingFile`): manages up to 16 OS
-//! paging files, coordinates swap slot allocation via [`nk_mm::pagefile`], and
+//! paging files, coordinates swap slot allocation via [`nk_memory::pagefile`], and
 //! performs synchronous cluster writes (`MiModifiedPageWriter`) and demand
 //! single-page reads (`mm::vm`) via `IRP_PAGING_IO | IRP_NOCACHE`.
 
 use super::PAGE_SIZE;
 use super::fault::PagingMdl;
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::{file, paging};
-use crate::ob::object::ObRef;
-use crate::svc::capture::Requestor;
+use crate::object::object::ObRef;
+use crate::syscall::capture::Requestor;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
+use nk_memory::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::ke::KEVENT;
@@ -59,7 +59,7 @@ struct PagefileState {
 }
 
 static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::Pagefiles,
+    crate::executive::pushlock::PassiveRank::Pagefiles,
     PagefileState {
         pool: PagefilePool::new(),
         files: [const { None }; MAX_PAGEFILES],
@@ -153,7 +153,7 @@ pub(crate) unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
             return true;
         }
     }
-    if crate::ke::irql::current() >= crate::ke::irql::DISPATCH_LEVEL {
+    if crate::kcore::irql::current() >= crate::kcore::irql::DISPATCH_LEVEL {
         return false;
     }
     let state = PAGEFILES.read();
@@ -314,9 +314,9 @@ pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTST
     // SAFETY: stack-owned `PagingMdl` with pinned PFN slots, stack-owned KEVENT/IOSB,
     // and `file_ref` held live until completion.
     let status = unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         let sent = paging::synchronous_page_write(
@@ -328,7 +328,7 @@ pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTST
             0,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
@@ -364,9 +364,9 @@ pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
     let offset = u64::from(page_offset) * PAGE_SIZE as u64;
     // SAFETY: stack-owned `PagingMdl` describing `pa`, `file_ref` held live until completion.
     let status = unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         let sent = paging::page_read(
@@ -377,7 +377,7 @@ pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
             &raw mut iosb,
         );
         if sent == STATUS_PENDING {
-            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         if nt_error(sent) && sent != STATUS_PENDING {
             sent

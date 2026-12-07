@@ -5,17 +5,17 @@
 //! is running, and becomes its own idle thread (`thread.rs`).
 
 use super::{irql, thread, time};
-use crate::ex::callback;
+use crate::executive::callback;
 use crate::hal::platform;
-use crate::mm::stack::{KernelStack, StackBounds};
-use crate::ob::handle::OBJ_KERNEL_HANDLE;
-use crate::{arch, mm};
+use crate::memory::stack::{KernelStack, StackBounds};
+use crate::object::handle::OBJ_KERNEL_HANDLE;
+use crate::{arch, memory};
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
-use nk_ke::topology::{self, Record};
+use nk_kcore::topology::{self, Record};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::{
@@ -38,8 +38,8 @@ static ONLINE: AtomicU64 = AtomicU64::new(1);
 /// [`KeNumberProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/kenumberprocessors):
 /// exported single-byte count of active processors in group 0.
 #[allow(non_upper_case_globals)]
-pub(crate) static KeNumberProcessors: crate::kd::variables::Variable<AtomicU8> =
-    crate::kd::variables::Variable::new(AtomicU8::new(1));
+pub(crate) static KeNumberProcessors: crate::debug::variables::Variable<AtomicU8> =
+    crate::debug::variables::Variable::new(AtomicU8::new(1));
 
 /// [`KeQueryActiveProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessors):
 /// the bitmask of currently active processors in group 0.
@@ -131,7 +131,7 @@ pub(crate) fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
             return Err("no memory for a processor's state");
         }
         super::dpc::prepare_cpu(number)?;
-        let stack = mm::stack::alloc().ok_or("no memory for a processor's stack")?;
+        let stack = memory::stack::alloc().ok_or("no memory for a processor's stack")?;
         let bounds = set_stack(number, stack);
         // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `bounds` is exclusively owned.
         unsafe { arch::cpu_start(number, bounds.top) }?;
@@ -409,7 +409,7 @@ pub(crate) unsafe extern "C" fn KeProcessorGroupAffinity(
     index: u32,
 ) {
     let Some((group, in_group)) = topology::number_from_index(index, online_count() as u32) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "KeProcessorGroupAffinity for processor {index}, which there is not"
         ));
     };
@@ -544,7 +544,7 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     // rest per the contract.
     unsafe {
         let registration = callback::ExRegisterCallback(object, function as *const c_void, context);
-        crate::ob::object::dereference(object.cast());
+        crate::object::object::dereference(object.cast());
         if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
             return registration;
         }
@@ -595,7 +595,7 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
 /// the bytes of a cache line.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
-    crate::ex::rundown::CACHE_LINE
+    crate::executive::rundown::CACHE_LINE
 }
 
 /// [`KeFlushIoBuffers`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keflushiobuffers):

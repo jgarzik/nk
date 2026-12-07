@@ -6,7 +6,7 @@
 //! be waited on. So NK's begins with a `KTIMER`, and the rest is NK's
 //! own: the DPC that calls the driver's callback at `DISPATCH_LEVEL`,
 //! and what deleting needs. Setting, cancelling, expiring and waiting
-//! are the kernel timer's (`ke::timer`); `nk_ex::timer` reads the
+//! are the kernel timer's (`ke::timer`); `nk_executive::timer` reads the
 //! arguments.
 //!
 //! # Deleting
@@ -38,13 +38,13 @@
 #![allow(non_snake_case)]
 
 use super::work;
-use crate::ke::seh::{DriverCall, DriverFn, Guard, Unhandled};
-use crate::ke::{dpc, irql, timer};
-use crate::mm::pool;
+use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
+use crate::kcore::{dpc, irql, timer};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use nk_ex::timer::{BadAttributes, Kind};
+use nk_executive::timer::{BadAttributes, Kind};
 use nk_ntabi::ex::{
     DELAYED_WORK_QUEUE, EXT_DELETE_CALLBACK, EXT_DELETE_PARAMETERS, WORK_QUEUE_ITEM,
 };
@@ -211,10 +211,10 @@ pub(crate) unsafe extern "C" fn ExAllocateTimer(
     context: *mut c_void,
     attributes: u32,
 ) -> *mut ExTimer {
-    let kind = match nk_ex::timer::kind(attributes) {
+    let kind = match nk_executive::timer::kind(attributes) {
         Ok(kind) => kind,
         Err(BadAttributes::Unknown) => return core::ptr::null_mut(),
-        Err(BadAttributes::Conflict) => crate::kd::bugcheck(format_args!(
+        Err(BadAttributes::Conflict) => crate::debug::bugcheck(format_args!(
             "ExAllocateTimer: a timer cannot be both high-resolution and no-wake \
              (attributes {attributes:#x})"
         )),
@@ -267,7 +267,7 @@ pub(crate) unsafe extern "C" fn ExAllocateTimerInternal2(
     attributes: u32,
 ) -> *mut ExTimer {
     if (attributes & IDLE_RESILIENT != 0) != !parameters.is_null() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExAllocateTimerInternal2: the idle-resilient attribute and its parameters do not \
              go together (attributes {attributes:#x}, parameters {parameters:p})"
         ));
@@ -287,7 +287,7 @@ pub(crate) fn internal_test() -> Result<(), &'static str> {
             None,
             core::ptr::null_mut(),
             parameters.as_ptr().cast(),
-            IDLE_RESILIENT | nk_ex::timer::HIGH_RESOLUTION,
+            IDLE_RESILIENT | nk_executive::timer::HIGH_RESOLUTION,
         );
         if timer.is_null() {
             return Err("an idle-resilient timer was not allocated");
@@ -322,15 +322,15 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
     period: i64,
     _parameters: *mut c_void,
 ) -> u8 {
-    let Ok(period_ms) = nk_ex::timer::period_ms(period) else {
-        crate::kd::bugcheck(format_args!(
+    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
+        crate::debug::bugcheck(format_args!(
             "ExSetTimer: a period of {period} is negative or more than MAXLONG"
         ));
     };
     // SAFETY: per the contract.
     unsafe {
-        if !nk_ex::timer::due_time_allowed((&raw const (*timer).kind).read(), due_time) {
-            crate::kd::bugcheck(format_args!(
+        if !nk_executive::timer::due_time_allowed((&raw const (*timer).kind).read(), due_time) {
+            crate::debug::bugcheck(format_args!(
                 "ExSetTimer: a high-resolution timer set for a system time ({due_time:#x})"
             ));
         }
@@ -369,7 +369,7 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
     parameters: *mut EXT_DELETE_PARAMETERS,
 ) -> u8 {
     if wait != 0 && cancel == 0 {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExDeleteTimer: asked to wait for a timer it was not asked to cancel"
         ));
     }
@@ -417,7 +417,7 @@ mod embedded_tests {
     use super::*;
 
     use super::super::stress;
-    use crate::ke::{time, wait};
+    use crate::kcore::{time, wait};
     use core::sync::atomic::{AtomicPtr, AtomicU32};
 
     static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -681,7 +681,7 @@ mod embedded_tests {
         };
         for notification in [false, true] {
             let attributes = if notification {
-                nk_ex::timer::NOTIFICATION
+                nk_executive::timer::NOTIFICATION
             } else {
                 0
             };
@@ -716,7 +716,7 @@ mod embedded_tests {
             }
         }
         // A high-resolution timer is a timer; an unknown attribute is not.
-        let timer = allocate(nk_ex::timer::HIGH_RESOLUTION)?;
+        let timer = allocate(nk_executive::timer::HIGH_RESOLUTION)?;
         if delete(timer) {
             return Err("an unset high-resolution timer was cancelled");
         }

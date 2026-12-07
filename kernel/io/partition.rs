@@ -7,8 +7,8 @@
 use super::device::{DevPtr, IoMethod};
 use super::irp::{FreshIrp, SyncSendOpts};
 use super::mdl::IoLockedMdl;
-use crate::mm::pool::ExAllocatePoolWithTag;
-use crate::svc::capture::PreviousMode;
+use crate::memory::pool::ExAllocatePoolWithTag;
+use crate::syscall::capture::PreviousMode;
 use alloc::boxed::Box;
 use alloc::vec;
 use core::ffi::c_void;

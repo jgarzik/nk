@@ -4,13 +4,13 @@
 //! passes (read from the binaries), and the driver, where one is
 //! needed, is here in Rust.
 
-use crate::ex::pushlock;
+use crate::executive::pushlock;
 use crate::fsrtl;
 use crate::io::file::{self, OpenRequest};
 use crate::io::{device, irp};
-use crate::mm::pool;
-use crate::ob::object;
-use crate::ps::process;
+use crate::memory::pool;
+use crate::object::object;
+use crate::process::process;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -86,10 +86,11 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up.
     let result = unsafe {
-        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+        (*driver).MajorFunction = [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
             IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(dispatch);
+            (*driver).MajorFunction[usize::from(major)] =
+                crate::kcore::seh::DriverFn::some(dispatch);
         }
         if device::IoCreateDevice(
             driver,
@@ -187,7 +188,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         (*request).Flags &= !IRP_ISSUING_PROCESS_IN_OVERLAY;
         (*request).Overlay[0] = 0;
         (*request).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT;
-        (*request).Thread = crate::ke::thread::current().cast();
+        (*request).Thread = crate::kcore::thread::current().cast();
         let mine = ask();
         irp::IoFreeIrp(request);
         [
@@ -334,7 +335,7 @@ unsafe fn attach(stream: *mut FSRTL_ADVANCED_FCB_HEADER, id: u32) -> Result<(), 
     unsafe {
         (*context).header.OwnerId = (&raw const FREED).cast_mut().cast::<c_void>();
         (*context).header.InstanceId = stream.cast();
-        (*context).header.FreeCallback = crate::ke::seh::DriverFn::some(free_context);
+        (*context).header.FreeCallback = crate::kcore::seh::DriverFn::some(free_context);
         (*context).stream = stream;
         (*context).id = id;
         let head = &raw mut (*stream).FilterContexts;
@@ -383,24 +384,24 @@ unsafe extern "C" fn free_context(context: *mut FSRTL_PER_STREAM_CONTEXT) {
             found
         };
         if has_push_lock(stream) {
-            if u32::from(crate::ke::mutex::KeAreApcsDisabled())
+            if u32::from(crate::kcore::mutex::KeAreApcsDisabled())
                 != APCS_DISABLED.load(Ordering::Acquire)
             {
                 wrong |= IN_CRITICAL_REGION;
             }
-            crate::ke::mutex::enter_critical_region();
+            crate::kcore::mutex::enter_critical_region();
             if pushlock::ExTryAcquirePushLockExclusiveEx(&raw mut (*stream).PushLock, 0) == 0 {
                 wrong |= LOCK_HELD;
             } else {
                 wrong |= inspect();
                 pushlock::ExReleasePushLockEx(&raw mut (*stream).PushLock, 0);
             }
-            crate::ke::mutex::leave_critical_region();
-        } else if crate::ke::mutex::ExTryToAcquireFastMutex((*stream).FastMutex) == 0 {
+            crate::kcore::mutex::leave_critical_region();
+        } else if crate::kcore::mutex::ExTryToAcquireFastMutex((*stream).FastMutex) == 0 {
             wrong |= LOCK_HELD;
         } else {
             wrong |= inspect();
-            crate::ke::mutex::ExReleaseFastMutex((*stream).FastMutex);
+            crate::kcore::mutex::ExReleaseFastMutex((*stream).FastMutex);
         }
         WRONG.fetch_or(wrong, Ordering::AcqRel);
         // One thread tears a stream down: nothing else updates these.
@@ -447,9 +448,9 @@ impl Stream {
             (*head).Flink = head;
             (*head).Blink = head;
             (*fast_mutex).Count.store(1, Ordering::Relaxed);
-            crate::ke::wait::init_event_raw(
+            crate::kcore::wait::init_event_raw(
                 &raw mut (*fast_mutex).Event,
-                crate::ke::EventKind::Synchronization,
+                crate::kcore::EventKind::Synchronization,
                 false,
             );
             (*header).FastMutex = fast_mutex;
@@ -464,17 +465,17 @@ impl Stream {
         unsafe {
             let pushed = has_push_lock(self.header);
             if pushed {
-                crate::ke::mutex::enter_critical_region();
+                crate::kcore::mutex::enter_critical_region();
                 pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*self.header).PushLock, 0);
             } else {
-                crate::ke::mutex::ExAcquireFastMutex((*self.header).FastMutex);
+                crate::kcore::mutex::ExAcquireFastMutex((*self.header).FastMutex);
             }
             let result = ids.iter().try_for_each(|&id| attach(self.header, id));
             if pushed {
                 pushlock::ExReleasePushLockEx(&raw mut (*self.header).PushLock, 0);
-                crate::ke::mutex::leave_critical_region();
+                crate::kcore::mutex::leave_critical_region();
             } else {
-                crate::ke::mutex::ExReleaseFastMutex((*self.header).FastMutex);
+                crate::kcore::mutex::ExReleaseFastMutex((*self.header).FastMutex);
             }
             result
         }
@@ -530,7 +531,7 @@ impl Drop for Stream {
 fn stream_contexts() -> Result<u32, &'static str> {
     WRONG.store(0, Ordering::Release);
     ATTACH_LATE.store(0, Ordering::Release);
-    let apcs_disabled = u32::from(crate::ke::mutex::KeAreApcsDisabled());
+    let apcs_disabled = u32::from(crate::kcore::mutex::KeAreApcsDisabled());
     APCS_DISABLED.store(apcs_disabled, Ordering::Release);
     let mut total = 0;
 
@@ -605,7 +606,7 @@ fn stream_contexts() -> Result<u32, &'static str> {
     if wrong & NO_MEMORY != 0 {
         return Err("no memory for a context attached during the teardown");
     }
-    if u32::from(crate::ke::mutex::KeAreApcsDisabled()) != apcs_disabled {
+    if u32::from(crate::kcore::mutex::KeAreApcsDisabled()) != apcs_disabled {
         return Err("the routine did not leave the critical region it entered");
     }
     Ok(total)
@@ -637,11 +638,11 @@ extern "C" fn paged_routine(value: u32) -> u32 {
 /// an address in no image is taken by both, the first answering null,
 /// with the table of images unchanged.
 fn driver_paging() -> Result<(), &'static str> {
-    use crate::ke::{irql, kspin};
-    use crate::ldr;
+    use crate::kcore::{irql, kspin};
+    use crate::loader;
     let routine = paged_routine as *const () as *mut c_void;
-    let image = ldr::module_containing(routine as u64).ok_or("the routine is in no image")?;
-    let images = ldr::modules().map(|list| list.len());
+    let image = loader::module_containing(routine as u64).ok_or("the routine is in no image")?;
+    let images = loader::modules().map(|list| list.len());
     // What the routine's code is, and what it computes, read at
     // `DISPATCH_LEVEL`.
     let at_dispatch = || {
@@ -661,12 +662,12 @@ fn driver_paging() -> Result<(), &'static str> {
     let before = at_dispatch();
     for _ in 0..3 {
         // SAFETY: both take any address.
-        let base = unsafe { ldr::MmPageEntireDriver(routine) };
+        let base = unsafe { loader::MmPageEntireDriver(routine) };
         if base as u64 != image.base {
             return Err("MmPageEntireDriver did not answer the image's base");
         }
         // SAFETY: as above.
-        unsafe { ldr::MmResetDriverPaging(routine) };
+        unsafe { loader::MmResetDriverPaging(routine) };
         if at_dispatch() != before {
             return Err("after MmResetDriverPaging the image's code is not what it was");
         }
@@ -679,16 +680,16 @@ fn driver_paging() -> Result<(), &'static str> {
     for nowhere in [block.cast::<c_void>(), core::ptr::null_mut()] {
         // SAFETY: both take any address.
         unsafe {
-            if !ldr::MmPageEntireDriver(nowhere).is_null() {
+            if !loader::MmPageEntireDriver(nowhere).is_null() {
                 pool::free(block).ok();
                 return Err("an address in no image has an image's base");
             }
-            ldr::MmResetDriverPaging(nowhere);
+            loader::MmResetDriverPaging(nowhere);
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(block) }.ok();
-    if ldr::modules().map(|list| list.len()) != images || at_dispatch() != before {
+    if loader::modules().map(|list| list.len()) != images || at_dispatch() != before {
         return Err("the paging routines changed the images");
     }
     Ok(())

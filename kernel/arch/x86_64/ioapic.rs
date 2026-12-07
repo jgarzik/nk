@@ -14,8 +14,8 @@
 use super::smp;
 use crate::hal::platform;
 #[cfg(feature = "selftest")]
-use crate::mm::io::IoMapping;
-use crate::mm::{self, io::Mmio};
+use crate::memory::io::IoMapping;
+use crate::memory::{self, io::Mmio};
 use nk_hal::interrupt::Line;
 #[cfg(feature = "selftest")]
 use nk_hal::interrupt::{Polarity, Trigger};
@@ -76,7 +76,8 @@ impl LineController {
             // SAFETY: MADT-described I/O APIC register block in the permanent
             // direct map, owned exclusively by `LineController` under
             // `hal::interrupt::STATE`.
-            let Some(mmio) = (unsafe { Mmio::new(mm::phys_to_virt(io.address), IOAPIC_MMIO_LEN) })
+            let Some(mmio) =
+                (unsafe { Mmio::new(memory::phys_to_virt(io.address), IOAPIC_MMIO_LEN) })
             else {
                 continue;
             };
@@ -310,8 +311,8 @@ impl TestSource {
     /// timer that can be routed to an input above the ISA interrupts.
     pub(crate) fn find() -> Option<Self> {
         let address = platform::get().firmware.hpet?;
-        let prot = nk_mm::protect::protection(
-            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
+        let prot = nk_memory::protect::protection(
+            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI HPET table describes this MMIO register block.
         let registers = unsafe { IoMapping::map_device(address, HPET_PAGE, prot) }?;

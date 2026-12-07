@@ -18,7 +18,7 @@
 #![allow(non_snake_case)]
 
 use super::MAX_SYSCALL_ARGS;
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use nk_ntabi::status::nt_success;
@@ -44,8 +44,10 @@ pub(crate) struct ShadowTable {
 /// Non-session (System / synthetic test) fallback shadow service tables
 /// (`[0]` = primary table 1, `[1]` = filtered table 2). Session-scoped tables
 /// live directly on `ps::session::Session::shadow_tables`.
-static GLOBAL_SHADOW_TABLES: PushLock<[Option<Arc<ShadowTable>>; 2]> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::ShadowTables, [None, None]);
+static GLOBAL_SHADOW_TABLES: PushLock<[Option<Arc<ShadowTable>>; 2]> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::ShadowTables,
+    [None, None],
+);
 
 fn slot_idx(index: u32) -> Option<usize> {
     match index {
@@ -59,13 +61,14 @@ fn slot_idx(index: u32) -> Option<usize> {
 /// normal return from [`ShadowCall::invoke`] (zero global lock contention, zero
 /// heap allocation).
 struct ActiveShadowGuard {
-    node: *mut crate::ke::thread::ShadowPinNode,
+    node: *mut crate::kcore::thread::ShadowPinNode,
 }
 
 impl Drop for ActiveShadowGuard {
     fn drop(&mut self) {
         // SAFETY: `self.node` is the stack node pushed in `ShadowCall::invoke`.
-        if let Some((raw, session_raw)) = unsafe { crate::ke::thread::pop_shadow_pin(self.node) } {
+        if let Some((raw, session_raw)) = unsafe { crate::kcore::thread::pop_shadow_pin(self.node) }
+        {
             // Drop `Arc<ShadowTable>` BEFORE `SessionRef` so if `SessionRef`
             // is the last reference and runs `drain_session_tables`, it never
             // self-deadlocks waiting on our own `Arc<ShadowTable>`.
@@ -75,7 +78,7 @@ impl Drop for ActiveShadowGuard {
             drop(table);
             if session_raw != 0 {
                 // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
-                let sess = unsafe { crate::ps::session::SessionRef::from_raw(session_raw) };
+                let sess = unsafe { crate::process::session::SessionRef::from_raw(session_raw) };
                 drop(sess);
             }
         }
@@ -86,14 +89,14 @@ impl Drop for ActiveShadowGuard {
 /// [`KeRemoveSystemServiceTable`] cannot hang if a Win32k service terminates
 /// the thread mid-callout. Lock-free and zero-allocation.
 pub(crate) fn on_thread_exit() {
-    crate::ke::thread::drain_shadow_pins(|raw, session_raw| {
+    crate::kcore::thread::drain_shadow_pins(|raw, session_raw| {
         // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
         let table =
             unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) };
         drop(table);
         if session_raw != 0 {
             // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
-            let sess = unsafe { crate::ps::session::SessionRef::from_raw(session_raw) };
+            let sess = unsafe { crate::process::session::SessionRef::from_raw(session_raw) };
             drop(sess);
         }
     });
@@ -107,7 +110,7 @@ pub(crate) fn drain_session_tables(tables: &PushLock<[Option<Arc<ShadowTable>>; 
     };
     for old in taken.into_iter().flatten() {
         while Arc::strong_count(&old) > 1 {
-            crate::ke::thread::yield_now();
+            crate::kcore::thread::yield_now();
         }
         drop(old);
     }
@@ -122,7 +125,7 @@ pub(crate) fn drain_session_tables(tables: &PushLock<[Option<Arc<ShadowTable>>; 
 pub(crate) struct ShadowCall {
     table: Arc<ShadowTable>,
     entry: ShadowEntry,
-    _session: Option<crate::ps::session::SessionRef>,
+    _session: Option<crate::process::session::SessionRef>,
 }
 
 impl ShadowCall {
@@ -135,7 +138,7 @@ impl ShadowCall {
     /// Dispatch the resolved Win32k shadow service with captured `args`.
     ///
     /// Automatically converts the calling thread to a GUI thread via
-    /// [`crate::ps::win32::ensure_gui_thread`] on its first shadow syscall,
+    /// [`crate::process::win32::ensure_gui_thread`] on its first shadow syscall,
     /// while pinning `self.table` on the current thread's inline shadow-pin
     /// stack so both normal return and mid-call thread termination release the
     /// pin cleanly without touching any global lock.
@@ -150,8 +153,8 @@ impl ShadowCall {
             _session,
         } = self;
         let raw = Arc::into_raw(table).expose_provenance();
-        let session_raw = _session.map_or(0, crate::ps::session::SessionRef::into_raw);
-        let mut node = crate::ke::thread::ShadowPinNode {
+        let session_raw = _session.map_or(0, crate::process::session::SessionRef::into_raw);
+        let mut node = crate::kcore::thread::ShadowPinNode {
             raw,
             session: session_raw,
             prev: core::ptr::null_mut(),
@@ -159,10 +162,10 @@ impl ShadowCall {
         // SAFETY: `node` stays at this fixed stack address until `_pin_guard`
         // drops or `thread::exit()` drains `shadow_pin_head` before switching
         // off this stack.
-        let pushed = unsafe { crate::ke::thread::push_shadow_pin(&raw mut node) };
+        let pushed = unsafe { crate::kcore::thread::push_shadow_pin(&raw mut node) };
         let _fallback_session = (!pushed && session_raw != 0).then(|| {
             // SAFETY: `session_raw` came from `SessionRef::into_raw` above.
-            unsafe { crate::ps::session::SessionRef::from_raw(session_raw) }
+            unsafe { crate::process::session::SessionRef::from_raw(session_raw) }
         });
         let _fallback = (!pushed).then(|| {
             // Threading not active: reconstruct `Arc` on stack as fallback
@@ -190,8 +193,8 @@ impl ShadowCall {
             // SAFETY: `handler` is a valid Win32k service entry with `stack_args <= MAX_STACK_ARGS`.
             unsafe { call_win32_service(handler, stack_args as u8, args_ref) }
         }
-        let ret = crate::ke::seh::system_service(|| {
-            let conv = crate::ps::win32::ensure_gui_thread();
+        let ret = crate::kcore::seh::system_service(|| {
+            let conv = crate::process::win32::ensure_gui_thread();
             if !nt_success(conv) {
                 return conv as u32 as usize;
             }
@@ -199,7 +202,7 @@ impl ShadowCall {
             // `win32k.sys` executes at the driver SEH/SMAP boundary; the table
             // remains pinned until this call returns or the thread exits.
             unsafe {
-                crate::ke::seh::call(
+                crate::kcore::seh::call(
                     shadow_trampoline as *const () as usize,
                     [
                         entry.handler,
@@ -207,7 +210,7 @@ impl ShadowCall {
                         core::ptr::from_ref(args) as usize,
                         0,
                     ],
-                    &crate::ke::seh::Guard::Nothing,
+                    &crate::kcore::seh::Guard::Nothing,
                 )
             }
         });
@@ -238,7 +241,7 @@ pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
     if base.is_null() || number.is_null() || limit == 0 || limit > MAX_SHADOW_SERVICES {
         return 0;
     }
-    let sess = crate::ps::session::current_session_ref();
+    let sess = crate::process::session::current_session_ref();
     let tables: &PushLock<[Option<Arc<ShadowTable>>; 2]> = match sess.as_deref() {
         Some(s) => &s.shadow_tables,
         None => &GLOBAL_SHADOW_TABLES,
@@ -249,7 +252,7 @@ pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
     }
 
     let table_addr = base.addr() as u64;
-    let module = crate::ldr::module_containing(table_addr);
+    let module = crate::loader::module_containing(table_addr);
 
     let Ok(mut entries) = crate::rt::try_vec_with_capacity(limit as usize) else {
         return 0;
@@ -299,7 +302,7 @@ pub(crate) extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
     let Some(slot) = slot_idx(index) else {
         return 0;
     };
-    let sess = crate::ps::session::current_session_ref();
+    let sess = crate::process::session::current_session_ref();
     let tables: &PushLock<[Option<Arc<ShadowTable>>; 2]> = match sess.as_deref() {
         Some(s) => &s.shadow_tables,
         None => &GLOBAL_SHADOW_TABLES,
@@ -311,7 +314,7 @@ pub(crate) extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
     // Drain any in-flight `ShadowCall` holders before returning to the caller
     // (which may immediately unload the owning image).
     while Arc::strong_count(&old) > 1 {
-        crate::ke::thread::yield_now();
+        crate::kcore::thread::yield_now();
     }
     drop(old);
     1
@@ -320,14 +323,14 @@ pub(crate) extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
 /// Resolve Win32k shadow syscall `nr` (`0x1000..`) once, returning a
 /// [`ShadowCall`] that pins the snapshot from argument capture through return.
 pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
-    let cur = crate::ps::session::current_session_ref();
+    let cur = crate::process::session::current_session_ref();
     let (table, from_session0) = if let Some(ref sess) = cur {
         if let Some(own) = sess.shadow_tables.read()[0].clone() {
             (own, false)
         } else if let Some(global) = GLOBAL_SHADOW_TABLES.read()[0].clone() {
             (global, false)
         } else if sess.session_id != 0 {
-            let s0 = crate::ps::session::session_ref(0)?;
+            let s0 = crate::process::session::session_ref(0)?;
             (s0.shadow_tables.read()[0].clone()?, true)
         } else {
             return None;
@@ -335,7 +338,7 @@ pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
     } else if let Some(global) = GLOBAL_SHADOW_TABLES.read()[0].clone() {
         (global, false)
     } else {
-        let s0 = crate::ps::session::session_ref(0)?;
+        let s0 = crate::process::session::session_ref(0)?;
         (s0.shadow_tables.read()[0].clone()?, true)
     };
     let idx = (nr & 0x0FFF) as usize;
@@ -345,9 +348,9 @@ pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
     }
     // Never dispatch a Session 0 session-space handler in a non-zero session
     // that has not mapped `win32k.sys`.
-    if from_session0 && crate::mm::session::is_session_address(entry.handler as u64) {
+    if from_session0 && crate::memory::session::is_session_address(entry.handler as u64) {
         let sid = cur.as_ref()?.session_id;
-        if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
+        if !crate::loader::is_session_image_mapped("win32k.sys", sid) {
             return None;
         }
     }

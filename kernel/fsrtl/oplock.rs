@@ -12,11 +12,11 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::ke::seh::{self, Guard};
-use crate::ke::wait;
-use crate::ke::{Rank, SpinLock};
-use crate::ob::object;
-use crate::ps::process;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::wait;
+use crate::kcore::{Rank, SpinLock};
+use crate::object::object;
+use crate::process::process;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -583,7 +583,7 @@ unsafe fn get_or_create_object<'a>(
     let existing = unsafe { oplock.read_unaligned() };
     if !existing.is_null() {
         if !g.objects.contains(&existing.addr()) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "fsrtl::oplock: unknown OPLOCK object {existing:p}"
             ));
         }
@@ -622,7 +622,7 @@ unsafe fn get_object<'a>(
         None
     } else {
         if !g.objects.contains(&ptr.addr()) {
-            crate::kd::bugcheck(format_args!("fsrtl::oplock: unknown OPLOCK object {ptr:p}"));
+            crate::debug::bugcheck(format_args!("fsrtl::oplock: unknown OPLOCK object {ptr:p}"));
         }
         // SAFETY: `ptr` is registered in `g.objects` and guarded by `OPLOCK_LOCK`.
         Some(unsafe { &mut *ptr.cast::<OplockObject>() })
@@ -661,7 +661,7 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void
         unsafe { oplock.write_unaligned(core::ptr::null_mut()) };
         let addr = ptr.addr();
         if !g.objects.remove(&addr) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "FsRtlUninitializeOplock: unknown OPLOCK object {ptr:p}"
             ));
         }
@@ -975,7 +975,7 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     unsafe {
                         wait::init_event_raw(
                             ev.as_mut_ptr(),
-                            crate::ke::EventKind::Notification,
+                            crate::kcore::EventKind::Notification,
                             false,
                         )
                     };
@@ -1218,7 +1218,7 @@ unsafe fn check_or_break_impl(
                     unsafe {
                         wait::init_event_raw(
                             sync_event.as_mut_ptr(),
-                            crate::ke::EventKind::Notification,
+                            crate::kcore::EventKind::Notification,
                             false,
                         )
                     };

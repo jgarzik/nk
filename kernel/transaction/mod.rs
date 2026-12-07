@@ -1,14 +1,14 @@
 //! Kernel Transaction Manager (KTM): real Transaction Manager (`TmTm`),
 //! Resource Manager (`TmRm`), Transaction (`TmTx`), and Enlistment (`TmEn`)
-//! kernel objects, 2-Phase Commit (2PC) coordinator built on `nk_tm::state`,
+//! kernel objects, 2-Phase Commit (2PC) coordinator built on `nk_transaction::state`,
 //! and all `Tm*` kernel exports.
 
 #![allow(non_snake_case)]
 
 pub(crate) mod syscalls;
 
-use crate::ke::{self, Rank, SpinLock};
-use crate::ob::{handle, object};
+use crate::kcore::{self, Rank, SpinLock};
+use crate::object::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -17,8 +17,8 @@ use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
-use nk_tm::log::{self, Record, RecoveredEnlistment};
-use nk_tm::state::{
+use nk_transaction::log::{self, Record, RecoveredEnlistment};
+use nk_transaction::state::{
     NotifyAction, Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
     TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_ROLLBACK, TransactionMachine, TxError,
 };
@@ -48,7 +48,7 @@ pub(crate) struct QueuedNotification {
 /// bind the resulting `FILE_OBJECT` to a private [`KernelFile`] so Ring 3
 /// cannot close or tamper with it while later WAL I/O never re-opens by name.
 pub(super) fn open_log_file(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     log_name: &[u16],
 ) -> Result<crate::io::file::KernelFile, NTSTATUS> {
     let req = crate::io::file::OpenRequest {
@@ -87,7 +87,7 @@ pub(crate) struct TransactionManager {
     /// Private kernel-table handle to the WAL file, authorized at TM creation.
     pub(super) log_file: Option<crate::io::file::KernelFile>,
     /// WAL append lock owning the durable append byte offset (`log_offset`).
-    pub log_lock: crate::ex::pushlock::PushLock<AtomicU64>,
+    pub log_lock: crate::executive::pushlock::PushLock<AtomicU64>,
     pub state: SpinLock<TmInner>,
 }
 
@@ -151,7 +151,7 @@ unsafe impl object::WeakGuarded<TmRegistry> for ResourceManager {}
 unsafe impl object::WeakGuarded<TmInner> for ResourceManager {}
 
 pub(super) struct RmInner {
-    pub(super) callback: ke::seh::DriverFn<TmRmNotification>,
+    pub(super) callback: kcore::seh::DriverFn<TmRmNotification>,
     pub(super) rm_key: usize,
     pub(super) recovered: bool,
     pub(super) notifications: VecDeque<QueuedNotification>,
@@ -264,24 +264,24 @@ impl ResourceManager {
     /// Signal this RM's notification event.
     pub(crate) fn signal_notify(&self) {
         // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
-        unsafe { ke::wait::set_event_raw(self.notify_event.as_ptr(), 0) };
+        unsafe { kcore::wait::set_event_raw(self.notify_event.as_ptr(), 0) };
     }
 
     /// Reset this RM's notification event.
     pub(crate) fn reset_notify(&self) {
         // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
-        unsafe { ke::wait::reset_event_raw(self.notify_event.as_ptr()) };
+        unsafe { kcore::wait::reset_event_raw(self.notify_event.as_ptr()) };
     }
 
     /// Wait on this RM's notification event with optional timeout and mode.
     pub(crate) fn wait_notify(
         &self,
         timeout: Option<i64>,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
     ) -> u32 {
         // SAFETY: `notify_event` lives inside `self`.
         unsafe {
-            ke::wait::wait_as(
+            kcore::wait::wait_as(
                 Some(self.notify_event.as_ptr().cast()),
                 timeout,
                 mode,
@@ -295,13 +295,13 @@ impl Transaction {
     /// Signal this transaction's completion event.
     fn signal_done(&self) {
         // SAFETY: `done_event` was initialized in place via `InitPinned::init_event`.
-        unsafe { ke::wait::set_event_raw(self.done_event.as_ptr(), 0) };
+        unsafe { kcore::wait::set_event_raw(self.done_event.as_ptr(), 0) };
     }
 
     /// Wait until this transaction reaches a terminal 2PC state.
-    pub(crate) fn wait_done(&self, mode: crate::svc::capture::PreviousMode) -> u32 {
+    pub(crate) fn wait_done(&self, mode: crate::syscall::capture::PreviousMode) -> u32 {
         // SAFETY: `done_event` lives inside `self`.
-        unsafe { ke::wait::wait_as(Some(self.done_event.as_ptr().cast()), None, mode, false) }
+        unsafe { kcore::wait::wait_as(Some(self.done_event.as_ptr().cast()), None, mode, false) }
     }
 }
 
@@ -345,8 +345,8 @@ pub(super) fn create_tm(
         persisted_pins: AtomicUsize::new(0),
         log_file_name,
         log_file,
-        log_lock: crate::ex::pushlock::PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::TmLog,
+        log_lock: crate::executive::pushlock::PushLock::ranked(
+            crate::executive::pushlock::PassiveRank::TmLog,
             AtomicU64::new(0),
         ),
         state: SpinLock::new(
@@ -377,7 +377,7 @@ pub(super) fn create_rm(
             state: SpinLock::new(
                 Rank::TmResourceManager,
                 RmInner {
-                    callback: ke::seh::DriverFn::new(None),
+                    callback: kcore::seh::DriverFn::new(None),
                     rm_key: 0,
                     recovered: false,
                     notifications: VecDeque::new(),
@@ -432,20 +432,20 @@ pub(super) fn create_tx(
 }
 
 /// Safe helper for `tm::syscalls::create_enlistment` using an already-captured
-/// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes).
+/// [`CapturedObjectAttributes`](crate::syscall::capture::CapturedObjectAttributes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_enlistment_handle(
     rm: &object::ObRef<ResourceManager>,
     tx: &object::ObRef<Transaction>,
     desired_access: u32,
-    oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
+    oa: Option<&crate::syscall::capture::CapturedObjectAttributes>,
     create_options: u32,
     notification_mask: u32,
     enlistment_key_addr: usize,
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<handle::PendingHandle, NTSTATUS> {
     let oa_attrs = oa.map_or(0, |a| a.attributes());
-    let created_sd = crate::se::assign_created_sd_from_oa(
+    let created_sd = crate::security::assign_created_sd_from_oa(
         oa,
         false,
         &object::EN_TYPE.generic_mapping_copy(),
@@ -618,7 +618,7 @@ pub(crate) fn new_guid() -> GUID {
     };
     // SAFETY: local writable `GUID`.
     unsafe {
-        let _ = crate::ex::uuid::ExUuidCreate((&raw mut g).cast());
+        let _ = crate::executive::uuid::ExUuidCreate((&raw mut g).cast());
     }
     g
 }
@@ -663,16 +663,16 @@ static FREEZERS: SpinLock<Vec<FreezeHold>> = SpinLock::new(Rank::TmFreeze, Vec::
 
 /// Global `NotificationEvent` woken when `FREEZERS` becomes empty, initialized
 /// once during boot by [`init`] so freezing never allocates from the pool.
-static FREEZE_EVENT: ke::StaticEvent = ke::StaticEvent::new();
+static FREEZE_EVENT: kcore::StaticEvent = kcore::StaticEvent::new();
 
 /// Initialize KTM's global freeze notification event (initially signaled).
 pub(crate) fn init() -> Result<(), &'static str> {
-    let _ = FREEZE_EVENT.get_or_init(ke::EventKind::Notification, true);
+    let _ = FREEZE_EVENT.get_or_init(kcore::EventKind::Notification, true);
     Ok(())
 }
 
 /// Return the global KTM freeze notification event.
-fn freeze_event() -> core::pin::Pin<&'static ke::Event> {
+fn freeze_event() -> core::pin::Pin<&'static kcore::Event> {
     FREEZE_EVENT.get()
 }
 
@@ -690,12 +690,12 @@ fn prune_freezers(list: &mut Vec<FreezeHold>, now: u64) -> Option<u64> {
 /// PID of the active process (`IoGetCurrentProcess`, falling back to
 /// `PsGetCurrentProcessId`) used to scope KTM freeze holds per process.
 fn current_owner_pid() -> usize {
-    let proc = crate::ps::process::current_ptr();
+    let proc = crate::process::process::current_ptr();
     if proc.is_null() {
-        crate::ps::process::PsGetCurrentProcessId().addr()
+        crate::process::process::PsGetCurrentProcessId().addr()
     } else {
         // SAFETY: `IoGetCurrentProcess` returns the live current `EPROCESS`.
-        unsafe { crate::ps::process::PsGetProcessId(proc) }.addr()
+        unsafe { crate::process::process::PsGetProcessId(proc) }.addr()
     }
 }
 
@@ -704,7 +704,7 @@ fn current_owner_pid() -> usize {
 /// freeze gate so concurrent commits wait.
 pub(crate) fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
     let ev = freeze_event();
-    let now = ke::time::system_time();
+    let now = kcore::time::system_time();
     let expires_at = match thaw_timeout {
         Some(t) if t < 0 => now.saturating_add(t.unsigned_abs()),
         Some(t) if t > 0 => t as u64,
@@ -735,7 +735,7 @@ pub(crate) fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
 /// when no active holds remain. Returns `STATUS_NOT_LOCKED` if the calling
 /// process holds no active freeze (never releasing another process's hold).
 pub(crate) fn thaw_transactions() -> NTSTATUS {
-    let now = ke::time::system_time();
+    let now = kcore::time::system_time();
     let owner_pid = current_owner_pid();
     let (status, became_empty) = {
         let mut list = FREEZERS.lock();
@@ -785,9 +785,9 @@ pub(crate) fn on_process_exit(pid: usize) {
 
 /// Block until all active `NtFreezeTransactions` holds have been thawed or
 /// expire, returning early if a `UserMode` wait is interrupted.
-pub(crate) fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
+pub(crate) fn wait_until_thawed(mode: crate::syscall::capture::PreviousMode) -> NTSTATUS {
     loop {
-        let now = ke::time::system_time();
+        let now = kcore::time::system_time();
         let next_expiry = {
             let mut list = FREEZERS.lock();
             prune_freezers(&mut list, now)
@@ -797,12 +797,12 @@ pub(crate) fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTST
         };
         let ev = freeze_event();
         ev.reset();
-        if prune_freezers(&mut FREEZERS.lock(), ke::time::system_time()).is_none() {
+        if prune_freezers(&mut FREEZERS.lock(), kcore::time::system_time()).is_none() {
             ev.set();
             return STATUS_SUCCESS;
         }
         let timeout = (expiry != u64::MAX).then(|| {
-            let rem = expiry.saturating_sub(ke::time::system_time()).max(1);
+            let rem = expiry.saturating_sub(kcore::time::system_time()).max(1);
             -(rem.min(i64::MAX as u64) as i64)
         });
         let wst = ev.wait_as(timeout, mode, false);
@@ -986,7 +986,7 @@ pub(crate) unsafe extern "C" fn tx_closed(
     let tx = unsafe { &*body.cast::<Transaction>() };
     let actions = {
         let mut st = tx.state.lock();
-        if st.machine.phase() == nk_tm::state::Phase::Active {
+        if st.machine.phase() == nk_transaction::state::Phase::Active {
             st.machine.begin_rollback().ok()
         } else {
             None
@@ -1056,7 +1056,7 @@ pub(crate) unsafe extern "C" fn en_deleted(body: *mut c_void) {
     // before any RM notification callback runs.
     unsafe { core::ptr::drop_in_place(en) };
     if let Some((tx_ref, actions)) = pending_dispatch {
-        ke::seh::drop_on_unwind(tx_ref, |tx| {
+        kcore::seh::drop_on_unwind(tx_ref, |tx| {
             let _ = tx.dispatch_actions(actions);
         });
     }
@@ -1114,14 +1114,14 @@ impl TransactionManager {
         let Some(file) = (!self.volatile).then_some(self.log_file.as_ref()).flatten() else {
             return Ok(());
         };
-        if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
+        if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return Err(STATUS_UNSUCCESSFUL);
         }
         // Serialize WAL appends against concurrent appends and recovery.
         // Wrap `log_lock` in `drop_on_unwind` so an SEH unwind inside the
         // underlying filesystem driver stack releases the lock cleanly.
         let log_guard = self.log_lock.lock();
-        ke::seh::drop_on_unwind(log_guard, |log_offset| {
+        kcore::seh::drop_on_unwind(log_guard, |log_offset| {
             self.persist_record_locked(log_offset, file, record)
         })
     }
@@ -1138,12 +1138,12 @@ impl TransactionManager {
             self.state.lock().recovered = true;
             return STATUS_SUCCESS;
         };
-        if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
+        if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return STATUS_UNSUCCESSFUL;
         }
         // Serialize recovery against concurrent recovery/rollforward/appends.
         let log_guard = self.log_lock.lock();
-        ke::seh::drop_on_unwind(
+        kcore::seh::drop_on_unwind(
             (
                 log_guard,
                 core::cell::RefCell::new(Vec::new()),
@@ -1213,7 +1213,7 @@ impl TransactionManager {
     /// Compact this TM's WAL file if its length has grown past half of `MAX_LOG_BYTES`
     /// and no active unforgotten enlistments remain for this TM.
     fn maybe_compact_log(&self) {
-        if ke::irql::current() > ke::irql::PASSIVE_LEVEL
+        if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL
             || self.volatile
             || self.log_lock.read().load(Ordering::Acquire) < (MAX_LOG_BYTES / 2) as u64
         {
@@ -1223,7 +1223,7 @@ impl TransactionManager {
             return;
         };
         let log_guard = self.log_lock.lock();
-        ke::seh::drop_on_unwind(log_guard, |log_offset| {
+        kcore::seh::drop_on_unwind(log_guard, |log_offset| {
             let cur_offset = log_offset.load(Ordering::Acquire);
             if cur_offset < (MAX_LOG_BYTES / 2) as u64 {
                 return;
@@ -1280,7 +1280,7 @@ impl Transaction {
             }
             out
         };
-        ke::seh::drop_on_unwind(candidates, |candidates| {
+        kcore::seh::drop_on_unwind(candidates, |candidates| {
             for en_ref in candidates {
                 if (en_ref.notification_mask & needed) == 0 && en_ref.state.lock().persisted {
                     let _ = en_ref.forget();
@@ -1332,7 +1332,7 @@ impl Transaction {
         // Cover `targets` across both WAL filesystem I/O (`persist_record`,
         // `forget_unnotified_enlistments`) and RM callback delivery so an SEH
         // unwind never leaks `ObRef<Enlistment>` entries.
-        ke::seh::drop_on_unwind(targets, |targets| {
+        kcore::seh::drop_on_unwind(targets, |targets| {
             // Read TM virtual clock once for this wave.
             let vclock = match self.tm.as_deref() {
                 None => 0,
@@ -1408,7 +1408,8 @@ impl Transaction {
                     st_tx.machine.outcome() == Outcome::Aborted
                         || matches!(
                             st_tx.machine.phase(),
-                            nk_tm::state::Phase::RollingBack | nk_tm::state::Phase::RolledBack
+                            nk_transaction::state::Phase::RollingBack
+                                | nk_transaction::state::Phase::RolledBack
                         ),
                 )
             };
@@ -1420,7 +1421,7 @@ impl Transaction {
                 // concurrent rollback already transitioned `self` to RollingBack/Aborted.
                 let stale_prepare = already_aborted
                     && (*mask
-                        & (nk_tm::state::TRANSACTION_NOTIFY_PREPREPARE
+                        & (nk_transaction::state::TRANSACTION_NOTIFY_PREPREPARE
                             | TRANSACTION_NOTIFY_PREPARE))
                         != 0;
                 if !stale_prepare {
@@ -1453,7 +1454,7 @@ unsafe fn invoke_rm_callback(
     // SAFETY: `ke::seh::call` forwards all 7 args to `callback` under
     // `Guard::Nothing`; callers wrap any live `Drop` locals in `drop_on_unwind`.
     unsafe {
-        ke::seh::call(
+        kcore::seh::call(
             callback,
             [
                 enlistment.addr(),
@@ -1464,7 +1465,7 @@ unsafe fn invoke_rm_callback(
                 argument_length as usize,
                 argument.addr(),
             ],
-            &ke::seh::Guard::Nothing,
+            &kcore::seh::Guard::Nothing,
         ) as NTSTATUS
     }
 }
@@ -1478,11 +1479,11 @@ impl Enlistment {
             && !tm.volatile
             && let Some(h) = tm.log_file.as_ref()
         {
-            if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
+            if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
                 return STATUS_UNSUCCESSFUL;
             }
             let log_guard = tm.log_lock.lock();
-            return ke::seh::drop_on_unwind(
+            return kcore::seh::drop_on_unwind(
                 (log_guard, core::cell::RefCell::new(bytes)),
                 |(log_offset, bytes)| {
                     if self.state.lock().persisted {
@@ -1519,14 +1520,14 @@ impl Enlistment {
             self.state.lock().persisted = false;
             return STATUS_SUCCESS;
         };
-        if ke::irql::current() > ke::irql::PASSIVE_LEVEL {
+        if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return STATUS_UNSUCCESSFUL;
         }
         // Serialize the `persisted` check + WAL Forget write + clear under
         // `log_lock` so a failed Forget never transiently clears `persisted`
         // for a concurrent caller (`NtSetInformationEnlistment` or retry).
         let log_guard = tm.log_lock.lock();
-        let persisted_cleared = match ke::seh::drop_on_unwind(log_guard, |log_offset| {
+        let persisted_cleared = match kcore::seh::drop_on_unwind(log_guard, |log_offset| {
             if !self.state.lock().persisted {
                 Ok(false)
             } else {
@@ -1639,7 +1640,7 @@ impl Enlistment {
             f(&mut st.machine, id)
         };
         match res {
-            Ok(actions) => ke::seh::drop_on_unwind(tx_ref, |tx| tx.dispatch_actions(actions)),
+            Ok(actions) => kcore::seh::drop_on_unwind(tx_ref, |tx| tx.dispatch_actions(actions)),
             Err(e) => tx_err_status(e),
         }
     }
@@ -1795,7 +1796,7 @@ impl ResourceManager {
             // Assign default SD before publishing in `TM_REGISTRY.ens`; fail closed
             // on pool exhaustion instead of exposing an unlabeled enlistment.
             // SAFETY: `en_ref` is a fresh live `EN_TYPE` object.
-            if !unsafe { crate::se::assign_default_sd(en_ref.as_ptr().cast(), false) } {
+            if !unsafe { crate::security::assign_default_sd(en_ref.as_ptr().cast(), false) } {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
             let parent_rm = guid_key(&rm_ref.guid);
@@ -1839,7 +1840,7 @@ impl ResourceManager {
             entries: core::cell::RefCell::new(recovered),
         };
         if let Some(cb_addr) = cb {
-            ke::seh::drop_on_unwind(
+            kcore::seh::drop_on_unwind(
                 (
                     rm_ref,
                     pending,
@@ -1975,7 +1976,7 @@ impl ResourceManager {
 fn create_enlistment_inner(
     rm: &object::ObRef<ResourceManager>,
     tx: &object::ObRef<Transaction>,
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     desired_access: u32,
     attrs: u32,
     created_sd: Option<Vec<u8>>,
@@ -2039,11 +2040,11 @@ fn create_enlistment_inner(
     };
     // Cover `en_ref`, `created_sd`, and `pin_guard` across WAL filesystem I/O so an
     // SEH unwind rolls back `persisted_pins` and drops owned objects cleanly.
-    ke::seh::drop_on_unwind(
+    kcore::seh::drop_on_unwind(
         (en_ref, created_sd, pin_guard),
         |(en_ref, created_sd, pin_guard)| {
             if let Some(sd_bytes) = created_sd
-                && !crate::ob::security::set_typed(en_ref, sd_bytes)
+                && !crate::object::security::set_typed(en_ref, sd_bytes)
             {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -2097,7 +2098,7 @@ fn create_enlistment_inner(
                     }
                 }
                 let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-                let h_attrs = nk_ob::handles::Attributes {
+                let h_attrs = nk_object::handles::Attributes {
                     inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
                     protect_from_close: false,
                 };
@@ -2145,10 +2146,10 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
         let oa = unsafe { object_attributes.read_unaligned() };
         (oa.Attributes, oa.SecurityDescriptor.cast_const())
     };
-    let mode = crate::svc::capture::PreviousMode::from_raw(access_mode);
+    let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
     // SAFETY: `explicit_sd` obeys `mode`.
     let created_sd = match unsafe {
-        crate::se::assign_created_sd_with_parent(
+        crate::security::assign_created_sd_with_parent(
             None,
             explicit_sd,
             false,
@@ -2164,8 +2165,8 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
     // SAFETY: `transaction` is a live `TX_TYPE` object per caller contract.
     let tx_ref = unsafe { object::ObRef::new_typed(transaction) };
     // SAFETY: `mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq = unsafe { crate::svc::capture::Requestor::from_mode(mode) };
-    let res = ke::seh::drop_on_unwind((rm_ref, tx_ref), |(rm_ref, tx_ref)| {
+    let rq = unsafe { crate::syscall::capture::Requestor::from_mode(mode) };
+    let res = kcore::seh::drop_on_unwind((rm_ref, tx_ref), |(rm_ref, tx_ref)| {
         create_enlistment_inner(
             rm_ref,
             tx_ref,
@@ -2205,7 +2206,7 @@ pub(crate) unsafe extern "C" fn TmEnableCallbacks(
     // SAFETY: `resource_manager` is a live `RM_TYPE` object per caller contract.
     let rm = unsafe { &*resource_manager };
     let mut st = rm.state.lock();
-    st.callback = ke::seh::DriverFn::new(callback_routine);
+    st.callback = kcore::seh::DriverFn::new(callback_routine);
     st.rm_key = rm_key.expose_provenance();
     STATUS_SUCCESS
 }
@@ -2229,7 +2230,7 @@ pub(crate) unsafe extern "C" fn TmPrePrepareComplete(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::PrePrepare, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::PrePrepare, clk))
 }
 
 /// [`TmPrepareComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmpreparecomplete).
@@ -2251,7 +2252,7 @@ pub(crate) unsafe extern "C" fn TmPrepareComplete(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Prepare, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Prepare, clk))
 }
 
 /// [`TmCommitComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcommitcomplete).
@@ -2273,7 +2274,7 @@ pub(crate) unsafe extern "C" fn TmCommitComplete(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Commit, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Commit, clk))
 }
 
 /// [`TmRollbackComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackcomplete).
@@ -2295,7 +2296,7 @@ pub(crate) unsafe extern "C" fn TmRollbackComplete(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Rollback, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Rollback, clk))
 }
 
 /// [`TmRollbackEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackenlistment).
@@ -2317,7 +2318,7 @@ pub(crate) unsafe extern "C" fn TmRollbackEnlistment(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::RollbackEnlistment, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::RollbackEnlistment, clk))
 }
 
 /// [`TmReadOnlyEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmreadonlyenlistment).
@@ -2339,7 +2340,7 @@ pub(crate) unsafe extern "C" fn TmReadOnlyEnlistment(
     };
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::ReadOnly, clk))
+    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::ReadOnly, clk))
 }
 
 /// [`TmRecoverResourceManager`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrecoverresourcemanager):
@@ -2418,7 +2419,7 @@ pub(crate) unsafe extern "C" fn TmRequestOutcomeEnlistment(
     }
     // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
     let en = unsafe { object::ObRef::new_typed(enlistment) };
-    ke::seh::drop_on_unwind(en, |en| en.request_outcome())
+    kcore::seh::drop_on_unwind(en, |en| en.request_outcome())
 }
 
 /// [`TmGetTransactionId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmgettransactionid).

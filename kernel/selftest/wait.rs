@@ -2,7 +2,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::ke::wait;
+use crate::kcore::wait;
 use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;

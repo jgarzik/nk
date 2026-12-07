@@ -164,7 +164,7 @@ pub(crate) fn run_all(groups: &[&[&Group]], info: &BootInfo) -> ! {
             if after == before {
                 break;
             }
-            crate::ke::time::stall(1_000);
+            crate::kcore::time::stall(1_000);
             after = resources();
         }
         if after != before {

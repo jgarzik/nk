@@ -16,7 +16,7 @@
 #![allow(non_snake_case)]
 
 use super::raw;
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
@@ -28,7 +28,7 @@ pub(crate) use crate::testhooks::mount_count;
 static VPB_LOCK: SpinLock<()> = SpinLock::new(Rank::Vpb, ());
 
 /// Acquire `VPB_LOCK` (`IopVpbSpinLock`) for synchronized `VPB` inspection.
-pub(super) fn lock_vpb() -> crate::ke::spinlock::Guard<'static, ()> {
+pub(super) fn lock_vpb() -> crate::kcore::spinlock::Guard<'static, ()> {
     VPB_LOCK.lock()
 }
 
@@ -174,7 +174,7 @@ pub(crate) unsafe fn release(vpb: *mut VPB) {
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(vpb.cast()) }.ok();
+        unsafe { crate::memory::pool::free(vpb.cast()) }.ok();
     }
 }
 
@@ -284,8 +284,8 @@ pub(crate) unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
 /// # Safety
 /// `vpb` is a live `VPB` belonging to a RAW volume.
 pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
-    let fresh =
-        crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb ")).cast::<VPB>();
+    let fresh = crate::memory::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
+        .cast::<VPB>();
     if fresh.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -309,13 +309,13 @@ pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
     };
     if !swapped {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(fresh.cast()) }.ok();
+        unsafe { crate::memory::pool::free(fresh.cast()) }.ok();
     }
     // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(vpb.cast()) }.ok();
+        unsafe { crate::memory::pool::free(vpb.cast()) }.ok();
     }
     STATUS_SUCCESS
 }
@@ -345,8 +345,8 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
     allow_raw_mount: u8,
 ) -> NTSTATUS {
     use super::{device as iodev, irp};
-    use crate::ke;
-    use crate::ob::object;
+    use crate::kcore;
+    use crate::object::object;
 
     if device.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -359,7 +359,7 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
     struct VerifyGuard {
         vpb: core::cell::Cell<Option<*mut VPB>>,
         device: *mut DEVICE_OBJECT,
-        _crit: ke::mutex::CriticalRegionGuard,
+        _crit: kcore::mutex::CriticalRegionGuard,
     }
 
     impl Drop for VerifyGuard {
@@ -371,22 +371,22 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             // SAFETY: `self.device` is live and `DeviceLock` was acquired before constructing `Self`.
             unsafe {
                 let lock = super::device::DevPtr::from_raw(self.device).device_lock_ptr();
-                ke::wait::set_event_raw(lock, 0);
+                kcore::wait::set_event_raw(lock, 0);
             }
         }
     }
 
-    let crit = ke::mutex::CriticalRegionGuard::enter();
+    let crit = kcore::mutex::CriticalRegionGuard::enter();
     // SAFETY: per caller contract; `DeviceLock` lives in `device`.
     let dev = unsafe { iodev::DevPtr::from_raw(device) };
     // SAFETY: `DeviceLock` stays live in `device` for the duration of the wait.
-    unsafe { ke::wait::wait(Some(dev.device_lock_ptr().cast()), None) };
+    unsafe { kcore::wait::wait(Some(dev.device_lock_ptr().cast()), None) };
     let guard = VerifyGuard {
         vpb: core::cell::Cell::new(None),
         device,
         _crit: crit,
     };
-    let (status, needs_remount) = ke::seh::drop_on_unwind(guard, |g| {
+    let (status, needs_remount) = kcore::seh::drop_on_unwind(guard, |g| {
         // SAFETY: per caller contract; `g` holds `DeviceLock` and the critical region.
         unsafe {
             if (dev.flags() & DO_VERIFY_VOLUME) == 0 {
@@ -459,9 +459,11 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             } else if st == STATUS_WRONG_VOLUME {
                 // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
                 // handles keep their old VPB while remount gets a clean VPB.
-                let fresh =
-                    crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
-                        .cast::<VPB>();
+                let fresh = crate::memory::pool::alloc_zeroed(
+                    size_of::<VPB>(),
+                    u32::from_le_bytes(*b"Vpb "),
+                )
+                .cast::<VPB>();
                 let mut swapped = false;
                 let (dismount_vol, free_old) = {
                     let _lock = VPB_LOCK.lock();
@@ -496,10 +498,10 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                 };
                 dismount(dismount_vol);
                 if !free_old.is_null() {
-                    crate::mm::pool::free(free_old.cast()).ok();
+                    crate::memory::pool::free(free_old.cast()).ok();
                 }
                 if !fresh.is_null() && !swapped {
-                    crate::mm::pool::free(fresh.cast()).ok();
+                    crate::memory::pool::free(fresh.cast()).ok();
                 }
                 (st, true)
             } else {

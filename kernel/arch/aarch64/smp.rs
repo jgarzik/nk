@@ -9,13 +9,13 @@
 
 use super::{cpu, gic, trap};
 use crate::hal::platform;
-use crate::ke::smp;
-use crate::mm::{self, map::Tables};
+use crate::kcore::smp;
+use crate::memory::{self, map::Tables};
 use core::arch::{asm, global_asm};
 use nk_acpi::Psci;
 use nk_bootinfo::BootInfo;
-use nk_ke::BootOnce;
-use nk_mm::pt::{self, Prot};
+use nk_kcore::BootOnce;
+use nk_memory::pt::{self, Prot};
 
 /// PSCI `CPU_ON`, 64-bit calling convention.
 const CPU_ON: u64 = 0xC400_0003;
@@ -110,7 +110,7 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
     assert!(len <= 256);
     let stub = physical(start).ok_or("the start-up stub has no physical address")?;
     // Tables that map the stub's page to itself, executable.
-    let root = mm::alloc_frames(1).ok_or("no memory for the start-up tables")?;
+    let root = memory::alloc_frames(1).ok_or("no memory for the start-up tables")?;
     pt::map(
         &mut Tables,
         &super::pt_arch(),
@@ -121,7 +121,7 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
         Prot::RX,
     )
     .map_err(|_| "cannot build the start-up tables")?;
-    let parameters = mm::alloc_frames(1).ok_or("no memory for the start-up parameters")?;
+    let parameters = memory::alloc_frames(1).ok_or("no memory for the start-up parameters")?;
 
     // The boot processor's low half is in NK's table format already,
     // which is the stub table's too: its control register serves as is.
@@ -138,7 +138,7 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
     // SAFETY: a fresh frame in the direct map, written before any
     // processor is started on it.
     unsafe {
-        mm::phys_to_virt(parameters)
+        memory::phys_to_virt(parameters)
             .cast::<Parameters>()
             .write(Parameters {
                 ttbr0: root,
@@ -193,7 +193,7 @@ pub(crate) unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static
         .psci
         .ok_or("firmware offers no PSCI to start processors with")?;
     let boot = *BOOTSTRAP.get();
-    let block = mm::phys_to_virt(boot.parameters).cast::<Parameters>();
+    let block = memory::phys_to_virt(boot.parameters).cast::<Parameters>();
     // SAFETY: no processor is reading the block: starts are one at a
     // time, and the previous one has reported in. The starting processor
     // reads it with its caches off, so the lines written are pushed out

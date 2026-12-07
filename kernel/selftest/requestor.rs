@@ -10,8 +10,8 @@
 use super::USER_OUTPUT;
 use crate::io::file::{self, IoError, IoResult, OpenRequest};
 use crate::io::{device, irp};
-use crate::ke::{dpc, thread, time, timer};
-use crate::mm::{self, pool, user};
+use crate::kcore::{dpc, thread, time, timer};
+use crate::memory::{self, pool, user};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -245,10 +245,11 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         MaximumLength: (name.len() * 2) as u16,
         Buffer: name.as_mut_ptr(),
     };
-    let mut majors: [crate::ke::seh::DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
-        [crate::ke::seh::DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+    let mut majors: [crate::kcore::seh::DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
+        [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
+            IRP_MJ_MAXIMUM_FUNCTION + 1];
     for major in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(open_or_close);
+        majors[usize::from(major)] = crate::kcore::seh::DriverFn::some(open_or_close);
     }
     for major in [
         IRP_MJ_READ,
@@ -256,7 +257,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         IRP_MJ_DEVICE_CONTROL,
         IRP_MJ_FILE_SYSTEM_CONTROL,
     ] {
-        majors[usize::from(major)] = crate::ke::seh::DriverFn::some(serve);
+        majors[usize::from(major)] = crate::kcore::seh::DriverFn::some(serve);
     }
     let mut device_object = core::ptr::null_mut();
     // SAFETY: the test's own driver object, set up as `driver::load` sets one up.
@@ -306,7 +307,7 @@ fn open_for(access: u32, pipe: bool) -> Result<u64, &'static str> {
         desired_access: access,
         ..OpenRequest::new(if pipe { PIPE } else { DEVICE })
     };
-    file::open_for(&request, &crate::svc::capture::Requestor::user())
+    file::open_for(&request, &crate::syscall::capture::Requestor::user())
         .map(|(handle, _)| handle)
         .map_err(|_| "the device did not open")
 }
@@ -388,7 +389,7 @@ fn access() -> Result<u32, &'static str> {
     // `KernelFile` opened under `UserMode` with only `FILE_READ_ATTRIBUTES`
     // must enforce its granted access mask on every I/O method rather than
     // escalating to unrestricted `KernelMode` I/O.
-    let user_rq = crate::svc::capture::Requestor::user();
+    let user_rq = crate::syscall::capture::Requestor::user();
     let ro_req = OpenRequest {
         desired_access: 0x0080 | SYNCHRONIZE, // FILE_READ_ATTRIBUTES | SYNCHRONIZE
         ..OpenRequest::new(DEVICE)
@@ -411,7 +412,7 @@ fn access() -> Result<u32, &'static str> {
     // `KernelFile::from_granted` on a read-only user handle must also refuse
     // write/flush/IOCTL escalation AND keep `IRP_MJ_CLEANUP` balanced.
     let ro_h = open_for(READ | SYNCHRONIZE, false)?;
-    let ro_granted = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+    let ro_granted = crate::object::handle::lookup::<FILE_OBJECT, crate::object::handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(ro_h),
         &user_rq,
     )
@@ -436,7 +437,7 @@ fn access() -> Result<u32, &'static str> {
     CLEANUPS.store(0, Ordering::Release);
     CLOSES.store(0, Ordering::Release);
     let ro_h2 = open_for(FILE_READ_DATA, false)?;
-    let granted_ro = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
+    let granted_ro = crate::object::handle::lookup::<FILE_OBJECT, crate::object::handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(ro_h2),
         &user_rq,
     )
@@ -466,18 +467,18 @@ fn access() -> Result<u32, &'static str> {
     CLOSES.store(0, Ordering::Release);
     let close_race = (|| -> Result<(), &'static str> {
         let h_live = open_for(FILE_READ_DATA, false)?;
-        let granted_live = crate::ob::handle::lookup::<FILE_OBJECT, crate::ob::handle::NoAccess>(
-            nk_ntabi::ob::Handle::from_u64(h_live),
-            &user_rq,
-        )
+        let granted_live = crate::object::handle::lookup::<
+            FILE_OBJECT,
+            crate::object::handle::NoAccess,
+        >(nk_ntabi::ob::Handle::from_u64(h_live), &user_rq)
         .map_err(|_| {
             file::close(h_live);
             "handle::lookup for PendingHandle close-race test failed"
         })?;
-        let pending_dup = crate::ob::handle::PendingHandle::reserve_typed(
+        let pending_dup = crate::object::handle::PendingHandle::reserve_typed(
             &granted_live,
             FILE_READ_DATA,
-            nk_ob::handles::Attributes::default(),
+            nk_object::handles::Attributes::default(),
             false,
         )
         .map_err(|_| {
@@ -503,7 +504,7 @@ fn access() -> Result<u32, &'static str> {
 /// access violation of a buffer that is not there, by every probe, and
 /// no driver sees it. Returns the requests made.
 fn firmware_buffer() -> Result<u32, &'static str> {
-    let region = mm::firmware_regions()
+    let region = memory::firmware_regions()
         .map(|(region, _)| region)
         .find(|r| r.phys > user::LOWEST_USER_ADDRESS && r.end() <= user::USER_PROBE_ADDRESS)
         .ok_or("firmware has no runtime region in the user range")?;
@@ -647,7 +648,7 @@ fn copy_out_fault() -> Result<u32, &'static str> {
         let pending_iosb = [0xFFu8; size_of::<nk_ntabi::io::IO_STATUS_BLOCK>()];
         user::copy_to_user(iosb_r, &pending_iosb).ok();
         user::copy_to_user(decoy_iosb_r, &pending_iosb).ok();
-        let user_rq = crate::svc::capture::Requestor::user();
+        let user_rq = crate::syscall::capture::Requestor::user();
         let run_async =
             |in_buf, out_buf, iosb: *mut IO_STATUS_BLOCK| -> Result<NTSTATUS, &'static str> {
                 let ah = open_for(0x1F_01FF, false)?;
@@ -657,7 +658,7 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                             file::close(ah);
                             "reference_file_for_io failed"
                         })?;
-                let cp = crate::ps::process::CurrentProcess::get()
+                let cp = crate::process::process::CurrentProcess::get()
                     .ok_or("no CurrentProcess in tamper check")?;
                 // SAFETY: caller buffers/IOSB are mapped user pages or empty/null.
                 let r = unsafe {
@@ -673,7 +674,7 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                             event_handle: None,
                             apc_routine: 0,
                             apc_context: 0,
-                            iosb: crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp),
+                            iosb: crate::syscall::capture::DeferredIosb::from_user_raw(iosb, &cp),
                         },
                     )
                 };
@@ -840,7 +841,7 @@ fn user_root() -> Result<u32, &'static str> {
             ..OpenRequest::new("below")
         };
         let opened = if as_user {
-            file::open_for(&request, &crate::svc::capture::Requestor::user())
+            file::open_for(&request, &crate::syscall::capture::Requestor::user())
         } else {
             file::open(&request)
         }
@@ -879,7 +880,7 @@ static GUESSED_RIGHT: AtomicU32 = AtomicU32::new(0);
 
 /// Close the handle the next open will be given, again and again.
 fn close_guessed(_: usize) {
-    let alone = crate::ke::smp::online_count() == 1;
+    let alone = crate::kcore::smp::online_count() == 1;
     while GUESSING.load(Ordering::Acquire) == 1 {
         if file::close(GUESSED.load(Ordering::Acquire)) == STATUS_SUCCESS {
             GUESSED_RIGHT.fetch_add(1, Ordering::AcqRel);

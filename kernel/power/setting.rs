@@ -2,20 +2,20 @@
 //! setting, and for the coalescing of I/O.
 //!
 //! Which settings have a value, and the bookkeeping of who is told, are
-//! `nk_po::setting`'s. The calls are made as Windows makes them: from a
+//! `nk_power::setting`'s. The calls are made as Windows makes them: from a
 //! worker thread, at `PASSIVE_LEVEL`, with nothing held.
 
 use super::POWER;
-use crate::ex::work::ExQueueWorkItem;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{self, irql};
-use crate::ob::object::Opaque;
+use crate::executive::work::ExQueueWorkItem;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{self, irql};
+use crate::object::object::Opaque;
 use core::ffi::c_void;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, GUID, WORK_QUEUE_ITEM};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::status::*;
-use nk_po::setting::{Refused, Unregistered};
+use nk_power::setting::{Refused, Unregistered};
 
 /// The one work item that makes the calls owed: queued when a call
 /// comes to be owed and no worker is making them (`Power::telling`).
@@ -24,7 +24,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: crate::ke::seh::DriverFn::some(tell),
+    WorkerRoutine: crate::kcore::seh::DriverFn::some(tell),
     Parameter: core::ptr::null_mut(),
 });
 
@@ -35,7 +35,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
 /// # Safety
 /// Called as a work routine.
 unsafe extern "C" fn tell(_: *mut c_void) {
-    let thread = ke::pcr::current_thread().addr();
+    let thread = kcore::pcr::current_thread().addr();
     loop {
         let call = {
             let mut power = POWER.lock();
@@ -49,7 +49,7 @@ unsafe extern "C" fn tell(_: *mut c_void) {
             return;
         };
         if call.callback == 0 {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "a power setting callback was registered with no routine"
             ));
         }
@@ -74,14 +74,14 @@ unsafe extern "C" fn tell(_: *mut c_void) {
         if let Some(waiter) = waiter {
             // SAFETY: the event in the frame of the thread that waits
             // to unregister, which stays until it is set.
-            unsafe { ke::wait::set_event_raw(waiter as *mut KEVENT, 0) };
+            unsafe { kcore::wait::set_event_raw(waiter as *mut KEVENT, 0) };
         }
     }
 }
 
 /// [`PoRegisterPowerSettingCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterpowersettingcallback):
 /// have `callback` called with the value of the power setting
-/// `setting`. A setting that has a value on NK (`nk_po::setting`: the
+/// `setting`. A setting that has a value on NK (`nk_power::setting`: the
 /// power source and the state of the console's display) is told once,
 /// soon, from a worker thread; one that has none is registered and
 /// never told. A setting that belongs to a session is refused with
@@ -137,12 +137,16 @@ pub(crate) unsafe extern "C" fn PoRegisterPowerSettingCallback(
 /// that names no registration, or one already being taken back, is
 /// refused with `STATUS_INVALID_PARAMETER`.
 pub(crate) extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTATUS {
-    let returned = crate::ob::object::Opaque::<KEVENT>::zeroed();
+    let returned = crate::object::object::Opaque::<KEVENT>::zeroed();
     // SAFETY: a local nothing waits on yet.
     unsafe {
-        ke::wait::init_event_raw(returned.as_ptr(), crate::ke::EventKind::Notification, false)
+        kcore::wait::init_event_raw(
+            returned.as_ptr(),
+            crate::kcore::EventKind::Notification,
+            false,
+        )
     };
-    let thread = ke::pcr::current_thread().addr();
+    let thread = kcore::pcr::current_thread().addr();
     let outcome = POWER
         .lock()
         .settings
@@ -151,10 +155,10 @@ pub(crate) extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -
         Unregistered::Gone | Unregistered::WhenItReturns => STATUS_SUCCESS,
         Unregistered::Invalid => STATUS_INVALID_PARAMETER,
         Unregistered::Wait => {
-            ke::irql::expect_passive("PoUnregisterPowerSettingCallback");
+            kcore::irql::expect_passive("PoUnregisterPowerSettingCallback");
             // SAFETY: the event above, which the worker sets when the
             // callback has returned and the registration is gone.
-            unsafe { ke::wait::wait(Some(returned.as_ptr().cast()), None) };
+            unsafe { kcore::wait::wait(Some(returned.as_ptr().cast()), None) };
             STATUS_SUCCESS
         }
     }
@@ -226,7 +230,7 @@ pub(crate) extern "C" fn PoUnregisterCoalescingCallback(handle: *mut c_void) {
         known
     };
     if !known {
-        crate::kd::verify(format_args!(
+        crate::debug::verify(format_args!(
             "PoUnregisterCoalescingCallback was given {handle:p}, which is no registration"
         ));
     }

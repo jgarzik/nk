@@ -7,7 +7,7 @@
 //! every change.
 
 use crate::arch;
-use nk_ke::Violation;
+use nk_kcore::Violation;
 pub(crate) use nk_ntabi::pcr::{DISPATCH_LEVEL, HIGH_LEVEL, PASSIVE_LEVEL};
 
 pub(crate) fn current() -> u8 {
@@ -17,11 +17,11 @@ pub(crate) fn current() -> u8 {
 /// Raise the IRQL to `new` and return the level it was at. Raising to a
 /// lower level is a bug and stops the system.
 ///
-/// Restricted to `crate::ke` for scheduler/lock internals that sleep or manage
+/// Restricted to `crate::kcore` for scheduler/lock internals that sleep or manage
 /// guard stacks; all other kernel code must use [`raise_to`] or [`at`].
-pub(in crate::ke) fn raise(new: u8) -> u8 {
+pub(in crate::kcore) fn raise(new: u8) -> u8 {
     let old = current();
-    if let Err(v) = nk_ke::check_raise(old, new) {
+    if let Err(v) = nk_kcore::check_raise(old, new) {
         violation(v);
     }
     // SAFETY: `check_raise` verified `new >= old`.
@@ -32,10 +32,10 @@ pub(in crate::ke) fn raise(new: u8) -> u8 {
 /// Lower the IRQL to `new`. Lowering to a higher level is a bug and stops
 /// the system.
 ///
-/// Restricted to `crate::ke`; all other kernel code lowers IRQL by dropping
+/// Restricted to `crate::kcore`; all other kernel code lowers IRQL by dropping
 /// [`Raised`] or returning from [`at`].
-pub(in crate::ke) fn lower(new: u8) {
-    if let Err(v) = nk_ke::check_lower(current(), new) {
+pub(in crate::kcore) fn lower(new: u8) {
+    if let Err(v) = nk_kcore::check_lower(current(), new) {
         violation(v);
     }
     // SAFETY: `check_lower` verified `new <= current`.
@@ -71,7 +71,7 @@ pub(crate) fn raise_to(level: u8) -> Raised {
         let res = {
             let irq = arch::InterruptsOff::new();
             let old = current();
-            if let Err(v) = nk_ke::check_raise(old, level) {
+            if let Err(v) = nk_kcore::check_raise(old, level) {
                 Err(v)
             } else {
                 let held_depth = super::percpu::PerCpu::held_depth(&irq) as u8;
@@ -99,7 +99,7 @@ pub(crate) fn raise_to(level: u8) -> Raised {
     }
 
     let old = current();
-    if let Err(v) = nk_ke::check_raise(old, level) {
+    if let Err(v) = nk_kcore::check_raise(old, level) {
         violation(v);
     }
     match super::thread::with_apc_irql_stack(|s| s.push(old)) {
@@ -163,7 +163,7 @@ impl Drop for Raised {
                 } else {
                     match super::percpu::PerCpu::irql_pop(&irq, self.token) {
                         Ok(old) => {
-                            if let Err(v) = nk_ke::check_lower(current(), old) {
+                            if let Err(v) = nk_kcore::check_lower(current(), old) {
                                 Some(v)
                             } else {
                                 super::percpu::PerCpu::spin_guard_leave_masked(&irq);
@@ -198,19 +198,19 @@ impl Drop for Raised {
 /// bugcheck code where Windows has one for it.
 pub(crate) fn violation(v: Violation) -> ! {
     match v {
-        Violation::RaiseBelow { current, new } => crate::kd::bugcheck(format_args!(
+        Violation::RaiseBelow { current, new } => crate::debug::bugcheck(format_args!(
             "0x00000009 IRQL_NOT_GREATER_OR_EQUAL: raise from {current} to {new}"
         )),
-        Violation::LowerAbove { current, new } => crate::kd::bugcheck(format_args!(
+        Violation::LowerAbove { current, new } => crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: lower from {current} to {new}"
         )),
-        Violation::Recursive => crate::kd::bugcheck(format_args!(
+        Violation::Recursive => crate::debug::bugcheck(format_args!(
             "0x0000000F SPIN_LOCK_ALREADY_OWNED: a lock taken twice by one processor"
         )),
-        Violation::NotHeld => crate::kd::bugcheck(format_args!(
+        Violation::NotHeld => crate::debug::bugcheck(format_args!(
             "0x00000010 SPIN_LOCK_NOT_OWNED: a lock released by a processor that does not hold it"
         )),
-        other => crate::kd::bugcheck(format_args!("lock order violation: {other:?}")),
+        other => crate::debug::bugcheck(format_args!("lock order violation: {other:?}")),
     }
 }
 
@@ -220,7 +220,7 @@ pub(crate) fn violation(v: Violation) -> ! {
 pub(crate) fn expect_passive(what: &str) {
     let level = current();
     if level != PASSIVE_LEVEL {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: {what} at IRQL {level}, not PASSIVE_LEVEL"
         ));
     }
@@ -231,7 +231,7 @@ pub(crate) mod testing {
     use super::*;
 
     /// Negative-test hook exercising `irql::lower` directly (kept private to
-    /// `crate::ke` outside `selftest`).
+    /// `crate::kcore` outside `selftest`).
     pub(crate) fn lower_for_neg_test(level: u8) {
         lower(level);
     }
@@ -239,7 +239,7 @@ pub(crate) mod testing {
     /// Raising and lowering move the level and report where it was; taking
     /// locks moves it too, nests in rank order, and leaves nothing held.
     pub(crate) fn self_test() -> Result<(), &'static str> {
-        use crate::ke::{Rank, SpinLock};
+        use crate::kcore::{Rank, SpinLock};
         static OUTER: SpinLock<u32> = SpinLock::new(Rank::Pool, 1);
         static INNER: SpinLock<u32> = SpinLock::new(Rank::Pfn, 2);
         static CONSOLE_RANKED: SpinLock<u32> = SpinLock::new(Rank::Console, 3);
@@ -281,7 +281,7 @@ pub(crate) mod testing {
         }
         let depth = {
             let irq = arch::InterruptsOff::new();
-            crate::ke::percpu::PerCpu::held_depth(&irq)
+            crate::kcore::percpu::PerCpu::held_depth(&irq)
         };
         if depth != 0 || current() != PASSIVE_LEVEL {
             return Err("locks or a raised IRQL were left behind");

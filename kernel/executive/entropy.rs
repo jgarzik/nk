@@ -13,7 +13,7 @@
 //! buffer, which only wipes, so that nothing started later can have the
 //! seed ([`wipe`]).
 
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
@@ -162,7 +162,7 @@ pub(crate) fn seed_csprng(info: &BootInfo) {
     header_mix[16..24].copy_from_slice(&info.entropy.to_le_bytes());
     rng.mix(&header_mix);
     if info.entropy != 0 {
-        let head = crate::mm::phys_to_virt(info.entropy).cast::<u8>();
+        let head = crate::memory::phys_to_virt(info.entropy).cast::<u8>();
         // SAFETY: `info.entropy` is the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
         // page in the direct map, read-only here prior to `ex::entropy::query`/`wipe`.
         if let Some(view) = unsafe {
@@ -203,7 +203,7 @@ pub(crate) fn random_u64() -> u64 {
 /// and every query then fails as a second one does.
 pub(crate) fn init(info: &BootInfo) {
     if info.entropy != 0 {
-        let block = crate::mm::phys_to_virt(info.entropy).cast::<BOOT_ENTROPY_LDR_RESULT>();
+        let block = crate::memory::phys_to_virt(info.entropy).cast::<BOOT_ENTROPY_LDR_RESULT>();
         BLOCK.store(block, Ordering::Release);
     }
 }

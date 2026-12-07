@@ -12,7 +12,7 @@
 #![deny(unsafe_code)]
 
 use super::node::Node;
-use crate::cm;
+use crate::registry;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -53,7 +53,7 @@ pub(crate) fn service_key(service: &str) -> String {
 
 /// The text of the string value `name` of the key at `path`.
 pub(crate) fn string(path: &str, name: &str) -> Option<String> {
-    match cm::read(path, name) {
+    match registry::read(path, name) {
         Ok((REG_SZ | 2, data)) => Some(ids::from_sz(&data)),
         _ => None,
     }
@@ -62,7 +62,7 @@ pub(crate) fn string(path: &str, name: &str) -> Option<String> {
 /// The strings of the multi-string value `name` of the key at `path`;
 /// a plain string counts as a list of one.
 pub(crate) fn strings(path: &str, name: &str) -> Vec<String> {
-    match cm::read(path, name) {
+    match registry::read(path, name) {
         Ok((REG_MULTI_SZ, data)) => ids::from_multi_sz(&data),
         Ok((REG_SZ, data)) => alloc::vec![ids::from_sz(&data)],
         _ => Vec::new(),
@@ -71,7 +71,7 @@ pub(crate) fn strings(path: &str, name: &str) -> Vec<String> {
 
 /// The number the value `name` of the key at `path` holds.
 pub(crate) fn dword(path: &str, name: &str) -> Option<u32> {
-    match cm::read(path, name) {
+    match registry::read(path, name) {
         Ok((REG_DWORD, data)) => Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?)),
         _ => None,
     }
@@ -98,11 +98,11 @@ pub(crate) fn parent_prefix(parent: &str, level: u32) -> Result<String, i32> {
     let enumeration = format!("{CONTROL_SET}\\Enum");
     let number = dword(&enumeration, &counter).unwrap_or(0);
     let prefix = ids::parent_id_prefix(level, hash, number);
-    cm::write_path(
+    registry::write_path(
         &enumeration,
         &[(&counter, REG_DWORD, &(number + 1).to_le_bytes())],
     )?;
-    cm::write_path(&key, &[("ParentIdPrefix", REG_SZ, &ids::sz(&prefix))])?;
+    registry::write_path(&key, &[("ParentIdPrefix", REG_SZ, &ids::sz(&prefix))])?;
     Ok(prefix)
 }
 
@@ -145,19 +145,19 @@ pub(crate) fn write_identity(node: &Node) -> Result<(), i32> {
     if let (Some(description), None) = (&description, string(&key, "DeviceDesc")) {
         values.push(("DeviceDesc", REG_SZ, description));
     }
-    cm::write_path(&key, &values)?;
+    registry::write_path(&key, &values)?;
     for subkey in ["LogConf", "Control", "Device Parameters", "Properties"] {
-        cm::write_path(&format!("{key}\\{subkey}"), &[])?;
+        registry::write_path(&format!("{key}\\{subkey}"), &[])?;
     }
     let configuration = format!("{key}\\LogConf");
     if !node.boot.is_empty() {
-        cm::write_path(
+        registry::write_path(
             &configuration,
             &[("BootConfig", REG_RESOURCE_LIST, &node.boot)],
         )?;
     }
     if !node.requirements.is_empty() {
-        cm::write_path(
+        registry::write_path(
             &configuration,
             &[(
                 "BasicConfigVector",
@@ -190,7 +190,7 @@ pub(crate) struct Record {
 /// may be used for a device with these identifiers.
 fn record(id: &str, hardware: &[String], compatible: &[String]) -> Option<Record> {
     for db in DATABASES {
-        let Some(inf) = cm::values(&format!("{db}\\DeviceIds\\{id}"))
+        let Some(inf) = registry::values(&format!("{db}\\DeviceIds\\{id}"))
             .into_iter()
             .map(|(name, _, _)| name)
             .find(|name| !name.is_empty())
@@ -206,14 +206,14 @@ fn record(id: &str, hardware: &[String], compatible: &[String]) -> Option<Record
             continue;
         };
         let configuration = format!("{package}\\Configurations\\{section}");
-        if !cm::exists(&configuration) {
+        if !registry::exists(&configuration) {
             continue;
         }
         let exclude = strings(&configuration, "ExcludeIds");
         if database::excluded(&exclude, hardware, compatible) {
             continue;
         }
-        let class = cm::read(&package, "Version")
+        let class = registry::read(&package, "Version")
             .ok()
             .and_then(|(_, version)| database::package_class(&version))
             .map(|guid| ids::guid_text(&guid));
@@ -248,7 +248,7 @@ fn new_driver_key(class: &str) -> Option<String> {
     let key = class_key(class);
     (0..10_000)
         .map(|number| format!("{number:04}"))
-        .find(|number| !cm::exists(&format!("{key}\\{number}")))
+        .find(|number| !registry::exists(&format!("{key}\\{number}")))
         .map(|number| format!("{class}\\{number}"))
 }
 
@@ -277,8 +277,8 @@ pub(crate) fn install(node: &Node, record: &Record) -> Result<(), i32> {
     let class = record.class.as_deref().map(ids::sz);
     let driver_key = record.class.as_deref().and_then(new_driver_key);
     let driver = driver_key.as_deref().map(ids::sz);
-    let upper_filters = cm::read(&record.configuration, "UpperFilters").ok();
-    let lower_filters = cm::read(&record.configuration, "LowerFilters").ok();
+    let upper_filters = registry::read(&record.configuration, "UpperFilters").ok();
+    let lower_filters = registry::read(&record.configuration, "LowerFilters").ok();
     let mut values: Vec<(&str, u32, &[u8])> = Vec::new();
     values.push(("ConfigFlags", REG_DWORD, &[0; 4]));
     for (name, data) in [
@@ -298,7 +298,7 @@ pub(crate) fn install(node: &Node, record: &Record) -> Result<(), i32> {
     if let Some((kind, data)) = &lower_filters {
         values.push(("LowerFilters", *kind, data));
     }
-    cm::write_path(&key, &values)?;
+    registry::write_path(&key, &values)?;
     if let Some(driver_key) = &driver_key {
         let inf = ids::sz(&record.inf);
         let section = ids::sz(&record.section);
@@ -316,15 +316,15 @@ pub(crate) fn install(node: &Node, record: &Record) -> Result<(), i32> {
             values.push(("DriverDesc", REG_SZ, description));
         }
         let target = format!("{CONTROL_SET}\\Control\\Class\\{driver_key}");
-        cm::write_path(&target, &values)?;
+        registry::write_path(&target, &values)?;
         let driver_settings = format!("{}\\Driver", record.configuration);
-        if cm::exists(&driver_settings) {
-            cm::copy_tree(&driver_settings, &target)?;
+        if registry::exists(&driver_settings) {
+            registry::copy_tree(&driver_settings, &target)?;
         }
     }
     let settings = format!("{}\\Device", record.configuration);
-    if cm::exists(&settings) {
-        cm::copy_tree(&settings, &format!("{key}\\Device Parameters"))?;
+    if registry::exists(&settings) {
+        registry::copy_tree(&settings, &format!("{key}\\Device Parameters"))?;
     }
     Ok(())
 }
@@ -342,7 +342,7 @@ pub(crate) fn service_serves(service: &str, instance: &str) -> Result<(), i32> {
         return Ok(());
     }
     let next = (count + 1).to_le_bytes();
-    cm::write_path(
+    registry::write_path(
         &key,
         &[
             (&format!("{count}"), REG_SZ, &ids::sz(instance)),
@@ -361,10 +361,10 @@ pub(crate) fn service_stopped_serving(service: &str, instance: &str) {
         .collect();
     kept.retain(|known| !known.eq_ignore_ascii_case(instance));
     for n in 0..count {
-        cm::delete_value(&key, &format!("{n}"));
+        registry::delete_value(&key, &format!("{n}"));
     }
     let now = (kept.len() as u32).to_le_bytes();
-    cm::write_path(
+    registry::write_path(
         &key,
         &[
             ("Count", REG_DWORD, &now),
@@ -373,7 +373,7 @@ pub(crate) fn service_stopped_serving(service: &str, instance: &str) {
     )
     .ok();
     for (n, known) in kept.iter().enumerate() {
-        cm::write_path(&key, &[(&format!("{n}"), REG_SZ, &ids::sz(known))]).ok();
+        registry::write_path(&key, &[(&format!("{n}"), REG_SZ, &ids::sz(known))]).ok();
     }
 }
 
@@ -393,14 +393,14 @@ pub(crate) fn write_allocation(instance: &str, filtered: &[u8], raw: &[u8]) -> R
     if !raw.is_empty() {
         values.push(("AllocConfig", REG_RESOURCE_LIST, raw));
     }
-    cm::write_path(&key, &values)
+    registry::write_path(&key, &values)
 }
 
 /// Forget what `write_allocation` wrote: the device is not started.
 pub(crate) fn clear_allocation(instance: &str) {
     let key = format!("{}\\Control", enum_key(instance));
-    cm::delete_value(&key, "FilteredConfigVector");
-    cm::delete_value(&key, "AllocConfig");
+    registry::delete_value(&key, "FilteredConfigVector");
+    registry::delete_value(&key, "AllocConfig");
 }
 
 /// The key a property of the device `instance` is kept in, as Windows
@@ -426,7 +426,7 @@ fn connection_key(instance: &str) -> String {
 /// Give the device its interrupt connection data, as the property a
 /// bus driver reads it by (`IoGetDevicePropertyData`).
 pub(crate) fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
-    cm::write_path(
+    registry::write_path(
         &connection_key(instance),
         &[("", DEVPROP_REGISTRY_TYPE | DEVPROP_TYPE_BINARY, data)],
     )
@@ -434,5 +434,5 @@ pub(crate) fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
 
 /// Take the device's interrupt connection data away.
 pub(crate) fn clear_connection(instance: &str) {
-    cm::delete_tree(&connection_key(instance)).ok();
+    registry::delete_tree(&connection_key(instance)).ok();
 }

@@ -36,11 +36,11 @@ pub(crate) use parse::*;
 pub(crate) use request::*;
 
 use super::device;
-use crate::ke;
-use crate::mm::user;
-use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
-use crate::svc::capture::{PreviousMode, Requestor};
+use crate::kcore;
+use crate::memory::user;
+use crate::object::object::ObRef;
+use crate::object::{handle, object};
+use crate::syscall::capture::{PreviousMode, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -187,16 +187,16 @@ pub(crate) struct NkFileExt {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): KTM TXN_PARAMETER_BLOCK pointer published atomically
     pub txn_parameters: core::sync::atomic::AtomicUsize,
     /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
-    pub contexts: ke::SpinLock<Vec<usize>>,
+    pub contexts: kcore::SpinLock<Vec<usize>>,
     /// Per-file-object SFIO stream identifiers (`Io{Allocate,Get,Free}SfioStreamIdentifier`),
     /// storing `(signature_addr, pool_block_addr)` pairs freed in [`deleted`].
-    pub sfio: ke::SpinLock<Vec<(usize, usize)>>,
+    pub sfio: kcore::SpinLock<Vec<(usize, usize)>>,
     /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
     oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
     /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
     /// this file object) at `Rank::FileIrps`.
-    pub irp_lock: ke::SpinLock<()>,
+    pub irp_lock: kcore::SpinLock<()>,
 }
 
 // SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
@@ -213,10 +213,10 @@ impl NkFileExt {
             magic: NK_FILE_EXT_MAGIC,
             device_hint: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             txn_parameters: core::sync::atomic::AtomicUsize::new(0),
-            contexts: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
-            sfio: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
+            contexts: kcore::SpinLock::new(kcore::Rank::TableLeaf, Vec::new()),
+            sfio: kcore::SpinLock::new(kcore::Rank::TableLeaf, Vec::new()),
             oplock_key: core::cell::UnsafeCell::new(None),
-            irp_lock: ke::SpinLock::new(ke::Rank::FileIrps, ()),
+            irp_lock: kcore::SpinLock::new(kcore::Rank::FileIrps, ()),
         }
     }
 
@@ -290,11 +290,11 @@ pub(crate) unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void 
 }
 
 crate::define_right!(FILE_OBJECT =>
-    /// `FILE_READ_DATA` access right for [`crate::ob::handle::lookup`].
+    /// `FILE_READ_DATA` access right for [`crate::object::handle::lookup`].
     pub(crate) struct FileReadData = FILE_READ_DATA;
-    /// `FILE_WRITE_DATA` access right for [`crate::ob::handle::lookup`].
+    /// `FILE_WRITE_DATA` access right for [`crate::object::handle::lookup`].
     pub(crate) struct FileWriteData = FILE_WRITE_DATA;
-    /// `FILE_EXECUTE` access right for [`crate::ob::handle::lookup`].
+    /// `FILE_EXECUTE` access right for [`crate::object::handle::lookup`].
     pub(crate) struct FileExecute = 0x0020;
 );
 
@@ -471,10 +471,10 @@ impl Buffer {
         }
     }
 
-    /// Construct from a length-bounded [`UserInBuf`](crate::svc::capture::UserInBuf),
+    /// Construct from a length-bounded [`UserInBuf`](crate::syscall::capture::UserInBuf),
     /// deriving both pointer and length from the wrapper.
     pub(in crate::io) fn from_user_in(
-        buf: crate::svc::capture::UserInBuf<'_>,
+        buf: crate::syscall::capture::UserInBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
         Ok(Self {
@@ -483,10 +483,10 @@ impl Buffer {
         })
     }
 
-    /// Construct from a length-bounded [`UserOutBuf`](crate::svc::capture::UserOutBuf),
+    /// Construct from a length-bounded [`UserOutBuf`](crate::syscall::capture::UserOutBuf),
     /// deriving both pointer and length from the wrapper.
     pub(in crate::io) fn from_user_out(
-        buf: crate::svc::capture::UserOutBuf<'_>,
+        buf: crate::syscall::capture::UserOutBuf<'_>,
     ) -> Result<Self, NTSTATUS> {
         let (ptr, len) = buf.into_raw_parts()?;
         Ok(Self { ptr, len })
@@ -611,9 +611,12 @@ impl FileObjectLock {
                         _not_send: core::marker::PhantomData,
                     });
                 }
-                let st =
-                    ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
-                        as NTSTATUS;
+                let st = kcore::wait::wait_as(
+                    Some((&raw mut (*file).Lock).cast()),
+                    None,
+                    mode,
+                    alertable,
+                ) as NTSTATUS;
                 // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
                 (*file).Waiters.fetch_sub(1, Ordering::SeqCst);
                 if st != STATUS_SUCCESS {
@@ -632,7 +635,7 @@ impl Drop for FileObjectLock {
             // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
             (*self.file).Busy.store(0, Ordering::SeqCst);
             if (*self.file).Waiters.load(Ordering::SeqCst) > 0 {
-                ke::wait::set_event_raw(&raw mut (*self.file).Lock, 0);
+                kcore::wait::set_event_raw(&raw mut (*self.file).Lock, 0);
             }
         }
     }
@@ -672,20 +675,20 @@ unsafe fn create_stream_file_object(
             FO_STREAM_FILE | FO_HANDLE_CREATED,
             core::sync::atomic::Ordering::Relaxed,
         );
-        ke::wait::init_event_raw(
+        kcore::wait::init_event_raw(
             &raw mut (*stream).Lock,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             false,
         );
-        ke::wait::init_event_raw(
+        kcore::wait::init_event_raw(
             &raw mut (*stream).Event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         (*stream).IrpList.Flink = &raw mut (*stream).IrpList;
         (*stream).IrpList.Blink = &raw mut (*stream).IrpList;
         if !lite {
-            let attributes = nk_ob::handles::Attributes {
+            let attributes = nk_object::handles::Attributes {
                 inherit: false,
                 protect_from_close: false,
             };

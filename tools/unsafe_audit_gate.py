@@ -105,8 +105,8 @@ CFG_TARGET_ARCH_RE = re.compile(
 ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
 ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/debug/mod.rs"})
 INTERIOR_SVC_THUNK_RE = re.compile(
-    r"(?:\bsvc::(?:zw|nt|zw_export|nt_export)\b"
-    r"|\bsvc::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
+    r"(?:\bsyscall::(?:zw|nt|zw_export|nt_export)\b"
+    r"|\bsyscall::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
 )
 MODE_ESCAPE_RE = re.compile(
     r"(?:\.(?:raw_mode|handle_mode)\s*\("
@@ -114,7 +114,7 @@ MODE_ESCAPE_RE = re.compile(
     r"|\bcapture::(?:mode|is_user|handle_mode)\s*\()"
 )
 HANDLE_MODE_TYPE_RE = re.compile(
-    r"(?:\bnk_ob::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
+    r"(?:\bnk_object::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
     r"|\bMode::(?:Kernel|User)\b)"
 )
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
@@ -1018,7 +1018,7 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
 
 def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
     """Forbid production kernel code outside `kernel/svc/` and `kernel/export/`
-    from referencing `svc::zw::`, `svc::nt::`, `svc::zw_export::`, or `svc::nt_export::`."""
+    from referencing `syscall::zw::`, `syscall::nt::`, `syscall::zw_export::`, or `syscall::nt_export::`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -1042,7 +1042,7 @@ def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
 
 
 def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
-    """Forbid deleted mode-lowering escape hatches and `nk_ob::handles::Mode` outside `ob/handle.rs`."""
+    """Forbid deleted mode-lowering escape hatches and `nk_object::handles::Mode` outside `object/handle.rs`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -1107,7 +1107,7 @@ def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
             lineno = code[: m.start()].count("\n") + 1
             errors.append(
                 f"set-irql-confinement: `{rel_str}:{lineno}` calls `set_irql(...)` "
-                "outside `kernel/kcore/` (use `ke::irql::raise_to` or `ke::irql::at` instead)"
+                "outside `kernel/kcore/` (use `kcore::irql::raise_to` or `kcore::irql::at` instead)"
             )
     return errors
 

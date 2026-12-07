@@ -24,7 +24,7 @@ use super::unwind::{self, WalkError};
 pub(crate) use crate::arch::seh::Context;
 use crate::arch::seh::{self as cpu, DispatcherContext, Handler};
 use crate::arch::unwind as frames;
-use crate::{kd, ldr};
+use crate::{debug, loader};
 use core::ffi::c_void;
 use core::fmt;
 use nk_ntabi::seh::{EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_POINTERS, EXCEPTION_RECORD};
@@ -215,7 +215,7 @@ unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
                     usize,
                 ) -> usize,
             >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]),
-            n => kd::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
+            n => debug::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
         }
     }
 }
@@ -236,8 +236,8 @@ unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
 pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
     let slice = args.as_args();
     if matches!(guard, Guard::Builtin) {
-        if ldr::is_external_address(routine as u64) {
-            kd::bugcheck(format_args!(
+        if loader::is_external_address(routine as u64) {
+            debug::bugcheck(format_args!(
                 "seh::call(Guard::Builtin) target {routine:#x} lies outside ntoskrnl.exe"
             ));
         }
@@ -298,7 +298,7 @@ fn assert_no_uncovered_guards(where_: &str, addr: u64) {
     let live = super::thread::live_guards();
     let covered = super::thread::unwind_covered();
     if live != covered {
-        kd::bugcheck(format_args!(
+        debug::bugcheck(format_args!(
             "{where_} at {addr:#x} with {} uncovered thread RAII guard(s) (live={live}, covered={covered})",
             live.saturating_sub(covered),
         ));
@@ -307,7 +307,7 @@ fn assert_no_uncovered_guards(where_: &str, addr: u64) {
         let spin_live = super::percpu::PerCpu::spin_guard_depth();
         let spin_covered = super::percpu::PerCpu::spin_guard_covered();
         if spin_live != spin_covered {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "{where_} at {addr:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
                 spin_live.saturating_sub(spin_covered),
             ));
@@ -588,7 +588,7 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
         unsafe { core::mem::ManuallyDrop::drop(&mut *(*slot).guards.get()) };
         let after_thread = super::thread::live_guards();
         if after_thread != prev_thread_covered {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "seh::drop_on_unwind unwind left uncovered thread RAII guard(s) (live={after_thread}, expected={prev_thread_covered})",
             ));
         }
@@ -599,7 +599,7 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
             if core::ptr::from_ref(cpu).addr() == enter_cpu {
                 let after_spin = super::percpu::PerCpu::spin_guard_depth();
                 if after_spin != prev_spin {
-                    kd::bugcheck(format_args!(
+                    debug::bugcheck(format_args!(
                         "seh::drop_on_unwind unwind left uncovered SpinLock guard(s) (live={after_spin}, expected={prev_spin})",
                     ));
                 }
@@ -683,7 +683,7 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
         && dropped_thread < uncovered_thread
         && after_thread > slot.prev_thread_covered
     {
-        kd::bugcheck(format_args!(
+        debug::bugcheck(format_args!(
             "seh::drop_on_unwind did not own/drop outer uncovered thread RAII guard(s) (entry_live={}, prev_covered={}, dropped={dropped_thread}, after_live={after_thread})",
             slot.entry_live, slot.prev_thread_covered,
         ));
@@ -697,7 +697,7 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
             let uncovered_spin = slot.entry_spin_live.saturating_sub(prev_spin);
             let dropped_spin = before_spin.saturating_sub(after_spin);
             if uncovered_spin > 0 && dropped_spin < uncovered_spin && after_spin > prev_spin {
-                kd::bugcheck(format_args!(
+                debug::bugcheck(format_args!(
                     "seh::drop_on_unwind did not own/drop outer uncovered SpinLock guard(s) (entry_live={}, prev_covered={prev_spin}, dropped={dropped_spin}, after_live={after_spin})",
                     slot.entry_spin_live,
                 ));
@@ -706,7 +706,7 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
     }
     match slot.result.into_inner() {
         Some(result) => result,
-        None => kd::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
+        None => debug::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
     }
 }
 
@@ -749,7 +749,7 @@ pub(crate) unsafe fn with_undo<R, F: FnOnce() -> R>(
     call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
-        None => kd::bugcheck(format_args!("seh::with_undo closure did not run")),
+        None => debug::bugcheck(format_args!("seh::with_undo closure did not run")),
     }
 }
 
@@ -766,7 +766,7 @@ pub(crate) fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
     call_nk_thunk(run::<R, F>, &mut slot, &guard);
     match slot.1 {
         Some(result) => result,
-        None => kd::bugcheck(format_args!("a system service did not run")),
+        None => debug::bugcheck(format_args!("a system service did not run")),
     }
 }
 
@@ -818,7 +818,7 @@ pub(crate) unsafe extern "C" fn guard_handler(
             unsafe { unhandled(*how, record, context, format_args!("no handler")) }
         }
         Some(Guard::Base(_)) if unwinding => {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "0xC0000029 STATUS_INVALID_UNWIND_TARGET: unwind attempted to cross Guard::Base at frame {frame:#x}"
             ));
         }
@@ -909,7 +909,7 @@ fn frame_of(
     let pc = cpu::pc(context);
     let regs = cpu::regs(context);
     *caller = *context;
-    let Some(view) = ldr::pin_module(pc) else {
+    let Some(view) = loader::pin_module(pc) else {
         // Code in no image cannot be waiting for a call to return. An
         // interrupt can find the processor there: a call through a
         // pointer that leads nowhere faults at its target, with the
@@ -1182,20 +1182,20 @@ pub(crate) unsafe fn unwind(
     let mut interrupted = false;
     loop {
         if cpu::pc(&current) == 0 && !interrupted {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "0xC0000029 STATUS_INVALID_UNWIND_TARGET: no frame at {target_frame:#x} to unwind to"
             ));
         }
         let mut frame = match frame_of(&current, &mut caller, interrupted) {
             Ok(frame) => frame,
-            Err(error) => kd::bugcheck(format_args!("an unwind cannot go on: {error}")),
+            Err(error) => debug::bugcheck(format_args!("an unwind cannot go on: {error}")),
         };
         let (mut scope_index, mut collided) = (0, 0);
         // Once; again for a frame taken over from an unwind this one
         // ran into.
         loop {
             if !on_stack(frame.establisher) {
-                kd::bugcheck(format_args!(
+                debug::bugcheck(format_args!(
                     "0xC0000028 STATUS_BAD_STACK: unwinding met a frame at {:#x}, off the stack",
                     frame.establisher
                 ));
@@ -1238,11 +1238,13 @@ pub(crate) unsafe fn unwind(
                     collided = EXCEPTION_COLLIDED_UNWIND;
                     frame = match frame_of(&current, &mut caller, interrupted) {
                         Ok(frame) => frame,
-                        Err(error) => kd::bugcheck(format_args!("an unwind cannot go on: {error}")),
+                        Err(error) => {
+                            debug::bugcheck(format_args!("an unwind cannot go on: {error}"))
+                        }
                     };
                 }
                 Next::NextFrame => break,
-                _ => kd::bugcheck(format_args!(
+                _ => debug::bugcheck(format_args!(
                     "0xC0000026 STATUS_INVALID_DISPOSITION: a handler answered {disposition} to an unwind"
                 )),
             }
@@ -1253,7 +1255,7 @@ pub(crate) unsafe fn unwind(
         current = caller;
         interrupted = frame.caller_interrupted;
     }
-    let resume_driver_uaccess = ldr::is_external_address(target_pc);
+    let resume_driver_uaccess = loader::is_external_address(target_pc);
     cpu::set_resume(&mut current, target_pc, value, resume_driver_uaccess);
     // SAFETY: `current` is the target frame as the walk found it, and
     // per the contract it can be continued at `target_pc`.
@@ -1283,8 +1285,8 @@ fn next_scope_entry(
     phase: Phase,
     index: u32,
 ) -> Result<Option<(u32, Action, usize)>, nk_unwind::UnwindError> {
-    let Some(view) = ldr::pin_module(address) else {
-        kd::bugcheck(format_args!(
+    let Some(view) = loader::pin_module(address) else {
+        debug::bugcheck(format_args!(
             "a language handler's data at {address:#x} is in no image"
         ));
     };
@@ -1298,7 +1300,7 @@ fn next_scope_entry(
 /// a code address for a `__C_specific_handler` filter, `__finally`, or target.
 fn checked_scope_addr(base: u64, rva: u32, image_len: usize, what: &str) -> u64 {
     if (rva as usize) >= image_len {
-        kd::bugcheck(format_args!(
+        debug::bugcheck(format_args!(
             "__C_specific_handler {what} RVA {rva:#x} out of bounds for image at {base:#x} (len {image_len:#x})"
         ));
     }
@@ -1341,7 +1343,7 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
         .checked_sub(base)
         .and_then(|d| u32::try_from(d).ok())
     else {
-        kd::bugcheck(format_args!(
+        debug::bugcheck(format_args!(
             "__C_specific_handler pc {:#x} outside image base {base:#x}",
             cpu::scope_pc(&given)
         ))
@@ -1355,7 +1357,7 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
                     .checked_sub(base)
                     .and_then(|d| u32::try_from(d).ok())
                 else {
-                    kd::bugcheck(format_args!(
+                    debug::bugcheck(format_args!(
                         "__C_specific_handler target {:#x} outside image base {base:#x}",
                         cpu::target(&given)
                     ));
@@ -1369,7 +1371,7 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
         let (found, action, image_len) = match next_scope_entry(handler_data, pc, phase, index) {
             Ok(Some(next)) => next,
             Ok(None) => return EXCEPTION_CONTINUE_SEARCH,
-            Err(error) => kd::bugcheck(format_args!(
+            Err(error) => debug::bugcheck(format_args!(
                 "a scope table at {:p} is malformed: {error:?}",
                 given.HandlerData
             )),
@@ -1489,7 +1491,7 @@ pub(crate) unsafe fn raise(context: *mut Context, code: u32, flags: u32, paramet
 pub(crate) unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
     // SAFETY: per the contract.
     let pc = cpu::pc(unsafe { &*context });
-    if !ldr::is_external_address(pc) {
+    if !loader::is_external_address(pc) {
         assert_no_uncovered_guards("seh::fault", pc);
     }
     let mut record = new_record(code, 0, pc, parameters);
@@ -1568,7 +1570,7 @@ pub(crate) fn memory_fault(address: u64, access: u64, pc: u64) -> Option<FaultSt
         address,
         access,
         level,
-        in_kernel: !ldr::is_external_address(pc),
+        in_kernel: !loader::is_external_address(pc),
     })
 }
 
@@ -1615,20 +1617,20 @@ unsafe fn unhandled(
     };
     let address = record.ExceptionAddress as u64;
     let regs = cpu::Registers(ctx_ref);
-    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-    let sid = crate::ps::process::PsGetCurrentProcessSessionId();
-    kd::bugcheck(format_args!(
+    let pid = crate::process::process::PsGetCurrentProcessId().addr();
+    let sid = crate::process::process::PsGetCurrentProcessSessionId();
+    debug::bugcheck(format_args!(
         "{number:#010X} {name}: {code:#010X} (parameter 1 {first:#018x}) at {address:#018x} \
          in {}: {why}\n\
          exception flags {:#x}; {} parameters: {:#x} {:#x}\n\
          pid={pid} sid={sid} pc={pc:#018x} in {} sp={sp:#018x}\n\
          {regs}",
-        ldr::FatalLocation::new(address),
+        loader::FatalLocation::new(address),
         record.ExceptionFlags,
         record.NumberParameters,
         record.ExceptionInformation[0],
         record.ExceptionInformation[1],
-        ldr::FatalLocation::new(pc),
+        loader::FatalLocation::new(pc),
     ))
 }
 
@@ -1725,7 +1727,7 @@ unsafe extern "C" fn nk_raise_datatype_misalignment(
 }
 
 /// `MmUserProbeAddress`: the first address beyond user space.
-const USER_PROBE_ADDRESS: usize = crate::mm::user::USER_PROBE_ADDRESS as usize;
+const USER_PROBE_ADDRESS: usize = crate::memory::user::USER_PROBE_ADDRESS as usize;
 
 /// The checks `ProbeForRead` and `ProbeForWrite` share. A range of no
 /// bytes passes whatever it is. Alignment is looked at first, returning
@@ -1735,14 +1737,14 @@ fn probe(
     address: usize,
     length: usize,
     alignment: u32,
-) -> Result<Option<crate::mm::user::UserRange>, u32> {
+) -> Result<Option<crate::memory::user::UserRange>, u32> {
     if length == 0 {
-        return Ok(crate::mm::user::UserRange::new(0, 0));
+        return Ok(crate::memory::user::UserRange::new(0, 0));
     }
     if alignment > 1 && address & (alignment as usize - 1) != 0 {
         return Err(STATUS_DATATYPE_MISALIGNMENT);
     }
-    Ok(crate::mm::user::UserRange::new(address, length))
+    Ok(crate::memory::user::UserRange::new(address, length))
 }
 
 /// What [`ProbeForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread)
@@ -1799,7 +1801,7 @@ unsafe extern "C" fn nk_probe_for_write(
     // SAFETY: `context` is valid from `nk_with_caller_context`.
     let caller_pc = cpu::pc(unsafe { &*context });
     loop {
-        let Err(fault) = crate::mm::user::probe_range(range) else {
+        let Err(fault) = crate::memory::user::probe_range(range) else {
             return;
         };
         assert_no_uncovered_guards("seh::nk_probe_for_write", caller_pc);

@@ -8,8 +8,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ob::object;
+use crate::kcore::seh::{self, Guard};
+use crate::object::object;
 use crate::pnp::query;
 use alloc::boxed::Box;
 use core::ffi::c_void;

@@ -5,9 +5,9 @@
 #![allow(non_snake_case)]
 
 use super::{job, process, session, user};
-use crate::ob::handle;
-use crate::ob::object::ObRef;
-use crate::svc::capture;
+use crate::object::handle;
+use crate::object::object::ObRef;
+use crate::syscall::capture;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -16,7 +16,7 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{OBJ_INHERIT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ntabi::user::{CLIENT_ID, RTL_USER_PROCESS_PARAMETERS};
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
 /// Windows `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`ntdll!RtlCreateUserProcessEx`
@@ -129,11 +129,11 @@ pub(crate) struct CapturedParams {
 /// Read a UTF-16 `UNICODE_STRING` embedded inside `raw_block` (handling both
 /// normalized absolute pointers and denormalized offsets relative to the
 /// single-fetched `RTL_USER_PROCESS_PARAMETERS` block).
-fn map_params_err(e: nk_ps::params::ParamsError) -> NTSTATUS {
+fn map_params_err(e: nk_process::params::ParamsError) -> NTSTATUS {
     match e {
-        nk_ps::params::ParamsError::InvalidParameter => STATUS_INVALID_PARAMETER,
-        nk_ps::params::ParamsError::OutOfBounds => STATUS_ACCESS_VIOLATION,
-        nk_ps::params::ParamsError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        nk_process::params::ParamsError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        nk_process::params::ParamsError::OutOfBounds => STATUS_ACCESS_VIOLATION,
+        nk_process::params::ParamsError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
     }
 }
 
@@ -148,13 +148,13 @@ fn read_param_string(
     }
     if normalized {
         let (_units, byte_len) =
-            nk_ps::params::validated_string_len(us.Length).map_err(map_params_err)?;
+            nk_process::params::validated_string_len(us.Length).map_err(map_params_err)?;
         // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
         // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
         let raw = unsafe { rq.nested_in_buf(us.Buffer.cast(), byte_len) }.capture_all()?;
-        nk_ps::params::decode_utf16_nul(&raw).map_err(map_params_err)
+        nk_process::params::decode_utf16_nul(&raw).map_err(map_params_err)
     } else {
-        nk_ps::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
+        nk_process::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
             .map_err(map_params_err)
     }
 }
@@ -190,10 +190,10 @@ fn capture_process_params_bytes(
         let env_raw = pp.Environment.addr();
         let env_abs = normalized || env_raw > 0x10000;
         if !env_abs {
-            nk_ps::params::extract_inline_environment(raw_block, env_raw, pp.EnvironmentSize)
+            nk_process::params::extract_inline_environment(raw_block, env_raw, pp.EnvironmentSize)
                 .map_err(map_params_err)?
         } else if pp.EnvironmentSize > 0
-            && pp.EnvironmentSize <= nk_ps::params::MAX_EXPLICIT_ENV_BYTES
+            && pp.EnvironmentSize <= nk_process::params::MAX_EXPLICIT_ENV_BYTES
         {
             let bytes_len = pp.EnvironmentSize & !1;
             // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
@@ -201,10 +201,10 @@ fn capture_process_params_bytes(
             let raw =
                 unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len) }
                     .capture_all()?;
-            nk_ps::params::decode_environment_bytes(&raw).map_err(map_params_err)?
+            nk_process::params::decode_environment_bytes(&raw).map_err(map_params_err)?
         } else {
             // Scan until double-NUL (up to 64 KiB) from caller memory.
-            let max_units = nk_ps::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
+            let max_units = nk_process::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
             let mut env = Vec::new();
             let mut prev_nul = false;
             for i in 0..max_units {
@@ -227,7 +227,7 @@ fn capture_process_params_bytes(
                     prev_nul = false;
                 }
             }
-            nk_ps::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
+            nk_process::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
             env
         }
     };
@@ -338,7 +338,7 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    let block = crate::mm::pool::alloc(total, u32::from_le_bytes(*b"PsPp"));
+    let block = crate::memory::pool::alloc(total, u32::from_le_bytes(*b"PsPp"));
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -425,19 +425,19 @@ pub(crate) fn create_user_process<'s>(
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
     let thr_oa_attrs = thr_oa.as_ref().map_or(0, |o| o.attributes());
     let proc_assigned_sd = match proc_oa.as_ref() {
-        Some(o) if o.has_security_descriptor() => crate::se::assign_created_sd_from_oa(
+        Some(o) if o.has_security_descriptor() => crate::security::assign_created_sd_from_oa(
             Some(o),
             false,
-            &crate::ob::object::PROCESS_TYPE.generic_mapping_copy(),
+            &crate::object::object::PROCESS_TYPE.generic_mapping_copy(),
             rq,
         )?,
         _ => None,
     };
     let thr_assigned_sd = match thr_oa.as_ref() {
-        Some(o) if o.has_security_descriptor() => crate::se::assign_created_sd_from_oa(
+        Some(o) if o.has_security_descriptor() => crate::security::assign_created_sd_from_oa(
             Some(o),
             false,
-            &crate::ob::object::THREAD_TYPE.generic_mapping_copy(),
+            &crate::object::object::THREAD_TYPE.generic_mapping_copy(),
             rq,
         )?,
         _ => None,
@@ -599,13 +599,13 @@ pub(crate) fn create_user_process<'s>(
         },
     };
 
-    if crate::kd::trace_miss() {
+    if crate::debug::trace_miss() {
         let caller_pid = process::PsGetCurrentProcessId().addr();
         let cmd = captured_params
             .as_ref()
             .map(|p| alloc::string::String::from_utf16_lossy(&p.command_line))
             .unwrap_or_default();
-        crate::kd::print(format_args!(
+        crate::debug::print(format_args!(
             "ps-spawn: caller={caller_pid} image=\"{image_path}\" cmd=\"{cmd}\"\n"
         ));
     }
@@ -622,23 +622,23 @@ pub(crate) fn create_user_process<'s>(
             .reference()
     };
 
-    let token_ref: Option<ObRef<crate::se::token::TokenBody>> = if let Some(th) = token_handle {
-        let r =
-            handle::lookup::<crate::se::token::TokenBody, crate::se::token::TokenAssignPrimary>(
-                nk_ntabi::ob::Handle::from_u64(th),
-                rq,
-            )?
-            .into_inner();
-        if r.token().token_type != nk_se::token::TokenType::Primary {
+    let token_ref: Option<ObRef<crate::security::token::TokenBody>> = if let Some(th) = token_handle
+    {
+        let r = handle::lookup::<
+            crate::security::token::TokenBody,
+            crate::security::token::TokenAssignPrimary,
+        >(nk_ntabi::ob::Handle::from_u64(th), rq)?
+        .into_inner();
+        if r.token().token_type != nk_security::token::TokenType::Primary {
             return Err(nk_ntabi::nt_err!(STATUS_BAD_TOKEN_TYPE));
         }
-        let priv_ok = rq.has_privilege(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
+        let priv_ok = rq.has_privilege(nk_security::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
         if !priv_ok {
-            let assignable = crate::ke::thread::CurrentThread::get()
+            let assignable = crate::kcore::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
                 .is_some_and(|(eff, _)| {
                     let ok = eff.is_child_or_sibling(&r);
-                    if !ok && crate::kd::trace_miss() {
+                    if !ok && crate::debug::trace_miss() {
                         let c_auth = eff.authentication_id();
                         let t_auth = r.authentication_id();
                         let t_orig = r.origin();
@@ -668,7 +668,7 @@ pub(crate) fn create_user_process<'s>(
     }
 
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        rq.require_privilege(nk_se::token::SE_TCB_PRIVILEGE)?;
+        rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
         tr.session_id()
@@ -679,7 +679,7 @@ pub(crate) fn create_user_process<'s>(
     let bulk_inherit = inherit_handles && !has_handle_list;
     let explicit_token = if let Some(tr) = token_ref {
         let dup = tr
-            .duplicate(nk_se::token::TokenType::Primary, 0, false)
+            .duplicate(nk_security::token::TokenType::Primary, 0, false)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         Some(dup)
     } else {
@@ -701,7 +701,7 @@ pub(crate) fn create_user_process<'s>(
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
-    let setup_res = (|| -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
+    let setup_res = (|| -> Result<ObRef<crate::kcore::thread::Thread>, NTSTATUS> {
         let same_parent = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&parent_ref));
         if let Some(ref cp) = captured_params {
             if same_parent {
@@ -767,9 +767,11 @@ pub(crate) fn create_user_process<'s>(
         // SAFETY: `proc_ref` and `th_ref` are live.
         let (child_pid, child_tid, teb_va) = unsafe {
             let pid = process::PsGetProcessId(proc_ref.as_ptr());
-            let real_tid =
-                crate::ke::thread::object_field::<[u64; 2]>(th_ref.as_ptr(), nk_ntabi::thread::CID)
-                    .read()[1];
+            let real_tid = crate::kcore::thread::object_field::<[u64; 2]>(
+                th_ref.as_ptr(),
+                nk_ntabi::thread::CID,
+            )
+            .read()[1];
             let teb = process::PsGetThreadTeb(th_ref.as_ptr());
             (
                 pid,

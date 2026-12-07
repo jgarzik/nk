@@ -2,7 +2,7 @@
 //! components, each active or idle.
 //!
 //! The counting and the order of what a driver is told are
-//! `nk_po::fx`'s. NK never puts a component in a low-power F-state and
+//! `nk_power::fx`'s. NK never puts a component in a low-power F-state and
 //! never powers a device down for being idle, so the callbacks that
 //! ask a driver for either (`ComponentIdleStateCallback`,
 //! `DevicePowerNotRequiredCallback`, `DevicePowerRequiredCallback`, the
@@ -10,13 +10,13 @@
 //! platform extension (PEP) behind any of it (`doc/design/power.md`).
 
 use super::{POWER, Power, dope, existing_dope, has_device_node};
-use crate::ex::work::ExQueueWorkItem;
+use crate::executive::work::ExQueueWorkItem;
 use crate::io::device;
-use crate::ke::bugcheck::KeBugCheckEx;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{self, irql};
-use crate::mm::pool::PoolBox;
-use crate::ob::object::{ObRef, Opaque};
+use crate::kcore::bugcheck::KeBugCheckEx;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{self, irql};
+use crate::memory::pool::PoolBox;
+use crate::object::object::{ObRef, Opaque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -25,7 +25,7 @@ use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::po::*;
 use nk_ntabi::status::*;
-use nk_po::fx::{Component, Described, FLAG_ASYNC_ONLY, FLAG_BLOCKING, Tell, registration};
+use nk_power::fx::{Component, Described, FLAG_ASYNC_ONLY, FLAG_BLOCKING, Tell, registration};
 
 /// Pool tag of a registered device.
 const TAG_FX: u32 = u32::from_le_bytes(*b"PoFx");
@@ -46,15 +46,15 @@ const LONGEST_IDLE_TIMEOUT: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 /// Heap-pinned notification [`ke::Event`] for a component's at-rest waiter.
 /// Kept outside `&mut Part` via `Arc<RestEvent>` so dispatcher wait-list writes
 /// never alias a live `&mut Fx` / `&mut Part` under [`POWER`].
-struct RestEvent(core::pin::Pin<alloc::boxed::Box<ke::Event>>);
+struct RestEvent(core::pin::Pin<alloc::boxed::Box<kcore::Event>>);
 
 impl RestEvent {
     fn try_new_signaled() -> Result<alloc::sync::Arc<Self>, NTSTATUS> {
-        let ev = ke::Event::try_boxed(ke::EventKind::Notification, true)?;
+        let ev = kcore::Event::try_boxed(kcore::EventKind::Notification, true)?;
         Ok(alloc::sync::Arc::new(Self(ev)))
     }
 
-    fn event(&self) -> core::pin::Pin<&ke::Event> {
+    fn event(&self) -> core::pin::Pin<&kcore::Event> {
         self.0.as_ref()
     }
 }
@@ -158,7 +158,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: crate::ke::seh::DriverFn::some(serve),
+    WorkerRoutine: crate::kcore::seh::DriverFn::some(serve),
     Parameter: core::ptr::null_mut(),
 });
 
@@ -178,7 +178,7 @@ fn with<R>(
 ) -> R {
     let mut power = POWER.lock();
     let Some(ptr) = power.fx.iter().copied().find(|p| p.addr() == handle_addr) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "{routine}: {handle_addr:#x} is not a device registered with PoFxRegisterDevice"
         ));
     };
@@ -539,7 +539,7 @@ unsafe fn read(described: *const c_void) -> Result<Read, NTSTATUS> {
 }
 
 /// Whether the pinned kernel accepts what was read
-/// (`nk_po::fx::registration`).
+/// (`nk_power::fx::registration`).
 fn accepted(read: &Read) -> Result<bool, NTSTATUS> {
     let mut described = Vec::new();
     described
@@ -628,7 +628,7 @@ unsafe fn unlink_locked(
 unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
     if wait {
         // SAFETY: `quiet` is the live stack `EventSlot` registered as `fx.leaving`.
-        unsafe { ke::wait::wait(Some(quiet.cast()), None) };
+        unsafe { kcore::wait::wait(Some(quiet.cast()), None) };
     }
     // SAFETY: `fx_ptr` came from `PoolBox::<Fx>::into_raw`, is off every list,
     // and all `serving` workers have finished; dropping `PoolBox<Fx>` runs `Fx`'s
@@ -645,8 +645,8 @@ unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
 /// `pdo` is a live device object, the bottom of its stack. Called at
 /// `PASSIVE_LEVEL`.
 pub(crate) unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
-    let quiet_slot = core::pin::pin!(ke::EventSlot::new());
-    let quiet = quiet_slot.init(ke::EventKind::Notification, false);
+    let quiet_slot = core::pin::pin!(kcore::EventSlot::new());
+    let quiet = quiet_slot.init(kcore::EventKind::Notification, false);
     // SAFETY: `pdo` is a live `DEVICE_OBJECT` supplied by the PnP manager.
     let dev = unsafe { device::DevPtr::from_raw(pdo) };
     let (claimed, old_fx, old_work) = {
@@ -692,7 +692,7 @@ pub(crate) unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
 /// device, a version other than 1, 2 or 3, one directed callback
 /// without the other, a stack whose bottom device has no device node,
 /// or components the kernel does not accept
-/// (`nk_po::fx::registration`); `STATUS_DEVICE_NOT_READY` for a device
+/// (`nk_power::fx::registration`); `STATUS_DEVICE_NOT_READY` for a device
 /// the Plug and Play manager has not begun to start. A second
 /// registration of one device stops the system, as on Windows.
 ///
@@ -740,7 +740,7 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
         Err(status) => return status,
     }
     if !read.providers.is_empty() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "PoFxRegisterDevice: a component names the components it depends on; NK does \
              not implement dependencies between components"
         ));
@@ -819,8 +819,8 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
 /// `handle` is a registered device no thread of its driver is using.
 /// Called at `PASSIVE_LEVEL`.
 unsafe fn unregister(handle: *mut c_void) {
-    let quiet_slot = core::pin::pin!(ke::EventSlot::new());
-    let quiet = quiet_slot.init(ke::EventKind::Notification, false);
+    let quiet_slot = core::pin::pin!(kcore::EventSlot::new());
+    let quiet = quiet_slot.init(kcore::EventKind::Notification, false);
     let (fx_ptr, wait, old_fx, old_work) = with(
         "PoFxUnregisterDevice",
         handle.addr(),
@@ -955,7 +955,7 @@ impl Drop for ServingPin {
         };
         if !leaving.is_null() {
             // SAFETY: stack `EventSlot` of thread waiting in `finish_unregister`.
-            unsafe { ke::wait::set_event_raw(leaving, 0) };
+            unsafe { kcore::wait::set_event_raw(leaving, 0) };
         }
     }
 }

@@ -16,8 +16,8 @@
 //! node while that goes on. It is held for a copy in or out, never
 //! across a call.
 
-use crate::ke::{Rank, SpinLock};
-use crate::ob::object::ObRef;
+use crate::kcore::{Rank, SpinLock};
+use crate::object::object::ObRef;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -328,7 +328,7 @@ pub(crate) fn insert(mut node: Node) -> Option<usize> {
             return None;
         }
         let visible =
-            crate::mm::pool::alloc_zeroed(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
+            crate::memory::pool::alloc_zeroed(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
         if visible.is_null() {
             return None;
         }
@@ -412,7 +412,7 @@ pub(crate) fn remove(pdo: usize) -> Option<Node> {
     // The block was the node's alone and is now unlinked; the device's
     // field was cleared by the caller.
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { crate::mm::pool::free(visible.cast()) }.ok();
+    unsafe { crate::memory::pool::free(visible.cast()) }.ok();
     Some(*node)
 }
 

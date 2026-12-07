@@ -2,7 +2,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::ke::dpc;
+use crate::kcore::dpc;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

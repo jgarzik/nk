@@ -13,13 +13,13 @@
 
 use super::{PAGE_SIZE, map, phys_to_virt, view};
 use crate::arch;
-use crate::ex::pushlock::PushLock;
-use crate::ob::object::ObRef;
+use crate::executive::pushlock::PushLock;
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pt::{Arch, MapError, Prot};
-use nk_mm::space::Space;
+use nk_memory::pt::{Arch, MapError, Prot};
+use nk_memory::space::Space;
 use nk_ntabi::status::*;
 
 /// Base of per-session mapped views (x86-64 PML4 slot 498).
@@ -37,7 +37,7 @@ pub(crate) const SESSION_IMAGE_END: u64 = 0xFFFF_F980_0000_0000;
 /// Global VA allocator for per-session driver images (every session maps the
 /// same driver at the same VA inside its own `Session::pdpt`).
 static SESSION_IMAGE_VA: PushLock<Space> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::SessionImageVa,
+    crate::executive::pushlock::PassiveRank::SessionImageVa,
     Space::new(SESSION_IMAGE_BASE, SESSION_IMAGE_END),
 );
 
@@ -184,13 +184,13 @@ pub(crate) unsafe fn free_session_pdpt(pdpt: u64) {
                 continue;
             }
             // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { crate::mm::free_frames(arch_pt.addr(pt_e), 1) };
+            unsafe { crate::memory::free_frames(arch_pt.addr(pt_e), 1) };
         }
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { crate::mm::free_frames(pd, 1) };
+        unsafe { crate::memory::free_frames(pd, 1) };
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { crate::mm::free_frames(pdpt, 1) };
+    unsafe { crate::memory::free_frames(pdpt, 1) };
 }
 
 /// One active view mapped in a session's address space.
@@ -238,7 +238,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pd = {
         let e = pt_read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(e) {
-            let f = crate::mm::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
+            let f = crate::memory::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
             match pt_cas_slot(pdpt, pdpt_idx, e, arch_pt.table(f.pa())) {
                 Ok(()) => f.into_pa(),
@@ -251,7 +251,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pt = {
         let e = pt_read_slot(pd, pd_idx);
         if !arch_pt.present(e) {
-            let f = crate::mm::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
+            let f = crate::memory::OwnedFrame::alloc().ok_or(MapError::NoMemory)?;
             arch::page_table_publish_barrier();
             match pt_cas_slot(pd, pd_idx, e, arch_pt.table(f.pa())) {
                 Ok(()) => f.into_pa(),
@@ -323,7 +323,7 @@ pub(crate) fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     if !arch::session_space_supported() || user_mode || !is_session_va(va) {
         return None;
     }
-    let sess = crate::ps::session::current_session_ref()?;
+    let sess = crate::process::session::current_session_ref()?;
     let page_va = va & !(PAGE_SIZE as u64 - 1);
     let pdpt = sess.pdpt;
     // Snapshot the section reference and release `SessionViews` BEFORE calling
@@ -394,7 +394,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     if section.is_null() || mapped_base.is_null() || view_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(sess) = crate::ps::session::current_session_ref() else {
+    let Some(sess) = crate::process::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
     };
     // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
@@ -533,7 +533,7 @@ pub(crate) extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> 
     if !arch::session_space_supported() {
         return STATUS_NOT_SUPPORTED;
     }
-    let Some(sess) = crate::ps::session::current_session_ref() else {
+    let Some(sess) = crate::process::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
     };
     let base = mapped_base.addr() as u64;
@@ -565,7 +565,7 @@ pub(crate) extern "C" fn MmCommitSessionMappedView(
     if address.is_null() || view_size == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(sess) = crate::ps::session::current_session_ref() else {
+    let Some(sess) = crate::process::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
     };
     let start = (address.addr() as u64) & !(PAGE_SIZE as u64 - 1);
@@ -653,8 +653,10 @@ struct SystemView {
     section: ObRef<super::section::Section>,
 }
 
-static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
+static SYSTEM_VIEWS: PushLock<Vec<SystemView>> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::SessionViews,
+    Vec::new(),
+);
 // ATOMIC(stat): active system-view diagnostic counter
 static SYSTEM_VIEW_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -841,7 +843,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
         // SAFETY: per the contract.
         let off = unsafe { section_offset.read() };
         if off != 0 {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!("mm-miss: MmMapViewInSystemSpaceEx nonzero offset={off:#x}");
             }
             return STATUS_NOT_SUPPORTED;
@@ -849,7 +851,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     }
     // SAFETY: per the contract.
     let st = unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) };
-    if st < 0 && crate::kd::trace_miss() {
+    if st < 0 && crate::debug::trace_miss() {
         kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
     }
     st

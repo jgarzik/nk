@@ -1,5 +1,5 @@
 [package]
-name = "nk-mm"
+name = "nk-memory"
 description = "Memory-management arithmetic: page tables, frame and pool allocators"
 version.workspace = true
 edition.workspace = true

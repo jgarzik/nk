@@ -19,9 +19,9 @@
 //! `MmUnmapViewInSessionSpace`).
 
 use crate::arch;
-use crate::ex::pushlock::PushLock;
-use crate::mm::session::SessionViews;
-use crate::svc::shadow::ShadowTable;
+use crate::executive::pushlock::PushLock;
+use crate::memory::session::SessionViews;
+use crate::syscall::shadow::ShadowTable;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,11 +38,20 @@ struct SessionsLock;
 struct SessionsTable(Vec<(u32, usize)>);
 
 // SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
-unsafe impl nk_ke::LockRead<SessionsLock> for crate::ex::pushlock::ReadGuard<'_, SessionsTable> {}
+unsafe impl nk_kcore::LockRead<SessionsLock>
+    for crate::executive::pushlock::ReadGuard<'_, SessionsTable>
+{
+}
 // SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
-unsafe impl nk_ke::LockRead<SessionsLock> for crate::ex::pushlock::WriteGuard<'_, SessionsTable> {}
+unsafe impl nk_kcore::LockRead<SessionsLock>
+    for crate::executive::pushlock::WriteGuard<'_, SessionsTable>
+{
+}
 // SAFETY: as above.
-unsafe impl nk_ke::LockWrite<SessionsLock> for crate::ex::pushlock::WriteGuard<'_, SessionsTable> {}
+unsafe impl nk_kcore::LockWrite<SessionsLock>
+    for crate::executive::pushlock::WriteGuard<'_, SessionsTable>
+{
+}
 
 /// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
 /// followed by NK's canonical per-session state (PDPT, views, Win32k shadow
@@ -58,7 +67,7 @@ pub(crate) struct Session {
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
     /// Member process count mutated exclusively under [`SESSIONS`].
-    process_refs: nk_ke::LockedCell<u32, SessionsLock>,
+    process_refs: nk_kcore::LockedCell<u32, SessionsLock>,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
     pub pdpt: u64,
@@ -168,11 +177,11 @@ unsafe fn teardown_and_free(dead: *mut Session) {
         let sid = (*dead).session_id;
         let pdpt = (*dead).pdpt;
         (*dead).win32_callout.store(0, Ordering::Release);
-        crate::svc::shadow::drain_session_tables(&(*dead).shadow_tables);
+        crate::syscall::shadow::drain_session_tables(&(*dead).shadow_tables);
         crate::rtl::heap::tear_down_session_heaps(&(*dead).region_heaps);
-        crate::ldr::on_session_exit(sid, pdpt);
-        crate::mm::session::tear_down_views(pdpt, &(*dead).views);
-        crate::mm::session::free_session_pdpt(pdpt);
+        crate::loader::on_session_exit(sid, pdpt);
+        crate::memory::session::tear_down_views(pdpt, &(*dead).views);
+        crate::memory::session::free_session_pdpt(pdpt);
         drop(Box::from_raw(dead));
     }
 }
@@ -181,7 +190,7 @@ unsafe fn teardown_and_free(dead: *mut Session) {
 /// non-zero sessions are reclaimed when their last member process exits and
 /// all [`SessionRef`] borrows drop).
 static SESSIONS: PushLock<SessionsTable> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::Sessions,
+    crate::executive::pushlock::PassiveRank::Sessions,
     SessionsTable(Vec::new()),
 );
 
@@ -199,12 +208,12 @@ pub(crate) fn active_console_id() -> u32 {
 /// Set the active local console session ID and mirror it to `KUSER_SHARED_DATA`.
 pub(crate) fn set_active_console_id(session_id: u32) {
     ACTIVE_CONSOLE_ID.store(session_id, Ordering::Release);
-    crate::ke::time::set_shared_active_console_id(session_id);
+    crate::kcore::time::set_shared_active_console_id(session_id);
 }
 
 /// Set the active console session's foreground PID in `KUSER_SHARED_DATA`.
 pub(crate) fn set_console_foreground_pid(pid: u64) {
-    crate::ke::time::set_shared_console_foreground_pid(pid);
+    crate::kcore::time::set_shared_console_foreground_pid(pid);
 }
 
 /// Look up or allocate the [`Session`] record for `session_id` and increment
@@ -221,25 +230,28 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
     if table.0.try_reserve(1).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let Some(pdpt) = crate::mm::alloc_frames(1) else {
+    let Some(pdpt) = crate::memory::alloc_frames(1) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let boxed = Box::new(Session {
         reference_count: AtomicU32::new(1),
         flags: 0,
         session_id,
-        process_refs: nk_ke::LockedCell::new(1),
+        process_refs: nk_kcore::LockedCell::new(1),
         pdpt,
         views: PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::SessionViews,
+            crate::executive::pushlock::PassiveRank::SessionViews,
             SessionViews::new(),
         ),
         shadow_tables: PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::ShadowTables,
+            crate::executive::pushlock::PassiveRank::ShadowTables,
             [None, None],
         ),
         win32_callout: AtomicUsize::new(0),
-        region_heaps: PushLock::ranked(crate::ex::pushlock::PassiveRank::RegionHeaps, Vec::new()),
+        region_heaps: PushLock::ranked(
+            crate::executive::pushlock::PassiveRank::RegionHeaps,
+            Vec::new(),
+        ),
     });
     let raw = Box::into_raw(boxed);
     table.0.push((session_id, raw.expose_provenance()));
@@ -325,7 +337,7 @@ pub(crate) fn storage() -> (usize, usize) {
             bytes += rh_cap * size_of::<(usize, usize)>();
         }
     }
-    let (sb, sbytes) = crate::mm::session::system_views_storage();
+    let (sb, sbytes) = crate::memory::session::system_views_storage();
     (blocks + sb, bytes + sbytes)
 }
 
@@ -506,8 +518,8 @@ pub(super) struct SessionObject {
 }
 
 // SAFETY: `SESSION_TYPE` bodies are `SessionObject` initialized before publication.
-unsafe impl crate::ob::object::TypedBody for SessionObject {
-    const TYPE: &'static crate::ob::object::ObjectType = &crate::ob::object::SESSION_TYPE;
+unsafe impl crate::object::object::TypedBody for SessionObject {
+    const TYPE: &'static crate::object::object::ObjectType = &crate::object::object::SESSION_TYPE;
 }
 
 crate::define_right!(SessionObject =>
@@ -516,7 +528,7 @@ crate::define_right!(SessionObject =>
 
 // SAFETY: `SessionObject` is NK-private with immutable `session_id` and atomic
 // `state`/`sequence`.
-unsafe impl crate::ob::object::SafeBody for SessionObject {}
+unsafe impl crate::object::object::SafeBody for SessionObject {}
 
 /// Parse trailing session number from `...\Session<N>` (case-insensitive).
 fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
@@ -537,10 +549,10 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
 /// `\KernelObjects\Session0`), lazily publishing the permanent session object
 /// if it matches a valid session name.
 pub(crate) fn open_session(
-    rq: &crate::svc::capture::Requestor<'_>,
-    session_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    session_handle: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: crate::svc::capture::UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
+    object_attributes: crate::syscall::capture::UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
 ) -> NtResult {
     use nk_ntabi::ob::OBJ_INHERIT;
 
@@ -551,7 +563,7 @@ pub(crate) fn open_session(
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
 
-    let found = crate::ob::open_by_name_typed::<SessionObject>(
+    let found = crate::object::open_by_name_typed::<SessionObject>(
         nk_ntabi::ob::Handle::from_raw(root),
         &wide,
         oa_attrs,
@@ -559,9 +571,9 @@ pub(crate) fn open_session(
         rq,
     );
     let (held, granted) = match found {
-        Ok((obj, granted)) => (crate::ob::PendingName::untracked(obj), granted),
+        Ok((obj, granted)) => (crate::object::PendingName::untracked(obj), granted),
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
-            if !rq.has_privilege(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE) {
+            if !rq.has_privilege(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE) {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
@@ -574,18 +586,24 @@ pub(crate) fn open_session(
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-            let start = crate::ob::resolve_namespace_root(root, false, rq)?;
-            let leaf = crate::ob::leaf(&wide);
-            let obj = crate::ob::object::create_named_in_place(
+            let start = crate::object::resolve_namespace_root(root, false, rq)?;
+            let leaf = crate::object::leaf(&wide);
+            let obj = crate::object::object::create_named_in_place(
                 leaf,
-                crate::ob::object::InitValue(SessionObject { session_id: sid }),
+                crate::object::object::InitValue(SessionObject { session_id: sid }),
             )
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
             // creates the `\KernelObjects\Session*` entry on demand.
-            let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
-            let inserted =
-                crate::ob::insert_named_typed(start.as_ref(), &wide, obj, true, true, &kern_rq)?;
+            let kern_rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+            let inserted = crate::object::insert_named_typed(
+                start.as_ref(),
+                &wide,
+                obj,
+                true,
+                true,
+                &kern_rq,
+            )?;
             drop(start);
             let (held, granted, _) = inserted.authorize_or_resolve(
                 desired_access,
@@ -597,11 +615,11 @@ pub(crate) fn open_session(
         Err(st) => return Err(st.into()),
     };
 
-    let kernel_handle = crate::ob::handle::is_kernel_handle_open(rq, oa_attrs);
-    let pending = crate::ob::handle::PendingHandle::reserve_typed(
+    let kernel_handle = crate::object::handle::is_kernel_handle_open(rq, oa_attrs);
+    let pending = crate::object::handle::PendingHandle::reserve_typed(
         &held,
         granted,
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
@@ -617,19 +635,19 @@ pub(crate) fn open_session(
 /// (session state/sequence numbers are not queried by NK; see `doc/design/absent.md`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_change_session(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
-    change_time_stamp: crate::svc::capture::UserIn<'_, i64>,
+    change_time_stamp: crate::syscall::capture::UserIn<'_, i64>,
     event: u32,
     new_state: u32,
     _previous_state: u32,
-    payload: crate::svc::capture::UserInBuf<'_>,
+    payload: crate::syscall::capture::UserInBuf<'_>,
     payload_size: u32,
 ) -> NtResult {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
 
-    rq.require_privilege(nk_se::token::SE_TCB_PRIVILEGE)?;
+    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
     let _ = change_time_stamp.read_opt()?;
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {
@@ -639,7 +657,8 @@ pub(crate) fn notify_change_session(
             payload.probe_read(payload_size as usize, 1)?;
         }
     }
-    let held = crate::ob::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
+    let held =
+        crate::object::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
     let _ = (new_state, change_sequence_number);
     if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
         set_active_console_id(held.session_id);

@@ -16,17 +16,17 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::{PassiveRank, PushLock, RankedMutex};
-use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock};
-use crate::mm::{self, PAGE_SIZE, map};
+use crate::executive::pushlock::{PassiveRank, PushLock, RankedMutex};
+use crate::kcore::seh::{self, Guard, Unhandled};
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::{self, PAGE_SIZE, map};
 use crate::{arch, export};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
-use nk_ke::BootOnce;
-use nk_mm::pt::Prot;
+use nk_kcore::BootOnce;
+use nk_memory::pt::Prot;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 use nk_pe::exports::{Export, Exports, forward_target};
@@ -135,7 +135,7 @@ fn drain_remove_module(base: u64) -> Option<Module> {
                 // unloader cannot starve a lower-priority `ModuleView` holder
                 // on a single-CPU system.
                 // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
-                unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+                unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
             }
         }
     }
@@ -147,7 +147,7 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     // SAFETY: static storage for a mutex nothing has yet.
     unsafe { LOADER.mutex.init() };
-    let zero = mm::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
+    let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.init(zero);
     #[expect(
         clippy::disallowed_methods,
@@ -157,7 +157,7 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     // bytes at `kernel_phys`, whose first page holds its headers.
     let first = unsafe {
         core::slice::from_raw_parts(
-            mm::phys_to_virt(info.kernel_phys),
+            memory::phys_to_virt(info.kernel_phys),
             (info.kernel_size as usize).min(PAGE_SIZE),
         )
     };
@@ -212,7 +212,7 @@ pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
     )]
     // SAFETY: the loader read the file into reserved memory that stays
     // mapped and unmodified for the life of the kernel.
-    Some(unsafe { core::slice::from_raw_parts(mm::phys_to_virt(m.phys), m.size as usize) })
+    Some(unsafe { core::slice::from_raw_parts(memory::phys_to_virt(m.phys), m.size as usize) })
 }
 
 /// `IMAGE_SUBSYSTEM_NATIVE`: what a kernel driver is linked as.
@@ -256,7 +256,7 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         if !self.shared && !self.disarmed {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x0000001A MEMORY_MANAGEMENT: Image dropped without unload or keep_resident ({:#x}, {} pages)",
                 self.base, self.pages
             ));
@@ -333,7 +333,7 @@ static LOADER: Loader = Loader {
 /// `seh::drop_on_unwind` so a filesystem driver exception while reading an
 /// imported image cannot unwind past and leak `LOADER.mutex`.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
-    crate::ke::seh::drop_on_unwind(LOADER.mutex.lock(), |_| f())
+    crate::kcore::seh::drop_on_unwind(LOADER.mutex.lock(), |_| f())
 }
 
 /// Run `f` on the list of libraries under the non-reentrant `LOADER.state`
@@ -434,7 +434,7 @@ fn lossy(bytes: &[u8]) -> String {
 /// A stack-protector cookie for one image, drawn from the kernel CSPRNG
 /// seeded from boot entropy.
 fn security_cookie() -> u64 {
-    nk_pe::security_cookie(crate::ex::entropy::random_u64())
+    nk_pe::security_cookie(crate::executive::entropy::random_u64())
 }
 
 /// The address of the export `symbol` of the loaded image `module`,
@@ -536,7 +536,7 @@ pub(crate) fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'
 /// Read an image file from `\SystemRoot` / kernel driver path under `KernelMode`.
 fn read_image_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
     // SAFETY: kernel image / driver loader reading a system image path.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     crate::io::file::read_file_bytes_as(path, &rq)
 }
 
@@ -552,7 +552,7 @@ pub(crate) fn read_service_image_bytes(
         return Some(alloc::borrow::Cow::Borrowed(data));
     }
     let sysroot: Vec<u16> = "\\SystemRoot".encode_utf16().collect();
-    if crate::ob::lookup(None, &sysroot).is_err() {
+    if crate::object::lookup(None, &sysroot).is_err() {
         return None;
     }
     if let Some(path) = full_nt_path
@@ -602,7 +602,7 @@ fn is_standard_system_image_path(full_path: &str) -> bool {
     }
     // `<resolved \Device\BootDevice>\Windows\System32\` (dynamic, never hardcoded).
     let boot_dev: Vec<u16> = "\\Device\\BootDevice".encode_utf16().collect();
-    if let Ok((obj, rest)) = crate::ob::lookup(None, &boot_dev)
+    if let Ok((obj, rest)) = crate::object::lookup(None, &boot_dev)
         && rest.is_empty()
         && let Some(target_w) = obj.query_name()
     {
@@ -878,14 +878,14 @@ fn refused(name: &str, error: &LoadError) {
 /// driver whose image is in memory.
 pub(crate) fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     let image = serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))?;
-    if crate::ps::notify::has_image_callbacks() {
+    if crate::process::notify::has_image_callbacks() {
         let full = if name.starts_with('\\') {
             alloc::string::String::from(name)
         } else {
             alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
         };
         let wide: Vec<u16> = full.encode_utf16().collect();
-        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+        crate::process::notify::notify_image_load(crate::process::notify::ImageLoadInfo {
             name_utf16: &wide,
             pid: 0,
             base: image.base,
@@ -946,14 +946,14 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
         load_top(name, file)
     })
     .inspect_err(|error| refused(name, error))?;
-    if !image.shared && crate::ps::notify::has_image_callbacks() {
+    if !image.shared && crate::process::notify::has_image_callbacks() {
         let full = if name.starts_with('\\') {
             alloc::string::String::from(name)
         } else {
             alloc::format!("\\SystemRoot\\System32\\drivers\\{name}")
         };
         let wide: Vec<u16> = full.encode_utf16().collect();
-        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+        crate::process::notify::notify_image_load(crate::process::notify::ImageLoadInfo {
             name_utf16: &wide,
             pid: 0,
             base: image.base,
@@ -1021,7 +1021,7 @@ pub(crate) fn discard_init(image: &Image) {
                         write: flags & nk_pe::SCN_MEM_WRITE != 0,
                         exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
                         user: false,
-                        cache: nk_mm::pt::Cache::Cached,
+                        cache: nk_memory::pt::Cache::Cached,
                     };
                     // SAFETY: `va` is a page of this loaded image being protected before use.
                     unsafe { map::remap(va, 1, |_| pa, Some(prot)) }.ok();
@@ -1062,7 +1062,7 @@ fn load_image(
     let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
-    let phys_owned = mm::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
+    let phys_owned = memory::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
     let base = map::alloc_va(pages).ok_or(LoadError::NoMemory)?;
     let phys = phys_owned.into_pa();
     let mut image = Image {
@@ -1086,8 +1086,9 @@ fn load_image(
         )]
         // SAFETY: the frames were just allocated for this image and nothing
         // else references them until `map_view` below.
-        let mem =
-            unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+        let mem = unsafe {
+            core::slice::from_raw_parts_mut(memory::phys_to_virt(phys), pages * PAGE_SIZE)
+        };
         if let Err(e) = pe
             .map_into(mem)
             .and_then(|()| nk_pe::relocate(mem, &h, base))
@@ -1190,7 +1191,7 @@ fn load_image(
         // image; `ForeignSliceMut` binds IAT slots without forming `&mut [u8]`
         // over frames already mapped in `view`.
         let Some(mut img_rw) = (unsafe {
-            crate::foreign::ForeignSliceMut::from_raw(mm::phys_to_virt(phys), pages * PAGE_SIZE)
+            crate::foreign::ForeignSliceMut::from_raw(memory::phys_to_virt(phys), pages * PAGE_SIZE)
         }) else {
             return Err(LoadError::NoMemory);
         };
@@ -1227,7 +1228,7 @@ fn load_image(
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
                     exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    cache: nk_mm::pt::Cache::Cached,
+                    cache: nk_memory::pt::Cache::Cached,
                 };
                 map::map(base + u64::from(rva), phys + u64::from(rva), 1, prot)
                     .map_err(|_| LoadError::NoMemory)?;
@@ -1241,7 +1242,7 @@ fn load_image(
         unmap_view(view, pages);
         return Err(e);
     }
-    arch::sync_icache(mm::phys_to_virt(phys), pages * PAGE_SIZE);
+    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
     Ok(image)
 }
 
@@ -1264,7 +1265,7 @@ enum SessionPage {
 /// Per-session mapping record for a [`SessionImage`].
 struct SessionMapping {
     session_id: u32,
-    _private_frames: Vec<mm::OwnedFrame>,
+    _private_frames: Vec<memory::OwnedFrame>,
 }
 
 /// Template and per-session mapping state for one session-space driver image.
@@ -1281,9 +1282,9 @@ struct SessionImage {
 }
 
 /// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
-static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
-    crate::ex::pushlock::PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::SessionImages,
+static SESSION_IMAGES: crate::executive::pushlock::PushLock<Vec<SessionImage>> =
+    crate::executive::pushlock::PushLock::ranked(
+        crate::executive::pushlock::PassiveRank::SessionImages,
         Vec::new(),
     );
 
@@ -1320,8 +1321,8 @@ pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
             return;
         };
         let mapping = rec.mapped_sessions.swap_remove(pos);
-        mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
-        mm::session::flush_session_image_range(rec.base, rec.pages);
+        memory::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
+        memory::session::flush_session_image_range(rec.base, rec.pages);
         drop(mapping);
     });
 }
@@ -1338,8 +1339,8 @@ pub(crate) fn on_session_exit(sess_id: u32, pdpt: u64) {
                 .position(|m| m.session_id == sess_id)
             {
                 let mapping = rec.mapped_sessions.swap_remove(pos);
-                mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
-                mm::session::flush_session_image_range(rec.base, rec.pages);
+                memory::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
+                memory::session::flush_session_image_range(rec.base, rec.pages);
                 drop(mapping);
             }
         }
@@ -1357,7 +1358,7 @@ pub(crate) fn on_session_exit(sess_id: u32, pdpt: u64) {
 /// Returns `(image, already_mapped_in_this_session)`. When called outside any
 /// session (e.g. `System` process), falls back to global [`load`].
 pub(crate) fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
-    let Some(sess) = crate::ps::session::current_session_ref() else {
+    let Some(sess) = crate::process::session::current_session_ref() else {
         return load(name, file).map(|img| (img, false));
     };
     let (sess_id, pdpt) = (sess.session_id, sess.pdpt);
@@ -1390,19 +1391,19 @@ fn load_session_inner(
             if rec.mapped_sessions.iter().any(|m| m.session_id == sess_id) {
                 return Ok((img, true));
             }
-            let mut allocated_priv: Vec<mm::OwnedFrame> = Vec::new();
+            let mut allocated_priv: Vec<memory::OwnedFrame> = Vec::new();
             for (i, page) in rec.template.iter().enumerate() {
                 let va = rec.base + (i * PAGE_SIZE) as u64;
                 match page {
                     SessionPage::Shared { pa, prot } => {
-                        if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                        if memory::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
+                            memory::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         }
                     }
                     SessionPage::Private { init, prot } => {
-                        let Some(new_frame) = mm::OwnedFrame::alloc() else {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                        let Some(new_frame) = memory::OwnedFrame::alloc() else {
+                            memory::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         };
                         let new_pa = new_frame.pa();
@@ -1410,12 +1411,13 @@ fn load_session_inner(
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 init.as_ptr(),
-                                mm::phys_to_virt(new_pa),
+                                memory::phys_to_virt(new_pa),
                                 PAGE_SIZE,
                             );
                         }
-                        if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
-                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                        if memory::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err()
+                        {
+                            memory::session::unmap_session_image_range(pdpt, rec.base, i);
                             return Err(LoadError::NoMemory);
                         }
                         allocated_priv.push(new_frame);
@@ -1423,7 +1425,7 @@ fn load_session_inner(
                     SessionPage::Empty => {}
                 }
             }
-            mm::session::flush_session_image_range(rec.base, rec.pages);
+            memory::session::flush_session_image_range(rec.base, rec.pages);
             rec.mapped_sessions.push(SessionMapping {
                 session_id: sess_id,
                 _private_frames: allocated_priv,
@@ -1443,9 +1445,9 @@ fn load_session_inner(
     let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
-    let phys_owned = mm::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
+    let phys_owned = memory::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
     let phys = phys_owned.pa();
-    let base = mm::session::alloc_session_image_va(pages).ok_or(LoadError::NoMemory)?;
+    let base = memory::session::alloc_session_image_va(pages).ok_or(LoadError::NoMemory)?;
     let entry = base + u64::from(h.entry_rva);
 
     // Build, relocate, and seed `__security_cookie` while the session template
@@ -1456,13 +1458,14 @@ fn load_session_inner(
             reason = "exclusively owned fresh image frames before publishing view"
         )]
         // SAFETY: freshly allocated frames for the initial session template.
-        let mem =
-            unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+        let mem = unsafe {
+            core::slice::from_raw_parts_mut(memory::phys_to_virt(phys), pages * PAGE_SIZE)
+        };
         if let Err(e) = pe
             .map_into(mem)
             .and_then(|()| nk_pe::relocate(mem, &h, base))
         {
-            mm::session::free_session_image_va(base, pages);
+            memory::session::free_session_image_va(base, pages);
             return Err(LoadError::Pe(e));
         }
         if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
@@ -1470,7 +1473,7 @@ fn load_session_inner(
         }
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
-        mm::session::free_session_image_va(base, pages);
+        memory::session::free_session_image_va(base, pages);
         return Err(LoadError::NoMemory);
     };
     let entered = Module::new(
@@ -1487,13 +1490,13 @@ fn load_session_inner(
     });
     if !entered {
         unmap_view(view, pages);
-        mm::session::free_session_image_va(base, pages);
+        memory::session::free_session_image_va(base, pages);
         return Err(LoadError::TooMany);
     }
 
     let mut held: Vec<u64> = Vec::new();
     let mut pending: Vec<PendingInit> = Vec::new();
-    let mut first_priv_frames: Vec<mm::OwnedFrame> = Vec::new();
+    let mut first_priv_frames: Vec<memory::OwnedFrame> = Vec::new();
     let built: Result<Vec<SessionPage>, LoadError> = (|| {
         let mut unusable = None;
         let resolver = |module: &[u8], sym: Symbol<'_>| {
@@ -1561,7 +1564,7 @@ fn load_session_inner(
         // session template; `ForeignSliceMut` avoids `&mut [u8]` over frames
         // already mapped in `view`.
         let Some(mut img_rw) = (unsafe {
-            crate::foreign::ForeignSliceMut::from_raw(mm::phys_to_virt(phys), pages * PAGE_SIZE)
+            crate::foreign::ForeignSliceMut::from_raw(memory::phys_to_virt(phys), pages * PAGE_SIZE)
         }) else {
             return Err(LoadError::NoMemory);
         };
@@ -1603,15 +1606,15 @@ fn load_session_inner(
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
                     exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    cache: nk_mm::pt::Cache::Cached,
+                    cache: nk_memory::pt::Cache::Cached,
                 };
                 let pa = phys + u64::from(rva);
                 let map_pa = if prot.write {
                     use nk_pod::ByteSource;
                     let mut init = alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
                     let _ = img_rw.copy_at(i * PAGE_SIZE, &mut init);
-                    let Some(priv_frame) = mm::OwnedFrame::alloc() else {
-                        mm::session::unmap_session_image_range(pdpt, base, i);
+                    let Some(priv_frame) = memory::OwnedFrame::alloc() else {
+                        memory::session::unmap_session_image_range(pdpt, base, i);
                         return Err(LoadError::NoMemory);
                     };
                     let priv_pa = priv_frame.pa();
@@ -1619,7 +1622,7 @@ fn load_session_inner(
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             init.as_ptr(),
-                            mm::phys_to_virt(priv_pa),
+                            memory::phys_to_virt(priv_pa),
                             PAGE_SIZE,
                         );
                     }
@@ -1630,10 +1633,15 @@ fn load_session_inner(
                     template.push(SessionPage::Shared { pa, prot });
                     pa
                 };
-                if mm::session::map_session_image_page(pdpt, base + u64::from(rva), map_pa, prot)
-                    .is_err()
+                if memory::session::map_session_image_page(
+                    pdpt,
+                    base + u64::from(rva),
+                    map_pa,
+                    prot,
+                )
+                .is_err()
                 {
-                    mm::session::unmap_session_image_range(pdpt, base, i);
+                    memory::session::unmap_session_image_range(pdpt, base, i);
                     return Err(LoadError::NoMemory);
                 }
             } else {
@@ -1650,7 +1658,7 @@ fn load_session_inner(
             drop(first_priv_frames);
             drain_remove_module(base);
             unmap_view(view, pages);
-            mm::session::free_session_image_va(base, pages);
+            memory::session::free_session_image_va(base, pages);
             for &lib in &held {
                 drop_importer(lib);
             }
@@ -1658,19 +1666,19 @@ fn load_session_inner(
         }
     };
     if let Err(err) = commit_pending(pending) {
-        mm::session::unmap_session_image_range(pdpt, base, pages);
+        memory::session::unmap_session_image_range(pdpt, base, pages);
         drop(first_priv_frames);
         drain_remove_module(base);
         unmap_view(view, pages);
-        mm::session::free_session_image_va(base, pages);
+        memory::session::free_session_image_va(base, pages);
         for &lib in &held {
             drop_importer(lib);
         }
         return Err(err);
     }
 
-    mm::session::flush_session_image_range(base, pages);
-    arch::sync_icache(mm::phys_to_virt(phys), pages * PAGE_SIZE);
+    memory::session::flush_session_image_range(base, pages);
+    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
     phys_owned.into_pa();
     SESSION_IMAGES.lock().push(SessionImage {
         name: String::from(name),
@@ -1720,7 +1728,7 @@ fn release(mut image: Image, quarantine_va: bool) {
         unsafe { map::free_va(image.base, image.pages) };
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(image.phys, image.pages) };
+    unsafe { memory::free_frames(image.phys, image.pages) };
     for &library in &image.libraries {
         drop_importer(library);
     }
@@ -1970,12 +1978,12 @@ impl FatalLocation {
 
 impl core::fmt::Display for FatalLocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if crate::kd::peers_settled_here() {
+        if crate::debug::peers_settled_here() {
             // SAFETY: `peers_settled_here()` proves this CPU is the sole
             // stopping processor and all other online CPUs have acknowledged stop.
             let loc = unsafe { locate_fatal(self.0) };
             core::fmt::Display::fmt(&loc, f)
-        } else if crate::kd::stopping() {
+        } else if crate::debug::stopping() {
             // Stopping is in progress but peer CPUs have not settled (or we
             // are not the stopper): never call `force_lock` or `MODULES.lock`.
             write!(f, "{:#x}", self.0)

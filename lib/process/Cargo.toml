@@ -1,5 +1,5 @@
 [package]
-name = "nk-ps"
+name = "nk-process"
 description = "Process-structure rules: thread information classes, base priorities, silo slots"
 version.workspace = true
 edition.workspace = true

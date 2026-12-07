@@ -9,9 +9,9 @@
 #![allow(non_snake_case)]
 
 use super::device::DevPtr;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{irql, kspin};
-use crate::mm::pool;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{irql, kspin};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nk_ntabi::dma::{DEALLOCATE_OBJECT, DRIVER_CONTROL};

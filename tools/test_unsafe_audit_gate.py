@@ -368,19 +368,19 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 pathlib.Path(tmp),
                 {
                     "kernel/process/bad.rs": (
-                        "fn prod() { let _ = crate::svc::zw::ZwClose; }\n"
-                        "use crate::svc::zw;\n"
-                        "use crate::svc::{capture, nt};\n"
-                        "use crate::svc::{capture::{Requestor}, zw};\n"
-                        "use crate::svc::{zw_export, nt_export};\n"
+                        "fn prod() { let _ = crate::syscall::zw::ZwClose; }\n"
+                        "use crate::syscall::zw;\n"
+                        "use crate::syscall::{capture, nt};\n"
+                        "use crate::syscall::{capture::{Requestor}, zw};\n"
+                        "use crate::syscall::{zw_export, nt_export};\n"
                         "#[cfg(feature = \"selftest\")]\n"
-                        "pub use crate::svc::zw::ZwClose;\n"
+                        "pub use crate::syscall::zw::ZwClose;\n"
                     ),
                     "kernel/export/list/ps.rs": (
-                        "const E: *const () = crate::svc::zw_export::ZwClose;\n"
+                        "const E: *const () = crate::syscall::zw_export::ZwClose;\n"
                     ),
                     "kernel/selftest/t.rs": (
-                        "fn t() { let _ = crate::svc::zw::ZwClose; }\n"
+                        "fn t() { let _ = crate::syscall::zw::ZwClose; }\n"
                     ),
                 },
             )
@@ -398,12 +398,12 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "fn b(rq: &R) { let _ = rq.handle_mode(); }\n"
                         "fn c() { let _ = capture::mode(); }\n"
                         "fn d(m: i8) { let _ = capture::is_user(m); }\n"
-                        "fn e() { let _ = nk_ob::handles::Mode::Kernel; }\n"
+                        "fn e() { let _ = nk_object::handles::Mode::Kernel; }\n"
                         "fn f() { let _ = Mode::User; }\n"
-                        "use nk_ob::handles::{Attributes, Mode as HMode};\n"
+                        "use nk_object::handles::{Attributes, Mode as HMode};\n"
                     ),
                     "kernel/object/handle.rs": (
-                        "use nk_ob::handles::Mode;\n"
+                        "use nk_object::handles::Mode;\n"
                         "fn ok() -> Mode { Mode::Kernel }\n"
                     ),
                 },
@@ -612,7 +612,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 pathlib.Path(tmp),
                 {
                     "kernel/foo/svc.rs": (
-                        "pub fn a(_x: UserOut<'_, u32>, _y: crate::svc::capture::Unsupported) {}\n"
+                        "pub fn a(_x: UserOut<'_, u32>, _y: crate::syscall::capture::Unsupported) {}\n"
                         "pub fn b(_z: capture::UserVa, ok: capture::Unsupported) {}\n"
                     ),
                 },

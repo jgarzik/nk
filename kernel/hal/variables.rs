@@ -19,8 +19,8 @@
 #![allow(non_snake_case)]
 
 use super::{EFI_RUNTIME, EfiGuid as Guid, GetNextVariableName, firmware_call, runtime_services};
-use crate::ex::pushlock::PushLock;
-use crate::svc::capture;
+use crate::executive::pushlock::PushLock;
+use crate::syscall::capture;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_hal::variables::{self as rules, NAME_UNITS, Variables};
@@ -30,7 +30,8 @@ use nk_ntabi::status::*;
 /// Held across each call into the firmware's variable services at
 /// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
 /// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
-static FIRMWARE: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::Firmware, ());
+static FIRMWARE: PushLock<()> =
+    PushLock::ranked(crate::executive::pushlock::PassiveRank::Firmware, ());
 
 /// Whether the machine has UEFI runtime services at all: without,
 /// every routine here is `STATUS_NOT_IMPLEMENTED`, as on a machine
@@ -42,7 +43,7 @@ fn has_firmware() -> bool {
 /// Lock `FIRMWARE` (for `hal::power_off_or_halt` / `reset_or_halt` when called
 /// below `DISPATCH_LEVEL` so `ResetSystem` cannot race an in-flight UEFI
 /// variable call on another CPU).
-pub(super) fn lock_firmware() -> crate::ex::pushlock::WriteGuard<'static, ()> {
+pub(super) fn lock_firmware() -> crate::executive::pushlock::WriteGuard<'static, ()> {
     FIRMWARE.lock()
 }
 
@@ -58,15 +59,15 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
             if let Some(mut prev) = self.0.take() {
                 // SAFETY: balances `KeSetSystemGroupAffinityThread` below.
                 unsafe {
-                    crate::ke::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
+                    crate::kcore::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
                 }
             }
         }
     }
 
-    crate::ke::irql::expect_passive("UEFI runtime variable service");
+    crate::kcore::irql::expect_passive("UEFI runtime variable service");
     let one_at_a_time = FIRMWARE.lock();
-    let pinned = if !crate::ke::pcr::current_thread().is_null() {
+    let pinned = if !crate::kcore::pcr::current_thread().is_null() {
         let mut bsp = GROUP_AFFINITY {
             Mask: 1,
             Group: 0,
@@ -79,7 +80,7 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
         };
         // SAFETY: local `GROUP_AFFINITY` structs at `PASSIVE_LEVEL`.
         unsafe {
-            crate::ke::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
+            crate::kcore::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
         }
         BspAffinityGuard(Some(prev))
     } else {
@@ -88,7 +89,7 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
     // Wrap `FIRMWARE` and BSP affinity in `drop_on_unwind` so `firmware_call`'s
     // `with_attached_process` (`seh::with_undo`) sees zero uncovered thread
     // guards and both release cleanly if an SEH exception unwinds.
-    crate::ke::seh::drop_on_unwind((pinned, one_at_a_time), |_| firmware_call(service))
+    crate::kcore::seh::drop_on_unwind((pinned, one_at_a_time), |_| firmware_call(service))
 }
 
 /// The name at `name`, as the HAL passes it to firmware: copied, and
@@ -188,7 +189,7 @@ pub(crate) unsafe extern "C" fn NtGetEnvironmentVariableEx(
     value_length: *mut u32,
     attributes: *mut u32,
 ) -> NTSTATUS {
-    if !crate::ke::thread::previous_mode().is_kernel() {
+    if !crate::kcore::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
@@ -245,7 +246,10 @@ pub(crate) fn query_system_environment_value_ex(
     attributes: capture::UserOut<'_, u32>,
 ) -> NtResult {
     if rq.is_user()
-        && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
+        && !crate::security::access::has_privilege_id(
+            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
+            rq,
+        )
     {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
@@ -301,7 +305,10 @@ pub(crate) fn set_system_environment_value(
     variable_name.ignore("legacy ARC environment write is unsupported on UEFI");
     variable_value.ignore("legacy ARC environment write is unsupported on UEFI");
     if rq.is_user()
-        && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
+        && !crate::security::access::has_privilege_id(
+            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
+            rq,
+        )
     {
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
@@ -323,7 +330,7 @@ pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     remaining_storage: *mut u64,
     maximum_variable_size: *mut u64,
 ) -> NTSTATUS {
-    if !crate::ke::thread::previous_mode().is_kernel() {
+    if !crate::kcore::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {

@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::PushLock;
-use crate::mm::pool::PoolBox;
+use crate::executive::pushlock::PushLock;
+use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
@@ -105,7 +105,7 @@ pub(crate) unsafe extern "C" fn RtlCreateAtomTableEx(
         if tag != 0 { tag } else { TAG_ATOM },
         AtomTable {
             inner: PushLock::ranked(
-                crate::ex::pushlock::PassiveRank::AtomTable,
+                crate::executive::pushlock::PassiveRank::AtomTable,
                 CoreAtomTable::new(),
             ),
         },
@@ -385,13 +385,13 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
 /// `GlobalAtomTable` callout returns null.
 static GLOBAL_ATOMS: AtomTable = AtomTable {
     inner: PushLock::ranked(
-        crate::ex::pushlock::PassiveRank::AtomTable,
+        crate::executive::pushlock::PassiveRank::AtomTable,
         CoreAtomTable::new(),
     ),
 };
 
 fn global_atom_table() -> *mut c_void {
-    let winsta_table = crate::ps::win32::query_global_atom_table();
+    let winsta_table = crate::process::win32::query_global_atom_table();
     if !winsta_table.is_null() {
         return winsta_table;
     }
@@ -399,7 +399,7 @@ fn global_atom_table() -> *mut c_void {
 }
 
 fn capture_atom_name(
-    atom_name: crate::svc::capture::UserInBuf<'_>,
+    atom_name: crate::syscall::capture::UserInBuf<'_>,
     length: u32,
 ) -> Result<Vec<u16>, NTSTATUS> {
     if atom_name.is_null() || length == 0 {
@@ -425,10 +425,10 @@ fn capture_atom_name(
 
 /// `NtAddAtomEx`: add a string or integer atom to the global atom table.
 pub(crate) fn add_atom_ex(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    atom_name: crate::svc::capture::UserInBuf<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    atom_name: crate::syscall::capture::UserInBuf<'_>,
     length: u32,
-    atom: crate::svc::capture::UserOut<'_, u16>,
+    atom: crate::syscall::capture::UserOut<'_, u16>,
     flags: u32,
 ) -> NtResult {
     let wide = capture_atom_name(atom_name, length)?;
@@ -449,10 +449,10 @@ pub(crate) fn add_atom_ex(
 
 /// `NtFindAtom`: look up a string or integer atom in the global atom table.
 pub(crate) fn find_atom(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    atom_name: crate::svc::capture::UserInBuf<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    atom_name: crate::syscall::capture::UserInBuf<'_>,
     length: u32,
-    atom: crate::svc::capture::UserOut<'_, u16>,
+    atom: crate::syscall::capture::UserOut<'_, u16>,
 ) -> NtResult {
     let wide = capture_atom_name(atom_name, length)?;
     let mut out_atom = 0u16;
@@ -470,19 +470,19 @@ pub(crate) fn find_atom(
 }
 
 /// `NtDeleteAtom`: decrement the reference count of an atom in the global table.
-pub(crate) fn delete_atom(_rq: &crate::svc::capture::Requestor<'_>, atom: u16) -> NtResult {
+pub(crate) fn delete_atom(_rq: &crate::syscall::capture::Requestor<'_>, atom: u16) -> NtResult {
     // SAFETY: `global_atom_table()` is a valid `AtomTable`.
     NtSuccess::from_status(unsafe { RtlDeleteAtomFromAtomTable(global_atom_table(), atom) })
 }
 
 /// `NtQueryInformationAtom`: query `AtomBasicInformation` (class 0).
 pub(crate) fn query_information_atom(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
     atom: u16,
     info_class: u32,
-    mut info: crate::svc::capture::UserOutBuf<'_>,
+    mut info: crate::syscall::capture::UserOutBuf<'_>,
     info_len: u32,
-    return_len: crate::svc::capture::UserOut<'_, u32>,
+    return_len: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
     if info_class != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));

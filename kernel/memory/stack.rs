@@ -11,7 +11,7 @@
 
 use super::{OwnedFrame, PAGE_SIZE, free_frames, map};
 use nk_bootinfo::KERNEL_STACK_SIZE;
-use nk_mm::pt::Prot;
+use nk_memory::pt::Prot;
 
 pub(crate) const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
 

@@ -13,7 +13,7 @@ static GROUP: Group = Group {
 };
 
 fn run(r: &mut Report, _: &BootInfo) {
-    match crate::ex::callback::self_test() {
+    match crate::executive::callback::self_test() {
         Ok(called) => r.ok_with("ex.callback", format_args!("{called} routines called")),
         Err(why) => r.fail("ex.callback", format_args!("{why}")),
     }

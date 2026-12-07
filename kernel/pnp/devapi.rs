@@ -5,9 +5,9 @@
 
 use super::node::{self, Node, State};
 use super::{engine, export, interface, registry};
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::{device, driver, irp};
-use crate::svc::capture;
+use crate::syscall::capture;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -104,8 +104,10 @@ const DN_NT_DRIVER: u32 = 0x0100_0000;
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 /// Maximum concurrent `IOCTL_CM_REGISTER_NOTIFICATION` entries.
 const MAX_NOTIFICATIONS: usize = 256;
-static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::DevApiNotify, Vec::new());
+static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::DevApiNotify,
+    Vec::new(),
+);
 
 /// Whether the caller may perform mutating PnP DeviceApi operations
 /// (`SET_OBJECT_PROPERTY`, `DELETE_DEVICE_KEY`, `QUERY_REMOVE`, `DEVICE_ACTION`,
@@ -115,12 +117,12 @@ fn caller_can_mutate(rq: &capture::Requestor<'_>) -> bool {
     if !rq.is_user() {
         return true;
     }
-    let Some(tok) = crate::se::token::snapshot_current_effective() else {
+    let Some(tok) = crate::security::token::snapshot_current_effective() else {
         return false;
     };
-    tok.has_sid(&nk_se::token::LOCAL_SYSTEM, false)
-        || tok.has_sid(&nk_se::token::ADMINISTRATORS, false)
-        || tok.privilege_enabled(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE)
+    tok.has_sid(&nk_security::token::LOCAL_SYSTEM, false)
+        || tok.has_sid(&nk_security::token::ADMINISTRATORS, false)
+        || tok.privilege_enabled(nk_security::token::SE_LOAD_DRIVER_PRIVILEGE)
 }
 
 fn valid_object_id(id: &str) -> bool {
@@ -303,7 +305,7 @@ fn open_and_write_handle(
         return (STATUS_BUFFER_TOO_SMALL, 0);
     }
     let rq = caller.rq;
-    match crate::cm::open_for_caller(rq, full_path, desired_access, create) {
+    match crate::registry::open_for_caller(rq, full_path, desired_access, create) {
         Ok(pending) => {
             let res = caller.write_handle(STATUS_SUCCESS, pending.handle().as_u64());
             if nt_success(res.0)
@@ -344,7 +346,7 @@ fn encode_multi_sz(items: &[String]) -> Vec<u8> {
 fn driver_database_hives() -> Vec<String> {
     let mut hives = Vec::new();
     for name in ["SYSTEM", "DRIVERS"] {
-        if crate::cm::exists(&format!("Machine\\{name}\\DriverDatabase")) {
+        if crate::registry::exists(&format!("Machine\\{name}\\DriverDatabase")) {
             hives.push(String::from(name));
         }
     }
@@ -361,24 +363,24 @@ fn resolve_driver_db_path(section: &str, id: &str) -> Option<String> {
         && (hive.eq_ignore_ascii_case("SYSTEM") || hive.eq_ignore_ascii_case("DRIVERS"))
     {
         let p = format!("Machine\\{hive}\\DriverDatabase\\{section}\\{name}");
-        return crate::cm::exists(&p).then_some(p);
+        return crate::registry::exists(&p).then_some(p);
     }
     if let Some((hive, rest)) = id.split_once('\\')
         && (hive.eq_ignore_ascii_case("SYSTEM") || hive.eq_ignore_ascii_case("DRIVERS"))
     {
         let p = format!("Machine\\{hive}\\DriverDatabase\\{section}\\{rest}");
-        return crate::cm::exists(&p).then_some(p);
+        return crate::registry::exists(&p).then_some(p);
     }
     for hive in ["SYSTEM", "DRIVERS"] {
         let p = format!("Machine\\{hive}\\DriverDatabase\\{section}\\{id}");
-        if crate::cm::exists(&p) {
+        if crate::registry::exists(&p) {
             return Some(p);
         }
     }
     None
 }
 
-fn find_node(instance: &str) -> Option<(Node, crate::ob::object::ObRef)> {
+fn find_node(instance: &str) -> Option<(Node, crate::object::object::ObRef)> {
     let pdo = if instance.eq_ignore_ascii_case("HTREE\\ROOT\\0") {
         super::root::root().addr()
     } else {
@@ -387,7 +389,7 @@ fn find_node(instance: &str) -> Option<(Node, crate::ob::object::ObRef)> {
     node::with(pdo, |n| {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(pdo);
         // SAFETY: `node::TREE` holds a reference to `pdo` while locked.
-        let held = unsafe { crate::ob::object::ObRef::new(ptr) };
+        let held = unsafe { crate::object::object::ObRef::new(ptr) };
         (n.clone(), held)
     })
 }
@@ -501,7 +503,7 @@ fn handle_enumerate_subkeys(caller: Caller<'_>) -> (NTSTATUS, usize) {
         CM_OBJECT_CLASS => "Machine\\System\\CurrentControlSet\\Control\\Class",
         _ => return caller.write_buffer(STATUS_NO_MORE_ENTRIES, 0, &[]),
     };
-    let keys = crate::cm::subkeys(parent);
+    let keys = crate::registry::subkeys(parent);
     match keys.get(index) {
         Some(name) => {
             let data = ids::sz(name);
@@ -528,7 +530,7 @@ fn handle_get_object_list(caller: Caller<'_>) -> (NTSTATUS, usize) {
             let mut all = Vec::new();
             for hive in driver_database_hives() {
                 for sub in
-                    crate::cm::subkeys(&format!("Machine\\{hive}\\DriverDatabase\\{section}"))
+                    crate::registry::subkeys(&format!("Machine\\{hive}\\DriverDatabase\\{section}"))
                 {
                     if !all.iter().any(|e: &String| e.eq_ignore_ascii_case(&sub)) {
                         all.push(sub);
@@ -537,7 +539,9 @@ fn handle_get_object_list(caller: Caller<'_>) -> (NTSTATUS, usize) {
             }
             all
         }
-        CM_OBJECT_CLASS => crate::cm::subkeys("Machine\\System\\CurrentControlSet\\Control\\Class"),
+        CM_OBJECT_CLASS => {
+            crate::registry::subkeys("Machine\\System\\CurrentControlSet\\Control\\Class")
+        }
         _ => Vec::new(),
     };
     let data = encode_multi_sz(&items);
@@ -554,8 +558,8 @@ fn handle_validate_device(caller: Caller<'_>) -> (NTSTATUS, usize) {
         Ok(None) => return caller.write_basic(STATUS_NO_SUCH_DEVICE),
         Err(st) => return (st, 0),
     };
-    let exists =
-        find_node(&id).is_some() || crate::cm::read(&registry::enum_key(&id), "HardwareID").is_ok();
+    let exists = find_node(&id).is_some()
+        || crate::registry::read(&registry::enum_key(&id), "HardwareID").is_ok();
     let st = if exists {
         STATUS_SUCCESS
     } else {
@@ -672,7 +676,7 @@ fn handle_get_related(caller: Caller<'_>) -> (NTSTATUS, usize) {
 
 fn device_reg_property(found: &Node, prop: u32) -> Option<(u32, Vec<u8>)> {
     let key = registry::enum_key(&found.instance);
-    let read_val = |name: &str| crate::cm::read(&key, name).ok();
+    let read_val = |name: &str| crate::registry::read(&key, name).ok();
     match prop {
         1 => read_val("DeviceDesc"),
         2 => read_val("HardwareID"),
@@ -778,7 +782,7 @@ fn device_object_property(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8
         return Some(val);
     }
     let prop_path = registry::property_key(&found.instance, &key.fmtid, key.pid);
-    if let Ok((kind, data)) = crate::cm::read(&prop_path, "")
+    if let Ok((kind, data)) = crate::registry::read(&prop_path, "")
         && kind & 0xFFFF_0000 == registry::DEVPROP_REGISTRY_TYPE
     {
         return Some((kind & 0xFFFF, data));
@@ -848,7 +852,7 @@ fn read_stored_devprop(base_key: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>
         ids::guid_text(&key.fmtid),
         key.pid
     );
-    let (kind, data) = crate::cm::read(&prop_path, "").ok()?;
+    let (kind, data) = crate::registry::read(&prop_path, "").ok()?;
     (kind & 0xFFFF_0000 == registry::DEVPROP_REGISTRY_TYPE).then_some((kind & 0xFFFF, data))
 }
 
@@ -858,7 +862,7 @@ fn class_object_property(id: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
         return Some(val);
     }
     if key.fmtid == CLASS_CATEGORY {
-        let read_val = |name: &str| crate::cm::read(&cls_key, name).ok();
+        let read_val = |name: &str| crate::registry::read(&cls_key, name).ok();
         return match key.pid {
             2 => read_val("").map(|(_, d)| (DEVPROP_TYPE_STRING, d)),
             3 => read_val("Class").map(|(_, d)| (DEVPROP_TYPE_STRING, d)),
@@ -881,36 +885,36 @@ fn driver_package_property(id: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)>
         return None;
     }
     match key.pid {
-        2 => crate::cm::read(&pkg_key, "")
+        2 => crate::registry::read(&pkg_key, "")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_STRING, d)),
-        7 => crate::cm::read(&pkg_key, "SignerScore")
+        7 => crate::registry::read(&pkg_key, "SignerScore")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_UINT32, d)),
-        8 => crate::cm::read(&pkg_key, "StatusFlags")
+        8 => crate::registry::read(&pkg_key, "StatusFlags")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_UINT32, d)),
         10 => {
             // `Version` binary blob: u16 processor architecture at offset 2.
-            let (_, ver) = crate::cm::read(&pkg_key, "Version").ok()?;
+            let (_, ver) = crate::registry::read(&pkg_key, "Version").ok()?;
             Some((DEVPROP_TYPE_UINT16, ver.get(2..4)?.to_vec()))
         }
         12 => {
             // `Version` binary blob: 16-byte class GUID at offset 8.
-            let (_, ver) = crate::cm::read(&pkg_key, "Version").ok()?;
+            let (_, ver) = crate::registry::read(&pkg_key, "Version").ok()?;
             Some((DEVPROP_TYPE_GUID, ver.get(8..24)?.to_vec()))
         }
-        13 => crate::cm::read(&pkg_key, "Provider")
+        13 => crate::registry::read(&pkg_key, "Provider")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_STRING, d)),
         14 => {
             // `Version` binary blob: FILETIME DriverDate at offset 24.
-            let (_, ver) = crate::cm::read(&pkg_key, "Version").ok()?;
+            let (_, ver) = crate::registry::read(&pkg_key, "Version").ok()?;
             Some((DEVPROP_TYPE_FILETIME, ver.get(24..32)?.to_vec()))
         }
         15 => {
             // `Version` binary blob: u64 DriverVersion at offset 32.
-            let (_, ver) = crate::cm::read(&pkg_key, "Version").ok()?;
+            let (_, ver) = crate::registry::read(&pkg_key, "Version").ok()?;
             Some((DEVPROP_TYPE_UINT64, ver.get(32..40)?.to_vec()))
         }
         _ => None,
@@ -926,10 +930,10 @@ fn driver_inf_property(id: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
         return None;
     }
     match key.pid {
-        2 => crate::cm::read(&inf_key, "")
+        2 => crate::registry::read(&inf_key, "")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_STRING_LIST, d)),
-        3 => crate::cm::read(&inf_key, "Active")
+        3 => crate::registry::read(&inf_key, "Active")
             .ok()
             .map(|(_, d)| (DEVPROP_TYPE_STRING, d)),
         _ => None,
@@ -944,7 +948,7 @@ fn driver_device_id_property(id: &str, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>
         let mut infs = Vec::new();
         for hive in driver_database_hives() {
             let p = format!("Machine\\{hive}\\DriverDatabase\\DeviceIds\\{id}");
-            for (name, _, _) in crate::cm::values(&p) {
+            for (name, _, _) in crate::registry::values(&p) {
                 if !name.is_empty() && !infs.iter().any(|e: &String| e.eq_ignore_ascii_case(&name))
                 {
                     infs.push(name);
@@ -1067,7 +1071,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
                 registry::enum_key(&found.instance)
             } else {
                 let p = registry::enum_key(&id);
-                if crate::cm::exists(&p) {
+                if crate::registry::exists(&p) {
                     p
                 } else {
                     return caller.write_basic(STATUS_NO_SUCH_DEVICE);
@@ -1109,12 +1113,12 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
 
     if prop_type == 0 {
         // `DEVPROP_TYPE_EMPTY`: delete the property (succeeding even if absent).
-        crate::cm::delete_value(&prop_path, "");
+        crate::registry::delete_value(&prop_path, "");
         if obj_type == CM_OBJECT_DEVICE
             && key.fmtid == DEVICE_CATEGORY
             && let Some((val_name, _)) = device_category_enum_value(key.pid)
         {
-            crate::cm::delete_value(&base_key, val_name);
+            crate::registry::delete_value(&base_key, val_name);
         }
         return caller.write_basic(STATUS_SUCCESS);
     }
@@ -1133,10 +1137,10 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         } else {
             data.clone()
         };
-        if let Err(st) = crate::cm::write(&base_key, &[(val_name, reg_type, &encoded)]) {
+        if let Err(st) = crate::registry::write(&base_key, &[(val_name, reg_type, &encoded)]) {
             return caller.write_basic(st);
         }
-        crate::cm::delete_value(&prop_path, "");
+        crate::registry::delete_value(&prop_path, "");
         if key.pid == 10 {
             super::devquery::notify_device_changed(&id);
         }
@@ -1144,7 +1148,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
     }
 
     let stored_type = registry::DEVPROP_REGISTRY_TYPE | (prop_type & 0xFFFF);
-    let st = match crate::cm::write_path(&prop_path, &[("", stored_type, &data)]) {
+    let st = match crate::registry::write_path(&prop_path, &[("", stored_type, &data)]) {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     };
@@ -1161,10 +1165,10 @@ fn allocate_driver_subkey(enum_path: &str) -> Result<String, NTSTATUS> {
     for idx in 0u32..10000 {
         let sub = format!("{idx:04}");
         let full = format!("{class_root}\\{sub}");
-        if !crate::cm::exists(&full) {
+        if !crate::registry::exists(&full) {
             let drv = format!("{class_guid}\\{sub}");
-            crate::cm::write(&full, &[])?;
-            crate::cm::write(enum_path, &[("Driver", registry::REG_SZ, &ids::sz(&drv))])?;
+            crate::registry::write(&full, &[])?;
+            crate::registry::write(enum_path, &[("Driver", registry::REG_SZ, &ids::sz(&drv))])?;
             return Ok(drv);
         }
     }
@@ -1242,15 +1246,15 @@ fn handle_delete_device_key(caller: Caller<'_>) -> (NTSTATUS, usize) {
                 return caller.write_basic(nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND);
             }
             let class_drv = format!("Machine\\System\\CurrentControlSet\\Control\\Class\\{drv}");
-            crate::cm::delete_tree(&class_drv).ok();
-            crate::cm::delete_value(&enum_path, "Driver");
+            crate::registry::delete_tree(&class_drv).ok();
+            crate::registry::delete_value(&enum_path, "Driver");
             return caller.write_basic(STATUS_SUCCESS);
         }
         return caller.write_basic(nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND);
     }
     let hw_path = format!("{enum_path}\\Device Parameters");
-    let st = if crate::cm::exists(&hw_path) {
-        crate::cm::delete_tree(&hw_path).ok();
+    let st = if crate::registry::exists(&hw_path) {
+        crate::registry::delete_tree(&hw_path).ok();
         STATUS_SUCCESS
     } else {
         nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND
@@ -1476,10 +1480,10 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let drv = driver::builtin_in("\\Driver\\", "DeviceApi", |obj| {
         // SAFETY: fresh driver object being initialized.
         let table = unsafe { &mut (*obj).MajorFunction };
-        table[usize::from(IRP_MJ_CREATE)] = crate::ke::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLEANUP)] = crate::ke::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLOSE)] = crate::ke::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_DEVICE_CONTROL)] = crate::ke::seh::DriverFn::some(ioctl);
+        table[usize::from(IRP_MJ_CREATE)] = crate::kcore::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_CLEANUP)] = crate::kcore::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_CLOSE)] = crate::kcore::seh::DriverFn::some(complete_ok);
+        table[usize::from(IRP_MJ_DEVICE_CONTROL)] = crate::kcore::seh::DriverFn::some(ioctl);
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 

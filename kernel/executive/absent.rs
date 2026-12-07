@@ -5,7 +5,7 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use nk_ex::headless::{self, Verdict};
+use nk_executive::headless::{self, Verdict};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 
 /// `VfIsVerificationEnabled` (undocumented): whether the driver
@@ -49,7 +49,7 @@ pub(crate) extern "C" fn VfCheckNxPoolType(
 /// `HeadlessDispatch` (undocumented; `HEADLESS_CMD` in the WDK's
 /// `ntddk.h` of old): one command to the headless terminal. NK has
 /// none, and answers as Windows does while headless operation is not
-/// set up (`nk_ex::headless`): the terminal cannot be enabled, a
+/// set up (`nk_executive::headless`): the terminal cannot be enabled, a
 /// question is answered with zeros, and output has nowhere to go and
 /// succeeds.
 ///
@@ -98,13 +98,13 @@ pub(crate) extern "C" fn ExIsManufacturingModeEnabled() -> u8 {
 /// `EXCEPTION_EXECUTE_HANDLER` (`1`) when called on behalf of user mode,
 /// `EXCEPTION_CONTINUE_SEARCH` (`0`) for kernel mode.
 pub(crate) extern "C" fn ExSystemExceptionFilter() -> i32 {
-    i32::from(crate::ke::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
+    i32::from(crate::kcore::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
 }
 
 /// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is
 /// unavailable on NK.
 pub(crate) extern "C" fn ExShareAddressSpaceWithDevice(
-    _process: *mut crate::ps::process::Process,
+    _process: *mut crate::process::process::Process,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
     _flags: u32,
 ) -> NTSTATUS {

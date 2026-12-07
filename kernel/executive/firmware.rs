@@ -7,10 +7,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ob::object;
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::object::object;
 use core::ffi::c_void;
-use nk_ex::firmware::{Changed, Provider, Providers};
+use nk_executive::firmware::{Changed, Provider, Providers};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_HANDLER;
 
@@ -111,7 +111,7 @@ pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     let Some((handler, driver)) = found else {
         return (STATUS_NOT_IMPLEMENTED, None);
     };
-    use crate::ke::seh::{DriverCall, Guard, driver_fn_from_addr};
+    use crate::kcore::seh::{DriverCall, Guard, driver_fn_from_addr};
     type FirmwareTableHandler = unsafe extern "C" fn(*mut u8) -> NTSTATUS;
     // SAFETY: `handler` is a registered `PFNFTH` (`NTSTATUS (*)(PSYSTEM_FIRMWARE_TABLE_INFORMATION)`).
     // `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through

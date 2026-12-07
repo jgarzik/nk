@@ -275,8 +275,8 @@ impl ObjectLock {
                     || entry.addr() < 0xffff_8000_0000_0000
                     || !entry.addr().is_multiple_of(8)
                 {
-                    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-                    crate::kd::bugcheck(format_args!(
+                    let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                    crate::debug::bugcheck(format_args!(
                         "ke::object::satisfy: bad wait entry={entry:p} on obj={:p} kind={:#x} head={head:p} flink={:p} blink={:p} pid={pid}",
                         self.object,
                         self.kind(),
@@ -290,12 +290,12 @@ impl ObjectLock {
                 if wait_type == WAIT_WCP {
                     let wcp = (&raw const (*block).Thread)
                         .read()
-                        .cast::<crate::ex::tp::WaitCompletionPacket>();
+                        .cast::<crate::executive::tp::WaitCompletionPacket>();
                     self.unlink(block);
                     if self.kind() != MUTANT_OBJECT {
                         self.take_object(TakeReason::Wcp);
                     }
-                    crate::ex::tp::set_wcp_wake_link(wcp, woken.wcps);
+                    crate::executive::tp::set_wcp_wake_link(wcp, woken.wcps);
                     woken.wcps = wcp;
                     continue;
                 }
@@ -407,8 +407,8 @@ impl Drop for ObjectLock {
 /// making "claim the wait register, then take the object" the only order that
 /// compiles.
 pub(crate) enum TakeReason<'a> {
-    /// A waiting thread whose [`nk_ke::WaitRegister`] was just claimed.
-    Waiter(*mut thread::Thread, &'a nk_ke::WaitClaim),
+    /// A waiting thread whose [`nk_kcore::WaitRegister`] was just claimed.
+    Waiter(*mut thread::Thread, &'a nk_kcore::WaitClaim),
     /// A wait completion packet (`WAIT_WCP`), which has no waiting thread and
     /// never acquires mutants.
     Wcp,
@@ -435,7 +435,7 @@ pub(crate) unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
 #[must_use = "claimed threads sleep for ever unless they are made ready"]
 pub(crate) struct Woken {
     threads: *mut thread::Thread,
-    wcps: *mut crate::ex::tp::WaitCompletionPacket,
+    wcps: *mut crate::executive::tp::WaitCompletionPacket,
 }
 
 impl Woken {
@@ -473,8 +473,8 @@ impl Woken {
             let cur = wcp;
             // SAFETY: `cur` was unlinked and owns a reference transferred from `satisfy`.
             unsafe {
-                wcp = crate::ex::tp::take_wcp_wake_link(cur);
-                crate::ex::tp::fire_wcp(cur);
+                wcp = crate::executive::tp::take_wcp_wake_link(cur);
+                crate::executive::tp::fire_wcp(cur);
             }
         }
     }

@@ -49,7 +49,7 @@ fn acquire_ref(lock: &KSPIN_LOCK) {
 /// Release `lock`, reporting via `kd::verify` if it was not held.
 fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
     if lock.swap(0, Ordering::Release) == 0 {
-        crate::kd::verify(format_args!("{name} released while not held"));
+        crate::debug::verify(format_args!("{name} released while not held"));
     }
 }
 
@@ -67,9 +67,9 @@ pub(super) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
 pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     let old = irql::current();
     if raising && new < old {
-        crate::kd::verify(format_args!("IRQL raised from {old} down to {new}"));
+        crate::debug::verify(format_args!("IRQL raised from {old} down to {new}"));
     } else if !raising && new > old {
-        crate::kd::verify(format_args!("IRQL lowered from {old} up to {new}"));
+        crate::debug::verify(format_args!("IRQL lowered from {old} up to {new}"));
     }
     // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
     unsafe { crate::arch::set_irql(new) };
@@ -423,7 +423,7 @@ pub(crate) extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
         return old;
     }
     if idx >= LOCK_QUEUE_MAX {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "KeAcquireQueuedSpinLock: invalid lock queue number {idx}"
         ));
     }
@@ -447,7 +447,7 @@ pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
         return;
     }
     if idx >= LOCK_QUEUE_MAX {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "KeReleaseQueuedSpinLock: invalid lock queue number {idx}"
         ));
     }

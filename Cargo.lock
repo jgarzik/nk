@@ -26,16 +26,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-cc"
+name = "nk-cache"
 version = "0.10.0"
-
-[[package]]
-name = "nk-cm"
-version = "0.10.0"
-dependencies = [
- "nk-rtl",
- "nk-se",
-]
 
 [[package]]
 name = "nk-disk"
@@ -45,14 +37,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-etw"
-version = "0.10.0"
-dependencies = [
- "nk-ntabi",
-]
-
-[[package]]
-name = "nk-ex"
+name = "nk-executive"
 version = "0.10.0"
 dependencies = [
  "nk-ntabi",
@@ -79,6 +64,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-hwerror"
+version = "0.10.0"
+dependencies = [
+ "nk-ntabi",
+]
+
+[[package]]
 name = "nk-io"
 version = "0.10.0"
 dependencies = [
@@ -87,14 +79,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-ke"
+name = "nk-kcore"
 version = "0.10.0"
 dependencies = [
  "nk-ntabi",
 ]
 
 [[package]]
-name = "nk-mm"
+name = "nk-memory"
 version = "0.10.0"
 
 [[package]]
@@ -105,13 +97,13 @@ version = "0.10.0"
 name = "nk-ntabi"
 version = "0.10.0"
 dependencies = [
- "nk-ex",
+ "nk-executive",
  "nk-pdb",
- "nk-se",
+ "nk-security",
 ]
 
 [[package]]
-name = "nk-ob"
+name = "nk-object"
 version = "0.10.0"
 dependencies = [
  "nk-rtl",
@@ -137,13 +129,6 @@ name = "nk-pnp"
 version = "0.10.0"
 
 [[package]]
-name = "nk-po"
-version = "0.10.0"
-dependencies = [
- "nk-ntabi",
-]
-
-[[package]]
 name = "nk-pod"
 version = "0.10.0"
 dependencies = [
@@ -151,8 +136,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-ps"
+name = "nk-power"
 version = "0.10.0"
+dependencies = [
+ "nk-ntabi",
+]
+
+[[package]]
+name = "nk-process"
+version = "0.10.0"
+
+[[package]]
+name = "nk-registry"
+version = "0.10.0"
+dependencies = [
+ "nk-rtl",
+ "nk-security",
+]
 
 [[package]]
 name = "nk-rtl"
@@ -163,7 +163,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-se"
+name = "nk-security"
 version = "0.10.0"
 dependencies = [
  "nk-pod",
@@ -177,7 +177,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nk-tm"
+name = "nk-tracing"
+version = "0.10.0"
+dependencies = [
+ "nk-ntabi",
+]
+
+[[package]]
+name = "nk-transaction"
 version = "0.10.0"
 
 [[package]]
@@ -185,13 +192,6 @@ name = "nk-unwind"
 version = "0.10.0"
 dependencies = [
  "nk-pe",
-]
-
-[[package]]
-name = "nk-whea"
-version = "0.10.0"
-dependencies = [
- "nk-ntabi",
 ]
 
 [[package]]
@@ -217,32 +217,32 @@ dependencies = [
  "nk-alpc",
  "nk-apiset",
  "nk-bootinfo",
- "nk-cc",
- "nk-cm",
+ "nk-cache",
  "nk-disk",
- "nk-etw",
- "nk-ex",
+ "nk-executive",
  "nk-export",
  "nk-fsrtl",
  "nk-hal",
+ "nk-hwerror",
  "nk-io",
- "nk-ke",
- "nk-mm",
+ "nk-kcore",
+ "nk-memory",
  "nk-nls",
  "nk-ntabi",
- "nk-ob",
+ "nk-object",
  "nk-oracle",
  "nk-pe",
  "nk-pnp",
- "nk-po",
  "nk-pod",
- "nk-ps",
+ "nk-power",
+ "nk-process",
+ "nk-registry",
  "nk-rtl",
- "nk-se",
+ "nk-security",
  "nk-selftest",
- "nk-tm",
+ "nk-tracing",
+ "nk-transaction",
  "nk-unwind",
- "nk-whea",
 ]
 
 [[package]]
@@ -251,10 +251,10 @@ version = "0.10.0"
 dependencies = [
  "nk-acpi",
  "nk-bootinfo",
- "nk-cm",
- "nk-mm",
+ "nk-memory",
  "nk-ntabi",
  "nk-pe",
+ "nk-registry",
  "nk-wim",
 ]
 

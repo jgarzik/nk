@@ -12,11 +12,11 @@
 
 use super::{PAGE_SIZE, map, phys_to_virt};
 use crate::arch;
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_mm::protect::{self, Protection};
-use nk_mm::pt::{Cache, CacheOverrides, Prot};
+use nk_memory::protect::{self, Protection};
+use nk_memory::pt::{Cache, CacheOverrides, Prot};
 
 const MAX_IO_RANGES: usize = 256;
 
@@ -124,7 +124,7 @@ pub(crate) fn is_io_space_active(start: u64, end: u64) -> bool {
     if start >= end {
         return false;
     }
-    if crate::ex::bootgfx::overlaps_framebuffer(start, end - start) {
+    if crate::executive::bootgfx::overlaps_framebuffer(start, end - start) {
         return true;
     }
     IO_RANGES.lock().contains_range(start, end)
@@ -567,7 +567,7 @@ pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 
 pub(crate) extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
     let pa = physical_address as u64;
     if !super::is_ram(pa, 1) {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "MmGetVirtualForPhysical: {pa:#x} is not memory"
         ));
     }

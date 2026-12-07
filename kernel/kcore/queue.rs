@@ -22,14 +22,14 @@ use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_TIMEOUT, 
 pub(super) struct QueueAttachLock;
 
 /// Private payload inside [`QUEUE_ATTACH_LOCK`] so only holders of its
-/// [`super::spinlock::Guard`] can present a [`nk_ke::LockWrite<QueueAttachLock>`].
+/// [`super::spinlock::Guard`] can present a [`nk_kcore::LockWrite<QueueAttachLock>`].
 pub(super) struct QueueAttachState(());
 
 // SAFETY: holding `QUEUE_ATTACH_LOCK`'s guard provides exclusive access to all
 // `QueueAttachLock`-guarded `Thread::queue` transitions.
-unsafe impl nk_ke::LockRead<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+unsafe impl nk_kcore::LockRead<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
 // SAFETY: as above.
-unsafe impl nk_ke::LockWrite<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
+unsafe impl nk_kcore::LockWrite<QueueAttachLock> for super::spinlock::Guard<'_, QueueAttachState> {}
 
 /// Serializes `Thread::queue` / `KQUEUE.ThreadListHead` transitions between
 /// [`KeRemoveQueue`], [`thread_exit`], and [`KeRundownQueue`]. Always taken
@@ -363,7 +363,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             wait::wait_as(
                 Some(&raw mut (*queue).Header),
                 step_timeout,
-                crate::svc::capture::PreviousMode::from_raw(wait_mode),
+                crate::syscall::capture::PreviousMode::from_raw(wait_mode),
                 wait_mode != KERNEL_MODE,
             )
         };

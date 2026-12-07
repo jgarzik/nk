@@ -14,23 +14,25 @@ use super::vm::{UserFault, resolve_target_process};
 use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
 use crate::arch;
 use crate::io::file;
-use crate::ob::{self, handle, object};
-use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa};
+use crate::object::{handle, object};
+use crate::syscall::capture::{
+    Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa,
+};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
-use nk_mm::protect::{
+use nk_memory::protect::{
     MEM_LARGE_PAGES, MEM_TOP_DOWN, MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_WRITECOPY,
     MM_PROT_NOACCESS, MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_EXECUTE,
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, mm_break_cow, mm_is_cow, mm_to_user_hw,
     mm_to_win32, win32_to_mm,
 };
-use nk_mm::pt::Arch;
-use nk_mm::pte::{Access, Proto, UserSwPte};
-use nk_mm::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
-use nk_mm::section::SUBSECTION_PAGES;
-use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
+use nk_memory::pt::Arch;
+use nk_memory::pte::{Access, Proto, UserSwPte};
+use nk_memory::reloc::{RelocIndex, apply_page_relocs_indexed, validate_reloc_dir};
+use nk_memory::section::SUBSECTION_PAGES;
+use nk_memory::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::mm::{
     SEC_BASED, SEC_COMMIT, SEC_FILE, SEC_IMAGE, SEC_IMAGE_NO_EXECUTE, SEC_LARGE_PAGES,
@@ -42,7 +44,7 @@ use nk_ntabi::ob::{
     OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
 };
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
@@ -59,9 +61,9 @@ pub(super) struct PagefileBacking {
     /// Standalone backing `ControlArea` (`flags = NO_MODIFIED_WRITING`,
     /// `file == None`, `sop == None`). Always `Some` until `Drop`.
     ca: Option<CaRef>,
-    max_size: nk_ke::PeekU64<pfn::PfnLock>,
+    max_size: nk_kcore::PeekU64<pfn::PfnLock>,
     /// Global commit pages charged by this section (`0` for `SEC_RESERVE`).
-    committed_charge: nk_ke::LockedCell<u64, pfn::PfnLock>,
+    committed_charge: nk_kcore::LockedCell<u64, pfn::PfnLock>,
     protect: u32,
     alloc_attrs: u32,
 }
@@ -179,7 +181,7 @@ impl PagefileBacking {
                             // SAFETY: `proto_addr` points to a live prototype PTE inside
                             // `ss`, whose `original` descriptor encodes `ss`.
                             let backing =
-                                unsafe { nk_mm::pfn::ProtoBacking::new(proto_addr, original) };
+                                unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
                             {
                                 let db = &mut pfn::frames(&mut g).db;
                                 db.allocate(frame, backing, false);
@@ -243,7 +245,7 @@ impl PagefileBacking {
                             // SAFETY: `proto_addr` points to a live prototype PTE inside
                             // `ss`, whose `original` descriptor encodes `ss`.
                             let backing =
-                                unsafe { nk_mm::pfn::ProtoBacking::new(proto_addr, original) };
+                                unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
                             {
                                 let db = &mut pfn::frames(&mut g).db;
                                 db.allocate(frame, backing, false);
@@ -347,12 +349,12 @@ unsafe fn paging_read_file_range(
 
         // SAFETY: fresh frame in the direct map.
         unsafe { core::ptr::write_bytes(phys_to_virt(scratch_pa), 0, PAGE_SIZE) };
-        let io_event = crate::ob::object::Opaque::<KEVENT>::zeroed();
+        let io_event = crate::object::object::Opaque::<KEVENT>::zeroed();
         // SAFETY: fresh local event.
         unsafe {
-            crate::ke::wait::init_event_raw(
+            crate::kcore::wait::init_event_raw(
                 io_event.as_ptr(),
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             )
         };
@@ -376,7 +378,7 @@ unsafe fn paging_read_file_range(
                 &raw mut iosb,
             );
             if sent == STATUS_PENDING {
-                crate::ke::wait::wait(Some(io_event.as_ptr().cast()), None);
+                crate::kcore::wait::wait(Some(io_event.as_ptr().cast()), None);
             }
             iosb.Status
         };
@@ -521,7 +523,8 @@ impl ImageBacking {
                     let original = Proto::Subsection(ss_addr).encode();
                     // SAFETY: `proto_addr` points to a live prototype PTE inside
                     // `ss`, whose `original` descriptor encodes `ss`.
-                    let backing = unsafe { nk_mm::pfn::ProtoBacking::new(proto_addr, original) };
+                    let backing =
+                        unsafe { nk_memory::pfn::ProtoBacking::new(proto_addr, original) };
                     pfn::frames(&mut g).db.allocate(frame, backing, false);
                     proto.set(&mut g, Proto::Valid(frame).encode());
                     ss.resident.update(&mut g, |r| r + 1);
@@ -775,7 +778,8 @@ fn parse_image_backing_from_source(
     }
     file_name.extend_from_slice(name);
 
-    let ca = section::create_backing_control_area(image_size, nk_mm::section::flag::IMAGE, false)?;
+    let ca =
+        section::create_backing_control_area(image_size, nk_memory::section::flag::IMAGE, false)?;
 
     let info = build_image_info(&h, file_size.min(u64::from(u32::MAX)) as u32);
     PoolArc::try_new(
@@ -889,8 +893,8 @@ pub(crate) fn create_pagefile_section_from_bytes(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
-            max_size: nk_ke::PeekU64::new(size),
-            committed_charge: nk_ke::LockedCell::new(npages),
+            max_size: nk_kcore::PeekU64::new(size),
+            committed_charge: nk_kcore::LockedCell::new(npages),
             protect,
             alloc_attrs: SEC_COMMIT,
         },
@@ -957,8 +961,8 @@ fn create_pagefile_section_named(
         u32::from_le_bytes(*b"MmPb"),
         PagefileBacking {
             ca: Some(ca),
-            max_size: nk_ke::PeekU64::new(size),
-            committed_charge: nk_ke::LockedCell::new(charge),
+            max_size: nk_kcore::PeekU64::new(size),
+            committed_charge: nk_kcore::LockedCell::new(charge),
             protect,
             alloc_attrs,
         },
@@ -1380,7 +1384,7 @@ impl Drop for PendingView<'_> {
 /// boundaries without borrowing an [`AddressSpace`].
 #[must_use = "commit a PendingProcessView once copy-out succeeds or drop it to roll back"]
 pub(crate) struct PendingProcessView {
-    process: object::ObRef<crate::ps::process::Process>,
+    process: object::ObRef<crate::process::process::Process>,
     base: u64,
     size: u64,
     generation: u64,
@@ -1427,7 +1431,8 @@ pub(crate) fn map_view_in_current_pending(
     req_view_size: u64,
     win32_protect: u32,
 ) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_HANDLE)?;
+    let proc_ref =
+        crate::process::process::active_address_space_ref().ok_or(STATUS_INVALID_HANDLE)?;
     let Some(space) = proc_ref.space() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -1830,7 +1835,10 @@ pub(super) fn unmap_vad_ptes(
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
 /// has been dropped: decrement `ControlArea` view counts and consume the VAD's
 /// owned `ObRef<Section>`. Called exclusively by [`super::space::DetachedView::finish`].
-pub(super) fn finish_detached_view(vad: Vad, section: crate::ob::object::ObRef<section::Section>) {
+pub(super) fn finish_detached_view(
+    vad: Vad,
+    section: crate::object::object::ObRef<section::Section>,
+) {
     let VadKind::Mapped {
         section: _,
         offset,
@@ -1890,16 +1898,16 @@ pub(super) unsafe fn trim_proto_page(
         db.unshare(frame, no_write, false)
     };
     match unshared {
-        Ok(nk_mm::pfn::Unshared::Listed(loc)) => {
+        Ok(nk_memory::pfn::Unshared::Listed(loc)) => {
             proto_slot.set(&mut g, Proto::Transition(frame).encode());
-            loc == nk_mm::pfn::Location::Modified
+            loc == nk_memory::pfn::Location::Modified
         }
-        Ok(nk_mm::pfn::Unshared::Transition) => {
+        Ok(nk_memory::pfn::Unshared::Transition) => {
             proto_slot.set(&mut g, Proto::Transition(frame).encode());
             false
         }
-        Ok(nk_mm::pfn::Unshared::StillMapped) => false,
-        Err(e) => crate::kd::bugcheck(format_args!("mm: trimming user section page: {}", e.0)),
+        Ok(nk_memory::pfn::Unshared::StillMapped) => false,
+        Err(e) => crate::debug::bugcheck(format_args!("mm: trimming user section page: {}", e.0)),
     }
 }
 
@@ -1942,22 +1950,25 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: u64, dirty: 
                 db.unshare(frame, no_write, false)
             };
             match unshared {
-                Ok(nk_mm::pfn::Unshared::Listed(loc)) => {
+                Ok(nk_memory::pfn::Unshared::Listed(loc)) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
                         (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
-                    kick = loc == nk_mm::pfn::Location::Modified;
+                    kick = loc == nk_memory::pfn::Location::Modified;
                 }
-                Ok(nk_mm::pfn::Unshared::Transition) => {
+                Ok(nk_memory::pfn::Unshared::Transition) => {
                     // SAFETY: `ss` is non-null and valid under PFN lock.
                     unsafe {
                         (*ss).protos[pg_idx].set(&mut g, Proto::Transition(frame).encode());
                     }
                 }
-                Ok(nk_mm::pfn::Unshared::StillMapped) => {}
+                Ok(nk_memory::pfn::Unshared::StillMapped) => {}
                 Err(e) => {
-                    crate::kd::bugcheck(format_args!("mm: unmapping user section page: {}", e.0));
+                    crate::debug::bugcheck(format_args!(
+                        "mm: unmapping user section page: {}",
+                        e.0
+                    ));
                 }
             }
         }
@@ -2124,7 +2135,7 @@ fn access_ok(mm_prot: u8, access: Access) -> bool {
         MM_PROT_READONLY => access == Access::Read,
         MM_PROT_READWRITE | MM_PROT_WRITECOPY => matches!(access, Access::Read | Access::Write),
         MM_PROT_EXECUTE_READ => matches!(access, Access::Read | Access::Execute),
-        MM_PROT_EXECUTE_WRITECOPY | nk_mm::protect::MM_PROT_EXECUTE_READWRITE => true,
+        MM_PROT_EXECUTE_WRITECOPY | nk_memory::protect::MM_PROT_EXECUTE_READWRITE => true,
         _ => false,
     }
 }
@@ -2189,8 +2200,8 @@ pub(crate) fn fault_mapped_page(
 
     // Handle one-shot `PAGE_GUARD` stored on a prototype PTE before performing
     // any backing I/O.
-    if override_mm_prot != 0 && nk_mm::protect::mm_is_guard(override_mm_prot) {
-        let base_prot = override_mm_prot & !nk_mm::protect::MM_PROT_GUARD;
+    if override_mm_prot != 0 && nk_memory::protect::mm_is_guard(override_mm_prot) {
+        let base_prot = override_mm_prot & !nk_memory::protect::MM_PROT_GUARD;
         let mut inner = space.lock();
         if !vad_still_expected(&inner, vad, page, expected_raw) {
             return UserFault::Resolved;
@@ -2561,7 +2572,7 @@ pub(crate) fn create_section(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let assigned_sd = crate::se::assign_created_sd_from_oa(
+    let assigned_sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::SECTION_TYPE.generic_mapping_copy(),
@@ -2570,7 +2581,7 @@ pub(crate) fn create_section(
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {
-            match ob::open_by_name_typed::<section::Section>(
+            match crate::object::open_by_name_typed::<section::Section>(
                 nk_ntabi::ob::Handle::from_raw(root),
                 &name,
                 attrs,
@@ -2602,12 +2613,12 @@ pub(crate) fn create_section(
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        ob::resolve_namespace_root(root, false, rq)?
+        crate::object::resolve_namespace_root(root, false, rq)?
     } else {
         None
     };
 
-    let leaf_name = (!name.is_empty()).then(|| ob::leaf(&name));
+    let leaf_name = (!name.is_empty()).then(|| crate::object::leaf(&name));
     let sec_ref: object::ObRef<section::Section> = if file_handle.is_null() || is_partition_owner {
         if is_image {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_FILE_FOR_SECTION));
@@ -2671,14 +2682,14 @@ pub(crate) fn create_section(
     // the namespace so concurrent opens never observe the new section without
     // its DACL.
     if let Some(ref bytes) = assigned_sd
-        && !ob::security::set_typed(&sec_ref, bytes)
+        && !crate::object::security::set_typed(&sec_ref, bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     // Enter into OB namespace if named.
     let inserted = if !name.is_empty() {
-        ob::insert_named_typed(
+        crate::object::insert_named_typed(
             ns_root.as_ref(),
             &name,
             sec_ref,
@@ -2687,7 +2698,7 @@ pub(crate) fn create_section(
             rq,
         )?
     } else {
-        ob::Inserted::unnamed(sec_ref)
+        crate::object::Inserted::unnamed(sec_ref)
     };
     drop(ns_root);
 
@@ -2728,7 +2739,7 @@ pub(crate) fn open_section(
     if name.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
-    let (found, granted) = ob::open_by_name_typed::<section::Section>(
+    let (found, granted) = crate::object::open_by_name_typed::<section::Section>(
         nk_ntabi::ob::Handle::from_raw(root),
         &name,
         oa_attrs,
@@ -2858,10 +2869,10 @@ fn map_view_objects(
         offset_out.write(aligned_off as i64)?;
     }
     let _ = pending.commit();
-    if crate::ps::notify::has_image_callbacks()
+    if crate::process::notify::has_image_callbacks()
         && let Some(UserSection::Image(img, _)) = section.user_section()
     {
-        crate::ps::notify::notify_image_load(crate::ps::notify::ImageLoadInfo {
+        crate::process::notify::notify_image_load(crate::process::notify::ImageLoadInfo {
             name_utf16: &img.file_name,
             pid: target_pid,
             base: out_base,
@@ -2904,7 +2915,7 @@ pub(crate) fn map_view_of_section(
         _ => sec_base.into_inner(),
     };
     let target =
-        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
+        resolve_target_process::<crate::process::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let target_pid = target.pid();
     map_view_objects(
@@ -2996,7 +3007,7 @@ pub(crate) fn unmap_view_of_section_ex(
     _flags: u32,
 ) -> NtResult {
     let target =
-        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
+        resolve_target_process::<crate::process::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let st = unmap_view_in_space(space, base_address.addr() as u64);
     NtSuccess::from_status(st)
@@ -3018,7 +3029,8 @@ pub(crate) fn are_mapped_files_the_same(
     {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
-    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_ADDRESS)?;
+    let proc_ref =
+        crate::process::process::active_address_space_ref().ok_or(STATUS_INVALID_ADDRESS)?;
     let Some(space) = proc_ref.space() else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
@@ -3086,7 +3098,7 @@ pub(crate) fn flush_virtual_memory(
     let (req_size, size_out) = region_size.read_for_write()?;
     let req_size = req_size as u64;
     let target =
-        resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
+        resolve_target_process::<crate::process::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let start = req_base & !PAGE_MASK;
     let (flush_start, flush_len, ca_and_off) = {
@@ -3302,16 +3314,16 @@ pub(crate) fn init_physical_memory_section() {
     let body = sec_ref.as_ptr().cast::<u8>();
     // Restrict `\Device\PhysicalMemory` to `LOCAL_SYSTEM` only (matches
     // Windows' default kernel-only SD; denies unprivileged Ring 3 opens).
-    if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
+    if let Ok(sd) = nk_security::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
         // SAFETY: `sec_ref` holds a live reference to `body`.
-        let _ = unsafe { ob::security::set(body, &sd) };
+        let _ = unsafe { crate::object::security::set(body, &sd) };
     }
     // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; mark it
     // permanent so closing a driver handle (e.g. `mssmbios.sys`) never removes
     // `\Device\PhysicalMemory` from the namespace.
-    unsafe { crate::ob::object::set_permanent(body, true) };
+    unsafe { crate::object::object::set_permanent(body, true) };
     // SAFETY: `body` is a live `SECTION_TYPE` object kept alive by `sec_ref`.
-    if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {
+    if unsafe { crate::object::insert(&full, body) } == STATUS_SUCCESS {
         // Permanent namespace object; leak creation ref intentionally.
         let _ = sec_ref.into_typed_raw();
     }
@@ -3480,7 +3492,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         // callbacks calling `ExGetPreviousMode()` observe `KernelMode`.
         match unsafe {
             let file_ref = object::ObRef::<FILE_OBJECT>::new_typed(file_object);
-            crate::ke::thread::with_kernel_previous_mode(|| {
+            crate::kcore::thread::with_kernel_previous_mode(|| {
                 create_file_section_from_object(
                     &file_ref,
                     max_size_opt,
@@ -3511,7 +3523,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         // filesystem/filter acquire callbacks and `SeAssignSecurity` observe
         // `KernelMode`, matching Windows `Zw` semantics.
         let st = match unsafe {
-            crate::ke::thread::with_kernel_previous_mode(|| {
+            crate::kcore::thread::with_kernel_previous_mode(|| {
                 create_section(
                     &rq,
                     h_out,
@@ -3528,7 +3540,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
             Err(e) => e.as_raw(),
         };
         if !nt_success(st) {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!(
                     "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
                 );
@@ -3562,7 +3574,7 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn MmMapViewOfSection(
     section_object: *mut section::Section,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     commit_size: usize,
@@ -3630,7 +3642,7 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
         Ok(s) => s.as_raw(),
         Err(e) => e.as_raw(),
     };
-    if !nt_success(st) && crate::kd::trace_miss() {
+    if !nt_success(st) && crate::debug::trace_miss() {
         let is_sys = proc.is_system();
         let pid = target_pid;
         kprintln!(
@@ -3645,7 +3657,7 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
 /// # Safety
 /// `process` is a live `EPROCESS`.
 pub(crate) unsafe extern "C" fn MmUnmapViewOfSection(
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     base_address: *mut c_void,
 ) -> NTSTATUS {
     if process.is_null() {

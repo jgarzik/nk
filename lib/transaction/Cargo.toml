@@ -1,5 +1,5 @@
 [package]
-name = "nk-tm"
+name = "nk-transaction"
 description = "Pure Kernel Transaction Manager (KTM) 2PC state machine"
 version.workspace = true
 edition.workspace = true

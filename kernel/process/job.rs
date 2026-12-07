@@ -3,20 +3,20 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::completion;
-use crate::ke::wait;
-use crate::ob::object::ObRef;
-use crate::ob::{self, handle, object};
-use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
-use crate::svc::pod::IntoBytes;
+use crate::kcore::wait;
+use crate::object::object::ObRef;
+use crate::object::{handle, object};
+use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
+use crate::syscall::pod::IntoBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
@@ -230,7 +230,7 @@ impl Job {
                 job_lock: object::Opaque::zeroed(),
                 session_id: creator_sid,
                 inner: PushLock::ranked(
-                    crate::ex::pushlock::PassiveRank::Job,
+                    crate::executive::pushlock::PassiveRank::Job,
                     JobInner {
                         members: Vec::new(),
                         member_pids: Vec::new(),
@@ -254,7 +254,7 @@ impl Job {
         let res = if name.is_empty() {
             object::try_create_in_place(init)
         } else {
-            object::try_create_named_in_place(ob::leaf(name), init)
+            object::try_create_named_in_place(crate::object::leaf(name), init)
         };
         res.ok().flatten()
     }
@@ -353,9 +353,9 @@ pub(crate) unsafe extern "C" fn closing(
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: exclusive access during object deletion.
     unsafe {
-        crate::ps::silo::clear_properties(body.addr());
+        crate::process::silo::clear_properties(body.addr());
         let job = body.cast::<Job>();
-        let _ = crate::ex::resource::ExDeleteResourceLite((*job).job_lock.as_ptr());
+        let _ = crate::executive::resource::ExDeleteResourceLite((*job).job_lock.as_ptr());
         core::ptr::drop_in_place(job);
     }
 }
@@ -531,24 +531,24 @@ pub(crate) fn create_job_object(
         ),
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::JOB_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = ob::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
     let creator_sid = super::process::CurrentProcess::get()
         .map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)));
     let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
-        && !ob::security::set_typed(&held, sd_bytes)
+        && !crate::object::security::set_typed(&held, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
-        ob::insert_named_typed(
+        crate::object::insert_named_typed(
             start.as_ref(),
             &name,
             held,
@@ -557,7 +557,7 @@ pub(crate) fn create_job_object(
             rq,
         )?
     } else {
-        ob::Inserted::unnamed(held)
+        crate::object::Inserted::unnamed(held)
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
@@ -605,7 +605,7 @@ pub(crate) fn open_job_object(
     if name.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
-    let (found, granted) = ob::open_by_name_typed::<Job>(
+    let (found, granted) = crate::object::open_by_name_typed::<Job>(
         nk_ntabi::ob::Handle::from_raw(root),
         &name,
         oa_attrs,

@@ -10,7 +10,7 @@
 
 #![allow(non_snake_case)]
 
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 
 /// The key a configured time zone lives in.
 const TIME_ZONE: &str = "Machine\\System\\CurrentControlSet\\Control\\TimeZoneInformation";
@@ -21,7 +21,7 @@ const TICKS_PER_MINUTE: i64 = 600_000_000;
 static BIAS_100NS: BootOnce<i64> = BootOnce::new();
 
 fn read_bias_minutes(name: &str) -> Option<i32> {
-    let (kind, data) = crate::cm::read(TIME_ZONE, name).ok()?;
+    let (kind, data) = crate::registry::read(TIME_ZONE, name).ok()?;
     if kind != 4 || data.len() < 4 {
         return None;
     }
@@ -36,7 +36,7 @@ pub(crate) fn init() {
         .unwrap_or(0);
     let bias = i64::from(minutes).saturating_mul(TICKS_PER_MINUTE);
     BIAS_100NS.init(bias);
-    crate::ke::time::set_time_zone_bias(bias);
+    crate::kcore::time::set_time_zone_bias(bias);
     if minutes != 0 {
         kprintln!("ex: time zone bias = {minutes} min");
     }

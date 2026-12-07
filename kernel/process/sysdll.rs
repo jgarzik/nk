@@ -4,18 +4,18 @@
 
 #![allow(dead_code)]
 
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::file::{self, KernelFile, OpenRequest};
-use crate::mm::{self, PAGE_SIZE};
-use crate::ob::{self, object::ObRef};
+use crate::memory::{self, PAGE_SIZE};
+use crate::object::{self, object::ObRef};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use nk_bootinfo::{BootInfo, SystemPartition};
-use nk_mm::protect::PAGE_READONLY;
-use nk_mm::vad::USER_PROBE_VA;
+use nk_memory::protect::PAGE_READONLY;
+use nk_memory::vad::USER_PROBE_VA;
 use nk_ntabi::disk::{
     IOCTL_DISK_GET_PARTITION_INFO_EX, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
     PARTITION_STYLE_MBR,
@@ -55,35 +55,35 @@ pub(crate) struct MappedSysDll {
 }
 
 struct CachedSysDll {
-    ntdll_section: ObRef<mm::section::Section>,
+    ntdll_section: ObRef<memory::section::Section>,
     exports: NtdllExports,
-    nls_section: ObRef<mm::section::Section>,
+    nls_section: ObRef<memory::section::Section>,
     oem_cp_off: u64,
     unicode_case_off: u64,
-    apiset_section: ObRef<mm::section::Section>,
+    apiset_section: ObRef<memory::section::Section>,
 }
 
 static SYSDLL: PushLock<Option<CachedSysDll>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
+    PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 
 struct CachedNlsBlob {
-    section: ObRef<mm::section::Section>,
+    section: ObRef<memory::section::Section>,
     size: usize,
 }
 
 static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
+    PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
+    PushLock::ranked(crate::executive::pushlock::PassiveRank::SysDll, None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
 /// Run a boot/sysdll file operation under a kernel [`Requestor`].
-fn with_kernel_rq<R>(f: impl FnOnce(&crate::svc::capture::Requestor<'_>) -> R) -> R {
+fn with_kernel_rq<R>(f: impl FnOnce(&crate::syscall::capture::Requestor<'_>) -> R) -> R {
     // SAFETY: `sysdll` accesses fixed boot/system volumes and `\SystemRoot\System32` files.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     f(&rq)
 }
 
@@ -152,7 +152,7 @@ fn discover_volumes() -> Vec<String> {
     // 1. Registered & enabled PnP volume interfaces (`GUID_DEVINTERFACE_VOLUME`).
     for link in crate::pnp::interface::enabled_links(&GUID_DEVINTERFACE_VOLUME) {
         let w = wide(&link);
-        if let Ok((obj, rest)) = ob::lookup(None, &w)
+        if let Ok((obj, rest)) = object::lookup(None, &w)
             && rest.is_empty()
         {
             let canonical = obj
@@ -165,9 +165,9 @@ fn discover_volumes() -> Vec<String> {
 
     // 2. Scan `\Device` for `HarddiskVolume*` and `Ramdisk*` device objects
     //    (covers volmgr volumes and WinPE RAMDisk volumes regardless of index).
-    if let Ok((dev_dir, rest)) = ob::lookup(None, &wide("\\Device"))
+    if let Ok((dev_dir, rest)) = object::lookup(None, &wide("\\Device"))
         && rest.is_empty()
-        && let Ok(dev_dir) = dev_dir.downcast::<ob::object::DirectoryBody>()
+        && let Ok(dev_dir) = dev_dir.downcast::<object::object::DirectoryBody>()
         && let Ok(entries) = dev_dir.list_entries()
     {
         for entry in entries {
@@ -196,7 +196,7 @@ fn discover_volumes() -> Vec<String> {
 /// volume containing `\Windows\System32\ntdll.dll`.
 pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
     let sysroot = wide("\\SystemRoot");
-    if ob::lookup(None, &sysroot).is_ok() {
+    if object::lookup(None, &sysroot).is_ok() {
         return Ok(());
     }
 
@@ -255,21 +255,21 @@ pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
             ticks_since_fallback += 1;
         }
         // SAFETY: delay wait with no dispatcher object.
-        unsafe { crate::ke::wait::wait(None, Some(-1_000_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-1_000_000)) };
     }
     let Some(target) = chosen.or(fallback) else {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     };
 
     let boot_dev = wide("\\Device\\BootDevice");
-    let _ = ob::insert_link(&boot_dev, &wide(&target));
+    let _ = object::insert_link(&boot_dev, &wide(&target));
     if info.is_winpe() {
         let x_drive = wide("\\GLOBAL??\\X:");
-        if ob::lookup(None, &x_drive).is_err() {
-            let _ = ob::insert_link(&x_drive, &wide(&target));
+        if object::lookup(None, &x_drive).is_err() {
+            let _ = object::insert_link(&x_drive, &wide(&target));
         }
     }
-    let st = ob::insert_link(&sysroot, &wide("\\Device\\BootDevice\\Windows"));
+    let st = object::insert_link(&sysroot, &wide("\\Device\\BootDevice\\Windows"));
     if st != STATUS_SUCCESS && st != STATUS_OBJECT_NAME_COLLISION {
         return Err(st);
     }
@@ -330,7 +330,7 @@ pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
     let ntdll_bytes = read_system_file("\\SystemRoot\\System32\\ntdll.dll")?;
     let exports = parse_ntdll_exports(&ntdll_bytes)?;
     let ntdll_name = wide("\\Windows\\System32\\ntdll.dll");
-    let ntdll_section = mm::view::create_image_section_from_bytes(&ntdll_name, &ntdll_bytes)?;
+    let ntdll_section = memory::view::create_image_section_from_bytes(&ntdll_name, &ntdll_bytes)?;
 
     // Build combined page-aligned NLS blob: C_1252, C_437, l_intl.
     let c1252 = nk_nls::c_1252();
@@ -343,7 +343,7 @@ pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
     nls_blob[..c1252.len()].copy_from_slice(&c1252);
     nls_blob[oem_cp_off..oem_cp_off + c437.len()].copy_from_slice(&c437);
     nls_blob[unicode_case_off..unicode_case_off + lintl.len()].copy_from_slice(&lintl);
-    let nls_section = mm::view::create_pagefile_section_from_bytes(&nls_blob, PAGE_READONLY)?;
+    let nls_section = memory::view::create_pagefile_section_from_bytes(&nls_blob, PAGE_READONLY)?;
 
     let mut host_cache: BTreeMap<String, bool> = BTreeMap::new();
     let apiset_blob = nk_apiset::build_filtered_map(|target| {
@@ -363,7 +363,8 @@ pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
         host_cache.insert(key, present);
         present
     });
-    let apiset_section = mm::view::create_pagefile_section_from_bytes(&apiset_blob, PAGE_READONLY)?;
+    let apiset_section =
+        memory::view::create_pagefile_section_from_bytes(&apiset_blob, PAGE_READONLY)?;
 
     let mut guard = SYSDLL.lock();
     if guard.is_none() {
@@ -392,20 +393,20 @@ pub(crate) fn map_into_process(
         let cached = guard.as_ref().ok_or(STATUS_UNSUCCESSFUL)?;
         // SAFETY: `cached.*_section` are live `SECTION_TYPE` objects held by `guard`.
         let (ntdll_base, ntdll_size, _) = unsafe {
-            mm::view::map_view_in_space(
+            memory::view::map_view_in_space(
                 cached.ntdll_section.as_ptr(),
                 space,
                 0,
                 0,
                 0,
                 0,
-                nk_mm::protect::PAGE_EXECUTE_WRITECOPY,
+                nk_memory::protect::PAGE_EXECUTE_WRITECOPY,
                 USER_PROBE_VA,
             )
         }?;
         // SAFETY: as above.
         let (nls_base, _, _) = unsafe {
-            mm::view::map_view_in_space(
+            memory::view::map_view_in_space(
                 cached.nls_section.as_ptr(),
                 space,
                 0,
@@ -418,7 +419,7 @@ pub(crate) fn map_into_process(
         }?;
         // SAFETY: as above.
         let (apiset_base, _, _) = unsafe {
-            mm::view::map_view_in_space(
+            memory::view::map_view_in_space(
                 cached.apiset_section.as_ptr(),
                 space,
                 0,
@@ -441,7 +442,7 @@ pub(crate) fn map_into_process(
     };
 
     // Patch `ntdll!LdrSystemDllInitBlock` in the target process (triggers CoW on `.mrdata`).
-    let rng = crate::ex::entropy::random_u32() | 1;
+    let rng = crate::executive::entropy::random_u32() | 1;
     let init_block = PS_SYSTEM_DLL_INIT_BLOCK {
         Size: size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() as u32,
         _pad0: 0,
@@ -459,9 +460,9 @@ pub(crate) fn map_into_process(
     };
     let init_block_va = ntdll_base + u64::from(exports.ldr_system_dll_init_block);
     let patch_res = super::process::with_attached_process(process, |_| {
-        mm::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
+        memory::user::UserPtr::<PS_SYSTEM_DLL_INIT_BLOCK>::from_u64(init_block_va)
             .ok_or(())
-            .and_then(|dst| mm::user::write_pod_user(dst, &init_block).map_err(|_| ()))
+            .and_then(|dst| memory::user::write_pod_user(dst, &init_block).map_err(|_| ()))
     });
     if patch_res.is_err() {
         return Err(STATUS_ACCESS_VIOLATION);
@@ -504,7 +505,7 @@ fn map_cached_nls_file(
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         };
         let size = bytes.len();
-        let section = mm::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
+        let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
         let mut guard = cache.lock();
         if guard.is_none() {
             *guard = Some(CachedNlsBlob { section, size });
@@ -514,7 +515,7 @@ fn map_cached_nls_file(
     let cached = guard.as_ref().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
     // SAFETY: `cached.section` is a live `SECTION_TYPE` object held by `guard`.
     let (base, _, _) = unsafe {
-        mm::view::map_view_in_space(
+        memory::view::map_view_in_space(
             cached.section.as_ptr(),
             space,
             0,
@@ -564,10 +565,10 @@ pub(crate) fn map_nls_section_into(
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
             let len = bytes.len() as u32;
-            let section = mm::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
+            let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
             // SAFETY: `section` is live.
             let (base, _, _) = unsafe {
-                mm::view::map_view_in_space(
+                memory::view::map_view_in_space(
                     section.as_ptr(),
                     space,
                     0,

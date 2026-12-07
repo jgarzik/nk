@@ -1,7 +1,7 @@
 //! `ExUuidCreate`: time-based UUIDs.
 //! <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate>
 //!
-//! The layout and the choice of each UUID's time are `nk_ex::uuid`'s.
+//! The layout and the choice of each UUID's time are `nk_executive::uuid`'s.
 //! The kernel keeps what one boot's UUIDs share, under a lock
 //! (`doc/LOCKING.md`): the time of the last one, the clock sequence and
 //! the node.
@@ -19,9 +19,9 @@
 #![allow(non_snake_case)]
 
 use crate::arch;
-use crate::ke::{Rank, SpinLock, time};
-use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
-use nk_ex::uuid::{self, RPC_NT_UUID_LOCAL_ONLY, Sequencer};
+use crate::kcore::{Rank, SpinLock, time};
+use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
+use nk_executive::uuid::{self, RPC_NT_UUID_LOCAL_ONLY, Sequencer};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{
     NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
@@ -104,11 +104,11 @@ pub(crate) fn allocate_uuids(
 /// (`RpcEptMapper`).
 pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> NtResult {
     if rq.is_user() {
-        let auth_id = crate::ke::thread::CurrentThread::get()
+        let auth_id = crate::kcore::thread::CurrentThread::get()
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
-        if auth_id != nk_se::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
+        if auth_id != nk_security::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }

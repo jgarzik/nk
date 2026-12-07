@@ -6,7 +6,7 @@ pub(crate) mod fbcon;
 pub(crate) mod variables;
 
 use crate::arch::{self, Uart};
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use alloc::boxed::Box;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -19,7 +19,7 @@ static CONSOLE: SpinLock<console::ConsoleHub> =
 /// Lock-free copy of the boot UART used if `kd::stop()` times out waiting for
 /// peer CPUs to halt (for example on arm64 when a peer has DAIF masked) so
 /// fatal reporting never calls `force_lock()` while another CPU may still run.
-static PANIC_UART: nk_ke::BootOnce<Uart> = nk_ke::BootOnce::new();
+static PANIC_UART: nk_kcore::BootOnce<Uart> = nk_kcore::BootOnce::new();
 
 /// GOP framebuffer console policy parsed from `fbcon=on|off` (default: auto).
 // ATOMIC(stat): boot command-line framebuffer console policy knob
@@ -201,7 +201,7 @@ pub(crate) fn init_framebuffer() {
         CONSOLE.lock().close_early_log();
         return;
     }
-    let Some(fb) = crate::ex::bootgfx::framebuffer() else {
+    let Some(fb) = crate::executive::bootgfx::framebuffer() else {
         CONSOLE.lock().close_early_log();
         return;
     };
@@ -214,11 +214,11 @@ pub(crate) fn init_framebuffer() {
     }
     let sink = fbcon::FbSink::visible_bytes(fb)
         .and_then(|bytes| {
-            let prot = nk_mm::protect::protection(
-                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_WRITECOMBINE,
+            let prot = nk_memory::protect::protection(
+                nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_WRITECOMBINE,
             )?;
             // SAFETY: `fb` came from firmware's validated GOP `BootInfo` via `bootgfx`.
-            unsafe { crate::mm::io::IoMapping::map_device(fb.phys, bytes, prot) }
+            unsafe { crate::memory::io::IoMapping::map_device(fb.phys, bytes, prot) }
         })
         .and_then(|mapping| fbcon::FbSink::create(fb, mapping, normal_enabled, bugcheck_enabled));
     let Some(sink) = sink else {
@@ -329,7 +329,7 @@ unsafe fn print_forced(args: fmt::Arguments<'_>) {
 /// Print a line on the diagnostic console.
 macro_rules! kprintln {
     ($($arg:tt)*) => {
-        $crate::kd::print(format_args!("{}\n", format_args!($($arg)*)))
+        $crate::debug::print(format_args!("{}\n", format_args!($($arg)*)))
     };
 }
 
@@ -352,7 +352,7 @@ static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Called by a non-stopping processor just before halting during system stop.
 pub(crate) fn note_stopped() {
-    let cpu = crate::ke::pcr::current_processor();
+    let cpu = crate::kcore::pcr::current_processor();
     if cpu < 64 {
         STOPPED_MASK.fetch_or(1u64 << cpu, Ordering::Release);
     }
@@ -361,14 +361,14 @@ pub(crate) fn note_stopped() {
 /// Whether this processor is the one stopping the system.
 fn stopping_here() -> bool {
     let stopper = STOPPER.load(Ordering::Acquire) & !PEERS_SETTLED_BIT;
-    stopper != 0 && stopper == crate::ke::pcr::current_processor() + 1
+    stopper != 0 && stopper == crate::kcore::pcr::current_processor() + 1
 }
 
 /// Whether this processor is the sole stopping processor AND every other online
 /// processor has acknowledged stop in [`STOPPED_MASK`]. Only when this returns
 /// `true` may fatal paths call `force_lock()` (`CONSOLE`, `MODULES`, `RECORDS`).
 pub(crate) fn peers_settled_here() -> bool {
-    let expected = (crate::ke::pcr::current_processor() + 1) | PEERS_SETTLED_BIT;
+    let expected = (crate::kcore::pcr::current_processor() + 1) | PEERS_SETTLED_BIT;
     STOPPER.load(Ordering::Acquire) == expected
 }
 
@@ -391,8 +391,8 @@ pub(crate) fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
 fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     // From here this processor is where it is, and nothing interrupts.
     // SAFETY: fatal bugcheck stop; raising to `HIGH_LEVEL` never returns.
-    unsafe { arch::set_irql(crate::ke::irql::HIGH_LEVEL) };
-    let here = crate::ke::pcr::current_processor() + 1;
+    unsafe { arch::set_irql(crate::kcore::irql::HIGH_LEVEL) };
+    let here = crate::kcore::pcr::current_processor() + 1;
     match STOPPER.compare_exchange(0, here, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {}
         // A second error on the processor that is stopping the system,
@@ -424,7 +424,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         }
     }
     let me_bit = 1u64.checked_shl(here - 1).unwrap_or(0);
-    let expected_mask = crate::ke::smp::online() & !me_bit;
+    let expected_mask = crate::kcore::smp::online() & !me_bit;
     let peers_settled = if expected_mask != 0 {
         arch::stop_others();
         // Wait (with a bounded spin timeout) for every other online CPU to
@@ -443,7 +443,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         true
     };
     if let Some(data) = data {
-        crate::ke::bugcheck::record(data);
+        crate::kcore::bugcheck::record(data);
     }
     if peers_settled {
         STOPPER.store(here | PEERS_SETTLED_BIT, Ordering::Release);
@@ -455,7 +455,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // SAFETY: peer CPUs settled; dumping fatal stack on stopping CPU.
         unsafe { dump_fatal_stack() };
         // SAFETY: peer CPUs settled; invoking registered bugcheck callbacks.
-        unsafe { crate::ke::bugcheck::run_callbacks() };
+        unsafe { crate::kcore::bugcheck::run_callbacks() };
     } else {
         // One or more peer CPUs did not acknowledge stop within the spin
         // budget (for example on arm64 with DAIF masked). Never call
@@ -485,7 +485,7 @@ pub(crate) fn dump_stack_trace(prefix: &str) {
         // SAFETY: `p` is 8-byte aligned within the live kernel stack.
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000
-            && let Some(m) = crate::ldr::module_containing(word)
+            && let Some(m) = crate::loader::module_containing(word)
         {
             let name = core::str::from_utf8(m.name()).unwrap_or("?");
             if name == "ntoskrnl.exe" {
@@ -526,7 +526,7 @@ unsafe fn dump_fatal_stack() {
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000
             // SAFETY: per caller contract, all other CPUs are stopped.
-            && let Some(loc) = unsafe { crate::ldr::try_locate_fatal(word) }
+            && let Some(loc) = unsafe { crate::loader::try_locate_fatal(word) }
         {
             if printed == 0 {
                 // SAFETY: per caller contract.
@@ -571,8 +571,8 @@ pub(crate) fn halt() -> ! {
 
 /// `NtDisplayString`: print a native user-mode UTF-16 message to the diagnostic console.
 pub(crate) fn display_string(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    string: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
+    string: crate::syscall::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> NtResult {
     let wide = string.capture_unicode_string()?;
     let text: alloc::string::String = char::decode_utf16(wide.iter().copied())
@@ -587,8 +587,8 @@ pub(crate) fn display_string(
 
 /// `NtDrawText`: draw native boot-time text (routed to the diagnostic console via `display_string`).
 pub(crate) fn draw_text(
-    rq: &crate::svc::capture::Requestor<'_>,
-    text: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    text: crate::syscall::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> NtResult {
     display_string(rq, text)
 }
@@ -596,7 +596,7 @@ pub(crate) fn draw_text(
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
 /// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
 pub(crate) fn query_debug_filter_state(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
 ) -> NtResult {
@@ -612,12 +612,14 @@ pub(crate) fn query_debug_filter_state(
 /// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
 /// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
 pub(crate) fn set_debug_filter_state(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
     state: u8,
 ) -> NtResult {
-    if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
+    if rq.is_user()
+        && !crate::security::access::has_privilege_id(nk_security::token::SE_DEBUG_PRIVILEGE, rq)
+    {
         return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED));
     }
     NtSuccess::from_status(crate::rtl::print::DbgSetDebugFilterState(
@@ -630,13 +632,13 @@ pub(crate) fn set_debug_filter_state(
 /// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
 /// attached; returns `STATUS_DEBUGGER_INACTIVE`.
 pub(crate) fn system_debug_control(
-    _rq: &crate::svc::capture::Requestor<'_>,
+    _rq: &crate::syscall::capture::Requestor<'_>,
     _command: u32,
-    input_buffer: crate::svc::capture::Unsupported,
+    input_buffer: crate::syscall::capture::Unsupported,
     _input_buffer_length: u32,
-    output_buffer: crate::svc::capture::Unsupported,
+    output_buffer: crate::syscall::capture::Unsupported,
     _output_buffer_length: u32,
-    return_length: crate::svc::capture::Unsupported,
+    return_length: crate::syscall::capture::Unsupported,
 ) -> NtResult {
     input_buffer.ignore("kernel debugger inactive; always returns STATUS_DEBUGGER_INACTIVE");
     output_buffer.ignore("kernel debugger inactive; always returns STATUS_DEBUGGER_INACTIVE");

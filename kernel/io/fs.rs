@@ -17,9 +17,9 @@
 #![allow(non_snake_case)]
 
 use super::{device, irp};
-use crate::ke::{self, Rank, SpinLock};
-use crate::mm::pool::PoolArc;
-use crate::ob::object::{self, ObRef};
+use crate::kcore::{self, Rank, SpinLock};
+use crate::memory::pool::PoolArc;
+use crate::object::object::{self, ObRef};
 use alloc::vec::Vec;
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
@@ -35,7 +35,7 @@ const TAG_FS_NOTIFY: u32 = u32::from_le_bytes(*b"IoFn");
 struct FsNotification {
     driver: usize,
     callback: usize,
-    rundown: crate::ex::rundown::Rundown,
+    rundown: crate::executive::rundown::Rundown,
 }
 
 /// The registered file systems' control devices, each queue in the
@@ -78,7 +78,7 @@ fn index(queue: Queue) -> usize {
 /// # Safety
 /// `device` is a live control device of a file system driver.
 pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
-    ke::irql::expect_passive("IoRegisterFileSystem");
+    kcore::irql::expect_passive("IoRegisterFileSystem");
     // SAFETY: per the contract.
     let dev = unsafe { device::DevPtr::from_raw(device) };
     let queue = rules::registration_queue(dev.device_type());
@@ -112,7 +112,7 @@ pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT)
 /// RAII holder for snapshotted FS-change notification entries so every
 /// `RundownGuard` (dropped before its `Arc<FsNotification>`) and the snapshot
 /// `Vec` are released on both normal return and SEH unwind.
-struct ActiveFsNotifies(Vec<Option<crate::ex::rundown::ArcRundownGuard<FsNotification>>>);
+struct ActiveFsNotifies(Vec<Option<crate::executive::rundown::ArcRundownGuard<FsNotification>>>);
 
 impl Drop for ActiveFsNotifies {
     fn drop(&mut self) {
@@ -127,7 +127,7 @@ impl Drop for ActiveFsNotifies {
 /// # Safety
 /// `device` is a live control device object.
 unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
-    let entries: Vec<Option<crate::ex::rundown::ArcRundownGuard<FsNotification>>> = {
+    let entries: Vec<Option<crate::executive::rundown::ArcRundownGuard<FsNotification>>> = {
         let database = DATABASE.lock();
         let mut out = Vec::new();
         if out.try_reserve_exact(database.notifications.len()).is_err() {
@@ -135,7 +135,9 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         }
         for entry in &database.notifications {
             if let Some(guard) =
-                crate::ex::rundown::ArcRundownGuard::try_acquire(entry.clone(), |e| &e.rundown)
+                crate::executive::rundown::ArcRundownGuard::try_acquire(entry.clone(), |e| {
+                    &e.rundown
+                })
             {
                 out.push(Some(guard));
             }
@@ -145,7 +147,7 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
     if entries.is_empty() {
         return;
     }
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         core::cell::RefCell::new(ActiveFsNotifies(entries)),
         |active_entries| {
             let count = active_entries.borrow().0.len();
@@ -157,10 +159,10 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
                 // by the entry's `ArcRundownGuard`; `ActiveFsNotifies` drops remaining
                 // guards and frees the snapshot `Vec` on normal return or SEH unwind.
                 unsafe {
-                    crate::ke::seh::call(
+                    crate::kcore::seh::call(
                         cb,
                         [device.addr(), usize::from(active), 0, 0],
-                        &crate::ke::seh::Guard::Nothing,
+                        &crate::kcore::seh::Guard::Nothing,
                     );
                 }
                 let done = active_entries.borrow_mut().0[idx].take();
@@ -193,7 +195,7 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         FsNotification {
             driver: driver.addr(),
             callback: routine as *const () as usize,
-            rundown: crate::ex::rundown::Rundown::new(),
+            rundown: crate::executive::rundown::Rundown::new(),
         },
     ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -233,11 +235,11 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
             }
         }
     }
-    let routine = crate::ke::seh::DriverFn::some(routine);
-    crate::ke::seh::drop_on_unwind(
+    let routine = crate::kcore::seh::DriverFn::some(routine);
+    crate::kcore::seh::drop_on_unwind(
         core::cell::RefCell::new(DevRefs(core::mem::take(&mut existing))),
         |refs| {
-            use crate::ke::seh::{DriverCall, Guard};
+            use crate::kcore::seh::{DriverCall, Guard};
             loop {
                 let Some(dev) = refs.borrow().0.last().copied() else {
                     break;
@@ -352,7 +354,7 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
 /// # Safety
 /// `device` was registered with `IoRegisterFileSystem`.
 pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
-    ke::irql::expect_passive("IoUnregisterFileSystem");
+    kcore::irql::expect_passive("IoUnregisterFileSystem");
     let removed = {
         let mut database = DATABASE.lock();
         let mut removed = false;
@@ -378,7 +380,7 @@ pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJEC
 
 /// Report a step of the mount path under `trace=mount`.
 pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
-    if crate::kd::trace_mount() {
+    if crate::debug::trace_mount() {
         kprintln!("mount: {what}");
     }
 }
@@ -430,23 +432,23 @@ pub(crate) unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> 
             // SAFETY: `self.device` is live and `DeviceLock` was acquired before constructing `Self`.
             unsafe {
                 let lock = device::DevPtr::from_raw(self.device).device_lock_ptr();
-                ke::wait::set_event_raw(lock, 0);
+                kcore::wait::set_event_raw(lock, 0);
             }
         }
     }
     if DATABASE.lock().shut_down {
         return STATUS_TOO_LATE;
     }
-    let crit = ke::mutex::CriticalRegionGuard::enter();
+    let crit = kcore::mutex::CriticalRegionGuard::enter();
     // SAFETY: per the contract; the device lock is a synchronization
     // event in the device, which outlives the wait.
     unsafe {
         let lock = device::DevPtr::from_raw(real).device_lock_ptr();
-        ke::wait::wait(Some(lock.cast()), None);
+        kcore::wait::wait(Some(lock.cast()), None);
     }
     // Tuple elements drop left-to-right: release `DeviceLock` before leaving
     // the critical region on both normal return and SEH unwind.
-    ke::seh::drop_on_unwind((DeviceLockGuard { device: real }, crit), |_| {
+    kcore::seh::drop_on_unwind((DeviceLockGuard { device: real }, crit), |_| {
         // SAFETY: `real` is live and its `DeviceLock` is held.
         unsafe { mount_locked(real, allow_raw) }
     })
@@ -483,7 +485,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
         }
         real_dev.clear_flags(DO_VERIFY_VOLUME);
         let target_ref = device::attached_device_ref(&real_dev);
-        ke::seh::drop_on_unwind(target_ref, |target_guard| {
+        kcore::seh::drop_on_unwind(target_ref, |target_guard| {
             let target = target_guard.as_ptr();
             let queue = index(rules::mount_queue(real_dev.device_type()));
             let raw_block = flags & VPB_RAW_MOUNT != 0;
@@ -542,7 +544,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                 // so reload `real_dev.vpb()` on every iteration rather than reusing the
                 // block pointer captured before the walk.
                 let vpb = real_dev.vpb();
-                let step = ke::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
+                let step = kcore::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
                     let cdo = cdo_guard.0;
                     let (answer, information) = ask(cdo, target, vpb, allow_raw);
                     status = answer;
@@ -680,7 +682,7 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
 /// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
 /// the running thread's `ETHREAD.TopLevelIrp`.
 pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
-    let slot = ke::thread::object_field::<*mut IRP>(ke::thread::current(), TOP_LEVEL_IRP);
+    let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.read() }
 }
@@ -690,7 +692,7 @@ pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
 /// # Safety
 /// Any value: the slot is the file system's to interpret.
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
-    let slot = ke::thread::object_field::<*mut IRP>(ke::thread::current(), TOP_LEVEL_IRP);
+    let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.write(value) };
 }
@@ -702,9 +704,9 @@ pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
 /// # Safety
 /// `thread` is a live thread.
 pub(crate) unsafe extern "C" fn IoGetDeviceToVerify(
-    thread: *mut ke::thread::Thread,
+    thread: *mut kcore::thread::Thread,
 ) -> *mut DEVICE_OBJECT {
-    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
     // SAFETY: per the contract.
     unsafe { slot.read() }
 }
@@ -714,10 +716,10 @@ pub(crate) unsafe extern "C" fn IoGetDeviceToVerify(
 /// # Safety
 /// `thread` is a live thread.
 pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
-    thread: *mut ke::thread::Thread,
+    thread: *mut kcore::thread::Thread,
     device: *mut DEVICE_OBJECT,
 ) {
-    let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
     // SAFETY: per the contract.
     unsafe { slot.write(device) };
 }
@@ -727,8 +729,8 @@ pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut ke::thread::Thread) -> u8 {
-    let flags = ke::thread::object_field::<u32>(thread, MISC_FLAGS);
+pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut kcore::thread::Thread) -> u8 {
+    let flags = kcore::thread::object_field::<u32>(thread, MISC_FLAGS);
     // SAFETY: per the contract.
     u8::from(unsafe { flags.read() } & MISC_FLAG_SYSTEM_THREAD != 0)
 }

@@ -10,7 +10,7 @@
 #![allow(non_snake_case)]
 
 use super::splay::{RtlDelete, RtlSplay};
-use crate::ke::seh::{DriverCall, DriverFn, Guard};
+use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};

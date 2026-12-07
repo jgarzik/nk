@@ -15,7 +15,7 @@
 //! an "ISA" key before these two; NK describes no ISA bus.
 
 use super::platform;
-use crate::cm;
+use crate::registry;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_hal::description::{self, Range};
@@ -43,7 +43,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
     // the direct map covers and nothing writes.
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
-            crate::mm::phys_to_virt(info.mmap_phys),
+            crate::memory::phys_to_virt(info.mmap_phys),
             info.mmap_len as usize,
         )
     }?;
@@ -52,7 +52,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
     ranges.try_reserve_exact(regions().count()).ok()?;
     ranges.extend(regions().map(|region| Range {
         base: region.phys,
-        length: region.pages * crate::mm::PAGE_SIZE as u64,
+        length: region.pages * crate::memory::PAGE_SIZE as u64,
         kind: description::e820_kind(region.kind),
     }));
     let size = description::acpi_bios(root, ranges.iter().copied(), &mut []);
@@ -68,7 +68,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
 pub(crate) fn publish() -> Result<(), &'static str> {
     const FAILED: &str = "the machine's description could not be written to the registry";
     let adapter = |number: u32, identifier: &str, configuration: &[u8]| {
-        cm::write_path(
+        registry::write_path(
             &alloc::format!("{SYSTEM}\\MultifunctionAdapter\\{number}"),
             &[
                 (
@@ -99,9 +99,9 @@ pub(crate) fn publish() -> Result<(), &'static str> {
     // construct `PROCESSOR_IDENTIFIER` in the system environment block).
     let (cpu_ident, cpu_vendor, cpu_mhz) = crate::arch::cpu_description();
     let mhz = cpu_mhz.to_le_bytes();
-    let count = crate::ke::smp::online_count().max(1);
+    let count = crate::kcore::smp::online_count().max(1);
     for cpu in 0..count {
-        cm::write_path(
+        registry::write_path(
             &alloc::format!("{SYSTEM}\\CentralProcessor\\{cpu}"),
             &[
                 ("Identifier", REG_SZ, &wide(&cpu_ident)),
@@ -115,7 +115,7 @@ pub(crate) fn publish() -> Result<(), &'static str> {
         && info.is_ramdisk()
     {
         let raw = loader_reserved_resource_list(info.ramdisk.phys, info.ramdisk.size);
-        cm::write_path(LOADER_RESERVED, &[(".Raw", REG_RESOURCE_LIST, &raw)])
+        registry::write_path(LOADER_RESERVED, &[(".Raw", REG_RESOURCE_LIST, &raw)])
             .map_err(|_| FAILED)?;
         kprintln!(
             "hal: published Loader Reserved RAM disk ({:#x}, {:#x} bytes)",
@@ -180,7 +180,7 @@ pub(crate) unsafe extern "C" fn IoQueryDeviceDescription(
     callout_routine: *const c_void,
     _context: *mut c_void,
 ) -> NTSTATUS {
-    crate::ke::irql::expect_passive("IoQueryDeviceDescription");
+    crate::kcore::irql::expect_passive("IoQueryDeviceDescription");
     if callout_routine.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -191,11 +191,12 @@ pub(crate) unsafe extern "C" fn IoQueryDeviceDescription(
 /// For the self-tests: the keys are there and say what the machine is.
 pub(crate) fn test() -> Result<(), &'static str> {
     let key = |number: u32| alloc::format!("{SYSTEM}\\MultifunctionAdapter\\{number}");
-    let (kind, identifier) = cm::read(&key(0), "Identifier").map_err(|_| "no ACPI BIOS key")?;
+    let (kind, identifier) =
+        registry::read(&key(0), "Identifier").map_err(|_| "no ACPI BIOS key")?;
     if kind != REG_SZ || identifier != wide("ACPI BIOS") {
         return Err("the first adapter is not the ACPI BIOS");
     }
-    let (kind, data) = cm::read(&key(0), "Configuration Data").map_err(|_| "no data")?;
+    let (kind, data) = registry::read(&key(0), "Configuration Data").map_err(|_| "no data")?;
     let word = |at: usize| {
         data.get(at..at + 8)
             .and_then(|b| b.try_into().ok())
@@ -222,8 +223,8 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if !whole {
         return Err("a range of the memory map is malformed");
     }
-    let (_, identifier) = cm::read(&key(1), "Identifier").map_err(|_| "no PCI key")?;
-    let (_, data) = cm::read(&key(1), "Configuration Data").map_err(|_| "no PCI data")?;
+    let (_, identifier) = registry::read(&key(1), "Identifier").map_err(|_| "no PCI key")?;
+    let (_, data) = registry::read(&key(1), "Configuration Data").map_err(|_| "no PCI data")?;
     if identifier != wide("PCI") || data != description::empty_bus(5) {
         return Err("the PCI key does not describe an undescribed PCI bus");
     }

@@ -6,16 +6,18 @@
 
 use super::sysdll::{self, MappedSysDll};
 use crate::arch;
-use crate::ke::thread;
-use crate::mm::{self, PAGE_SIZE};
-use crate::ob::object::ObRef;
+use crate::kcore::thread;
+use crate::memory::{self, PAGE_SIZE};
+use crate::object::object::ObRef;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
-use nk_mm::protect::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE};
-use nk_mm::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
+use nk_memory::protect::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE,
+};
+use nk_memory::vad::{ALLOC_GRANULARITY, USER_PROBE_VA};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::mm::SECTION_IMAGE_INFORMATION;
 use nk_ntabi::process as proc_layout;
@@ -35,7 +37,7 @@ const MIN_STACK_COMMIT: u64 = 16 * 1024;
 pub(crate) const MAX_MITIGATION_POLICIES: usize = 24;
 
 fn new_unsignaled_notification_event() -> Option<ObRef<nk_ntabi::ke::KEVENT>> {
-    crate::ob::create_notification_event_ref()
+    crate::object::create_notification_event_ref()
 }
 
 /// NK's per-process user-mode state stored inside [`super::process::Process`].
@@ -55,10 +57,10 @@ pub(crate) struct UserProcessState {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): one-shot latch guaranteeing single finalize_process_exit
     pub exit_finalized: AtomicBool,
     /// Authoritative thread-creation rundown gate: `create_thread` holds a
-    /// [`crate::ex::rundown::RundownGuard`] while setting up and publishing a
+    /// [`crate::executive::rundown::RundownGuard`] while setting up and publishing a
     /// new thread, and termination drains all in-flight holders via
     /// [`Self::drain_thread_creation`] before enumerating siblings.
-    pub thread_rundown: crate::ex::rundown::Rundown,
+    pub thread_rundown: crate::executive::rundown::Rundown,
     /// Notification event signaled once [`Self::thread_rundown`] has finished
     /// draining so concurrent terminators wait without polling.
     thread_rundown_done: ObRef<nk_ntabi::ke::KEVENT>,
@@ -72,10 +74,10 @@ impl UserProcessState {
     /// started (and once that caller finishes draining).
     pub(crate) fn drain_thread_creation(&self) -> bool {
         if self.thread_rundown.wait_for_release() {
-            crate::ob::event::signal_event_ref(&self.thread_rundown_done);
+            crate::object::event::signal_event_ref(&self.thread_rundown_done);
             true
         } else {
-            crate::ob::event::wait_event_ref(&self.thread_rundown_done);
+            crate::object::event::wait_event_ref(&self.thread_rundown_done);
             false
         }
     }
@@ -108,9 +110,9 @@ impl UserProcessState {
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
             exit_finalized: AtomicBool::new(false),
-            thread_rundown: crate::ex::rundown::Rundown::new(),
+            thread_rundown: crate::executive::rundown::Rundown::new(),
             thread_rundown_done,
-            cookie: crate::ex::entropy::random_u32() | 1,
+            cookie: crate::executive::entropy::random_u32() | 1,
         })
     }
 }
@@ -129,7 +131,7 @@ fn leaf_ascii_name(path: &str) -> [u8; proc_layout::IMAGE_FILE_NAME_LEN] {
 
 /// Allocate user virtual memory inside the currently attached process.
 fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
-    let (base, _) = crate::mm::vm::allocate_in_current_process(
+    let (base, _) = crate::memory::vm::allocate_in_current_process(
         0,
         size as u64,
         MEM_RESERVE | MEM_COMMIT,
@@ -146,10 +148,10 @@ unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_
     let byte_len = units.len().saturating_sub(1) * 2;
     let total_bytes = units.len() * 2;
     let addr = *cursor;
-    let dst =
-        mm::user::UserRange::from_allocation(addr, total_bytes).ok_or(STATUS_ACCESS_VIOLATION)?;
+    let dst = memory::user::UserRange::from_allocation(addr, total_bytes)
+        .ok_or(STATUS_ACCESS_VIOLATION)?;
     // SAFETY: `units` is a live UTF-16 slice of `total_bytes` bytes; `dst` is validated.
-    unsafe { mm::user::copy_to_user_raw(dst, units.as_ptr().cast::<u8>()) }
+    unsafe { memory::user::copy_to_user_raw(dst, units.as_ptr().cast::<u8>()) }
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
     *cursor = (addr + total_bytes as u64).next_multiple_of(8);
     Ok(UNICODE_STRING {
@@ -183,7 +185,7 @@ unsafe fn create_peb_in_attached(
         Some(p) => p.command_line.clone(),
         None => wide_nul(cmd_line),
     };
-    let winpe = crate::cm::is_winpe();
+    let winpe = crate::registry::is_winpe();
     let cur_dir_w = match caller_params.filter(|p| !p.current_dir.is_empty()) {
         Some(p) => p.current_dir.clone(),
         None => wide_nul(if winpe { "X:\\" } else { "C:\\" }),
@@ -265,8 +267,8 @@ unsafe fn create_peb_in_attached(
         };
         let env_va = cursor;
         let env_bytes = env_w.len() * 2;
-        mm::user::copy_to_user_raw(
-            mm::user::UserRange::from_allocation(env_va, env_bytes)
+        memory::user::copy_to_user_raw(
+            memory::user::UserRange::from_allocation(env_va, env_bytes)
                 .ok_or(STATUS_ACCESS_VIOLATION)?,
             env_w.as_ptr().cast::<u8>(),
         )
@@ -314,11 +316,13 @@ unsafe fn create_peb_in_attached(
         params.ShowWindowFlags = cp.show_window_flags;
     }
 
-    let params_dst =
-        mm::user::UserRange::from_allocation(params_va, size_of::<RTL_USER_PROCESS_PARAMETERS>())
-            .ok_or(STATUS_ACCESS_VIOLATION)?;
+    let params_dst = memory::user::UserRange::from_allocation(
+        params_va,
+        size_of::<RTL_USER_PROCESS_PARAMETERS>(),
+    )
+    .ok_or(STATUS_ACCESS_VIOLATION)?;
     // SAFETY: `params` is a fully zero-initialized kernel struct; `params_dst` is validated.
-    unsafe { mm::user::copy_to_user_raw(params_dst, (&raw const params).cast::<u8>()) }
+    unsafe { memory::user::copy_to_user_raw(params_dst, (&raw const params).cast::<u8>()) }
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
     #[expect(
@@ -336,7 +340,7 @@ unsafe fn create_peb_in_attached(
     peb.OemCodePageData = core::ptr::with_exposed_provenance_mut(sysdll.oem_cp_va as usize);
     peb.UnicodeCaseTableData =
         core::ptr::with_exposed_provenance_mut(sysdll.unicode_case_va as usize);
-    peb.NumberOfProcessors = crate::ke::smp::online_count() as u32;
+    peb.NumberOfProcessors = crate::kcore::smp::online_count() as u32;
     peb.CriticalSectionTimeout = -25_920_000_000_000; // 30 days relative
     peb.HeapSegmentReserve = 0x10_0000;
     peb.HeapSegmentCommit = 0x2000;
@@ -349,14 +353,14 @@ unsafe fn create_peb_in_attached(
     peb.ImageSubsystem = image_info.SubSystemType;
     peb.ImageSubsystemMajorVersion = u32::from(image_info.SubSystemMajorVersion);
     peb.ImageSubsystemMinorVersion = u32::from(image_info.SubSystemMinorVersion);
-    peb.ActiveProcessAffinityMask = crate::ke::smp::online() as usize;
+    peb.ActiveProcessAffinityMask = crate::kcore::smp::online() as usize;
     peb.SessionId = session_id;
     peb.MinimumStackCommit = 0;
 
-    let peb_dst = mm::user::UserRange::from_allocation(peb_va, size_of::<PEB>())
+    let peb_dst = memory::user::UserRange::from_allocation(peb_va, size_of::<PEB>())
         .ok_or(STATUS_ACCESS_VIOLATION)?;
     // SAFETY: `peb` is a fully zero-initialized kernel struct; `peb_dst` is validated.
-    unsafe { mm::user::copy_to_user_raw(peb_dst, (&raw const peb).cast::<u8>()) }
+    unsafe { memory::user::copy_to_user_raw(peb_dst, (&raw const peb).cast::<u8>()) }
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
     Ok((peb_va, params_va))
@@ -404,7 +408,7 @@ pub(crate) fn create_process_with_params(
     session_id: u32,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     // SAFETY: internal kernel-mode process creation path.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     create_process_with_params_as(
         image_path,
         caller_params,
@@ -429,8 +433,8 @@ pub(crate) fn create_process_with_params_as(
     parent: &super::process::Process,
     inherit_handles: bool,
     session_id: u32,
-    rq: &crate::svc::capture::Requestor<'_>,
-    explicit_token: Option<ObRef<crate::se::token::TokenBody>>,
+    rq: &crate::syscall::capture::Requestor<'_>,
+    explicit_token: Option<ObRef<crate::security::token::TokenBody>>,
     explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
@@ -440,10 +444,10 @@ pub(crate) fn create_process_with_params_as(
         .headers()
         .entry_rva;
     let image_path_w: Vec<u16> = image_path.encode_utf16().collect();
-    let exe_sec = mm::view::create_image_section_from_bytes(&image_path_w, &exe_bytes)?;
+    let exe_sec = memory::view::create_image_section_from_bytes(&image_path_w, &exe_bytes)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let image_info =
-        unsafe { mm::view::image_info(exe_sec.as_ptr()) }.ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
+        unsafe { memory::view::image_info(exe_sec.as_ptr()) }.ok_or(STATUS_INVALID_IMAGE_FORMAT)?;
 
     let short_name = leaf_ascii_name(image_path);
     let short_len = short_name
@@ -468,7 +472,7 @@ pub(crate) fn create_process_with_params_as(
     let space = proc_ref.space().ok_or(STATUS_UNSUCCESSFUL)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
     let (image_base, _, _) = unsafe {
-        mm::view::map_view_in_space(
+        memory::view::map_view_in_space(
             exe_sec.as_ptr(),
             space,
             0,
@@ -508,7 +512,7 @@ pub(crate) fn create_process_with_params_as(
     })?;
 
     // Record `EPROCESS` user fields and `UserProcessState`.
-    let cookie = crate::ex::entropy::random_u32() | 1;
+    let cookie = crate::executive::entropy::random_u32() | 1;
     let cmd_w: Vec<u16> = match caller_params.filter(|p| !p.command_line.is_empty()) {
         Some(p) => {
             let len = p
@@ -533,7 +537,7 @@ pub(crate) fn create_process_with_params_as(
         cmd_line: cmd_w,
         active_threads: AtomicU32::new(0),
         exit_finalized: AtomicBool::new(false),
-        thread_rundown: crate::ex::rundown::Rundown::new(),
+        thread_rundown: crate::executive::rundown::Rundown::new(),
         thread_rundown_done,
         cookie,
     });
@@ -594,8 +598,8 @@ struct UserThreadStart {
 
 /// Pending user-thread startup records indexed by slot number so
 /// `user_thread_trampoline` never casts an integer argument back into a pointer.
-static PENDING_USER_STARTS: crate::ke::SpinLock<alloc::vec::Vec<Option<UserThreadStart>>> =
-    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, alloc::vec::Vec::new());
+static PENDING_USER_STARTS: crate::kcore::SpinLock<alloc::vec::Vec<Option<UserThreadStart>>> =
+    crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, alloc::vec::Vec::new());
 
 fn store_user_start(start: UserThreadStart) -> Result<usize, NTSTATUS> {
     let mut slots = PENDING_USER_STARTS.lock();
@@ -673,7 +677,7 @@ pub(crate) fn create_thread(
         .thread_rundown
         .try_acquire()
         .ok_or(STATUS_PROCESS_IS_TERMINATING)?;
-    crate::ke::seh::drop_on_unwind(create_guard, |_| {
+    crate::kcore::seh::drop_on_unwind(create_guard, |_| {
         let sysdll = state.sysdll;
         let peb_va = state.peb_va;
         const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -709,7 +713,7 @@ pub(crate) fn create_thread(
             // SAFETY: `th` is unstarted and unpublished; install any caller-supplied SD
             // before `publish_cid` and create-notify dispatch so the thread is never
             // globally visible with a less-restrictive default SD.
-            if !unsafe { crate::ob::security::set(th.as_ptr().cast(), sd_bytes) } {
+            if !unsafe { crate::object::security::set(th.as_ptr().cast(), sd_bytes) } {
                 th.discard();
                 let _ = take_user_start(start_slot);
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -727,19 +731,20 @@ pub(crate) fn create_thread(
                 let mut teb_alloc_va: Option<u64> = None;
                 let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
                     // 1. Reserve full stack region.
-                    let (stack_reserve_lo, res_sz) = crate::mm::vm::allocate_in_current_process(
-                        0,
-                        reserve,
-                        MEM_RESERVE,
-                        PAGE_READWRITE,
-                    )?;
+                    let (stack_reserve_lo, res_sz) =
+                        crate::memory::vm::allocate_in_current_process(
+                            0,
+                            reserve,
+                            MEM_RESERVE,
+                            PAGE_READWRITE,
+                        )?;
                     stack_alloc_va = Some(stack_reserve_lo);
                     let stack_top = stack_reserve_lo + res_sz;
                     let commit_lo = stack_top - commit;
                     let guard_va = commit_lo - PAGE_SIZE as u64;
 
                     // 2. Commit top `commit` bytes RW.
-                    let _ = crate::mm::vm::allocate_in_current_process(
+                    let _ = crate::memory::vm::allocate_in_current_process(
                         commit_lo,
                         commit,
                         MEM_COMMIT,
@@ -747,7 +752,7 @@ pub(crate) fn create_thread(
                     )?;
 
                     // 3. Commit 1 guard page directly below `commit_lo`.
-                    let _ = crate::mm::vm::allocate_in_current_process(
+                    let _ = crate::memory::vm::allocate_in_current_process(
                         guard_va,
                         PAGE_SIZE as u64,
                         MEM_COMMIT,
@@ -807,8 +812,8 @@ pub(crate) fn create_thread(
                     }
                     // SAFETY: `teb` is a live initialized `TEB` of `size_of::<TEB>()` bytes.
                     unsafe {
-                        mm::user::copy_to_user_raw(
-                            mm::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
+                        memory::user::copy_to_user_raw(
+                            memory::user::UserRange::from_allocation(teb_va, size_of::<TEB>())
                                 .ok_or(STATUS_ACCESS_VIOLATION)?,
                             (&raw const teb).cast::<u8>(),
                         )
@@ -836,8 +841,8 @@ pub(crate) fn create_thread(
                     ctx.FltSave.ControlWord = 0x027F;
                     ctx.FltSave.MxCsr = 0x1F80;
                     ctx.FltSave.MxCsr_Mask = 0xFFFF;
-                    mm::user::write_pod_user(
-                        mm::user::UserPtr::<CONTEXT>::from_u64(ctx_va)
+                    memory::user::write_pod_user(
+                        memory::user::UserPtr::<CONTEXT>::from_u64(ctx_va)
                             .ok_or(STATUS_ACCESS_VIOLATION)?,
                         &ctx,
                     )
@@ -850,12 +855,20 @@ pub(crate) fn create_thread(
                 })();
                 if r.is_err() {
                     if let Some(va) = teb_alloc_va {
-                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE)
-                            .ok();
+                        crate::memory::vm::free_in_current_process(
+                            va,
+                            0,
+                            nk_memory::protect::MEM_RELEASE,
+                        )
+                        .ok();
                     }
                     if let Some(va) = stack_alloc_va {
-                        crate::mm::vm::free_in_current_process(va, 0, nk_mm::protect::MEM_RELEASE)
-                            .ok();
+                        crate::memory::vm::free_in_current_process(
+                            va,
+                            0,
+                            nk_memory::protect::MEM_RELEASE,
+                        )
+                        .ok();
                     }
                 }
                 r
@@ -934,7 +947,7 @@ pub(crate) fn terminate_other_threads(
         let th = th_ref.as_ptr();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th` is a dispatcher object.
-            let st = unsafe { crate::ke::wait::wait(Some(th.cast()), Some(timeout)) as i32 };
+            let st = unsafe { crate::kcore::wait::wait(Some(th.cast()), Some(timeout)) as i32 };
             if st != STATUS_SUCCESS {
                 all_exited = false;
             }
@@ -961,7 +974,7 @@ fn finalize_process_exit(proc: &super::process::Process) {
     // Close user handles while `W32PROCESS` and user mappings are still
     // intact so `DesktopCloseProcedure` / `WindowStationCloseProcedure`
     // observe a valid Win32 process state.
-    crate::ob::handle::close_all_handles(proc);
+    crate::object::handle::close_all_handles(proc);
     // Run Win32 process teardown after every thread has finished
     // `win32::on_thread_exit` and before `clean_user_mappings` removes the
     // user address space.
@@ -978,8 +991,8 @@ fn finalize_process_exit(proc: &super::process::Process) {
     // SAFETY: `create_info` is `None`.
     unsafe { super::notify::dispatch_process(proc, parent_pid, pid, None) };
     super::job::on_process_exit(proc);
-    crate::ex::wnf::on_process_exit(pid);
-    crate::etw::trace::on_process_exit(pid);
+    crate::executive::wnf::on_process_exit(pid);
+    crate::tracing::trace::on_process_exit(pid);
     proc.signal_exit();
 }
 
@@ -1047,7 +1060,7 @@ pub(crate) fn request_terminate_current_process(exit_status: NTSTATUS) {
     }
     // SAFETY: `proc_ptr` is kept alive by `me`; `Process` is a `SafeBody`.
     let proc = unsafe { &*proc_ptr };
-    if crate::kd::trace_miss() {
+    if crate::debug::trace_miss() {
         let pid = proc.pid();
         let name_buf = proc.image_file_name();
         let end = name_buf
@@ -1079,7 +1092,7 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     }
     // SAFETY: `me` is the exiting running thread.
     unsafe {
-        crate::ex::tp::on_thread_exit(me);
+        crate::executive::tp::on_thread_exit(me);
         super::win32::on_thread_exit(me);
     }
     crate::alpc::notify_thread_terminated(me.addr());
@@ -1176,8 +1189,8 @@ pub(crate) fn update_peb_session_id(proc: &super::process::Process, session_id: 
     super::process::with_attached_process(proc, |_| {
         let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
         let bytes = session_id.to_le_bytes();
-        if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {
-            crate::mm::user::copy_to_user(dst, &bytes).ok();
+        if let Some(dst) = crate::memory::user::UserRange::from_allocation(field_va, bytes.len()) {
+            crate::memory::user::copy_to_user(dst, &bytes).ok();
         }
     });
 }

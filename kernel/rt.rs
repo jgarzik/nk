@@ -9,7 +9,7 @@
 //! memory had run out. That is how the tests reach the paths taken when
 //! the pool gives nothing, which a pool with memory never takes.
 
-use crate::mm::pool;
+use crate::memory::pool;
 use core::alloc::{GlobalAlloc, Layout};
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -35,7 +35,7 @@ static REFUSED: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn watch(refuse: u32) {
     MADE.store(0, Ordering::Relaxed);
     REFUSED.store(refuse, Ordering::Relaxed);
-    WATCHED.store(crate::ke::pcr::current_thread(), Ordering::Release);
+    WATCHED.store(crate::kcore::pcr::current_thread(), Ordering::Release);
 }
 
 /// End the watch. Returns the allocations the thread asked for
@@ -50,7 +50,7 @@ pub(crate) fn unwatch() -> u32 {
 #[cfg(feature = "selftest")]
 fn refused() -> bool {
     let watched = WATCHED.load(Ordering::Acquire);
-    if watched.is_null() || watched != crate::ke::pcr::current_thread() {
+    if watched.is_null() || watched != crate::kcore::pcr::current_thread() {
         return false;
     }
     MADE.fetch_add(1, Ordering::Relaxed) + 1 == REFUSED.load(Ordering::Relaxed)
@@ -77,12 +77,12 @@ struct PoolAllocator;
 // small block gives.
 unsafe impl GlobalAlloc for PoolAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.align() > crate::mm::PAGE_SIZE || refused() {
+        if layout.align() > crate::memory::PAGE_SIZE || refused() {
             return core::ptr::null_mut();
         }
         // Anything stricter than 16 bytes takes the page-aligned path.
         let size = if layout.align() > 16 {
-            layout.size().max(crate::mm::PAGE_SIZE)
+            layout.size().max(crate::memory::PAGE_SIZE)
         } else {
             layout.size()
         };

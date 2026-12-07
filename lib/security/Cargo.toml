@@ -1,5 +1,5 @@
 [package]
-name = "nk-se"
+name = "nk-security"
 description = "Security identifiers, access lists and security descriptors as bytes"
 version.workspace = true
 edition.workspace = true

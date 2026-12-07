@@ -1,7 +1,7 @@
 //! Parts of Windows NK runs without, the debug message filter and the
 //! stack probe, through the routines drivers import.
 
-use crate::ex::{absent, vsl};
+use crate::executive::{absent, vsl};
 use crate::rtl::print;
 use crate::test::{Group, Report};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -171,8 +171,8 @@ extern "C" fn power_handler() {
 static POWER_HANDLER_CALLS: AtomicU32 = AtomicU32::new(0);
 
 fn no_debugger() -> Result<(), &'static str> {
-    use crate::kd::debugger;
-    use crate::ke::irql;
+    use crate::debug::debugger;
+    use crate::kcore::irql;
     // The debugger's lock is a real one.
     let before = irql::current();
     let mut old = 0xFFu8;
@@ -216,14 +216,14 @@ fn no_debugger() -> Result<(), &'static str> {
 }
 
 fn sysinfo_with_input() -> Result<(), &'static str> {
-    use crate::svc::nt::NtQuerySystemInformationEx as query;
+    use crate::syscall::nt::NtQuerySystemInformationEx as query;
     use nk_ntabi::interrupt::GROUP_AFFINITY;
     use nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH;
     use nk_ntabi::sysinfo::{
         GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
         SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
     };
-    let online = crate::ke::smp::online();
+    let online = crate::kcore::smp::online();
     let mut length = 0u32;
     let numa = 1u32;
     let group = 4u32;
@@ -347,7 +347,7 @@ fn sysinfo_with_input() -> Result<(), &'static str> {
 }
 
 fn etw_nobody_listens() -> Result<(), &'static str> {
-    use crate::etw;
+    use crate::tracing;
     use nk_ntabi::etw::{EVENT_DESCRIPTOR, GUID};
     use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_NOT_SUPPORTED};
     let provider = GUID {
@@ -362,7 +362,7 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
     let mut handle = 0u64;
     // SAFETY: a GUID and a place for the handle in locals; no callback.
     let status = unsafe {
-        etw::EtwRegister(
+        tracing::EtwRegister(
             &raw const provider,
             None,
             core::ptr::null_mut(),
@@ -372,30 +372,30 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
     if status != STATUS_SUCCESS {
         return Err("a provider was not registered");
     }
-    let written = etw::EtwWrite(
+    let written = tracing::EtwWrite(
         handle,
         &raw const event,
         core::ptr::null(),
         0,
         core::ptr::null(),
     );
-    let enabled = etw::EtwEventEnabled(handle, &raw const event);
-    let unregistered = etw::EtwUnregister(handle);
+    let enabled = tracing::EtwEventEnabled(handle, &raw const event);
+    let unregistered = tracing::EtwUnregister(handle);
     if written != STATUS_SUCCESS || enabled != 0 || unregistered != STATUS_SUCCESS {
         return Err("an event nobody listens for was not dropped with success");
     }
-    if etw::EtwWrite(
+    if tracing::EtwWrite(
         handle,
         &raw const event,
         core::ptr::null(),
         0,
         core::ptr::null(),
     ) != STATUS_INVALID_HANDLE
-        || etw::EtwEventEnabled(0, &raw const event) != 0
+        || tracing::EtwEventEnabled(0, &raw const event) != 0
     {
         return Err("a handle that names no provider was written through");
     }
-    if etw::WmiTraceMessageVa(1, 0, &raw const provider, 10, core::ptr::null())
+    if tracing::WmiTraceMessageVa(1, 0, &raw const provider, 10, core::ptr::null())
         != STATUS_INVALID_HANDLE
     {
         return Err("a message was traced to a session that does not exist");
@@ -406,8 +406,8 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
     let mut second = provider;
     // SAFETY: GUIDs in locals.
     unsafe {
-        if etw::EtwActivityIdControl(3, &raw mut first) != STATUS_SUCCESS
-            || etw::EtwActivityIdControl(3, &raw mut second) != STATUS_SUCCESS
+        if tracing::EtwActivityIdControl(3, &raw mut first) != STATUS_SUCCESS
+            || tracing::EtwActivityIdControl(3, &raw mut second) != STATUS_SUCCESS
             || first == second
             || first == provider
         {
@@ -415,7 +415,7 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
         }
         let kept = second;
         for code in [1, 2, 4, 5, 0] {
-            if etw::EtwActivityIdControl(code, &raw mut second) != STATUS_NOT_SUPPORTED {
+            if tracing::EtwActivityIdControl(code, &raw mut second) != STATUS_NOT_SUPPORTED {
                 return Err("a system thread was given an activity id of its own");
             }
         }
@@ -427,7 +427,7 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
 }
 
 fn no_notification_states() -> Result<(), &'static str> {
-    use crate::ex::wnf;
+    use crate::executive::wnf;
     use nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND;
     // A well-known name NK's registry does not list, and a temporary
     // one, which no registry lists.
@@ -440,7 +440,7 @@ fn no_notification_states() -> Result<(), &'static str> {
     // SAFETY: names, and room for what is never written, in locals.
     unsafe {
         for name in [well_known, temporary] {
-            if crate::svc::zw::ZwQueryWnfStateData(
+            if crate::syscall::zw::ZwQueryWnfStateData(
                 &raw const name,
                 core::ptr::null(),
                 core::ptr::null_mut(),
@@ -473,9 +473,9 @@ fn no_notification_states() -> Result<(), &'static str> {
 /// tables, as `acpi.sys` does, and takes it back: once per signature,
 /// by its own driver object, which is referenced meanwhile.
 fn firmware_provider() -> Result<(), &'static str> {
-    use crate::ex::firmware::test_provider;
-    use crate::ob::object;
-    use crate::svc::zw::ZwSetSystemInformation;
+    use crate::executive::firmware::test_provider;
+    use crate::object::object;
+    use crate::syscall::zw::ZwSetSystemInformation;
     use nk_ntabi::sysinfo::{
         SYSTEM_FIRMWARE_TABLE_HANDLER, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
     };

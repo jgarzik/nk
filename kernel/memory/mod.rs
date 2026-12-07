@@ -29,8 +29,8 @@ pub(crate) mod writer;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
-use nk_ke::BootOnce;
-use nk_mm::frames::{Layout, LayoutError, Within};
+use nk_kcore::BootOnce;
+use nk_memory::frames::{Layout, LayoutError, Within};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
 
@@ -250,7 +250,7 @@ pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<u64> 
 /// any kind: memory firmware's map describes that is not device
 /// registers.
 pub(crate) fn is_ram(pa: u64, bytes: u64) -> bool {
-    if crate::ex::bootgfx::overlaps_framebuffer(pa, bytes) {
+    if crate::executive::bootgfx::overlaps_framebuffer(pa, bytes) {
         return false;
     }
     let Some(end) = pa.checked_add(bytes) else {
@@ -551,17 +551,17 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
         return STATUS_INVALID_PARAMETER;
     }
     let session_load =
-        (load_flags & MM_LOAD_SESSION) != 0 || crate::ldr::is_session_image(&reg_name);
-    if session_load && crate::ps::session::current_session_id().is_some() {
-        let bytes = if crate::ldr::is_session_image(&reg_name) {
+        (load_flags & MM_LOAD_SESSION) != 0 || crate::loader::is_session_image(&reg_name);
+    if session_load && crate::process::session::current_session_id().is_some() {
+        let bytes = if crate::loader::is_session_image(&reg_name) {
             alloc::borrow::Cow::Borrowed(&[][..])
         } else {
-            let Some(b) = crate::ldr::read_system_image_bytes(&path) else {
+            let Some(b) = crate::loader::read_system_image_bytes(&path) else {
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             };
             b
         };
-        let (image, already_in_session) = match crate::ldr::load_session(&reg_name, &bytes) {
+        let (image, already_in_session) = match crate::loader::load_session(&reg_name, &bytes) {
             Ok(res) => res,
             Err(e) => return e.status(),
         };
@@ -588,7 +588,7 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
         }
         return STATUS_SUCCESS;
     }
-    if let Some(existing) = crate::ldr::module_named(&reg_name) {
+    if let Some(existing) = crate::loader::module_named(&reg_name) {
         if !image_base_address.is_null() {
             // SAFETY: per the contract.
             unsafe {
@@ -603,10 +603,10 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
         }
         return STATUS_IMAGE_ALREADY_LOADED;
     }
-    let Some(bytes) = crate::ldr::read_system_image_bytes(&path) else {
+    let Some(bytes) = crate::loader::read_system_image_bytes(&path) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    let image = match crate::ldr::load(&reg_name, &bytes) {
+    let image = match crate::loader::load(&reg_name, &bytes) {
         Ok(img) => img,
         Err(e) => return e.status(),
     };
@@ -639,8 +639,8 @@ pub(crate) unsafe extern "C" fn MmUnloadSystemImage(
         // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`; per the
         // `MmUnloadSystemImage` contract, no code or pointers into the image remain live.
         unsafe {
-            let image = alloc::boxed::Box::from_raw(section_object.cast::<crate::ldr::Image>());
-            crate::ldr::unload(*image);
+            let image = alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>());
+            crate::loader::unload(*image);
         }
     }
     nk_ntabi::status::STATUS_SUCCESS
@@ -677,7 +677,7 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
         return Err("free count did not drop by 17");
     }
     // The database knows them as the kernel's.
-    if pfn::state(b + 15 * PAGE_SIZE as u64) != (nk_mm::pfn::Location::Active, 1, 0) {
+    if pfn::state(b + 15 * PAGE_SIZE as u64) != (nk_memory::pfn::Location::Active, 1, 0) {
         return Err("an allocated frame is not active in the PFN database");
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
@@ -687,7 +687,7 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
     if free_frame_count() != before {
         return Err("frames leaked");
     }
-    if pfn::state(a).0 != nk_mm::pfn::Location::Free {
+    if pfn::state(a).0 != nk_memory::pfn::Location::Free {
         return Err("a freed frame is not free in the PFN database");
     }
     pfn::check()

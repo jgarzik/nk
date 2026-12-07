@@ -21,8 +21,8 @@
 
 use super::stack;
 use crate::io::{device, irp, mdl};
-use crate::ke::{dpc, irql, kspin};
-use crate::mm::pool;
+use crate::kcore::{dpc, irql, kspin};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_disk::model::{self, Identity};

@@ -51,17 +51,17 @@ DUPLICATE_OBJ_RE = re.compile(
 # subsystems register their `ObjectType` procedures via `register_procedures`.
 FORBIDDEN_OB_OBJECT_IMPORTS = (
     "crate::alpc",
-    "crate::cm",
-    "crate::tm",
-    "crate::ex::tp",
-    "crate::mm::section",
+    "crate::registry",
+    "crate::transaction",
+    "crate::executive::tp",
+    "crate::memory::section",
     "crate::io::file",
     "crate::io::completion",
-    "crate::se::token",
-    "crate::ps::job",
-    "crate::ps::thread",
-    "crate::ps::process::deleted",
-    "crate::ke::thread",
+    "crate::security::token",
+    "crate::process::job",
+    "crate::process::thread",
+    "crate::process::process::deleted",
+    "crate::kcore::thread",
 )
 
 
@@ -319,7 +319,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_se_and_ob_layering_boundaries(self) -> None:
-        """`kernel/se/` and `kernel/ob/` must stay decoupled from `crate::io::device` and `crate::cm`."""
+        """`kernel/se/` and `kernel/ob/` must stay decoupled from `crate::io::device` and `crate::registry`."""
         offenders: list[str] = []
         for subdir in ("kernel/security", "kernel/object"):
             for path in sorted((ROOT / subdir).rglob("*.rs")):
@@ -331,13 +331,13 @@ class ArchitectureFitnessTests(unittest.TestCase):
                         in_selftest = True
                     if in_selftest and rel == "kernel/object/handle.rs":
                         continue
-                    for forbidden in ("crate::io::device", "crate::cm"):
+                    for forbidden in ("crate::io::device", "crate::registry"):
                         if re.search(rf"\b{re.escape(forbidden)}\b", code):
                             offenders.append(f"{rel}:{lineno}: references {forbidden}")
         self.assertEqual(
             offenders,
             [],
-            "Layering violation in kernel/se or kernel/ob:\n" + "\n".join(offenders),
+            "Layering violation in kernel/security or kernel/object:\n" + "\n".join(offenders),
         )
 
     def test_ldr_view_confined_to_seh_and_unwind(self) -> None:

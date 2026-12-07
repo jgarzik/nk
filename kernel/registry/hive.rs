@@ -5,27 +5,27 @@
 //! Flush follows Windows 10's four-step atomic protocol using `.LOG1`/`.LOG2`
 //! (`HvLE`) transaction logs so a power loss at any point leaves either the
 //! previous clean sequence or a dirty primary hive recoverable by
-//! [`nk_cm::log::replay`].
+//! [`nk_registry::log::replay`].
 
 #![allow(non_snake_case)]
 
 use super::{HIVE, key_of, now, status, wide};
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::file::{IoError, KernelFile, OpenRequest};
-use crate::ob::{handle, object};
-use crate::svc::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
+use crate::object::{handle, object};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_cm::log::{self, LogError};
-use nk_cm::regf::{BASE_BLOCK, Regf, checksum};
-use nk_cm::save::{self, SaveError};
-use nk_cm::{ImportError, KeyId};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE, SE_TCB_PRIVILEGE};
+use nk_registry::log::{self, LogError};
+use nk_registry::regf::{BASE_BLOCK, Regf, checksum};
+use nk_registry::save::{self, SaveError};
+use nk_registry::{ImportError, KeyId};
+use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE, SE_TCB_PRIVILEGE};
 
 const FILE_OPEN: u32 = 1;
 const FILE_OPEN_IF: u32 = 3;
@@ -99,25 +99,28 @@ pub(super) fn guard_not_mounted<R>(
 /// Serializes hive flushes and unloads so concurrent flushers cannot race on
 /// sequence numbers, `.LOG1`/`.LOG2` slots, or primary hive I/O. Always ordered
 /// strictly before [`MOUNTS`] and [`super::HIVE`] (see `doc/LOCKING.md`).
-static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::CmFlush, ());
+static FLUSH_LOCK: PushLock<()> =
+    PushLock::ranked(crate::executive::pushlock::PassiveRank::CmFlush, ());
 
 /// Run `f` while holding `FLUSH_LOCK`, covered by `seh::drop_on_unwind` so an
 /// SEH exception from the underlying filesystem driver cannot unwind past and
 /// leak `FLUSH_LOCK`.
 fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
-    crate::ke::seh::drop_on_unwind(FLUSH_LOCK.lock(), |_| f())
+    crate::kcore::seh::drop_on_unwind(FLUSH_LOCK.lock(), |_| f())
 }
 
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
-static MOUNTS: PushLock<Vec<MountedHive>> =
-    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
+static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::ranked(
+    crate::executive::pushlock::PassiveRank::CmMounts,
+    Vec::new(),
+);
 // ATOMIC(stat): monotonic mount ID generator
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
-static REGISTRY_INITIALIZED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static REGISTRY_INITIALIZED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 fn require_privilege(luid: u64, rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
-    if crate::se::access::has_privilege_id(luid, rq) {
+    if crate::security::access::has_privilege_id(luid, rq) {
         Ok(())
     } else {
         Err(STATUS_PRIVILEGE_NOT_HELD)
@@ -520,11 +523,11 @@ fn read_and_recover_hive(
 
 /// Validate and stage a REGF image into a standalone temporary `Hive` so
 /// corrupt hives fail before any live `HIVE` mutation.
-fn stage_regf_image(primary: &[u8]) -> Result<(nk_cm::Hive, KeyId), NTSTATUS> {
+fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NTSTATUS> {
     let regf = Regf::parse(primary).map_err(|_| STATUS_REGISTRY_CORRUPT)?;
-    let mut staged = nk_cm::Hive::new();
+    let mut staged = nk_registry::Hive::new();
     let staged_root = staged.root().map_err(status)?;
-    nk_cm::import(&mut staged, staged_root, &regf).map_err(import_err)?;
+    nk_registry::import(&mut staged, staged_root, &regf).map_err(import_err)?;
     Ok((staged, staged_root))
 }
 
@@ -703,13 +706,13 @@ fn flush_mount_by_key(key: KeyId) -> Result<(), NTSTATUS> {
 }
 
 /// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
-static DRIVERS_HIVE_LOADED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static DRIVERS_HIVE_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 /// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
 /// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
 /// USB xHCI, e1000) before user mode starts.
 pub(crate) fn load_drivers_hive() {
-    if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
+    if crate::object::lookup(None, &wide("\\SystemRoot")).is_err() {
         return;
     }
     if DRIVERS_HIVE_LOADED.try_init(()).is_err() {
@@ -741,7 +744,7 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
     // Bind `\Registry\Machine\SYSTEM` to `\SystemRoot\System32\Config\SYSTEM`
     // if `\SystemRoot` is available in the object namespace. In WinPE (`MININT`)
     // mode Windows keeps `SYSTEM` in-memory only (not backed in `hivelist`).
-    let has_sysroot = crate::ob::lookup(None, &wide("\\SystemRoot")).is_ok();
+    let has_sysroot = crate::object::lookup(None, &wide("\\SystemRoot")).is_ok();
     if has_sysroot {
         // SAFETY: `NtInitializeRegistry` mounts the fixed system hives under `\SystemRoot`.
         let krq = unsafe { Requestor::kernel() };
@@ -1079,7 +1082,7 @@ pub(crate) fn unload_key_ex(
     let st = unload_key2(rq, target_key, 0)?;
     if let Some(ev) = ev {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).
-        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+        unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     Ok(st)
 }

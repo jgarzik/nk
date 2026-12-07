@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: cm.hive.values
 file: kernel/registry/mod.rs
-remove:         nk_cm::import(hive, system, &regf).map_err(refusal)?;
+remove:         nk_registry::import(hive, system, &regf).map_err(refusal)?;

@@ -270,7 +270,7 @@ fn range_list() -> Result<(), &'static str> {
         // block that starts with a count, which a copy of the entry
         // raises and an entry freed lowers; the last frees the block.
         const TAG: u32 = u32::from_le_bytes(*b"NkRt");
-        let data = crate::mm::pool::alloc_zeroed(16, TAG).cast::<u32>();
+        let data = crate::memory::pool::alloc_zeroed(16, TAG).cast::<u32>();
         if data.is_null() {
             return Err("no memory for a range's user data");
         }
@@ -286,11 +286,11 @@ fn range_list() -> Result<(), &'static str> {
             return Err("a copy of a range did not count its user data once more");
         }
         RtlFreeRangeList(copy);
-        if data.read() != 1 || crate::mm::pool::info(data.cast()).is_none() {
+        if data.read() != 1 || crate::memory::pool::info(data.cast()).is_none() {
             return Err("freeing the copy did not give up one share of the user data");
         }
         if RtlDeleteRange(list, 0x10, 0x1F, owner(1)) != STATUS_SUCCESS
-            || crate::mm::pool::info(data.cast()).is_some()
+            || crate::memory::pool::info(data.cast()).is_some()
         {
             return Err("the last range freed did not free its counted user data");
         }

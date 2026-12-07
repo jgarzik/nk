@@ -12,14 +12,14 @@
 //! the memory manager is called with it dropped.
 
 use super::{Scm, cache_manager_bugcheck};
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ke::wait;
-use crate::mm::cache::{self, CacheSlot};
-use crate::mm::section::SectionRef;
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::kcore::wait;
+use crate::memory::cache::{self, CacheSlot};
+use crate::memory::section::SectionRef;
 use alloc::vec::Vec;
 use core::mem::{ManuallyDrop, MaybeUninit};
-use nk_cc::VIEW_BYTES;
-use nk_cc::vacbidx::Leaf;
+use nk_cache::VIEW_BYTES;
+use nk_cache::vacbidx::Leaf;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
@@ -244,7 +244,7 @@ pub(crate) fn get_va_wait(
                 unsafe {
                     wait::init_event_raw(
                         event.as_mut_ptr(),
-                        crate::ke::EventKind::Notification,
+                        crate::kcore::EventKind::Notification,
                         false,
                     )
                 };
@@ -545,7 +545,7 @@ pub(crate) fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
             unsafe {
                 wait::init_event_raw(
                     event.as_mut_ptr(),
-                    crate::ke::EventKind::Notification,
+                    crate::kcore::EventKind::Notification,
                     false,
                 )
             };
@@ -609,7 +609,8 @@ pub(crate) fn with<R>(f: impl FnOnce(&Vacbs) -> R) -> R {
 /// The index of a map's views, made for a section of `size` bytes and
 /// installed, or `STATUS_INSUFFICIENT_RESOURCES`.
 pub(crate) fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
-    let index = nk_cc::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let index =
+        nk_cache::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old = {
         let _g = VACBS.lock();
         // SAFETY: guarded by the lock.
@@ -622,7 +623,7 @@ pub(crate) fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
 /// Grow a map's index for a section of `size` bytes, keeping its views.
 pub(crate) fn grow_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
     let mut index =
-        nk_cc::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        nk_cache::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old_views = {
         let _g = VACBS.lock();
         // SAFETY: guarded by the lock.
@@ -674,7 +675,7 @@ mod embedded_tests {
     /// `unmap_views`) against waiting and no-wait lookups of the evicted view
     /// from another processor.
     pub(crate) fn evict_race_test(scm: &Scm) -> Result<(), &'static str> {
-        use crate::ke::thread;
+        use crate::kcore::thread;
         use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
         struct Shared {
@@ -801,7 +802,7 @@ mod embedded_tests {
         // SAFETY: referenced thread object.
         unsafe {
             wait::wait(Some(worker.cast()), None);
-            crate::ob::object::dereference(worker.cast());
+            crate::object::object::dereference(worker.cast());
         }
         thread::settle(before);
 

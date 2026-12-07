@@ -6,7 +6,7 @@
 //! and its siblings); drivers of this Windows import the `Ex...Ex`
 //! routines here, whose second argument, flags, is zero.
 //!
-//! The word's transitions are `nk_ex::pushlock`'s, which also states the
+//! The word's transitions are `nk_executive::pushlock`'s, which also states the
 //! protocol and checks its every interleaving. This file makes each
 //! transition one compare-and-swap on the driver's word and supplies
 //! what the logic leaves to the kernel:
@@ -27,12 +27,12 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{Rank, SpinLock, wait};
+use crate::kcore::{Rank, SpinLock, wait};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ex::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
+use nk_executive::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 use nk_ntabi::ex::EX_PUSH_LOCK;
 use nk_ntabi::ke::{FAST_MUTEX, KEVENT, KMUTANT};
 
@@ -232,14 +232,14 @@ const _: () = {
 /// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
 #[inline]
 pub(crate) fn holds_inner_passive_lock() -> bool {
-    crate::ke::thread::passive_ranks_max_rank() >= PassiveRank::SiloMonitors as u8
+    crate::kcore::thread::passive_ranks_max_rank() >= PassiveRank::SiloMonitors as u8
 }
 
 #[inline]
 fn enter_passive_rank(id: usize, rank: PassiveRank) {
     let r = rank as u8;
-    if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
-        crate::kd::bugcheck(format_args!(
+    if let Some(Err(v)) = crate::kcore::thread::passive_ranks_enter(id, r) {
+        crate::debug::bugcheck(format_args!(
             "passive lock rank violation acquiring {rank:?} (rank {r}, lock {id:#x}): {v:?}",
         ));
     }
@@ -247,12 +247,12 @@ fn enter_passive_rank(id: usize, rank: PassiveRank) {
 
 #[inline]
 fn leave_passive_rank(id: usize) {
-    crate::ke::thread::passive_ranks_leave(id);
+    crate::kcore::thread::passive_ranks_leave(id);
 }
 
 #[inline]
 fn is_passive_held(id: usize) -> bool {
-    crate::ke::thread::passive_ranks_contains(id)
+    crate::kcore::thread::passive_ranks_contains(id)
 }
 
 /// A kernel-internal re-entrant `KMUTANT` tracked in `Thread::held_passive_ranks`
@@ -298,7 +298,7 @@ impl RankedMutex {
     /// calls [`Self::lock`].
     pub(crate) unsafe fn init(&self) {
         // SAFETY: per caller contract, single initialization before use.
-        unsafe { crate::ke::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
+        unsafe { crate::kcore::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
         self.initialized.store(true, Ordering::Release);
     }
 
@@ -306,15 +306,15 @@ impl RankedMutex {
     /// [`PassiveRank`] on the outermost acquisition.
     pub(crate) fn lock(&self) -> RankedMutexGuard<'_> {
         if !self.initialized.load(Ordering::Acquire) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "RankedMutex {:?} at {:p} locked before init()",
                 self.rank,
                 self.mutant.get()
             ));
         }
-        let level = crate::ke::irql::current();
-        if level >= crate::ke::irql::DISPATCH_LEVEL {
-            crate::kd::bugcheck(format_args!(
+        let level = crate::kcore::irql::current();
+        if level >= crate::kcore::irql::DISPATCH_LEVEL {
+            crate::debug::bugcheck(format_args!(
                 "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive RankedMutex {:?} at {:p} taken at IRQL {level}",
                 self.rank,
                 self.mutant.get()
@@ -327,7 +327,7 @@ impl RankedMutex {
         }
         // SAFETY: `mutant` was initialized by `init`.
         unsafe { wait::wait(Some(self.mutant.get().cast()), None) };
-        crate::ke::thread::guard_enter();
+        crate::kcore::thread::guard_enter();
         RankedMutexGuard {
             lock: self,
             entered_rank,
@@ -338,9 +338,9 @@ impl RankedMutex {
 
 impl Drop for RankedMutexGuard<'_> {
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         // SAFETY: matching acquisition in `RankedMutex::lock`.
-        unsafe { crate::ke::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
+        unsafe { crate::kcore::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
         if self.entered_rank {
             leave_passive_rank(self.lock.mutant.get().addr());
         }
@@ -369,8 +369,8 @@ unsafe impl Sync for RankedGuardedMutex {}
 #[must_use = "dropping the guard immediately releases the guarded mutex"]
 pub(crate) struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
-    _mutex: core::mem::ManuallyDrop<crate::ke::mutex::FastMutexUnsafeGuard>,
-    _irql: crate::ke::irql::Raised,
+    _mutex: core::mem::ManuallyDrop<crate::kcore::mutex::FastMutexUnsafeGuard>,
+    _irql: crate::kcore::irql::Raised,
 }
 
 impl RankedGuardedMutex {
@@ -390,7 +390,7 @@ impl RankedGuardedMutex {
     /// Must be called once before any thread calls [`Self::lock`].
     pub(crate) unsafe fn init(&self) {
         // SAFETY: per caller contract.
-        unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
+        unsafe { crate::kcore::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
         self.initialized.store(true, Ordering::Release);
     }
 
@@ -400,26 +400,26 @@ impl RankedGuardedMutex {
     /// while this lock is still on `Thread::held_passive_ranks`.
     pub(crate) fn lock(&self) -> RankedGuardedMutexGuard<'_> {
         if !self.initialized.load(Ordering::Acquire) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "RankedGuardedMutex {:?} at {:p} locked before init()",
                 self.rank,
                 self.mutex.get()
             ));
         }
-        let level = crate::ke::irql::current();
-        if level >= crate::ke::irql::DISPATCH_LEVEL {
-            crate::kd::bugcheck(format_args!(
+        let level = crate::kcore::irql::current();
+        if level >= crate::kcore::irql::DISPATCH_LEVEL {
+            crate::debug::bugcheck(format_args!(
                 "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive RankedGuardedMutex {:?} at {:p} taken at IRQL {level}",
                 self.rank,
                 self.mutex.get()
             ));
         }
-        let _irql = crate::ke::irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
+        let _irql = crate::kcore::irql::raise_to(nk_ntabi::pcr::APC_LEVEL);
         let id = self.mutex.get().addr();
         enter_passive_rank(id, self.rank);
         // SAFETY: `mutex` was initialized by `init` and IRQL is `APC_LEVEL`.
         let guard =
-            unsafe { crate::ke::mutex::FastMutexUnsafeGuard::acquire(self.mutex.get().cast()) };
+            unsafe { crate::kcore::mutex::FastMutexUnsafeGuard::acquire(self.mutex.get().cast()) };
         RankedGuardedMutexGuard {
             lock: self,
             _mutex: core::mem::ManuallyDrop::new(guard),
@@ -486,9 +486,9 @@ impl<T> PushLock<T> {
     }
 
     fn check_irql(&self) {
-        let level = crate::ke::irql::current();
-        if level >= crate::ke::irql::DISPATCH_LEVEL {
-            crate::kd::bugcheck(format_args!(
+        let level = crate::kcore::irql::current();
+        if level >= crate::kcore::irql::DISPATCH_LEVEL {
+            crate::debug::bugcheck(format_args!(
                 "0x0000000A IRQL_NOT_LESS_OR_EQUAL: passive PushLock at {:p} taken at IRQL {level}",
                 self.lock_ptr()
             ));
@@ -499,8 +499,8 @@ impl<T> PushLock<T> {
     fn enter_rank(&self) {
         let r = self.rank as u8;
         let id = self.lock_ptr().addr();
-        if let Some(Err(v)) = crate::ke::thread::passive_ranks_enter(id, r) {
-            crate::kd::bugcheck(format_args!(
+        if let Some(Err(v)) = crate::kcore::thread::passive_ranks_enter(id, r) {
+            crate::debug::bugcheck(format_args!(
                 "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
                 self.rank
             ));
@@ -510,7 +510,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn leave_rank(&self) {
         let id = self.lock_ptr().addr();
-        crate::ke::thread::passive_ranks_leave(id);
+        crate::kcore::thread::passive_ranks_leave(id);
     }
 
     /// Whether this lock's rank is at or above [`PassiveRank::AddressSpace`],
@@ -525,18 +525,18 @@ impl<T> PushLock<T> {
     #[inline]
     fn enter_region(&self) {
         if self.is_guarded() {
-            crate::ke::apc::KeEnterGuardedRegion();
+            crate::kcore::apc::KeEnterGuardedRegion();
         } else {
-            crate::ke::mutex::enter_critical_region();
+            crate::kcore::mutex::enter_critical_region();
         }
     }
 
     #[inline]
     fn leave_region(&self) {
         if self.is_guarded() {
-            crate::ke::apc::KeLeaveGuardedRegion();
+            crate::kcore::apc::KeLeaveGuardedRegion();
         } else {
-            crate::ke::mutex::leave_critical_region();
+            crate::kcore::mutex::leave_critical_region();
         }
     }
 
@@ -547,7 +547,7 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock_ptr(), Access::Exclusive) };
-        crate::ke::thread::guard_enter();
+        crate::kcore::thread::guard_enter();
         WriteGuard {
             lock: self,
             _not_send: core::marker::PhantomData,
@@ -564,7 +564,7 @@ impl<T> PushLock<T> {
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock_ptr(), Access::Shared) };
-        crate::ke::thread::guard_enter();
+        crate::kcore::thread::guard_enter();
         ReadGuard {
             lock: self,
             _not_send: core::marker::PhantomData,
@@ -580,7 +580,7 @@ impl<T> PushLock<T> {
 
 // SAFETY: holding `&WriteGuard<'_, T>` proves the `PushLock<T>` at `self.lock`
 // is held exclusively for the borrow lifetime.
-unsafe impl<T> nk_ke::LockGuard<T> for WriteGuard<'_, T> {
+unsafe impl<T> nk_kcore::LockGuard<T> for WriteGuard<'_, T> {
     #[inline]
     fn lock_id(&self) -> usize {
         core::ptr::from_ref(self.lock).addr()
@@ -588,23 +588,23 @@ unsafe impl<T> nk_ke::LockGuard<T> for WriteGuard<'_, T> {
 }
 
 impl<T> WriteGuard<'_, T> {
-    /// Borrow a [`nk_ke::LockWitness`] proving this `PushLock<T>` instance is held.
+    /// Borrow a [`nk_kcore::LockWitness`] proving this `PushLock<T>` instance is held.
     #[inline]
-    pub(crate) fn witness(&self) -> nk_ke::LockWitness<'_, T> {
-        nk_ke::LockWitness::from_guard(self)
+    pub(crate) fn witness(&self) -> nk_kcore::LockWitness<'_, T> {
+        nk_kcore::LockWitness::from_guard(self)
     }
 
     /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
     /// can mutate the payload while passing the lock witness to weak upgrades.
     #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_kcore::LockWitness<'_, T>) {
         let id = core::ptr::from_ref(self.lock).addr();
         // SAFETY: exclusive hold prevents concurrent readers and writers for
         // the returned borrow lifetime.
         unsafe {
             (
                 &mut *self.lock.value.get(),
-                nk_ke::LockWitness::from_raw_id(id),
+                nk_kcore::LockWitness::from_raw_id(id),
             )
         }
     }
@@ -620,7 +620,7 @@ impl<T> Deref for ReadGuard<'_, T> {
 
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock_ptr(), pushlock::release_shared) };
         self.lock.leave_rank();
@@ -644,7 +644,7 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock_ptr(), pushlock::release_exclusive) };
         self.lock.leave_rank();
@@ -815,7 +815,7 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
                 }
                 (&raw mut (*me).lock).write(lock);
                 (&raw mut (*me).access).write(access);
-                wait::init_event_raw(event, crate::ke::EventKind::Synchronization, false);
+                wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
                 queue.push(me);
             }
             wait::wait(Some(event.cast()), None);
@@ -833,7 +833,7 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
     let mut old = word.load(Ordering::Relaxed);
     let then = loop {
         let Ok((new, then)) = step(old) else {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "a push lock at {lock:p} was released by a thread that does not hold it \
                  that way (its word is {old:#x})"
             ));
@@ -1052,7 +1052,7 @@ struct CacheAwarePushLock {
 /// [`ExAllocateCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatecacheawarepushlock):
 /// allocate and initialize a cache-aware push lock (32 per-CPU slots).
 pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c_void {
-    let raw = crate::mm::pool::alloc_zeroed(size_of::<CacheAwarePushLock>(), TAG_CACHE_AWARE)
+    let raw = crate::memory::pool::alloc_zeroed(size_of::<CacheAwarePushLock>(), TAG_CACHE_AWARE)
         .cast::<CacheAwarePushLock>();
     if raw.is_null() {
         return core::ptr::null_mut();
@@ -1077,7 +1077,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
 pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
     if !lock.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(lock.cast()) }.ok();
+        unsafe { crate::memory::pool::free(lock.cast()) }.ok();
     }
 }
 
@@ -1124,7 +1124,7 @@ pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
     _flags: u32,
 ) -> *mut EX_PUSH_LOCK {
     let ca = lock.cast::<CacheAwarePushLock>();
-    let idx = (crate::ke::pcr::current_processor() as usize) % CACHE_AWARE_SLOTS;
+    let idx = (crate::kcore::pcr::current_processor() as usize) % CACHE_AWARE_SLOTS;
     // SAFETY: per the contract.
     unsafe {
         let slot = (&raw const (*ca).locks[idx]).read();
@@ -1234,7 +1234,7 @@ pub(crate) unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, 
 /// (rank 215 > `Rank::Pool` 100).
 struct AddrWaitSlot {
     lock_addr: usize,
-    event: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
+    event: core::pin::Pin<alloc::boxed::Box<crate::kcore::Event>>,
     next: UnsafeCell<*const AddrWaitSlot>,
 }
 
@@ -1317,10 +1317,11 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
         return STATUS_INVALID_PARAMETER;
     }
 
-    let Ok(event) = crate::ke::Event::try_boxed(crate::ke::EventKind::Notification, false) else {
+    let Ok(event) = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)
+    else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     };
-    let Ok(slot) = crate::mm::pool::PoolArc::try_new(
+    let Ok(slot) = crate::memory::pool::PoolArc::try_new(
         u32::from_le_bytes(*b"ExAw"),
         AddrWaitSlot {
             lock_addr: lock.addr(),
@@ -1336,7 +1337,7 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
     // SAFETY: checked non-null and valid `address_size` above.
     let expected = unsafe { read_addr_value(compare_address, address_size) };
 
-    let list_ref = crate::mm::pool::PoolArc::into_raw(slot.clone());
+    let list_ref = crate::memory::pool::PoolArc::into_raw(slot.clone());
 
     {
         let mut list = ADDR_WAITERS.lock();
@@ -1394,7 +1395,7 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
     };
     if unlinked {
         // SAFETY: we reclaimed the list's `PoolArc` ref; drop outside the lock.
-        drop(unsafe { crate::mm::pool::PoolArc::from_raw(list_ref) });
+        drop(unsafe { crate::memory::pool::PoolArc::from_raw(list_ref) });
     } else if actual != expected {
         // An unblocker popped our bailing-out slot before we could unlink it.
         // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
@@ -1474,7 +1475,7 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
         let (next, ev) = unsafe { ((*cur).next.get().read(), (*cur).event.as_ref()) };
         ev.set();
         // SAFETY: balances `PoolArc::into_raw` from `ExBlockOnAddressPushLock`.
-        drop(unsafe { crate::mm::pool::PoolArc::from_raw(cur) });
+        drop(unsafe { crate::memory::pool::PoolArc::from_raw(cur) });
         cur = next;
     }
 }
@@ -1486,11 +1487,11 @@ mod embedded_tests {
     use super::*;
 
     use super::super::stress;
-    use crate::ke::mutex::{enter_critical_region, leave_critical_region};
-    use crate::ke::thread;
+    use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
+    use crate::kcore::thread;
     use crate::test::Slot;
     use core::sync::atomic::AtomicU32;
-    use nk_ex::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
+    use nk_executive::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
 
     /// The lock under test, as a driver would keep it: a word of its own.
     static LOCK: Slot<EX_PUSH_LOCK> = Slot::new();
@@ -1549,7 +1550,7 @@ mod embedded_tests {
         // initialised by zeroing it.
         unsafe {
             LOCK.ptr().write(EX_PUSH_LOCK::new(0));
-            wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false);
+            wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false);
         }
         ASKED.store(0, Ordering::Release);
         INSIDE.store(0, Ordering::Release);

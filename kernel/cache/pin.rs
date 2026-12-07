@@ -3,7 +3,7 @@
 //! `CcPinMappedData` and `CcPreparePinWrite` a buffer control block
 //! (BCB) that keeps the range's view while it is pinned and records
 //! whether the range is dirty. `CcUnpinData` tells the handles apart as
-//! Windows does (`nk_cc::bcblist::handle_kind`).
+//! Windows does (`nk_cache::bcblist::handle_kind`).
 //!
 //! On a stream whose modified writing is disabled (the file system's
 //! metadata), a pin takes the BCB's resource, shared or with
@@ -28,19 +28,19 @@ use super::{
 };
 use super::{free_in_pool, or_raise};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
-use crate::ex::resource;
-use crate::ke::seh;
-use crate::mm::cache::{self, Resident};
-use crate::mm::{PAGE_SIZE, flush, map};
+use crate::executive::resource;
+use crate::kcore::seh;
+use crate::memory::cache::{self, Resident};
+use crate::memory::{PAGE_SIZE, flush, map};
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use nk_cc::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
-use nk_ke::{LockedCell, PeekBool};
-use nk_mm::pt::Prot;
+use nk_cache::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
+use nk_kcore::{LockedCell, PeekBool};
+use nk_memory::pt::Prot;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
@@ -121,7 +121,7 @@ fn uses_resource(scm: &Scm) -> bool {
 #[repr(C)]
 struct Obcb {
     node_type: u16,
-    holds_resource: crate::ke::SpinLock<bool>,
+    holds_resource: crate::kcore::SpinLock<bool>,
     // ATOMIC(lock): pin reference count gating BCB unpin and resource release
     ref_count: AtomicU32,
     scm: *const Scm,
@@ -251,7 +251,10 @@ fn pin_multi_view(
     let obcb = alloc_in_pool(
         Obcb {
             node_type: OBCB_NODE,
-            holds_resource: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, holds_resource),
+            holds_resource: crate::kcore::SpinLock::new(
+                crate::kcore::Rank::TableLeaf,
+                holds_resource,
+            ),
             ref_count: AtomicU32::new(1),
             scm,
             parent: core::ptr::null_mut(),
@@ -379,7 +382,7 @@ fn within_view(v: &MappedView, offset: u64, len: u32, routine: &str) {
 
 /// `ETHREAD.DisablePageFaultClustering` set to `on` around `f`.
 fn with_clustering_off<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let thread = crate::ke::pcr::current_thread();
+    let thread = crate::kcore::pcr::current_thread();
     // SAFETY: the current thread's own byte.
     let was = unsafe { thread.add(DISABLE_PAGE_FAULT_CLUSTERING).read() };
     if on {
@@ -1203,7 +1206,10 @@ pub(crate) unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
             let clone = alloc_in_pool(
                 Obcb {
                     node_type: OBCB_NODE,
-                    holds_resource: crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, false),
+                    holds_resource: crate::kcore::SpinLock::new(
+                        crate::kcore::Rank::TableLeaf,
+                        false,
+                    ),
                     ref_count: AtomicU32::new(1),
                     scm,
                     parent: parent_ptr,
@@ -1270,7 +1276,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     // SAFETY: a BCB names its live map and resource.
     let res = uses_resource(scm)
         .then(|| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true) });
-    crate::ke::seh::drop_on_unwind(
+    crate::kcore::seh::drop_on_unwind(
         (
             DirtyGuard {
                 b,
@@ -1292,7 +1298,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
                     Some(crate::fsrtl::acquire::CC_FLUSH),
                 );
                 if !(nt_error(result.Status)
-                    && !nk_mm::section::is_write_error_fatal(true, false, result.Status))
+                    && !nk_memory::section::is_write_error_fatal(true, false, result.Status))
                 {
                     dirty_guard.restore.set(None);
                 }

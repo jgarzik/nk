@@ -1,8 +1,8 @@
 //! Hardware error sources, through the routines drivers import.
 
-use crate::mm::pool;
+use crate::hwerror;
+use crate::memory::pool;
 use crate::test::{Group, Report};
-use crate::whea;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use nk_bootinfo::BootInfo;
@@ -72,7 +72,7 @@ fn add(config: &WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1) -> NTSTATUS {
     INITIALIZED_ID.store(NO_ID, Ordering::Relaxed);
     let context = core::ptr::without_provenance_mut(CONTEXT);
     // SAFETY: a version 1 configuration in a local.
-    unsafe { whea::WheaAddErrorSourceDeviceDriverV1(context, config, 1, 0x464) }
+    unsafe { hwerror::WheaAddErrorSourceDeviceDriverV1(context, config, 1, 0x464) }
 }
 
 fn device_driver_source() -> Result<(), &'static str> {
@@ -100,7 +100,7 @@ fn device_driver_source() -> Result<(), &'static str> {
         return Err("the status of a failed Initialize was not returned");
     }
     let failed = INITIALIZED_ID.load(Ordering::Relaxed);
-    if failed == NO_ID || !whea::WheaGetErrorSource(failed).is_null() {
+    if failed == NO_ID || !hwerror::WheaGetErrorSource(failed).is_null() {
         return Err("a source whose Initialize failed is still found");
     }
 
@@ -114,7 +114,7 @@ fn device_driver_source() -> Result<(), &'static str> {
     if id != failed.wrapping_add(1) || INITIALIZED_WITH.load(Ordering::Relaxed) != CONTEXT {
         return Err("Initialize was not called with the context and the next id");
     }
-    let descriptor = whea::WheaGetErrorSource(id);
+    let descriptor = hwerror::WheaGetErrorSource(id);
     if descriptor.is_null() {
         return Err("a started source was not found by its id");
     }
@@ -129,7 +129,7 @@ fn device_driver_source() -> Result<(), &'static str> {
         || found.MaxSectionsPerRecord != 3
         || found.MaxRawDataLength != 3 * 0x464
         || driver.PacketCount != 1
-        || driver.PacketLength != nk_whea::packet_length(3 * 0x464, 3)
+        || driver.PacketLength != nk_hwerror::packet_length(3 * 0x464, 3)
         || driver.PacketBuffer.is_null()
         || driver.PacketStateBuffer.is_null()
         || driver.LogTag != u16::from_le_bytes(*b"NK")
@@ -138,18 +138,18 @@ fn device_driver_source() -> Result<(), &'static str> {
     }
 
     // Removed: Uninitialize is called, and the id names nothing.
-    whea::WheaRemoveErrorSource(id);
+    hwerror::WheaRemoveErrorSource(id);
     if UNINITIALIZED_WITH.swap(0, Ordering::Relaxed) != CONTEXT {
         return Err("Uninitialize was not called with the context");
     }
     // SAFETY: as above: a removed source's descriptor stays.
     let state = unsafe { (&raw const (*descriptor).State).read_unaligned() };
-    if !whea::WheaGetErrorSource(id).is_null() || state != WHEA_ERR_SRC_STATE_REMOVED {
+    if !hwerror::WheaGetErrorSource(id).is_null() || state != WHEA_ERR_SRC_STATE_REMOVED {
         return Err("a removed source is still found");
     }
     // Removing it again, or a source that never was, does nothing.
-    whea::WheaRemoveErrorSource(id);
-    whea::WheaRemoveErrorSource(NO_ID);
+    hwerror::WheaRemoveErrorSource(id);
+    hwerror::WheaRemoveErrorSource(NO_ID);
     if UNINITIALIZED_WITH.load(Ordering::Relaxed) != 0 {
         return Err("Uninitialize was called for a source already removed");
     }
@@ -171,7 +171,7 @@ fn report_error(id: u32, length: u32) -> NTSTATUS {
     // SAFETY: data at least as long as any length the test gives, a
     // GUID in a local, a terminated name.
     unsafe {
-        whea::WheaReportHwErrorDeviceDriverEx(
+        hwerror::WheaReportHwErrorDeviceDriverEx(
             id,
             core::ptr::null(),
             data.as_ptr(),
@@ -215,8 +215,8 @@ fn report() -> Result<(), &'static str> {
     let mut second = first;
     // SAFETY: locals of a header's size.
     unsafe {
-        if whea::WheaInitializeRecordHeader(&raw mut first) != STATUS_SUCCESS
-            || whea::WheaInitializeRecordHeader(&raw mut second) != STATUS_SUCCESS
+        if hwerror::WheaInitializeRecordHeader(&raw mut first) != STATUS_SUCCESS
+            || hwerror::WheaInitializeRecordHeader(&raw mut second) != STATUS_SUCCESS
         {
             return Err("a record header was not written");
         }
@@ -252,11 +252,11 @@ fn report() -> Result<(), &'static str> {
     let corrected_known = packet(id, 2);
     // SAFETY: packets in locals.
     unsafe {
-        if whea::WheaReportHwError(&raw const both_marks) != STATUS_INVALID_PARAMETER
-            || whea::WheaReportHwError(&raw const informational) != STATUS_SUCCESS
-            || whea::WheaReportHwError(&raw const corrected_from_nowhere)
+        if hwerror::WheaReportHwError(&raw const both_marks) != STATUS_INVALID_PARAMETER
+            || hwerror::WheaReportHwError(&raw const informational) != STATUS_SUCCESS
+            || hwerror::WheaReportHwError(&raw const corrected_from_nowhere)
                 != STATUS_DEVICE_DOES_NOT_EXIST
-            || whea::WheaReportHwError(&raw const corrected_known) != STATUS_SUCCESS
+            || hwerror::WheaReportHwError(&raw const corrected_known) != STATUS_SUCCESS
         {
             return Err("a packet was not judged as Windows judges it");
         }
@@ -273,9 +273,9 @@ fn report() -> Result<(), &'static str> {
         PayloadLength: 0,
     };
     // SAFETY: an entry with no payload in a local.
-    unsafe { whea::WheaLogInternalEvent(&raw const event) };
+    unsafe { hwerror::WheaLogInternalEvent(&raw const event) };
 
-    whea::WheaRemoveErrorSource(id);
+    hwerror::WheaRemoveErrorSource(id);
     if report_error(id, 4) != STATUS_INSUFFICIENT_RESOURCES {
         return Err("a removed source still reports");
     }
@@ -320,9 +320,9 @@ fn configured_source() -> Result<(), &'static str> {
     };
     // SAFETY: a configuration in a local.
     unsafe {
-        if whea::WheaConfigureErrorSource(17, &raw const routines) != STATUS_INVALID_PARAMETER
-            || whea::WheaConfigureErrorSource(KIND, &raw const routines) != STATUS_SUCCESS
-            || whea::WheaConfigureErrorSource(KIND, &raw const routines) != STATUS_UNSUCCESSFUL
+        if hwerror::WheaConfigureErrorSource(17, &raw const routines) != STATUS_INVALID_PARAMETER
+            || hwerror::WheaConfigureErrorSource(KIND, &raw const routines) != STATUS_SUCCESS
+            || hwerror::WheaConfigureErrorSource(KIND, &raw const routines) != STATUS_UNSUCCESSFUL
         {
             return Err("a kind of source was not configured once");
         }
@@ -337,7 +337,7 @@ fn configured_source() -> Result<(), &'static str> {
         descriptor.Type = kind;
         INITIALIZED_ID.store(NO_ID, Ordering::Relaxed);
         // SAFETY: a descriptor in a local.
-        unsafe { whea::WheaAddErrorSource(&raw const descriptor, context) }
+        unsafe { hwerror::WheaAddErrorSource(&raw const descriptor, context) }
     };
     // Kinds the firmware describes, and kinds past the table.
     if add_kind(0) != STATUS_NOT_SUPPORTED
@@ -352,7 +352,7 @@ fn configured_source() -> Result<(), &'static str> {
         return Err("a source of a configured kind was not added");
     }
     let id = INITIALIZED_ID.load(Ordering::Relaxed);
-    let found = whea::WheaGetErrorSource(id);
+    let found = hwerror::WheaGetErrorSource(id);
     if found.is_null()
         || CORRECTED.load(Ordering::Relaxed) != found.addr()
         || PHASE.load(Ordering::Relaxed) != 1
@@ -360,13 +360,13 @@ fn configured_source() -> Result<(), &'static str> {
     {
         return Err("the kind's Correct and Initialize were not called as Windows calls them");
     }
-    whea::WheaRemoveErrorSource(id);
+    hwerror::WheaRemoveErrorSource(id);
     if UNINITIALIZED_WITH.swap(0, Ordering::Relaxed) != CONTEXT {
         return Err("the kind's Uninitialize was not called with the context");
     }
     // Windows' routine reports failure even when it forgets the kind.
-    if whea::WheaUnconfigureErrorSource(KIND) != STATUS_UNSUCCESSFUL
-        || whea::WheaUnconfigureErrorSource(17) != STATUS_INVALID_PARAMETER
+    if hwerror::WheaUnconfigureErrorSource(KIND) != STATUS_UNSUCCESSFUL
+        || hwerror::WheaUnconfigureErrorSource(17) != STATUS_INVALID_PARAMETER
     {
         return Err("a kind was not unconfigured as Windows unconfigures one");
     }
@@ -374,7 +374,7 @@ fn configured_source() -> Result<(), &'static str> {
     if add_kind(KIND) != STATUS_SUCCESS || INITIALIZED_ID.load(Ordering::Relaxed) != NO_ID {
         return Err("an unconfigured kind's source was not started without routines");
     }
-    whea::WheaRemoveErrorSource(id + 1);
+    hwerror::WheaRemoveErrorSource(id + 1);
     if UNINITIALIZED_WITH.load(Ordering::Relaxed) != 0 {
         return Err("Uninitialize was called for an unconfigured kind");
     }
@@ -386,8 +386,8 @@ fn configured_source() -> Result<(), &'static str> {
 /// memory, and removing the source leaves them alone.
 fn callers_packets() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkWt");
-    let v2 = nk_whea::v2_of_v1(&config(), 0x464).map_err(|_| "no configuration")?;
-    let (mut descriptor, _) = nk_whea::device_driver_descriptor(&v2, 1, core::ptr::null_mut())
+    let v2 = nk_hwerror::v2_of_v1(&config(), 0x464).map_err(|_| "no configuration")?;
+    let (mut descriptor, _) = nk_hwerror::device_driver_descriptor(&v2, 1, core::ptr::null_mut())
         .map_err(|_| "no descriptor")?;
     let buffer = pool::alloc(0x40, TAG);
     let states = pool::alloc(0x40, TAG);
@@ -400,15 +400,15 @@ fn callers_packets() -> Result<(), &'static str> {
     INITIALIZED_ID.store(NO_ID, Ordering::Relaxed);
     let context = core::ptr::without_provenance_mut(CONTEXT);
     // SAFETY: a descriptor in a local.
-    if unsafe { whea::WheaAddErrorSource(&raw const descriptor, context) } != STATUS_SUCCESS {
+    if unsafe { hwerror::WheaAddErrorSource(&raw const descriptor, context) } != STATUS_SUCCESS {
         return Err("a device driver's source was not added by its descriptor");
     }
     let id = INITIALIZED_ID.load(Ordering::Relaxed);
-    let found = whea::WheaGetErrorSource(id);
+    let found = hwerror::WheaGetErrorSource(id);
     if found.is_null() {
         return Err("the source was not found by the id its Initialize was given");
     }
-    whea::WheaRemoveErrorSource(id);
+    hwerror::WheaRemoveErrorSource(id);
     if UNINITIALIZED_WITH.swap(0, Ordering::Relaxed) != CONTEXT {
         return Err("Uninitialize was not called with the context");
     }

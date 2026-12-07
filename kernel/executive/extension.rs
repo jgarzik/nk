@@ -45,7 +45,7 @@ impl Host {
             functions,
             table: AtomicPtr::new(core::ptr::null_mut()),
             // Run down: no table to use yet.
-            rundown: AtomicUsize::new(nk_ex::rundown::ACTIVE),
+            rundown: AtomicUsize::new(nk_executive::rundown::ACTIVE),
             notify,
         }
     }
@@ -179,7 +179,7 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
         .find(|h| h.id == id && h.version == host_version)
     else {
         if WINDOWS_HOSTS.contains(&(id, host_version)) {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "ExRegisterExtension: NK does not implement extension host {id} version {host_version}"
             ));
         }
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
 /// `extension` is a handle `ExRegisterExtension` gave.
 pub(crate) unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
     let Some(&host) = HOSTS.iter().find(|&&h| core::ptr::eq(h, extension)) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "ExUnregisterExtension: {extension:p} is not a registered extension host"
         ));
     };

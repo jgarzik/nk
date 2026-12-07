@@ -1,5 +1,5 @@
 [package]
-name = "nk-ex"
+name = "nk-executive"
 description = "Executive primitives as logic over memory words a driver owns"
 version.workspace = true
 edition.workspace = true

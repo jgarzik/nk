@@ -9,7 +9,7 @@ use super::timer::Table;
 use crate::arch;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ke::{Held, IrqlStack, OwnerCell, OwnerWitness};
+use nk_kcore::{Held, IrqlStack, OwnerCell, OwnerWitness};
 
 /// Owner witness tag for cells touched exclusively on the currently executing
 /// processor with local interrupts masked.
@@ -114,7 +114,7 @@ impl PerCpu {
         _irq: &arch::InterruptsOff,
         id: usize,
         rank: u8,
-    ) -> Result<(), nk_ke::Violation> {
+    ) -> Result<(), nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().held.get()).acquire(id, rank) }
     }
@@ -124,7 +124,7 @@ impl PerCpu {
     pub(crate) fn held_release(
         _irq: &arch::InterruptsOff,
         id: usize,
-    ) -> Result<(), nk_ke::Violation> {
+    ) -> Result<(), nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().held.get()).release(id) }
     }
@@ -135,7 +135,7 @@ impl PerCpu {
         _irq: &arch::InterruptsOff,
         id: usize,
         rank: u8,
-    ) -> Result<usize, nk_ke::Violation> {
+    ) -> Result<usize, nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().held.get()).acquire_same_sorted(id, rank) }
     }
@@ -146,7 +146,7 @@ impl PerCpu {
         _irq: &arch::InterruptsOff,
         id: usize,
         prev_id: usize,
-    ) -> Result<(), nk_ke::Violation> {
+    ) -> Result<(), nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().held.get()).release_same_sorted(id, prev_id) }
     }
@@ -160,14 +160,20 @@ impl PerCpu {
 
     /// Push `old` onto the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
     #[inline]
-    pub(crate) fn irql_push(_irq: &arch::InterruptsOff, old: u8) -> Result<u16, nk_ke::Violation> {
+    pub(crate) fn irql_push(
+        _irq: &arch::InterruptsOff,
+        old: u8,
+    ) -> Result<u16, nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().irql_stack.get()).push(old) }
     }
 
     /// Pop `token` from the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
     #[inline]
-    pub(crate) fn irql_pop(_irq: &arch::InterruptsOff, token: u16) -> Result<u8, nk_ke::Violation> {
+    pub(crate) fn irql_pop(
+        _irq: &arch::InterruptsOff,
+        token: u16,
+    ) -> Result<u8, nk_kcore::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().irql_stack.get()).pop(token) }
     }

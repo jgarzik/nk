@@ -21,8 +21,8 @@
 #![allow(non_snake_case)]
 
 use super::irp::DrvIrp;
-use crate::ke::thread;
-use crate::mm::pool;
+use crate::kcore::thread;
+use crate::memory::pool;
 use core::ffi::c_void;
 use nk_ntabi::etw::GUID;
 use nk_ntabi::io::*;
@@ -242,7 +242,7 @@ pub(crate) unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const G
             return STATUS_SUCCESS;
         }
         if view.thread() == thread::current().cast() {
-            crate::etw::EtwActivityIdControl(nk_etw::activity::GET_ID, id)
+            crate::tracing::EtwActivityIdControl(nk_tracing::activity::GET_ID, id)
         } else {
             STATUS_NOT_SUPPORTED
         }
@@ -396,7 +396,7 @@ pub(crate) unsafe extern "C" fn IoSetGenericIrpExtension(
 /// own components make, which NK has none of, and a driver asks for
 /// it to be copied.
 fn foreign_kind(what: &str) -> ! {
-    crate::kd::bugcheck(format_args!(
+    crate::debug::bugcheck(format_args!(
         "IoPropagateIrpExtension: the source IRP has {what}, which NK never makes and does not \
          copy"
     ))

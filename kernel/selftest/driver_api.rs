@@ -3,8 +3,8 @@
 //! pool with quota.
 
 use crate::io::remlock::*;
-use crate::ke::{thread, time, wait};
-use crate::mm::pool;
+use crate::kcore::{thread, time, wait};
+use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
@@ -162,7 +162,7 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
             );
             let copied = slot[0];
             if !copied.is_null() {
-                crate::ob::object::dereference(copied.cast());
+                crate::object::object::dereference(copied.cast());
             }
             if st != STATUS_BUFFER_TOO_SMALL || actual != 2 || (copied != d1 && copied != d2) {
                 Err(
@@ -276,7 +276,7 @@ fn verify_version_info() -> Result<(), &'static str> {
 #[inline(never)]
 fn capture_context_boundary() -> Result<(), &'static str> {
     use crate::arch::{seh, unwind};
-    use crate::ke::unwind as ke_unwind;
+    use crate::kcore::unwind as ke_unwind;
 
     // Null pointer must be a safe no-op.
     // SAFETY: null is explicitly handled by `nk_rtl_capture_context`.
@@ -295,7 +295,7 @@ fn capture_context_boundary() -> Result<(), &'static str> {
     if captured_pc == 0 || ke_unwind::stack_holding(captured_sp).is_none() {
         return Err("RtlCaptureContext captured invalid PC or SP");
     }
-    if !crate::ldr::module_containing(captured_pc)
+    if !crate::loader::module_containing(captured_pc)
         .is_some_and(|m| m.name().eq_ignore_ascii_case(b"ntoskrnl.exe"))
     {
         return Err("RtlCaptureContext PC is not inside ntoskrnl.exe");

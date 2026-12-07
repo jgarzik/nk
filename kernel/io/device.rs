@@ -21,10 +21,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock};
-use crate::mm::pool;
-use crate::{kd, ke, ob, rtl};
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::pool;
+use crate::{debug, kcore, object, rtl};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
@@ -89,7 +89,7 @@ impl<'a> DevPtr<'a> {
     /// `raw` must point to a live `DEVICE_OBJECT` valid for `'a`.
     pub(crate) unsafe fn from_raw(raw: *mut DEVICE_OBJECT) -> Self {
         let Some(ptr) = NonNull::new(raw) else {
-            kd::bugcheck(format_args!("DevPtr::from_raw: null DEVICE_OBJECT"));
+            debug::bugcheck(format_args!("DevPtr::from_raw: null DEVICE_OBJECT"));
         };
         Self {
             raw: ptr,
@@ -109,9 +109,9 @@ impl<'a> DevPtr<'a> {
     }
 
     /// Safe view from a referenced `ObRef<DEVICE_OBJECT>`.
-    pub(crate) fn from_ref(dev: &'a ob::object::ObRef<DEVICE_OBJECT>) -> Self {
+    pub(crate) fn from_ref(dev: &'a object::object::ObRef<DEVICE_OBJECT>) -> Self {
         let Some(ptr) = NonNull::new(dev.as_ptr()) else {
-            kd::bugcheck(format_args!("DevPtr::from_ref: null ObRef<DEVICE_OBJECT>"));
+            debug::bugcheck(format_args!("DevPtr::from_ref: null ObRef<DEVICE_OBJECT>"));
         };
         Self {
             raw: ptr,
@@ -305,7 +305,7 @@ const MAX_EXTENSION: u32 = 0xFFFF - size_of::<DEVICE_OBJECT>() as u32;
 pub(crate) unsafe fn check(device: *mut DEVICE_OBJECT, caller: &str) {
     // SAFETY: per the contract.
     if device.is_null() || unsafe { (*device).Type } != IO_TYPE_DEVICE {
-        kd::bugcheck(format_args!("{caller}: {device:p} is not a device object"));
+        debug::bugcheck(format_args!("{caller}: {device:p} is not a device object"));
     }
 }
 
@@ -365,7 +365,7 @@ pub(crate) unsafe extern "C" fn IoCreateDevice(
     } else {
         core::ptr::null_mut()
     };
-    let Some(default_sd) = crate::se::default_device_sd() else {
+    let Some(default_sd) = crate::security::default_device_sd() else {
         if !vpb.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(vpb.cast()) }.ok();
@@ -375,9 +375,9 @@ pub(crate) unsafe extern "C" fn IoCreateDevice(
     // A device with a name is an object with a name: `\Device\Null` is
     // `Null` in the directory `\Device`.
     let created = if name.is_empty() {
-        ob::object::create(&ob::object::DEVICE_TYPE, total)
+        object::object::create(&object::object::DEVICE_TYPE, total)
     } else {
-        ob::object::create_named(&ob::object::DEVICE_TYPE, total, ob::leaf(&name))
+        object::object::create_named(&object::object::DEVICE_TYPE, total, object::leaf(&name))
     };
     let Some(body) = created else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -420,8 +420,8 @@ pub(crate) unsafe extern "C" fn IoCreateDevice(
         // entire lifetime of this `DEVICE_OBJECT` (released in `device::deleted`),
         // matching Windows so live/pending-delete devices keep the driver object
         // and its PE image mapped until `IRP_MJ_CLOSE` finishes.
-        if ob::object::is_object_of_type(driver.cast(), &ob::object::DRIVER_TYPE) {
-            ob::object::reference(driver.cast());
+        if object::object::is_object_of_type(driver.cast(), &object::object::DRIVER_TYPE) {
+            object::object::reference(driver.cast());
             (*extra).ExtensionFlags |= DOE_NK_DRIVER_REF;
         }
         (*device).DeviceType = device_type;
@@ -436,9 +436,9 @@ pub(crate) unsafe extern "C" fn IoCreateDevice(
             DO_DEVICE_INITIALIZING | if exclusive != 0 { DO_EXCLUSIVE } else { 0 },
             core::sync::atomic::Ordering::Relaxed,
         );
-        ke::wait::init_event_raw(
+        kcore::wait::init_event_raw(
             &raw mut (*device).DeviceLock,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             true,
         );
         let queue = &raw mut (*device).DeviceQueue;
@@ -448,9 +448,9 @@ pub(crate) unsafe extern "C" fn IoCreateDevice(
         (*queue).DeviceListHead.Blink = &raw mut (*queue).DeviceListHead;
 
         if !name.is_empty() {
-            let status = ob::insert(&name, body);
+            let status = object::insert(&name, body);
             if !nt_success(status) {
-                ob::object::dereference(body);
+                object::object::dereference(body);
                 return status;
             }
             set_device_flags(device, DO_DEVICE_HAS_NAME);
@@ -492,13 +492,13 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
         // Windows leaves it.
         let below = (*extra(device)).AttachedTo;
         if !below.is_null() {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "IoDeleteDevice: {device:p} was deleted while still attached to {below:p} \
                  (IoDetachDevice was not called)"
             ));
         }
         (*device).Type = 0;
-        ob::object::dereference(device.cast());
+        object::object::dereference(device.cast());
     }
 }
 
@@ -521,7 +521,7 @@ pub(crate) unsafe fn reference_in_stack(
     unsafe {
         while !cur.is_null() {
             if cur == hint {
-                ob::object::reference(cur.cast());
+                object::object::reference(cur.cast());
                 return true;
             }
             cur = (*cur).AttachedDevice;
@@ -575,17 +575,17 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         let device = body.cast::<DEVICE_OBJECT>();
         let vpb = (*device).Vpb.cast::<VPB>();
         if !vpb.is_null() && (*vpb).RealDevice == device && pool::free(vpb.cast()).is_err() {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "a device's volume parameter block {vpb:p} was freed before the device"
             ));
         }
-        crate::po::run_down(body.cast());
+        crate::power::run_down(body.cast());
         let ext = extra(device);
         if !ext.is_null() && (*ext).ExtensionFlags & DOE_NK_DRIVER_REF != 0 {
             (*ext).ExtensionFlags &= !DOE_NK_DRIVER_REF;
             let driver = (*device).DriverObject;
             if !driver.is_null() {
-                ob::object::dereference(driver.cast());
+                object::object::dereference(driver.cast());
             }
         }
     }
@@ -607,8 +607,8 @@ pub(crate) unsafe fn copy_security(
         if sd.is_null() {
             return Ok(None);
         }
-        let len = crate::se::RtlLengthSecurityDescriptor(sd.cast()) as usize;
-        crate::se::copied(sd, len)
+        let len = crate::security::RtlLengthSecurityDescriptor(sd.cast()) as usize;
+        crate::security::copied(sd, len)
             .map(Some)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)
     }
@@ -632,7 +632,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
     generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     _access_mode: i8,
 ) -> NTSTATUS {
-    use crate::ob::security::{
+    use crate::object::security::{
         ASSIGN_SECURITY_DESCRIPTOR, DELETE_SECURITY_DESCRIPTOR, QUERY_SECURITY_DESCRIPTOR,
         SET_SECURITY_DESCRIPTOR,
     };
@@ -645,7 +645,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
                     return STATUS_INVALID_PARAMETER;
                 }
                 let info = security_information.read_unaligned();
-                let new = match crate::se::prepare_security_update(
+                let new = match crate::security::prepare_security_update(
                     security_descriptor,
                     info,
                     generic_mapping,
@@ -654,7 +654,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
                     Err(st) => return st,
                 };
                 match replace_security(object.cast::<DEVICE_OBJECT>(), |old| {
-                    crate::se::merge_sd_block(old, &new, info)
+                    crate::security::merge_sd_block(old, &new, info)
                 }) {
                     Some(()) => STATUS_SUCCESS,
                     None => STATUS_INSUFFICIENT_RESOURCES,
@@ -673,7 +673,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
                     Err(st) => return st,
                 };
                 let mut sd_ptr = copy.as_ptr().cast_mut().cast::<core::ffi::c_void>();
-                crate::se::descriptor::SeQuerySecurityDescriptorInfo(
+                crate::security::descriptor::SeQuerySecurityDescriptorInfo(
                     security_information,
                     security_descriptor.cast(),
                     captured_length,
@@ -686,7 +686,7 @@ pub(crate) unsafe extern "C" fn security_procedure(
                     return STATUS_SUCCESS;
                 }
                 match replace_security(object.cast::<DEVICE_OBJECT>(), |_| {
-                    crate::se::capture(security_descriptor.cast())
+                    crate::security::capture(security_descriptor.cast())
                 }) {
                     Some(()) => STATUS_SUCCESS,
                     None => STATUS_INSUFFICIENT_RESOURCES,
@@ -740,7 +740,7 @@ static DATABASE: SpinLock<IoDatabase> = SpinLock::new(Rank::IoDatabase, IoDataba
 
 /// Take the database lock, for what else of the I/O manager's Windows
 /// keeps under it: a driver object's list of extensions.
-pub(super) fn database() -> crate::ke::spinlock::Guard<'static, IoDatabase> {
+pub(super) fn database() -> crate::kcore::spinlock::Guard<'static, IoDatabase> {
     DATABASE.lock()
 }
 
@@ -772,11 +772,11 @@ pub(crate) unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
         if !vpb.is_null() && (*vpb).RealDevice == device {
             super::mount::device_deleted(device);
         }
-        ob::remove(device.cast());
+        object::remove(device.cast());
         let unreferenced = {
             let database = DATABASE.lock();
             if (*extra(device)).ExtensionFlags & DOE_DELETE_PENDING != 0 {
-                kd::bugcheck(format_args!("IoDeleteDevice: {device:p} deleted twice"));
+                debug::bugcheck(format_args!("IoDeleteDevice: {device:p} deleted twice"));
             }
             // Unlink from the driver's singly linked device list.
             let mut link = &raw mut (*(*device).DriverObject).DeviceObject;
@@ -831,7 +831,7 @@ unsafe fn detach_routine(device: *mut DEVICE_OBJECT) -> Option<usize> {
 /// `device` is a live device object in that state.
 unsafe fn complete_delete(
     device: *mut DEVICE_OBJECT,
-    database: crate::ke::spinlock::Guard<'_, IoDatabase>,
+    database: crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) {
     // SAFETY: per the contract. The device is counted across the call
     // into the driver, so nothing frees it meanwhile.
@@ -849,7 +849,7 @@ unsafe fn complete_delete(
         // Pin `attached` with an OB reference across the `DATABASE` unlock so
         // a concurrent deletion of `attached` cannot free it before `routine`
         // runs; `drop_on_unwind` releases it even if `FastIoDetachDevice` unwinds.
-        let attached_ref = ob::object::ObRef::<DEVICE_OBJECT>::new_typed(attached);
+        let attached_ref = object::object::ObRef::<DEVICE_OBJECT>::new_typed(attached);
         drop(database);
         seh::drop_on_unwind(attached_ref, |_| {
             seh::call(
@@ -875,7 +875,7 @@ unsafe fn complete_delete(
 /// `device` is a live device object.
 unsafe fn top_locked(
     mut device: *mut DEVICE_OBJECT,
-    _database: &crate::ke::spinlock::Guard<'_, IoDatabase>,
+    _database: &crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract: the chain belongs to the lock, and a
     // device with another attached to it is not freed.
@@ -1005,7 +1005,7 @@ pub(crate) unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
             let database = DATABASE.lock();
             let attached = (*target).AttachedDevice;
             if attached.is_null() {
-                kd::bugcheck(format_args!(
+                debug::bugcheck(format_args!(
                     "IoDetachDevice: nothing is attached to {target:p}"
                 ));
             }
@@ -1036,7 +1036,7 @@ pub(crate) unsafe extern "C" fn IoGetLowerDeviceObject(
         let _database = DATABASE.lock();
         let lower = (*extra(device)).AttachedTo;
         if !lower.is_null() {
-            ob::object::reference(lower.cast());
+            object::object::reference(lower.cast());
         }
         lower
     }
@@ -1078,7 +1078,7 @@ pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
         let to_copy = capacity.min(count as usize);
         let mut cur = (*driver).DeviceObject;
         for idx in 0..to_copy {
-            ob::object::reference(cur.cast());
+            object::object::reference(cur.cast());
             list.add(idx).write_unaligned(cur);
             cur = (*cur).NextDevice;
         }
@@ -1090,14 +1090,14 @@ pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
 }
 
 /// Return an owned reference to the highest-level device attached to `device`.
-pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> ob::object::ObRef<DEVICE_OBJECT> {
+pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> object::object::ObRef<DEVICE_OBJECT> {
     let raw = device.as_ptr();
     // SAFETY: `device` is a valid `DevPtr`; `top_locked` walks `AttachedDevice`
     // under `DATABASE` and references the top before releasing the lock.
     unsafe {
         let database = DATABASE.lock();
         let top = top_locked(raw, &database);
-        ob::object::ObRef::<DEVICE_OBJECT>::new_typed(top)
+        object::object::ObRef::<DEVICE_OBJECT>::new_typed(top)
     }
 }
 
@@ -1229,7 +1229,7 @@ pub(crate) unsafe extern "C" fn IoGetDiskDeviceObject(
                 core::ptr::null_mut()
             } else {
                 let real = (*vpb).RealDevice;
-                ob::object::reference(real.cast());
+                object::object::reference(real.cast());
                 real
             }
         };
@@ -1300,7 +1300,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
         while !(*extra(base)).AttachedTo.is_null() {
             base = (*extra(base)).AttachedTo;
         }
-        ob::object::reference(base.cast());
+        object::object::reference(base.cast());
         base
     }
 }
@@ -1395,7 +1395,7 @@ pub(crate) type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut c
 /// so concurrent `IoInitializeTimer`/`IoStartTimer`/`IoStopTimer`/`io_timer_dpc`
 /// calls never race.
 struct IoTimerState {
-    routine: crate::ke::seh::DriverFn<IoTimerRoutine>,
+    routine: crate::kcore::seh::DriverFn<IoTimerRoutine>,
     context: *mut core::ffi::c_void,
     active: bool,
 }
@@ -1432,7 +1432,7 @@ unsafe extern "C" fn io_timer_dpc(
         (st.active, (*block).device, st.routine, st.context)
     };
     if active {
-        use crate::ke::seh::{DriverCall, Guard};
+        use crate::kcore::seh::{DriverCall, Guard};
         // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL
         // behind an SEH guard frame (DPC root beneath is `Guard::Base`).
         let _ = unsafe { routine.call((device, context), &Guard::Nothing) };
@@ -1449,8 +1449,8 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
         let block = (*device).Timer.cast::<IoTimerBlock>();
         if !block.is_null() {
             (*block).state.lock().active = false;
-            crate::ke::timer::cancel_and_settle(&raw mut (*block).ktimer);
-            crate::ke::dpc::KeFlushQueuedDpcs();
+            crate::kcore::timer::cancel_and_settle(&raw mut (*block).ktimer);
+            crate::kcore::dpc::KeFlushQueuedDpcs();
             (*device).Timer = core::ptr::null_mut();
             pool::free(block.cast()).ok();
         }
@@ -1480,7 +1480,7 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
         let existing = (*device).Timer.cast::<IoTimerBlock>();
         if !existing.is_null() {
             let mut st = (*existing).state.lock();
-            st.routine = crate::ke::seh::DriverFn::some(routine);
+            st.routine = crate::kcore::seh::DriverFn::some(routine);
             st.context = context;
             return STATUS_SUCCESS;
         }
@@ -1491,13 +1491,13 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
     }
     // SAFETY: freshly allocated `IoTimerBlock`.
     unsafe {
-        crate::ke::timer::KeInitializeTimer(&raw mut (*raw).ktimer);
-        crate::ke::dpc::KeInitializeDpc(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
+        crate::kcore::timer::KeInitializeTimer(&raw mut (*raw).ktimer);
+        crate::kcore::dpc::KeInitializeDpc(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
         (*raw).device = device;
         (&raw mut (*raw).state).write(SpinLock::new(
             Rank::TableLeaf,
             IoTimerState {
-                routine: crate::ke::seh::DriverFn::some(routine),
+                routine: crate::kcore::seh::DriverFn::some(routine),
                 context,
                 active: false,
             },
@@ -1530,7 +1530,7 @@ pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
             !was
         };
         if should_arm {
-            let _ = crate::ke::timer::KeSetTimerEx(
+            let _ = crate::kcore::timer::KeSetTimerEx(
                 &raw mut (*block).ktimer,
                 -10_000_000, // 1 second relative
                 1000,        // 1000 ms period
@@ -1540,7 +1540,7 @@ pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
             // dropped `state.lock()` and before `KeSetTimerEx` armed the timer,
             // cancel the newly armed timer now so it does not tick forever.
             if !(*block).state.lock().active {
-                let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
+                let _ = crate::kcore::timer::KeCancelTimer(&raw mut (*block).ktimer);
             }
         }
     }
@@ -1563,6 +1563,6 @@ pub(crate) unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
             return;
         }
         (*block).state.lock().active = false;
-        let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
+        let _ = crate::kcore::timer::KeCancelTimer(&raw mut (*block).ktimer);
     }
 }

@@ -9,7 +9,7 @@
 //!
 //! Windows' rules, read in its `KeInsertQueueApc`, `KiInsertQueueApc`,
 //! `KiSignalThreadForApc` and `KiDeliverApc` (the decisions themselves
-//! are `nk_ke::apc`, where the host tests them):
+//! are `nk_kcore::apc`, where the host tests them):
 //!
 //! - A special kernel APC (no normal routine) is queued after the last
 //!   special one, ahead of every normal one; a normal APC at the tail.
@@ -34,10 +34,10 @@
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{irql, thread};
 use crate::arch;
-use crate::svc::capture::PreviousMode;
+use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI16, AtomicU8, AtomicU32, Ordering, fence};
-use nk_ke::apc::{self as rules, Disables, Place, Signal, Step};
+use nk_kcore::apc::{self as rules, Disables, Place, Signal, Step};
 use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
 use nk_ntabi::ke::{
     APC_OBJECT, KAPC, KAPC_STATE, KERNEL_APC_IN_PROGRESS, LIST_ENTRY, PKKERNEL_ROUTINE,
@@ -125,7 +125,9 @@ pub(crate) fn user_queue_empty() -> bool {
 /// `target` is a live `Thread`; caller holds `target`'s `ObjectLock`
 /// (`Rank::DispatcherObject` < `Rank::Apc`) and has verified `target` is in an
 /// alertable `UserMode` wait.
-pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<nk_ke::WaitClaim> {
+pub(super) unsafe fn claim_user_apc_wait(
+    target: *mut thread::Thread,
+) -> Option<nk_kcore::WaitClaim> {
     // SAFETY: per caller contract; `apc_lock` serializes `user_queue(target)`
     // with `KeInsertQueueApc`, `KeRemoveQueueApc`, and `pop_user_apc`.
     unsafe {
@@ -779,13 +781,13 @@ pub(crate) fn rundown() {
                 if rundown.is_some() {
                     let _ = rundown.call((apc,), &Guard::Base(Unhandled::SystemThread));
                 } else {
-                    crate::mm::pool::ExFreePool(apc.cast());
+                    crate::memory::pool::ExFreePool(apc.cast());
                 }
             }
         }
         if !empty(kernel_queue(me)) || !empty(queue(apc_state(me, 1), PreviousMode::Kernel)) {
             let disables = kernel_disable(me).load(Ordering::Relaxed);
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "0x00000020 KERNEL_APC_PENDING_DURING_EXIT: a thread ended with kernel APCs \
                  queued (KernelApcDisable {disables})"
             ));
@@ -805,7 +807,7 @@ unsafe extern "C" fn free_queued_user_apc(
     _arg2: *mut *mut c_void,
 ) {
     // SAFETY: per the contract.
-    unsafe { crate::mm::pool::ExFreePool(apc.cast()) };
+    unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
 }
 
 /// Pool rundown routine for `NtQueueApcThread`.
@@ -814,13 +816,13 @@ unsafe extern "C" fn free_queued_user_apc(
 /// `apc` was allocated by `NtQueueApcThread` from the kernel pool.
 unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
     // SAFETY: per the contract.
-    unsafe { crate::mm::pool::ExFreePool(apc.cast()) };
+    unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
 }
 
 /// `NtTestAlert`: check whether the calling thread is alerted in its
 /// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
 /// if the caller is in `UserMode` and has queued user APCs.
-pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
+pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResult {
     let mode_idx = usize::from(rq.is_user());
     let me = thread::current();
     // SAFETY: `me` is the running thread; lock its header for `Alerted`.
@@ -843,12 +845,12 @@ pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
 
 /// `NtQueueApcThread`: queue a user-mode APC to the thread named by `thread_handle`.
 pub(crate) fn queue_apc_thread(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    apc_routine: crate::svc::capture::UserVa,
-    apc_arg1: crate::svc::capture::UserVa,
-    apc_arg2: crate::svc::capture::UserVa,
-    apc_arg3: crate::svc::capture::UserVa,
+    apc_routine: crate::syscall::capture::UserVa,
+    apc_arg1: crate::syscall::capture::UserVa,
+    apc_arg2: crate::syscall::capture::UserVa,
+    apc_arg3: crate::syscall::capture::UserVa,
 ) -> NtResult {
     queue_apc_thread_ex(
         rq,
@@ -876,7 +878,7 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     apc_arg1: *mut c_void,
     apc_arg2: *mut c_void,
     apc_arg3: *mut c_void,
-    mode: crate::svc::capture::PreviousMode,
+    mode: crate::syscall::capture::PreviousMode,
     boost: i32,
 ) -> NTSTATUS {
     if target.is_null() || apc_routine.is_null() {
@@ -887,7 +889,7 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     } else {
         u32::from_le_bytes(*b"ApcK")
     };
-    let apc = crate::mm::pool::alloc_zeroed(size_of::<KAPC>(), tag).cast::<KAPC>();
+    let apc = crate::memory::pool::alloc_zeroed(size_of::<KAPC>(), tag).cast::<KAPC>();
     if apc.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -916,7 +918,7 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     };
     if inserted == 0 {
         // SAFETY: `apc` was never queued.
-        unsafe { crate::mm::pool::ExFreePool(apc.cast()) };
+        unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
         return STATUS_UNSUCCESSFUL;
     }
     STATUS_SUCCESS
@@ -925,15 +927,15 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
 /// `NtQueueApcThreadEx`: queue a user-mode APC (special user APCs with
 /// `reserve_handle == 1` are also supported as normal user APCs).
 pub(crate) fn queue_apc_thread_ex(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     _reserve_handle: nk_ntabi::ob::Handle,
-    apc_routine: crate::svc::capture::UserVa,
-    apc_arg1: crate::svc::capture::UserVa,
-    apc_arg2: crate::svc::capture::UserVa,
-    apc_arg3: crate::svc::capture::UserVa,
+    apc_routine: crate::syscall::capture::UserVa,
+    apc_arg1: crate::syscall::capture::UserVa,
+    apc_arg2: crate::syscall::capture::UserVa,
+    apc_arg3: crate::syscall::capture::UserVa,
 ) -> NtResult {
-    use crate::ob::handle;
+    use crate::object::handle;
     if apc_routine.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -946,7 +948,7 @@ pub(crate) fn queue_apc_thread_ex(
             core::ptr::with_exposed_provenance_mut(apc_arg1.addr()),
             core::ptr::with_exposed_provenance_mut(apc_arg2.addr()),
             core::ptr::with_exposed_provenance_mut(apc_arg3.addr()),
-            crate::svc::capture::PreviousMode::User,
+            crate::syscall::capture::PreviousMode::User,
             0,
         )
     })
@@ -1165,7 +1167,11 @@ mod embedded_tests {
         }
         // SAFETY: static storage for an event.
         unsafe {
-            super::super::wait::init_event_raw(GO.ptr(), crate::ke::EventKind::Notification, false)
+            super::super::wait::init_event_raw(
+                GO.ptr(),
+                crate::kcore::EventKind::Notification,
+                false,
+            )
         };
         WAITED.store(u32::MAX, Ordering::Relaxed);
         READY.store(false, Ordering::Relaxed);

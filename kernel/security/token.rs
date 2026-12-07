@@ -1,7 +1,7 @@
 //! Access tokens as objects, and what an open carries about its
 //! requestor: the subject's security context and the access state.
 //!
-//! A token object's body is an `nk_se::token::Token`, NK's own layout:
+//! A token object's body is an `nk_security::token::Token`, NK's own layout:
 //! drivers treat `TOKEN` as opaque and ask about it through routines.
 //! The subject context and the access state are Windows' structures
 //! (`nk_ntabi::se`): a file system is handed them and reads them in
@@ -13,10 +13,10 @@
 //! the token lock cannot be contended: a critical region per token.
 
 use super::impersonate;
-use crate::ke::mutex::{enter_critical_region, leave_critical_region};
-use crate::mm::pool;
-use crate::ob::object;
-use crate::ps::process;
+use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
+use crate::memory::pool;
+use crate::object::object;
+use crate::process::process;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::io::UNICODE_STRING;
@@ -26,8 +26,8 @@ use nk_ntabi::se::{
     SID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION, TOKEN_HAS_TRAVERSE_PRIVILEGE,
 };
 use nk_ntabi::status::*;
-use nk_se::information::{Information, QueryError, token_information};
-use nk_se::token::{
+use nk_security::information::{Information, QueryError, token_information};
+use nk_security::token::{
     ADMINISTRATORS, Privilege, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED,
     SE_GROUP_USE_FOR_DENY_ONLY, SE_PRIVILEGE_ENABLED, SidAndAttributes, Token, TokenType,
 };
@@ -53,9 +53,9 @@ const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
 /// so `TokenLinkedToken` can pair tokens (including mutual UAC pairs) without
 /// creating strong `ObRef` reference cycles. Entries are inserted on creation
 /// and removed in `TokenBody::drop` before the pool block is freed.
-static TOKEN_REGISTRY: crate::ke::SpinLock<alloc::collections::BTreeMap<u64, usize>> =
-    crate::ke::SpinLock::new(
-        crate::ke::Rank::TableLeaf,
+static TOKEN_REGISTRY: crate::kcore::SpinLock<alloc::collections::BTreeMap<u64, usize>> =
+    crate::kcore::SpinLock::new(
+        crate::kcore::Rank::TableLeaf,
         alloc::collections::BTreeMap::new(),
     );
 
@@ -80,9 +80,9 @@ struct TokenDefaults {
     /// `TokenId` of the token this token was derived from (via duplicate,
     /// filter, or LowBox creation), or `0` for root tokens.
     parent_token_id: u64,
-    owner: Option<alloc::sync::Arc<nk_se::Sid>>,
-    primary_group: Option<alloc::sync::Arc<nk_se::Sid>>,
-    default_dacl: Option<Option<alloc::sync::Arc<nk_se::Acl>>>,
+    owner: Option<alloc::sync::Arc<nk_security::Sid>>,
+    primary_group: Option<alloc::sync::Arc<nk_security::Sid>>,
+    default_dacl: Option<Option<alloc::sync::Arc<nk_security::Acl>>>,
     /// Weak `TokenId` LUID of the linked token, resolved via `TOKEN_REGISTRY`
     /// with `ObRef::try_new` so mutual UAC pairs cannot cycle or leak.
     linked_token_id: Option<u64>,
@@ -107,7 +107,7 @@ pub(crate) struct TokenBody {
     enabled_privileges: AtomicU64,
     /// Mutable token fields, default owner/primary-group/DACL overrides, and
     /// live per-group attribute masks (`NtSetInformationToken`, `NtAdjustGroupsToken`).
-    defaults: crate::ke::SpinLock<TokenDefaults>,
+    defaults: crate::kcore::SpinLock<TokenDefaults>,
     token: Token,
 }
 
@@ -232,7 +232,7 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     let initial_integrity = if token
         .groups
         .iter()
-        .any(|g| (g.attributes & nk_se::token::SE_GROUP_INTEGRITY) != 0)
+        .any(|g| (g.attributes & nk_security::token::SE_GROUP_INTEGRITY) != 0)
     {
         token.integrity_level()
     } else {
@@ -250,8 +250,8 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
         magic: MAGIC_REAL,
         integrity_rid: AtomicU32::new(initial_integrity),
         enabled_privileges: AtomicU64::new(enabled_mask),
-        defaults: crate::ke::SpinLock::new(
-            crate::ke::Rank::Descriptors,
+        defaults: crate::kcore::SpinLock::new(
+            crate::kcore::Rank::Descriptors,
             TokenDefaults {
                 session_id: initial_session,
                 mandatory_policy: initial_mandatory,
@@ -276,7 +276,7 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     }
     // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
     unsafe {
-        let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
+        let _ = crate::security::assign_default_sd(held.as_ptr().cast(), false);
     }
     Some(held)
 }
@@ -297,21 +297,27 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 pub(super) fn filter_token_core(
     existing_token: &TokenBody,
     flags: u32,
-    sids_to_disable: crate::svc::capture::UserCounted<'_, crate::svc::capture::TokenGroupsSpec>,
-    privileges_to_delete: crate::svc::capture::UserCounted<
+    sids_to_disable: crate::syscall::capture::UserCounted<
         '_,
-        crate::svc::capture::TokenPrivilegesSpec,
+        crate::syscall::capture::TokenGroupsSpec,
     >,
-    restricted_sids: crate::svc::capture::UserCounted<'_, crate::svc::capture::TokenGroupsSpec>,
+    privileges_to_delete: crate::syscall::capture::UserCounted<
+        '_,
+        crate::syscall::capture::TokenPrivilegesSpec,
+    >,
+    restricted_sids: crate::syscall::capture::UserCounted<
+        '_,
+        crate::syscall::capture::TokenGroupsSpec,
+    >,
 ) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
     if (flags & !FILTER_VALID_FLAGS) != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut restricted_list: alloc::vec::Vec<nk_se::Sid> = alloc::vec::Vec::new();
+    let mut restricted_list: alloc::vec::Vec<nk_security::Sid> = alloc::vec::Vec::new();
     if let Some(entries) = restricted_sids.capture_entries(1024)? {
         for entry in entries {
             let sid = entry
-                .nested_user_self_delimited(crate::svc::capture::fields::SID_AND_ATTRIBUTES_SID)
+                .nested_user_self_delimited(crate::syscall::capture::fields::SID_AND_ATTRIBUTES_SID)
                 .capture_sid()?;
             if restricted_list.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -322,11 +328,12 @@ pub(super) fn filter_token_core(
     if (flags & FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut disable_list: alloc::vec::Vec<nk_se::Sid> = alloc::vec::Vec::new();
+    let mut disable_list: alloc::vec::Vec<nk_security::Sid> = alloc::vec::Vec::new();
     if let Some(entries) = sids_to_disable.capture_entries(1024)? {
         for entry in entries {
-            let sid_sd = entry
-                .nested_user_self_delimited(crate::svc::capture::fields::SID_AND_ATTRIBUTES_SID);
+            let sid_sd = entry.nested_user_self_delimited(
+                crate::syscall::capture::fields::SID_AND_ATTRIBUTES_SID,
+            );
             if sid_sd.is_null() {
                 continue;
             }
@@ -371,16 +378,16 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: `SeFilterToken` is a kernel-mode DDI.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     // SAFETY: optional `sids_to_disable` list pointer satisfies `KernelMode` contract.
     let sids_disable =
-        unsafe { crate::svc::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq) };
+        unsafe { crate::syscall::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq) };
     // SAFETY: optional `privileges_to_delete` list pointer satisfies `KernelMode` contract.
     let privs_delete =
-        unsafe { crate::svc::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq) };
+        unsafe { crate::syscall::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq) };
     // SAFETY: optional `restricted_sids` list pointer satisfies `KernelMode` contract.
     let restricted =
-        unsafe { crate::svc::capture::UserCounted::from_raw(restricted_sids.cast(), &rq) };
+        unsafe { crate::syscall::capture::UserCounted::from_raw(restricted_sids.cast(), &rq) };
     let body = match filter_token_core(existing, flags, sids_disable, privs_delete, restricted) {
         Ok(b) => b,
         Err(st) => return st,
@@ -514,8 +521,8 @@ impl TokenBody {
     /// (its user or a live group with `SE_GROUP_OWNER` and not deny-only, or
     /// any SID when `allow_arbitrary` is true) and update `TokenOwner` under
     /// `self.defaults.lock()`, dropping any replaced `Arc` outside the lock.
-    pub(crate) fn try_set_owner(&self, sid: nk_se::Sid, allow_arbitrary: bool) -> bool {
-        const SE_GROUP_OWNER: u32 = nk_se::token::SE_GROUP_OWNER;
+    pub(crate) fn try_set_owner(&self, sid: nk_security::Sid, allow_arbitrary: bool) -> bool {
+        const SE_GROUP_OWNER: u32 = nk_security::token::SE_GROUP_OWNER;
         let next = alloc::sync::Arc::new(sid);
         let old = {
             let mut d = self.defaults.lock();
@@ -541,14 +548,14 @@ impl TokenBody {
         true
     }
 
-    /// Apply a decoded [`nk_se::information::TokenSet`] mutation to this token.
+    /// Apply a decoded [`nk_security::information::TokenSet`] mutation to this token.
     pub(crate) fn apply_set(
         &self,
-        op: nk_se::information::TokenSet,
+        op: nk_security::information::TokenSet,
         allow_raise_integrity: bool,
         allow_arbitrary_owner: bool,
     ) -> Result<(), NTSTATUS> {
-        use nk_se::information::TokenSet;
+        use nk_security::information::TokenSet;
         match op {
             TokenSet::SessionId(sid) => self.set_session_id(sid),
             TokenSet::MandatoryPolicy(policy) => self.set_mandatory_policy(policy),
@@ -577,7 +584,7 @@ impl TokenBody {
 
     /// Update the token's default primary group SID (`TokenPrimaryGroup`),
     /// dropping any replaced value outside the spinlock.
-    pub(crate) fn set_primary_group(&self, sid: nk_se::Sid) {
+    pub(crate) fn set_primary_group(&self, sid: nk_security::Sid) {
         let next = alloc::sync::Arc::new(sid);
         let old = self.defaults.lock().primary_group.replace(next);
         drop(old);
@@ -585,7 +592,7 @@ impl TokenBody {
 
     /// Update the token's default DACL (`TokenDefaultDacl`), dropping any
     /// replaced value outside the spinlock.
-    pub(crate) fn set_default_dacl(&self, dacl: Option<nk_se::Acl>) {
+    pub(crate) fn set_default_dacl(&self, dacl: Option<nk_security::Acl>) {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
         drop(old);
@@ -662,18 +669,19 @@ impl TokenBody {
         };
         let integrity_rid = self.integrity_rid.load(Ordering::Acquire);
         if integrity_rid != u32::MAX {
-            let label_sid = nk_se::Sid::new(16, &[integrity_rid]).expect("integrity SID is valid");
+            let label_sid =
+                nk_security::Sid::new(16, &[integrity_rid]).expect("integrity SID is valid");
             if let Some(label) = tok
                 .groups
                 .iter_mut()
-                .find(|g| (g.attributes & nk_se::token::SE_GROUP_INTEGRITY) != 0)
+                .find(|g| (g.attributes & nk_security::token::SE_GROUP_INTEGRITY) != 0)
             {
                 label.sid = label_sid;
             } else {
                 tok.groups.push(SidAndAttributes {
                     sid: label_sid,
-                    attributes: nk_se::token::SE_GROUP_INTEGRITY
-                        | nk_se::token::SE_GROUP_INTEGRITY_ENABLED,
+                    attributes: nk_security::token::SE_GROUP_INTEGRITY
+                        | nk_security::token::SE_GROUP_INTEGRITY_ENABLED,
                 });
             }
         }
@@ -694,13 +702,13 @@ impl TokenBody {
     pub(crate) fn filter(
         &self,
         flags: u32,
-        sids_to_disable: &[nk_se::Sid],
+        sids_to_disable: &[nk_security::Sid],
         privileges_to_delete: &[u64],
-        restricted_sids: &[nk_se::Sid],
+        restricted_sids: &[nk_security::Sid],
     ) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
         const SE_GROUP_OWNER: u32 = 0x0000_0008;
-        const RESTRICTED_ATTRS: u32 = nk_se::token::SE_GROUP_MANDATORY
-            | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
+        const RESTRICTED_ATTRS: u32 = nk_security::token::SE_GROUP_MANDATORY
+            | nk_security::token::SE_GROUP_ENABLED_BY_DEFAULT
             | SE_GROUP_ENABLED;
 
         if (flags & !FILTER_VALID_FLAGS) != 0 {
@@ -772,7 +780,7 @@ impl TokenBody {
     pub(crate) fn adjust_groups(
         &self,
         reset_to_default: bool,
-        reqs: &[(nk_se::Sid, u32)],
+        reqs: &[(nk_security::Sid, u32)],
         prev_buf_cap: Option<u32>,
     ) -> AdjustGroupsOutcome {
         const SE_GROUP_MANDATORY: u32 = 0x1;
@@ -974,7 +982,7 @@ impl TokenBody {
 /// impersonating, else current process's primary token). Returns `None` only
 /// during early boot before `PsInitialSystemProcess` exists.
 pub(crate) fn snapshot_current_effective() -> Option<Token> {
-    if let Some(cur) = crate::ke::thread::CurrentThread::get() {
+    if let Some(cur) = crate::kcore::thread::CurrentThread::get() {
         let (tok, imp_level) = cur.effective_token()?;
         let mut snap = tok.snapshot();
         if let Some(level) = imp_level {
@@ -1069,7 +1077,7 @@ unsafe fn parse_sid_hash(
         }
         // SAFETY: non-null `entry.Sid` points to a readable SID header.
         let len = unsafe { super::RtlLengthSid(entry.Sid.cast()) } as usize;
-        if len == 0 || len > nk_se::SID_MAX_SIZE {
+        if len == 0 || len > nk_security::SID_MAX_SIZE {
             if i == 0 {
                 return None;
             }
@@ -1079,7 +1087,7 @@ unsafe fn parse_sid_hash(
         let sid_bytes =
             unsafe { crate::foreign::ForeignSlice::from_raw(entry.Sid.cast::<u8>(), len) }
                 .and_then(|v| v.try_to_vec())?;
-        let Some(sid) = nk_se::Sid::from_vec(sid_bytes) else {
+        let Some(sid) = nk_security::Sid::from_vec(sid_bytes) else {
             if i == 0 {
                 return None;
             }
@@ -1098,7 +1106,7 @@ unsafe fn parse_sid_hash(
     Some((user?, groups))
 }
 
-/// Reconstruct an `nk_se::token::Token` snapshot (plus an optional restricted
+/// Reconstruct an `nk_security::token::Token` snapshot (plus an optional restricted
 /// SID token when `RestrictedSidHash` is non-empty) from a driver-supplied
 /// `TOKEN_ACCESS_INFORMATION`.
 ///
@@ -1203,9 +1211,9 @@ pub(crate) unsafe fn from_access_info(
         token_id: 0,
         authentication_id: auth_id,
         modified_id: 0,
-        expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
+        expiration_time: nk_security::token::SYSTEM_TOKEN_EXPIRATION,
         session_id: 0,
-        dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+        dynamic_charged: nk_security::token::DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
     Some((primary, None))
@@ -1268,7 +1276,7 @@ pub(crate) unsafe extern "C" fn SeTokenFromAccessInformation(
 
 /// The anonymous logon's token (`Token::anonymous`): made once at
 /// boot, as on Windows, and kept for ever.
-static ANONYMOUS: nk_ke::BootOnce<object::ObRef<TokenBody>> = nk_ke::BootOnce::new();
+static ANONYMOUS: nk_kcore::BootOnce<object::ObRef<TokenBody>> = nk_kcore::BootOnce::new();
 
 /// Make the anonymous logon's token. Called once, before any driver.
 pub(crate) fn init() -> Result<(), &'static str> {
@@ -1302,7 +1310,7 @@ impl SubjectContext {
     /// Capture the calling thread's subject context (primary token plus active
     /// impersonation token and level, if any).
     pub(crate) fn capture() -> Self {
-        let cur_thread = crate::ke::thread::current();
+        let cur_thread = crate::kcore::thread::current();
         let cur_proc = process::current_ptr();
         let primary = if cur_proc.is_null() {
             None
@@ -1333,7 +1341,7 @@ impl SubjectContext {
         self.client.as_ref().map(|(_, level)| *level)
     }
 
-    /// Snapshot the effective token for `nk_se` access and privilege checks.
+    /// Snapshot the effective token for `nk_security` access and privilege checks.
     pub(crate) fn effective_snapshot(&self) -> Option<Token> {
         self.effective().map(|t| t.snapshot())
     }
@@ -1378,7 +1386,7 @@ pub(crate) unsafe fn effective_body<'a>(
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn SeCaptureSubjectContextEx(
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
     process: *mut process::Process,
     context: *mut SECURITY_SUBJECT_CONTEXT,
 ) {
@@ -1430,7 +1438,7 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_S
     // SAFETY: current thread and process are live.
     unsafe {
         SeCaptureSubjectContextEx(
-            crate::ke::thread::current(),
+            crate::kcore::thread::current(),
             process::current_ptr(),
             context,
         );
@@ -1515,9 +1523,9 @@ pub(crate) unsafe extern "C" fn SeCreateAccessState(
         unsafe { mapping.read_unaligned() }
     });
     let desired = match mapping {
-        Some(mapping) => nk_se::access::map_generic(
+        Some(mapping) => nk_security::access::map_generic(
             desired,
-            &nk_se::access::GenericMapping {
+            &nk_security::access::GenericMapping {
                 read: mapping.GenericRead,
                 write: mapping.GenericWrite,
                 execute: mapping.GenericExecute,
@@ -1633,7 +1641,7 @@ pub(crate) unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
 }
 
 /// [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken):
-/// what a token answers for `class` (`nk_se::information`). Most
+/// what a token answers for `class` (`nk_security::information`). Most
 /// classes come back in a pool block the caller frees with
 /// `ExFreePool`, whose address `*information` receives; the session
 /// id, the integrity level and "is an app container" are 32-bit values
@@ -1664,7 +1672,7 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
         Ok(Information::Block(block)) => block.len(),
         Err(QueryError::NotFound) => return nk_ntabi::status::STATUS_NOT_FOUND,
         Err(QueryError::InvalidInfoClass) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 kprintln!("se-miss: SeQueryInformationToken(class={class}) -> InvalidInfoClass");
             }
             return STATUS_INVALID_INFO_CLASS;
@@ -1683,7 +1691,7 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
             STATUS_SUCCESS
         }
         // A token does not change between the two questions.
-        _ => crate::kd::bugcheck(format_args!(
+        _ => crate::debug::bugcheck(format_args!(
             "a token answered a query differently the second time"
         )),
     }
@@ -1885,11 +1893,11 @@ mod embedded_tests {
         // SAFETY: `body` is verified `TOKEN_TYPE` and lives forever in the System process.
         let body_ref = unsafe { &*body };
         let token = body_ref.token();
-        if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
+        if token.user.sid != nk_security::token::LOCAL_SYSTEM || token.user.attributes != 0 {
             return Err("the System token's user is not S-1-5-18");
         }
-        if token.token_type != nk_se::token::TokenType::Primary
-            || token.authentication_id != nk_se::token::SYSTEM_LUID
+        if token.token_type != nk_security::token::TokenType::Primary
+            || token.authentication_id != nk_security::token::SYSTEM_LUID
             || token.session_id != 0
         {
             return Err("the System token is not the system logon's primary token");
@@ -1910,7 +1918,7 @@ mod embedded_tests {
         // Verify `adjust_groups` sizes and commits atomically under `defaults`,
         // rolling back on `BufferTooSmall` and handling duplicate SIDs in one pass.
         let dup = body_ref
-            .duplicate(nk_se::token::TokenType::Primary, 0, false)
+            .duplicate(nk_security::token::TokenType::Primary, 0, false)
             .ok_or("failed to duplicate System token for adjust_groups test")?;
         const IMMUTABLE_MASK: u32 = 0x1 | SE_GROUP_USE_FOR_DENY_ONLY | 0x20;
         let target_sid = dup

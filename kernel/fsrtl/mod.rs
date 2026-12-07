@@ -56,7 +56,7 @@ pub(crate) fn init() {
 /// The first four bytes of a value of the file systems' key, whatever
 /// its type, as Windows reads them.
 fn value(name: &str) -> Option<u32> {
-    let (_, data) = crate::cm::read(FILE_SYSTEM, name).ok()?;
+    let (_, data) = crate::registry::read(FILE_SYSTEM, name).ok()?;
     Some(u32::from_le_bytes(*data.first_chunk::<4>()?))
 }
 
@@ -82,11 +82,11 @@ pub(crate) fn safe_extensions() -> bool {
     SAFE_EXTENSIONS.load(Ordering::Relaxed)
 }
 
-use crate::ex::pushlock;
-use crate::kd;
-use crate::ke::mutex;
-use crate::ke::seh::{self, Guard};
-use crate::ob::object::ObRef;
+use crate::debug;
+use crate::executive::pushlock;
+use crate::kcore::mutex;
+use crate::kcore::seh::{self, Guard};
+use crate::object::object::ObRef;
 
 /// The pool tag of the block a nesting-level request writes back to.
 const TAG_NESTING: u32 = u32::from_le_bytes(*b"FsNe");
@@ -172,7 +172,7 @@ pub(crate) unsafe extern "C" fn FsRtlTeardownPerStreamContexts(
             }
             let next = (*entry).Flink;
             if (*entry).Blink != head || (*next).Blink != entry {
-                kd::bugcheck(format_args!(
+                debug::bugcheck(format_args!(
                     "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts of the \
                      header at {header:p} are not a list at {entry:p} (parameters 0x3, 0, 0, 0)"
                 ));
@@ -203,7 +203,7 @@ pub(crate) unsafe extern "C" fn FsRtlIsSystemPagingFile(
     file: *const nk_ntabi::io::FILE_OBJECT,
 ) -> u32 {
     // SAFETY: per caller contract.
-    u32::from(unsafe { crate::mm::pagefile::is_paging_file(file.cast_mut()) })
+    u32::from(unsafe { crate::memory::pagefile::is_paging_file(file.cast_mut()) })
 }
 
 /// The control code `FsRtlGetVirtualDiskNestingLevel` asks a disk with
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
     /// `FILE_DEVICE_CD_ROM`, `_CD_ROM_FILE_SYSTEM`, `_DISK`,
     /// `_DISK_FILE_SYSTEM` and `_VIRTUAL_DISK`.
     const ASKED: [u32; 5] = [0x02, 0x03, 0x07, 0x08, 0x24];
-    crate::ke::irql::expect_passive("FsRtlGetVirtualDiskNestingLevel");
+    crate::kcore::irql::expect_passive("FsRtlGetVirtualDiskNestingLevel");
     // SAFETY: per the contract. The event, status block and answer are
     // in a pool block that stays until the request has been seen to
     // complete, or for good if its driver kept it.
@@ -253,12 +253,13 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             status_block: IO_STATUS_BLOCK,
             answer: [u8; 0x14],
         }
-        let waiting = crate::mm::pool::alloc(size_of::<Waiting>(), TAG_NESTING).cast::<Waiting>();
+        let waiting =
+            crate::memory::pool::alloc(size_of::<Waiting>(), TAG_NESTING).cast::<Waiting>();
         if waiting.is_null() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let done = &raw mut (*waiting).done;
-        crate::ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
+        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
         (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
@@ -277,17 +278,17 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             &raw mut (*waiting).status_block,
         );
         if request.is_null() {
-            crate::mm::pool::free(waiting.cast()).ok();
+            crate::memory::pool::free(waiting.cast()).ok();
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        let was_enabled = crate::ps::IoSetThreadHardErrorMode(0);
+        let was_enabled = crate::process::IoSetThreadHardErrorMode(0);
         let returned = crate::io::irp::IofCallDriver(top, request);
-        crate::ps::IoSetThreadHardErrorMode(was_enabled);
-        if returned != STATUS_PENDING && crate::ke::wait::read_state_event_raw(done) == 0 {
+        crate::process::IoSetThreadHardErrorMode(was_enabled);
+        if returned != STATUS_PENDING && crate::kcore::wait::read_state_event_raw(done) == 0 {
             // The driver may still complete the request, or pass it
             // down: the block it writes and the stack it names stay
             // (as `io::stack` leaves a request).
-            kd::verify(format_args!(
+            debug::verify(format_args!(
                 "a driver returned {:#010x} for IOCTL_STORAGE_GET_NESTING without completing \
                  the request",
                 returned as u32
@@ -295,11 +296,11 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             held.into_raw();
             return returned;
         }
-        crate::ke::wait::wait(Some(done.cast()), None);
+        crate::kcore::wait::wait(Some(done.cast()), None);
         drop(held);
         let status = (&raw const (*waiting).status_block).read().Status;
         let answer = (*waiting).answer;
-        crate::mm::pool::free(waiting.cast()).ok();
+        crate::memory::pool::free(waiting.cast()).ok();
         if !nt_success(status) {
             return status;
         }
@@ -331,7 +332,7 @@ pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
 ) -> nk_ntabi::status::NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        crate::ke::wait::wait(
+        crate::kcore::wait::wait(
             Some(object.cast()),
             (!timeout.is_null()).then(|| timeout.read_unaligned()),
         ) as i32
@@ -353,7 +354,7 @@ pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
 ) -> nk_ntabi::status::NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        crate::ke::wait::KeWaitForMultipleObjects(
+        crate::kcore::wait::KeWaitForMultipleObjects(
             count,
             objects,
             wait_type,
@@ -375,7 +376,7 @@ pub(crate) unsafe extern "C" fn FsRtlIsPagingFile(
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
 ) -> u32 {
     // SAFETY: per caller contract.
-    u32::from(unsafe { crate::mm::pagefile::is_paging_file(file_object) })
+    u32::from(unsafe { crate::memory::pagefile::is_paging_file(file_object) })
 }
 
 /// `FsRtlIsMobileOS`: NK is not Windows Mobile / Phone OS.
@@ -407,7 +408,7 @@ pub(crate) extern "C" fn FsRtlSetDriverBacking(
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     section_handle: *mut *mut core::ffi::c_void,
-    section_object: *mut *mut crate::mm::section::Section,
+    section_object: *mut *mut crate::memory::section::Section,
     section_file_size: *mut i64,
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     desired_access: u32,
@@ -421,10 +422,10 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     if section_handle.is_null() || section_object.is_null() || file_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
+    let mut sec_obj: *mut crate::memory::section::Section = core::ptr::null_mut();
     // SAFETY: per caller contract.
     let st = unsafe {
-        crate::mm::view::MmCreateSection(
+        crate::memory::view::MmCreateSection(
             &raw mut sec_obj,
             desired_access,
             object_attributes,
@@ -441,7 +442,7 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     let mut handle_out = nk_ntabi::ob::Handle::NULL;
     // SAFETY: `sec_obj` is a referenced kernel section object.
     let st_h = unsafe {
-        crate::ob::handle::ObOpenObjectByPointer(
+        crate::object::handle::ObOpenObjectByPointer(
             sec_obj.cast(),
             0x200, // OBJ_KERNEL_HANDLE
             core::ptr::null_mut(),
@@ -453,7 +454,7 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     };
     if nt_error(st_h) {
         // SAFETY: release section object on handle-creation failure.
-        unsafe { crate::ob::object::dereference(sec_obj.cast()) };
+        unsafe { crate::object::object::dereference(sec_obj.cast()) };
         return st_h;
     }
     if !section_file_size.is_null() {
@@ -674,18 +675,18 @@ pub(crate) extern "C" fn FsRtlIsExtentDangling(
 /// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
 /// (or null for kernel/system processes without a user PEB).
 pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
-    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
+    let Some(cp) = crate::process::process::CurrentProcess::get() else {
         return core::ptr::null_mut();
     };
-    let peb = cp.with(crate::ps::process::Process::peb) as usize;
+    let peb = cp.with(crate::process::process::Process::peb) as usize;
     if peb == 0 {
         return core::ptr::null_mut();
     }
     // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
-    let Some(ldr_ptr) = crate::mm::user::UserPtr::<usize>::new(peb.wrapping_add(0x18)) else {
+    let Some(ldr_ptr) = crate::memory::user::UserPtr::<usize>::new(peb.wrapping_add(0x18)) else {
         return core::ptr::null_mut();
     };
-    let Ok(ldr) = crate::mm::user::read_pod_user(ldr_ptr) else {
+    let Ok(ldr) = crate::memory::user::read_pod_user(ldr_ptr) else {
         return core::ptr::null_mut();
     };
     if ldr == 0 {
@@ -695,7 +696,9 @@ pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke
 }
 
 /// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.
-pub(crate) extern "C" fn FsRtlIs32BitProcess(_process: *mut crate::ps::process::Process) -> u8 {
+pub(crate) extern "C" fn FsRtlIs32BitProcess(
+    _process: *mut crate::process::process::Process,
+) -> u8 {
     0
 }
 
@@ -765,15 +768,15 @@ pub(crate) unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
         let units = unsafe { crate::rtl::copy_unicode(device_name) };
         if !units.is_empty() {
             // SAFETY: `device_object` is a live `DEVICE_OBJECT` (`IO_TYPE_DEVICE`).
-            unsafe { crate::ob::object::reference(device_object.cast()) };
+            unsafe { crate::object::object::reference(device_object.cast()) };
             // SAFETY: `device_object` stays referenced until `FsRtlDeregisterUncProvider`.
-            let ins = unsafe { crate::ob::insert_alias(&units, device_object.cast()) };
+            let ins = unsafe { crate::object::insert_alias(&units, device_object.cast()) };
             if ins == nk_ntabi::status::STATUS_SUCCESS {
                 aliased_dev = device_object.addr();
                 aliased_path = units;
             } else {
                 // SAFETY: release reference on collision/failure.
-                unsafe { crate::ob::object::dereference(device_object.cast()) };
+                unsafe { crate::object::object::dereference(device_object.cast()) };
             }
         }
     }
@@ -805,8 +808,8 @@ pub(crate) unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ff
             let dev = core::ptr::with_exposed_provenance_mut::<u8>(reg.dev_addr);
             // SAFETY: we hold the reference taken in `FsRtlRegisterUncProviderEx2`.
             unsafe {
-                crate::ob::remove_alias(&reg.path, dev);
-                crate::ob::object::dereference(dev);
+                crate::object::remove_alias(&reg.path, dev);
+                crate::object::object::dereference(dev);
             }
         }
     }

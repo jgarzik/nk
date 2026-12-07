@@ -13,8 +13,8 @@
 
 use super::{PAGE_SIZE, pool};
 use core::ffi::c_void;
-use nk_mm::frames::Within;
-use nk_mm::protect;
+use nk_memory::frames::Within;
+use nk_memory::protect;
 
 const TAG: u32 = u32::from_le_bytes(*b"MmCm");
 
@@ -36,7 +36,7 @@ pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *
 pub(crate) unsafe fn free(base: *mut u8) {
     // SAFETY: per the contract.
     if unsafe { pool::free(base) }.is_err() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x000000C2 BAD_POOL_CALLER: free of {base:p}, which is not live contiguous memory"
         ));
     }
@@ -64,7 +64,7 @@ pub(crate) extern "C" fn MmAllocateContiguousNodeMemory(
         .cast(),
         _ => core::ptr::null_mut(),
     };
-    if out.is_null() && crate::kd::trace_miss() {
+    if out.is_null() && crate::debug::trace_miss() {
         kprintln!(
             "mm-miss: MmAllocateContiguousNodeMemory(bytes={number_of_bytes:#x} prot={protect:#x}) -> null"
         );
@@ -130,7 +130,7 @@ pub(crate) extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *m
         return core::ptr::null_mut();
     };
     let Some(mapping) =
-        super::map::KernelMapping::map_contiguous(frames.pa(), pages, nk_mm::pt::Prot::DEVICE)
+        super::map::KernelMapping::map_contiguous(frames.pa(), pages, nk_memory::pt::Prot::DEVICE)
     else {
         return core::ptr::null_mut();
     };

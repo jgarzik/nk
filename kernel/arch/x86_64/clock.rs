@@ -7,7 +7,7 @@
 
 use super::apic;
 use crate::hal::platform;
-use crate::mm;
+use crate::memory;
 use nk_acpi::{PM_TIMER_HZ, PmTimer, PmTimerAddress, pm_timer_delta};
 
 /// `(vector, IRQL)` of the clock interrupt: Windows' CLOCK_LEVEL.
@@ -111,12 +111,12 @@ fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
             }
         }
         PmTimerAddress::Mmio(pa) => {
-            let prot = nk_mm::protect::protection(
-                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
+            let prot = nk_memory::protect::protection(
+                nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
             )
             .ok_or("cannot compute PM timer protection")?;
             // SAFETY: ACPI FADT describes this 32-bit MMIO PM timer register.
-            let mapping = unsafe { mm::io::IoMapping::map_device(pa, 4, prot) }
+            let mapping = unsafe { memory::io::IoMapping::map_device(pa, 4, prot) }
                 .ok_or("cannot map MMIO ACPI PM timer")?;
             let reg = mapping.mmio();
             for i in 0..SAMPLES {
@@ -135,11 +135,12 @@ fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
 /// Calibrate TSC and APIC timer against the HPET main counter when no ACPI
 /// PM timer is available or the PM timer fails to advance.
 fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
-    let prot =
-        nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE)
-            .ok_or("cannot compute HPET protection")?;
+    let prot = nk_memory::protect::protection(
+        nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
+    )
+    .ok_or("cannot compute HPET protection")?;
     // SAFETY: ACPI HPET table describes this 4 KiB MMIO register block.
-    let mapping = unsafe { mm::io::IoMapping::map_device(hpet_pa, HPET_PAGE, prot) }
+    let mapping = unsafe { memory::io::IoMapping::map_device(hpet_pa, HPET_PAGE, prot) }
         .ok_or("cannot map HPET registers for clock calibration")?;
     let regs = mapping.mmio();
 

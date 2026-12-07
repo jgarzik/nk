@@ -29,12 +29,12 @@ use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
 use crate::hal::platform::MAX_CPUS;
-use crate::mm::stack::{self, StackBounds};
+use crate::memory::stack::{self, StackBounds};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
-use nk_ke::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
+use nk_kcore::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
 use nk_ntabi::ke::{
     DPC_OBJECT, HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, MEDIUM_IMPORTANCE, PROCESSOR_NUMBER,
 };
@@ -46,14 +46,14 @@ pub(crate) struct Queue {
     list: SpinLock<Fifo>,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
-    stack: nk_ke::BootOnce<u64>,
+    stack: nk_kcore::BootOnce<u64>,
 }
 
 impl Queue {
     pub(crate) const fn new() -> Self {
         Self {
             list: SpinLock::new(Rank::DpcQueue, Fifo::new()),
-            stack: nk_ke::BootOnce::new(),
+            stack: nk_kcore::BootOnce::new(),
         }
     }
 
@@ -158,7 +158,7 @@ extern "C" fn drain(_: usize) {
             }
         }
         if routine.is_none() {
-            crate::kd::verify(format_args!("a DPC with no routine was queued"));
+            crate::debug::verify(format_args!("a DPC with no routine was queued"));
             continue;
         }
         super::percpu::PerCpu::set_dpc_running_since(time::interrupt_time().max(1));
@@ -176,7 +176,7 @@ extern "C" fn drain(_: usize) {
         super::percpu::PerCpu::set_dpc_running_since(0);
         let level = irql::current();
         if level != irql::DISPATCH_LEVEL {
-            crate::kd::verify(format_args!("a DPC routine returned at IRQL {level}"));
+            crate::debug::verify(format_args!("a DPC routine returned at IRQL {level}"));
             // SAFETY: DPC runner ensures `DISPATCH_LEVEL` before next DPC.
             unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
         }
@@ -209,7 +209,7 @@ pub(crate) fn watchdog() {
     let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
     if since != 0 && time::interrupt_time().saturating_sub(since) > limit {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x00000133 DPC_WATCHDOG_VIOLATION: one DPC ran for more than {} ticks",
             limit / TIME_INCREMENT
         ));
@@ -289,8 +289,11 @@ pub(crate) extern "C" fn KeFlushQueuedDpcs() {
 /// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
 /// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
 /// waiting for each other's high-importance DPCs to run.
-static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
-    crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::GenericCallDpc, ());
+static GENERIC_CALL_LOCK: crate::executive::pushlock::PushLock<()> =
+    crate::executive::pushlock::PushLock::ranked(
+        crate::executive::pushlock::PassiveRank::GenericCallDpc,
+        (),
+    );
 
 /// Serializes any `DISPATCH_LEVEL` `KeGenericCallDpc` caller against other
 /// `KeGenericCallDpc` broadcasts without running callbacks at `IPI_LEVEL`
@@ -345,7 +348,7 @@ struct GenericCallFrame<'a> {
     old_irql: core::cell::Cell<Option<u8>>,
     /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
     /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
-    _serial: Option<crate::ex::pushlock::WriteGuard<'a, ()>>,
+    _serial: Option<crate::executive::pushlock::WriteGuard<'a, ()>>,
 }
 
 impl Drop for GenericCallFrame<'_> {
@@ -408,7 +411,7 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
     };
     let caller_irql = irql::current();
     if caller_irql > irql::DISPATCH_LEVEL {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeGenericCallDpc called at IRQL {caller_irql}"
         ));
     }
@@ -636,7 +639,7 @@ pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
     let number = unsafe { (*dpc).Number.load(Ordering::Acquire) };
     let target = topology::dpc_target(number).unwrap_or(here);
     let Some(queue) = arch::percpu_of(target as usize).map(|p| p.dpcs()) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "a DPC was queued for processor {target}, which is not running"
         ));
     };
@@ -719,7 +722,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
 /// What one [`flush`] waits for: a DPC for each processor and the count
 /// of those that have yet to run.
 struct Barrier {
-    dpcs: [crate::ob::object::Opaque<KDPC>; MAX_CPUS],
+    dpcs: [crate::object::object::Opaque<KDPC>; MAX_CPUS],
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeFlushQueuedDpcs per-CPU flush barrier countdown
     left: AtomicU32,
 }
@@ -758,13 +761,13 @@ unsafe extern "C" fn passed(_: *mut KDPC, left: *mut c_void, _: *mut c_void, _: 
 pub(crate) fn flush() {
     let level = irql::current();
     if level >= irql::DISPATCH_LEVEL {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: waiting for queued DPCs to run at IRQL {level}"
         ));
     }
     let mask = super::smp::online();
     let barrier = Barrier {
-        dpcs: [const { crate::ob::object::Opaque::zeroed() }; MAX_CPUS],
+        dpcs: [const { crate::object::object::Opaque::zeroed() }; MAX_CPUS],
         left: AtomicU32::new(mask.count_ones()),
     };
     super::ipi::call_ref(mask, &barrier, plant);
@@ -1282,7 +1285,7 @@ mod embedded_tests {
         unsafe {
             super::super::wait::init_event_raw(
                 WAKE.ptr(),
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast());

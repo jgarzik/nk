@@ -9,11 +9,11 @@ use super::{
     MASTER, Scm, cache_manager_bugcheck, cached, flag, io_status, or_raise, pcm_of, trace,
 };
 use crate::arch::seh::{Context, fourth_argument};
-use crate::ke::seh;
-use crate::mm::cache::{self, Resident};
-use crate::mm::section::Sop;
-use crate::mm::{PAGE_SIZE, flush};
-use nk_cc::VIEW_BYTES;
+use crate::kcore::seh;
+use crate::memory::cache::{self, Resident};
+use crate::memory::section::Sop;
+use crate::memory::{PAGE_SIZE, flush};
+use nk_cache::VIEW_BYTES;
 use nk_ntabi::cc::CC_FILE_SIZES;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
@@ -155,8 +155,9 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
                         let p = unsafe { &*cur };
                         let fo = p.file_object.read(&m);
                         // SAFETY: `fo` is pinned under `MASTER` and `try_new_typed` rejects count 0.
-                        let pinned =
-                            unsafe { crate::ob::object::ObRef::<FILE_OBJECT>::try_new_typed(fo) };
+                        let pinned = unsafe {
+                            crate::object::object::ObRef::<FILE_OBJECT>::try_new_typed(fo)
+                        };
                         if let Some(r) = pinned {
                             found = Some(r);
                             break;
@@ -193,7 +194,7 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
         for _ in 0..4 {
             while super::flush::wait_overlapping_inflight(scm, offset, end).is_some() {}
             if !vacb::unmap_views(scm, (offset / VIEW_BYTES) as usize, Busy::Fail) {
-                crate::ke::thread::yield_now();
+                crate::kcore::thread::yield_now();
                 continue;
             }
             if flush::purge_section(sop, range, false) {
@@ -218,7 +219,7 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
                 super::pin::discard_range(scm, offset, end);
                 return true;
             }
-            crate::ke::thread::yield_now();
+            crate::kcore::thread::yield_now();
         }
         false
     })
@@ -368,9 +369,9 @@ unsafe fn paging_io_sync(
         }
         crate::io::mdl::MmBuildMdlForNonPagedPool(mdl);
         let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         let mut iosb = IO_STATUS_BLOCK {
@@ -396,7 +397,7 @@ unsafe fn paging_io_sync(
             )
         };
         if st == STATUS_PENDING {
-            crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
+            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
             st = iosb.Status;
         }
         crate::io::mdl::IoFreeMdl(mdl);
@@ -433,7 +434,7 @@ unsafe fn zero_data_on_disk(
     } else {
         512
     };
-    let buf = crate::mm::pool::alloc_zeroed(CHUNK, u32::from_le_bytes(*b"CcZd"));
+    let buf = crate::memory::pool::alloc_zeroed(CHUNK, u32::from_le_bytes(*b"CcZd"));
     if buf.is_null() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -460,7 +461,7 @@ unsafe fn zero_data_on_disk(
             }
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(buf) }.ok();
+        unsafe { crate::memory::pool::free(buf) }.ok();
         return result;
     }
 
@@ -472,7 +473,7 @@ unsafe fn zero_data_on_disk(
         let rd = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, false) };
         if !nt_success(rd) && rd != STATUS_END_OF_FILE {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(buf) }.ok();
+            unsafe { crate::memory::pool::free(buf) }.ok();
             return Err(rd);
         }
         let z_off = (start - head_sec) as usize;
@@ -483,7 +484,7 @@ unsafe fn zero_data_on_disk(
         let wr = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, true) };
         if !nt_success(wr) {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(buf) }.ok();
+            unsafe { crate::memory::pool::free(buf) }.ok();
             return Err(wr);
         }
         // Re-zero `buf[..sector]` before middle zero chunks.
@@ -524,7 +525,7 @@ unsafe fn zero_data_on_disk(
     }
 
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { crate::mm::pool::free(buf) }.ok();
+    unsafe { crate::memory::pool::free(buf) }.ok();
     result
 }
 

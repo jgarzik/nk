@@ -9,7 +9,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ob::object;
+use crate::object::object;
 use crate::pnp::notify;
 use nk_ntabi::io::{DEVICE_OBJECT, FILE_OBJECT};
 use nk_ntabi::pnp::{TARGET_DEVICE_CUSTOM_HEADER, TARGET_DEVICE_CUSTOM_NOTIFICATION};

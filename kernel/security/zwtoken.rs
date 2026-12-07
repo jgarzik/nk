@@ -8,9 +8,9 @@
 #![deny(unsafe_code)]
 
 use super::token;
-use crate::ob::handle::{self, Granted, NoAccess, Right};
-use crate::ob::object::{self, ObRef};
-use crate::svc::capture::{
+use crate::object::handle::{self, Granted, NoAccess, Right};
+use crate::object::object::{self, ObRef};
+use crate::syscall::capture::{
     self, PrivilegeSetSpec, Requestor, TokenGroupsSpec, TokenPrivilegesSpec, UserCounted,
     UserCountedInOut, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, fields,
 };
@@ -21,8 +21,8 @@ use nk_ntabi::se::{
     TOKEN_PRIMARY_GROUP,
 };
 use nk_ntabi::status::*;
-use nk_se::information::{class_known, token_information_buffer};
-use nk_se::token::TokenType;
+use nk_security::information::{class_known, token_information_buffer};
+use nk_security::token::TokenType;
 
 use super::token::{
     TokenAdjustDefault, TokenAdjustGroups, TokenAdjustPrivileges, TokenAdjustSessionId,
@@ -54,7 +54,7 @@ pub(super) fn open_created(
     let pending = handle::PendingHandle::reserve_typed(
         token,
         granted,
-        nk_ob::handles::Attributes {
+        nk_object::handles::Attributes {
             inherit: (attributes & nk_ntabi::ob::OBJ_INHERIT) != 0,
             protect_from_close: (attributes & nk_ntabi::ob::OBJ_PROTECT_CLOSE) != 0,
         },
@@ -89,10 +89,10 @@ pub(crate) fn open_process_token_ex(
     token_handle: UserOut<'_, Handle>,
 ) -> NtResult {
     let process = handle::lookup_any::<
-        crate::ps::process::Process,
-        crate::ps::process::ProcessQueryAny,
+        crate::process::process::Process,
+        crate::process::process::ProcessQueryAny,
     >(process_handle, rq)?;
-    let primary = crate::ps::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
+    let primary = crate::process::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
     open(
         rq,
         &primary,
@@ -124,7 +124,7 @@ pub(crate) fn duplicate_token(
         Some(oa) => (oa.attributes(), oa.qos().map(|q| q.ImpersonationLevel)),
         None => (0, None),
     };
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
@@ -140,7 +140,7 @@ pub(crate) fn duplicate_token(
         .duplicate(new_type, level, effective_only != 0)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
-        && !crate::ob::security::set_typed(&held, sd_bytes)
+        && !crate::object::security::set_typed(&held, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
@@ -154,7 +154,7 @@ pub(crate) fn duplicate_token(
 
 /// [`ZwQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwqueryinformationtoken):
 /// what the token a handle names answers for `class`, in the caller's
-/// buffer (`nk_se::information::token_information_buffer`).
+/// buffer (`nk_security::information::token_information_buffer`).
 pub(crate) fn query_information_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
@@ -164,7 +164,7 @@ pub(crate) fn query_information_token(
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
     if !class_known(class) {
-        if crate::kd::trace_miss() && rq.is_kernel() {
+        if crate::debug::trace_miss() && rq.is_kernel() {
             kprintln!("se-miss: ZwQueryInformationToken(class={class}) -> InvalidInfoClass");
         }
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
@@ -187,8 +187,10 @@ pub(crate) fn query_information_token(
     }
     let snap = source.snapshot();
     match token_information_buffer(&snap, class, buffer.addr() as u64) {
-        Err(nk_se::information::QueryError::NotFound) => Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND)),
-        Err(nk_se::information::QueryError::InvalidInfoClass) => {
+        Err(nk_security::information::QueryError::NotFound) => {
+            Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
+        }
+        Err(nk_security::information::QueryError::InvalidInfoClass) => {
             Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
         }
         Ok(answer) => {
@@ -331,7 +333,7 @@ pub(crate) fn set_information_token(
     token_information: UserInBuf<'_>,
     token_information_length: u32,
 ) -> NtResult {
-    use nk_se::information::{SetDecodeError, TokenSet, TokenSetClass};
+    use nk_security::information::{SetDecodeError, TokenSet, TokenSetClass};
 
     let map_decode_err = |e: SetDecodeError| match e {
         SetDecodeError::InfoLengthMismatch => STATUS_INFO_LENGTH_MISMATCH,
@@ -370,7 +372,7 @@ pub(crate) fn set_information_token(
         TokenSetClass::AuditPolicy => {
             if len == 0 {
                 TokenSet::AuditPolicy(None)
-            } else if len > nk_se::information::MAX_AUDIT_POLICY_BYTES {
+            } else if len > nk_security::information::MAX_AUDIT_POLICY_BYTES {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             } else {
                 TokenSet::AuditPolicy(Some(token_information.capture_bytes(len)?))
@@ -430,13 +432,13 @@ pub(crate) fn set_information_token(
 
     let allow_raise_integrity = matches!(op, TokenSet::IntegrityLevel { .. })
         && rq.has_any_privilege(&[
-            nk_se::token::SE_RELABEL_PRIVILEGE,
-            nk_se::token::SE_TCB_PRIVILEGE,
+            nk_security::token::SE_RELABEL_PRIVILEGE,
+            nk_security::token::SE_TCB_PRIVILEGE,
         ]);
     let allow_arbitrary_owner = matches!(op, TokenSet::Owner(_))
         && rq.has_any_privilege(&[
-            nk_se::token::SE_RESTORE_PRIVILEGE,
-            nk_se::token::SE_TCB_PRIVILEGE,
+            nk_security::token::SE_RESTORE_PRIVILEGE,
+            nk_security::token::SE_TCB_PRIVILEGE,
         ]);
     source.apply_set(op, allow_raise_integrity, allow_arbitrary_owner)?;
     Ok(NtSuccess::SUCCESS)
@@ -610,7 +612,7 @@ pub(crate) fn create_token_ex<'s>(
     {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    rq.require_privilege(nk_se::token::SE_CREATE_TOKEN_PRIVILEGE)?;
+    rq.require_privilege(nk_security::token::SE_CREATE_TOKEN_PRIVILEGE)?;
     let ttype = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
@@ -621,7 +623,7 @@ pub(crate) fn create_token_ex<'s>(
     let imp_level = oa
         .as_ref()
         .and_then(|a| a.qos())
-        .map_or(nk_se::token::SECURITY_IMPERSONATION, |q| {
+        .map_or(nk_security::token::SECURITY_IMPERSONATION, |q| {
             q.ImpersonationLevel
         });
     let captured_sd = match oa.as_ref() {
@@ -647,7 +649,7 @@ pub(crate) fn create_token_ex<'s>(
         let sid = entry
             .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
             .capture_sid()?;
-        cap_groups.push(nk_se::token::SidAndAttributes {
+        cap_groups.push(nk_security::token::SidAndAttributes {
             sid,
             attributes: attrs,
         });
@@ -659,7 +661,7 @@ pub(crate) fn create_token_ex<'s>(
         .ok_or(STATUS_INVALID_PARAMETER)?
     {
         let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
-        cap_privs.push(nk_se::token::Privilege {
+        cap_privs.push(nk_security::token::Privilege {
             luid,
             attributes: entry.Attributes,
         });
@@ -696,8 +698,8 @@ pub(crate) fn create_token_ex<'s>(
 
     let tok_id = token::allocate_luid();
     let mod_id = token::allocate_luid();
-    let new_tok = nk_se::token::Token {
-        user: nk_se::token::SidAndAttributes {
+    let new_tok = nk_security::token::Token {
+        user: nk_security::token::SidAndAttributes {
             sid: user_sid,
             attributes: user_attrs,
         },
@@ -723,13 +725,13 @@ pub(crate) fn create_token_ex<'s>(
         modified_id: mod_id,
         expiration_time: exp,
         session_id: 0,
-        dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+        dynamic_charged: nk_security::token::DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
-    let explicit_parts = captured_sd.map(crate::se::Copies::parts);
+    let explicit_parts = captured_sd.map(crate::security::Copies::parts);
     let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
     let sd = if explicit_parts.is_some() {
-        match nk_se::assign::assign_security(&nk_se::assign::Creation {
+        match nk_security::assign::assign_security(&nk_security::assign::Creation {
             parent: None,
             explicit: explicit_parts.as_ref(),
             token: &new_tok,
@@ -738,13 +740,13 @@ pub(crate) fn create_token_ex<'s>(
             kernel_mode: true,
         }) {
             Ok(bytes) => Some(bytes),
-            Err(nk_se::assign::AssignError::InvalidOwner) => {
+            Err(nk_security::assign::AssignError::InvalidOwner) => {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
             }
-            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => {
+            Err(nk_security::assign::AssignError::PrivilegeNotHeld) => {
                 return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
-            Err(nk_se::assign::AssignError::InvalidAcl) => {
+            Err(nk_security::assign::AssignError::InvalidAcl) => {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL));
             }
         }
@@ -753,7 +755,7 @@ pub(crate) fn create_token_ex<'s>(
     };
     let new_body = token::create(new_tok).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
-        && !crate::ob::security::set_typed(&new_body, sd_bytes)
+        && !crate::object::security::set_typed(&new_body, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
@@ -793,7 +795,7 @@ pub(crate) fn create_low_box_token(
     let granted = tok_ref.granted_access();
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::TOKEN_TYPE.generic_mapping_copy(),
@@ -806,19 +808,21 @@ pub(crate) fn create_low_box_token(
     copy.modified_id = token::allocate_luid();
     if !package_sid.is_null() {
         let pkg = package_sid.capture_sid()?;
-        match nk_se::sid::app_container_sid_type(&pkg) {
-            nk_se::sid::AppContainerSidType::Parent | nk_se::sid::AppContainerSidType::Child => {}
+        match nk_security::sid::app_container_sid_type(&pkg) {
+            nk_security::sid::AppContainerSidType::Parent
+            | nk_security::sid::AppContainerSidType::Child => {}
             _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         }
         copy.is_appcontainer = true;
         copy.package_sid = Some(pkg);
         for g in &mut copy.groups {
-            if g.sid.as_slice() == nk_se::token::ADMINISTRATORS
-                || g.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
-                || (g.attributes & nk_se::token::SE_GROUP_OWNER) != 0
+            if g.sid.as_slice() == nk_security::token::ADMINISTRATORS
+                || g.sid.as_slice() == nk_security::token::LOCAL_SYSTEM
+                || (g.attributes & nk_security::token::SE_GROUP_OWNER) != 0
             {
-                g.attributes &= !(nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_OWNER);
-                g.attributes |= nk_se::token::SE_GROUP_USE_FOR_DENY_ONLY;
+                g.attributes &=
+                    !(nk_security::token::SE_GROUP_ENABLED | nk_security::token::SE_GROUP_OWNER);
+                g.attributes |= nk_security::token::SE_GROUP_USE_FOR_DENY_ONLY;
             }
         }
         copy.privileges
@@ -826,7 +830,7 @@ pub(crate) fn create_low_box_token(
     }
     let new_body = token::create(copy).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
-        && !crate::ob::security::set_typed(&new_body, sd_bytes)
+        && !crate::object::security::set_typed(&new_body, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
@@ -859,7 +863,7 @@ pub(crate) fn adjust_groups_token(
         tok_ref.into_inner()
     };
 
-    let mut reqs: alloc::vec::Vec<(nk_se::Sid, u32)> = alloc::vec::Vec::new();
+    let mut reqs: alloc::vec::Vec<(nk_security::Sid, u32)> = alloc::vec::Vec::new();
     if reset_to_default == 0 {
         for entry in new_state
             .capture_entries(MAX_GROUPS)?

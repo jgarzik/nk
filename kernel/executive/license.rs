@@ -10,7 +10,7 @@
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
 
-use crate::svc::capture::{Requestor, UserIn, UserOut, UserOutBuf};
+use crate::syscall::capture::{Requestor, UserIn, UserOut, UserOutBuf};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{NtResult, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND};
 

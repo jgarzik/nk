@@ -98,7 +98,7 @@ pub(crate) const NAME: &str = "aarch64";
 ///   permanent direct map.
 #[derive(Clone, Copy)]
 pub(crate) struct Uart {
-    mmio: crate::mm::io::Mmio<'static>,
+    mmio: crate::memory::io::Mmio<'static>,
 }
 
 impl Uart {
@@ -114,7 +114,8 @@ impl Uart {
         let va = info.hhdm_base.checked_add(info.serial.base)?;
         // SAFETY: per caller contract; PL011 occupies one 4 KiB device page in
         // the direct map.
-        let mmio = unsafe { crate::mm::io::Mmio::new(va as *mut u8, crate::mm::PAGE_SIZE) }?;
+        let mmio =
+            unsafe { crate::memory::io::Mmio::new(va as *mut u8, crate::memory::PAGE_SIZE) }?;
         Some(Self { mmio })
     }
 
@@ -176,7 +177,7 @@ pub(crate) fn smp_finish() {}
 /// # Safety
 /// Mirrors x86-64's `set_kernel_stack` contract (`bounds` describes a live
 /// exclusively owned kernel stack).
-pub(crate) unsafe fn set_kernel_stack(_bounds: crate::mm::stack::StackBounds) {}
+pub(crate) unsafe fn set_kernel_stack(_bounds: crate::memory::stack::StackBounds) {}
 
 /// Set the user-mode thread-local base (`TPIDR_EL0` / x86 `KERNEL_GS_BASE`).
 pub(crate) fn set_user_gs_base(base: u64) {
@@ -195,16 +196,16 @@ pub(crate) unsafe fn cpu_init() {
 }
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
-static PT_ARCH: nk_ke::BootOnce<nk_mm::pt::Aarch64> = nk_ke::BootOnce::new();
+static PT_ARCH: nk_kcore::BootOnce<nk_memory::pt::Aarch64> = nk_kcore::BootOnce::new();
 
 pub(crate) fn mm_init(info: &BootInfo) {
     let mair: u64;
     // SAFETY: reading `MAIR_EL1` has no side effects.
     unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack)) };
-    let mair_wc = nk_mm::pt::Aarch64::from_mair(mair)
+    let mair_wc = nk_memory::pt::Aarch64::from_mair(mair)
         .map(|a| a.mair_wc)
         .unwrap_or(info.mair_device);
-    PT_ARCH.init(nk_mm::pt::Aarch64 {
+    PT_ARCH.init(nk_memory::pt::Aarch64 {
         mair_normal: info.mair_normal,
         mair_wc,
         mair_device: info.mair_device,
@@ -212,14 +213,14 @@ pub(crate) fn mm_init(info: &BootInfo) {
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
-/// space. NK's are what `nk_mm::pt` builds: 48-bit addresses, 4 KiB
+/// space. NK's are what `nk_memory::pt` builds: 48-bit addresses, 4 KiB
 /// pages, cacheable inner-shareable table walks. Firmware's own may
 /// differ, so they are replaced along with its table.
 const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 
 /// Physical address of the root of the low half's tables, once built.
-static LOW_ROOT: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
+static LOW_ROOT: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
 
 /// Build NK's own low half and leave firmware's: a table holding only
 /// the regions firmware's runtime services use, each at its physical
@@ -231,14 +232,14 @@ static LOW_ROOT: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
 /// Must be called once during single-threaded early boot after memory
 /// allocation is initialized.
 pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
-    use crate::mm::map::Tables;
+    use crate::memory::map::Tables;
     use nk_bootinfo::FirmwareUse;
-    use nk_mm::pt::{self, Prot, TableMem};
+    use nk_memory::pt::{self, Prot, TableMem};
 
     let root = Tables.alloc_table().ok_or("no memory for the low half")?;
     LOW_ROOT.init(root);
     let arch_pt = pt_arch();
-    for (region, used_as) in crate::mm::firmware_regions() {
+    for (region, used_as) in crate::memory::firmware_regions() {
         let prot = match used_as {
             FirmwareUse::RuntimeCode => Prot::RWX,
             FirmwareUse::RuntimeMmio => Prot::DEVICE,
@@ -523,7 +524,7 @@ pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String
         _ => "ARM",
     };
     let ident = alloc::format!("ARMv8 (64-bit) Family {variant} Model {part:x} Revision {rev}");
-    let mhz = (crate::ke::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    let mhz = (crate::kcore::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
     (ident, alloc::string::String::from(vendor), mhz)
 }
 
@@ -565,7 +566,7 @@ pub(crate) fn flush_icache_all() {
 /// `[base, base + length)` to PoC. Unmapped pages are skipped so safe callers
 /// cannot trigger a translation fault.
 pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
-    const PAGE: usize = crate::mm::PAGE_SIZE;
+    const PAGE: usize = crate::memory::PAGE_SIZE;
     if length == 0 {
         return;
     }
@@ -577,7 +578,7 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
         let page_va = cur & !(PAGE - 1);
         let page_end = page_va.saturating_add(PAGE);
         let seg_end = page_end.min(end);
-        if crate::mm::map::physical(page_va as u64).is_some() {
+        if crate::memory::map::physical(page_va as u64).is_some() {
             let mut addr = cur & !(line - 1);
             while addr < seg_end {
                 // SAFETY: `page_va` is verified mapped above; `dc civac` cleans
@@ -612,9 +613,9 @@ pub(crate) fn invalidate_all_caches() {
 }
 
 /// Page-table entry encoding for this CPU.
-pub(crate) fn pt_arch() -> nk_mm::pt::Aarch64 {
+pub(crate) fn pt_arch() -> nk_memory::pt::Aarch64 {
     let a = PT_ARCH.get();
-    nk_mm::pt::Aarch64 {
+    nk_memory::pt::Aarch64 {
         mair_normal: a.mair_normal,
         mair_wc: a.mair_wc,
         mair_device: a.mair_device,
@@ -708,7 +709,7 @@ pub(crate) use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
 
 /// Start the clock interrupt, every `period` counter ticks.
 pub(crate) fn clock_start(period: u64) {
-    clock::start(period, crate::ke::time::frequency());
+    clock::start(period, crate::kcore::time::frequency());
 }
 
 /// The time counter: the generic timer's virtual count.
@@ -723,7 +724,7 @@ pub(crate) fn counter() -> u64 {
 /// point of unification for mapped pages in `[start, start + len)`, then drop
 /// every cached instruction. Unmapped pages are skipped safely.
 pub(crate) fn sync_icache(start: *const u8, len: usize) {
-    const PAGE: usize = crate::mm::PAGE_SIZE;
+    const PAGE: usize = crate::memory::PAGE_SIZE;
     if len == 0 {
         return;
     }
@@ -734,7 +735,7 @@ pub(crate) fn sync_icache(start: *const u8, len: usize) {
         let page_va = cur & !(PAGE - 1);
         let page_end = page_va.saturating_add(PAGE);
         let seg_end = page_end.min(end);
-        if crate::mm::map::physical(page_va as u64).is_some() {
+        if crate::memory::map::physical(page_va as u64).is_some() {
             let mut addr = cur & !(line - 1);
             while addr < seg_end {
                 // SAFETY: `page_va` is verified mapped above; cache maintenance
@@ -837,10 +838,10 @@ pub(crate) fn dma_alignment() -> u32 {
 /// after read-from-device, followed by `dsb sy` for non-coherent DMA masters.
 /// Validates `mm::is_ram(pa, len)` before touching the direct map.
 pub(crate) fn dma_cache_sync_ram(pa: u64, len: usize, write_to_device: bool) {
-    if len == 0 || !crate::mm::is_ram(pa, len as u64) {
+    if len == 0 || !crate::memory::is_ram(pa, len as u64) {
         return;
     }
-    let Some(start) = crate::mm::try_phys_to_virt(pa) else {
+    let Some(start) = crate::memory::try_phys_to_virt(pa) else {
         return;
     };
     let line = dcache_line_size();

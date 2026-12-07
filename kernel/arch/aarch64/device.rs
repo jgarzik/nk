@@ -15,8 +15,8 @@
 use super::gic;
 use crate::hal::platform;
 #[cfg(feature = "selftest")]
-use crate::mm::io::IoMapping;
-use crate::mm::io::Mmio;
+use crate::memory::io::IoMapping;
+use crate::memory::io::Mmio;
 use nk_hal::arm::{SPI_BASE, bit_of, config_of, priority, route_to, spi_level};
 use nk_hal::interrupt::{Line, Polarity, Trigger};
 
@@ -238,8 +238,8 @@ impl TestSource {
     /// The console UART, if firmware describes it with its interrupt.
     pub(crate) fn find() -> Option<Self> {
         let (address, gsi) = platform::get().firmware.console?;
-        let prot = nk_mm::protect::protection(
-            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
+        let prot = nk_memory::protect::protection(
+            nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI SPCR describes this PL011 MMIO register page.
         let registers = unsafe { IoMapping::map_device(address, UART_PAGE, prot) }?;

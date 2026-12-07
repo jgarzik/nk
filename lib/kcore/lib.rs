@@ -747,7 +747,7 @@ pub unsafe trait LockGuard<L> {
 /// mutate locked state while passing the witness to weak-upgrade helpers.
 ///
 /// ```compile_fail
-/// use nk_ke::LockWitness;
+/// use nk_kcore::LockWitness;
 ///
 /// struct LockA;
 /// struct LockB;
@@ -818,7 +818,7 @@ impl<'g, L> LockWitness<'g, L> {
 /// compile.
 ///
 /// ```compile_fail
-/// use nk_ke::{LockRead, LockWrite, LockedCell};
+/// use nk_kcore::{LockRead, LockWrite, LockedCell};
 ///
 /// struct LockA;
 /// struct LockB;
@@ -833,7 +833,7 @@ impl<'g, L> LockWitness<'g, L> {
 /// ```
 ///
 /// ```compile_fail
-/// use nk_ke::{LockRead, LockedCell};
+/// use nk_kcore::{LockRead, LockedCell};
 ///
 /// struct LockA;
 /// struct ReadGuardA;
@@ -1036,7 +1036,7 @@ impl<T, L> PeekCell<AtomicPtr<T>, L> {
 /// instructions because `L` serializes all writers.
 ///
 /// ```compile_fail
-/// use nk_ke::{LockRead, LockWrite, PeekU32};
+/// use nk_kcore::{LockRead, LockWrite, PeekU32};
 ///
 /// struct LockA;
 /// struct LockB;
@@ -1396,7 +1396,7 @@ pub unsafe trait OwnerWitness<W> {}
 /// without atomic RMW instructions by presenting an [`OwnerWitness<W>`].
 ///
 /// ```compile_fail
-/// use nk_ke::{OwnerCell, OwnerWitness};
+/// use nk_kcore::{OwnerCell, OwnerWitness};
 ///
 /// struct ThisCpu;
 /// struct OtherOwner;
@@ -1410,7 +1410,7 @@ pub unsafe trait OwnerWitness<W> {}
 /// ```
 ///
 /// ```compile_fail
-/// use nk_ke::OwnerCell;
+/// use nk_kcore::OwnerCell;
 ///
 /// struct ThisCpu;
 /// // `OwnerCell` is `!Sync` so safe code cannot share a standalone cell across CPUs:

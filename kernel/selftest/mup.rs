@@ -3,11 +3,11 @@
 //! `ExUnblockOnAddressPushLockEx`, `FsRtlRegisterMupCalls`, and
 //! `RtlUnicodeStringToInt64`.
 
-use crate::ex::pushlock::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+use crate::executive::pushlock::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
 use crate::io::file::{self, OpenRequest};
-use crate::ke::thread;
-use crate::ldr;
-use crate::ob::handle;
+use crate::kcore::thread;
+use crate::loader;
+use crate::object::handle;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -101,7 +101,7 @@ pub(crate) fn address_wait_unit_test() -> Result<(), &'static str> {
             break;
         }
         thread::yield_now();
-        crate::ke::time::stall(2_000);
+        crate::kcore::time::stall(2_000);
     }
     if WAIT_LOCK.load(Ordering::Acquire) == 0 {
         CELL.store(2, Ordering::Release);
@@ -139,7 +139,7 @@ pub(crate) fn address_wait_unit_test() -> Result<(), &'static str> {
 
 fn exists(name: &str) -> bool {
     let wide: Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn mup_live() -> Result<(), &'static str> {
@@ -163,7 +163,7 @@ fn mup_live() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if ldr::boot_file("mup.sys").is_none() {
+    if loader::boot_file("mup.sys").is_none() {
         r.skip("mup.load", format_args!("module mup.sys not provided"));
         return;
     }

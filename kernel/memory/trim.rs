@@ -9,13 +9,13 @@ use super::view::{self, UserSection};
 use super::writer;
 use super::{PAGE_SIZE, free_frames, pagefile, pfn, section};
 use crate::arch;
-use crate::ps::cid;
+use crate::process::cid;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pfn::{Location, flag};
-use nk_mm::protect::user_hw_to_mm;
-use nk_mm::pt::Arch;
-use nk_mm::pte::{Proto, UserSwPte};
-use nk_mm::vad::VadKind;
+use nk_memory::pfn::{Location, flag};
+use nk_memory::protect::user_hw_to_mm;
+use nk_memory::pt::Arch;
+use nk_memory::pte::{Proto, UserSwPte};
+use nk_memory::vad::VadKind;
 use nk_ntabi::status::nt_error;
 
 /// Low-water threshold (`free + standby` frames) that triggers active trimming.
@@ -50,8 +50,8 @@ struct EvictEntry<'a> {
     dirty: bool,
 }
 
-static TRIM_EVENT: crate::ke::StaticEvent = crate::ke::StaticEvent::new();
-static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static TRIM_EVENT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::new();
+static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 // ATOMIC(stat): cumulative trimmed page counter
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -60,12 +60,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
-    let _ = TRIM_EVENT.init(crate::ke::EventKind::Synchronization, false);
-    crate::ke::thread::create(
+    let _ = TRIM_EVENT.init(crate::kcore::EventKind::Synchronization, false);
+    crate::kcore::thread::create(
         trimmer_thread,
         0,
         TRIMMER_PRIORITY,
-        crate::ke::thread::ANYWHERE,
+        crate::kcore::thread::ANYWHERE,
     )
     .map(|_| ())
 }
@@ -223,7 +223,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
-    crate::ke::seh::drop_on_unwind(space.lock_swap(), |_| {
+    crate::kcore::seh::drop_on_unwind(space.lock_swap(), |_| {
         let arch_pt = arch::pt_arch();
         let mut swapped_total = 0usize;
         let mut cursor_va = 0u64;
@@ -570,7 +570,7 @@ pub(crate) fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
     // swap unmapped pagefile-section frames and cold private anonymous pages out
     // to any active disk paging file.
     if total_trimmed < target_pages && (force_hot || pfn::free_plus_standby() < LOW_WATER_FRAMES) {
-        let views_trimmed = crate::cc::vacb::trim_inactive(4);
+        let views_trimmed = crate::cache::vacb::trim_inactive(4);
         total_trimmed += views_trimmed * 64;
     }
     if total_trimmed < target_pages && pagefile::has_pagefile() {

@@ -2,7 +2,7 @@
 //! and CPUID feature discovery for `KUSER_SHARED_DATA`.
 
 use core::sync::atomic::{AtomicU8, Ordering};
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::ke::{
     SHARED_PROCESSOR_FEATURES, SHARED_XSTATE, XSTATE_MASK_AVX, XSTATE_MASK_LEGACY, pf,
 };
@@ -547,7 +547,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 p = in(reg) pattern.as_ptr(),
                 options(readonly, nostack),
             );
-            let status = crate::ke::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
+            let status = crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
             if status != nk_ntabi::status::STATUS_SUCCESS {
                 core::arch::asm!("vzeroupper", options(nomem, nostack));
                 return Err("KeSaveExtendedProcessorState failed for enabled mask");
@@ -557,7 +557,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 p = in(reg) clobber.as_ptr(),
                 options(readonly, nostack),
             );
-            crate::ke::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
+            crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
             core::arch::asm!(
                 "vmovdqu [{p}], ymm6",
                 p = in(reg) after_restore.as_mut_ptr(),
@@ -565,15 +565,15 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             );
             // Spawn a thread pinned to our current processor so it MUST
             // context-switch on this CPU, clobber `ymm6`, and switch back.
-            let cpu_mask = 1u64 << crate::ke::pcr::current_processor();
-            let other = crate::ke::thread::create_referenced(
+            let cpu_mask = 1u64 << crate::kcore::pcr::current_processor();
+            let other = crate::kcore::thread::create_referenced(
                 avx_clobber_thread,
                 0,
-                crate::ke::thread::NORMAL_PRIORITY + 1,
+                crate::kcore::thread::NORMAL_PRIORITY + 1,
                 cpu_mask,
             )?;
-            let _ = crate::ke::wait::wait(Some(other.cast()), None);
-            crate::ob::object::dereference(other.cast());
+            let _ = crate::kcore::wait::wait(Some(other.cast()), None);
+            crate::object::object::dereference(other.cast());
             core::arch::asm!(
                 "vmovdqu [{p}], ymm6",
                 p = in(reg) after_switch.as_mut_ptr(),
@@ -599,7 +599,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 p = in(reg) pattern.as_ptr(),
                 options(readonly, nostack),
             );
-            let status = crate::ke::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
+            let status = crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
             if status != nk_ntabi::status::STATUS_SUCCESS {
                 return Err("KeSaveExtendedProcessorState failed for legacy mask");
             }
@@ -608,7 +608,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 p = in(reg) clobber.as_ptr(),
                 options(readonly, nostack),
             );
-            crate::ke::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
+            crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
             core::arch::asm!(
                 "movdqu [{p}], xmm6",
                 p = in(reg) after.as_mut_ptr(),

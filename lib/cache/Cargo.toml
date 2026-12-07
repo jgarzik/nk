@@ -1,5 +1,5 @@
 [package]
-name = "nk-cc"
+name = "nk-cache"
 description = "Pure cache-manager logic: view indexes, dirty bitmaps, buffer control blocks, read-ahead, write-behind sizing"
 version.workspace = true
 edition.workspace = true

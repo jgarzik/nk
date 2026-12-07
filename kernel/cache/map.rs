@@ -1,7 +1,7 @@
 //! Cache maps: `CcInitializeCacheMap` makes a file's shared cache map and
 //! a file object's private one; `CcUninitializeCacheMap` takes the
 //! private one away and deletes the shared one as Windows decides
-//! (`nk_cc::uninit`).
+//! (`nk_cache::uninit`).
 //!
 //! A shared cache map is put in `SharedCacheMap` before its section is
 //! made, marked as being created; whoever finds it so waits. Its
@@ -16,13 +16,13 @@ use super::{
     free_in_pool, or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
 };
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
-use crate::mm::{flush, section};
-use crate::ob::object;
+use crate::memory::{flush, section};
+use crate::object::object;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use nk_cc::mbcb::Mbcb;
-use nk_cc::uninit::{self, Outcome};
-use nk_ke::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
+use nk_cache::mbcb::Mbcb;
+use nk_cache::uninit::{self, Outcome};
+use nk_kcore::{LockedCell, PeekI64, PeekPtr, PeekU32, PeekU64};
 use nk_ntabi::cc::*;
 use nk_ntabi::io::FILE_OBJECT;
 use nk_ntabi::status::*;
@@ -35,7 +35,7 @@ fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
         file_object: LockedCell::new(file),
         scm: LockedCell::new(scm),
         next: LockedCell::new(core::ptr::null_mut()),
-        history: LockedCell::new(nk_cc::readahead::History::default()),
+        history: LockedCell::new(nk_cache::readahead::History::default()),
         read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
     }
 }
@@ -61,7 +61,7 @@ fn new_scm(
             uninit_events: LockedCell::new(core::ptr::null_mut()),
             inflight: LockedCell::new(core::ptr::null_mut()),
             flush_waiters: LockedCell::new(core::ptr::null_mut()),
-            drain: LockedCell::new(nk_cc::drain::MapDrainState::new()),
+            drain: LockedCell::new(nk_cache::drain::MapDrainState::new()),
             log_handle: LockedCell::new(core::ptr::null_mut()),
             flush_to_lsn: LockedCell::new(None),
             query_log_flags: LockedCell::new(0),
@@ -73,8 +73,8 @@ fn new_scm(
             section: UnsafeCell::new(None),
             index: UnsafeCell::new(None),
             dirty_pages: PeekU64::new(0),
-            bcb_lock: crate::ex::pushlock::RankedGuardedMutex::new_zeroed(
-                crate::ex::pushlock::PassiveRank::CcBcb,
+            bcb_lock: crate::executive::pushlock::RankedGuardedMutex::new_zeroed(
+                crate::executive::pushlock::PassiveRank::CcBcb,
             ),
             bcbs: UnsafeCell::new(alloc::vec::Vec::new()),
             mbcb: UnsafeCell::new(Mbcb::new()),
@@ -250,7 +250,7 @@ unsafe fn initialize(
     callbacks: *const CACHE_MANAGER_CALLBACKS,
     lazy_context: *mut c_void,
 ) -> Result<(), NTSTATUS> {
-    crate::ke::irql::expect_passive("CcInitializeCacheMap");
+    crate::kcore::irql::expect_passive("CcInitializeCacheMap");
     if sizes.AllocationSize < 0 || sizes.FileSize < 0 || sizes.ValidDataLength < 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -395,7 +395,7 @@ fn create(
     let raw_file = file.as_ptr();
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let write_access = unsafe { (*raw_file).WriteAccess } != 0;
-    let size = nk_cc::first_section_size(sizes.AllocationSize as u64, write_access);
+    let size = nk_cache::first_section_size(sizes.AllocationSize as u64, write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
         nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
             as NTSTATUS
@@ -474,7 +474,7 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     if allocation <= scm.section_size.peek_acquire() {
         return Ok(());
     }
-    let size = nk_cc::extended_section_size(allocation);
+    let size = nk_cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
         nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_EXTEND_ERR as u32)
             as NTSTATUS
@@ -501,7 +501,7 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
     truncate: *const i64,
     event: *mut CACHE_UNINITIALIZE_EVENT,
 ) -> u8 {
-    crate::ke::irql::expect_passive("CcUninitializeCacheMap");
+    crate::kcore::irql::expect_passive("CcUninitializeCacheMap");
     // SAFETY: per the contract.
     let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
     // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
@@ -629,7 +629,7 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
 /// `event` is a live `CACHE_UNINITIALIZE_EVENT`.
 unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
     // SAFETY: per the contract.
-    unsafe { crate::ke::wait::set_event_raw(&raw mut (*event).Event, 0) };
+    unsafe { crate::kcore::wait::set_event_raw(&raw mut (*event).Event, 0) };
 }
 
 /// Take `pcm` off `scm`'s list, under the lock.

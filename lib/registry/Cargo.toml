@@ -1,5 +1,5 @@
 [package]
-name = "nk-cm"
+name = "nk-registry"
 description = "The registry as a tree of keys and values, in memory"
 version.workspace = true
 edition.workspace = true
@@ -15,4 +15,4 @@ workspace = true
 
 [dependencies]
 nk-rtl = { path = "../rtl" }
-nk-se = { path = "../security" }
+nk-security = { path = "../security" }

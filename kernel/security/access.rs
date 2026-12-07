@@ -1,11 +1,11 @@
 //! The access check and the privilege checks, as drivers call them.
 //!
-//! The rules are `nk_se::access` and `nk_se::privilege`. Here the
+//! The rules are `nk_security::access` and `nk_security::privilege`. Here the
 //! driver's structures are read through raw pointers, the rules run on
 //! copies, and the answers are written back where Windows writes them.
 
 use super::{Copies, token};
-use crate::mm::pool;
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::KERNEL_MODE;
@@ -15,14 +15,14 @@ use nk_ntabi::se::{
     PRIVILEGE_SET, SECURITY_SUBJECT_CONTEXT, TOKEN_ACCESS_INFORMATION,
 };
 use nk_ntabi::status::*;
-use nk_se::access::{GenericMapping, Outcome, Request, Status, access_check};
-use nk_se::privilege::privilege_check;
-use nk_se::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
+use nk_security::access::{GenericMapping, Outcome, Request, Status, access_check};
+use nk_security::privilege::privilege_check;
+use nk_security::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 
 /// Pool tag of privilege sets, Windows' own (`SePr`).
 const TAG_PRIVILEGES: u32 = u32::from_le_bytes(*b"SePr");
 
-/// Convert a [`GENERIC_MAPPING`] reference into an `nk_se` [`GenericMapping`].
+/// Convert a [`GENERIC_MAPPING`] reference into an `nk_security` [`GenericMapping`].
 pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
     GenericMapping {
         read: mapping.GenericRead,
@@ -101,7 +101,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
 
 /// [`SeAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck):
 /// whether the subject may have `desired` access to an object with
-/// this security descriptor, by the rules of `nk_se::access`. The
+/// this security descriptor, by the rules of `nk_security::access`. The
 /// subject is the client token of the captured context if it has one,
 /// else the primary token.
 ///
@@ -221,7 +221,7 @@ pub(crate) unsafe extern "C" fn RtlMapGenericMask(
     // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
     let map = unsafe { mapping_of(mapping) };
     // SAFETY: caller guarantees `access_mask` is writable.
-    unsafe { access_mask.write_unaligned(nk_se::access::map_generic(mask, &map)) };
+    unsafe { access_mask.write_unaligned(nk_security::access::map_generic(mask, &map)) };
 }
 
 /// Shared access check helper for `SeAccessCheckFromState` and
@@ -239,7 +239,7 @@ unsafe fn access_check_with_token(
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
     mapping: *const GENERIC_MAPPING,
-    access_mode: crate::svc::capture::PreviousMode,
+    access_mode: crate::syscall::capture::PreviousMode,
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
@@ -379,7 +379,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromState(
             previously_granted,
             privileges,
             mapping,
-            crate::svc::capture::PreviousMode::from_raw(access_mode),
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -435,7 +435,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
             previously_granted,
             privileges,
             mapping,
-            crate::svc::capture::PreviousMode::from_raw(access_mode),
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -443,7 +443,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
 }
 
 /// Evaluate an access check against an immutable self-relative security
-/// descriptor byte slice (such as [`crate::ob::security::SdRef::bytes`]) for
+/// descriptor byte slice (such as [`crate::object::security::SdRef::bytes`]) for
 /// `subject`.
 ///
 /// # Safety
@@ -454,9 +454,9 @@ pub(crate) unsafe fn check_subject_sd_slice(
     mapping: GENERIC_MAPPING,
     desired: u32,
     previously_granted: u32,
-    mode: crate::svc::capture::PreviousMode,
+    mode: crate::syscall::capture::PreviousMode,
 ) -> Result<u32, NTSTATUS> {
-    let map = nk_se::access::GenericMapping {
+    let map = nk_security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
         execute: mapping.GenericExecute,
@@ -468,7 +468,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
     let descriptor = if kernel_mode {
         empty_parts.parts()
     } else {
-        let Some(p) = nk_se::parse_relative(sd_bytes) else {
+        let Some(p) = nk_security::parse_relative(sd_bytes) else {
             return Err(STATUS_ACCESS_DENIED);
         };
         parsed = p;
@@ -512,19 +512,19 @@ pub(crate) fn check_current_subject_with_prev(
     mapping: GENERIC_MAPPING,
     desired: u32,
     previously_granted: u32,
-    mode: crate::svc::capture::PreviousMode,
+    mode: crate::syscall::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
-    let map = nk_se::access::GenericMapping {
+    let map = nk_security::access::GenericMapping {
         read: mapping.GenericRead,
         write: mapping.GenericWrite,
         execute: mapping.GenericExecute,
         all: mapping.GenericAll,
     };
-    let mapped = nk_se::access::map_generic(desired, &map);
+    let mapped = nk_security::access::map_generic(desired, &map);
     let expand_max = |m: u32| {
-        if m & nk_se::access::MAXIMUM_ALLOWED != 0 {
-            (m & !nk_se::access::MAXIMUM_ALLOWED) | map.all
+        if m & nk_security::access::MAXIMUM_ALLOWED != 0 {
+            (m & !nk_security::access::MAXIMUM_ALLOWED) | map.all
         } else {
             m
         }
@@ -542,7 +542,7 @@ pub(crate) fn check_current_subject_with_prev(
     let Some(snap) = subject.effective_snapshot() else {
         return Err(STATUS_NO_TOKEN);
     };
-    let Some(descriptor) = nk_se::parse_relative(sd_bytes) else {
+    let Some(descriptor) = nk_security::parse_relative(sd_bytes) else {
         return Err(STATUS_ACCESS_DENIED);
     };
     let Outcome {
@@ -605,7 +605,7 @@ unsafe fn copied_set(set: *const PRIVILEGE_SET) -> Option<(u32, Vec<Privilege>)>
 
 /// [`SePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seprivilegecheck):
 /// whether the captured subject holds the privileges of the set,
-/// enabled, by the rules of `nk_se::privilege`. Each privilege's
+/// enabled, by the rules of `nk_security::privilege`. Each privilege's
 /// attributes are written back with what the check found.
 ///
 /// # Safety
@@ -646,16 +646,16 @@ pub(crate) unsafe extern "C" fn SePrivilegeCheck(
 }
 
 /// Check whether `rq` holds privilege `luid` (always `true` for `KernelMode`).
-pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64) -> bool {
+pub(crate) fn check_privilege(rq: &crate::syscall::capture::Requestor<'_>, luid: u64) -> bool {
     if !rq.is_user() {
         return true;
     }
     let Some((tok, imp_level)) =
-        crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
+        crate::kcore::thread::CurrentThread::get().and_then(|t| t.effective_token())
     else {
         return false;
     };
-    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_security::token::SECURITY_IMPERSONATION);
     imp_ok && tok.privilege_enabled(luid)
 }
 
@@ -663,17 +663,17 @@ pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64
 /// `access_mode` (always `true` for `PreviousMode::Kernel`).
 pub(crate) fn single_privilege_check(
     privilege: LUID,
-    access_mode: crate::svc::capture::PreviousMode,
+    access_mode: crate::syscall::capture::PreviousMode,
 ) -> bool {
     if !access_mode.is_user() {
         return true;
     }
     let Some((tok, imp_level)) =
-        crate::ke::thread::CurrentThread::get().and_then(|t| t.effective_token())
+        crate::kcore::thread::CurrentThread::get().and_then(|t| t.effective_token())
     else {
         return false;
     };
-    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+    let imp_ok = imp_level.is_none_or(|lvl| lvl >= nk_security::token::SECURITY_IMPERSONATION);
     imp_ok && tok.privilege_enabled(luid_of(privilege))
 }
 
@@ -683,21 +683,21 @@ pub(crate) fn single_privilege_check(
 pub(crate) extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
     u8::from(single_privilege_check(
         privilege,
-        crate::svc::capture::PreviousMode::from_raw(access_mode),
+        crate::syscall::capture::PreviousMode::from_raw(access_mode),
     ))
 }
 
 /// Requestor-scoped privilege check matching [`single_privilege_check`].
-pub(crate) fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+pub(crate) fn has_privilege(privilege: LUID, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     if rq.is_kernel() {
         return true;
     }
-    single_privilege_check(privilege, crate::svc::capture::PreviousMode::User)
+    single_privilege_check(privilege, crate::syscall::capture::PreviousMode::User)
 }
 
-/// Convenience wrapper around [`has_privilege`] for a `nk_se::token::SE_*_PRIVILEGE`
+/// Convenience wrapper around [`has_privilege`] for a `nk_security::token::SE_*_PRIVILEGE`
 /// LUID number.
-pub(crate) fn has_privilege_id(luid: u64, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+pub(crate) fn has_privilege_id(luid: u64, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {
             LowPart: luid as u32,
@@ -795,16 +795,16 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
 /// [`nt_access_check_by_type_and_audit_alarm`].
 #[allow(clippy::too_many_arguments)]
 fn nt_access_check_core<'s>(
-    tok: &nk_se::token::Token,
-    security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
+    tok: &nk_security::token::Token,
+    security_descriptor: crate::syscall::capture::UserSelfDelimited<'s>,
     desired_access: u32,
-    generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
+    generic_mapping: crate::syscall::capture::UserIn<'s, GENERIC_MAPPING>,
     privilege_set_out: Option<(
-        crate::svc::capture::UserOutBuf<'s>,
-        crate::svc::capture::UserOut<'s, u32>,
+        crate::syscall::capture::UserOutBuf<'s>,
+        crate::syscall::capture::UserOut<'s, u32>,
     )>,
-    granted_access: crate::svc::capture::UserOut<'s, u32>,
-    access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
+    granted_access: crate::syscall::capture::UserOut<'s, u32>,
+    access_status: crate::syscall::capture::UserOut<'s, NTSTATUS>,
 ) -> NtResult {
     if security_descriptor.is_null()
         || generic_mapping.is_null()
@@ -831,8 +831,8 @@ fn nt_access_check_core<'s>(
 
     let captured_sd = security_descriptor.capture_sd()?;
     let desc = captured_sd.parts();
-    let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation
-        && tok.impersonation_level < nk_se::token::SECURITY_IDENTIFICATION)
+    let imp_level = (tok.token_type == nk_security::token::TokenType::Impersonation
+        && tok.impersonation_level < nk_security::token::SECURITY_IDENTIFICATION)
         .then_some(tok.impersonation_level);
     let gen_map = mapping_of_ref(&mapping);
     let outcome = access_check(&Request {
@@ -866,7 +866,7 @@ fn nt_access_check_core<'s>(
             ps_out[off..off + 4].copy_from_slice(&(luid as u32).to_le_bytes());
             ps_out[off + 4..off + 8].copy_from_slice(&((luid >> 32) as u32).to_le_bytes());
             ps_out[off + 8..off + 12]
-                .copy_from_slice(&nk_se::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
+                .copy_from_slice(&nk_security::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
         }
         if !privilege_set.is_null() {
             privilege_set.copy_from_slice(&ps_out)?;
@@ -875,8 +875,8 @@ fn nt_access_check_core<'s>(
     }
     granted_access.write(outcome.granted)?;
     access_status.write(nt_status)?;
-    if crate::kd::trace_miss() && nt_status != STATUS_SUCCESS {
-        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+    if crate::debug::trace_miss() && nt_status != STATUS_SUCCESS {
+        let pid = crate::process::process::PsGetCurrentProcessId().addr();
         kprintln!(
             "se-access: pid={pid} desired={desired_access:#x} granted={:#x} status={nt_status:#x} restr={} wr={} map=({:#x},{:#x},{:#x},{:#x})",
             outcome.granted,
@@ -896,20 +896,20 @@ fn nt_access_check_core<'s>(
 /// `security_descriptor` under `generic_mapping`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nt_access_check<'s>(
-    rq: &'s crate::svc::capture::Requestor<'s>,
-    security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
+    rq: &'s crate::syscall::capture::Requestor<'s>,
+    security_descriptor: crate::syscall::capture::UserSelfDelimited<'s>,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
-    generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
-    privilege_set: crate::svc::capture::UserOutBuf<'s>,
-    privilege_set_length: crate::svc::capture::UserOut<'s, u32>,
-    granted_access: crate::svc::capture::UserOut<'s, u32>,
-    access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
+    generic_mapping: crate::syscall::capture::UserIn<'s, GENERIC_MAPPING>,
+    privilege_set: crate::syscall::capture::UserOutBuf<'s>,
+    privilege_set_length: crate::syscall::capture::UserOut<'s, u32>,
+    granted_access: crate::syscall::capture::UserOut<'s, u32>,
+    access_status: crate::syscall::capture::UserOut<'s, NTSTATUS>,
 ) -> NtResult {
     let is_pseudo_token = matches!(client_token.as_usize() as isize, -6..=-4);
     let tok_ref = super::zwtoken::lookup_token::<super::token::TokenQuery>(client_token, rq)?;
     let tok = tok_ref.snapshot();
-    if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
+    if tok.token_type != nk_security::token::TokenType::Impersonation && !is_pseudo_token {
         return Err(nk_ntabi::nt_err!(STATUS_NO_IMPERSONATION_TOKEN));
     }
     nt_access_check_core(
@@ -926,18 +926,18 @@ pub(crate) fn nt_access_check<'s>(
 /// `NtAccessCheckByType`: object-type-aware access check (`services.exe`, `svchost.exe`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nt_access_check_by_type<'s>(
-    rq: &'s crate::svc::capture::Requestor<'s>,
-    security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
-    principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
+    rq: &'s crate::syscall::capture::Requestor<'s>,
+    security_descriptor: crate::syscall::capture::UserSelfDelimited<'s>,
+    principal_self_sid: crate::syscall::capture::UserSelfDelimited<'s>,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
-    object_type_list: crate::svc::capture::Unsupported,
+    object_type_list: crate::syscall::capture::Unsupported,
     object_type_list_length: u32,
-    generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
-    privilege_set: crate::svc::capture::UserOutBuf<'s>,
-    privilege_set_length: crate::svc::capture::UserOut<'s, u32>,
-    granted_access: crate::svc::capture::UserOut<'s, u32>,
-    access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
+    generic_mapping: crate::syscall::capture::UserIn<'s, GENERIC_MAPPING>,
+    privilege_set: crate::syscall::capture::UserOutBuf<'s>,
+    privilege_set_length: crate::syscall::capture::UserOut<'s, u32>,
+    granted_access: crate::syscall::capture::UserOut<'s, u32>,
+    access_status: crate::syscall::capture::UserOut<'s, NTSTATUS>,
 ) -> NtResult {
     principal_self_sid.ignore("PrincipalSelfSid substitution is not used without object-type ACEs");
     if object_type_list_length != 0 {
@@ -962,18 +962,18 @@ pub(crate) fn nt_access_check_by_type<'s>(
 /// effective subject context and report `GenerateOnClose = FALSE` while auditing is off.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nt_access_check_and_audit_alarm<'s>(
-    rq: &'s crate::svc::capture::Requestor<'s>,
-    subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    handle_id: crate::svc::capture::UserVa,
-    object_type_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    object_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
+    rq: &'s crate::syscall::capture::Requestor<'s>,
+    subsystem_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    handle_id: crate::syscall::capture::UserVa,
+    object_type_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    object_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    security_descriptor: crate::syscall::capture::UserSelfDelimited<'s>,
     desired_access: u32,
-    generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
+    generic_mapping: crate::syscall::capture::UserIn<'s, GENERIC_MAPPING>,
     _object_creation: u8,
-    granted_access: crate::svc::capture::UserOut<'s, u32>,
-    access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
-    generate_on_close: crate::svc::capture::UserOut<'s, u8>,
+    granted_access: crate::syscall::capture::UserOut<'s, u32>,
+    access_status: crate::syscall::capture::UserOut<'s, NTSTATUS>,
+    generate_on_close: crate::syscall::capture::UserOut<'s, u8>,
 ) -> NtResult {
     subsystem_name.ignore("audit logging is disabled; alarm strings are not recorded");
     handle_id.ignore("audit logging is disabled; handle ID is not recorded");
@@ -981,7 +981,7 @@ pub(crate) fn nt_access_check_and_audit_alarm<'s>(
     object_name.ignore("audit logging is disabled; object name string is not recorded");
     super::audit::check_audit_privilege(rq)?;
     const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
-    let (imp_tok, imp_level) = crate::ke::thread::CurrentThread::get()
+    let (imp_tok, imp_level) = crate::kcore::thread::CurrentThread::get()
         .and_then(|t| t.impersonation_token())
         .ok_or(STATUS_NO_IMPERSONATION_TOKEN)?;
     let mut tok = imp_tok.snapshot();
@@ -1005,23 +1005,23 @@ pub(crate) fn nt_access_check_and_audit_alarm<'s>(
 /// audit alarm (`lsasrv.dll`, `svchost.exe`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
-    rq: &'s crate::svc::capture::Requestor<'s>,
-    subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    handle_id: crate::svc::capture::UserVa,
-    object_type_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    object_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
-    principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
+    rq: &'s crate::syscall::capture::Requestor<'s>,
+    subsystem_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    handle_id: crate::syscall::capture::UserVa,
+    object_type_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    object_name: crate::syscall::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    security_descriptor: crate::syscall::capture::UserSelfDelimited<'s>,
+    principal_self_sid: crate::syscall::capture::UserSelfDelimited<'s>,
     desired_access: u32,
     _audit_type: u32,
     _flags: u32,
-    object_type_list: crate::svc::capture::Unsupported,
+    object_type_list: crate::syscall::capture::Unsupported,
     object_type_list_length: u32,
-    generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
+    generic_mapping: crate::syscall::capture::UserIn<'s, GENERIC_MAPPING>,
     object_creation: u8,
-    granted_access: crate::svc::capture::UserOut<'s, u32>,
-    access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
-    generate_on_close: crate::svc::capture::UserOut<'s, u8>,
+    granted_access: crate::syscall::capture::UserOut<'s, u32>,
+    access_status: crate::syscall::capture::UserOut<'s, NTSTATUS>,
+    generate_on_close: crate::syscall::capture::UserOut<'s, u8>,
 ) -> NtResult {
     principal_self_sid.ignore("PrincipalSelfSid substitution is not used without object-type ACEs");
     if object_type_list_length != 0 {

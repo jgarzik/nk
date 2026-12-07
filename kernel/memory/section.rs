@@ -24,13 +24,13 @@
 use super::pfn::{self, Guard, PfnLock};
 use super::pool::PoolArc;
 use super::{PAGE_SIZE, pool};
-use crate::ob::object::{self, ObRef, SECTION_TYPE};
+use crate::object::object::{self, ObRef, SECTION_TYPE};
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use nk_ke::{LockedCell, PeekPtr, PeekU64};
-use nk_mm::pte::Proto;
-use nk_mm::section::{self as rule, SUBSECTION_PAGES, flag};
+use nk_kcore::{LockedCell, PeekPtr, PeekU64};
+use nk_memory::pte::Proto;
+use nk_memory::section::{self as rule, SUBSECTION_PAGES, flag};
 use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
 
@@ -542,7 +542,7 @@ impl ControlArea {
 unsafe fn free(block: *mut u8) {
     // SAFETY: per the contract.
     if let Err(e) = unsafe { pool::free(block) } {
-        crate::kd::bugcheck(format_args!("mm: freeing a section block {block:p}: {e:?}"));
+        crate::debug::bugcheck(format_args!("mm: freeing a section block {block:p}: {e:?}"));
     }
 }
 
@@ -701,10 +701,10 @@ pub(super) fn purge_backing_control_area(ca: CaRef) {
                             let loc = pfn::frames(&mut g).db.get(frame).location();
                             let listed = matches!(
                                 loc,
-                                nk_mm::pfn::Location::Standby
-                                    | nk_mm::pfn::Location::Modified
-                                    | nk_mm::pfn::Location::ModifiedNoWrite
-                                    | nk_mm::pfn::Location::Bad
+                                nk_memory::pfn::Location::Standby
+                                    | nk_memory::pfn::Location::Modified
+                                    | nk_memory::pfn::Location::ModifiedNoWrite
+                                    | nk_memory::pfn::Location::Bad
                             );
                             if listed && let Ok((_, orig)) = pfn::frames(&mut g).db.release(frame) {
                                 pfn::give_back_released(&mut g, frame);
@@ -1203,11 +1203,11 @@ pub(crate) fn subsection_or<'g>(
 
 /// The subsection whose prototype PTE array holds `backing`, and the
 /// index in it.
-pub(super) fn locate_proto(backing: nk_mm::pfn::ProtoBacking) -> (*mut Subsection, usize) {
+pub(super) fn locate_proto(backing: nk_memory::pfn::ProtoBacking) -> (*mut Subsection, usize) {
     let original = backing.original_pte();
     let proto = backing.pte();
     let Proto::Subsection(ss) = Proto::decode(original) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "mm: a page's original PTE {original:#x} is not in subsection format"
         ));
     };
@@ -1379,7 +1379,7 @@ pub(crate) fn reclaim(g: &mut Guard) -> bool {
 
 /// A line of `trace=mm`.
 pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
-    if crate::kd::trace_mm() {
+    if crate::debug::trace_mm() {
         kprintln!("NK-MM {what}");
     }
 }
@@ -1388,7 +1388,7 @@ pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
 /// flush, or clustering is off for it (`MmIsRecursiveIoFault`).
 pub(crate) fn is_recursive_io_fault() -> bool {
     use nk_ntabi::thread::{CACHE_MANAGER_ACTIVE, DISABLE_PAGE_FAULT_CLUSTERING};
-    let thread = crate::ke::pcr::current_thread();
+    let thread = crate::kcore::pcr::current_thread();
     // SAFETY: the current thread's ETHREAD; the fields are its own bytes.
     unsafe {
         thread.add(DISABLE_PAGE_FAULT_CLUSTERING).read() != 0

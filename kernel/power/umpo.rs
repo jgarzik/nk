@@ -6,12 +6,12 @@
 //! `\PowerPort` to exchange power-setting and policy notifications with the
 //! kernel power manager.
 
-use crate::ob::handle;
-use crate::svc::capture::Requestor;
+use crate::object::handle;
+use crate::syscall::capture::Requestor;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_PORT_CLOSED, LPC_REQUEST, PORT_MESSAGE};
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::status::*;
@@ -57,7 +57,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
-        crate::ps::PsCreateSystemThread(
+        crate::process::PsCreateSystemThread(
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -98,9 +98,9 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
             consecutive_errs = consecutive_errs.saturating_add(1);
             if consecutive_errs >= 16 {
                 // SAFETY: kernel passive-level delay to avoid spinning on repeated ALPC errors.
-                let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) }; // 10 ms backoff
+                let _ = unsafe { crate::kcore::wait::wait(None, Some(-100_000)) }; // 10 ms backoff
             } else {
-                crate::ke::thread::yield_now();
+                crate::kcore::thread::yield_now();
             }
             continue;
         };
@@ -110,7 +110,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
         let client_pid = recv_hdr.ClientId.UniqueProcess.as_usize();
         match msg_type {
             LPC_CONNECTION_REQUEST => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     kprintln!("po-umpo: connect pid={client_pid} len={data_len}");
                 }
                 let accept = clients.len() < MAX_UMPO_CLIENTS;
@@ -127,7 +127,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 }
             }
             LPC_REQUEST => {
-                if crate::kd::trace_miss() {
+                if crate::debug::trace_miss() {
                     let cmd = if data_len >= 4 {
                         u32::from_le_bytes([
                             recv_payload[0],

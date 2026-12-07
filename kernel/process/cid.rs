@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ob::object::{self, ObRef};
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::object::object::{self, ObRef};
 use alloc::collections::BTreeMap;
 use core::ffi::c_void;
 use nk_ntabi::status::*;
@@ -179,7 +179,7 @@ pub(crate) fn insert_process(pid: u64, process: &super::process::Process) {
 }
 
 /// Register a newly allocated `ETHREAD` under `tid`.
-pub(crate) fn insert_thread(tid: u64, thread: *mut crate::ke::thread::Thread) {
+pub(crate) fn insert_thread(tid: u64, thread: *mut crate::kcore::thread::Thread) {
     CID_TABLE.lock().insert(tid, thread.addr(), false);
 }
 
@@ -260,15 +260,15 @@ pub(crate) fn for_each_user_process(mut f: impl FnMut(&ObRef<super::process::Pro
 /// `PspCidTable`. Used by `NtTerminateProcess` to terminate sibling threads.
 pub(crate) fn snapshot_process_threads(
     pid: u64,
-) -> alloc::vec::Vec<ObRef<crate::ke::thread::Thread>> {
+) -> alloc::vec::Vec<ObRef<crate::kcore::thread::Thread>> {
     let table = CID_TABLE.lock();
     let mut out = alloc::vec::Vec::new();
     let mut maybe_push = |body: usize| {
-        let ptr = core::ptr::with_exposed_provenance_mut::<crate::ke::thread::Thread>(body);
+        let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(body);
         // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently;
         // `CID[0]` holds the thread's immutable owning PID.
         let th_pid =
-            unsafe { crate::ke::thread::object_field::<u64>(ptr, nk_ntabi::thread::CID).read() };
+            unsafe { crate::kcore::thread::object_field::<u64>(ptr, nk_ntabi::thread::CID).read() };
         // SAFETY: `CID_TABLE` is held.
         if th_pid == pid && unsafe { object::try_reference(ptr.cast()) } {
             // SAFETY: `try_reference` took a new reference.
@@ -305,12 +305,12 @@ pub(crate) fn lookup_process(pid: u64) -> Result<ObRef<super::process::Process>,
 }
 
 /// Look up a live `ETHREAD` by `tid` and return a referenced handle to it.
-pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<crate::ke::thread::Thread>, NTSTATUS> {
+pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<crate::kcore::thread::Thread>, NTSTATUS> {
     let table = CID_TABLE.lock();
     let Some((body, false)) = table.get(tid) else {
         return Err(STATUS_INVALID_CID);
     };
-    let ptr = core::ptr::with_exposed_provenance_mut::<crate::ke::thread::Thread>(body);
+    let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(body);
     // SAFETY: `ptr` remains allocated while `CID_TABLE` is held shared because
     // `thread::deleted` acquires `CID_TABLE` exclusively before pool free.
     if !unsafe { object::try_reference(ptr.cast()) } {
@@ -325,7 +325,7 @@ pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<crate::ke::thread::Thread>
 /// a synthetic `ERESOURCE` owner tag).
 pub(crate) fn try_reference_thread_by_body(
     body: usize,
-) -> Option<ObRef<crate::ke::thread::Thread>> {
+) -> Option<ObRef<crate::kcore::thread::Thread>> {
     if body == 0 || body & 3 != 0 {
         return None;
     }
@@ -342,7 +342,7 @@ pub(crate) fn try_reference_thread_by_body(
                 .find(|&&(b, is_proc)| !is_proc && b == body)
                 .map(|&(b, _)| b)
         })?;
-    let ptr = core::ptr::with_exposed_provenance_mut::<crate::ke::thread::Thread>(stored_body);
+    let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(stored_body);
     // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
     // `thread::deleted` acquires `CID_TABLE` before pool free.
     if !unsafe { object::try_reference(ptr.cast()) } {
@@ -356,7 +356,7 @@ pub(crate) fn try_reference_thread_by_body(
 /// registered in `PspCidTable`.
 pub(crate) fn snapshot_all() -> (
     alloc::vec::Vec<ObRef<super::process::Process>>,
-    alloc::vec::Vec<ObRef<crate::ke::thread::Thread>>,
+    alloc::vec::Vec<ObRef<crate::kcore::thread::Thread>>,
 ) {
     let mut procs = alloc::vec::Vec::new();
     let mut threads = alloc::vec::Vec::new();
@@ -419,7 +419,7 @@ pub(crate) unsafe extern "C" fn PsLookupProcessByProcessId(
 /// `thread` points to writable storage for a `*mut Thread`.
 pub(crate) unsafe extern "C" fn PsLookupThreadByThreadId(
     thread_id: *mut c_void,
-    thread: *mut *mut crate::ke::thread::Thread,
+    thread: *mut *mut crate::kcore::thread::Thread,
 ) -> NTSTATUS {
     match lookup_thread(thread_id.addr() as u64) {
         Ok(ob) => {

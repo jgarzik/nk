@@ -32,7 +32,7 @@ use nk_ntabi::ke::{KDPC, KTIMER, KTIMER2, TIMER_SYNCHRONIZATION_OBJECT};
 /// `KE_TIMER2_NOTIFICATION`... the attribute bit, shared with
 /// `EX_TIMER_NOTIFICATION`, that makes a timer stay signalled until it
 /// is set again.
-const NOTIFICATION: u32 = nk_ex::timer::NOTIFICATION;
+const NOTIFICATION: u32 = nk_executive::timer::NOTIFICATION;
 
 /// How NK uses a driver's `KTIMER2`.
 #[repr(C)]
@@ -123,8 +123,8 @@ pub(crate) unsafe extern "C" fn KeSetTimer2(
     period: i64,
     _parameters: *mut c_void,
 ) -> u8 {
-    let Ok(period_ms) = nk_ex::timer::period_ms(period) else {
-        crate::kd::bugcheck(format_args!(
+    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
+        crate::debug::bugcheck(format_args!(
             "KeSetTimer2: a period of {period} is negative or more than MAXLONG"
         ));
     };
@@ -161,7 +161,7 @@ pub(crate) unsafe extern "C" fn KeCancelTimer2(
 /// its context, once and periodically, and a cancelled one does not.
 /// Returns the callbacks counted.
 pub(crate) fn self_test() -> Result<u32, &'static str> {
-    use crate::ke::{time, wait};
+    use crate::kcore::{time, wait};
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     static CALLS: AtomicU32 = AtomicU32::new(0);
     static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -244,7 +244,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         let mut h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: stack handle pointer in kernel mode.
         let st = unsafe {
-            crate::svc::zw::ZwCreateTimer2(&raw mut h, none, core::ptr::null(), 8, 0x001F_0003)
+            crate::syscall::zw::ZwCreateTimer2(&raw mut h, none, core::ptr::null(), 8, 0x001F_0003)
         };
         if st != 0 || h.is_null() {
             return Err("ZwCreateTimer2 failed in timer2 self-test");
@@ -252,15 +252,16 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         let due: i64 = -10_000; // 1 ms relative
         let period: i64 = if i % 2 == 0 { 10_000 } else { 0 };
         // SAFETY: `h` is a live `TIMER_TYPE` handle.
-        let st = unsafe { crate::svc::zw::ZwSetTimer2(h, &raw const due, &raw const period, none) };
+        let st =
+            unsafe { crate::syscall::zw::ZwSetTimer2(h, &raw const due, &raw const period, none) };
         if st != 0 {
-            let _ = crate::svc::zw::ZwClose(h);
+            let _ = crate::syscall::zw::ZwClose(h);
             return Err("ZwSetTimer2 failed in timer2 self-test");
         }
         if i % 4 == 0 {
             nap();
         }
-        let _ = crate::svc::zw::ZwClose(h);
+        let _ = crate::syscall::zw::ZwClose(h);
     }
     Ok(calls)
 }

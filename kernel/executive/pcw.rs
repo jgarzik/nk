@@ -14,9 +14,9 @@
 #![allow(non_snake_case)]
 
 use super::extension::{self, PCW};
-use crate::ke::seh::{self, Guard};
+use crate::kcore::seh::{self, Guard};
 use core::ffi::c_void;
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::status::*;
 
 /// Cached status for disabled/unregistered `pcw` (`ExpPcwEnableState`):
@@ -43,13 +43,13 @@ fn disabled_status() -> NTSTATUS {
     if let Some(&status) = DISABLED_STATUS.try_get() {
         return status;
     }
-    let start = match crate::cm::read("Machine\\System\\CurrentControlSet\\Services\\pcw", "Start")
-    {
-        Ok((_, data)) => data
-            .first_chunk::<4>()
-            .map_or(0, |b| u32::from_le_bytes(*b)),
-        Err(_) => 0,
-    };
+    let start =
+        match crate::registry::read("Machine\\System\\CurrentControlSet\\Services\\pcw", "Start") {
+            Ok((_, data)) => data
+                .first_chunk::<4>()
+                .map_or(0, |b| u32::from_le_bytes(*b)),
+            Err(_) => 0,
+        };
     let status = if start != 0 {
         STATUS_SUCCESS
     } else {

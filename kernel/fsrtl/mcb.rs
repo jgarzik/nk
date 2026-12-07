@@ -14,9 +14,9 @@
 //! up the mutex before raising.
 
 use crate::arch::seh::{Context, fourth_argument};
-use crate::ke::mutex::{KeAcquireGuardedMutex, KeInitializeGuardedMutex, KeReleaseGuardedMutex};
-use crate::ke::seh::{EXCEPTION_NONCONTINUABLE, raise};
-use crate::mm::pool;
+use crate::kcore::mutex::{KeAcquireGuardedMutex, KeInitializeGuardedMutex, KeReleaseGuardedMutex};
+use crate::kcore::seh::{EXCEPTION_NONCONTINUABLE, raise};
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use nk_fsrtl::mcb::{self, Pair};

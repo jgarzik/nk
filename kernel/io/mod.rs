@@ -47,7 +47,7 @@ pub(crate) const TAG_IO_BUFFER: u32 = u32::from_le_bytes(*b"IoSB");
 /// Register I/O manager object-type procedures (`DEVICE_TYPE`, `DRIVER_TYPE`,
 /// `FILE_TYPE`, `IO_COMPLETION_TYPE`) with the object manager.
 pub(crate) fn register_object_types() {
-    use crate::ob::object::{self, TypeProcedures};
+    use crate::object::object::{self, TypeProcedures};
     // SAFETY: called once during single-threaded early boot before concurrent I/O object creation.
     unsafe {
         object::DEVICE_TYPE.register_procedures(TypeProcedures {

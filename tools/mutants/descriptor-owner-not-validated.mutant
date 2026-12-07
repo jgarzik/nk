@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: rtl.owner-group
 file: kernel/security/mod.rs
-replace:             nk_se::sid::valid_header(rev, sub_count)
+replace:             nk_security::sid::valid_header(rev, sub_count)
 with:             true

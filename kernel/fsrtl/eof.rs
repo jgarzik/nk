@@ -11,10 +11,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
-use crate::ke::thread;
-use crate::ke::thread::Thread;
-use crate::ke::wait;
+use crate::kcore::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::kcore::thread;
+use crate::kcore::thread::Thread;
+use crate::kcore::wait;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
@@ -191,7 +191,7 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
         unsafe {
             wait::init_event_raw(
                 &raw mut (*wptr).event,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             );
             let head = &raw mut (*eof).wait_list;
@@ -222,7 +222,7 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
     }
     // SAFETY: valid `FAST_MUTEX`.
     unsafe {
-        let _fm = crate::ke::mutex::FastMutexGuard::acquire(fm);
+        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(fm);
         acquire_eof_under_mutex(eof, fm);
         inc_optional(counter);
     }
@@ -245,7 +245,7 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, coun
     let mut wake_event: *mut KEVENT = core::ptr::null_mut();
     // SAFETY: valid `FAST_MUTEX`.
     unsafe {
-        let _fm = crate::ke::mutex::FastMutexGuard::acquire(fm);
+        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(fm);
         inc_optional(counter);
         if (*eof).recursion_count > 1 {
             (*eof).recursion_count -= 1;

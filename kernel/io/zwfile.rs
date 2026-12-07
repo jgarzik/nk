@@ -11,8 +11,8 @@
 #![allow(non_snake_case)]
 
 use super::file::{self, Extra, Kind, OpenRequest};
-use crate::ob::handle::OBJ_KERNEL_HANDLE;
-use crate::svc::capture::{
+use crate::object::handle::OBJ_KERNEL_HANDLE;
+use crate::syscall::capture::{
     PreviousMode, Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
@@ -66,7 +66,7 @@ fn create_file_inner(
     let qos = oa.qos();
     let name = oa.into_name().unwrap_or_default();
     let mut location_flags = extra_location_flags;
-    if attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
+    if attributes & OBJ_CASE_INSENSITIVE == 0 && !crate::registry::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
     }
     if attributes & OBJ_FORCE_ACCESS_CHECK != 0 {
@@ -107,7 +107,7 @@ fn create_file_inner(
             NtSuccess::from_status(result.status)
         }
         Err(status) => {
-            if crate::kd::trace_miss() {
+            if crate::debug::trace_miss() {
                 let s = alloc::string::String::from_utf16_lossy(&name);
                 kprintln!("file-miss: NtCreateFile({s:?}) -> {status:#x}");
             }
@@ -206,19 +206,18 @@ pub(crate) fn open_file(
 fn prepare_io_event(
     rq: &Requestor<'_>,
     event: Handle,
-) -> Result<Option<crate::ob::object::ObRef<nk_ntabi::ke::KEVENT>>, NTSTATUS> {
+) -> Result<Option<crate::object::object::ObRef<nk_ntabi::ke::KEVENT>>, NTSTATUS> {
     if event.is_null() {
         return Ok(None);
     }
     // Strip bit 0 (suppress-IOCP flag) when resolving the event handle.
-    let ev =
-        crate::ob::handle::lookup::<nk_ntabi::ke::KEVENT, crate::ob::object::EventModifyState>(
-            Handle::from_u64(event.as_u64() & !1),
-            rq,
-        )?
-        .into_inner();
+    let ev = crate::object::handle::lookup::<
+        nk_ntabi::ke::KEVENT,
+        crate::object::object::EventModifyState,
+    >(Handle::from_u64(event.as_u64() & !1), rq)?
+    .into_inner();
     // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
-    unsafe { crate::ke::wait::reset_event_raw(ev.as_ptr()) };
+    unsafe { crate::kcore::wait::reset_event_raw(ev.as_ptr()) };
     Ok(Some(ev))
 }
 
@@ -248,7 +247,7 @@ impl SyncFileLock {
             return Ok(None);
         }
         // SAFETY: `file` is a live `FILE_OBJECT`; take a ref held until drop.
-        unsafe { crate::ob::object::reference(file.cast()) };
+        unsafe { crate::object::object::reference(file.cast()) };
         // SAFETY: `file` is referenced above.
         match unsafe { file::FileObjectLock::acquire(file, mode) } {
             Ok(lock) => Ok(Some(Self {
@@ -257,7 +256,7 @@ impl SyncFileLock {
             })),
             Err(st) => {
                 // SAFETY: release reference on acquire failure/alert.
-                unsafe { crate::ob::object::dereference(file.cast()) };
+                unsafe { crate::object::object::dereference(file.cast()) };
                 Err(st)
             }
         }
@@ -270,7 +269,7 @@ impl Drop for SyncFileLock {
         // that keeps `self.file` alive.
         unsafe {
             core::mem::ManuallyDrop::drop(&mut self.lock);
-            crate::ob::object::dereference(self.file.cast());
+            crate::object::object::dereference(self.file.cast());
         }
     }
 }
@@ -307,7 +306,7 @@ fn nt_transfer_file(
     let is_sync =
         unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
-        let cp = crate::ps::process::CurrentProcess::get()
+        let cp = crate::process::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
@@ -331,7 +330,7 @@ fn nt_transfer_file(
     // SAFETY: `file_ref` keeps `fo` alive while acquiring its sync lock.
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
-    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
+    crate::kcore::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
         // SAFETY: `buf` satisfies `rq`; consumes `file_ref`.
         let r = unsafe {
             file::transfer_referenced_sync(
@@ -352,7 +351,7 @@ fn nt_transfer_file(
         io_status_block.write_iosb(iosb)?;
         if let Some(ev) = ev_ref.as_ref() {
             // SAFETY: `ev` holds a live reference to `KEVENT`.
-            unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+            unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
         }
         NtSuccess::from_status(r.status)
     })
@@ -416,7 +415,8 @@ pub(crate) fn query_attributes_file(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0
+            && !crate::registry::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -880,14 +880,14 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
             Ok(s) => s.as_raw(),
             Err(e) => e.as_raw(),
         };
-        let _ = crate::ob::handle::close_for(handle.as_u64(), rq);
+        let _ = crate::object::handle::close_for(handle.as_u64(), rq);
         query_st
     }
     // SAFETY: kernel-mode export with valid caller pointers per contract;
     // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
     // filesystem/filter drivers calling `ExGetPreviousMode()` observe `KernelMode`.
     unsafe {
-        crate::ke::thread::with_kernel_previous_mode(|| {
+        crate::kcore::thread::with_kernel_previous_mode(|| {
             let rq = Requestor::kernel();
             query_by_name_inner(
                 &rq,
@@ -958,11 +958,11 @@ fn nt_control_file(
                     Information: r.information,
                 };
                 io_status_block.write_iosb(iosb)?;
-                if crate::kd::trace_miss()
+                if crate::debug::trace_miss()
                     && !nk_ntabi::status::nt_success(r.status)
                     && r.status != STATUS_PENDING
                 {
-                    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                    let pid = crate::process::process::PsGetCurrentProcessId().addr();
                     kprintln!(
                         "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
                         r.status
@@ -985,7 +985,7 @@ fn nt_control_file(
     };
     // Snapshot the driver name while `file_ref` is still held so `log_ioctl_miss`
     // never dereferences `dev_ptr` after `file_ref` is consumed.
-    let trace_drv = if crate::kd::trace_miss() && !dev_ptr.is_null() {
+    let trace_drv = if crate::debug::trace_miss() && !dev_ptr.is_null() {
         // SAFETY: `file_ref` keeps `dev_ptr` and its `DriverObject` alive.
         let d = unsafe { (*dev_ptr).DriverObject };
         if !d.is_null() {
@@ -1012,8 +1012,8 @@ fn nt_control_file(
         alloc::string::String::new()
     };
     let log_ioctl_miss = |drv: &str, st: NTSTATUS| {
-        if crate::kd::trace_miss() && !nk_ntabi::status::nt_success(st) && st != STATUS_PENDING {
-            let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+        if crate::debug::trace_miss() && !nk_ntabi::status::nt_success(st) && st != STATUS_PENDING {
+            let pid = crate::process::process::PsGetCurrentProcessId().addr();
             kprintln!(
                 "ioctl-miss: pid={pid} drv=\"{drv}\" code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {st:#x}"
             );
@@ -1021,10 +1021,10 @@ fn nt_control_file(
         st
     };
     if !is_sync {
-        let cp = crate::ps::process::CurrentProcess::get()
+        let cp = crate::process::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        return crate::ke::seh::drop_on_unwind(trace_drv, |trace_drv| {
+        return crate::kcore::seh::drop_on_unwind(trace_drv, |trace_drv| {
             // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
             match unsafe {
                 file::control_referenced_async(
@@ -1054,7 +1054,7 @@ fn nt_control_file(
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
-    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock, trace_drv), |(ev_ref, _, trace_drv)| {
+    crate::kcore::seh::drop_on_unwind((ev_ref, sync_lock, trace_drv), |(ev_ref, _, trace_drv)| {
         // SAFETY: buffers satisfy `rq`; consumes `file_ref`.
         let res = unsafe {
             file::control_referenced_sync(
@@ -1077,7 +1077,7 @@ fn nt_control_file(
                 io_status_block.write_iosb(iosb)?;
                 if let Some(ev) = ev_ref.as_ref() {
                     // SAFETY: `ev` holds a live reference to `KEVENT`.
-                    unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+                    unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
                 }
                 NtSuccess::from_status(log_ioctl_miss(trace_drv, r.status))
             }
@@ -1173,9 +1173,9 @@ pub(crate) fn query_information_file(
             | FILE_MODE_INFORMATION
             | FILE_ALIGNMENT_INFORMATION
     ) {
-        let held = crate::ob::handle::lookup::<
+        let held = crate::object::handle::lookup::<
             nk_ntabi::io::FILE_OBJECT,
-            crate::ob::handle::NoAccess,
+            crate::object::handle::NoAccess,
         >(file_handle, rq)?;
         let fo = held.as_ptr();
         let mut small = [0u8; 8];
@@ -1282,9 +1282,9 @@ pub(crate) fn set_information_file(
             | FILE_COMPLETION_INFORMATION_CLASS
             | FILE_IO_COMPLETION_NOTIFICATION_CLASS
     ) {
-        let held = crate::ob::handle::lookup::<
+        let held = crate::object::handle::lookup::<
             nk_ntabi::io::FILE_OBJECT,
-            crate::ob::handle::NoAccess,
+            crate::object::handle::NoAccess,
         >(file_handle, rq)?;
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
@@ -1517,7 +1517,7 @@ fn nt_query_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+        unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     NtSuccess::from_status(r.status)
 }
@@ -1610,7 +1610,7 @@ fn nt_notify_directory_common(
         }
     });
     if is_async {
-        let cp = crate::ps::process::CurrentProcess::get()
+        let cp = crate::process::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `out` satisfy `rq`; async path probes user pointers.
@@ -1642,7 +1642,7 @@ fn nt_notify_directory_common(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+        unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     NtSuccess::from_status(r.status)
 }
@@ -1704,7 +1704,8 @@ pub(crate) fn query_full_attributes_file(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0
+            && !crate::registry::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -1758,7 +1759,8 @@ pub(crate) fn delete_file(
     let extra = Extra {
         file_attributes: 0,
         allocation_size: 0,
-        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive()
+        location_flags: if oa_attrs & OBJ_CASE_INSENSITIVE == 0
+            && !crate::registry::ob_case_insensitive()
         {
             SL_CASE_SENSITIVE
         } else {
@@ -1784,11 +1786,11 @@ pub(crate) fn cancel_io_file(
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> NtResult {
-    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
-        file_handle,
-        rq,
-    )?;
-    let cur_thread = crate::ke::pcr::current_thread().addr();
+    let held = crate::object::handle::lookup::<
+        nk_ntabi::io::FILE_OBJECT,
+        crate::object::handle::NoAccess,
+    >(file_handle, rq)?;
+    let cur_thread = crate::kcore::pcr::current_thread().addr();
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let _ = unsafe { super::irp::cancel_async_irps(held.as_ptr(), Some(cur_thread), None) };
     let iosb = IO_STATUS_BLOCK {
@@ -1808,10 +1810,10 @@ pub(crate) fn cancel_io_file_ex(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> NtResult {
-    let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
-        file_handle,
-        rq,
-    )?;
+    let held = crate::object::handle::lookup::<
+        nk_ntabi::io::FILE_OBJECT,
+        crate::object::handle::NoAccess,
+    >(file_handle, rq)?;
     let filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
     // SAFETY: `held` keeps `FILE_OBJECT` alive.
     let cancelled = unsafe { super::irp::cancel_async_irps(held.as_ptr(), None, filter) };
@@ -1837,9 +1839,9 @@ pub(crate) fn cancel_synchronous_io_file(
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> NtResult {
-    let thread_ref = crate::ob::handle::lookup::<
-        crate::ke::thread::Thread,
-        crate::ke::thread::ThreadTerminate,
+    let thread_ref = crate::object::handle::lookup::<
+        crate::kcore::thread::Thread,
+        crate::kcore::thread::ThreadTerminate,
     >(thread_handle, rq)?
     .into_inner();
     let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
@@ -1901,7 +1903,7 @@ pub(crate) fn create_named_pipe_file(
     let qos = oa.qos();
     let name = oa.into_name().unwrap_or_default();
     let mut location_flags = 0;
-    if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
+    if oa_attrs & OBJ_CASE_INSENSITIVE == 0 && !crate::registry::ob_case_insensitive() {
         location_flags |= SL_CASE_SENSITIVE;
     }
     if oa_attrs & OBJ_FORCE_ACCESS_CHECK != 0 {
@@ -1979,7 +1981,7 @@ pub(crate) fn lock_file(
     io_status_block.write_iosb(iosb)?;
     if let Some(ev) = ev_ref {
         // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
+        unsafe { crate::kcore::wait::set_event_raw(ev.as_ptr(), 0) };
     }
     NtSuccess::from_status(r.status)
 }
@@ -2191,7 +2193,7 @@ fn scatter_gather_io(
     length: u32,
     byte_offset: UserIn<'_, i64>,
 ) -> NtResult {
-    const PAGE: usize = crate::mm::PAGE_SIZE;
+    const PAGE: usize = crate::memory::PAGE_SIZE;
     io_status_block.probe_write(1)?;
     if segment_array.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -2229,7 +2231,7 @@ fn scatter_gather_io(
         }
         segs.push(seg);
     }
-    let cp = crate::ps::process::CurrentProcess::get()
+    let cp = crate::process::process::CurrentProcess::get()
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let h = file_handle.as_u64();
     let ev_opt = (!event.is_null()).then_some(event.as_u64());

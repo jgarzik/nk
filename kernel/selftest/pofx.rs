@@ -3,9 +3,9 @@
 //! watched.
 
 use super::po::Pair;
-use crate::ke::{self, Rank, SpinLock, irql, wait};
-use crate::mm::pool;
-use crate::po::fx;
+use crate::kcore::{self, Rank, SpinLock, irql, wait};
+use crate::memory::pool;
+use crate::power::fx;
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -15,7 +15,7 @@ use nk_ntabi::ex::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::po::*;
 use nk_ntabi::status::*;
-use nk_po::fx::{FLAG_ASYNC_ONLY, FLAG_BLOCKING};
+use nk_power::fx::{FLAG_ASYNC_ONLY, FLAG_BLOCKING};
 
 pub(super) static GROUP: Group = Group {
     names: &["po.fx-register", "po.fx-active-idle", "po.fx-no-extension"],
@@ -72,7 +72,7 @@ fn log(kind: u32, context: *mut c_void, component: u32) {
         WRONG.fetch_add(1, Ordering::AcqRel);
     }
     let mut what = event(kind, component, irql::current());
-    if ke::pcr::current_thread().addr() != TEST_THREAD.load(Ordering::Acquire) {
+    if kcore::pcr::current_thread().addr() != TEST_THREAD.load(Ordering::Acquire) {
         what |= ELSEWHERE;
     }
     let mut guard = LOG.lock();
@@ -280,12 +280,12 @@ unsafe fn try_register<T>(pair: &Pair, described: &T) -> (NTSTATUS, *mut c_void)
 }
 
 fn start_test() {
-    TEST_THREAD.store(ke::pcr::current_thread().addr(), Ordering::Release);
+    TEST_THREAD.store(kcore::pcr::current_thread().addr(), Ordering::Release);
     WRONG.store(0, Ordering::Release);
     COMPLETES.store(1, Ordering::Release);
     logged();
     // SAFETY: static storage for an event nothing waits on.
-    unsafe { wait::init_event_raw(TOLD.ptr(), crate::ke::EventKind::Notification, false) };
+    unsafe { wait::init_event_raw(TOLD.ptr(), crate::kcore::EventKind::Notification, false) };
 }
 
 /// A device is registered only once the Plug and Play manager has
@@ -587,7 +587,7 @@ fn active_idle() -> Result<u32, &'static str> {
                     ) {
                         break;
                     }
-                    let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);
+                    let _ = crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay);
                 }
             }
             // Raising out of `ComponentActiveConditionCallback` must still drop
@@ -772,7 +772,7 @@ fn no_extension() -> Result<u32, &'static str> {
         }
         // Thermal request lifecycle on a device without a cooling interface.
         let mut treq = core::ptr::null_mut();
-        if crate::po::thermal::PoCreateThermalRequest(
+        if crate::power::thermal::PoCreateThermalRequest(
             &raw mut treq,
             device.pair.pdo,
             core::ptr::null_mut(),
@@ -783,11 +783,11 @@ fn no_extension() -> Result<u32, &'static str> {
         {
             return Err("PoCreateThermalRequest failed on a live device");
         }
-        let supported = crate::po::thermal::PoGetThermalRequestSupport(treq, 0)
-            | crate::po::thermal::PoGetThermalRequestSupport(treq, 1);
-        let active_st = crate::po::thermal::PoSetThermalActiveCooling(treq, 1);
-        let passive_st = crate::po::thermal::PoSetThermalPassiveCooling(treq, 50);
-        crate::po::thermal::PoDeleteThermalRequest(treq);
+        let supported = crate::power::thermal::PoGetThermalRequestSupport(treq, 0)
+            | crate::power::thermal::PoGetThermalRequestSupport(treq, 1);
+        let active_st = crate::power::thermal::PoSetThermalActiveCooling(treq, 1);
+        let passive_st = crate::power::thermal::PoSetThermalPassiveCooling(treq, 50);
+        crate::power::thermal::PoDeleteThermalRequest(treq);
         if supported != 0 || active_st != STATUS_NOT_SUPPORTED || passive_st != STATUS_NOT_SUPPORTED
         {
             return Err("thermal request reported unsupported cooling interface inaccurately");
@@ -872,14 +872,16 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
 
     let drv = super::stack::make_driver(eject_dispatch)?;
     // SAFETY: balances `make_driver` via `ObRef` RAII.
-    let _drv_ref = unsafe { crate::ob::object::ObRef::adopt(drv.cast()) };
+    let _drv_ref = unsafe { crate::object::object::ObRef::adopt(drv.cast()) };
     let pdo = super::stack::make_device(drv, super::stack::PDO, None)?;
 
     let wait_cb = || -> bool {
-        let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
-        while CB_DONE.load(Ordering::Acquire) == 0 && crate::ke::time::interrupt_time() < deadline {
-            crate::ke::thread::yield_now();
-            crate::ke::time::stall(2_000);
+        let deadline = crate::kcore::time::interrupt_time() + 20_000_000; // 2 s
+        while CB_DONE.load(Ordering::Acquire) == 0
+            && crate::kcore::time::interrupt_time() < deadline
+        {
+            crate::kcore::thread::yield_now();
+            crate::kcore::time::stall(2_000);
         }
         CB_DONE.load(Ordering::Acquire) != 0
     };

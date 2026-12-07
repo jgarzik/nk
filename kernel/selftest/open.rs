@@ -10,9 +10,9 @@
 
 use crate::io::file::{self, IoError, IoResult, Kind, OpenRequest};
 use crate::io::{device, irp};
-use crate::ke::{irql, thread, time, wait};
-use crate::mm::pool;
-use crate::ob::{self, handle, object};
+use crate::kcore::{irql, thread, time, wait};
+use crate::memory::pool;
+use crate::object::{handle, object};
 use crate::test::{Group, Report, Slot};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -158,7 +158,7 @@ unsafe extern "C" fn create(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTAT
             allocation: (*irp).Overlay[0],
             irp_flags: (*irp).Flags,
             requestor_mode: (*irp).RequestorMode,
-            previous_mode: crate::ke::thread::ExGetPreviousMode(),
+            previous_mode: crate::kcore::thread::ExGetPreviousMode(),
             desired: (*context).DesiredAccess,
             full_options: (*context).FullCreateOptions,
             qos: !(*context).SecurityQos.is_null(),
@@ -219,7 +219,7 @@ unsafe extern "C" fn cleanup_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> N
 /// that lead nowhere, and what is written back and when. Returns the
 /// opens asked for.
 fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
-    use crate::svc::zw::{ZwCreateFile, ZwOpenFile};
+    use crate::syscall::zw::{ZwCreateFile, ZwOpenFile};
     use nk_ntabi::ob::OBJECT_ATTRIBUTES;
     const UNTOUCHED: usize = 0x5A5A;
     // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, as acpi.sys asks.
@@ -321,7 +321,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
             return Err("an absolute name was accepted relative to a file");
         }
         let path: Vec<u16> = "\\Device".encode_utf16().collect();
-        let (directory, _) = ob::lookup(None, &path).map_err(|_| "no \\Device")?;
+        let (directory, _) = crate::object::lookup(None, &path).map_err(|_| "no \\Device")?;
         let directory = handle::open_ref(&directory, 0).map_err(|_| "no handle to \\Device")?;
         // OBJ_FORCE_ACCESS_CHECK | OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE.
         let below = open_file("nkopen\\below", directory as *mut c_void, 0x640);
@@ -504,21 +504,22 @@ fn with_driver(
     // SAFETY: the test's own driver object, set up as `driver::load`
     // sets one up.
     let result = unsafe {
-        (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+        (*driver).MajorFunction = [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
             IRP_MJ_MAXIMUM_FUNCTION + 1];
         for major in [
             IRP_MJ_CREATE,
             IRP_MJ_CREATE_NAMED_PIPE,
             IRP_MJ_CREATE_MAILSLOT,
         ] {
-            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(create);
+            (*driver).MajorFunction[usize::from(major)] = crate::kcore::seh::DriverFn::some(create);
         }
         for major in [IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
             (*driver).MajorFunction[usize::from(major)] =
-                crate::ke::seh::DriverFn::some(cleanup_or_close);
+                crate::kcore::seh::DriverFn::some(cleanup_or_close);
         }
         for major in [IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL] {
-            (*driver).MajorFunction[usize::from(major)] = crate::ke::seh::DriverFn::some(control);
+            (*driver).MajorFunction[usize::from(major)] =
+                crate::kcore::seh::DriverFn::some(control);
         }
         if device::IoCreateDevice(
             driver,
@@ -536,9 +537,9 @@ fn with_driver(
         (*device_object)
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
-        let result = if ob::insert_link(&wide(LINK), &wide(DEVICE)) == STATUS_SUCCESS {
+        let result = if crate::object::insert_link(&wide(LINK), &wide(DEVICE)) == STATUS_SUCCESS {
             let result = test(device_object);
-            ob::remove_link(&wide(LINK));
+            crate::object::remove_link(&wide(LINK));
             result
         } else {
             Err("could not make a symbolic link to the test device")
@@ -680,10 +681,10 @@ fn relative(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
 
     // A directory as the root.
     let path: Vec<u16> = "\\Device".encode_utf16().collect();
-    let (directory, _) = ob::lookup(None, &path).map_err(|_| "no \\Device")?;
+    let (directory, _) = crate::object::lookup(None, &path).map_err(|_| "no \\Device")?;
     let directory = handle::open_ref(&directory, 0).unwrap_or(0);
     // SAFETY: current thread is live while opening a handle to it.
-    let thread = unsafe { handle::open(crate::ke::thread::current().cast(), 0).unwrap_or(0) };
+    let thread = unsafe { handle::open(crate::kcore::thread::current().cast(), 0).unwrap_or(0) };
     let verdict = (|| {
         let below = open_from("NkOpen\\below", directory)
             .map_err(|_| "an open relative to a directory failed")?;
@@ -815,7 +816,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     if (seen.original, seen.remaining, seen.granted) != (MAPPED, MAPPED, 0) {
         return Err("the access state does not hold the access asked for, nothing granted yet");
     }
-    let token = crate::ps::process::CurrentProcess::get()
+    let token = crate::process::process::CurrentProcess::get()
         .and_then(|p| p.primary_token())
         .ok_or("current process has no primary token")?;
     if seen.token != token.as_ptr().cast()
@@ -839,7 +840,7 @@ fn create_request(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         create_options: FILE_NON_DIRECTORY_FILE,
         ..OpenRequest::new("\\Device\\NkOpen\\file")
     };
-    let (handle, _) = file::open_for(&request, &crate::svc::capture::Requestor::user())
+    let (handle, _) = file::open_for(&request, &crate::syscall::capture::Requestor::user())
         .map_err(|_| "the open failed")?;
     let seen = last();
     file::close(handle);
@@ -1031,7 +1032,7 @@ fn fs_control(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let code = ctl_code(0x11, 0x803, METHOD_BUFFERED, 0);
     let opened = open(DEVICE).map_err(|_| "the device did not open")?;
     // SAFETY: a thread is an object; the handle is closed below.
-    let thread = unsafe { handle::open(crate::ke::thread::current().cast(), 0) }.unwrap_or(0);
+    let thread = unsafe { handle::open(crate::kcore::thread::current().cast(), 0) }.unwrap_or(0);
     let verdict = (|| {
         let kinds: [(u8, Control); 2] = [
             (IRP_MJ_FILE_SYSTEM_CONTROL, file::fs_control),

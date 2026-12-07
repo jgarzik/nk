@@ -13,10 +13,10 @@
 use super::node::{self, Node, Pdo};
 use super::registry::{self, REG_DWORD, REG_MULTI_SZ, REG_SZ};
 use crate::io::{device, driver, irp};
-use crate::mm::pool;
+use crate::memory::pool;
 use alloc::format;
 use alloc::vec::Vec;
-use nk_ke::BootOncePtr;
+use nk_kcore::BootOncePtr;
 use nk_ntabi::io::*;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
@@ -129,7 +129,7 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
         .cast::<*mut DEVICE_OBJECT>();
     for (at, &device) in devices.iter().enumerate() {
         // SAFETY: each entry in `devices` is a live `DEVICE_OBJECT` per caller contract.
-        unsafe { crate::ob::object::reference(device.cast()) };
+        unsafe { crate::object::object::reference(device.cast()) };
         // SAFETY: `at < devices.len()` lies within the allocated `Objects` array.
         unsafe { objects.wrapping_add(at).write(device) };
     }
@@ -146,7 +146,7 @@ fn discover_registry_devices() {
     if root_pdo == 0 {
         return;
     }
-    for device_key in crate::cm::subkeys(root_enum) {
+    for device_key in crate::registry::subkeys(root_enum) {
         if device_key
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("LEGACY_"))
@@ -154,7 +154,7 @@ fn discover_registry_devices() {
             continue;
         }
         let device_path = format!("{root_enum}\\{device_key}");
-        for inst_key in crate::cm::subkeys(&device_path) {
+        for inst_key in crate::registry::subkeys(&device_path) {
             let instance = format!("ROOT\\{device_key}\\{inst_key}");
             if node::by_instance(&instance).is_some() {
                 continue;
@@ -165,7 +165,7 @@ fn discover_registry_devices() {
             }
             // Only enumerate entries explicitly configured as root PnP devices
             // (with HardwareID and/or Service, and not marked DeviceReported).
-            let has_hw = crate::cm::read(&key, "HardwareID").is_ok();
+            let has_hw = crate::registry::read(&key, "HardwareID").is_ok();
             let has_svc = registry::string(&key, "Service").is_some();
             if !has_hw && !has_svc {
                 continue;
@@ -188,7 +188,7 @@ fn discover_registry_devices() {
 /// Read a `REG_MULTI_SZ` value from the device's `Enum` key as UTF-16 units
 /// ending with a double NUL.
 fn enum_multi_sz(instance: &str, value_name: &str) -> Option<Vec<u16>> {
-    let (_, data) = crate::cm::read(&registry::enum_key(instance), value_name).ok()?;
+    let (_, data) = crate::registry::read(&registry::enum_key(instance), value_name).ok()?;
     let mut units: Vec<u16> = data
         .as_chunks::<2>()
         .0
@@ -319,8 +319,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let made = driver::builtin("PnpManager", |object| {
         // SAFETY: the driver object being set up, which nothing else knows yet.
         let major = unsafe { &mut (*object).MajorFunction };
-        major[usize::from(IRP_MJ_PNP)] = crate::ke::seh::DriverFn::some(dispatch_pnp);
-        major[usize::from(IRP_MJ_POWER)] = crate::ke::seh::DriverFn::some(dispatch_power);
+        major[usize::from(IRP_MJ_PNP)] = crate::kcore::seh::DriverFn::some(dispatch_pnp);
+        major[usize::from(IRP_MJ_POWER)] = crate::kcore::seh::DriverFn::some(dispatch_power);
     })
     .map_err(|_| "the Plug and Play manager's driver object could not be made")?;
     DRIVER.init(made);
@@ -336,7 +336,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     top.ui_number = 0;
     registry::write_identity(&top)
         .and_then(|()| {
-            crate::cm::write_path(
+            crate::registry::write_path(
                 &registry::enum_key(ROOT_INSTANCE),
                 &[("ConfigFlags", REG_DWORD, &[0; 4])],
             )
@@ -441,7 +441,7 @@ pub(crate) fn report_detected_device(
         .into_iter()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let written = crate::cm::write_path(
+    let written = crate::registry::write_path(
         &key,
         &[
             ("DeviceReported", REG_DWORD, &1u32.to_le_bytes()),
@@ -450,7 +450,7 @@ pub(crate) fn report_detected_device(
         ],
     )
     .and_then(|()| {
-        crate::cm::write_path(
+        crate::registry::write_path(
             &format!("{key}\\Control"),
             &[("DeviceReported", REG_DWORD, &1u32.to_le_bytes())],
         )
@@ -535,7 +535,7 @@ pub(crate) unsafe extern "C" fn IoReportDetectedDevice(
     // SAFETY: `device` is a caller-supplied readable/writable pointer.
     let given = unsafe { device.read() };
     if !given.is_null() || !resources.is_null() || !requirements.is_null() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoReportDetectedDevice: {service} reported a device with resources or one of an \
              earlier boot, which NK does not implement"
         ));
@@ -603,7 +603,7 @@ pub(crate) unsafe extern "C" fn IoReportRootDevice(
         .into_iter()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let written = crate::cm::write_path(&key, &[("HardwareID", REG_MULTI_SZ, &hw_bytes)]);
+    let written = crate::registry::write_path(&key, &[("HardwareID", REG_MULTI_SZ, &hw_bytes)]);
     if written.is_err() || adopt(found).is_none() {
         // SAFETY: never adopted.
         unsafe { device::IoDeleteDevice(pdo) };

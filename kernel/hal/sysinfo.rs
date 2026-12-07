@@ -197,7 +197,7 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
             give(2);
             STATUS_SUCCESS
         }
-        _ => crate::kd::bugcheck(format_args!(
+        _ => crate::debug::bugcheck(format_args!(
             "HalQuerySystemInformation: NK does not implement information class {class} \
              (buffer of {size:#x} bytes)"
         )),

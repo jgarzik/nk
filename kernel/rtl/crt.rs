@@ -6,7 +6,7 @@
 #![allow(non_snake_case)]
 
 use super::print::characters;
-use crate::ke::seh::{self, Guard};
+use crate::kcore::seh::{self, Guard};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_rtl::crt;
 
@@ -23,7 +23,7 @@ pub(crate) unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
 /// C++ pure virtual function call handler (`_purecall`): bugchecks the kernel,
 /// matching Windows `ntoskrnl.exe`.
 pub(crate) extern "C" fn _purecall() -> i32 {
-    crate::kd::bugcheck(format_args!("_purecall: pure virtual function called"));
+    crate::debug::bugcheck(format_args!("_purecall: pure virtual function called"));
 }
 
 /// `_wcsicmp`: [`_stricmp`] for wide strings.

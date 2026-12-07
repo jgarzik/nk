@@ -16,8 +16,8 @@
 use super::{USER_INPUT, USER_OUTPUT, UserMemory};
 use crate::io::file::{self, Buffer, IoResult, Kind, OpenRequest};
 use crate::io::service::{self, ServiceError};
-use crate::ke::seh::system_service;
-use crate::ldr;
+use crate::kcore::seh::system_service;
+use crate::loader;
 use crate::test::{Group, Report};
 use alloc::format;
 use alloc::string::String;
@@ -72,7 +72,7 @@ impl<'a> Replay<'a> {
     /// from. On NK that place is the boot files, which cannot be added
     /// to: the step succeeds if the file is among them.
     fn install(file: &str) -> &'static str {
-        if ldr::boot_file(file).is_some() {
+        if loader::boot_file(file).is_some() {
             "ok"
         } else {
             "failed"
@@ -115,7 +115,7 @@ impl<'a> Replay<'a> {
     /// transcript line.
     fn step(&mut self, step: Step<'a>) -> Result<String, String> {
         Ok(match step {
-            Step::Debugger => if crate::kd::debugger_attached() {
+            Step::Debugger => if crate::debug::debugger_attached() {
                 "attached"
             } else {
                 "absent"
@@ -140,7 +140,7 @@ impl<'a> Replay<'a> {
                     kind: Kind::File,
                 };
                 let opened = system_service(|| {
-                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                    file::open_for(&request, &crate::syscall::capture::Requestor::user())
                 });
                 match opened {
                     Ok((file, _)) => {
@@ -171,7 +171,7 @@ impl<'a> Replay<'a> {
                     }),
                 };
                 let opened = system_service(|| {
-                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                    file::open_for(&request, &crate::syscall::capture::Requestor::user())
                 });
                 let (status, information) = match opened {
                     Ok((file, information)) => {
@@ -208,7 +208,7 @@ impl<'a> Replay<'a> {
                     }),
                 };
                 let opened = system_service(|| {
-                    file::open_for(&request, &crate::svc::capture::Requestor::user())
+                    file::open_for(&request, &crate::syscall::capture::Requestor::user())
                 });
                 let (status, information) = match opened {
                     Ok((file, information)) => {
@@ -384,7 +384,7 @@ fn replay(name: &str, script: &str, windows: &str) -> Result<usize, String> {
 
 /// One script: skipped without its driver, else replayed and compared.
 fn check(r: &mut Report, name: &str, driver: &str, script: &str, windows: &str) {
-    if ldr::boot_file(driver).is_none() {
+    if loader::boot_file(driver).is_none() {
         return r.skip(name, format_args!("module {driver} not provided"));
     }
     match replay(name, script, windows) {

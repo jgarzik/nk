@@ -1,7 +1,7 @@
 //! [Run-down protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/run-down-protection):
 //! a word of the driver's memory that counts the threads using an
 //! object and lets its owner wait for them to be done. The word's
-//! values are `nk_ex::rundown`'s, Windows' own; here each change is one
+//! values are `nk_executive::rundown`'s, Windows' own; here each change is one
 //! atomic operation through the driver's pointer.
 //!
 //! The thread that runs an object down while it has holders sleeps on
@@ -16,12 +16,12 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{pcr, smp, wait};
-use crate::mm::pool;
+use crate::kcore::{pcr, smp, wait};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use nk_ex::rundown::{self, Release};
+use nk_executive::rundown::{self, Release};
 use nk_ntabi::ex::{EX_RUNDOWN_REF, EX_RUNDOWN_REF_CACHE_AWARE};
 use nk_ntabi::ke::KEVENT;
 
@@ -100,7 +100,7 @@ fn release_ex(word: &AtomicUsize, count: u32) {
                 }
                 return;
             }
-            Release::NotHeld => crate::kd::bugcheck(format_args!(
+            Release::NotHeld => crate::debug::bugcheck(format_args!(
                 "run-down protection at {:p} was released after the object was run down",
                 word.as_ptr()
             )),
@@ -117,7 +117,7 @@ fn block(storage: &mut MaybeUninit<Block>) -> *mut Block {
         (&raw mut (*block).count).write(AtomicUsize::new(0));
         wait::init_event_raw(
             &raw mut (*block).event,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             false,
         );
     }
@@ -192,7 +192,7 @@ impl RundownGuard {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireRundownProtection(reference) };
         (got != 0).then(|| {
-            crate::ke::thread::guard_enter();
+            crate::kcore::thread::guard_enter();
             Self {
                 reference,
                 _not_send: core::marker::PhantomData,
@@ -204,7 +204,7 @@ impl RundownGuard {
 impl Drop for RundownGuard {
     #[inline]
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and still valid.
         unsafe { ExReleaseRundownProtection(self.reference) };
     }
@@ -242,7 +242,7 @@ pub(crate) unsafe extern "C" fn ExRundownCompleted(reference: *mut EX_RUNDOWN_RE
 }
 
 /// Owned kernel-internal run-down protection backed by one `AtomicUsize`
-/// using the exact [`nk_ex::rundown`] encoding.
+/// using the exact [`nk_executive::rundown`] encoding.
 // ATOMIC(lock): owned kernel-internal rundown refcount and wait-block pointer
 pub(crate) struct Rundown(AtomicUsize);
 
@@ -257,18 +257,18 @@ pub(crate) struct RundownRef<'a> {
 impl Drop for RundownRef<'_> {
     #[inline]
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         release(&self.rundown.0);
     }
 }
 
-/// Owned RAII guard holding both a [`crate::mm::pool::PoolArc`] reference to
+/// Owned RAII guard holding both a [`crate::memory::pool::PoolArc`] reference to
 /// `T` and one run-down protection reference on a [`Rundown`] field inside `T`.
 ///
 /// The rundown reference is always released before the `PoolArc<T>` is dropped.
 #[must_use = "dropping the guard immediately releases rundown protection"]
 pub(crate) struct ArcRundownGuard<T> {
-    owner: crate::mm::pool::PoolArc<T>,
+    owner: crate::memory::pool::PoolArc<T>,
     field: fn(&T) -> &Rundown,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -278,11 +278,11 @@ impl<T> ArcRundownGuard<T> {
     /// once rundown has begun.
     #[inline]
     pub(crate) fn try_acquire(
-        owner: crate::mm::pool::PoolArc<T>,
+        owner: crate::memory::pool::PoolArc<T>,
         field: fn(&T) -> &Rundown,
     ) -> Option<Self> {
         (acquire(&field(&owner).0) != 0).then(|| {
-            crate::ke::thread::guard_enter();
+            crate::kcore::thread::guard_enter();
             Self {
                 owner,
                 field,
@@ -304,7 +304,7 @@ impl<T> core::ops::Deref for ArcRundownGuard<T> {
 impl<T> Drop for ArcRundownGuard<T> {
     #[inline]
     fn drop(&mut self) {
-        crate::ke::thread::guard_leave();
+        crate::kcore::thread::guard_leave();
         release(&(self.field)(&self.owner).0);
     }
 }
@@ -320,7 +320,7 @@ impl Rundown {
     #[inline]
     pub(crate) fn try_acquire(&self) -> Option<RundownRef<'_>> {
         (acquire(&self.0) != 0).then(|| {
-            crate::ke::thread::guard_enter();
+            crate::kcore::thread::guard_enter();
             RundownRef {
                 rundown: self,
                 _not_send: core::marker::PhantomData,
@@ -701,7 +701,7 @@ fn waiter(cache_aware: usize) {
 /// Start a thread that runs the shared object down, and wait until it
 /// has closed the door: `closed` says so.
 fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static str> {
-    use crate::ke::thread;
+    use crate::kcore::thread;
     thread::create(
         waiter,
         usize::from(cache_aware),
@@ -721,7 +721,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
 /// buffer of the caller's. Returns the words of the cache-aware block.
 pub(crate) fn self_test() -> Result<u32, &'static str> {
     use super::stress;
-    let before = crate::ke::thread::count();
+    let before = crate::kcore::thread::count();
     let reference = core::ptr::from_ref(&SHARED).cast_mut();
     RUN_DOWN.store(0, Ordering::Release);
     // SAFETY: the static reference; the blocks are allocated here and

@@ -1,5 +1,5 @@
 [package]
-name = "nk-whea"
+name = "nk-hwerror"
 description = "Hardware error sources: the descriptor of a source, its table and its record sizes"
 version.workspace = true
 edition.workspace = true

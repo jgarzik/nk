@@ -123,7 +123,7 @@ fn load() -> Result<(), &'static str> {
     }
     for name in ["\\Fat", "\\FatCdrom"] {
         let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-        if !crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
+        if !crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
             return Err("fastfat.sys's control devices are not there");
         }
     }
@@ -189,7 +189,7 @@ pub(super) fn read() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("fastfat.sys").is_none() {
+    if crate::loader::boot_file("fastfat.sys").is_none() {
         r.skip_rest(format_args!("module fastfat.sys not provided"));
         return;
     }
@@ -199,7 +199,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 
 fn run_write(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("fastfat.sys").is_none() {
+    if crate::loader::boot_file("fastfat.sys").is_none() {
         r.skip_rest(format_args!("module fastfat.sys not provided"));
         return;
     }
@@ -339,7 +339,7 @@ const LAZY_LENGTH: usize = 100 * 1024;
 
 fn run_lazy(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("fastfat.sys").is_none() {
+    if crate::loader::boot_file("fastfat.sys").is_none() {
         r.skip_rest(format_args!("module fastfat.sys not provided"));
         return;
     }
@@ -363,7 +363,7 @@ fn lazy() -> Result<(), &'static str> {
 
 fn exists(name: &str) -> bool {
     let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn run_efs(r: &mut Report, _: &BootInfo) {
@@ -376,7 +376,7 @@ fn run_efs(r: &mut Report, _: &BootInfo) {
         "msrpc.sys",
     ]
     .iter()
-    .any(|file| crate::ldr::boot_file(file).is_none())
+    .any(|file| crate::loader::boot_file(file).is_none())
     {
         r.skip_rest(format_args!(
             "fastfat.sys or a driver it needs is not provided"
@@ -406,7 +406,7 @@ fn run_efs(r: &mut Report, _: &BootInfo) {
 
 fn run_pagefile(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("fastfat.sys").is_none() {
+    if crate::loader::boot_file("fastfat.sys").is_none() {
         r.skip_rest(format_args!("module fastfat.sys not provided"));
         return;
     }
@@ -427,17 +427,17 @@ fn run_pagefile(r: &mut Report, _: &BootInfo) {
 ///    `UserSwPte::Pagefile` entries, fault back in and verify modified bytes.
 /// 5. Free memory and tear down cleanly so `fsck.fat` finds the volume clean.
 fn pagefile_proof() -> Result<(), &'static str> {
-    use crate::mm;
-    use crate::ps::process;
-    use crate::svc::zw;
+    use crate::memory;
+    use crate::process::process;
+    use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_mm::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
+    use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
     use nk_ntabi::io::UNICODE_STRING;
 
     const PF_MIN: i64 = 8 * 1024 * 1024;
     const PF_MAX: i64 = 16 * 1024 * 1024;
     const TEST_PAGES: usize = 1024; // 4 MiB
-    const TEST_BYTES: usize = TEST_PAGES * mm::PAGE_SIZE;
+    const TEST_BYTES: usize = TEST_PAGES * memory::PAGE_SIZE;
 
     let mut path_u16: alloc::vec::Vec<u16> = "\\??\\C:\\PAGEFILE.SYS".encode_utf16().collect();
     let ustr = UNICODE_STRING {
@@ -453,10 +453,10 @@ fn pagefile_proof() -> Result<(), &'static str> {
     if st != STATUS_SUCCESS {
         return Err("ZwCreatePagingFile(\\??\\C:\\PAGEFILE.SYS) failed");
     }
-    if !mm::pagefile::has_pagefile() {
+    if !memory::pagefile::has_pagefile() {
         return Err("pagefile manager reports no active pagefile");
     }
-    if !mm::pagefile::verify_fsrtl_recognized() {
+    if !memory::pagefile::verify_fsrtl_recognized() {
         return Err("FsRtlIsPagingFile / FsRtlIsSystemPagingFile returned 0 for active pagefile");
     }
 
@@ -487,12 +487,12 @@ fn pagefile_proof() -> Result<(), &'static str> {
         }
 
         // Fill all 1024 pages with deterministic per-page 64-bit patterns.
-        let mut page_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        let mut page_buf = vec![0u64; memory::PAGE_SIZE / 8];
         for p in 0..TEST_PAGES {
             for (w, slot) in page_buf.iter_mut().enumerate() {
                 *slot = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
             }
-            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let dst = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             let mut written = 0usize;
             // SAFETY: valid kernel buffer and user VA inside our process.
             let st_w = unsafe {
@@ -500,11 +500,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     nk_ntabi::ob::Handle::from_raw(cur),
                     dst,
                     page_buf.as_ptr().cast(),
-                    mm::PAGE_SIZE,
+                    memory::PAGE_SIZE,
                     &raw mut written,
                 )
             };
-            if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+            if st_w != STATUS_SUCCESS || written != memory::PAGE_SIZE {
                 return Err("ZwWriteVirtualMemory fill failed");
             }
         }
@@ -512,11 +512,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
         let space = proc_ref
             .space()
             .ok_or("user process has no address space")?;
-        let free_before = mm::free_frame_count();
-        let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
-        let free_after = mm::free_frame_count();
-        let pf_stats = mm::pagefile::stats();
-        let (out_cnt, _) = mm::pagefile::swap_counts();
+        let free_before = memory::free_frame_count();
+        let swapped = memory::trim::swap_out_space(space, TEST_PAGES, true);
+        let free_after = memory::free_frame_count();
+        let pf_stats = memory::pagefile::stats();
+        let (out_cnt, _) = memory::pagefile::swap_counts();
         if swapped != TEST_PAGES
             || pf_stats.used_pages != TEST_PAGES as u64
             || out_cnt < TEST_PAGES as u64
@@ -528,9 +528,9 @@ fn pagefile_proof() -> Result<(), &'static str> {
         }
 
         // Demand swap-in all 1024 pages and verify every word bit-for-bit.
-        let mut read_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        let mut read_buf = vec![0u64; memory::PAGE_SIZE / 8];
         for p in 0..TEST_PAGES {
-            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let src = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             let mut nread = 0usize;
             // SAFETY: valid kernel buffer and user VA.
             let st_r = unsafe {
@@ -538,11 +538,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     nk_ntabi::ob::Handle::from_raw(cur),
                     src,
                     read_buf.as_mut_ptr().cast(),
-                    mm::PAGE_SIZE,
+                    memory::PAGE_SIZE,
                     &raw mut nread,
                 )
             };
-            if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+            if st_r != STATUS_SUCCESS || nread != memory::PAGE_SIZE {
                 return Err("ZwReadVirtualMemory swap-in failed");
             }
             for (w, &got) in read_buf.iter().enumerate() {
@@ -552,8 +552,8 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 }
             }
         }
-        let (_, in_cnt) = mm::pagefile::swap_counts();
-        if in_cnt < TEST_PAGES as u64 || mm::pagefile::stats().used_pages != 0 {
+        let (_, in_cnt) = memory::pagefile::swap_counts();
+        if in_cnt < TEST_PAGES as u64 || memory::pagefile::stats().used_pages != 0 {
             return Err("swap-in did not release all pagefile slots");
         }
 
@@ -561,7 +561,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         // and verify modified contents fault back cleanly.
         for p in 0..64usize {
             let marker = 0xCAFE_BABE_0000_0000u64 | (p as u64);
-            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let dst = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             let mut written = 0usize;
             // SAFETY: valid pointers.
             let _ = unsafe {
@@ -574,12 +574,12 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 )
             };
         }
-        let swapped2 = mm::trim::swap_out_space(space, 64, true);
+        let swapped2 = memory::trim::swap_out_space(space, 64, true);
         if swapped2 < 64 {
             return Err("second swap_out_space swapped fewer than 64 pages");
         }
         let mut pb = base;
-        let mut ps = 64 * mm::PAGE_SIZE;
+        let mut ps = 64 * memory::PAGE_SIZE;
         let mut old_p = 0u32;
         // SAFETY: valid pointers.
         let st_p = unsafe {
@@ -597,7 +597,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         for p in 0..64usize {
             let mut got = 0u64;
             let mut nread = 0usize;
-            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let src = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             // SAFETY: valid pointers.
             let st_r = unsafe {
                 zw::ZwReadVirtualMemory(
@@ -635,7 +635,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         {
             use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};
             const SEC_PAGES: usize = 64;
-            const SEC_BYTES: usize = SEC_PAGES * mm::PAGE_SIZE;
+            const SEC_BYTES: usize = SEC_PAGES * memory::PAGE_SIZE;
 
             let mut sec_h = nk_ntabi::ob::Handle::NULL;
             let max_sz: i64 = SEC_BYTES as i64;
@@ -676,12 +676,12 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 return Err("ZwMapViewOfSection for pagefile-section swap proof failed");
             }
 
-            let mut wbuf = vec![0u64; mm::PAGE_SIZE / 8];
+            let mut wbuf = vec![0u64; memory::PAGE_SIZE / 8];
             for p in 0..SEC_PAGES {
                 for (w, slot) in wbuf.iter_mut().enumerate() {
                     *slot = ((p as u64) << 40) ^ (w as u64) ^ 0x5EED_FACE_0000_0000;
                 }
-                let dst = sec_base.wrapping_byte_add(p * mm::PAGE_SIZE);
+                let dst = sec_base.wrapping_byte_add(p * memory::PAGE_SIZE);
                 let mut written = 0usize;
                 // SAFETY: valid kernel buffer and mapped view VA.
                 let st_w = unsafe {
@@ -689,11 +689,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
                         nk_ntabi::ob::Handle::from_raw(cur),
                         dst,
                         wbuf.as_ptr().cast(),
-                        mm::PAGE_SIZE,
+                        memory::PAGE_SIZE,
                         &raw mut written,
                     )
                 };
-                if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+                if st_w != STATUS_SUCCESS || written != memory::PAGE_SIZE {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
@@ -703,15 +703,15 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 }
             }
 
-            let reclaimable_before = mm::free_frame_count() + mm::pool::frames();
+            let reclaimable_before = memory::free_frame_count() + memory::pool::frames();
             // Trim the view to `ModifiedNoWrite` and swap its frames to the FAT32 pagefile.
-            let _ = mm::trim::trim_pass(256, true);
-            let mnw_before = mm::pfn::counts()[3];
-            let swapped_sec = mm::trim::swap_out_pagefile_sections(SEC_PAGES);
-            let mnw_after = mm::pfn::counts()[3];
-            let reclaimable_after = mm::free_frame_count() + mm::pool::frames();
+            let _ = memory::trim::trim_pass(256, true);
+            let mnw_before = memory::pfn::counts()[3];
+            let swapped_sec = memory::trim::swap_out_pagefile_sections(SEC_PAGES);
+            let mnw_after = memory::pfn::counts()[3];
+            let reclaimable_after = memory::free_frame_count() + memory::pool::frames();
             if swapped_sec != SEC_PAGES
-                || mm::pagefile::stats().used_pages < SEC_PAGES as u64
+                || memory::pagefile::stats().used_pages < SEC_PAGES as u64
                 || mnw_before.saturating_sub(mnw_after) < SEC_PAGES as u64
             {
                 // SAFETY: valid mapped view VA in current process.
@@ -730,7 +730,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                 return Err("pagefile-section swap-out did not reclaim physical frames");
             }
             for p in 0..SEC_PAGES {
-                let va = (sec_base as u64) + (p * mm::PAGE_SIZE) as u64;
+                let va = (sec_base as u64) + (p * memory::PAGE_SIZE) as u64;
                 if space.translate(va).is_some() {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
@@ -743,7 +743,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
 
             // Demand-fault all `SEC_PAGES` pages back from disk and verify every word bit-for-bit.
             for p in 0..SEC_PAGES {
-                let src = sec_base.wrapping_byte_add(p * mm::PAGE_SIZE);
+                let src = sec_base.wrapping_byte_add(p * memory::PAGE_SIZE);
                 let mut nread = 0usize;
                 // SAFETY: valid kernel buffer and mapped view VA.
                 let st_r = unsafe {
@@ -751,11 +751,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
                         nk_ntabi::ob::Handle::from_raw(cur),
                         src,
                         read_buf.as_mut_ptr().cast(),
-                        mm::PAGE_SIZE,
+                        memory::PAGE_SIZE,
                         &raw mut nread,
                     )
                 };
-                if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+                if st_r != STATUS_SUCCESS || nread != memory::PAGE_SIZE {
                     // SAFETY: valid mapped view VA in current process.
                     let _ = unsafe {
                         zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
@@ -775,7 +775,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     }
                 }
             }
-            if mm::pagefile::stats().used_pages != 0 {
+            if memory::pagefile::stats().used_pages != 0 {
                 // SAFETY: valid mapped view VA in current process.
                 let _ = unsafe {
                     zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base)
@@ -788,7 +788,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
             let _ =
                 unsafe { zw::ZwUnmapViewOfSection(nk_ntabi::ob::Handle::from_raw(cur), sec_base) };
             let _ = zw::ZwClose(sec_h);
-            mm::pfn::check()?;
+            memory::pfn::check()?;
         }
         Ok(())
     })();
@@ -796,8 +796,8 @@ fn pagefile_proof() -> Result<(), &'static str> {
     // SAFETY: balanced with `KeStackAttachProcess`.
     unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
     drop(proc_ref);
-    mm::pagefile::close_idle_pagefiles();
-    if res.is_ok() && mm::pagefile::stats().count != 0 {
+    memory::pagefile::close_idle_pagefiles();
+    if res.is_ok() && memory::pagefile::stats().count != 0 {
         return Err("pagefile did not close cleanly after all swap slots were freed");
     }
     res
@@ -811,7 +811,7 @@ fn run_fsrtl(r: &mut Report, _info: &BootInfo) {
     #[cfg(target_arch = "x86_64")]
     {
         crate::test::keeps_what_it_started();
-        if crate::ldr::boot_file("fastfat.sys").is_none() {
+        if crate::loader::boot_file("fastfat.sys").is_none() {
             r.skip_rest(format_args!("module fastfat.sys not provided"));
             return;
         }
@@ -825,8 +825,8 @@ fn run_fsrtl(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn fsrtl_proof() -> Result<(), &'static str> {
-    use crate::ke::{expand, thread, wait};
-    use crate::svc::zw;
+    use crate::kcore::{expand, thread, wait};
+    use crate::syscall::zw;
     use core::ffi::c_void;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -1049,7 +1049,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: `op_tref` holds a live reference from `create_referenced`.
     unsafe {
         wait::wait(Some(op_tref.cast()), None);
-        crate::ob::object::dereference(op_tref.cast());
+        crate::object::object::dereference(op_tref.cast());
     }
     thread::settle(threads_before);
     let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(ev_ack));
@@ -1246,15 +1246,15 @@ fn fsrtl_proof() -> Result<(), &'static str> {
 
         // Live 2-page non-contiguous gather-write & scatter-read on C:\NOTIFYME.TXT
         // using two separately allocated page-aligned buffers and an async handle.
-        let p0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let p1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let r0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let r1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let p0 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let p1 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r0 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r1 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
         if p0.is_null() || p1.is_null() || r0.is_null() || r1.is_null() {
             for p in [p0, p1, r0, r1] {
                 if !p.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { crate::mm::pool::free(p) }.ok();
+                    unsafe { crate::memory::pool::free(p) }.ok();
                 }
             }
             return Err("out of pool for scatter/gather test");
@@ -1373,7 +1373,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         })();
         for p in [p0, p1, r0, r1] {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(p) }.ok();
+            unsafe { crate::memory::pool::free(p) }.ok();
         }
         sg_res?;
     }
@@ -1500,7 +1500,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         // SAFETY: `lock_tref` is a live referenced thread.
         unsafe {
             wait::wait(Some(lock_tref.cast()), None);
-            crate::ob::object::dereference(lock_tref.cast());
+            crate::object::object::dereference(lock_tref.cast());
         }
         thread::settle(lock_threads_before);
         let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_l1));
@@ -1520,7 +1520,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: `lock_tref` is a live referenced thread.
     unsafe {
         wait::wait(Some(lock_tref.cast()), None);
-        crate::ob::object::dereference(lock_tref.cast());
+        crate::object::object::dereference(lock_tref.cast());
     }
     thread::settle(lock_threads_before);
     let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_l1));
@@ -1544,8 +1544,16 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     let mut ev2 = MaybeUninit::<KEVENT>::zeroed();
     // SAFETY: stack events waited on before returning.
     unsafe {
-        wait::init_event_raw(ev1.as_mut_ptr(), crate::ke::EventKind::Notification, false);
-        wait::init_event_raw(ev2.as_mut_ptr(), crate::ke::EventKind::Notification, false);
+        wait::init_event_raw(
+            ev1.as_mut_ptr(),
+            crate::kcore::EventKind::Notification,
+            false,
+        );
+        wait::init_event_raw(
+            ev2.as_mut_ptr(),
+            crate::kcore::EventKind::Notification,
+            false,
+        );
         crate::fsrtl::overflow::FsRtlPostStackOverflow(
             core::ptr::without_provenance_mut(1),
             ev1.as_mut_ptr(),
@@ -1599,7 +1607,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     // SAFETY: raise to DISPATCH_LEVEL briefly and invoke twice on the same
     // pre-allocated 1-segment pool (wait = 0).
     let (st_ex2, st_ex3) = unsafe {
-        let old = crate::ke::kspin::KfRaiseIrql(crate::ke::irql::DISPATCH_LEVEL);
+        let old = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
         let s2 = expand::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
@@ -1614,7 +1622,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             0,
             callout_ctx,
         );
-        crate::ke::kspin::KeLowerIrql(old);
+        crate::kcore::kspin::KeLowerIrql(old);
         (s2, s3)
     };
     // SAFETY: free callout stack pool.
@@ -1641,8 +1649,8 @@ fn run_fsrec(r: &mut Report, _info: &BootInfo) {
     #[cfg(target_arch = "x86_64")]
     {
         crate::test::keeps_what_it_started();
-        if crate::ldr::boot_file("fs_rec.sys").is_none()
-            || crate::ldr::boot_file("fastfat.sys").is_none()
+        if crate::loader::boot_file("fs_rec.sys").is_none()
+            || crate::loader::boot_file("fastfat.sys").is_none()
         {
             r.skip_rest(format_args!("fs_rec.sys or fastfat.sys not provided"));
             return;
@@ -1701,7 +1709,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
     };
     // SAFETY: valid kernel-mode open parameters.
     let st = unsafe {
-        crate::svc::zw::ZwCreateFile(
+        crate::syscall::zw::ZwCreateFile(
             &raw mut handle,
             READ,
             &raw const oa,
@@ -1725,7 +1733,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
     };
     // SAFETY: valid kernel buffer and handle.
     let rst = unsafe {
-        crate::svc::zw::ZwReadFile(
+        crate::syscall::zw::ZwReadFile(
             handle,
             nk_ntabi::ob::Handle::NULL,
             core::ptr::null_mut(),
@@ -1737,7 +1745,7 @@ fn fsrec_proof() -> Result<(), &'static str> {
             core::ptr::null(),
         )
     };
-    let _ = crate::svc::zw::ZwClose(handle);
+    let _ = crate::syscall::zw::ZwClose(handle);
     if !nt_success(rst) || read_iosb.Information == 0 {
         return Err("read of C:\\hello.txt after fs_rec demand-load failed");
     }
@@ -1758,8 +1766,8 @@ fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
     #[cfg(target_arch = "x86_64")]
     {
         crate::test::keeps_what_it_started();
-        if crate::ldr::boot_file("clfs.sys").is_none()
-            || crate::ldr::boot_file("fltmgr.sys").is_none()
+        if crate::loader::boot_file("clfs.sys").is_none()
+            || crate::loader::boot_file("fltmgr.sys").is_none()
         {
             r.skip_rest(format_args!("clfs.sys or fltmgr.sys not provided"));
             return;
@@ -1788,14 +1796,14 @@ fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn clfs_ktm_proof() -> Result<(), &'static str> {
-    use crate::ob::{handle, object};
-    use crate::svc::zw;
-    use crate::tm;
+    use crate::object::{handle, object};
+    use crate::syscall::zw;
+    use crate::transaction;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicU32, Ordering};
     use nk_ntabi::etw::GUID;
     use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-    use nk_tm::state::{
+    use nk_transaction::state::{
         Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
         TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_PREPREPARE, TRANSACTION_NOTIFY_ROLLBACK,
     };
@@ -1815,7 +1823,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     /// # Safety
     /// Invoked by KTM during 2PC commit/rollback/recovery.
     unsafe extern "C" fn rm_callback(
-        en_obj: *mut tm::Enlistment,
+        en_obj: *mut transaction::Enlistment,
         _rm_ctx: *mut c_void,
         _tx_ctx: *mut c_void,
         notif: u32,
@@ -1827,16 +1835,16 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         // SAFETY: `en_obj` is a live `EN_TYPE` object for non-recovery callbacks.
         unsafe {
             match notif {
-                TRANSACTION_NOTIFY_PREPREPARE => tm::TmPrePrepareComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_PREPREPARE => transaction::TmPrePrepareComplete(en_obj, vclock),
                 TRANSACTION_NOTIFY_PREPARE => {
                     if ABORT_ON_PREPARE.load(Ordering::Acquire) != 0 {
-                        tm::TmRollbackEnlistment(en_obj, vclock)
+                        transaction::TmRollbackEnlistment(en_obj, vclock)
                     } else {
-                        tm::TmPrepareComplete(en_obj, vclock)
+                        transaction::TmPrepareComplete(en_obj, vclock)
                     }
                 }
-                TRANSACTION_NOTIFY_COMMIT => tm::TmCommitComplete(en_obj, vclock),
-                TRANSACTION_NOTIFY_ROLLBACK => tm::TmRollbackComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_COMMIT => transaction::TmCommitComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_ROLLBACK => transaction::TmRollbackComplete(en_obj, vclock),
                 _ => STATUS_SUCCESS,
             }
         }
@@ -1907,14 +1915,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     }
     // SAFETY: `rm_obj` is live.
     let en_cb_st = unsafe {
-        tm::TmEnableCallbacks(
+        transaction::TmEnableCallbacks(
             rm_obj.cast(),
             Some(rm_callback),
             core::ptr::without_provenance_mut(0xBEEF),
         )
     };
     // SAFETY: `rm_obj` is live.
-    let rec_st = unsafe { tm::TmRecoverResourceManager(rm_obj.cast()) };
+    let rec_st = unsafe { transaction::TmRecoverResourceManager(rm_obj.cast()) };
     if !nt_success(en_cb_st)
         || !nt_success(rec_st)
         || (SEEN_MASK.load(Ordering::Acquire) & TRANSACTION_NOTIFY_LAST_RECOVER) == 0
@@ -1970,13 +1978,13 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         Data4: [0; 8],
     };
     // SAFETY: `tx_obj` is live.
-    unsafe { tm::TmGetTransactionId(tx_obj.cast(), &raw mut tx_guid) };
+    unsafe { transaction::TmGetTransactionId(tx_obj.cast(), &raw mut tx_guid) };
     // SAFETY: `tx_obj` is live.
-    let active_before = unsafe { tm::TmIsTransactionActive(tx_obj.cast()) };
+    let active_before = unsafe { transaction::TmIsTransactionActive(tx_obj.cast()) };
     let mut en_h = core::ptr::null_mut();
     // SAFETY: `rm_obj` and `tx_obj` are live.
     let st = unsafe {
-        tm::TmCreateEnlistment(
+        transaction::TmCreateEnlistment(
             &raw mut en_h,
             0,
             ALL_ACCESS,
@@ -2073,7 +2081,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     let mut en2_h = core::ptr::null_mut();
     // SAFETY: live objects.
     let _ = unsafe {
-        tm::TmCreateEnlistment(
+        transaction::TmCreateEnlistment(
             &raw mut en2_h,
             0,
             ALL_ACCESS,
@@ -2134,7 +2142,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         /// # Safety
         /// Invoked by KTM during 2PC commit/rollback/recovery with valid pointers.
         unsafe extern "C" fn persist_rm_cb(
-            enlistment: *mut tm::Enlistment,
+            enlistment: *mut transaction::Enlistment,
             _rm_ctx: *mut core::ffi::c_void,
             _tx_ctx: *mut core::ffi::c_void,
             notification: u32,
@@ -2160,14 +2168,18 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     unsafe { core::slice::from_raw_parts(arg.cast::<u8>(), arg_len as usize) };
                 if notification == TRANSACTION_NOTIFY_COMMIT && payload == b"ktm-txA-commit" {
                     // SAFETY: materialized recovery enlistment object from KTM.
-                    if nt_success(unsafe { tm::TmCommitComplete(enlistment, tm_virtual_clock) }) {
+                    if nt_success(unsafe {
+                        transaction::TmCommitComplete(enlistment, tm_virtual_clock)
+                    }) {
                         RECOVER_COMMIT_MATCH.fetch_add(1, Ordering::AcqRel);
                     }
                 } else if notification == TRANSACTION_NOTIFY_ROLLBACK
                     && payload == b"ktm-txB-indoubt"
                 {
                     // SAFETY: materialized recovery enlistment object from KTM.
-                    if nt_success(unsafe { tm::TmRollbackComplete(enlistment, tm_virtual_clock) }) {
+                    if nt_success(unsafe {
+                        transaction::TmRollbackComplete(enlistment, tm_virtual_clock)
+                    }) {
                         RECOVER_ROLLBACK_MATCH.fetch_add(1, Ordering::AcqRel);
                     }
                 } else if payload == b"ktm-txC-forgotten" {
@@ -2181,23 +2193,23 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             unsafe {
                 match notification {
                     TRANSACTION_NOTIFY_PREPREPARE => {
-                        let _ = tm::TmPrePrepareComplete(enlistment, tm_virtual_clock);
+                        let _ = transaction::TmPrePrepareComplete(enlistment, tm_virtual_clock);
                     }
                     TRANSACTION_NOTIFY_PREPARE => {
                         if READONLY_ON_PREPARE.load(Ordering::Acquire) != 0 {
-                            let _ = tm::TmReadOnlyEnlistment(enlistment, tm_virtual_clock);
+                            let _ = transaction::TmReadOnlyEnlistment(enlistment, tm_virtual_clock);
                         } else {
-                            let _ = tm::TmPrepareComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::TmPrepareComplete(enlistment, tm_virtual_clock);
                         }
                     }
                     TRANSACTION_NOTIFY_COMMIT => {
                         COMMIT_DELIVERED.fetch_add(1, Ordering::AcqRel);
                         if SKIP_COMMIT_COMPLETE.load(Ordering::Acquire) == 0 {
-                            let _ = tm::TmCommitComplete(enlistment, tm_virtual_clock);
+                            let _ = transaction::TmCommitComplete(enlistment, tm_virtual_clock);
                         }
                     }
                     TRANSACTION_NOTIFY_ROLLBACK => {
-                        let _ = tm::TmRollbackComplete(enlistment, tm_virtual_clock);
+                        let _ = transaction::TmRollbackComplete(enlistment, tm_virtual_clock);
                     }
                     _ => {}
                 }
@@ -2293,10 +2305,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: live RM object.
         let _ = unsafe {
-            tm::TmEnableCallbacks(prm_obj.cast(), Some(persist_rm_cb), core::ptr::null_mut())
+            transaction::TmEnableCallbacks(
+                prm_obj.cast(),
+                Some(persist_rm_cb),
+                core::ptr::null_mut(),
+            )
         };
         // SAFETY: live RM object.
-        let _ = unsafe { tm::TmRecoverResourceManager(prm_obj.cast()) };
+        let _ = unsafe { transaction::TmRecoverResourceManager(prm_obj.cast()) };
 
         // Helper to create a transaction, enlist `prm_obj`, and persist recovery_info.
         let make_tx_en = |payload: &[u8]| -> Result<
@@ -2336,7 +2352,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let mut enh = core::ptr::null_mut();
             // SAFETY: live RM and TX objects.
             let st_en = unsafe {
-                tm::TmCreateEnlistment(
+                transaction::TmCreateEnlistment(
                     &raw mut enh,
                     0,
                     ALL_ACCESS,
@@ -2511,10 +2527,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: live RM object.
         let _ = unsafe {
-            tm::TmEnableCallbacks(prm2_obj.cast(), Some(persist_rm_cb), core::ptr::null_mut())
+            transaction::TmEnableCallbacks(
+                prm2_obj.cast(),
+                Some(persist_rm_cb),
+                core::ptr::null_mut(),
+            )
         };
         // SAFETY: deliver recovered notifications + LAST_RECOVER.
-        let st_rm_rec = unsafe { tm::TmRecoverResourceManager(prm2_obj.cast()) };
+        let st_rm_rec = unsafe { transaction::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rm_rec)
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
@@ -2571,7 +2591,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             )
         };
         // SAFETY: second RM recovery must NOT redeliver already-recovered enlistments.
-        let st_rm_rec2 = unsafe { tm::TmRecoverResourceManager(prm2_obj.cast()) };
+        let st_rm_rec2 = unsafe { transaction::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rf)
             || !nt_success(st_qbasic)
             || got_clk < target_clk
@@ -2626,7 +2646,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let mut en_e = core::ptr::null_mut();
         // SAFETY: live RM and TX objects.
         let st_en_e = unsafe {
-            tm::TmCreateEnlistment(
+            transaction::TmCreateEnlistment(
                 &raw mut en_e,
                 0,
                 ALL_ACCESS,
@@ -2837,7 +2857,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         /// # Safety
         /// Called by KTM (`TmRecoverResourceManager`) with a live recovery enlistment object.
         unsafe extern "C" fn async_recover_cb(
-            enlistment: *mut tm::Enlistment,
+            enlistment: *mut transaction::Enlistment,
             _rm_key: *mut core::ffi::c_void,
             _tx_key: *mut core::ffi::c_void,
             notification: u32,
@@ -2912,14 +2932,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: register async recovery callback.
         let _ = unsafe {
-            tm::TmEnableCallbacks(
+            transaction::TmEnableCallbacks(
                 prm4_obj.cast(),
                 Some(async_recover_cb),
                 core::ptr::null_mut(),
             )
         };
         // SAFETY: deliver recovered TX_E to async callback.
-        let st_async_rec = unsafe { tm::TmRecoverResourceManager(prm4_obj.cast()) };
+        let st_async_rec = unsafe { transaction::TmRecoverResourceManager(prm4_obj.cast()) };
         let mut lsn4_mid = 0u64;
         // SAFETY: query `log_offset` right after `STATUS_PENDING` callback returned.
         let _ = unsafe {
@@ -2931,12 +2951,12 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
-        let saved_en = core::ptr::with_exposed_provenance_mut::<tm::Enlistment>(
+        let saved_en = core::ptr::with_exposed_provenance_mut::<transaction::Enlistment>(
             ASYNC_EN_PTR.load(Ordering::Acquire),
         );
         let st_async_done = if !saved_en.is_null() {
             // SAFETY: `saved_en` is pinned by the OB reference taken in `async_recover_cb`.
-            let st = unsafe { tm::TmRollbackComplete(saved_en, core::ptr::null()) };
+            let st = unsafe { transaction::TmRollbackComplete(saved_en, core::ptr::null()) };
             // SAFETY: drop temporary reference taken in `async_recover_cb`.
             unsafe { object::dereference(saved_en.cast()) };
             st
@@ -3003,40 +3023,50 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let tx_b1 = [0xB1u8; 16];
             let tx_b2 = [0xB2u8; 16];
 
-            let mut wal_a = nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
-                rm_guid: guid_bytes(&RM_A_GUID),
-                tx_guid: tx_a,
-                en_guid: en_shared,
-                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
-                recovery_info: b"A".to_vec(),
-            });
-            wal_a.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
-                tx_guid: tx_a,
-                virtual_clock: 1,
-            }));
+            let mut wal_a =
+                nk_transaction::log::encode_record(&nk_transaction::log::Record::Enlist {
+                    rm_guid: guid_bytes(&RM_A_GUID),
+                    tx_guid: tx_a,
+                    en_guid: en_shared,
+                    notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                    recovery_info: b"A".to_vec(),
+                });
+            wal_a.extend_from_slice(&nk_transaction::log::encode_record(
+                &nk_transaction::log::Record::Commit {
+                    tx_guid: tx_a,
+                    virtual_clock: 1,
+                },
+            ));
 
-            let mut wal_b = nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
-                rm_guid: guid_bytes(&RM_B_GUID),
-                tx_guid: tx_b1,
-                en_guid: en_first,
-                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
-                recovery_info: b"B1".to_vec(),
-            });
-            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
-                tx_guid: tx_b1,
-                virtual_clock: 2,
-            }));
-            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Enlist {
-                rm_guid: guid_bytes(&RM_B_GUID),
-                tx_guid: tx_b2,
-                en_guid: en_shared,
-                notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
-                recovery_info: b"B2".to_vec(),
-            }));
-            wal_b.extend_from_slice(&nk_tm::log::encode_record(&nk_tm::log::Record::Commit {
-                tx_guid: tx_b2,
-                virtual_clock: 3,
-            }));
+            let mut wal_b =
+                nk_transaction::log::encode_record(&nk_transaction::log::Record::Enlist {
+                    rm_guid: guid_bytes(&RM_B_GUID),
+                    tx_guid: tx_b1,
+                    en_guid: en_first,
+                    notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                    recovery_info: b"B1".to_vec(),
+                });
+            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
+                &nk_transaction::log::Record::Commit {
+                    tx_guid: tx_b1,
+                    virtual_clock: 2,
+                },
+            ));
+            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
+                &nk_transaction::log::Record::Enlist {
+                    rm_guid: guid_bytes(&RM_B_GUID),
+                    tx_guid: tx_b2,
+                    en_guid: en_shared,
+                    notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
+                    recovery_info: b"B2".to_vec(),
+                },
+            ));
+            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
+                &nk_transaction::log::Record::Commit {
+                    tx_guid: tx_b2,
+                    virtual_clock: 3,
+                },
+            ));
 
             let log_a_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMA.BLF".encode_utf16().collect();
             let log_b_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMB.BLF".encode_utf16().collect();
@@ -3054,9 +3084,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             static CB_GOOD: AtomicU32 = AtomicU32::new(0);
             static CB_NULL: AtomicU32 = AtomicU32::new(0);
             static CB_LAST: AtomicU32 = AtomicU32::new(0);
-            static DEFERRED_EN: core::sync::atomic::AtomicPtr<tm::Enlistment> =
+            static DEFERRED_EN: core::sync::atomic::AtomicPtr<transaction::Enlistment> =
                 core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-            static UNWIND_RM: core::sync::atomic::AtomicPtr<tm::ResourceManager> =
+            static UNWIND_RM: core::sync::atomic::AtomicPtr<transaction::ResourceManager> =
                 core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
             static RAISE_ON_LAST: AtomicU32 = AtomicU32::new(0);
             CB_GOOD.store(0, Ordering::Release);
@@ -3068,7 +3098,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             /// # Safety
             /// Called by `TmRecoverResourceManager`.
             unsafe extern "C" fn partial_fail_cb(
-                enlistment: *mut tm::Enlistment,
+                enlistment: *mut transaction::Enlistment,
                 _rm_key: *mut core::ffi::c_void,
                 _tx_key: *mut core::ffi::c_void,
                 notification: u32,
@@ -3095,7 +3125,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                             DEFERRED_EN.store(enlistment, Ordering::Release);
                             return nk_ntabi::status::STATUS_PENDING;
                         }
-                        let _ = tm::TmCommitComplete(enlistment, vclock);
+                        let _ = transaction::TmCommitComplete(enlistment, vclock);
                     }
                 }
                 STATUS_SUCCESS
@@ -3103,7 +3133,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             extern "C" fn recover_rm_trampoline(_: usize) {
                 let rm = UNWIND_RM.load(Ordering::Acquire);
                 // SAFETY: `rm` is a live `ResourceManager` pointer from the test.
-                let _ = unsafe { tm::TmRecoverResourceManager(rm) };
+                let _ = unsafe { transaction::TmRecoverResourceManager(rm) };
             }
 
             // SAFETY: valid kernel handles and pointers throughout this test scope.
@@ -3227,38 +3257,38 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     &raw mut rmb_obj,
                     core::ptr::null_mut(),
                 );
-                let _ = tm::TmEnableCallbacks(
+                let _ = transaction::TmEnableCallbacks(
                     rmb_obj.cast(),
                     Some(partial_fail_cb),
                     core::ptr::null_mut(),
                 );
-                let st_first = tm::TmRecoverResourceManager(rmb_obj.cast());
+                let st_first = transaction::TmRecoverResourceManager(rmb_obj.cast());
                 let good_1 = CB_GOOD.load(Ordering::Acquire);
                 let null_1 = CB_NULL.load(Ordering::Acquire);
                 let last_1 = CB_LAST.load(Ordering::Acquire);
-                let pins_after_first = (*tmb_obj.cast::<tm::TransactionManager>())
+                let pins_after_first = (*tmb_obj.cast::<transaction::TransactionManager>())
                     .persisted_pins
                     .load(Ordering::Acquire);
                 // Release RM_A so `en_shared` leaves `TM_REGISTRY.ens`, then retry RM_B.
                 let _ = zw::ZwClose(rma_h);
                 let _ = zw::ZwClose(tma_h);
-                let st_retry = tm::TmRecoverResourceManager(rmb_obj.cast());
+                let st_retry = transaction::TmRecoverResourceManager(rmb_obj.cast());
                 let good_2 = CB_GOOD.load(Ordering::Acquire);
                 let null_2 = CB_NULL.load(Ordering::Acquire);
                 let last_2 = CB_LAST.load(Ordering::Acquire);
                 // `en_b1` is still pending (unforgotten), so `persisted_pins`
                 // must still be 1 (not double-decremented to 0 on failed materialize).
-                let pins_after_retry = (*tmb_obj.cast::<tm::TransactionManager>())
+                let pins_after_retry = (*tmb_obj.cast::<transaction::TransactionManager>())
                     .persisted_pins
                     .load(Ordering::Acquire);
                 // Now complete `en_b1` and confirm `persisted_pins` drops to 0.
                 let en_ptr = DEFERRED_EN.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 if !en_ptr.is_null() {
                     let mut clk = 2i64;
-                    let _ = tm::TmCommitComplete(en_ptr, &raw mut clk);
+                    let _ = transaction::TmCommitComplete(en_ptr, &raw mut clk);
                     object::dereference(en_ptr.cast());
                 }
-                let pins_after_complete = (*tmb_obj.cast::<tm::TransactionManager>())
+                let pins_after_complete = (*tmb_obj.cast::<transaction::TransactionManager>())
                     .persisted_pins
                     .load(Ordering::Acquire);
                 // An SEH unwind out of `invoke_rm_callback` in `TmRecoverResourceManager`
@@ -3366,7 +3396,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         COMMIT_DONE.store(0, Ordering::Release);
         fn commit_worker(tx_addr: usize) {
             let h = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(tx_addr);
-            let _ = crate::svc::zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(h), 1);
+            let _ = crate::syscall::zw::ZwCommitTransaction(nk_ntabi::ob::Handle::from_raw(h), 1);
             COMMIT_DONE.store(1, Ordering::Release);
         }
         // SAFETY: freeze transactions.
@@ -3374,12 +3404,12 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(tx3_h);
             return Err("ZwFreezeTransactions failed");
         }
-        let before_t = crate::ke::thread::count();
-        let _ = crate::ke::thread::create(
+        let before_t = crate::kcore::thread::count();
+        let _ = crate::kcore::thread::create(
             commit_worker,
             tx3_h.as_usize(),
-            crate::ke::thread::NORMAL_PRIORITY,
-            crate::ke::thread::ANYWHERE,
+            crate::kcore::thread::NORMAL_PRIORITY,
+            crate::kcore::thread::ANYWHERE,
         )
         .map_err(|_| {
             let _ = zw::ZwThawTransactions();
@@ -3388,10 +3418,10 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         })?;
         // Wait 30 ms while frozen: commit worker MUST stay blocked.
         // SAFETY: short relative sleep.
-        unsafe { crate::ke::wait::wait(None, Some(-300_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-300_000)) };
         let done_while_frozen = COMMIT_DONE.load(Ordering::Acquire);
         let thaw_st = zw::ZwThawTransactions();
-        crate::ke::thread::settle(before_t);
+        crate::kcore::thread::settle(before_t);
         let done_after_thaw = COMMIT_DONE.load(Ordering::Acquire);
         let thaw_extra = zw::ZwThawTransactions();
         let _ = zw::ZwClose(tx3_h);

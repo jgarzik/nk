@@ -6,10 +6,10 @@
 //! a DPC routine), and end at the base of the thread's stack.
 
 use crate::arch;
-use crate::ke::dpc::{KeInitializeDpc, KeInsertQueueDpc};
-use crate::ke::unwind::{Frame, WalkError, walk};
-use crate::ke::{interrupt, irql, thread};
-use crate::mm::stack::StackBounds;
+use crate::kcore::dpc::{KeInitializeDpc, KeInsertQueueDpc};
+use crate::kcore::unwind::{Frame, WalkError, walk};
+use crate::kcore::{interrupt, irql, thread};
+use crate::memory::stack::StackBounds;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::hint::black_box;

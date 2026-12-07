@@ -1,16 +1,16 @@
 //! `NtQuerySystemInformationEx`: the questions about the system that
 //! come with an input. Answered: the NUMA node and the processor group
 //! of `SystemLogicalProcessorAndGroupInformation`, and whether
-//! interrupts are steered (`nk_ex::sysinfo_ex`). Any other class, and
+//! interrupts are steered (`nk_executive::sysinfo_ex`). Any other class, and
 //! the parts of these two NK does not have, stop the system naming
 //! what was asked.
 
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
 
-use crate::ke::smp;
-use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
-use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
+use crate::kcore::smp;
+use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
+use nk_executive::sysinfo_ex::{self as rules, Answer, Relationship};
 use nk_ntabi::status::{
     NTSTATUS, NtResult, NtSuccess, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
@@ -76,7 +76,7 @@ pub(crate) fn query_system_information_ex(
                 Answer::NotImplemented if rq.is_user() => {
                     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
                 }
-                Answer::NotImplemented => crate::kd::bugcheck(format_args!(
+                Answer::NotImplemented => crate::debug::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement processor relationship {}",
                     relationship.unwrap_or(0)
                 )),
@@ -89,7 +89,7 @@ pub(crate) fn query_system_information_ex(
                 return fail_with_len(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(2));
             }
             let node = input.read::<u16>()?;
-            let highest = crate::ke::smp::KeQueryHighestNodeNumber();
+            let highest = crate::kcore::smp::KeQueryHighestNodeNumber();
             if node > highest {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -138,14 +138,14 @@ pub(crate) fn query_system_information_ex(
                 Answer::NotImplemented if rq.is_user() => {
                     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
                 }
-                Answer::NotImplemented => crate::kd::bugcheck(format_args!(
+                Answer::NotImplemented => crate::debug::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement the steering mode of one interrupt (GSIV {:#x})",
                     question.map_or(0, |q| q.Gsiv)
                 )),
             }
         }
         _ if rq.is_user() => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
-        _ => crate::kd::bugcheck(format_args!(
+        _ => crate::debug::bugcheck(format_args!(
             "NtQuerySystemInformationEx: NK does not implement information class {class}"
         )),
     }

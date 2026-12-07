@@ -1,7 +1,7 @@
 //! Event tracing for a system on which nobody listens.
 //!
 //! NK starts no trace session, so no provider is ever enabled: a
-//! registration is real and kept (`nk_etw::provider`), its enable
+//! registration is real and kept (`nk_tracing::provider`), its enable
 //! callback is never called, and an event written is dropped with
 //! Windows' answer for a provider no session has enabled. The
 //! decisions are in `doc/design/tracing.md`.
@@ -11,19 +11,19 @@
 
 pub(crate) mod trace;
 
-use crate::ke::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck::KeBugCheckEx;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_etw::activity;
-use nk_etw::logger::{self, Input, Output, Query};
-use nk_etw::provider::{Kind, Registrations, TraitsError};
-use nk_etw::traits;
 use nk_ntabi::etw::{
     ETW_CLASSIC_CALLBACK, ETW_ENABLE_CALLBACK, EVENT_DATA_DESCRIPTOR, EVENT_DESCRIPTOR,
     EVENT_PROVIDER_SET_TRAITS, EVENT_PROVIDER_USE_DESCRIPTOR_TYPE, GUID, REGHANDLE,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
+use nk_tracing::activity;
+use nk_tracing::logger::{self, Input, Output, Query};
+use nk_tracing::provider::{Kind, Registrations, TraitsError};
+use nk_tracing::traits;
 
 /// How many providers can be registered at once.
 const MAX_PROVIDERS: usize = 1024;
@@ -338,7 +338,7 @@ pub(crate) unsafe extern "C" fn EtwActivityIdControl(
         return activity::without_teb(code);
     }
     let count = ACTIVITY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let id = activity::create(crate::ke::time::boot_time(), count);
+    let id = activity::create(crate::kcore::time::boot_time(), count);
     // SAFETY: per the contract.
     unsafe { activity_id.write_unaligned(id) };
     STATUS_SUCCESS
@@ -347,7 +347,7 @@ pub(crate) unsafe extern "C" fn EtwActivityIdControl(
 /// [`WmiQueryTraceInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-wmiquerytraceinformation):
 /// what a provider asks about the session that enabled it. With no
 /// session, the classes that only take a session's handle apart answer
-/// as ever, and the rest find nothing (`nk_etw::logger`).
+/// as ever, and the rest find nothing (`nk_tracing::logger`).
 ///
 /// # Safety
 /// `information` is null or writable for `length` bytes, `required` is

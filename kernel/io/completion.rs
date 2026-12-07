@@ -4,11 +4,11 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ke::wait;
-use crate::ob::{self, handle, object};
-use crate::svc::capture::{Requestor, UserIn, UserOut, UserOutBuf, UserVa};
+use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::kcore::wait;
+use crate::object::{handle, object};
+use crate::syscall::capture::{Requestor, UserIn, UserOut, UserOutBuf, UserVa};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -16,7 +16,7 @@ use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 pub(crate) const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
 pub(crate) const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
@@ -107,7 +107,7 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         if cb.is_some() {
             let _ = cb.call((mp, ctx), &Guard::Nothing);
         } else if alloc != 0 {
-            crate::mm::pool::free(mp.cast()).ok();
+            crate::memory::pool::free(mp.cast()).ok();
         }
     }
 }
@@ -184,7 +184,7 @@ impl IoCompletion {
         if name.is_empty() {
             object::create_in_place(init)
         } else {
-            object::create_named_in_place(ob::leaf(name), init)
+            object::create_named_in_place(crate::object::leaf(name), init)
         }
     }
 
@@ -195,12 +195,12 @@ impl IoCompletion {
     /// `wf` is a live `WORKER_FACTORY_TYPE` object that calls
     /// [`Self::unbind_worker_factory`] in its delete procedure before dropping
     /// its reference to `self`.
-    pub(crate) unsafe fn bind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+    pub(crate) unsafe fn bind_worker_factory(&self, wf: *mut crate::executive::tp::WorkerFactory) {
         self.queue.lock().worker_factory = wf.expose_provenance();
     }
 
     /// Unbind `wf` from `self` during `WorkerFactory` teardown.
-    pub(crate) fn unbind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+    pub(crate) fn unbind_worker_factory(&self, wf: *mut crate::executive::tp::WorkerFactory) {
         let addr = wf.addr();
         let mut q = self.queue.lock();
         if q.worker_factory == addr {
@@ -249,7 +249,7 @@ impl IoCompletion {
             // SAFETY: `worker_factory` is cleared in `wf_deleted` before the
             // `WorkerFactory` drops its reference to `self`.
             unsafe {
-                object::ObRef::<crate::ex::tp::WorkerFactory>::try_new_typed(
+                object::ObRef::<crate::executive::tp::WorkerFactory>::try_new_typed(
                     core::ptr::with_exposed_provenance_mut(q.worker_factory),
                 )
             }
@@ -261,7 +261,7 @@ impl IoCompletion {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
         unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
         if let Some(wf) = wf_ref {
-            crate::ex::tp::on_iocp_packet(wf);
+            crate::executive::tp::on_iocp_packet(wf);
         }
         STATUS_SUCCESS
     }
@@ -326,7 +326,7 @@ impl IoCompletion {
         out: &mut [FileIoCompletionInformation],
         timeout: Option<i64>,
         alertable: bool,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
     ) -> Result<usize, NTSTATUS> {
         if out.is_empty() {
             return Err(STATUS_INVALID_PARAMETER);
@@ -335,7 +335,7 @@ impl IoCompletion {
             if due == 0 {
                 0i64
             } else {
-                nk_ke::wait::deadline(due, crate::ke::time::system_time())
+                nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
             }
         });
         loop {
@@ -374,7 +374,7 @@ pub(crate) fn create_io_completion(
         ),
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = crate::se::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_from_oa(
         oa.as_ref(),
         false,
         &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
@@ -383,18 +383,18 @@ pub(crate) fn create_io_completion(
     let held = IoCompletion::create(&name, number_of_concurrent_threads)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd
-        && !ob::security::set_typed(&held, sd_bytes)
+        && !crate::object::security::set_typed(&held, sd_bytes)
     {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
-        let start = ob::resolve_namespace_root(root, false, rq)?;
+        let start = crate::object::resolve_namespace_root(root, false, rq)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
-        ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
+        crate::object::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
     } else {
-        ob::Inserted::unnamed(held)
+        crate::object::Inserted::unnamed(held)
     };
 
     let (target_ref, granted, existed) = inserted.authorize_or_resolve(
@@ -437,7 +437,7 @@ pub(crate) fn open_io_completion(
     if name.is_empty() {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
-    let (found, granted) = ob::open_by_name_typed::<IoCompletion>(
+    let (found, granted) = crate::object::open_by_name_typed::<IoCompletion>(
         nk_ntabi::ob::Handle::from_raw(root),
         &name,
         oa_attrs,
@@ -589,7 +589,7 @@ pub(crate) unsafe extern "C" fn IoSetIoCompletion(
     // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoSetIoCompletion: {io_completion:p} is not a live IO_COMPLETION_TYPE object"
         ));
     };
@@ -622,7 +622,7 @@ pub(crate) unsafe extern "C" fn IoSetIoCompletionEx(
     // SAFETY: per the contract; `borrow_verified` validates `IO_COMPLETION_TYPE`.
     let Some(iocp) = (unsafe { object::ObRef::<IoCompletion>::borrow_verified(io_completion) })
     else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoSetIoCompletionEx: {io_completion:p} is not a live IO_COMPLETION_TYPE object"
         ));
     };
@@ -660,7 +660,7 @@ pub(crate) unsafe extern "C" fn IoAllocateMiniCompletionPacket(
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
 ) -> *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER {
-    let mp = crate::mm::pool::alloc_zeroed(
+    let mp = crate::memory::pool::alloc_zeroed(
         size_of::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(),
         TAG_MINI_PACKET,
     )
@@ -715,7 +715,7 @@ pub(crate) unsafe extern "C" fn IoFreeMiniCompletionPacket(
     unsafe {
         (*mini_packet).MiniPacketCallback = DriverFn::NULL;
         if (*mini_packet).Allocated != 0 {
-            crate::mm::pool::free(mini_packet.cast()).ok();
+            crate::memory::pool::free(mini_packet.cast()).ok();
         }
     }
 }

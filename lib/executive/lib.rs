@@ -21,7 +21,7 @@
 //!
 //! [`timer`] reads the arguments of the `ExAllocateTimer` family: an
 //! executive timer is a kernel timer with a callback, and the rules for
-//! due times are `nk_ke::wait`'s.
+//! due times are `nk_kcore::wait`'s.
 
 //!
 //! [`em`] is the errata manager's database. [`firmware`] is who

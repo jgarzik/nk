@@ -1594,7 +1594,7 @@ fn irp_extension_matches_the_kernel() {
 
 #[test]
 fn push_lock_matches_the_kernel() {
-    use nk_ex::pushlock::{LOCKED, MULTIPLE_SHARED, SHARE_SHIFT, WAITING, WAKING};
+    use nk_executive::pushlock::{LOCKED, MULTIPLE_SHARED, SHARE_SHIFT, WAITING, WAKING};
     let Some(types) = kernel_types() else { return };
     let lock = types.layout("_EX_PUSH_LOCK").expect("_EX_PUSH_LOCK");
     assert_eq!(size_of::<crate::ex::EX_PUSH_LOCK>(), lock.size as usize);
@@ -1846,15 +1846,15 @@ fn resource_matches_the_kernel() {
     assert_eq!(count.offset as usize, offset_of!(OWNER_ENTRY, Bits));
     assert_eq!(
         count.bits,
-        Some((nk_ex::resource::OWNER_COUNT_SHIFT as u8, 29))
+        Some((nk_executive::resource::OWNER_COUNT_SHIFT as u8, 29))
     );
     // The logic's entry is this one, field for field.
     assert_eq!(
-        size_of::<nk_ex::resource::OwnerEntry>(),
+        size_of::<nk_executive::resource::OwnerEntry>(),
         size_of::<OWNER_ENTRY>()
     );
     assert_eq!(
-        offset_of!(nk_ex::resource::OwnerEntry, thread),
+        offset_of!(nk_executive::resource::OwnerEntry, thread),
         offset_of!(OWNER_ENTRY, OwnerThread)
     );
 
@@ -1922,16 +1922,16 @@ fn security_structures_match_the_kernel() {
         types.layout("_LUID").expect("_LUID").size as usize
     );
 
-    // The byte layouts `nk_se` works with.
+    // The byte layouts `nk_security` works with.
     assert_eq!(
-        nk_se::ABSOLUTE_SIZE,
+        nk_security::ABSOLUTE_SIZE,
         size_of::<crate::se::SECURITY_DESCRIPTOR>()
     );
     let relative = types
         .layout("_SECURITY_DESCRIPTOR_RELATIVE")
         .expect("_SECURITY_DESCRIPTOR_RELATIVE");
     let field = |name| offset(&relative, "_SECURITY_DESCRIPTOR_RELATIVE", name);
-    assert_eq!(nk_se::RELATIVE_HEADER, relative.size as usize);
+    assert_eq!(nk_security::RELATIVE_HEADER, relative.size as usize);
     assert_eq!(
         (
             field("Control"),
@@ -1943,7 +1943,7 @@ fn security_structures_match_the_kernel() {
         (2, 4, 8, 12, 16)
     );
     let acl = types.layout("_ACL").expect("_ACL");
-    assert_eq!(nk_se::ACL_HEADER, acl.size as usize);
+    assert_eq!(nk_security::ACL_HEADER, acl.size as usize);
     assert_eq!(
         (
             offset(&acl, "_ACL", "AclSize"),
@@ -1961,7 +1961,7 @@ fn security_structures_match_the_kernel() {
         (1, 2, 8)
     );
     // One sub-authority is declared; the size is that of such a SID.
-    assert_eq!(nk_se::sid_length(1), sid.size as usize);
+    assert_eq!(nk_security::sid_length(1), sid.size as usize);
 }
 
 #[test]
