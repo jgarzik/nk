@@ -857,27 +857,28 @@ fn advance_shutdown_drain(drain_gen: u32) {
 
 /// `CcWriteBehind`.
 fn write_behind(scm_ref: ScmRef) {
-    let finished = crate::ke::seh::drop_on_unwind(Some(scm_ref), |slot| {
-        let scm_ptr = slot.as_ref().expect("ScmRef held").as_ptr();
-        let scm = slot.as_ref().expect("ScmRef held").as_ref();
+    let (scm_ptr, cb_ptr) = (scm_ref.as_ptr(), scm_ref.as_ref().callbacks);
+    let (acq_lazy, rel_lazy) = if cb_ptr.is_null() {
+        (DriverFn::NULL, DriverFn::NULL)
+    } else {
+        // SAFETY: `scm_ref` keeps the map and its callbacks table live;
+        // raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
+        unsafe {
+            (
+                (&raw const (*cb_ptr).AcquireForLazyWrite).read(),
+                (&raw const (*cb_ptr).ReleaseFromLazyWrite).read(),
+            )
+        }
+    };
+    let finished = crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(scm_ref)), |slot| {
+        // SAFETY: `slot` owns `ScmRef` until `slot.take()` below.
+        let scm = unsafe { &*scm_ptr };
         let drain_gen = {
             let d = DIRTY.lock();
             if d.queue.drain_active {
                 d.queue.drain_gen
             } else {
                 0
-            }
-        };
-        let (acq_lazy, rel_lazy) = if scm.callbacks.is_null() {
-            (DriverFn::NULL, DriverFn::NULL)
-        } else {
-            // SAFETY: the file system's callbacks, kept while the map lives;
-            // raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
-            unsafe {
-                (
-                    (&raw const (*scm.callbacks).AcquireForLazyWrite).read(),
-                    (&raw const (*scm.callbacks).ReleaseFromLazyWrite).read(),
-                )
             }
         };
         let dirty_before = {
@@ -969,31 +970,33 @@ fn lazy_close(scm_ref: ScmRef) {
     // deletion until the file is given back.
     // SAFETY: the map's file object, live while `scm_ref` keeps the map alive.
     let file = unsafe { ObRef::<FILE_OBJECT>::new_typed(file_raw) };
-    crate::ke::seh::drop_on_unwind((Some(scm_ref), file), |(scm_slot, file)| {
-        // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
-        let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file.as_ptr()) };
-        if nt_error(acq) {
-            return;
-        }
-        let (delete, scm_ptr) = {
-            let mut m = MASTER.lock();
-            let scm_ref = scm_slot.take().expect("ScmRef held");
-            let now = closing(&m, scm_ref.as_ref());
-            let ptr = scm_ref.release_locked(&mut m);
-            if now {
-                // SAFETY: `ptr` stays live under `MASTER` until `map::delete`.
-                map::begin_delete(&mut m, unsafe { &*ptr });
+    crate::ke::seh::drop_on_unwind(
+        (core::cell::Cell::new(Some(scm_ref)), file),
+        |(scm_slot, file)| {
+            // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
+            let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file.as_ptr()) };
+            if nt_error(acq) {
+                return;
             }
-            (now, ptr)
-        };
-        if delete {
-            trace(format_args!("lazy close {scm_ptr:p}"));
-            // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
-            unsafe { map::delete(scm_ptr) };
-        }
-        // SAFETY: matches `acquire_file_exclusive` above.
-        unsafe { crate::fsrtl::acquire::release_file(file.as_ptr()) };
-    });
+            let (delete, scm_ptr) = {
+                let mut m = MASTER.lock();
+                let scm_ref = scm_slot.take().expect("ScmRef held");
+                let now = closing(&m, scm_ref.as_ref());
+                if now {
+                    map::begin_delete(&mut m, scm_ref.as_ref());
+                }
+                let ptr = scm_ref.release_locked(&mut m);
+                (now, ptr)
+            };
+            if delete {
+                trace(format_args!("lazy close {scm_ptr:p}"));
+                // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
+                unsafe { map::delete(scm_ptr) };
+            }
+            // SAFETY: matches `acquire_file_exclusive` above.
+            unsafe { crate::fsrtl::acquire::release_file(file.as_ptr()) };
+        },
+    );
 }
 
 /// Read ahead `length` bytes of `scm` at `offset`, between the file

@@ -412,32 +412,31 @@ pub unsafe fn query_via_procedure(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     buf.resize(len, 0);
-    let (st2, cap, maybe_buf) = crate::ke::seh::drop_on_unwind(Some(buf), |buf_slot| {
-        let mut cap = needed;
-        let ptr = buf_slot
-            .as_mut()
-            .map_or(core::ptr::null_mut(), alloc::vec::Vec::as_mut_ptr);
-        // SAFETY: `buf_slot` owns `cap` writable bytes and frees them on SEH unwind.
-        let st2 = unsafe {
-            proc.call(
-                (
-                    body.cast(),
-                    QUERY_SECURITY_DESCRIPTOR,
-                    &raw mut info,
-                    ptr.cast(),
-                    &raw mut cap,
-                    &raw mut obj_sd,
-                    0,
-                    ty.generic_mapping(),
-                    nk_ntabi::io::KERNEL_MODE,
-                ),
-                guard,
-            )
-            .unwrap_or(STATUS_INVALID_PARAMETER)
-        };
-        let out = (st2 == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
-        (st2, cap, out)
-    });
+    let ptr = buf.as_mut_ptr();
+    let (st2, cap, maybe_buf) =
+        crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
+            let mut cap = needed;
+            // SAFETY: `buf_slot` owns `cap` writable bytes at `ptr` and frees them on SEH unwind.
+            let st2 = unsafe {
+                proc.call(
+                    (
+                        body.cast(),
+                        QUERY_SECURITY_DESCRIPTOR,
+                        &raw mut info,
+                        ptr.cast(),
+                        &raw mut cap,
+                        &raw mut obj_sd,
+                        0,
+                        ty.generic_mapping(),
+                        nk_ntabi::io::KERNEL_MODE,
+                    ),
+                    guard,
+                )
+                .unwrap_or(STATUS_INVALID_PARAMETER)
+            };
+            let out = (st2 == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
+            (st2, cap, out)
+        });
     if st2 != STATUS_SUCCESS {
         return Err(st2);
     }

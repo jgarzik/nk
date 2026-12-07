@@ -116,6 +116,7 @@ fn start_io_flags<'a>(dev: &DevPtr<'a>) -> &'a AtomicU32 {
 /// # Safety
 /// `device` is a live device object at `DISPATCH_LEVEL`, and `request`
 /// a request of its driver's that it queued.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
 unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
     // SAFETY: per the contract.
     unsafe {

@@ -354,11 +354,9 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
         }
         pool::free(ctrl.cast()).ok();
     }
-    seh::drop_on_unwind(to_free.into_iter(), |iter| {
-        for (ctx, cb) in iter {
-            // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH.
-            let _ = unsafe { cb.call((ctx.cast(),), &Guard::Nothing) };
-        }
+    seh::for_each_drop_on_unwind(to_free.into_iter(), |(ctx, cb)| {
+        // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH.
+        let _ = unsafe { cb.call((ctx.cast(),), &Guard::Nothing) };
     });
 }
 

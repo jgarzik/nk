@@ -1513,7 +1513,7 @@ unsafe fn device_control_start_kernel(
 /// expected by the driver.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn try_fast_device_control(
-    file_ref: &ObRef<FILE_OBJECT>,
+    file_ref: ObRef<FILE_OBJECT>,
     code: u32,
     input: Buffer,
     output: Buffer,
@@ -1522,32 +1522,32 @@ pub unsafe fn try_fast_device_control(
     apc_routine: usize,
     apc_context: usize,
     rq: &Requestor<'_>,
-) -> Result<Option<IoResult>, NTSTATUS> {
+) -> Result<Result<IoResult, ObRef<FILE_OBJECT>>, NTSTATUS> {
     let file = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `file` live for the duration of this call.
     let device = unsafe { related_device(file) };
     if device.is_null() {
-        return Ok(None);
+        return Ok(Err(file_ref));
     }
     // SAFETY: `device` is live; its `DriverObject` is valid.
     let driver = unsafe { (*device).DriverObject };
     if driver.is_null() {
-        return Ok(None);
+        return Ok(Err(file_ref));
     }
     // SAFETY: `driver` is a live `DRIVER_OBJECT`.
     let fast_io = unsafe { (*driver).FastIoDispatch.cast::<FAST_IO_DISPATCH>() };
     if fast_io.is_null() {
-        return Ok(None);
+        return Ok(Err(file_ref));
     }
     // SAFETY: `fast_io` is non-null; verify `SizeOfFastIoDispatch` covers `FastIoDeviceControl`.
     let size = unsafe { (*fast_io).SizeOfFastIoDispatch };
     if fast_io_routine_offset(size, FAST_IO_DEVICE_CONTROL).is_none() {
-        return Ok(None);
+        return Ok(Err(file_ref));
     }
     // SAFETY: bounds verified by `fast_io_routine_offset`.
     let raw = unsafe { (*fast_io).Routines[FAST_IO_DEVICE_CONTROL] };
     if raw.is_null() {
-        return Ok(None);
+        return Ok(Err(file_ref));
     }
     // Per Windows `IopXxxControlFile`: probe user-mode input and output
     // buffers for non-`METHOD_NEITHER` control codes before calling
@@ -1585,76 +1585,67 @@ pub unsafe fn try_fast_device_control(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    /// Unwind handler releasing a raw `OB` reference if `FastIoDeviceControl`
-    /// is unwound by an enclosing SEH handler.
-    ///
-    /// # Safety
-    /// `ptr` is a live owned OB object reference.
-    unsafe fn deref_event_on_unwind(ptr: *mut c_void) {
-        if !ptr.is_null() {
-            // SAFETY: per the contract.
-            unsafe { object::dereference(ptr.cast()) };
-        }
-    }
-    let ev_raw = event_ref.map_or(core::ptr::null_mut(), ObRef::into_typed_raw);
-    let guard = if ev_raw.is_null() {
-        Guard::Nothing
-    } else {
-        Guard::Undo {
-            undo: deref_event_on_unwind,
-            context: ev_raw.cast(),
-        }
-    };
-    // SAFETY: `ke::seh::call_many` establishes the SEH guard frame around the
-    // driver's 9-argument `FastIoDeviceControl` callback.
-    let handled = unsafe {
-        ke::seh::call(
-            raw.addr(),
-            &[
-                file.addr(),
-                1,
-                input.ptr().addr(),
-                input.len as u32 as usize,
-                output.ptr().addr(),
-                output.len as u32 as usize,
-                code as usize,
-                (&raw mut iosb).addr(),
-                device.addr(),
-            ],
-            &guard,
-        )
-    } as u8;
-    // SAFETY: `ke::seh::call` returned normally, so reclaim ownership of `ev_raw`.
-    let event_ref =
-        (!ev_raw.is_null()).then(|| unsafe { ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev_raw) });
-    if handled == 0 {
-        return Ok(None);
-    }
-    if let Some(ev) = event_ref {
-        // SAFETY: `ev` is a live `KEVENT`.
-        unsafe { ke::wait::set_event_raw(ev.as_ptr(), 0) };
-    }
-    if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
-        // SAFETY: `file` is live; check associated IOCP (`CompletionContext`).
-        let comp_ctx = unsafe {
-            (*file)
-                .CompletionContext
-                .load(core::sync::atomic::Ordering::Acquire)
-                .cast::<IO_COMPLETION_CONTEXT>()
-        };
-        if !comp_ctx.is_null() {
-            // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
-            let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
-            // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
-            // validates `IO_COMPLETION_TYPE`.
-            if let Some(iocp) = unsafe {
-                crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(port.cast())
-            } {
-                let _ = iocp.post(key.addr(), apc_context, iosb.Status, iosb.Information);
+    let (handled, remaining_file) = ke::seh::drop_on_unwind(
+        (event_ref, core::cell::Cell::new(Some(file_ref))),
+        |(ev_ref, file_slot)| {
+            // SAFETY: `ke::seh::call` establishes the SEH guard frame around the
+            // driver's 9-argument `FastIoDeviceControl` callback; `drop_on_unwind`
+            // releases both `ev_ref` and `file_ref` if the driver unwinds.
+            let handled = unsafe {
+                ke::seh::call(
+                    raw.addr(),
+                    [
+                        file.addr(),
+                        1,
+                        input.ptr().addr(),
+                        input.len as u32 as usize,
+                        output.ptr().addr(),
+                        output.len as u32 as usize,
+                        code as usize,
+                        (&raw mut iosb).addr(),
+                        device.addr(),
+                    ],
+                    &Guard::Nothing,
+                )
+            } as u8;
+            if handled == 0 {
+                return (false, file_slot.take());
             }
-        }
+            if let Some(ev) = ev_ref.as_ref() {
+                // SAFETY: `ev` is a live `KEVENT`.
+                unsafe { ke::wait::set_event_raw(ev.as_ptr(), 0) };
+            }
+            if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
+                // SAFETY: `file_slot` keeps `file` live here; check associated IOCP.
+                let comp_ctx = unsafe {
+                    (*file)
+                        .CompletionContext
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        .cast::<IO_COMPLETION_CONTEXT>()
+                };
+                if !comp_ctx.is_null() {
+                    // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
+                    let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
+                    // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
+                    // validates `IO_COMPLETION_TYPE`.
+                    if let Some(iocp) = unsafe {
+                        crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(
+                            port.cast(),
+                        )
+                    } {
+                        let _ = iocp.post(key.addr(), apc_context, iosb.Status, iosb.Information);
+                    }
+                }
+            }
+            (true, None)
+        },
+    );
+    if !handled {
+        return Ok(Err(
+            remaining_file.expect("file_ref returned when fast IO declined")
+        ));
     }
-    Ok(Some(IoResult {
+    Ok(Ok(IoResult {
         status: iosb.Status,
         information: iosb.Information,
     }))

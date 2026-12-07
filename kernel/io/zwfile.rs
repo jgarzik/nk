@@ -935,12 +935,13 @@ fn nt_control_file(
     // eliminate double-lookup TOCTOU.
     let (file_ref, granted) =
         file::reference_file_for_io(h, rq, file::control_needs(control_code))?;
-    if !is_fsctl {
+    let file_ref = if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `file_ref` holds a live `FILE_OBJECT`; buffers satisfy `rq`.
-        if let Some(r) = unsafe {
+        // SAFETY: `file_ref` holds a live `FILE_OBJECT` (protected by
+        // `drop_on_unwind` inside `try_fast_device_control`); buffers satisfy `rq`.
+        match unsafe {
             file::try_fast_device_control(
-                &file_ref,
+                file_ref,
                 control_code,
                 input,
                 output,
@@ -951,24 +952,29 @@ fn nt_control_file(
                 rq,
             )
         }? {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            io_status_block.write_iosb(iosb)?;
-            if crate::kd::trace_miss()
-                && !nk_ntabi::status::nt_success(r.status)
-                && r.status != STATUS_PENDING
-            {
-                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-                kprintln!(
-                    "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
-                    r.status
-                );
+            Ok(r) => {
+                let iosb = IO_STATUS_BLOCK {
+                    Status: r.status,
+                    Information: r.information,
+                };
+                io_status_block.write_iosb(iosb)?;
+                if crate::kd::trace_miss()
+                    && !nk_ntabi::status::nt_success(r.status)
+                    && r.status != STATUS_PENDING
+                {
+                    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                    kprintln!(
+                        "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
+                        r.status
+                    );
+                }
+                return NtSuccess::from_status(r.status);
             }
-            return NtSuccess::from_status(r.status);
+            Err(file_ref) => file_ref,
         }
-    }
+    } else {
+        file_ref
+    };
     let fo = file_ref.as_ptr();
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
     let (is_sync, dev_ptr) = unsafe {
@@ -1005,11 +1011,11 @@ fn nt_control_file(
     } else {
         alloc::string::String::new()
     };
-    let log_ioctl_miss = |st: NTSTATUS| {
+    let log_ioctl_miss = |drv: &str, st: NTSTATUS| {
         if crate::kd::trace_miss() && !nk_ntabi::status::nt_success(st) && st != STATUS_PENDING {
             let pid = crate::ps::process::PsGetCurrentProcessId().addr();
             kprintln!(
-                "ioctl-miss: pid={pid} drv=\"{trace_drv}\" code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {st:#x}"
+                "ioctl-miss: pid={pid} drv=\"{drv}\" code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {st:#x}"
             );
         }
         st
@@ -1018,27 +1024,29 @@ fn nt_control_file(
         let cp = crate::ps::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
-        // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
-        return match unsafe {
-            file::control_referenced_async(
-                file_ref,
-                granted,
-                major,
-                control_code,
-                input,
-                output,
-                rq,
-                file::AsyncCompletion {
-                    event_handle: ev_opt,
-                    apc_routine: apc_routine.addr(),
-                    apc_context: apc_context.addr(),
-                    iosb: io_status_block.into_deferred_iosb(&cp),
-                },
-            )
-        } {
-            Ok(st) => NtSuccess::from_status(log_ioctl_miss(st.as_raw())),
-            Err(st) => Err(log_ioctl_miss(st.as_raw()).into()),
-        };
+        return crate::ke::seh::drop_on_unwind(trace_drv, |trace_drv| {
+            // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
+            match unsafe {
+                file::control_referenced_async(
+                    file_ref,
+                    granted,
+                    major,
+                    control_code,
+                    input,
+                    output,
+                    rq,
+                    file::AsyncCompletion {
+                        event_handle: ev_opt,
+                        apc_routine: apc_routine.addr(),
+                        apc_context: apc_context.addr(),
+                        iosb: io_status_block.into_deferred_iosb(&cp),
+                    },
+                )
+            } {
+                Ok(st) => NtSuccess::from_status(log_ioctl_miss(trace_drv, st.as_raw())),
+                Err(st) => Err(log_ioctl_miss(trace_drv, st.as_raw()).into()),
+            }
+        });
     }
     // Serialize synchronous control I/O on `FileObject->Lock` BEFORE resetting
     // the caller's event (consistent with `nt_transfer_file` and Windows
@@ -1046,7 +1054,7 @@ fn nt_control_file(
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
     let sync_lock = unsafe { SyncFileLock::acquire_for(fo, mode) }?;
     let ev_ref = prepare_io_event(rq, event)?;
-    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock), |(ev_ref, _)| {
+    crate::ke::seh::drop_on_unwind((ev_ref, sync_lock, trace_drv), |(ev_ref, _, trace_drv)| {
         // SAFETY: buffers satisfy `rq`; consumes `file_ref`.
         let res = unsafe {
             file::control_referenced_sync(
@@ -1071,9 +1079,9 @@ fn nt_control_file(
                     // SAFETY: `ev` holds a live reference to `KEVENT`.
                     unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
                 }
-                NtSuccess::from_status(log_ioctl_miss(r.status))
+                NtSuccess::from_status(log_ioctl_miss(trace_drv, r.status))
             }
-            Err(e) => Err(log_ioctl_miss(e.status()).into()),
+            Err(e) => Err(log_ioctl_miss(trace_drv, e.status()).into()),
         }
     })
 }

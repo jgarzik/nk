@@ -898,11 +898,11 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 }
                 // SAFETY: EL0 breakpoint/divide-by-zero delivery at PASSIVE_LEVEL.
                 unsafe { super::enable_interrupts() };
-                let code = match brk {
-                    Some(BRK_DIVIDE_BY_ZERO) => STATUS_INTEGER_DIVIDE_BY_ZERO,
-                    _ => STATUS_BREAKPOINT,
+                let (code, params): (u32, &[u64]) = match brk {
+                    Some(BRK_DIVIDE_BY_ZERO) => (STATUS_INTEGER_DIVIDE_BY_ZERO, &[]),
+                    _ => (STATUS_BREAKPOINT, &[0]),
                 };
-                super::user::handle_user_exception(frame, code, &[0])
+                super::user::handle_user_exception(frame, code, params)
             }
             _ => {
                 // SAFETY: EL0 unknown-exception delivery at PASSIVE_LEVEL.
@@ -983,6 +983,13 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 return 0;
             }
             if let Some(status) = in_page {
+                if matches!(
+                    status,
+                    nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
+                        | nk_ntabi::status::STATUS_STACK_OVERFLOW
+                ) {
+                    return deliver(frame, status as u32, &[access, frame.far]);
+                }
                 return deliver(
                     frame,
                     STATUS_IN_PAGE_ERROR,

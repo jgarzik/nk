@@ -145,24 +145,29 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
     if entries.is_empty() {
         return;
     }
-    crate::ke::seh::drop_on_unwind(ActiveFsNotifies(entries), |active_entries| {
-        for entry_opt in &mut active_entries.0 {
-            let Some(cb) = entry_opt.as_ref().map(|g| g.callback) else {
-                continue;
-            };
-            // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive
-            // by the entry's `ArcRundownGuard`; `ActiveFsNotifies` drops remaining
-            // guards and frees the snapshot `Vec` on normal return or SEH unwind.
-            unsafe {
-                crate::ke::seh::call(
-                    cb,
-                    [device.addr(), usize::from(active), 0, 0],
-                    &crate::ke::seh::Guard::Nothing,
-                );
+    crate::ke::seh::drop_on_unwind(
+        core::cell::RefCell::new(ActiveFsNotifies(entries)),
+        |active_entries| {
+            let count = active_entries.borrow().0.len();
+            for idx in 0..count {
+                let Some(cb) = active_entries.borrow().0[idx].as_ref().map(|g| g.callback) else {
+                    continue;
+                };
+                // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback kept alive
+                // by the entry's `ArcRundownGuard`; `ActiveFsNotifies` drops remaining
+                // guards and frees the snapshot `Vec` on normal return or SEH unwind.
+                unsafe {
+                    crate::ke::seh::call(
+                        cb,
+                        [device.addr(), usize::from(active), 0, 0],
+                        &crate::ke::seh::Guard::Nothing,
+                    );
+                }
+                let done = active_entries.borrow_mut().0[idx].take();
+                drop(done);
             }
-            drop(entry_opt.take());
-        }
-    });
+        },
+    );
 }
 
 /// [`IoRegisterFsRegistrationChangeMountAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioregisterfsregistrationchangemountaware):
@@ -229,18 +234,24 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         }
     }
     let routine = crate::ke::seh::DriverFn::some(routine);
-    crate::ke::seh::drop_on_unwind(DevRefs(core::mem::take(&mut existing)), |refs| {
-        use crate::ke::seh::{DriverCall, Guard};
-        while let Some(&dev) = refs.0.last() {
-            // SAFETY: per caller contract; `dev` remains in `refs.0` across
-            // `routine.call` so `DevRefs::drop` releases it if `routine` unwinds.
-            unsafe {
-                let _ = routine.call((dev, 1), &Guard::Nothing);
-                refs.0.pop();
-                device::dereference(dev);
+    crate::ke::seh::drop_on_unwind(
+        core::cell::RefCell::new(DevRefs(core::mem::take(&mut existing))),
+        |refs| {
+            use crate::ke::seh::{DriverCall, Guard};
+            loop {
+                let Some(dev) = refs.borrow().0.last().copied() else {
+                    break;
+                };
+                // SAFETY: per caller contract; `dev` remains in `refs.0` across
+                // `routine.call` so `DevRefs::drop` releases it if `routine` unwinds.
+                unsafe {
+                    let _ = routine.call((dev, 1), &Guard::Nothing);
+                    let _ = refs.borrow_mut().0.pop();
+                    device::dereference(dev);
+                }
             }
-        }
-    });
+        },
+    );
     STATUS_SUCCESS
 }
 

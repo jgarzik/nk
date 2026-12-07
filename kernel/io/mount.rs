@@ -354,7 +354,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
     /// reverse acquisition order (`vpb` -> `DeviceLock` ->
     /// `CriticalRegionGuard`) on both normal return and SEH unwind.
     struct VerifyGuard {
-        vpb: Option<*mut VPB>,
+        vpb: core::cell::Cell<Option<*mut VPB>>,
         device: *mut DEVICE_OBJECT,
         _crit: ke::mutex::CriticalRegionGuard,
     }
@@ -379,7 +379,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
     // SAFETY: `DeviceLock` stays live in `device` for the duration of the wait.
     unsafe { ke::wait::wait(Some(dev.device_lock_ptr().cast()), None) };
     let guard = VerifyGuard {
-        vpb: None,
+        vpb: core::cell::Cell::new(None),
         device,
         _crit: crit,
     };
@@ -413,7 +413,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
             if fs_dev.is_null() {
                 return (STATUS_SUCCESS, true);
             }
-            g.vpb = Some(vpb);
+            g.vpb.set(Some(vpb));
             let fs_dev_view = iodev::DevPtr::from_raw(fs_dev);
             let target_ref = iodev::attached_device_ref(&fs_dev_view);
             object::dereference(fs_dev.cast());

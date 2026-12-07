@@ -198,7 +198,7 @@ pub fn query_information_transaction_manager(
         }
         TM_RECOVERY_INFO => {
             // `TRANSACTIONMANAGER_RECOVERY_INFORMATION`: LastRecoveredLsn(8).
-            let lsn = *tm.log_lock.read();
+            let lsn = tm.log_lock.read().load(Ordering::Acquire);
             payload.extend_from_slice(&lsn.to_le_bytes());
         }
         _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),

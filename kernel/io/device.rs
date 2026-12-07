@@ -833,17 +833,16 @@ unsafe fn complete_delete(
         (*device).ReferenceCount += 1;
         // Pin `attached` with an OB reference across the `DATABASE` unlock so
         // a concurrent deletion of `attached` cannot free it before `routine`
-        // runs.
-        ob::object::reference(attached.cast());
+        // runs; `drop_on_unwind` releases it even if `FastIoDetachDevice` unwinds.
+        let attached_ref = ob::object::ObRef::<DEVICE_OBJECT>::new_typed(attached);
         drop(database);
-        // Nothing is held across the routine but that count, which an
-        // unwind leaves: the device then stays.
-        seh::call(
-            routine,
-            [attached.addr(), device.addr(), 0, 0],
-            &Guard::Nothing,
-        );
-        ob::object::dereference(attached.cast());
+        seh::drop_on_unwind(attached_ref, |_| {
+            seh::call(
+                routine,
+                [attached.addr(), device.addr(), 0, 0],
+                &Guard::Nothing,
+            );
+        });
         let unused = {
             let _database = DATABASE.lock();
             (*device).ReferenceCount -= 1;

@@ -1444,9 +1444,12 @@ pub unsafe extern "C" fn ObAssignSecurity(
     drop(copies);
     let proc = ty.security_procedure();
     if proc.is_some() {
-        return crate::ke::seh::drop_on_unwind(rel, |rel| {
+        let mut rel = rel;
+        let rel_ptr = rel.as_mut_ptr();
+        let rel_len = rel.len() as u32;
+        return crate::ke::seh::drop_on_unwind(rel, |_| {
             let mut info = 0u32;
-            let mut len = rel.len() as u32;
+            let mut len = rel_len;
             let mut obj_sd = core::ptr::null_mut();
             // SAFETY: `body` is a live OB object of `ty`; `rel` is a valid
             // self-relative SD freed on both normal return and SEH unwind.
@@ -1456,7 +1459,7 @@ pub unsafe extern "C" fn ObAssignSecurity(
                         body.cast(),
                         super::security::ASSIGN_SECURITY_DESCRIPTOR,
                         &raw mut info,
-                        rel.as_mut_ptr().cast(),
+                        rel_ptr.cast(),
                         &raw mut len,
                         &raw mut obj_sd,
                         0,

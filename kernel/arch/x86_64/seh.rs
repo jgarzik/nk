@@ -679,10 +679,11 @@ pub fn target(dispatcher: &DispatcherContext) -> u64 {
     dispatcher.TargetIp
 }
 
-/// Whether the frame's program counter is a return address: not
-/// recorded on x86-64, where it makes no difference to a look-up.
+/// Whether the frame's program counter is a return address: on x86-64,
+/// frames taken over from a collided unwind are call frames (never
+/// interrupted), so returning `true` prevents heuristic leaf fallback.
 pub fn unwound_to_call(_: &DispatcherContext) -> bool {
-    false
+    true
 }
 
 /// The frame a filter or a `__finally` block of the function at `frame`

@@ -165,6 +165,7 @@ macro_rules! for_each_caller_context_export {
             (nk_entry_ExRaiseStatus, nk_raise_status, (status: i32) -> ()),
             (nk_entry_ExRaiseAccessViolation, nk_raise_access_violation, () -> ()),
             (nk_entry_ExRaiseDatatypeMisalignment, nk_raise_datatype_misalignment, () -> ()),
+            (nk_entry_RtlRaiseException, nk_rtl_raise_exception, (record: *const nk_ntabi::seh::EXCEPTION_RECORD) -> ()),
             (nk_entry_ProbeForRead, nk_probe_for_read, (address: *const core::ffi::c_void, length: usize, alignment: u32) -> ()),
             (nk_entry_ProbeForWrite, nk_probe_for_write, (address: *mut core::ffi::c_void, length: usize, alignment: u32) -> ()),
             (nk_entry_MmProbeAndLockPages, nk_probe_and_lock_pages, (mdl: *mut core::ffi::c_void, access_mode: nk_ntabi::io::KPROCESSOR_MODE, operation: u32) -> ()),

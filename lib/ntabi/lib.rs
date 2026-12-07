@@ -24,7 +24,7 @@ pub mod disk;
 pub mod dma;
 pub mod driver_fn;
 pub mod em;
-pub use driver_fn::{DriverFn, DriverSig};
+pub use driver_fn::{DriverFn, DriverSig, Reg, Ret};
 pub mod etw;
 pub mod ex;
 pub mod field;

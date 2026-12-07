@@ -6,8 +6,7 @@
 //! supervisor user-page access disabled (`AC = 0` / `PAN = 1`), and only the
 //! validated user-access leaves here (`copy_from_user`, `copy_to_user`,
 //! `read_pod_user`, `write_pod_user`, `probe_range`, `UserStackWriter`) and
-//! driver callbacks inside `ke::seh::call` below `DISPATCH_LEVEL` temporarily
-//! permit user-page access.
+//! driver callbacks inside `ke::seh::call` temporarily permit user-page access.
 //!
 //! The low half of the System process also holds firmware's runtime regions at
 //! their physical addresses, mapped and writable. They are not part of the user

@@ -771,11 +771,11 @@ pub unsafe extern "C" fn IoCreateDriver(
     }
     struct CreateDriverCleanup {
         object: *mut DRIVER_OBJECT,
-        committed: bool,
+        committed: core::cell::Cell<bool>,
     }
     impl Drop for CreateDriverCleanup {
         fn drop(&mut self) {
-            if self.committed {
+            if self.committed.get() {
                 return;
             }
             let removed = {
@@ -811,7 +811,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     seh::drop_on_unwind(
         CreateDriverCleanup {
             object,
-            committed: false,
+            committed: core::cell::Cell::new(false),
         },
         |cleanup| {
             // SAFETY: SEH-guarded invocation of caller-provided
@@ -825,7 +825,7 @@ pub unsafe extern "C" fn IoCreateDriver(
                 if let Some(rec) = drivers.iter_mut().find(|r| r.object.as_ptr() == object) {
                     rec.ready = true;
                 }
-                cleanup.committed = true;
+                cleanup.committed.set(true);
             }
             status
         },

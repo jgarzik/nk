@@ -36,23 +36,24 @@ fn lock_range(
     prepare: impl Fn(usize, usize) -> Result<bool, NTSTATUS>,
 ) -> Result<*mut MDL, NTSTATUS> {
     struct ChainGuard {
-        chain: *mut MDL,
+        chain: core::cell::Cell<*mut MDL>,
     }
     impl Drop for ChainGuard {
         fn drop(&mut self) {
-            if !self.chain.is_null() {
-                // SAFETY: every MDL in `self.chain` was allocated and locked by `lock_range`.
-                unsafe { release_chain(self.chain) };
+            let head = self.chain.get();
+            if !head.is_null() {
+                // SAFETY: every MDL in `head` was allocated and locked by `lock_range`.
+                unsafe { release_chain(head) };
             }
         }
     }
     let (mut at, end) = (offset, offset.saturating_add(length));
     seh::drop_on_unwind(
         ChainGuard {
-            chain: core::ptr::null_mut(),
+            chain: core::cell::Cell::new(core::ptr::null_mut()),
         },
         |guard| {
-            let mut tail: *mut *mut MDL = &raw mut guard.chain;
+            let mut tail: *mut *mut MDL = guard.chain.as_ptr();
             while at < end {
                 let v = vacb::get_va(scm, at)?;
                 let part = u64::from(v.left()).min(end - at);
@@ -84,7 +85,7 @@ fn lock_range(
                 }
                 at += part;
             }
-            Ok(core::mem::replace(&mut guard.chain, core::ptr::null_mut()))
+            Ok(guard.chain.replace(core::ptr::null_mut()))
         },
     )
 }

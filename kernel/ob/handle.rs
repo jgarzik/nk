@@ -147,13 +147,13 @@ unsafe fn close_drained_entries(
     mut entries: alloc::vec::Vec<Entry>,
 ) {
     struct DrainedEntries {
-        remaining: alloc::vec::Vec<Entry>,
-        current: Option<ObRef>,
+        remaining: core::cell::RefCell<alloc::vec::Vec<Entry>>,
+        current: core::cell::Cell<Option<ObRef>>,
     }
     impl Drop for DrainedEntries {
         fn drop(&mut self) {
             drop(self.current.take());
-            for Entry(body) in self.remaining.drain(..) {
+            for Entry(body) in self.remaining.get_mut().drain(..) {
                 // SAFETY: each remaining drained entry held a handle count and an OB reference.
                 unsafe {
                     object::handle_count(body).fetch_sub(1, Ordering::AcqRel);
@@ -168,11 +168,14 @@ unsafe fn close_drained_entries(
     entries.reverse();
     crate::ke::seh::drop_on_unwind(
         DrainedEntries {
-            remaining: entries,
-            current: None,
+            remaining: core::cell::RefCell::new(entries),
+            current: core::cell::Cell::new(None),
         },
         |state| {
-            while let Some(Entry(body)) = state.remaining.pop() {
+            loop {
+                let Some(Entry(body)) = state.remaining.borrow_mut().pop() else {
+                    break;
+                };
                 // SAFETY: each entry held a reference and a handle count.
                 let (handles, ty, held) = unsafe {
                     (
@@ -181,7 +184,7 @@ unsafe fn close_drained_entries(
                         ObRef::adopt(body),
                     )
                 };
-                state.current = Some(held);
+                state.current.set(Some(held));
                 let closed = ty.close_procedure();
                 // SAFETY: `state.current` keeps `body` referenced through `CloseProcedure`
                 // and releases it on both normal return and SEH unwind.

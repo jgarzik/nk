@@ -87,7 +87,7 @@ pub struct TransactionManager {
     /// Private kernel-table handle to the WAL file, authorized at TM creation.
     pub(super) log_file: Option<crate::io::file::KernelFile>,
     /// WAL append lock owning the durable append byte offset (`log_offset`).
-    pub log_lock: crate::ex::pushlock::PushLock<u64>,
+    pub log_lock: crate::ex::pushlock::PushLock<AtomicU64>,
     pub state: SpinLock<TmInner>,
 }
 
@@ -380,7 +380,10 @@ pub(super) fn create_tm(
         persisted_pins: AtomicUsize::new(0),
         log_file_name,
         log_file,
-        log_lock: crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::TmLog, 0),
+        log_lock: crate::ex::pushlock::PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::TmLog,
+            AtomicU64::new(0),
+        ),
         state: SpinLock::new(
             Rank::TmManager,
             TmInner {
@@ -1106,7 +1109,7 @@ pub(crate) unsafe fn is_tm_online(tm: *mut TransactionManager) -> bool {
 /// IRQL is `PASSIVE_LEVEL`, and the caller holds `(*tm).log_lock`.
 unsafe fn persist_record_locked(
     tm: *mut TransactionManager,
-    log_offset: &mut u64,
+    log_offset: &AtomicU64,
     file: &crate::io::file::KernelFile,
     record: &Record,
 ) -> Result<(), NTSTATUS> {
@@ -1115,7 +1118,7 @@ unsafe fn persist_record_locked(
         return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
     }
     let frame = log::encode_record(record);
-    let off = *log_offset;
+    let off = log_offset.load(Ordering::Acquire);
     let Some(end) = off.checked_add(frame.len() as u64) else {
         return Err(STATUS_LOG_FULL);
     };
@@ -1136,7 +1139,7 @@ unsafe fn persist_record_locked(
     };
     flush_res?;
     // Advance `log_offset` only after both write and flush succeeded durably.
-    *log_offset = end;
+    log_offset.store(end, Ordering::Release);
     Ok(())
 }
 
@@ -1213,24 +1216,29 @@ pub(crate) unsafe fn set_recovery_info(en: *mut Enlistment, bytes: Vec<u8>) -> N
             }
             // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
             let log_guard = unsafe { (*tm).log_lock.lock() };
-            return ke::seh::drop_on_unwind((log_guard, bytes), |(log_offset, bytes)| {
-                // SAFETY: `en` is live.
-                if unsafe { (*en).state.lock().persisted } {
-                    let rec = Record::RecoveryInfo {
-                        // SAFETY: `en` is live.
-                        en_guid: guid_key(unsafe { &(*en).guid }),
-                        recovery_info: bytes.clone(),
-                    };
-                    // SAFETY: `log_lock` is held.
-                    if let Err(st) = unsafe { persist_record_locked(tm, log_offset, h, &rec) } {
-                        return st;
+            return ke::seh::drop_on_unwind(
+                (log_guard, core::cell::RefCell::new(bytes)),
+                |(log_offset, bytes)| {
+                    // SAFETY: `en` is live.
+                    if unsafe { (*en).state.lock().persisted } {
+                        let rec = Record::RecoveryInfo {
+                            // SAFETY: `en` is live.
+                            en_guid: guid_key(unsafe { &(*en).guid }),
+                            recovery_info: bytes.borrow().clone(),
+                        };
+                        // SAFETY: `log_lock` is held.
+                        if let Err(st) = unsafe { persist_record_locked(tm, log_offset, h, &rec) } {
+                            return st;
+                        }
                     }
-                }
-                // SAFETY: `en` is live; updating `recovery_info` under `log_lock`
-                // keeps memory and WAL record order identical.
-                unsafe { (*en).state.lock().recovery_info = core::mem::take(bytes) };
-                STATUS_SUCCESS
-            });
+                    // SAFETY: `en` is live; updating `recovery_info` under `log_lock`
+                    // keeps memory and WAL record order identical.
+                    unsafe {
+                        (*en).state.lock().recovery_info = core::mem::take(&mut *bytes.borrow_mut())
+                    };
+                    STATUS_SUCCESS
+                },
+            );
         }
     }
     // SAFETY: `en` is live.
@@ -1266,7 +1274,11 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let log_guard = unsafe { (*tm).log_lock.lock() };
     ke::seh::drop_on_unwind(
-        (log_guard, Vec::new(), alloc::vec![0u8; 4096]),
+        (
+            log_guard,
+            core::cell::RefCell::new(Vec::new()),
+            core::cell::RefCell::new(alloc::vec![0u8; 4096]),
+        ),
         |(log_offset, data, chunk)| {
             // SAFETY: `tm` is live.
             if unsafe { (*tm).state.lock().recovered } {
@@ -1274,15 +1286,21 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
             }
             let mut off = 0i64;
             loop {
-                match file.read_at(off, chunk) {
+                let read_res = {
+                    let mut chunk_buf = chunk.borrow_mut();
+                    file.read_at(off, &mut chunk_buf)
+                };
+                match read_res {
                     Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
-                        let n = res.information.min(chunk.len());
-                        if data.len().saturating_add(n) > MAX_LOG_BYTES {
+                        let chunk_buf = chunk.borrow();
+                        let n = res.information.min(chunk_buf.len());
+                        let mut data_buf = data.borrow_mut();
+                        if data_buf.len().saturating_add(n) > MAX_LOG_BYTES {
                             return STATUS_LOG_FULL;
                         }
-                        data.extend_from_slice(&chunk[..n]);
+                        data_buf.extend_from_slice(&chunk_buf[..n]);
                         off += n as i64;
-                        if n < chunk.len() {
+                        if n < chunk_buf.len() {
                             break;
                         }
                     }
@@ -1291,7 +1309,7 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
                     Err(_) => return STATUS_UNSUCCESSFUL,
                 }
             }
-            let replayed = log::replay(data);
+            let replayed = log::replay(&data.borrow());
             // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
             // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
             let mut final_offset = replayed.valid_bytes as u64;
@@ -1309,7 +1327,7 @@ pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
                 );
                 final_offset = outcome.next_offset;
             }
-            **log_offset = final_offset;
+            log_offset.store(final_offset, Ordering::Release);
             // SAFETY: `tm` is live.
             unsafe {
                 let _ = (*tm)
@@ -1335,7 +1353,9 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
     }
     // SAFETY: per the contract.
     let Some(h) = (unsafe {
-        if (*tm).volatile || *(*tm).log_lock.read() < (MAX_LOG_BYTES / 2) as u64 {
+        if (*tm).volatile
+            || (*tm).log_lock.read().load(Ordering::Acquire) < (MAX_LOG_BYTES / 2) as u64
+        {
             return;
         }
         (*tm).log_file.as_ref()
@@ -1345,7 +1365,7 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
     // SAFETY: `tm` is live and IRQL is `PASSIVE_LEVEL`.
     let log_guard = unsafe { (*tm).log_lock.lock() };
     ke::seh::drop_on_unwind(log_guard, |log_offset| {
-        let cur_offset = **log_offset;
+        let cur_offset = log_offset.load(Ordering::Acquire);
         if cur_offset < (MAX_LOG_BYTES / 2) as u64 {
             return;
         }
@@ -1374,7 +1394,7 @@ unsafe fn maybe_compact_log(tm: *mut TransactionManager) {
             || matches!(h.flush(), Ok(r) if nt_success(r.status)),
         );
         if outcome.truncated {
-            **log_offset = outcome.next_offset;
+            log_offset.store(outcome.next_offset, Ordering::Release);
         }
     });
 }
@@ -1619,12 +1639,15 @@ unsafe fn dispatch_actions_inner(
             // If WAL `Commit` failed after RMs were already prepared, deliver
             // `TRANSACTION_NOTIFY_ROLLBACK` to every prepared RM subscribed to
             // rollback so they release locks and roll back local state.
-            ke::seh::drop_on_unwind(targets, |targets| {
-                while let Some((en_ptr, subscribed)) = targets.front().map(|(en, _)| {
-                    let subscribed = notify_rollback
-                        && (en.notification_mask & TRANSACTION_NOTIFY_ROLLBACK) != 0;
-                    (en.as_ptr(), subscribed)
-                }) {
+            ke::seh::drop_on_unwind(core::cell::RefCell::new(targets), |targets| {
+                loop {
+                    let Some((en_ptr, subscribed)) = targets.borrow().front().map(|(en, _)| {
+                        let subscribed = notify_rollback
+                            && (en.notification_mask & TRANSACTION_NOTIFY_ROLLBACK) != 0;
+                        (en.as_ptr(), subscribed)
+                    }) else {
+                        break;
+                    };
                     if subscribed {
                         // SAFETY: `en_ptr` is live and pinned by `targets.front()`.
                         unsafe {
@@ -1635,7 +1658,7 @@ unsafe fn dispatch_actions_inner(
                             )
                         };
                     }
-                    let _ = targets.pop_front();
+                    let _ = targets.borrow_mut().pop_front();
                 }
             });
             return st;
@@ -1665,8 +1688,15 @@ unsafe fn dispatch_actions_inner(
         // SAFETY: `done_event` lives in `tx`.
         unsafe { ke::wait::set_event_raw((*tx).done_event.as_ptr(), 0) };
     }
-    ke::seh::drop_on_unwind(targets, |targets| {
-        while let Some((en_ptr, mask)) = targets.front().map(|(en, mask)| (en.as_ptr(), *mask)) {
+    ke::seh::drop_on_unwind(core::cell::RefCell::new(targets), |targets| {
+        loop {
+            let Some((en_ptr, mask)) = targets
+                .borrow()
+                .front()
+                .map(|(en, mask)| (en.as_ptr(), *mask))
+            else {
+                break;
+            };
             // Skip delivering stale PrePrepare/Prepare notifications if a
             // concurrent rollback already transitioned `tx` to RollingBack/Aborted.
             let stale_prepare = already_aborted
@@ -1677,7 +1707,7 @@ unsafe fn dispatch_actions_inner(
                 // SAFETY: `en_ptr` is live and pinned by `targets.front()`.
                 unsafe { deliver_enlistment_notification(en_ptr, mask, vclock) };
             }
-            let _ = targets.pop_front();
+            let _ = targets.borrow_mut().pop_front();
         }
     });
     STATUS_SUCCESS
@@ -1706,7 +1736,7 @@ unsafe fn invoke_rm_callback(
     unsafe {
         ke::seh::call(
             callback,
-            &[
+            [
                 enlistment.addr(),
                 rm_context.addr(),
                 transaction_context.addr(),
@@ -2230,16 +2260,17 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     };
     struct RestorePending {
         tm: object::ObRef<TransactionManager>,
-        entries: VecDeque<RecoveredEnlistment>,
+        entries: core::cell::RefCell<VecDeque<RecoveredEnlistment>>,
     }
     impl Drop for RestorePending {
         fn drop(&mut self) {
-            if self.entries.is_empty() {
+            let entries = self.entries.get_mut();
+            if entries.is_empty() {
                 return;
             }
-            let restored = self.entries.len();
+            let restored = entries.len();
             let mut tm_st = self.tm.state.lock();
-            tm_st.recovered_enlistments.extend(self.entries.drain(..));
+            tm_st.recovered_enlistments.extend(entries.drain(..));
             // Balance `persisted_pins` while still holding `tm.state` so
             // `maybe_compact_log` never observes both empty pending records
             // and zero pins.
@@ -2331,25 +2362,30 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
     };
     let pending = RestorePending {
         tm: rm_ref.tm.clone(),
-        entries: recovered,
+        entries: core::cell::RefCell::new(recovered),
     };
     if let Some(cb_addr) = cb {
         ke::seh::drop_on_unwind(
             (
                 rm_ref,
                 pending,
-                None::<object::ObRef<Enlistment>>,
-                None::<Vec<u8>>,
+                core::cell::Cell::new(None::<object::ObRef<Enlistment>>),
+                core::cell::Cell::new(None::<Vec<u8>>),
             ),
             |(rm_ref, pending, active_en, active_arg)| {
-                while let Some(entry) = pending.entries.front() {
-                    let en_ref = match materialize(rm_ref, entry) {
-                        Ok(en) => en,
-                        Err(st) => return st,
-                    };
+                while let Some(en_ref) = {
+                    let borrow = pending.entries.borrow();
+                    match borrow.front() {
+                        Some(entry) => match materialize(rm_ref, entry) {
+                            Ok(en) => Some(en),
+                            Err(st) => return st,
+                        },
+                        None => None,
+                    }
+                } {
                     // Pop immediately once materialized: `en_ref` now owns its
                     // WAL pin and `rm.recovery_enlistments` entry.
-                    let Some(entry) = pending.entries.pop_front() else {
+                    let Some(mut entry) = pending.entries.borrow_mut().pop_front() else {
                         break;
                     };
                     let mask = match entry.outcome {
@@ -2357,17 +2393,21 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                         Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
                     };
                     let mut clk = entry.virtual_clock;
-                    *active_arg = Some(entry.recovery_info);
-                    let (arg_len, arg_ptr) = match active_arg.as_mut() {
-                        Some(buf) if !buf.is_empty() => (buf.len() as u32, buf.as_mut_ptr().cast()),
-                        _ => (0, core::ptr::null_mut()),
+                    let (arg_len, arg_ptr) = if entry.recovery_info.is_empty() {
+                        (0, core::ptr::null_mut())
+                    } else {
+                        (
+                            entry.recovery_info.len() as u32,
+                            entry.recovery_info.as_mut_ptr().cast(),
+                        )
                     };
+                    active_arg.set(Some(entry.recovery_info));
                     // Keep our temporary reference alive inside `drop_on_unwind`
                     // across `cb` so synchronous `TmCommitComplete`/`TmRollbackComplete`
                     // releasing the RM's ownership reference cannot free `en` before
                     // `cb` returns, and an unwinding callback still releases the ref.
                     let en_ptr = en_ref.as_ptr();
-                    *active_en = Some(en_ref);
+                    active_en.set(Some(en_ref));
                     // SAFETY: invoke registered RM callback outside all locks via SEH.
                     // Do NOT log `Record::Forget` here: only `TmCommitComplete` /
                     // `TmRollbackComplete` / `TmReadOnlyEnlistment` forgets a recovered
@@ -2385,8 +2425,8 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
                             arg_ptr,
                         )
                     };
-                    *active_en = None;
-                    *active_arg = None;
+                    active_en.set(None);
+                    active_arg.set(None);
                 }
                 rm_ref.state.lock().recovered = true;
                 let mut clk = 0i64;
@@ -2413,10 +2453,10 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
         let mut pending = pending;
         let mut delivered = Vec::new();
         let mut first_err: Option<NTSTATUS> = None;
-        while let Some(entry) = pending.entries.front() {
+        while let Some(entry) = pending.entries.get_mut().front() {
             match materialize(&rm_ref, entry) {
                 Ok(_en) => {
-                    if let Some(entry) = pending.entries.pop_front() {
+                    if let Some(entry) = pending.entries.get_mut().pop_front() {
                         let mask = match entry.outcome {
                             Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
                             Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,

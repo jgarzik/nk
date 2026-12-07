@@ -526,7 +526,7 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
                 let status = unsafe {
                     seh::call(
                         call.routine,
-                        &[
+                        [
                             call.name.addr(),
                             call.kind as usize,
                             call.data.addr(),

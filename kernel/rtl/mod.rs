@@ -894,22 +894,6 @@ pub unsafe extern "C" fn RtlWalkFrameChain(
     0
 }
 
-/// `RtlRaiseException`: raise an exception record via SEH.
-///
-/// # Safety
-/// `record` points to a readable `EXCEPTION_RECORD`.
-pub unsafe extern "C" fn RtlRaiseException(record: *const nk_ntabi::seh::EXCEPTION_RECORD) -> ! {
-    let code = if record.is_null() {
-        0xC000_0001_u32
-    } else {
-        // SAFETY: per the contract.
-        unsafe { (*record).ExceptionCode }
-    };
-    // SAFETY: raises `code` through the SEH exception dispatcher.
-    unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(code as i32) };
-    crate::kd::bugcheck(format_args!("RtlRaiseException({code:#x}) returned"))
-}
-
 /// `RtlCopyMemoryNonTemporal`: copy `length` bytes from `source` to
 /// `destination` with non-temporal ordering fence (imported by `cdd.dll`).
 ///

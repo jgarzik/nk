@@ -321,9 +321,8 @@ fn flush_subsection(
         };
         hold
     };
-    let ss_hold = crate::ke::seh::drop_on_unwind(Some(ss_hold), |slot| {
-        let ss_hold = slot.as_ref().expect("SubsectionHold held");
-        let first_page = ss_hold.as_ref().first_page;
+    let first_page = ss_hold.as_ref().first_page;
+    let ss_hold = crate::ke::seh::drop_on_unwind(core::cell::RefCell::new(Some(ss_hold)), |slot| {
         let (mut j, mut alone_until) = (lo, lo);
         while j < hi {
             let most = if j < alone_until { 1 } else { WRITE_CLUSTER };
@@ -332,7 +331,9 @@ fn flush_subsection(
                 next: core::ptr::null_mut(),
                 event: event.as_mut_ptr(),
             };
-            let (start, view_va, frames_buf, nframes) =
+            let (start, view_va, frames_buf, nframes) = {
+                let borrow = slot.borrow();
+                let ss_hold = borrow.as_ref().expect("SubsectionHold held");
                 match gather(ss_hold, j, hi, most, &mut event, &mut waiter) {
                     Gathered::Run {
                         start,
@@ -341,6 +342,7 @@ fn flush_subsection(
                         len,
                     } => (start, view_va, frames, len),
                     Gathered::Busy(at) => {
+                        drop(borrow);
                         // Another write of the page is in flight: wait until it
                         // clears `WRITE_IN_PROGRESS` and signals `event`.
                         // SAFETY: `gather` initialised `event` and linked `waiter`
@@ -350,7 +352,8 @@ fn flush_subsection(
                         continue;
                     }
                     Gathered::Clean => break,
-                };
+                }
+            };
             let frames = &frames_buf[..nframes];
             let status = write(ca, file, first_page, view_va, start, frames, mdl);
             let bytes = (frames.len() * PAGE_SIZE) as u64;
@@ -365,7 +368,7 @@ fn flush_subsection(
             }
             j = start + frames.len();
         }
-        slot.take().expect("SubsectionHold held")
+        slot.borrow_mut().take().expect("SubsectionHold held")
     });
     let mut g = pfn::lock();
     ss_hold.release_locked(&mut g);

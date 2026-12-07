@@ -188,10 +188,12 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         }
     };
     if !callbacks.is_empty() {
-        seh::drop_on_unwind(callbacks, |callbacks| {
-            for slot_opt in callbacks.iter_mut() {
-                let Some((cb_addr, ctx_addr)) =
-                    slot_opt.as_ref().map(|(_, s)| (s.callback, s.context))
+        seh::drop_on_unwind(core::cell::RefCell::new(callbacks), |callbacks| {
+            let count = callbacks.borrow().len();
+            for idx in 0..count {
+                let Some((cb_addr, ctx_addr)) = callbacks.borrow()[idx]
+                    .as_ref()
+                    .map(|(_, s)| (s.callback, s.context))
                 else {
                     continue;
                 };
@@ -206,7 +208,8 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
                         &Guard::Nothing,
                     );
                 }
-                drop(slot_opt.take());
+                let done = callbacks.borrow_mut()[idx].take();
+                drop(done);
             }
         });
     }

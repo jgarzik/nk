@@ -154,10 +154,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
         let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().packets.drain(..).collect();
-        seh::drop_on_unwind(drained.into_iter(), |iter| {
-            for pkt in iter {
-                finish_mini_packet(pkt.mini_packet);
-            }
+        seh::for_each_drop_on_unwind(drained.into_iter(), |pkt| {
+            finish_mini_packet(pkt.mini_packet);
         });
         core::ptr::drop_in_place(iocp);
     }
@@ -313,11 +311,9 @@ impl IoCompletion {
                 unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
             }
         }
-        seh::drop_on_unwind(minis.into_iter(), |iter| {
-            for mp in iter {
-                // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
-                unsafe { finish_mini_packet(mp) };
-            }
+        seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
+            // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+            unsafe { finish_mini_packet(mp) };
         });
         n
     }

@@ -284,7 +284,7 @@ impl unsafe RtlGetThreadLangIdByIndex(*mut core::ffi::c_void, u32, *mut u16, u32
 partial unsafe RtlCapabilityCheckForSingleSessionSku(*mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut u8) -> nk_ntabi::status::NTSTATUS => rtl::RtlCapabilityCheckForSingleSessionSku
 partial safe_key RtlQueryPackageClaims(*mut core::ffi::c_void, *mut u16, *mut usize, *mut u16, *mut usize, *mut u8, *mut core::ffi::c_void, *mut u64) -> nk_ntabi::status::NTSTATUS => rtl::RtlQueryPackageClaims
 partial unsafe RtlWalkFrameChain(*mut *mut core::ffi::c_void, u32, u32) -> u32 => rtl::RtlWalkFrameChain
-impl unsafe RtlRaiseException(*const nk_ntabi::seh::EXCEPTION_RECORD) -> ! => rtl::RtlRaiseException
+impl entry RtlRaiseException => arch::seh::nk_entry_RtlRaiseException
 partial leaf unsafe LdrResFindResourceDirectory(*mut core::ffi::c_void, usize, usize, *mut *mut core::ffi::c_void, *mut u16, *mut u32, u32) -> nk_ntabi::status::NTSTATUS => rtl::image::LdrResFindResourceDirectory
 impl leaf unsafe vDbgPrintEx(u32, u32, *const u8, *const u64) -> nk_ntabi::status::NTSTATUS => rtl::print::vDbgPrintEx
 impl leaf unsafe vsprintf_s(*mut u8, usize, *const u8, *const u64) -> i32 => rtl::print::vsprintf_s
