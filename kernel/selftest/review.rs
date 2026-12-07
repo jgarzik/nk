@@ -2206,7 +2206,7 @@ fn ob_wait_multiple_abi() -> Result<(), &'static str> {
     let khandles = [nk_ntabi::ob::Handle::from_u64(kh)];
     // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` and restore unconditionally.
     let st_kern_in_user = unsafe {
-        let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+        let prev = crate::ke::thread::set_previous_mode(crate::svc::capture::PreviousMode::User);
         let r = ObWaitForMultipleObjects(
             1,
             khandles.as_ptr(),
@@ -2388,27 +2388,29 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         };
         // Verify `MmCreateSection` switches `KTHREAD.PreviousMode` to `KernelMode`
         // before calling down into filesystem/filter callbacks (both handle and object paths).
-        let check_sec_mode =
-            |fh_arg: nk_ntabi::ob::Handle, fo_arg: *mut nk_ntabi::io::FILE_OBJECT| -> i8 {
-                let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
-                MM_CREATE_SECTION_MODE.store(-1, Ordering::Release);
-                // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` around `MmCreateSection`.
-                unsafe {
-                    let prev = crate::ke::thread::set_previous_mode(nk_ntabi::io::USER_MODE);
-                    let _ = crate::mm::view::MmCreateSection(
-                        &raw mut sec_obj,
-                        0x000F_001F,
-                        core::ptr::null(),
-                        core::ptr::null(),
-                        0x02,        // PAGE_READONLY
-                        0x0800_0000, // SEC_COMMIT
-                        fh_arg,
-                        fo_arg,
-                    );
-                    crate::ke::thread::set_previous_mode(prev);
-                }
-                MM_CREATE_SECTION_MODE.load(Ordering::Acquire)
-            };
+        let check_sec_mode = |fh_arg: nk_ntabi::ob::Handle,
+                              fo_arg: *mut nk_ntabi::io::FILE_OBJECT|
+         -> i8 {
+            let mut sec_obj: *mut crate::mm::section::Section = core::ptr::null_mut();
+            MM_CREATE_SECTION_MODE.store(-1, Ordering::Release);
+            // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` around `MmCreateSection`.
+            unsafe {
+                let prev =
+                    crate::ke::thread::set_previous_mode(crate::svc::capture::PreviousMode::User);
+                let _ = crate::mm::view::MmCreateSection(
+                    &raw mut sec_obj,
+                    0x000F_001F,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0x02,        // PAGE_READONLY
+                    0x0800_0000, // SEC_COMMIT
+                    fh_arg,
+                    fo_arg,
+                );
+                crate::ke::thread::set_previous_mode(prev);
+            }
+            MM_CREATE_SECTION_MODE.load(Ordering::Acquire)
+        };
         let mode_by_handle =
             check_sec_mode(nk_ntabi::ob::Handle::from_u64(fh), core::ptr::null_mut());
         let mode_by_obj = check_sec_mode(nk_ntabi::ob::Handle::NULL, fref.as_ptr());
@@ -3289,7 +3291,6 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         NtSetInformationToken,
     };
     use crate::testhooks::with_user_previous_mode;
-    use nk_ntabi::io::USER_MODE;
     use nk_ntabi::ob::GENERIC_MAPPING;
     use nk_ntabi::se::PRIVILEGE_SET;
     use nk_ntabi::status::{
@@ -3524,7 +3525,9 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     });
     let _ = handle::close(h_low.as_u64());
     let _ = handle::close(h_tok.as_u64());
-    if seen_inside != KERNEL_MODE || restored != USER_MODE {
+    if seen_inside != crate::svc::capture::PreviousMode::Kernel
+        || restored != crate::svc::capture::PreviousMode::User
+    {
         return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
     }
     Ok(())
@@ -3861,8 +3864,12 @@ fn io_audit() -> Result<(), &'static str> {
     }
     // SAFETY: `m` describes `buf`; lock & map via MmMapMdl then test MmAdvanceMdl(6000).
     let res_mdl: Result<(), &'static str> = unsafe {
-        mdl::probe_and_lock(m, KERNEL_MODE, IO_MODIFY_ACCESS)
-            .map_err(|_| "probe_and_lock failed in io.audit")?;
+        mdl::probe_and_lock(
+            m,
+            crate::svc::capture::PreviousMode::Kernel,
+            IO_MODIFY_ACCESS,
+        )
+        .map_err(|_| "probe_and_lock failed in io.audit")?;
         static SAW_MAGIC: AtomicU32 = AtomicU32::new(0);
         /// # Safety
         /// Called by `MmMapMdl` with a valid temporary mapping of `m`.

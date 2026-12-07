@@ -55,6 +55,14 @@ fn caps() -> &'static XStateCaps {
     XSTATE_CAPS.try_get().unwrap_or(&DEFAULT_CAPS)
 }
 
+/// Hardware-supported `MXCSR_MASK` probed from `FXSAVE` on the BSP (defaults to
+/// `0xFFBF` if the CPU reports 0 per Intel SDM Vol. 1 §11.6.6). Preserves DAZ
+/// (bit 6) on CPUs that support it while rejecting reserved bits.
+#[inline]
+pub fn mxcsr_mask() -> u32 {
+    caps().mxcsr_mask
+}
+
 /// Packed CPU feature flags: bit 0 (`FEAT_SMAP`) is tested directly from
 /// assembly entry stubs and user-copy leaves before executing `stac`/`clac`
 /// so CPUs without SMAP never `#UD`.

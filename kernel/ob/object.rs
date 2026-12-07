@@ -2242,8 +2242,11 @@ pub unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
-pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
-    if mode == nk_ntabi::io::KERNEL_MODE {
+pub unsafe fn check_exclusive(
+    body: *mut u8,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<(), NTSTATUS> {
+    if mode.is_kernel() {
         return Ok(());
     }
     // SAFETY: per the contract.
@@ -2415,7 +2418,7 @@ struct PendingCreate {
     path: alloc::vec::Vec<u16>,
     attributes: u32,
     sd: Option<alloc::vec::Vec<u8>>,
-    probe_mode: i8,
+    probe_mode: crate::svc::capture::PreviousMode,
 }
 
 /// [`ObCreateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obcreateobject):
@@ -2449,13 +2452,12 @@ pub unsafe extern "C" fn ObCreateObject(
     if ty.is_nk_private() {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
+    let probe_mode = crate::svc::capture::PreviousMode::from_raw(probe_mode);
     // SAFETY: per the contract.
     let oa = match unsafe {
         crate::svc::capture::UserIn::new(
             object_attributes,
-            &crate::svc::capture::Requestor::from_mode(
-                crate::svc::capture::PreviousMode::from_raw(probe_mode),
-            ),
+            &crate::svc::capture::Requestor::from_mode(probe_mode),
         )
         .capture_oa()
     } {
@@ -2550,7 +2552,7 @@ pub unsafe extern "C" fn ObInsertObject(
             alloc::vec::Vec::new(),
             0,
             None,
-            nk_ntabi::io::KERNEL_MODE,
+            crate::svc::capture::PreviousMode::Kernel,
         ),
     };
     let start = if path.is_empty() {
@@ -2561,9 +2563,7 @@ pub unsafe extern "C" fn ObInsertObject(
             super::resolve_namespace_root(
                 root,
                 false,
-                &crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(probe_mode),
-                ),
+                &crate::svc::capture::Requestor::from_mode(probe_mode),
             )
         };
         match res {
@@ -2571,7 +2571,8 @@ pub unsafe extern "C" fn ObInsertObject(
             Err(st) => {
                 if crate::kd::trace_miss() {
                     crate::kd::print(format_args!(
-                        "ob-insert-err: resolve_root root={root:p} mode={probe_mode} st={:#x}\n",
+                        "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
+                        probe_mode.as_i8(),
                         st as u32
                     ));
                 }
@@ -2655,7 +2656,7 @@ pub unsafe extern "C" fn ObInsertObject(
                 ty,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
-                crate::svc::capture::PreviousMode::from_raw(probe_mode),
+                probe_mode,
             )
         };
         drop(start);
@@ -2707,10 +2708,8 @@ pub unsafe extern "C" fn ObInsertObject(
         unsafe { new_object.write_unaligned(target.cast()) };
     }
     if !handle.is_null() {
-        let kernel_handle = super::handle::is_kernel_handle_open_raw(
-            probe_mode == nk_ntabi::io::KERNEL_MODE,
-            attributes,
-        );
+        let kernel_handle =
+            super::handle::is_kernel_handle_open_raw(probe_mode.is_kernel(), attributes);
         // SAFETY: `target` is live (and name-pinned while `existing_ref` is held).
         let opened = unsafe {
             super::handle::open_with(
@@ -3372,7 +3371,7 @@ impl<T> ObRef<T> {
         force_access_check: bool,
     ) -> Result<u32, NTSTATUS> {
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        unsafe { super::check_access(self.body, desired, mode.as_i8(), force_access_check) }
+        unsafe { super::check_access(self.body, desired, mode, force_access_check) }
     }
 
     /// Replace this object's security descriptor with a self-relative copy of `sd`.

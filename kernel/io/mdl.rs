@@ -551,10 +551,9 @@ impl Drop for IoLockedMdl {
 /// `mdl` must be a live MDL whose pages are not already locked.
 pub unsafe fn probe_and_lock(
     mdl: *mut MDL,
-    access_mode: i8,
+    mode: PreviousMode,
     operation: u32,
 ) -> Result<(), NTSTATUS> {
-    let mode = PreviousMode::from_raw(access_mode);
     // SAFETY: per the contract.
     unsafe {
         if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
@@ -641,7 +640,11 @@ unsafe extern "C" fn nk_probe_and_lock_pages(
 ) {
     // SAFETY: per the contract; the context is the caller's.
     unsafe {
-        if let Err(status) = probe_and_lock(mdl, access_mode, operation) {
+        if let Err(status) = probe_and_lock(
+            mdl,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
+            operation,
+        ) {
             seh::raise(context, status as u32, seh::EXCEPTION_NONCONTINUABLE, &[]);
         }
     }
@@ -1251,7 +1254,11 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
     // before we raise.
     let result = unsafe {
         crate::ps::process::with_attached_process(&*process, || {
-            probe_and_lock(mdl, access_mode, operation)
+            probe_and_lock(
+                mdl,
+                crate::svc::capture::PreviousMode::from_raw(access_mode),
+                operation,
+            )
         })
     };
     if let Err(status) = result {

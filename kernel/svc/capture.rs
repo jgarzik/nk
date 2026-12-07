@@ -48,7 +48,7 @@ impl PreviousMode {
     /// Current thread's authoritative `KTHREAD.PreviousMode`.
     #[inline]
     pub fn current() -> Self {
-        Self::from_raw(thread::previous_mode())
+        thread::previous_mode()
     }
 
     /// Raw NT `KPROCESSOR_MODE` representation (`0` or `1`).
@@ -92,7 +92,7 @@ impl<'s> Requestor<'s> {
     #[inline]
     pub(in crate::svc) fn from_current_thread() -> Self {
         Self {
-            mode: PreviousMode::from_raw(thread::previous_mode()),
+            mode: thread::previous_mode(),
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -275,16 +275,11 @@ pub(in crate::svc) unsafe fn write<T: IntoBytes>(
     user::write_pod_user(user_ptr, &value).map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
-/// Write an [`IO_STATUS_BLOCK`] to `ptr` with its 4-byte inter-field padding
-/// deterministically zeroed so kernel stack contents are never read or leaked.
-///
-/// # Safety
-/// For `KernelMode`, `ptr` must be valid for writing `size_of::<IO_STATUS_BLOCK>()` bytes.
-pub(in crate::svc) unsafe fn write_iosb(
-    ptr: *mut IO_STATUS_BLOCK,
-    iosb: IO_STATUS_BLOCK,
-    mode: PreviousMode,
-) -> Result<(), NTSTATUS> {
+/// Encode an [`IO_STATUS_BLOCK`] into 16 little-endian bytes with its 4-byte
+/// inter-field padding deterministically zeroed so kernel stack contents are
+/// never read or leaked.
+#[inline]
+pub fn encode_iosb(iosb: IO_STATUS_BLOCK) -> [u8; 16] {
     const _: () = {
         assert!(size_of::<IO_STATUS_BLOCK>() == 16);
         assert!(offset_of!(IO_STATUS_BLOCK, Status) == 0);
@@ -293,8 +288,7 @@ pub(in crate::svc) unsafe fn write_iosb(
     let mut buf = [0u8; 16];
     buf[0..4].copy_from_slice(&iosb.Status.to_le_bytes());
     buf[8..16].copy_from_slice(&iosb.Information.to_le_bytes());
-    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
-    unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
+    buf
 }
 
 /// Encode a [`UNICODE_STRING`] into 16 little-endian bytes with its 4-byte
@@ -651,6 +645,35 @@ impl CapturedObjectAttributes {
 }
 
 pub use nk_ntabi::UserVa;
+
+/// Windows 10 `NtContinueEx` `ContinueArgument` parameter: either a legacy
+/// boolean (`0`/`1`) or a pointer to a caller `KCONTINUE_ARGUMENT`.
+///
+/// Decoded once at the syscall boundary so architecture `continue_ex` handlers
+/// never inspect raw user buffer addresses to distinguish booleans from pointers.
+pub enum UserContinueArg<'s> {
+    /// Legacy boolean `TestAlert` (`0` = false, `1` = true).
+    TestAlert(bool),
+    /// Pointer to a caller-supplied [`nk_ntabi::user::KCONTINUE_ARGUMENT`].
+    Argument(UserIn<'s, nk_ntabi::user::KCONTINUE_ARGUMENT>),
+}
+
+impl<'s> UserContinueArg<'s> {
+    /// Resolve whether `NtContinueEx` requested alert / user-APC testing.
+    #[inline]
+    pub fn test_alert(self) -> Result<bool, NTSTATUS> {
+        match self {
+            Self::TestAlert(flag) => Ok(flag),
+            Self::Argument(arg_in) => {
+                let arg = arg_in.read()?;
+                Ok(
+                    (arg.ContinueFlags & nk_ntabi::user::KCONTINUE_FLAG_TEST_ALERT) != 0
+                        || arg.ContinueType == nk_ntabi::user::KCONTINUE_APC,
+                )
+            }
+        }
+    }
+}
 
 /// Optional pointer parameter whose feature is not yet implemented.
 ///
@@ -1366,8 +1389,9 @@ impl<'s> UserOut<'s, IO_STATUS_BLOCK> {
     /// Fault-protected write of `IO_STATUS_BLOCK`, zeroing its 4-byte inter-field padding.
     #[inline]
     pub fn write_iosb(self, value: IO_STATUS_BLOCK) -> Result<(), NTSTATUS> {
+        let buf = encode_iosb(value);
         // SAFETY: `UserOut` invariant for kernel; rejects null and probes/fault-copies for user.
-        unsafe { write_iosb(self.ptr, value, self.rq.mode()) }
+        unsafe { copy_to_caller(self.ptr.cast::<u8>(), &buf, self.rq.mode()) }
     }
 
     /// Raw `IO_STATUS_BLOCK` pointer for async IRP completion registration.
@@ -2613,14 +2637,11 @@ pub fn self_test() -> Result<(), &'static str> {
         unsafe {
             copy_to_caller(iosb_ptr.cast::<u8>(), &[0xBBu8; 16], PreviousMode::User)
                 .map_err(|_| "poison IO_STATUS_BLOCK failed")?;
-            write_iosb(
-                iosb_ptr,
-                IO_STATUS_BLOCK {
-                    Status: STATUS_SUCCESS,
-                    Information: 0x1234,
-                },
-                PreviousMode::User,
-            )
+            let rq_u = Requestor::from_mode(PreviousMode::User);
+            UserOut::new(iosb_ptr, &rq_u).write_iosb(IO_STATUS_BLOCK {
+                Status: STATUS_SUCCESS,
+                Information: 0x1234,
+            })
         }
         .map_err(|_| "write_iosb failed")?;
         let mut iosb_raw = [0u8; 16];

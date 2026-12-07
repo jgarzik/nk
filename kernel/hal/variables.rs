@@ -188,7 +188,7 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
     value_length: *mut u32,
     attributes: *mut u32,
 ) -> NTSTATUS {
-    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
+    if !crate::ke::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     remaining_storage: *mut u64,
     maximum_variable_size: *mut u64,
 ) -> NTSTATUS {
-    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
+    if !crate::ke::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {

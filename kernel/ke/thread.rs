@@ -1192,17 +1192,18 @@ pub fn current() -> *mut Thread {
     pcr::current_thread().cast()
 }
 
-/// The current thread's `KTHREAD.PreviousMode` (`0` = `KernelMode`,
-/// `1` = `UserMode`). Returns `KERNEL_MODE` during early boot before
-/// the idle thread is installed.
-pub fn previous_mode() -> i8 {
+/// The current thread's `KTHREAD.PreviousMode` (`Kernel` or `User`).
+/// Returns `PreviousMode::Kernel` during early boot before the idle thread
+/// is installed.
+pub fn previous_mode() -> crate::svc::capture::PreviousMode {
     let me = current();
     if me.is_null() {
-        return nk_ntabi::io::KERNEL_MODE;
+        return crate::svc::capture::PreviousMode::Kernel;
     }
     // SAFETY: `me` is the running thread; only this thread reads or
     // modifies its own `PreviousMode`.
-    unsafe { field::<i8>(me, layout::PREVIOUS_MODE).read() }
+    let raw = unsafe { field::<i8>(me, layout::PREVIOUS_MODE).read() };
+    crate::svc::capture::PreviousMode::from_raw(raw)
 }
 
 /// Set the current thread's `KTHREAD.PreviousMode`, returning its
@@ -1213,17 +1214,19 @@ pub fn previous_mode() -> i8 {
 /// harnesses) may alter `PreviousMode`. Flipping `PreviousMode` to
 /// `KernelMode` while holding user-supplied pointers or handles bypasses
 /// probe and access checks.
-pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
+pub(crate) unsafe fn set_previous_mode(
+    mode: crate::svc::capture::PreviousMode,
+) -> crate::svc::capture::PreviousMode {
     let me = current();
     if me.is_null() {
-        return nk_ntabi::io::KERNEL_MODE;
+        return crate::svc::capture::PreviousMode::Kernel;
     }
     // SAFETY: `me` is the running thread; only this thread writes its
     // own `PreviousMode`.
     unsafe {
         let slot = field::<i8>(me, layout::PREVIOUS_MODE);
-        let old = slot.read();
-        slot.write(mode);
+        let old = crate::svc::capture::PreviousMode::from_raw(slot.read());
+        slot.write(mode.as_i8());
         old
     }
 }
@@ -1237,7 +1240,7 @@ pub(crate) unsafe fn set_previous_mode(mode: i8) -> i8 {
 /// running untrusted user-supplied pointers or handles under `KernelMode`
 /// bypasses probe and handle-access checks.
 pub unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
-    struct RestoreMode(i8);
+    struct RestoreMode(crate::svc::capture::PreviousMode);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
             // SAFETY: restoring the thread's prior `PreviousMode` on exit or unwind.
@@ -1245,7 +1248,7 @@ pub unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
         }
     }
     // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
-    let saved = unsafe { set_previous_mode(nk_ntabi::io::KERNEL_MODE) };
+    let saved = unsafe { set_previous_mode(crate::svc::capture::PreviousMode::Kernel) };
     super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
 }
 
@@ -1253,7 +1256,7 @@ pub unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
 /// the current thread's `KTHREAD.PreviousMode`.
 #[allow(non_snake_case)]
 pub extern "C" fn ExGetPreviousMode() -> i8 {
-    previous_mode()
+    previous_mode().as_i8()
 }
 
 #[cfg(feature = "selftest")]

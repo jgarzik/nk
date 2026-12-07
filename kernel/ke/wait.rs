@@ -36,10 +36,10 @@
 use super::object::{self, ObjectLock};
 use super::{dpc, irql, thread, time, timer};
 use crate::arch;
+use crate::svc::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use nk_ke::wait::MAXIMUM_WAIT_OBJECTS;
-use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_NOTIFICATION_OBJECT, EVENT_SYNCHRONIZATION_OBJECT, KEVENT, KSEMAPHORE,
     KWAIT_BLOCK, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
@@ -113,10 +113,15 @@ unsafe fn withdraw(object: *mut DISPATCHER_HEADER, block: *mut KWAIT_BLOCK) {
 /// Whether an alert in `mode` is waiting for `thread`.
 ///
 /// # Safety
-/// `thread` is a live thread; `mode` is a processor mode, 0 or 1.
-unsafe fn alerted<'a>(thread: *mut thread::Thread, mode: i8) -> &'a AtomicU8 {
-    // SAFETY: per the contract: a byte of the thread's block.
-    unsafe { AtomicU8::from_ptr(thread::object_field(thread, ALERTED + mode as usize)) }
+/// `thread` is a live thread.
+unsafe fn alerted<'a>(thread: *mut thread::Thread, mode: PreviousMode) -> &'a AtomicU8 {
+    // SAFETY: per the contract: a byte of the thread's block (`mode` is 0 or 1).
+    unsafe {
+        AtomicU8::from_ptr(thread::object_field(
+            thread,
+            ALERTED + mode.as_i8() as usize,
+        ))
+    }
 }
 
 /// The thread's `MiscFlags`.
@@ -138,18 +143,19 @@ unsafe fn misc_flags<'a>(thread: *mut thread::Thread) -> &'a AtomicU32 {
 /// # Safety
 /// `me` is the running thread, at `DISPATCH_LEVEL`, its wait begun and
 /// no object lock held.
-unsafe fn alertable_wait_begins(me: *mut thread::Thread, mode: i8) -> bool {
+unsafe fn alertable_wait_begins(me: *mut thread::Thread, mode: PreviousMode) -> bool {
     // SAFETY: per the contract; the thread's own lock covers its alert
     // state.
     unsafe {
         let _lock = ObjectLock::take(me.cast());
         if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
-            || (mode != KERNEL_MODE && alerted(me, KERNEL_MODE).swap(0, Ordering::Relaxed) != 0)
+            || (!mode.is_kernel()
+                && alerted(me, PreviousMode::Kernel).swap(0, Ordering::Relaxed) != 0)
         {
             return true;
         }
         AtomicU8::from_ptr(thread::object_field::<u8>(me, WAIT_MODE))
-            .store(mode as u8, Ordering::Release);
+            .store(mode.as_i8() as u8, Ordering::Release);
         misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
         // SeqCst: pairs with `KeInsertQueueApc`'s fence before `interrupt_for_user_apc`.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -219,7 +225,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
     unsafe {
         let (was, asleep) = {
             let _lock = ObjectLock::take(thread.cast());
-            let waiting = alerted(thread, raw);
+            let waiting = alerted(thread, mode);
             if waiting.load(Ordering::Relaxed) != 0 {
                 (true, false)
             } else {
@@ -280,7 +286,7 @@ pub unsafe fn wait_as(
             false,
             timeout,
             blocks,
-            wait_mode.as_i8(),
+            wait_mode,
             alertable,
         )
     }
@@ -311,7 +317,7 @@ pub unsafe fn wait_objects(
             all,
             timeout,
             blocks,
-            alert.map_or(KERNEL_MODE, crate::svc::capture::PreviousMode::as_i8),
+            alert.unwrap_or(PreviousMode::Kernel),
             alert.is_some(),
         )
     }
@@ -369,12 +375,12 @@ pub unsafe fn wait_objects_as(
     all: bool,
     timeout: Option<i64>,
     blocks: *mut KWAIT_BLOCK,
-    wait_mode: i8,
+    wait_mode: PreviousMode,
     alertable: bool,
 ) -> u32 {
     let alert = alertable.then_some(wait_mode);
     let old = irql::current();
-    let user_interruptible = old == irql::PASSIVE_LEVEL && wait_mode != KERNEL_MODE;
+    let user_interruptible = old == irql::PASSIVE_LEVEL && !wait_mode.is_kernel();
     if old > irql::DISPATCH_LEVEL {
         must_be_able_to_block(old);
     }
@@ -425,7 +431,7 @@ pub unsafe fn wait_objects_as(
             // SAFETY: `me` is the running thread at `DISPATCH_LEVEL` with no object lock held.
             if unsafe { alertable_wait_begins(me, mode) } {
                 let _ = register.claim_self(STATUS_ALERTED);
-            } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty() {
+            } else if mode.is_user() && !super::apc::user_queue_empty() {
                 super::apc::set_user_pending();
                 let _ = register.claim_self(nk_ntabi::status::STATUS_USER_APC as u32);
             }
@@ -1260,7 +1266,7 @@ pub unsafe extern "C" fn KeWaitForMultipleObjects(
             wait_block_array
         };
         let timeout = (!timeout.is_null()).then(|| timeout.read_unaligned());
-        let mode = i8::from(wait_mode != KERNEL_MODE);
+        let mode = PreviousMode::from_raw(wait_mode);
         wait_objects_as(objects, all, timeout, blocks, mode, alertable != 0) as i32
     }
 }
@@ -1869,7 +1875,7 @@ mod embedded_tests {
             // With an empty user APC queue, `interrupt_for_user_apc` must NOT
             // claim an alertable UserMode wait or mark user APCs pending.
             reg.begin();
-            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let empty_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
             alertable_wait_over(me);
@@ -1885,7 +1891,7 @@ mod embedded_tests {
                 0,
             ) != 0;
             reg.begin();
-            let _ = alertable_wait_begins(me, KERNEL_MODE);
+            let _ = alertable_wait_begins(me, PreviousMode::Kernel);
             let _ = interrupt_for_user_apc(me);
             let kern_alert_unclaimed = reg.status().is_none();
             alertable_wait_over(me);
@@ -1896,7 +1902,7 @@ mod embedded_tests {
             // If another waker already claimed the wait register before
             // `alertable_wait_over`, `interrupt_for_user_apc` loses the claim
             // race and must NOT spuriously set `UserApcPendingAll`.
-            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = reg.claim_self(0);
             let _ = interrupt_for_user_apc(me);
             let lost_race_not_pending = !crate::ke::apc::user_pending();
@@ -1904,7 +1910,7 @@ mod embedded_tests {
             reg.finish();
 
             reg.begin();
-            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32)
                 && crate::ke::apc::user_pending();
@@ -1919,7 +1925,7 @@ mod embedded_tests {
             let _ = crate::ke::apc::pop_user_apc();
             let old2 = irql::raise_to(irql::DISPATCH_LEVEL);
             reg.begin();
-            let _ = alertable_wait_begins(me, nk_ntabi::io::USER_MODE);
+            let _ = alertable_wait_begins(me, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let removed_unclaimed = reg.status().is_none() && !crate::ke::apc::user_pending();
             alertable_wait_over(me);

@@ -33,7 +33,8 @@ use crate::ex::pushlock::PushLock;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::svc::capture::{
-    CapturedObjectAttributes, Requestor, UserIn, UserInBuf, UserInOutBuf, UserOut, UserOutBuf,
+    CapturedObjectAttributes, PreviousMode, Requestor, UserIn, UserInBuf, UserInOutBuf, UserOut,
+    UserOutBuf,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -759,10 +760,10 @@ struct KeyParseContext<'a> {
 fn backup_restore_rights(
     options: u32,
     desired: u32,
-    mode: i8,
+    mode: PreviousMode,
     token: Option<&nk_se::token::Token>,
 ) -> u32 {
-    if (options & REG_OPTION_BACKUP_RESTORE) == 0 || mode == nk_ntabi::io::KERNEL_MODE {
+    if (options & REG_OPTION_BACKUP_RESTORE) == 0 || mode.is_kernel() {
         return 0;
     }
     let owned_tok;
@@ -869,7 +870,7 @@ pub unsafe extern "C" fn parse_key(
             ctx.class,
             ctx.explicit_sd,
             ctx.caller_token,
-            access_mode,
+            PreviousMode::from_raw(access_mode),
         ) {
             Ok((key, is_new, sd)) => {
                 ctx.is_new = is_new;
@@ -915,8 +916,12 @@ pub unsafe extern "C" fn parse_key(
             let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
             // SAFETY: `access_state` is a valid `ACCESS_STATE` from `open_by_name`.
             let remaining = unsafe { (&raw const (*as_ptr).RemainingDesiredAccess).read() };
-            let priv_rights =
-                backup_restore_rights(ctx.options, remaining, access_mode, ctx.caller_token);
+            let priv_rights = backup_restore_rights(
+                ctx.options,
+                remaining,
+                PreviousMode::from_raw(access_mode),
+                ctx.caller_token,
+            );
             if priv_rights != 0 {
                 // SAFETY: `access_state` is a valid `ACCESS_STATE`; update via raw pointers
                 // rather than creating `&mut ACCESS_STATE` over a caller-owned struct.
@@ -1506,7 +1511,7 @@ fn create_below_id(
     class: &[u8],
     explicit_sd: Result<Option<&crate::se::Copies>, NTSTATUS>,
     caller_token: Option<&nk_se::token::Token>,
-    mode: i8,
+    mode: PreviousMode,
 ) -> Result<(KeyId, bool, Option<Vec<u8>>), NTSTATUS> {
     let now = now();
     let mut hive = HIVE.lock();
@@ -1544,7 +1549,7 @@ fn create_below_id(
                         // A non-empty ancestor SD that fails parsing must fail
                         // closed for UserMode callers (unless SeRestorePrivilege
                         // backup/restore bypass applies).
-                        if mode != nk_ntabi::io::KERNEL_MODE
+                        if mode.is_user()
                             && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
                                 & KEY_CREATE_SUB_KEY)
                                 == 0
@@ -1569,7 +1574,7 @@ fn create_below_id(
             // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
             // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
             // with `SeRestorePrivilege`).
-            if mode != nk_ntabi::io::KERNEL_MODE
+            if mode.is_user()
                 && let Some(ref pparts) = parent_parts
                 && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
                     & KEY_CREATE_SUB_KEY)
@@ -1604,7 +1609,7 @@ fn create_below_id(
                 token: tok,
                 is_directory: true,
                 mapping,
-                kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
+                kernel_mode: mode.is_kernel(),
             }) {
                 Ok(bytes) => Some(bytes),
                 Err(assign_err) => {
@@ -2287,7 +2292,7 @@ mod embedded_tests {
             &[],
             Ok(None),
             Some(&anon_tok),
-            nk_ntabi::io::USER_MODE,
+            PreviousMode::User,
         );
         {
             let mut live = HIVE.lock();

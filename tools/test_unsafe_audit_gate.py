@@ -570,6 +570,28 @@ class UnsafeAuditGateTests(unittest.TestCase):
             )
             self.assertEqual(errs_ok, [])
 
+    def test_mode_lowering_excludes_extern_abi_but_catches_interior_and_bodies(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/foo/abi_only.rs": (
+                        'unsafe extern "C" { pub fn nk_entry(access_mode: i8); }\n'
+                        'pub unsafe extern "C" fn DdiExport(access_mode: i8) -> i32 { 0 }\n'
+                    ),
+                    "kernel/bar/bad_interior.rs": (
+                        'pub unsafe extern "C" fn DdiWithBadBody(access_mode: i8) {\n'
+                        "    let _ = Mode::Kernel;\n"
+                        "}\n"
+                        "fn interior_helper(mode: i8) {}\n"
+                        "struct BadStruct { probe_mode: i8 }\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["mode_lowering"], 0)
+            self.assertEqual(prod["bar"]["mode_lowering"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,8 +28,9 @@ use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
 use capture::{
     CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec, PsAttrListSpec, Requestor,
-    TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserCounted, UserCountedInOut, UserIn,
-    UserInBuf, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
+    TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserContinueArg, UserCounted,
+    UserCountedInOut, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserOutBuf,
+    UserSelfDelimited, UserVa,
 };
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
@@ -323,6 +324,10 @@ impl<S: CountedSpec> SyscallSlot for UserCountedInOut<'_, S> {
     type Raw = *mut c_void;
 }
 
+impl SyscallSlot for UserContinueArg<'_> {
+    type Raw = *const c_void;
+}
+
 impl SyscallSlot for UserVa {
     type Raw = *mut c_void;
 }
@@ -417,6 +422,19 @@ impl<'s, S: CountedSpec> SyscallArg<'s> for UserCountedInOut<'s, S> {
     unsafe fn wrap(raw: *mut c_void, rq: &'s Requestor<'s>) -> Self {
         // SAFETY: per the contract.
         unsafe { UserCountedInOut::from_raw(raw.cast(), rq) }
+    }
+}
+
+impl<'s> SyscallArg<'s> for UserContinueArg<'s> {
+    #[inline(always)]
+    unsafe fn wrap(raw: *const c_void, rq: &'s Requestor<'s>) -> Self {
+        match raw.addr() {
+            0 => UserContinueArg::TestAlert(false),
+            1 => UserContinueArg::TestAlert(true),
+            // SAFETY: non-boolean `ContinueArgument` points to caller
+            // `KCONTINUE_ARGUMENT` under `NtContinueEx`'s pointer contract.
+            _ => UserContinueArg::Argument(unsafe { UserIn::new(raw.cast(), rq) }),
+        }
     }
 }
 
@@ -1631,7 +1649,7 @@ register_services! {
     );
     typed Implemented, NtContinueEx => crate::arch::continue_ex, ZwContinueEx(
         context_record: UserIn<'_, crate::arch::seh::Context>,
-        continue_argument: UserInBuf<'_>[24],
+        continue_argument: UserContinueArg<'_>,
     );
     typed Partial, NtCreateThreadEx => crate::ps::info::create_thread_ex, ZwCreateThreadEx(
         thread_handle: UserOut<'_, nk_ntabi::ob::Handle>,

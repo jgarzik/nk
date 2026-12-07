@@ -1435,7 +1435,7 @@ nk_user_stub_cb_end:
         use crate::svc::zw;
         use core::ffi::c_void;
         use nk_mm::protect::*;
-        use nk_ntabi::io::{IO_WRITE_ACCESS, USER_MODE};
+        use nk_ntabi::io::IO_WRITE_ACCESS;
         use nk_ntabi::ke::KAPC_STATE;
         use nk_ntabi::mm::{
             MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER,
@@ -1638,7 +1638,11 @@ nk_user_stub_cb_end:
                 if mdl.is_null() {
                     return Err("IoAllocateMdl failed");
                 }
-                let lock_res = probe_and_lock(mdl, USER_MODE, IO_WRITE_ACCESS);
+                let lock_res = probe_and_lock(
+                    mdl,
+                    crate::svc::capture::PreviousMode::User,
+                    IO_WRITE_ACCESS,
+                );
                 if lock_res.is_ok() {
                     MmUnlockPages(mdl);
                 }

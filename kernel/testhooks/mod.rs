@@ -14,7 +14,7 @@ pub use crate::rt::{unwatch, watch};
 /// caller was already in `USER_MODE`, restoring `old` leaves it in `USER_MODE`)
 /// and the internal guard cannot be leaked via `core::mem::forget`.
 pub fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(i8);
+    struct Restore(crate::svc::capture::PreviousMode);
     impl Drop for Restore {
         fn drop(&mut self) {
             // SAFETY: restoring prior `PreviousMode` saved in `with_user_previous_mode`.
@@ -23,7 +23,9 @@ pub fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
     }
     // SAFETY: lowering `PreviousMode` to `USER_MODE` for the duration of `f`;
     // `drop_on_unwind` restores `old` on both normal return and SEH unwind.
-    let guard = Restore(unsafe { crate::ke::thread::set_previous_mode(nk_ntabi::io::USER_MODE) });
+    let guard = Restore(unsafe {
+        crate::ke::thread::set_previous_mode(crate::svc::capture::PreviousMode::User)
+    });
     crate::ke::seh::drop_on_unwind(guard, |_| f())
 }
 

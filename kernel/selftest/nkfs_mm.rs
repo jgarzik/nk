@@ -332,7 +332,8 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
             if mdl.is_null() {
                 return Err("no MDL");
             }
-            let locked = crate::io::mdl::probe_and_lock(mdl, 0, 0);
+            let locked =
+                crate::io::mdl::probe_and_lock(mdl, crate::svc::capture::PreviousMode::Kernel, 0);
             let held = flush::page_of_file(sop, (VIEW + 0x5000) as u64);
             let purge = flush::purge_section(sop, None, false);
             if locked.is_ok() {

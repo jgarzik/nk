@@ -17,8 +17,7 @@ use crate::ke::seh::{self, Guard};
 use crate::mm::cache::{self, Resident};
 use nk_ntabi::cc::FO_WRITE_THROUGH;
 use nk_ntabi::io::{
-    FAST_IO_DISPATCH, FILE_OBJECT, IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, KERNEL_MODE,
-    MDL,
+    FAST_IO_DISPATCH, FILE_OBJECT, IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, MDL,
 };
 use nk_ntabi::status::*;
 
@@ -67,7 +66,9 @@ fn lock_range(
                         return Err(STATUS_INSUFFICIENT_RESOURCES);
                     }
                     // SAFETY: a fresh MDL of the view's pages.
-                    match unsafe { probe_and_lock(mdl, KERNEL_MODE, operation) } {
+                    match unsafe {
+                        probe_and_lock(mdl, crate::svc::capture::PreviousMode::Kernel, operation)
+                    } {
                         Ok(()) => Ok(mdl),
                         Err(status) => {
                             // SAFETY: ours, not locked.

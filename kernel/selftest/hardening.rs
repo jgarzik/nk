@@ -984,7 +984,9 @@ mod x64 {
                         size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>() as u32;
                     kparams.Length = kparams.MaximumLength;
                     let mut out_u: *mut c_void = core::ptr::null_mut();
-                    let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let prev = crate::ke::thread::set_previous_mode(
+                        crate::svc::capture::PreviousMode::User,
+                    );
                     let st_u = crate::ps::create::PsCaptureUserProcessParameters(
                         &raw mut out_u,
                         (&raw const kparams).cast(),
@@ -1034,7 +1036,9 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let prev2 = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let prev2 = crate::ke::thread::set_previous_mode(
+                        crate::svc::capture::PreviousMode::User,
+                    );
                     let st_ioc_u = crate::io::zwfile::IoCreateFile(
                         &raw mut h_u,
                         0x0010_0000, // SYNCHRONIZE
@@ -2222,7 +2226,11 @@ nk_harden_ss_end:
                 return Err("IoAllocateMdl failed");
             }
             // SAFETY: `m` is a newly allocated unlocked MDL.
-            if unsafe { mdl::probe_and_lock(m, USER_MODE, IO_READ_ACCESS) }.is_err() {
+            if unsafe {
+                mdl::probe_and_lock(m, crate::svc::capture::PreviousMode::User, IO_READ_ACCESS)
+            }
+            .is_err()
+            {
                 // SAFETY: `m` is unlocked.
                 unsafe { mdl::IoFreeMdl(m) };
                 return Err("probe_and_lock(user page) failed");
@@ -6506,7 +6514,12 @@ nk_harden_ss_end:
             } else {
                 // SAFETY: `mdl` describes the live mapped page at `view_base`.
                 let ok = unsafe {
-                    crate::io::mdl::probe_and_lock(mdl, nk_ntabi::io::KERNEL_MODE, 0).is_ok()
+                    crate::io::mdl::probe_and_lock(
+                        mdl,
+                        crate::svc::capture::PreviousMode::Kernel,
+                        0,
+                    )
+                    .is_ok()
                 };
                 if ok {
                     // SAFETY: `mdl` was just locked above.
@@ -6901,7 +6914,7 @@ nk_harden_ss_end:
                                 let denied = crate::ob::check_access(
                                     th.cast(),
                                     0x1,
-                                    nk_ntabi::io::USER_MODE,
+                                    crate::svc::capture::PreviousMode::User,
                                     true,
                                 ) == Err(STATUS_ACCESS_DENIED);
                                 crate::ob::object::dereference(th.cast());

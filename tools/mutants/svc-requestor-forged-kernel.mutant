@@ -4,5 +4,5 @@
 scenario: x86_64-user-hardening
 fails: scenario
 file: kernel/svc/capture.rs
-replace:             mode: PreviousMode::from_raw(thread::previous_mode()),
+replace:             mode: thread::previous_mode(),
 with:             mode: PreviousMode::Kernel,

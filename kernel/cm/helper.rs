@@ -44,7 +44,7 @@ unsafe fn on_key(
             &[],
             Ok(None),
             None,
-            nk_ntabi::io::KERNEL_MODE,
+            crate::svc::capture::PreviousMode::Kernel,
         )
         .map(|(key, _, _)| key)
     } else {

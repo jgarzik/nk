@@ -221,7 +221,7 @@ unsafe fn access_check_with_token(
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
     mapping: *const GENERIC_MAPPING,
-    access_mode: i8,
+    access_mode: crate::svc::capture::PreviousMode,
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
@@ -235,7 +235,7 @@ unsafe fn access_check_with_token(
         let Some(tok) = tok else {
             return 0;
         };
-        let kernel_mode = access_mode == KERNEL_MODE;
+        let kernel_mode = access_mode.is_kernel();
         let copies = if kernel_mode {
             Copies::empty()
         } else if sd.is_null() {
@@ -349,7 +349,7 @@ pub unsafe extern "C" fn SeAccessCheckFromState(
             previously_granted,
             privileges,
             mapping,
-            access_mode,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -403,7 +403,7 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
             previously_granted,
             privileges,
             mapping,
-            access_mode,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -426,7 +426,7 @@ pub unsafe fn check_current_subject_with_prev(
     mapping: *const GENERIC_MAPPING,
     desired: u32,
     previously_granted: u32,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
@@ -439,7 +439,7 @@ pub unsafe fn check_current_subject_with_prev(
             m
         }
     };
-    if mode == KERNEL_MODE && !force_access_check {
+    if mode.is_kernel() && !force_access_check {
         return Ok(expand_max(mapped) | previously_granted);
     }
     if sd.is_null() {

@@ -10,7 +10,6 @@ use crate::svc::{self, MAX_SYSCALL_ARGS, capture};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use nk_ntabi::io::USER_MODE;
 use nk_ntabi::seh::arm64::{
     CONTEXT, CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER,
 };
@@ -523,21 +522,13 @@ pub fn continue_thread(
 pub fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
-    continue_argument: capture::UserInBuf<'_>,
+    continue_argument: capture::UserContinueArg<'_>,
 ) -> NtResult {
     if context_record.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
-    let test_alert = match continue_argument.addr() {
-        0 => false,
-        1 => true,
-        _ => {
-            let arg = continue_argument.read::<KCONTINUE_ARGUMENT>()?;
-            (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                || arg.ContinueType == KCONTINUE_APC
-        }
-    };
+    let test_alert = continue_argument.test_alert()?;
     continue_with_context(rq, &ctx, test_alert)
 }
 
@@ -611,7 +602,7 @@ struct CallbackFrame {
     /// Saved `KTHREAD.TrapFrame` of the syscall that invoked `KeUserModeCallback`.
     saved_tf: u64,
     /// Saved `PreviousMode` at the time of `KeUserModeCallback`.
-    saved_prev_mode: i8,
+    saved_prev_mode: capture::PreviousMode,
     _pad: [u8; 7],
     /// Output buffer pointer returned by `NtCallbackReturn`.
     out_buffer: *mut c_void,
@@ -752,7 +743,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
         saved_sp: 0,
         prev: thread::callback_frame().cast::<CallbackFrame>(),
         saved_tf: tf_ptr,
-        saved_prev_mode: thread::ExGetPreviousMode(),
+        saved_prev_mode: thread::previous_mode(),
         _pad: [0; 7],
         out_buffer: core::ptr::null_mut(),
         out_length: 0,
@@ -947,7 +938,7 @@ pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         tf_slot.write(frame.addr() as u64);
         thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER).write(nr);
         thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(reg_args[0] as u64);
-        let old_mode = thread::set_previous_mode(USER_MODE);
+        let old_mode = thread::set_previous_mode(capture::PreviousMode::User);
         (old_tf, old_mode)
     };
 

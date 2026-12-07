@@ -2057,7 +2057,7 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             explicit_sd,
             false,
             object::EN_TYPE.generic_mapping(),
-            access_mode,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
         )
     } {
         Ok(sd) => sd,

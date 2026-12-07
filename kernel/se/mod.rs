@@ -2056,7 +2056,7 @@ pub unsafe fn assign_created_sd(
     explicit: *const c_void,
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     // SAFETY: per the contract.
     unsafe { assign_created_sd_with_parent(None, explicit, is_directory, mapping, mode) }
@@ -2074,20 +2074,13 @@ pub unsafe fn assign_created_sd_with_parent(
     explicit: *const c_void,
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let captured = if explicit.is_null() {
         None
     } else {
         // SAFETY: per the contract; fault-protected for `UserMode`.
-        Some(unsafe {
-            capture_sd(
-                explicit,
-                &crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(mode),
-                ),
-            )
-        }?)
+        Some(unsafe { capture_sd(explicit, &crate::svc::capture::Requestor::from_mode(mode)) }?)
     };
     // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
     let mapping_ref = unsafe { &*mapping };
@@ -2098,7 +2091,7 @@ pub unsafe fn assign_created_sd_with_parent(
         captured.as_ref(),
         is_directory,
         mapping_ref,
-        mode == nk_ntabi::io::KERNEL_MODE,
+        mode.is_kernel(),
     )
 }
 
@@ -2152,7 +2145,7 @@ pub unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
             core::ptr::null(),
             is_directory,
             ty.generic_mapping(),
-            nk_ntabi::io::KERNEL_MODE,
+            crate::svc::capture::PreviousMode::Kernel,
         )
     } {
         Ok(Some(bytes)) => {

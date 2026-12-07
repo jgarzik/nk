@@ -94,7 +94,7 @@ pub unsafe extern "C" fn SeAssignSecurity(
             token: &snap,
             is_directory: is_directory != 0,
             mapping: mapping_of(mapping),
-            kernel_mode: crate::ke::thread::previous_mode() == nk_ntabi::io::KERNEL_MODE,
+            kernel_mode: crate::ke::thread::previous_mode().is_kernel(),
         });
         match assigned {
             Ok(descriptor) => {

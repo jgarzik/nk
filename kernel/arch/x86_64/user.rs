@@ -10,7 +10,6 @@ use crate::svc::{self, MAX_SYSCALL_ARGS, capture};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use nk_ntabi::io::USER_MODE;
 use nk_ntabi::seh::x64::{
     CONTEXT, CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER,
     CONTEXT_SEGMENTS, KEXCEPTION_FRAME, KTRAP_FRAME,
@@ -570,10 +569,6 @@ fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
 /// excludes IOPL, NT, VM, VIF, VIP and reserved bits).
 const USER_EFLAGS_MASK: u32 = 0x0025_0DD5;
 
-/// Safe `MXCSR` mask: exception flags, masks, rounding control, FTZ (excludes
-/// reserved upper 16 bits and DAZ bit 6 so `ldmxcsr` can never `#GP`).
-const SAFE_MXCSR_MASK: u32 = 0xFFBF;
-
 /// `STATUS_STACK_BUFFER_OVERRUN`: Windows `__fastfail` (`int 0x29`) code.
 const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 
@@ -689,7 +684,7 @@ impl<'a> UserFrame<'a> {
             ef.R15 = c.R15;
         }
         if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
-            tf.MxCsr = c.MxCsr & SAFE_MXCSR_MASK;
+            tf.MxCsr = c.MxCsr & super::xstate::mxcsr_mask();
             tf.Xmm0 = c.FltSave.XmmRegisters[0];
             tf.Xmm1 = c.FltSave.XmmRegisters[1];
             tf.Xmm2 = c.FltSave.XmmRegisters[2];
@@ -823,21 +818,13 @@ pub fn continue_thread(
 pub fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
-    continue_argument: capture::UserInBuf<'_>,
+    continue_argument: capture::UserContinueArg<'_>,
 ) -> NtResult {
     if context_record.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
-    let test_alert = match continue_argument.addr() {
-        0 => false,
-        1 => true,
-        _ => {
-            let arg = continue_argument.read::<KCONTINUE_ARGUMENT>()?;
-            (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                || arg.ContinueType == KCONTINUE_APC
-        }
-    };
+    let test_alert = continue_argument.test_alert()?;
     continue_with_context(rq, &ctx, test_alert)
 }
 
@@ -929,7 +916,7 @@ struct CallbackFrame {
     /// Saved `active_ef` of the syscall that invoked `KeUserModeCallback`.
     saved_ef: u64,
     /// Saved `PreviousMode` at the time of `KeUserModeCallback`.
-    saved_prev_mode: i8,
+    saved_prev_mode: capture::PreviousMode,
     _pad: [u8; 7],
     /// Output buffer pointer returned by `NtCallbackReturn`.
     out_buffer: *mut c_void,
@@ -1082,7 +1069,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
         prev: thread::callback_frame().cast::<CallbackFrame>(),
         saved_tf: tf_ptr,
         saved_ef: ef_ptr,
-        saved_prev_mode: thread::ExGetPreviousMode(),
+        saved_prev_mode: thread::previous_mode(),
         _pad: [0; 7],
         out_buffer: core::ptr::null_mut(),
         out_length: 0,
@@ -1261,7 +1248,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
         let old_ef = thread::swap_active_ef(ef.addr() as u64);
         thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER).write(nr);
         thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(arg0);
-        let old_mode = thread::set_previous_mode(USER_MODE);
+        let old_mode = thread::set_previous_mode(capture::PreviousMode::User);
         (old_tf, old_ef, old_mode)
     };
 
