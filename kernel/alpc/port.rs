@@ -1091,7 +1091,7 @@ pub(crate) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Ha
 }
 
 /// Clean up any terminate ports registered by `thread_addr` on thread exit.
-pub fn notify_thread_terminated(thread_addr: usize) {
+pub(crate) fn notify_thread_terminated(thread_addr: usize) {
     let mut st = STATE.lock();
     st.terminate_ports.retain(|&(t, _)| t != thread_addr);
     if st.terminate_ports.is_empty() {

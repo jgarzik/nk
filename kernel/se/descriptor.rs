@@ -65,7 +65,7 @@ fn block(bytes: &[u8]) -> *mut c_void {
 /// `parent` and `explicit` are null or security descriptors whose
 /// parts are where they say; `new` is writable; `subject` is a
 /// captured subject context; `mapping` points to a mapping.
-pub unsafe extern "C" fn SeAssignSecurity(
+pub(crate) unsafe extern "C" fn SeAssignSecurity(
     parent: *mut c_void,
     explicit: *mut c_void,
     new: *mut *mut c_void,
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn SeAssignSecurity(
 /// # Safety
 /// `descriptor` points to null or to a descriptor from this module
 /// that was not freed since.
-pub unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTSTATUS {
     // SAFETY: per the contract: a pool block.
     unsafe {
         let block = descriptor.read_unaligned();
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTS
 /// `information` and `length` point to a 32-bit value each; `out` is
 /// writable for `*length` bytes; `object` points to null or to a
 /// security descriptor whose parts are where it says.
-pub unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
+pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
     information: *const u32,
     out: *mut u8,
     length: *mut u32,
@@ -192,7 +192,7 @@ pub unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
 /// security descriptor whose parts are where it says;
 /// `object_descriptor` points to null or to the object's
 /// self-relative descriptor; `mapping` points to a mapping.
-pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
+pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
     _object: *mut c_void,
     information: *const u32,
     modification: *mut c_void,
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
 ///
 /// # Safety
 /// Same as [`SeSetSecurityDescriptorInfo`].
-pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
+pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
     object: *mut c_void,
     information: *const u32,
     modification: *mut c_void,
@@ -293,7 +293,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
 ///
 /// # Safety
 /// `sd` is readable for `length` bytes when non-null.
-pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
     use nk_pod::ByteSource;
     if sd.is_null() || length < 20 {
         return 0;
@@ -378,7 +378,7 @@ pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_voi
 
 /// `SeAdjustObjectSecurity`: returns `STATUS_NOT_IMPLEMENTED` (matching Windows
 /// 10 `ntoskrnl.exe` verbatim).
-pub extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
+pub(crate) extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }
 
@@ -387,7 +387,7 @@ pub extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
 ///
 /// # Safety
 /// `critical_ace_removed` is null or writable.
-pub unsafe extern "C" fn SeCheckForCriticalAceRemoval(
+pub(crate) unsafe extern "C" fn SeCheckForCriticalAceRemoval(
     _old_sd: *const c_void,
     _new_sd: *const c_void,
     _information: u32,
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn SeCheckForCriticalAceRemoval(
 ///
 /// # Safety
 /// `parent_sd` and `explicit_sd` are null or valid security descriptors.
-pub unsafe extern "C" fn SeComputeAutoInheritByObjectType(
+pub(crate) unsafe extern "C" fn SeComputeAutoInheritByObjectType(
     _object_type: *const c_void,
     explicit_sd: *const c_void,
     parent_sd: *const c_void,

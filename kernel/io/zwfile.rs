@@ -136,7 +136,7 @@ fn create_file_inner(
 /// `ACCESS_STATE`, and EA buffers are forwarded to filesystems via
 /// `IRP.AssociatedIrp.SystemBuffer` / `IrpSp.Parameters.Create.EaLength`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_file(
+pub(crate) fn create_file(
     rq: &Requestor<'_>,
     file_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -175,7 +175,7 @@ pub fn create_file(
 /// [`ZwCreateFile`] for what exists already (`FILE_OPEN`), with no
 /// attributes, allocation size or extended attributes, as Windows'
 /// own routine calls the common one.
-pub fn open_file(
+pub(crate) fn open_file(
     rq: &Requestor<'_>,
     file_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -362,7 +362,7 @@ fn nt_transfer_file(
 /// read up to `length` bytes from `file_handle` at `byte_offset` (or the
 /// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
 #[allow(clippy::too_many_arguments)]
-pub fn read_file(
+pub(crate) fn read_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -391,7 +391,7 @@ pub fn read_file(
 
 /// `NtQueryAttributesFile`: query `FILE_BASIC_INFORMATION` (40 bytes) for the
 /// file named by `object_attributes`.
-pub fn query_attributes_file(
+pub(crate) fn query_attributes_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     mut file_information: UserOutBuf<'_>,
@@ -446,7 +446,7 @@ pub fn query_attributes_file(
 /// write `length` bytes from `buffer` to `file_handle` at `byte_offset` (or
 /// the file's current byte offset if null).
 #[allow(clippy::too_many_arguments)]
-pub fn write_file(
+pub(crate) fn write_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -474,7 +474,7 @@ pub fn write_file(
 }
 
 /// [`NtQueryVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile).
-pub fn query_volume_information_file(
+pub(crate) fn query_volume_information_file(
     _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -499,7 +499,7 @@ pub fn query_volume_information_file(
 
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
 /// send `IRP_MJ_SET_VOLUME_INFORMATION` to set volume metadata.
-pub fn set_volume_information_file(
+pub(crate) fn set_volume_information_file(
     _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -536,7 +536,7 @@ const IO_NO_PARAMETER_CHECKING: u32 = 0x0100;
 /// Pointer parameters must satisfy `KernelMode` when `IO_NO_PARAMETER_CHECKING`
 /// is set or the thread's `PreviousMode` is `KernelMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn IoCreateFile(
+pub(crate) unsafe extern "C" fn IoCreateFile(
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn IoCreateFile(
 /// # Safety
 /// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn IoCreateFileEx(
+pub(crate) unsafe extern "C" fn IoCreateFileEx(
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -774,7 +774,7 @@ unsafe fn io_create_file_impl(
 /// # Safety
 /// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
+pub(crate) unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
     file_handle: *mut Handle,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -828,7 +828,7 @@ pub unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
 /// # Safety
 /// Pointer parameters must be valid for kernel mode.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn IoQueryInformationByName(
+pub(crate) unsafe extern "C" fn IoQueryInformationByName(
     object_attributes: *const OBJECT_ATTRIBUTES,
     io_status_block: *mut IO_STATUS_BLOCK,
     file_information: *mut u8,
@@ -1088,7 +1088,7 @@ fn nt_control_file(
 
 /// [`NtDeviceIoControlFile`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntdeviceiocontrolfile).
 #[allow(clippy::too_many_arguments)]
-pub fn device_io_control_file(
+pub(crate) fn device_io_control_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1119,7 +1119,7 @@ pub fn device_io_control_file(
 
 /// [`NtFsControlFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfscontrolfile).
 #[allow(clippy::too_many_arguments)]
-pub fn fs_control_file(
+pub(crate) fn fs_control_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1149,7 +1149,7 @@ pub fn fs_control_file(
 }
 
 /// [`NtQueryInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryinformationfile).
-pub fn query_information_file(
+pub(crate) fn query_information_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -1256,7 +1256,7 @@ pub fn query_information_file(
 }
 
 /// [`NtSetInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationfile).
-pub fn set_information_file(
+pub(crate) fn set_information_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -1400,7 +1400,7 @@ pub fn set_information_file(
 
 /// [`NtQueryDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
 #[allow(clippy::too_many_arguments)]
-pub fn query_directory_file(
+pub(crate) fn query_directory_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1438,7 +1438,7 @@ pub fn query_directory_file(
 
 /// [`NtQueryDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex).
 #[allow(clippy::too_many_arguments)]
-pub fn query_directory_file_ex(
+pub(crate) fn query_directory_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1524,7 +1524,7 @@ fn nt_query_directory_common(
 
 /// [`NtNotifyChangeDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfile).
 #[allow(clippy::too_many_arguments)]
-pub fn notify_change_directory_file(
+pub(crate) fn notify_change_directory_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1553,7 +1553,7 @@ pub fn notify_change_directory_file(
 
 /// [`NtNotifyChangeDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfileex).
 #[allow(clippy::too_many_arguments)]
-pub fn notify_change_directory_file_ex(
+pub(crate) fn notify_change_directory_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1648,7 +1648,7 @@ fn nt_notify_directory_common(
 }
 
 /// [`NtFlushBuffersFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushbuffersfile).
-pub fn flush_buffers_file(
+pub(crate) fn flush_buffers_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -1664,7 +1664,7 @@ pub fn flush_buffers_file(
 }
 
 /// [`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex).
-pub fn flush_buffers_file_ex(
+pub(crate) fn flush_buffers_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     _flags: u32,
@@ -1678,7 +1678,7 @@ pub fn flush_buffers_file_ex(
 
 /// [`NtQueryFullAttributesFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryfullattributesfile):
 /// query `FILE_NETWORK_OPEN_INFORMATION` (56 bytes) for `object_attributes`.
-pub fn query_full_attributes_file(
+pub(crate) fn query_full_attributes_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     mut file_information: UserOutBuf<'_>,
@@ -1733,7 +1733,7 @@ pub fn query_full_attributes_file(
 }
 
 /// [`NtDeleteFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntdeletefile).
-pub fn delete_file(
+pub(crate) fn delete_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
@@ -1779,7 +1779,7 @@ pub fn delete_file(
 /// [`NtCancelIoFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofile):
 /// cancel all in-flight asynchronous I/O requests issued by the calling thread
 /// on `file_handle`.
-pub fn cancel_io_file(
+pub(crate) fn cancel_io_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -1802,7 +1802,7 @@ pub fn cancel_io_file(
 /// [`NtCancelIoFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofileex):
 /// cancel in-flight asynchronous I/O requests on `file_handle` across all
 /// threads (or matching `io_request_to_cancel` when non-null).
-pub fn cancel_io_file_ex(
+pub(crate) fn cancel_io_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_request_to_cancel: UserVa,
@@ -1831,7 +1831,7 @@ pub fn cancel_io_file_ex(
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
 /// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
 /// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND`.
-pub fn cancel_synchronous_io_file(
+pub(crate) fn cancel_synchronous_io_file(
     rq: &Requestor<'_>,
     thread_handle: Handle,
     io_request_to_cancel: UserVa,
@@ -1862,7 +1862,7 @@ pub fn cancel_synchronous_io_file(
 /// [`NtCreateNamedPipeFile`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreatenamedpipefile):
 /// create a named pipe instance via `IRP_MJ_CREATE_NAMED_PIPE`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_named_pipe_file(
+pub(crate) fn create_named_pipe_file(
     rq: &Requestor<'_>,
     file_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -1944,7 +1944,7 @@ pub fn create_named_pipe_file(
 /// [`NtLockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntlockfile):
 /// byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_LOCK`.
 #[allow(clippy::too_many_arguments)]
-pub fn lock_file(
+pub(crate) fn lock_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -1986,7 +1986,7 @@ pub fn lock_file(
 
 /// [`NtUnlockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntunlockfile):
 /// release a byte-range lock via `IRP_MJ_LOCK_CONTROL` / `IRP_MN_UNLOCK_SINGLE`.
-pub fn unlock_file(
+pub(crate) fn unlock_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -2018,7 +2018,7 @@ pub fn unlock_file(
 /// [`NtQueryEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryeafile):
 /// query extended attributes on `file_handle` (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
-pub fn query_ea_file(
+pub(crate) fn query_ea_file(
     _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -2059,7 +2059,7 @@ pub fn query_ea_file(
 
 /// [`NtSetEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntseteafile):
 /// validate and set extended attributes on `file_handle` (`IRP_MJ_SET_EA`).
-pub fn set_ea_file(
+pub(crate) fn set_ea_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -2095,7 +2095,7 @@ pub fn set_ea_file(
 /// [`NtQueryQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryquotainformationfile):
 /// query quota entries on `file_handle` (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
-pub fn query_quota_information_file(
+pub(crate) fn query_quota_information_file(
     _rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -2140,7 +2140,7 @@ pub fn query_quota_information_file(
 
 /// [`NtSetQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetquotainformationfile):
 /// validate and apply quota entries on `file_handle` (`IRP_MJ_SET_QUOTA`).
-pub fn set_quota_information_file(
+pub(crate) fn set_quota_information_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
@@ -2253,7 +2253,7 @@ fn scatter_gather_io(
 
 /// `NtReadFileScatter`: scatter-read pages from `file_handle` into `segment_array`.
 #[allow(clippy::too_many_arguments)]
-pub fn read_file_scatter(
+pub(crate) fn read_file_scatter(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
@@ -2282,7 +2282,7 @@ pub fn read_file_scatter(
 
 /// `NtWriteFileGather`: gather-write pages from `segment_array` into `file_handle`.
 #[allow(clippy::too_many_arguments)]
-pub fn write_file_gather(
+pub(crate) fn write_file_gather(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,

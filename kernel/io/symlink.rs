@@ -13,7 +13,7 @@ use nk_ntabi::status::*;
 ///
 /// # Safety
 /// Both arguments must point to valid counted strings.
-pub unsafe extern "C" fn IoCreateSymbolicLink(
+pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
     link_name: *const UNICODE_STRING,
     device_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
@@ -29,7 +29,7 @@ pub unsafe extern "C" fn IoCreateSymbolicLink(
 ///
 /// # Safety
 /// `link_name` must point to a valid counted string.
-pub unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) -> NTSTATUS {
     // SAFETY: per the contract.
     ob::remove_link(&unsafe { rtl::copy_unicode(link_name) })
 }
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) 
 ///
 /// # Safety
 /// Both arguments must point to valid counted strings.
-pub unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
+pub(crate) unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
     link_name: *const UNICODE_STRING,
     device_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
 ///
 /// # Safety
 /// `buffer` is writable for `buffer_length` bytes.
-pub unsafe extern "C" fn IoGetSymlinkSupportInformation(
+pub(crate) unsafe extern "C" fn IoGetSymlinkSupportInformation(
     buffer: *mut core::ffi::c_void,
     buffer_length: u32,
 ) -> NTSTATUS {

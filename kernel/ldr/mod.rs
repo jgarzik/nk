@@ -86,20 +86,20 @@ fn unmap_view(view: u64, pages: usize) {
 /// unmapping its read-only view until the `ModuleView` is dropped. Therefore
 /// [`ModuleView::bytes`] yields a safe slice whose lifetime is bounded by
 /// `&self`.
-pub struct ModuleView {
+pub(crate) struct ModuleView {
     module: Module,
 }
 
 impl ModuleView {
     /// Metadata for the pinned image.
     #[inline]
-    pub fn module(&self) -> &Module {
+    pub(crate) fn module(&self) -> &Module {
         &self.module
     }
 
     /// The entire read-only view of this image, safe for the borrow of `self`.
     #[inline]
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         #[expect(
             clippy::disallowed_methods,
             reason = "ModuleView pins immutable NK-mapped PE image view"
@@ -121,7 +121,7 @@ impl Drop for ModuleView {
 
 /// Pin the loaded image containing `address` so its read-only view cannot be
 /// unmapped while the returned [`ModuleView`] is alive.
-pub fn pin_module(address: u64) -> Option<ModuleView> {
+pub(crate) fn pin_module(address: u64) -> Option<ModuleView> {
     MODULES
         .lock()
         .pin_view(address)
@@ -147,7 +147,7 @@ fn drain_remove_module(base: u64) -> Option<Module> {
 
 /// Remember where the boot files are, and enter the kernel's own image
 /// in the table of loaded images.
-pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     // SAFETY: static storage for a mutex nothing has yet.
     unsafe { LOADER.mutex.init() };
@@ -197,7 +197,7 @@ fn boot_info() -> Option<&'static BootInfo> {
     BOOT.try_get().copied()
 }
 
-pub fn boot_file(name: &str) -> Option<&'static [u8]> {
+pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
     let info = boot_info()?;
     if info.option("without").is_some_and(|without| {
         without
@@ -223,7 +223,7 @@ pub fn boot_file(name: &str) -> Option<&'static [u8]> {
 const SUBSYSTEM_NATIVE: u16 = 1;
 
 /// A driver image in memory, as its loader holds it.
-pub struct Image {
+pub(crate) struct Image {
     pub base: u64,
     pub size: usize,
     pub entry: u64,
@@ -245,7 +245,7 @@ struct Library {
 }
 
 /// Maximum accepted PE `SizeOfImage` for a kernel driver or library (256 MiB).
-pub const MAX_IMAGE_SIZE: usize = 256 << 20;
+pub(crate) const MAX_IMAGE_SIZE: usize = 256 << 20;
 
 /// Number of recently unloaded driver VA ranges kept unmapped in quarantine
 /// before their virtual addresses are returned to `mm::map` for reuse.
@@ -327,7 +327,7 @@ const MAX_FORWARDS: usize = 8;
 
 #[derive(Debug)]
 #[expect(dead_code, reason = "fields are read through Debug in test reports")]
-pub enum LoadError {
+pub(crate) enum LoadError {
     /// Not a loadable PE32+ image for this machine.
     Pe(PeError),
     /// Not linked as a native (kernel-mode) image.
@@ -374,7 +374,7 @@ impl LoadError {
     /// reference Windows (`doc/design/image.md`, Exports): a library that
     /// lacks a name its importer asks for, and a library that is
     /// nowhere. The rest follow the status codes' own meanings.
-    pub fn status(&self) -> NTSTATUS {
+    pub(crate) fn status(&self) -> NTSTATUS {
         match self {
             Self::Pe(_) | Self::NotNative(_) | Self::Unaligned | Self::ImageTooLarge => {
                 STATUS_INVALID_IMAGE_FORMAT
@@ -502,7 +502,7 @@ struct PendingInit {
 /// Read a kernel driver or library image by filename: first from the boot
 /// loader's handoff modules, then from `\SystemRoot\System32\drivers\` and
 /// `\SystemRoot\System32\` once the system volume is mounted.
-pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+pub(crate) fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     read_service_image_bytes(None, name)
 }
 
@@ -517,7 +517,7 @@ fn read_image_file(path: &str) -> Result<Vec<u8>, NTSTATUS> {
 /// `\SystemRoot\System32\DriverStore\FileRepository\...\BasicDisplay.sys`)
 /// before falling back to standard `System32\drivers` / `System32` lookup.
 /// Boot-handoff modules from `nkload` are checked first by basename.
-pub fn read_service_image_bytes(
+pub(crate) fn read_service_image_bytes(
     full_nt_path: Option<&str>,
     name: &str,
 ) -> Option<alloc::borrow::Cow<'static, [u8]>> {
@@ -597,7 +597,9 @@ fn is_standard_system_image_path(full_path: &str) -> bool {
 /// caller-supplied `full_path` first, and only fall back to boot-handoff
 /// fixtures and standard System32 directories when `full_path` targets a
 /// standard System32 location (or bare filename).
-pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+pub(crate) fn read_system_image_bytes(
+    full_path: &str,
+) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     if full_path.is_empty() {
         return None;
     }
@@ -846,7 +848,7 @@ fn refused(name: &str, error: &LoadError) {
 /// the reason. An image loaded already, as a driver or as a library, is
 /// refused (`STATUS_IMAGE_ALREADY_LOADED`), as Windows refuses to load a
 /// driver whose image is in memory.
-pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
+pub(crate) fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     let image = serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))?;
     if crate::ps::notify::has_image_callbacks() {
         let full = if name.starts_with('\\') {
@@ -890,7 +892,7 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
 /// driver that others import from (`ksecdd.sys`, which `fastfat.sys`
 /// imports from) still has its entry point called as its turn comes.
 /// The library keeps that image.
-pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
+pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     let image = serialised(|| {
         let module = MODULES.lock().named(name.as_bytes());
         if let Some(module) = module.filter(|m| m.library && !m.unloading) {
@@ -965,7 +967,7 @@ fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
 /// initialization section (`INIT` or discardable W+X) once `DriverEntry`
 /// returns `STATUS_SUCCESS`, mirroring Windows' `MmFreeDriverInitialization`
 /// so no writable+executable `INIT` pages survive initialization.
-pub fn discard_init(image: &Image) {
+pub(crate) fn discard_init(image: &Image) {
     if image.shared || image.pages == 0 {
         return;
     }
@@ -1256,7 +1258,7 @@ static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
     );
 
 /// Whether `name` is already registered as a session-space driver image.
-pub fn is_session_image(name: &str) -> bool {
+pub(crate) fn is_session_image(name: &str) -> bool {
     SESSION_IMAGES
         .read()
         .iter()
@@ -1264,7 +1266,7 @@ pub fn is_session_image(name: &str) -> bool {
 }
 
 /// Whether session-space driver `name` is currently mapped in `session_id`.
-pub fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
+pub(crate) fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
     SESSION_IMAGES.read().iter().any(|s| {
         s.name.eq_ignore_ascii_case(name)
             && s.mapped_sessions.iter().any(|m| m.session_id == session_id)
@@ -1274,7 +1276,7 @@ pub fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
 /// Unmap session-space image `name` from `sess_id`/`pdpt` and free its
 /// per-session private writable frames (used when `DriverEntry` fails so a
 /// subsequent load/reinit gets clean `.data` from the template).
-pub fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
+pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();
         let Some(rec) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) else {
@@ -1296,7 +1298,7 @@ pub fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
 
 /// Prune all session-space image mappings belonging to an exiting session.
 #[allow(dead_code)]
-pub fn on_session_exit(sess_id: u32, pdpt: u64) {
+pub(crate) fn on_session_exit(sess_id: u32, pdpt: u64) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();
         for rec in list.iter_mut() {
@@ -1324,7 +1326,7 @@ pub fn on_session_exit(sess_id: u32, pdpt: u64) {
 ///
 /// Returns `(image, already_mapped_in_this_session)`. When called outside any
 /// session (e.g. `System` process), falls back to global [`load`].
-pub fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
+pub(crate) fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
     let Some(sess) = crate::ps::session::current_session_ref() else {
         return load(name, file).map(|img| (img, false));
     };
@@ -1695,7 +1697,7 @@ fn release(image: &Image, quarantine_va: bool) {
 /// succeeds only if it has zero active importers and is not already unloading,
 /// preventing any concurrent load from binding new imports to it. Shared
 /// library images stay mapped for importers and always succeed here.
-pub fn begin_unload_at(base: u64, shared: bool) -> bool {
+pub(crate) fn begin_unload_at(base: u64, shared: bool) -> bool {
     if shared {
         return true;
     }
@@ -1704,7 +1706,7 @@ pub fn begin_unload_at(base: u64, shared: bool) -> bool {
 
 /// Undo [`begin_unload_at`] if an unload claim is aborted before unmapping so
 /// future importers may bind to the module again.
-pub fn cancel_unload_at(base: u64, shared: bool) {
+pub(crate) fn cancel_unload_at(base: u64, shared: bool) {
     if shared {
         return;
     }
@@ -1718,7 +1720,7 @@ pub fn cancel_unload_at(base: u64, shared: bool) {
 /// # Safety
 /// No processor may be executing code from `image`, and no lingering callbacks,
 /// timers, DPCs, or pointers into `image`'s mapped sections may remain live.
-pub unsafe fn unload(image: Image) {
+pub(crate) unsafe fn unload(image: Image) {
     if image.shared {
         return;
     }
@@ -1790,7 +1792,7 @@ fn drop_importer(base: u64) {
 
 /// Every image in memory, the kernel's own first and the rest in the
 /// order they were loaded; `None` without memory for the list.
-pub fn modules() -> Option<Vec<Module>> {
+pub(crate) fn modules() -> Option<Vec<Module>> {
     let mut list = Vec::new();
     loop {
         // Nothing is allocated under the lock: the list takes what it
@@ -1812,14 +1814,14 @@ pub fn modules() -> Option<Vec<Module>> {
 }
 
 /// The loaded image whose file name is `name`.
-pub fn module_named(name: &str) -> Option<Module> {
+pub(crate) fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
 #[cfg(feature = "selftest")]
 /// Resolve an exported symbol by name from a loaded driver/library image
 /// (following forwarders to already-loaded modules or the kernel).
-pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
+pub(crate) fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
     fn walk(module: &Module, symbol: Symbol<'_>, hops: usize) -> Option<u64> {
         let view = pin_module(module.base)?;
         let exports = Exports::parse(view.bytes(), module.exports).ok()??;
@@ -1868,7 +1870,7 @@ pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
 /// loader has been initialized (returns `false` during early boot before
 /// [`init`], when no external drivers are loaded). Lock-free and safe at any
 /// IRQL.
-pub fn is_external_address(address: u64) -> bool {
+pub(crate) fn is_external_address(address: u64) -> bool {
     let Some(info) = boot_info() else {
         return false;
     };
@@ -1877,13 +1879,13 @@ pub fn is_external_address(address: u64) -> bool {
 }
 
 /// The image `address` is in: the kernel's own or a loaded driver's.
-pub fn module_containing(address: u64) -> Option<Module> {
+pub(crate) fn module_containing(address: u64) -> Option<Module> {
     MODULES.lock().containing(address)
 }
 
 /// Inspect the read-only view of the loaded image containing `address` while
 /// pinned against concurrent image unloads.
-pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) -> Option<R> {
+pub(crate) fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) -> Option<R> {
     let view = pin_module(address)?;
     let module = view.module();
     if module.unloading {
@@ -1898,7 +1900,7 @@ pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) ->
 ///
 /// # Safety
 /// Every other online processor must be stopped (`kd::stopping()`).
-pub unsafe fn locate_fatal(address: u64) -> Located {
+pub(crate) unsafe fn locate_fatal(address: u64) -> Located {
     // SAFETY: per caller contract.
     Located(
         unsafe { MODULES.force_lock() }
@@ -1912,7 +1914,7 @@ pub unsafe fn locate_fatal(address: u64) -> Located {
 ///
 /// # Safety
 /// Every other online processor must be stopped (`kd::stopping()`).
-pub unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
+pub(crate) unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
     // SAFETY: per caller contract.
     unsafe { MODULES.force_lock() }
         .containing(address)
@@ -1922,11 +1924,11 @@ pub unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
 /// Deferred [`locate_fatal`] formatter so fatal trap paths do not call
 /// `MODULES.force_lock()` before `kd::stop()` has confirmed every other online
 /// CPU is halted.
-pub struct FatalLocation(u64);
+pub(crate) struct FatalLocation(u64);
 
 impl FatalLocation {
     /// Wrap a raw instruction address for deferred module formatting.
-    pub const fn new(address: u64) -> Self {
+    pub(crate) const fn new(address: u64) -> Self {
         Self(address)
     }
 }
@@ -1950,7 +1952,7 @@ impl core::fmt::Display for FatalLocation {
 }
 
 /// An address as an image and an offset into it.
-pub struct Located(Option<(Module, u64)>);
+pub(crate) struct Located(Option<(Module, u64)>);
 
 impl core::fmt::Display for Located {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1972,7 +1974,9 @@ impl core::fmt::Display for Located {
 ///
 /// # Safety
 /// Callable with any pointer value; it is only compared.
-pub unsafe extern "C" fn MmPageEntireDriver(address_within_section: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn MmPageEntireDriver(
+    address_within_section: *mut c_void,
+) -> *mut c_void {
     module_containing(address_within_section as u64)
         .map_or(core::ptr::null_mut(), |module| module.base as *mut c_void)
 }
@@ -1990,7 +1994,7 @@ pub unsafe extern "C" fn MmPageEntireDriver(address_within_section: *mut c_void)
 ///
 /// # Safety
 /// Callable with any pointer value; it is not used.
-pub unsafe extern "C" fn MmResetDriverPaging(_address_within_section: *mut c_void) {}
+pub(crate) unsafe extern "C" fn MmResetDriverPaging(_address_within_section: *mut c_void) {}
 
 /// [`MmLockPagableDataSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmlockpagabledatasection):
 /// lock the image section holding `address_within_section` into memory and
@@ -2002,7 +2006,7 @@ pub unsafe extern "C" fn MmResetDriverPaging(_address_within_section: *mut c_voi
 /// # Safety
 /// Callable with any pointer value; it is only compared against loaded
 /// image ranges.
-pub unsafe extern "C" fn MmLockPagableDataSection(
+pub(crate) unsafe extern "C" fn MmLockPagableDataSection(
     address_within_section: *mut c_void,
 ) -> *mut c_void {
     module_containing(address_within_section as u64)
@@ -2016,7 +2020,7 @@ pub unsafe extern "C" fn MmLockPagableDataSection(
 ///
 /// # Safety
 /// `image_section_handle` came from `MmLockPagableDataSection`.
-pub unsafe extern "C" fn MmLockPagableSectionByHandle(_image_section_handle: *mut c_void) {}
+pub(crate) unsafe extern "C" fn MmLockPagableSectionByHandle(_image_section_handle: *mut c_void) {}
 
 /// [`MmUnlockPagableImageSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunlockpagableimagesection):
 /// release a lock obtained from [`MmLockPagableDataSection`] or
@@ -2024,7 +2028,7 @@ pub unsafe extern "C" fn MmLockPagableSectionByHandle(_image_section_handle: *mu
 ///
 /// # Safety
 /// `image_section_handle` came from `MmLockPagableDataSection`.
-pub unsafe extern "C" fn MmUnlockPagableImageSection(_image_section_handle: *mut c_void) {}
+pub(crate) unsafe extern "C" fn MmUnlockPagableImageSection(_image_section_handle: *mut c_void) {}
 
 // ---- tests --------------------------------------------------------------
 
@@ -2035,12 +2039,12 @@ mod embedded_tests {
     /// A place among a library's importers, held by a test as a second
     /// importer would hold it: taken with the library loaded if it was not,
     /// given up when dropped.
-    pub struct TestImporter(Vec<u64>);
+    pub(crate) struct TestImporter(Vec<u64>);
 
     impl TestImporter {
         /// Import from the library called `name`, as an image whose import
         /// table names it would.
-        pub fn of(name: &str) -> Result<Self, LoadError> {
+        pub(crate) fn of(name: &str) -> Result<Self, LoadError> {
             serialised(|| {
                 let mut held = Vec::new();
                 let mut pending = Vec::new();
@@ -2080,7 +2084,7 @@ mod embedded_tests {
     /// # Safety
     /// `base` is the start of `image.len()` bytes of address space that are
     /// nothing else's.
-    pub unsafe fn with_image_for_test<R>(
+    pub(crate) unsafe fn with_image_for_test<R>(
         name: &str,
         base: u64,
         image: &[u8],
@@ -2109,7 +2113,7 @@ mod embedded_tests {
     /// # Safety
     /// `base` is the start of `image.len()` bytes of address space that are
     /// nothing else's.
-    pub unsafe fn bind_for_test(
+    pub(crate) unsafe fn bind_for_test(
         name: &str,
         base: u64,
         image: &[u8],
@@ -2138,4 +2142,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

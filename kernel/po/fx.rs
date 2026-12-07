@@ -562,7 +562,7 @@ fn accepted(read: &Read) -> Result<bool, NTSTATUS> {
 ///
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack.
-pub unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
     let mut power = POWER.lock();
     // SAFETY: per the contract; under the lock.
     unsafe {
@@ -641,7 +641,7 @@ unsafe fn finish_unregister(fx_ptr: FxPtr, wait: bool, quiet: *mut KEVENT) {
 /// # Safety
 /// `pdo` is a live device object, the bottom of its stack. Called at
 /// `PASSIVE_LEVEL`.
-pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
     let quiet_slot = core::pin::pin!(ke::EventSlot::new());
     let quiet = quiet_slot.init(ke::EventKind::Notification, false);
     let (claimed, old_fx, old_work) = {
@@ -693,7 +693,7 @@ pub unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `pdo` is null or a live device object; `described` is a
 /// `PO_FX_DEVICE`; `handle` is writable.
-pub unsafe extern "C" fn PoFxRegisterDevice(
+pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
     pdo: *mut DEVICE_OBJECT,
     described: *const c_void,
     handle: *mut *mut c_void,
@@ -821,7 +821,7 @@ unsafe fn unregister(handle: *mut c_void) {
 /// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state
 /// reporting for a PoFx device. NK keeps every device in D0, so validation
 /// passes and no transition is ever reported.
-pub extern "C" fn PoFxEnableDStateReporting(
+pub(crate) extern "C" fn PoFxEnableDStateReporting(
     device: *mut c_void,
     _flags: u32,
     state_info: *mut c_void,
@@ -839,7 +839,7 @@ pub extern "C" fn PoFxEnableDStateReporting(
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`, and no other thread of the
 /// driver is using it.
-pub unsafe extern "C" fn PoFxUnregisterDevice(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoFxUnregisterDevice(handle: *mut c_void) {
     irql::expect_passive("taking a device back from the power framework");
     // SAFETY: per the contract.
     unsafe { unregister(handle) };
@@ -959,7 +959,7 @@ impl Drop for ServingPin {
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, flags: u32) {
+pub(crate) unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, flags: u32) {
     let handle_addr = handle.addr();
     if flags & FLAG_BLOCKING != 0 && irql::current() >= irql::DISPATCH_LEVEL {
         misuse(FX_BAD_ARGUMENT, handle_addr, index as usize, 0);
@@ -991,7 +991,7 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flags: u32) {
+pub(crate) unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flags: u32) {
     let handle_addr = handle.addr();
     let (blocking, other_thread) = checked_flags(handle_addr, index, flags);
     if blocking {
@@ -1020,7 +1020,7 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u32) {
+pub(crate) unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u32) {
     let handle_addr = handle.addr();
     let (fx_ptr, start, rest_ev) = with(
         "PoFxCompleteIdleCondition",
@@ -1054,7 +1054,7 @@ pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_void) {
     let parts = with(
         "PoFxStartDevicePowerManagement",
         handle.addr(),
@@ -1077,7 +1077,7 @@ pub unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_void) {
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxCompleteIdleState(handle: *mut c_void, index: u32) {
+pub(crate) unsafe extern "C" fn PoFxCompleteIdleState(handle: *mut c_void, index: u32) {
     let handle_addr = handle.addr();
     with("PoFxCompleteIdleState", handle_addr, |_, _, fx| {
         part(fx, handle_addr, index);
@@ -1091,7 +1091,7 @@ pub unsafe extern "C" fn PoFxCompleteIdleState(handle: *mut c_void, index: u32) 
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxCompleteDevicePowerNotRequired(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoFxCompleteDevicePowerNotRequired(handle: *mut c_void) {
     let handle_addr = handle.addr();
     with(
         "PoFxCompleteDevicePowerNotRequired",
@@ -1108,7 +1108,7 @@ pub unsafe extern "C" fn PoFxCompleteDevicePowerNotRequired(handle: *mut c_void)
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxReportDevicePoweredOn(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoFxReportDevicePoweredOn(handle: *mut c_void) {
     with("PoFxReportDevicePoweredOn", handle.addr(), |_, _, fx| {
         fx.reported_on = true;
     });
@@ -1120,7 +1120,11 @@ pub unsafe extern "C" fn PoFxReportDevicePoweredOn(handle: *mut c_void) {
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxSetComponentLatency(handle: *mut c_void, index: u32, latency: u64) {
+pub(crate) unsafe extern "C" fn PoFxSetComponentLatency(
+    handle: *mut c_void,
+    index: u32,
+    latency: u64,
+) {
     let handle_addr = handle.addr();
     with("PoFxSetComponentLatency", handle_addr, |_, _, fx| {
         part(fx, handle_addr, index).latency = latency;
@@ -1133,7 +1137,7 @@ pub unsafe extern "C" fn PoFxSetComponentLatency(handle: *mut c_void, index: u32
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxSetComponentResidency(
+pub(crate) unsafe extern "C" fn PoFxSetComponentResidency(
     handle: *mut c_void,
     index: u32,
     residency: u64,
@@ -1151,7 +1155,7 @@ pub unsafe extern "C" fn PoFxSetComponentResidency(
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxSetDeviceIdleTimeout(handle: *mut c_void, timeout: u64) {
+pub(crate) unsafe extern "C" fn PoFxSetDeviceIdleTimeout(handle: *mut c_void, timeout: u64) {
     with("PoFxSetDeviceIdleTimeout", handle.addr(), |_, _, fx| {
         fx.idle_timeout = timeout.min(LONGEST_IDLE_TIMEOUT);
     });
@@ -1165,7 +1169,7 @@ pub unsafe extern "C" fn PoFxSetDeviceIdleTimeout(handle: *mut c_void, timeout: 
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`; `returned` is null or
 /// writable.
-pub unsafe extern "C" fn PoFxPowerControl(
+pub(crate) unsafe extern "C" fn PoFxPowerControl(
     handle: *mut c_void,
     _code: *const GUID,
     _input: *mut c_void,
@@ -1203,7 +1207,7 @@ const PERF_PEP_OPTIONAL: u64 = 1;
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`; `input` is null or a
 /// `PO_FX_COMPONENT_PERF_INFO`.
-pub unsafe extern "C" fn PoFxRegisterComponentPerfStates(
+pub(crate) unsafe extern "C" fn PoFxRegisterComponentPerfStates(
     handle: *mut c_void,
     index: u32,
     flags: u64,
@@ -1286,7 +1290,7 @@ pub unsafe extern "C" fn PoFxRegisterComponentPerfStates(
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`; `perf_change` points to a readable
 /// `PO_FX_PERF_STATE_CHANGE`.
-pub unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
+pub(crate) unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
     handle: *mut c_void,
     _flags: u32,
     component: u32,
@@ -1332,7 +1336,7 @@ pub unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
 ///
 /// # Safety
 /// `handle` is null or came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxRegisterCrashdumpDevice(handle: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PoFxRegisterCrashdumpDevice(handle: *mut c_void) -> NTSTATUS {
     if handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1347,7 +1351,7 @@ pub unsafe extern "C" fn PoFxRegisterCrashdumpDevice(handle: *mut c_void) -> NTS
 /// kernel's answer for such a device is `STATUS_UNSUCCESSFUL`; with no
 /// handle, `STATUS_INVALID_PARAMETER`. Callable as the system stops:
 /// nothing is locked.
-pub extern "C" fn PoFxPowerOnCrashdumpDevice(
+pub(crate) extern "C" fn PoFxPowerOnCrashdumpDevice(
     handle: *mut c_void,
     _context: *mut c_void,
 ) -> NTSTATUS {
@@ -1360,7 +1364,7 @@ pub extern "C" fn PoFxPowerOnCrashdumpDevice(
 /// [`PoFxNotifySurprisePowerOn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxnotifysurprisepoweron):
 /// a device was powered on as a side effect of powering another.
 /// Windows tells the platform extension; NK has none to tell.
-pub extern "C" fn PoFxNotifySurprisePowerOn(_pdo: *mut DEVICE_OBJECT) {}
+pub(crate) extern "C" fn PoFxNotifySurprisePowerOn(_pdo: *mut DEVICE_OBJECT) {}
 
 /// [`PoFxRegisterDripsWatchdogCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregisterdripswatchdogcallback):
 /// have a routine called when the device keeps the platform out of its
@@ -1370,7 +1374,7 @@ pub extern "C" fn PoFxNotifySurprisePowerOn(_pdo: *mut DEVICE_OBJECT) {}
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxRegisterDripsWatchdogCallback(
+pub(crate) unsafe extern "C" fn PoFxRegisterDripsWatchdogCallback(
     handle: *mut c_void,
     callback: *mut c_void,
     include_children: u8,
@@ -1396,7 +1400,7 @@ pub unsafe extern "C" fn PoFxRegisterDripsWatchdogCallback(
 ///
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
-pub unsafe extern "C" fn PoFxCompleteDirectedPowerDown(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoFxCompleteDirectedPowerDown(handle: *mut c_void) {
     let handle_addr = handle.addr();
     with("PoFxCompleteDirectedPowerDown", handle_addr, |_, _, _| ());
     misuse(FX_NO_DIRECTED_TRANSITION, 1, handle_addr, 0)
@@ -1404,7 +1408,7 @@ pub unsafe extern "C" fn PoFxCompleteDirectedPowerDown(handle: *mut c_void) {
 
 #[cfg(feature = "selftest")]
 /// What the self-tests look at.
-pub struct TestState {
+pub(crate) struct TestState {
     /// How many devices are registered.
     pub devices: usize,
     /// The device's components: activations outstanding, whether at
@@ -1424,7 +1428,7 @@ pub struct TestState {
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: the state of the device `handle` names.
-pub fn test_state(handle: *mut c_void) -> TestState {
+pub(crate) fn test_state(handle: *mut c_void) -> TestState {
     with(
         "the power framework's test",
         handle.addr(),
@@ -1463,6 +1467,6 @@ pub fn test_state(handle: *mut c_void) -> TestState {
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: how many devices are registered.
-pub fn test_devices() -> usize {
+pub(crate) fn test_devices() -> usize {
     POWER.lock().fx.len()
 }

@@ -28,9 +28,9 @@ use nk_ntabi::status::{
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 
-pub const IOCTL_DQ_QUERY_CREATE: u32 = 0x0047_0000;
-pub const IOCTL_DQ_QUERY_GET_RESULT: u32 = 0x0047_0007;
-pub const IOCTL_DQ_QUERY_WAIT: u32 = 0x0047_0008;
+pub(crate) const IOCTL_DQ_QUERY_CREATE: u32 = 0x0047_0000;
+pub(crate) const IOCTL_DQ_QUERY_GET_RESULT: u32 = 0x0047_0007;
+pub(crate) const IOCTL_DQ_QUERY_WAIT: u32 = 0x0047_0008;
 
 const DEV_OBJECT_TYPE_DEVICE: u32 = 3;
 const DEV_QUERY_FLAG_UPDATE_RESULTS: u32 = 0x0000_0001;
@@ -376,7 +376,7 @@ unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
 ///
 /// # Safety
 /// `req` is a live IRP dispatched to `\Device\DeviceApi`.
-pub unsafe fn ioctl(
+pub(crate) unsafe fn ioctl(
     req: *mut IRP,
     code: u32,
     in_len: u32,
@@ -634,7 +634,7 @@ pub unsafe fn ioctl(
 
 /// Notify all active `\Device\DeviceApi\Dev\Query` update sessions that device
 /// `instance` was added or had its properties/status updated.
-pub fn notify_device_changed(instance: &str) {
+pub(crate) fn notify_device_changed(instance: &str) {
     if instance.is_empty() {
         return;
     }
@@ -686,7 +686,7 @@ pub fn notify_device_changed(instance: &str) {
 
 /// Notify all active `\Device\DeviceApi\Dev\Query` update sessions that device
 /// `instance` was removed (`DEV_QUERY_RESULT_REMOVE`).
-pub fn notify_device_removed(instance: &str) {
+pub(crate) fn notify_device_removed(instance: &str) {
     if instance.is_empty() {
         return;
     }
@@ -729,7 +729,7 @@ pub fn notify_device_removed(instance: &str) {
 }
 
 /// Remove any query session owned by `file_obj` and cancel its pending wait IRP.
-pub fn cleanup_file(file_obj: usize) {
+pub(crate) fn cleanup_file(file_obj: usize) {
     if file_obj == 0 {
         return;
     }

@@ -48,7 +48,7 @@ unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
 ///
 /// # Safety
 /// `sid` is null or its first two bytes are readable.
-pub unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
+pub(crate) unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { valid(sid) })
 }
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
 ///
 /// # Safety
 /// Both point to SIDs.
-pub unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
+pub(crate) unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
     // SAFETY: per the contract: the comparison reads neither SID past
     // the length its own header gives it.
     let byte = |sid: PSID| move |at: usize| unsafe { sid.add(at).read() };
@@ -69,7 +69,11 @@ pub unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
 /// # Safety
 /// `source` points to a SID; `destination` is writable for `length`
 /// bytes.
-pub unsafe extern "C" fn RtlCopySid(length: u32, destination: *mut u8, source: PSID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlCopySid(
+    length: u32,
+    destination: *mut u8,
+    source: PSID,
+) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         let needed = super::sid_length(source);
@@ -83,7 +87,7 @@ pub unsafe extern "C" fn RtlCopySid(length: u32, destination: *mut u8, source: P
 }
 
 /// [`RtlLengthRequiredSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtllengthrequiredsid).
-pub extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
+pub(crate) extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
     (nk_se::sid_length(0) as u32).wrapping_add(sub_authorities.wrapping_mul(4))
 }
 
@@ -92,7 +96,7 @@ pub extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
 ///
 /// # Safety
 /// `sid` is writable for eight bytes; `authority` points to six.
-pub unsafe extern "C" fn RtlInitializeSid(
+pub(crate) unsafe extern "C" fn RtlInitializeSid(
     sid: *mut u8,
     authority: *const u8,
     sub_authorities: u8,
@@ -114,7 +118,7 @@ pub unsafe extern "C" fn RtlInitializeSid(
 unsafe extern "C" {
     /// [`RtlInitializeSidEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializesidex):
     /// variadic entry initializing a SID and `sub_authorities` `u32` sub-authority values.
-    pub fn nk_variadic_RtlInitializeSidEx(
+    pub(crate) fn nk_variadic_RtlInitializeSidEx(
         sid: *mut u8,
         authority: *const u8,
         sub_authorities: u8,
@@ -162,7 +166,7 @@ unsafe extern "C" fn nk_rtl_initialize_sid_ex(args: *const u64) -> NTSTATUS {
 ///
 /// # Safety
 /// `string_sid` points to a NUL-terminated UTF-16 string; `sid` is writable.
-pub unsafe extern "C" fn SeConvertStringSidToSid(
+pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
     string_sid: *const u16,
     sid: *mut PSID,
 ) -> NTSTATUS {
@@ -204,7 +208,7 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
 ///
 /// # Safety
 /// `capability_sid` points to a valid SID; `has_capability` is writable.
-pub unsafe extern "C" fn RtlCheckTokenCapability(
+pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
     token_handle: nk_ntabi::ob::Handle,
     capability_sid: PSID,
     has_capability: *mut u8,
@@ -241,7 +245,7 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
 ///
 /// # Safety
 /// `token` is null or a valid `DriverToken`; `linked_token` is writable.
-pub unsafe extern "C" fn SeGetLinkedToken(
+pub(crate) unsafe extern "C" fn SeGetLinkedToken(
     token: *mut super::token::DriverToken,
     linked_token: *mut *mut super::token::TokenBody,
 ) -> NTSTATUS {
@@ -264,7 +268,7 @@ pub unsafe extern "C" fn SeGetLinkedToken(
 
 /// [`RtlSubAuthoritySid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritysid):
 /// where sub-authority `index` of a SID is.
-pub extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
+pub(crate) extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
     sid.wrapping_add(nk_se::sid_length(index as usize))
         .cast_mut()
         .cast()
@@ -272,7 +276,7 @@ pub extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
 
 /// [`RtlSubAuthorityCountSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritycountsid):
 /// where a SID's count of sub-authorities is.
-pub extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
+pub(crate) extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
     sid.wrapping_add(1).cast_mut()
 }
 
@@ -283,7 +287,7 @@ pub extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
 /// # Safety
 /// `sid` points to a SID; `text` is writable and, unless a buffer is to
 /// be allocated, its buffer has `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlConvertSidToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlConvertSidToUnicodeString(
     text: *mut UNICODE_STRING,
     sid: PSID,
     allocate: u8,
@@ -333,7 +337,7 @@ pub unsafe extern "C" fn RtlConvertSidToUnicodeString(
 ///
 /// # Safety
 /// `sid` is null or points to a SID; `kind` is writable.
-pub unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         let Some((bytes, length)) = copy(sid) else {
@@ -355,7 +359,7 @@ pub unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) ->
 ///
 /// # Safety
 /// `sid` is null or points to a SID; `parent` is writable.
-pub unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         let Some((bytes, length)) = copy(sid) else {
@@ -382,7 +386,11 @@ pub unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) 
 ///
 /// # Safety
 /// `acl` is writable for `length` bytes.
-pub unsafe extern "C" fn RtlCreateAcl(acl: *mut c_void, length: u32, revision: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlCreateAcl(
+    acl: *mut c_void,
+    length: u32,
+    revision: u32,
+) -> NTSTATUS {
     use nk_se::sid::NewAclError;
     match nk_se::sid::new_acl(length, revision) {
         Ok(header) => {

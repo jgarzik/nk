@@ -37,7 +37,7 @@ static BLOCKS: [BootOnce<Block>; PM_REGISTERS] = [const { BootOnce::new() }; PM_
 /// Set the blocks up from the firmware's FADT and put the routines in
 /// their slots. Once, after the machine's description is known and
 /// before any driver runs.
-pub fn init() {
+pub(crate) fn init() {
     if let Some(fadt) = platform::acpi_table(b"FACP", None, None) {
         for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(&fadt)) {
             let Some(register) = register else { continue };
@@ -92,7 +92,7 @@ fn block(register: i32) -> Option<&'static Block> {
 
 /// `HalAcpiPmRegisterAvailable`: success if the machine has the block,
 /// `STATUS_NOT_SUPPORTED` if not.
-pub extern "C" fn HalAcpiPmRegisterAvailable(register: i32) -> NTSTATUS {
+pub(crate) extern "C" fn HalAcpiPmRegisterAvailable(register: i32) -> NTSTATUS {
     if block(register).is_some() {
         STATUS_SUCCESS
     } else {
@@ -193,7 +193,7 @@ pub(super) fn write_s5_control(
 /// # Safety
 /// `buffer` points to `length` writable bytes; `returned` is null or
 /// points to a writable `ULONG`.
-pub unsafe extern "C" fn HalAcpiPmRegisterRead(
+pub(crate) unsafe extern "C" fn HalAcpiPmRegisterRead(
     register: i32,
     offset: u32,
     buffer: *mut u8,
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn HalAcpiPmRegisterRead(
 /// # Safety
 /// `buffer` points to `length` readable bytes; `returned` is null or
 /// points to a writable `ULONG`.
-pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
+pub(crate) unsafe extern "C" fn HalAcpiPmRegisterWrite(
     register: i32,
     offset: u32,
     buffer: *const u8,
@@ -264,7 +264,7 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
 /// the FADT's 32-bit field as Windows' HAL finds it; null if the
 /// firmware has none. The address is the table itself in the kernel's
 /// map of physical memory.
-pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
+pub(crate) extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
     let Some(at) =
         platform::acpi_table(b"FACP", None, None).and_then(|f| nk_acpi::facs_address(&f))
     else {
@@ -290,7 +290,7 @@ pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
 #[cfg(feature = "selftest")]
 /// For the self-tests: what the machine has, read as `acpi.sys` reads
 /// it, through the slots.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     const TIMER: i32 = 2;
     let fadt = platform::acpi_table(b"FACP", None, None).ok_or("no FADT")?;
     let described = nk_acpi::pm_registers(&fadt);

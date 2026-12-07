@@ -32,7 +32,7 @@ static REFUSED: AtomicU32 = AtomicU32::new(0);
 /// top of the thread counts as the thread's. One watch at a time: the
 /// tests run one after another.
 #[cfg(feature = "selftest")]
-pub fn watch(refuse: u32) {
+pub(crate) fn watch(refuse: u32) {
     MADE.store(0, Ordering::Relaxed);
     REFUSED.store(refuse, Ordering::Relaxed);
     WATCHED.store(crate::ke::pcr::current_thread(), Ordering::Release);
@@ -41,7 +41,7 @@ pub fn watch(refuse: u32) {
 /// End the watch. Returns the allocations the thread asked for
 /// meanwhile, the refused one included.
 #[cfg(feature = "selftest")]
-pub fn unwatch() -> u32 {
+pub(crate) fn unwatch() -> u32 {
     WATCHED.store(core::ptr::null_mut(), Ordering::Release);
     MADE.load(Ordering::Relaxed)
 }
@@ -102,7 +102,7 @@ static ALLOCATOR: PoolAllocator = PoolAllocator;
 
 /// Fallibly allocate an empty `Vec<T>` with capacity for `cap` elements,
 /// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
-pub fn try_vec_with_capacity<T>(
+pub(crate) fn try_vec_with_capacity<T>(
     cap: usize,
 ) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
     let mut v = alloc::vec::Vec::new();
@@ -113,7 +113,9 @@ pub fn try_vec_with_capacity<T>(
 
 /// Fallibly allocate a zeroed `Vec<u8>` of `len` bytes, returning
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
-pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
+pub(crate) fn try_zeroed_bytes(
+    len: usize,
+) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
     let mut v = try_vec_with_capacity::<u8>(len)?;
     v.resize(len, 0);
     Ok(v)
@@ -121,7 +123,7 @@ pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::sta
 
 /// Fallibly push `value` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
 /// instead of aborting on pool exhaustion.
-pub fn try_push<T>(
+pub(crate) fn try_push<T>(
     vec: &mut alloc::vec::Vec<T>,
     value: T,
 ) -> Result<(), nk_ntabi::status::NTSTATUS> {
@@ -134,7 +136,7 @@ pub fn try_push<T>(
 /// Fallibly allocate `value` on the kernel heap (`Box<T>`), returning
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion instead of calling the
 /// Rust allocation error handler.
-pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NTSTATUS> {
+pub(crate) fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NTSTATUS> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
         let ptr = core::ptr::NonNull::<T>::dangling().as_ptr();
@@ -161,7 +163,7 @@ pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, nk_ntabi::status::NT
 /// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
 /// instead of aborting on pool exhaustion.
 #[allow(dead_code)]
-pub fn try_extend_from_slice<T: Copy>(
+pub(crate) fn try_extend_from_slice<T: Copy>(
     vec: &mut alloc::vec::Vec<T>,
     src: &[T],
 ) -> Result<(), nk_ntabi::status::NTSTATUS> {
@@ -173,7 +175,7 @@ pub fn try_extend_from_slice<T: Copy>(
 
 /// Fallibly clone `src` into an owned `Vec<T>`, returning
 /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
-pub fn try_clone_slice<T: Clone>(
+pub(crate) fn try_clone_slice<T: Clone>(
     src: &[T],
 ) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
     let mut v = try_vec_with_capacity::<T>(src.len())?;
@@ -184,7 +186,9 @@ pub fn try_clone_slice<T: Clone>(
 /// Fallibly decode UTF-16 `units` into a `String` (replacing unpaired
 /// surrogates with U+FFFD), returning `STATUS_INSUFFICIENT_RESOURCES` on pool
 /// exhaustion instead of aborting.
-pub fn try_utf16_lossy(units: &[u16]) -> Result<alloc::string::String, nk_ntabi::status::NTSTATUS> {
+pub(crate) fn try_utf16_lossy(
+    units: &[u16],
+) -> Result<alloc::string::String, nk_ntabi::status::NTSTATUS> {
     let mut out = alloc::string::String::new();
     out.try_reserve(units.len())
         .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;

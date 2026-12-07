@@ -62,7 +62,7 @@ fn map_err(e: CompressError) -> NTSTATUS {
 ///
 /// # Safety
 /// `compress_buffer_ws` and `compress_fragment_ws` must be valid writable pointers.
-pub unsafe extern "system" fn RtlGetCompressionWorkSpaceSize(
+pub(crate) unsafe extern "system" fn RtlGetCompressionWorkSpaceSize(
     compression_format_and_engine: u16,
     compress_buffer_ws: *mut u32,
     compress_fragment_ws: *mut u32,
@@ -88,7 +88,7 @@ pub unsafe extern "system" fn RtlGetCompressionWorkSpaceSize(
 /// # Safety
 /// Buffer pointers must be valid for their respective byte lengths, and
 /// `final_compressed_size` must be writable when non-null.
-pub unsafe extern "system" fn RtlCompressBuffer(
+pub(crate) unsafe extern "system" fn RtlCompressBuffer(
     compression_format_and_engine: u16,
     uncompressed_buffer: *const u8,
     uncompressed_buffer_size: u32,
@@ -151,7 +151,7 @@ pub unsafe extern "system" fn RtlCompressBuffer(
 /// # Safety
 /// Buffer pointers must be valid for their lengths and `final_uncompressed_size`
 /// must be writable when non-null.
-pub unsafe extern "system" fn RtlDecompressBufferEx2(
+pub(crate) unsafe extern "system" fn RtlDecompressBufferEx2(
     compression_format: u16,
     uncompressed_buffer: *mut u8,
     uncompressed_buffer_size: u32,
@@ -198,7 +198,7 @@ pub unsafe extern "system" fn RtlDecompressBufferEx2(
 ///
 /// # Safety
 /// Same as [`RtlDecompressBufferEx2`].
-pub unsafe extern "system" fn RtlDecompressBufferEx(
+pub(crate) unsafe extern "system" fn RtlDecompressBufferEx(
     compression_format: u16,
     uncompressed_buffer: *mut u8,
     uncompressed_buffer_size: u32,
@@ -226,7 +226,7 @@ pub unsafe extern "system" fn RtlDecompressBufferEx(
 ///
 /// # Safety
 /// Same as [`RtlDecompressBufferEx2`].
-pub unsafe extern "system" fn RtlDecompressBuffer(
+pub(crate) unsafe extern "system" fn RtlDecompressBuffer(
     compression_format: u16,
     uncompressed_buffer: *mut u8,
     uncompressed_buffer_size: u32,
@@ -255,7 +255,7 @@ pub unsafe extern "system" fn RtlDecompressBuffer(
 /// # Safety
 /// Buffer pointers must be valid for their lengths and `final_uncompressed_size`
 /// must be writable when non-null.
-pub unsafe extern "system" fn RtlDecompressFragmentEx(
+pub(crate) unsafe extern "system" fn RtlDecompressFragmentEx(
     compression_format: u16,
     uncompressed_fragment: *mut u8,
     uncompressed_fragment_size: u32,
@@ -309,7 +309,7 @@ pub unsafe extern "system" fn RtlDecompressFragmentEx(
 ///
 /// # Safety
 /// Same as [`RtlDecompressFragmentEx`].
-pub unsafe extern "system" fn RtlDecompressFragment(
+pub(crate) unsafe extern "system" fn RtlDecompressFragment(
     compression_format: u16,
     uncompressed_fragment: *mut u8,
     uncompressed_fragment_size: u32,

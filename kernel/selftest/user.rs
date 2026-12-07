@@ -23,7 +23,7 @@ fn user_write_pod<T: crate::svc::pod::IntoBytes>(
     crate::mm::user::write_pod_user(ptr, val)
 }
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "user.stub",
         "user.vm",
@@ -36,79 +36,79 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static NKT: Group = Group {
+pub(super) static NKT: Group = Group {
     names: &["user.nkt"],
     run: run_nkt,
     manual: true,
 };
 
-pub static SYSCALL_STORM: Group = Group {
+pub(super) static SYSCALL_STORM: Group = Group {
     names: &["user.syscall-storm"],
     run: run_syscall_storm,
     manual: true,
 };
 
-pub static AUTOCHK_CLEAN: Group = Group {
+pub(super) static AUTOCHK_CLEAN: Group = Group {
     names: &["user.autochk.clean"],
     run: run_autochk_clean,
     manual: true,
 };
 
-pub static AUTOCHK_DIRTY: Group = Group {
+pub(super) static AUTOCHK_DIRTY: Group = Group {
     names: &["user.autochk.dirty"],
     run: run_autochk_dirty,
     manual: true,
 };
 
-pub static SVC_TRAP: Group = Group {
+pub(super) static SVC_TRAP: Group = Group {
     names: &["user.svc_trap"],
     run: run_svc_trap,
     manual: true,
 };
 
-pub static LOWMEM: Group = Group {
+pub(super) static LOWMEM: Group = Group {
     names: &["user.lowmem"],
     run: run_lowmem,
     manual: true,
 };
 
-pub static SMSS: Group = Group {
+pub(super) static SMSS: Group = Group {
     names: &["user.smss"],
     run: run_smss,
     manual: true,
 };
 
-pub static WIN32_CMD: Group = Group {
+pub(super) static WIN32_CMD: Group = Group {
     names: &["user.win32.cmd"],
     run: run_win32_cmd,
     manual: true,
 };
 
-pub static NET_WINSOCK: Group = Group {
+pub(super) static NET_WINSOCK: Group = Group {
     names: &["user.net.winsock"],
     run: run_net_winsock,
     manual: true,
 };
 
-pub static NET_STAGE4: Group = Group {
+pub(super) static NET_STAGE4: Group = Group {
     names: &["user.net.stage4"],
     run: run_net_stage4,
     manual: true,
 };
 
-pub static WIN32_GUI: Group = Group {
+pub(super) static WIN32_GUI: Group = Group {
     names: &["user.win32.gui"],
     run: run_win32_gui,
     manual: true,
 };
 
-pub static WIN32_CONSOLE: Group = Group {
+pub(super) static WIN32_CONSOLE: Group = Group {
     names: &["user.win32.console"],
     run: run_win32_console,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
     &SYSCALL_STORM,
@@ -1024,7 +1024,7 @@ nk_user_stub_cb_end:
         }
     }
 
-    pub fn run() -> Result<(), &'static str> {
+    pub(super) fn run() -> Result<(), &'static str> {
         let proc_ref = process::create_minimal(b"stub.exe", process::system_ref(), false)
             .map_err(|_| "failed to create stub user process")?;
         let proc = proc_ref.as_ptr();
@@ -1430,7 +1430,7 @@ nk_user_stub_cb_end:
         res
     }
 
-    pub fn run_vm() -> Result<(), &'static str> {
+    pub(super) fn run_vm() -> Result<(), &'static str> {
         use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
         use crate::svc::zw;
         use core::ffi::c_void;
@@ -2163,7 +2163,7 @@ nk_user_stub_cb_end:
         img
     }
 
-    pub fn run_section() -> Result<(), &'static str> {
+    pub(super) fn run_section() -> Result<(), &'static str> {
         use crate::svc::zw;
         use core::ffi::c_void;
         use nk_mm::protect::*;
@@ -2509,7 +2509,7 @@ nk_user_stub_cb_end:
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn run_session() -> Result<(), &'static str> {
+    pub(super) fn run_session() -> Result<(), &'static str> {
         use crate::mm::session::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
             SESSION_VIEW_BASE,
@@ -2785,7 +2785,7 @@ nk_user_stub_cb_end:
         res
     }
 
-    pub fn run_callback() -> Result<(), &'static str> {
+    pub(super) fn run_callback() -> Result<(), &'static str> {
         use crate::ps::win32::{
             self, CALLOUT_PROCESS, CALLOUT_THREAD, PsEstablishWin32Callouts,
             Win32ProcessCalloutParams, Win32ThreadCalloutParams,
@@ -3201,7 +3201,7 @@ nk_user_stub_cb_end:
     /// - `MEM_COMMIT` on non-reserve mapped view fails (`STATUS_CONFLICTING_ADDRESSES`)
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
-    pub fn run_mm_hardening() -> Result<(), &'static str> {
+    pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
         use crate::mm::view::MmCreateSection;
         use crate::svc::zw;
         use core::ffi::c_void;

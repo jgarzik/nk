@@ -20,7 +20,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 ///
 /// # Safety
 /// `hal_table` points to a writable pointer.
-pub unsafe extern "C" fn HalInitPowerManagement(
+pub(crate) unsafe extern "C" fn HalInitPowerManagement(
     driver_table: *mut c_void,
     hal_table: *mut *const c_void,
 ) -> NTSTATUS {
@@ -45,7 +45,7 @@ pub unsafe extern "C" fn HalInitPowerManagement(
 ///
 /// # Safety
 /// `oem_id` is null or points to six bytes, `oem_table_id` to eight.
-pub unsafe extern "C" fn HalAcpiGetTable(
+pub(crate) unsafe extern "C" fn HalAcpiGetTable(
     signature: u32,
     oem_id: *const [u8; 6],
     oem_table_id: *const [u8; 8],
@@ -80,7 +80,7 @@ const TAG: u32 = u32::from_le_bytes(*b"NkAt");
 /// the root table's order. The same list is returned every time; null
 /// without memory for it. As with [`HalAcpiGetTable`], the tables are
 /// the firmware's own.
-pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
+pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
     if let Some(made) = ALL_TABLES.try_get() {
         return made;
     }
@@ -111,7 +111,7 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
 #[cfg(feature = "selftest")]
 /// The pool block [`HalAcpiGetAllTables`] keeps, for the accounting of
 /// what tests leave behind: (blocks, bytes).
-pub fn storage() -> (usize, usize) {
+pub(crate) fn storage() -> (usize, usize) {
     let Some(list) = ALL_TABLES.try_get() else {
         return (0, 0);
     };
@@ -134,7 +134,7 @@ pub fn storage() -> (usize, usize) {
 ///
 /// # Safety
 /// `interrupt_model` points to a writable `ULONG`.
-pub unsafe extern "C" fn HalAcpiMachineStateInit(
+pub(crate) unsafe extern "C" fn HalAcpiMachineStateInit(
     _states: *const c_void,
     interrupt_model: *mut u32,
 ) {
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn HalAcpiMachineStateInit(
 }
 
 /// Put the routines of this file in their slots.
-pub fn init() {
+pub(crate) fn init() {
     HalDispatchTable.provide(
         public_slot("HalInitPowerManagement"),
         HalInitPowerManagement as *const (),
@@ -169,7 +169,7 @@ pub fn init() {
 #[cfg(feature = "selftest")]
 /// For the self-tests: the exchange and the table lookups, made as
 /// `acpi.sys` makes them, through the slots.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     type Exchange = unsafe extern "C" fn(*mut c_void, *mut *const c_void) -> NTSTATUS;
     type GetTable = unsafe extern "C" fn(u32, *const [u8; 6], *const [u8; 8]) -> *mut c_void;
     let before = crate::testhooks::acpi_driver_table();
@@ -276,7 +276,7 @@ pub fn test() -> Result<(), &'static str> {
 #[cfg(feature = "selftest")]
 /// For the self-tests: the machine states handed over as `acpi.sys`
 /// hands them, through the slot at Windows' offset.
-pub fn machine_state_test() -> Result<(), &'static str> {
+pub(crate) fn machine_state_test() -> Result<(), &'static str> {
     type MachineStateInit = unsafe extern "C" fn(*const c_void, *mut u32);
     // SAFETY: the slot holds `HalAcpiMachineStateInit`, of this type.
     let init: MachineStateInit = unsafe {

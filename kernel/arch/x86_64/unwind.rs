@@ -11,14 +11,14 @@ use nk_pe::DataDir;
 use nk_unwind::UnwindError;
 use nk_unwind::x64::{self, RSP};
 
-pub use nk_unwind::x64::Regs;
+pub(crate) use nk_unwind::x64::Regs;
 
 /// `ContextFlags` populated by [`nk_rtl_capture_context`].
-pub const CAPTURE_CONTEXT_FLAGS: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS;
+pub(crate) const CAPTURE_CONTEXT_FLAGS: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS;
 
 #[cfg(feature = "selftest")]
 /// Return `ContextFlags` from an x86-64 `CONTEXT`.
-pub fn context_flags(context: &CONTEXT) -> u32 {
+pub(crate) fn context_flags(context: &CONTEXT) -> u32 {
     context.ContextFlags
 }
 
@@ -146,7 +146,7 @@ unsafe extern "C" {
     fn nk_capture_context(into: *mut Captured);
     /// [`RtlCaptureContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcapturecontext):
     /// capture the caller's register context into `context` at the ABI boundary.
-    pub fn nk_rtl_capture_context(context: *mut c_void);
+    pub(crate) fn nk_rtl_capture_context(context: *mut c_void);
 }
 
 /// The registers of the function this is written in, as they are right
@@ -155,7 +155,7 @@ unsafe extern "C" {
 /// frame is gone by the time the walk reads it. The volatile registers
 /// are zero.
 #[inline(always)]
-pub fn capture() -> Regs {
+pub(crate) fn capture() -> Regs {
     let mut captured = MaybeUninit::<Captured>::uninit();
     // SAFETY: the routine fills in every field of the block it is given
     // and touches nothing else.
@@ -175,16 +175,16 @@ pub fn capture() -> Regs {
     regs
 }
 
-pub fn pc(regs: &Regs) -> u64 {
+pub(crate) fn pc(regs: &Regs) -> u64 {
     regs.rip
 }
 
-pub fn sp(regs: &Regs) -> u64 {
+pub(crate) fn sp(regs: &Regs) -> u64 {
     regs.gpr[RSP]
 }
 
 /// One frame undone.
-pub struct Step {
+pub(crate) struct Step {
     /// The registers of the frame beneath.
     pub regs: Regs,
     /// RVA of the start of the function the frame was in.
@@ -202,7 +202,7 @@ pub struct Step {
 
 /// A language handler a function's unwind record names.
 #[derive(Clone, Copy)]
-pub struct Handler {
+pub(crate) struct Handler {
     pub rva: u32,
     /// RVA of the handler's data.
     pub data_rva: u32,
@@ -217,7 +217,7 @@ pub struct Handler {
 /// return address is looked up as it is, as Windows does: a compiler
 /// for Windows puts an instruction after a call that would otherwise
 /// end its function.
-pub fn step(
+pub(crate) fn step(
     image: &[u8],
     pdata: DataDir,
     rva: u32,
@@ -246,6 +246,9 @@ pub fn step(
 
 /// Undo the frame of a function with no entry, taken for a leaf: its
 /// return address is on top of the stack.
-pub fn leaf(regs: &Regs, read: &mut impl FnMut(u64) -> Option<u64>) -> Result<Regs, UnwindError> {
+pub(crate) fn leaf(
+    regs: &Regs,
+    read: &mut impl FnMut(u64) -> Option<u64>,
+) -> Result<Regs, UnwindError> {
     x64::unwind_leaf(regs, read)
 }

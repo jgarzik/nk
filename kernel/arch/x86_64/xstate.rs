@@ -12,11 +12,11 @@ use nk_ntabi::seh::x64::{XSTATE_CONFIGURATION, XSTATE_FEATURE};
 /// 896 leaves 64 bytes of headroom, stays 64-byte aligned, and keeps
 /// `OBJECT_BODY + size_of::<Thread>()` below `mm::pool::LARGE_MIN` with full
 /// 16-entry lock-tracking stacks).
-pub const MAX_AREA_SIZE: usize = 896;
+pub(crate) const MAX_AREA_SIZE: usize = 896;
 /// Inline buffer size in `Thread` so any 16-byte-aligned field contains a
 /// 64-byte-aligned `MAX_AREA_SIZE`-byte save area (a 16-byte-aligned pointer
 /// needs at most 48 bytes to reach the next 64-byte boundary).
-pub const AREA_BUF_SIZE: usize = MAX_AREA_SIZE + 48;
+pub(crate) const AREA_BUF_SIZE: usize = MAX_AREA_SIZE + 48;
 
 const INITIAL_FPCSR: u16 = 0x027F;
 const INITIAL_MXCSR: u32 = 0x1F80;
@@ -59,7 +59,7 @@ fn caps() -> &'static XStateCaps {
 /// `0xFFBF` if the CPU reports 0 per Intel SDM Vol. 1 §11.6.6). Preserves DAZ
 /// (bit 6) on CPUs that support it while rejecting reserved bits.
 #[inline]
-pub fn mxcsr_mask() -> u32 {
+pub(crate) fn mxcsr_mask() -> u32 {
     caps().mxcsr_mask
 }
 
@@ -68,7 +68,7 @@ pub fn mxcsr_mask() -> u32 {
 /// so CPUs without SMAP never `#UD`.
 #[unsafe(no_mangle)]
 // ATOMIC(abi): read by x86_64 usercopy assembly stubs to gate stac/clac
-pub static NK_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
+pub(crate) static NK_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let (eax, ecx, edx): (u32, u32, u32);
@@ -137,7 +137,7 @@ fn probe_mxcsr_mask() -> u32 {
 
 /// Detect CPUID features and enable `CR4.OSXSAVE` / `XCR0` on this CPU.
 /// Called during `cpu::init` on the BSP (`is_bsp == true`) and each AP.
-pub fn detect_and_enable(is_bsp: bool) {
+pub(crate) fn detect_and_enable(is_bsp: bool) {
     if !is_bsp {
         if use_xsave() {
             enable_cr4_osxsave();
@@ -258,27 +258,27 @@ pub fn detect_and_enable(is_bsp: bool) {
 }
 
 /// Whether the CPU supports Supervisor Mode Execution Prevention (`CR4.SMEP`).
-pub fn has_smep() -> bool {
+pub(crate) fn has_smep() -> bool {
     (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_SMEP) != 0
 }
 
 /// Whether the CPU supports Supervisor Mode Access Prevention (`CR4.SMAP`).
-pub fn has_smap() -> bool {
+pub(crate) fn has_smap() -> bool {
     (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_SMAP) != 0
 }
 
 /// Bitmask of enabled XState features (`0x3` legacy, `0x7` with AVX).
-pub fn enabled_mask() -> u64 {
+pub(crate) fn enabled_mask() -> u64 {
     caps().enabled_mask
 }
 
 /// Byte size of the active XSAVE/FXSAVE save area.
-pub fn area_size() -> usize {
+pub(crate) fn area_size() -> usize {
     caps().area_size
 }
 
 /// Whether hardware `XSAVE`/`XRSTOR` is active (else `FXSAVE`/`FXRSTOR`).
-pub fn use_xsave() -> bool {
+pub(crate) fn use_xsave() -> bool {
     (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_XSAVE) != 0
 }
 
@@ -291,14 +291,14 @@ pub fn use_xsave() -> bool {
 /// every initialized `XSaveArea` holds a hardware-valid image that
 /// [`Self::restore`] and [`Self::restore_mask`] can safely load.
 #[repr(C, align(64))]
-pub struct XSaveArea {
+pub(crate) struct XSaveArea {
     bytes: [u8; MAX_AREA_SIZE],
 }
 
 impl XSaveArea {
     /// Zeroed save area ready for [`Self::save`] or [`Self::save_mask`].
     #[inline]
-    pub const fn zeroed() -> Self {
+    pub(crate) const fn zeroed() -> Self {
         Self {
             bytes: [0u8; MAX_AREA_SIZE],
         }
@@ -306,33 +306,33 @@ impl XSaveArea {
 
     /// Save all enabled extended processor state into `self`.
     #[inline]
-    pub fn save(&mut self) {
+    pub(crate) fn save(&mut self) {
         self.save_mask(enabled_mask());
     }
 
     /// Save the components in `mask` (clamped to [`enabled_mask()`]) into `self`.
     #[inline]
-    pub fn save_mask(&mut self, mask: u64) {
+    pub(crate) fn save_mask(&mut self, mask: u64) {
         // SAFETY: `self` is 64-byte aligned and `MAX_AREA_SIZE >= area_size()`.
         unsafe { save_mask_raw(self.bytes.as_mut_ptr(), mask) };
     }
 
     /// Restore all enabled extended processor state from `self`.
     #[inline]
-    pub fn restore(&self) {
+    pub(crate) fn restore(&self) {
         self.restore_mask(enabled_mask());
     }
 
     /// Restore the components in `mask` (clamped to [`enabled_mask()`]) from `self`.
     #[inline]
-    pub fn restore_mask(&self, mask: u64) {
+    pub(crate) fn restore_mask(&self, mask: u64) {
         // SAFETY: `self` is 64-byte aligned and was populated by `save`/`save_mask`.
         unsafe { restore_mask_raw(self.bytes.as_ptr().cast_mut(), mask) };
     }
 }
 
 /// Align a buffer pointer of length [`AREA_BUF_SIZE`] up to a 64-byte boundary.
-pub fn align_area(buf: *mut u8) -> *mut u8 {
+pub(crate) fn align_area(buf: *mut u8) -> *mut u8 {
     let addr = buf.addr();
     buf.with_addr((addr + 63) & !63)
 }
@@ -341,7 +341,7 @@ pub fn align_area(buf: *mut u8) -> *mut u8 {
 ///
 /// # Safety
 /// `area` is 64-byte aligned and points to at least [`MAX_AREA_SIZE`] writable bytes.
-pub unsafe fn init_area(area: *mut u8) {
+pub(crate) unsafe fn init_area(area: *mut u8) {
     // SAFETY: per the contract.
     unsafe {
         core::ptr::write_bytes(area, 0, MAX_AREA_SIZE);
@@ -360,7 +360,7 @@ pub unsafe fn init_area(area: *mut u8) {
 ///
 /// # Safety
 /// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
-pub unsafe fn save(area: *mut u8) {
+pub(crate) unsafe fn save(area: *mut u8) {
     // SAFETY: per the contract.
     unsafe { save_mask_raw(area, enabled_mask()) };
 }
@@ -369,7 +369,7 @@ pub unsafe fn save(area: *mut u8) {
 ///
 /// # Safety
 /// `area` is 64-byte aligned and holds a valid save image for [`enabled_mask()`].
-pub unsafe fn restore(area: *mut u8) {
+pub(crate) unsafe fn restore(area: *mut u8) {
     // SAFETY: per the contract.
     unsafe { restore_mask_raw(area, enabled_mask()) };
 }
@@ -430,7 +430,7 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
 ///
 /// # Safety
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub unsafe fn write_kusd_features(page: *mut u8) {
+pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
     let mask = caps().pf_mask;
     // SAFETY: per the contract; `SHARED_PROCESSOR_FEATURES + 64 <= 4096`.
     unsafe {
@@ -446,7 +446,7 @@ pub unsafe fn write_kusd_features(page: *mut u8) {
 ///
 /// # Safety
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub unsafe fn write_kusd_xstate(page: *mut u8) {
+pub(crate) unsafe fn write_kusd_xstate(page: *mut u8) {
     let enabled = enabled_mask();
     let size = area_size() as u32;
     let mut cfg = XSTATE_CONFIGURATION {
@@ -492,7 +492,7 @@ pub unsafe fn write_kusd_xstate(page: *mut u8) {
 #[cfg(feature = "selftest")]
 /// Verify `KeSaveExtendedProcessorState` / `KeRestoreExtendedProcessorState`
 /// and thread context-switch preservation of XMM/YMM extended state.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 
     let mask = enabled_mask();

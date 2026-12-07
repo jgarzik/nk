@@ -6,7 +6,7 @@ use crate::ke::dpc;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "dpc.run",
         "dpc.order",
@@ -40,7 +40,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// A DPC that runs for ever must stop the system.
-pub static WATCHDOG: Group = Group {
+pub(super) static WATCHDOG: Group = Group {
     names: &["neg.dpc-watchdog"],
     run: watchdog,
     manual: true,
@@ -56,4 +56,4 @@ fn watchdog(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WATCHDOG];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &WATCHDOG];

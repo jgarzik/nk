@@ -24,7 +24,7 @@ use nk_ntabi::hal::{
 
 /// A version number, padded to a pointer, and then `N` routines.
 #[repr(C)]
-pub struct Table<const N: usize> {
+pub(crate) struct Table<const N: usize> {
     // ATOMIC(abi): HalDispatchTable.Version exported directly to WDK drivers
     version: AtomicU64,
     // ATOMIC(abi): HalDispatchTable function-pointer slots patched by WDK drivers
@@ -33,31 +33,31 @@ pub struct Table<const N: usize> {
 
 impl<const N: usize> Table<N> {
     /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
+    pub(crate) const fn address(&'static self) -> *const () {
         core::ptr::from_ref(self).cast()
     }
 
     /// The routine in the slot at `offset` now: NK's, or the one a
     /// driver stored.
     #[cfg(feature = "selftest")]
-    pub fn routine(&self, offset: usize) -> *mut () {
+    pub(crate) fn routine(&self, offset: usize) -> *mut () {
         self.slots[(offset - FIRST_SLOT) / 8].load(Ordering::Acquire)
     }
 
     /// Put NK's routine in the slot at `offset`.
-    pub fn provide(&self, offset: usize, routine: *const ()) {
+    pub(crate) fn provide(&self, offset: usize, routine: *const ()) {
         self.slots[(offset - FIRST_SLOT) / 8].store(routine.cast_mut(), Ordering::Release);
     }
 
     /// The version drivers read.
     #[cfg(feature = "selftest")]
-    pub fn version(&self) -> u32 {
+    pub(crate) fn version(&self) -> u32 {
         self.version.load(Ordering::Relaxed) as u32
     }
 }
 
 /// The offset of the slot `name` of `HalDispatchTable`.
-pub const fn public_slot(name: &str) -> usize {
+pub(crate) const fn public_slot(name: &str) -> usize {
     match slot_offset(HAL_DISPATCH_SLOTS, name) {
         Some(offset) => offset,
         None => panic!("no such slot in HalDispatchTable"),
@@ -65,7 +65,7 @@ pub const fn public_slot(name: &str) -> usize {
 }
 
 /// The offset of the slot `name` of `HalPrivateDispatchTable`.
-pub const fn private_slot(name: &str) -> usize {
+pub(crate) const fn private_slot(name: &str) -> usize {
     match slot_offset(HAL_PRIVATE_DISPATCH_SLOTS, name) {
         Some(offset) => offset,
         None => panic!("no such slot in HalPrivateDispatchTable"),
@@ -73,7 +73,7 @@ pub const fn private_slot(name: &str) -> usize {
 }
 
 /// The offset of the slot `name` of the HAL's ACPI table.
-pub const fn acpi_slot(name: &str) -> usize {
+pub(crate) const fn acpi_slot(name: &str) -> usize {
     match slot_offset(HAL_ACPI_DISPATCH_SLOTS, name) {
         Some(offset) => offset,
         None => panic!("no such slot in the HAL's ACPI table"),
@@ -85,7 +85,7 @@ macro_rules! table {
     ($table:ident, $traps:ident, $slots:expr, $version:expr; $($slot:ident),* $(,)?) => {
         mod $traps {
             $(
-                pub extern "C" fn $slot(a: usize, b: usize, c: usize, d: usize) -> ! {
+                pub(super) extern "C" fn $slot(a: usize, b: usize, c: usize, d: usize) -> ! {
                     crate::kd::bugcheck(format_args!(
                         concat!(
                             stringify!($table),
@@ -101,7 +101,7 @@ macro_rules! table {
         }
 
         #[doc = concat!("`", stringify!($table), "`, as drivers see it.")]
-        pub static $table: Table<{ $slots.len() }> = Table {
+        pub(crate) static $table: Table<{ $slots.len() }> = Table {
             version: AtomicU64::new($version as u64),
             slots: [$(AtomicPtr::new($traps::$slot as *mut ())),*],
         };
@@ -145,7 +145,7 @@ nk_ntabi::hal_private_dispatch_slots!(private);
 #[cfg(feature = "selftest")]
 /// For the self-tests: the tables are what the imports bind to, laid
 /// out as Windows', every slot holding a routine.
-pub fn layout_test() -> Result<(), &'static str> {
+pub(crate) fn layout_test() -> Result<(), &'static str> {
     let import = |name: &[u8]| crate::export::resolve(b"ntoskrnl.exe", name);
     if import(b"HalDispatchTable") != Some(HalDispatchTable.address() as u64)
         || import(b"HalPrivateDispatchTable") != Some(HalPrivateDispatchTable.address() as u64)

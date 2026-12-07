@@ -81,19 +81,19 @@ mod recorded {
     }
 
     /// `RtlUpcaseUnicodeChar` of each of the 65536 units.
-    pub fn upcase() -> Vec<u16> {
+    pub(crate) fn upcase() -> Vec<u16> {
         units(&bytes(0xA00..0xA10))
     }
 
     /// The unit `RtlMultiByteToUnicodeN` makes of each of the 256
     /// bytes.
-    pub fn to_unicode() -> Vec<u16> {
+    pub(crate) fn to_unicode() -> Vec<u16> {
         units(&bytes(0xA10..0xA11))
     }
 
     /// The byte `RtlUnicodeToMultiByteN` makes of each of the 65536
     /// units.
-    pub fn to_ansi() -> Vec<u8> {
+    pub(crate) fn to_ansi() -> Vec<u8> {
         bytes(0xA20..0xA30)
     }
 }

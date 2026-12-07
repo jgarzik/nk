@@ -18,7 +18,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::KDPC;
 
 /// A Rust panic in the kernel must become a bugcheck.
-pub static PANIC: Group = Group {
+pub(super) static PANIC: Group = Group {
     names: &["neg.panic"],
     run: panic,
     manual: true,
@@ -30,7 +30,7 @@ fn panic(_: &mut Report, _: &BootInfo) {
 }
 
 /// A stray memory access in kernel mode must become a bugcheck.
-pub static FAULT: Group = Group {
+pub(super) static FAULT: Group = Group {
     names: &["neg.fault"],
     run: fault,
     manual: true,
@@ -53,7 +53,7 @@ fn fault(r: &mut Report, _: &BootInfo) {
 
 /// A null pointer must fault: nothing of firmware's or anyone's is
 /// mapped at the bottom of the address space.
-pub static NULL: Group = Group {
+pub(super) static NULL: Group = Group {
     names: &["neg.null"],
     run: null,
     manual: true,
@@ -73,7 +73,7 @@ fn null(r: &mut Report, _: &BootInfo) {
 /// Ordinary memory must not be readable at its physical address: the
 /// low half holds firmware's runtime regions and nothing else, where
 /// firmware's own map had all of memory.
-pub static LOW_MEMORY: Group = Group {
+pub(super) static LOW_MEMORY: Group = Group {
     names: &["neg.low-memory"],
     run: low_memory,
     manual: true,
@@ -95,7 +95,7 @@ fn low_memory(r: &mut Report, _: &BootInfo) {
 }
 
 /// A test that fails. The harness must report the boot as failed.
-pub static META_FAIL: Group = Group {
+pub(super) static META_FAIL: Group = Group {
     names: &["meta.fail"],
     run: meta_fail,
     manual: true,
@@ -107,7 +107,7 @@ fn meta_fail(r: &mut Report, _: &BootInfo) {
 
 /// Running off the end of the kernel stack must be reported as that, not
 /// as silent corruption or an unexplained fault.
-pub static STACK_OVERFLOW: Group = Group {
+pub(super) static STACK_OVERFLOW: Group = Group {
     names: &["neg.stack-overflow"],
     run: stack_overflow,
     manual: true,
@@ -134,7 +134,7 @@ fn stack_overflow(r: &mut Report, _: &BootInfo) {
 
 /// The same in a DPC routine, which runs on its processor's DPC stack,
 /// not on the thread's.
-pub static DPC_STACK_OVERFLOW: Group = Group {
+pub(super) static DPC_STACK_OVERFLOW: Group = Group {
     names: &["neg.dpc-stack-overflow"],
     run: dpc_stack_overflow,
     manual: true,
@@ -164,7 +164,7 @@ static HIGH: SpinLock<()> = SpinLock::new(Rank::Pfn, ());
 
 /// Taking locks against their rank order must stop the system: two
 /// processors doing it in opposite orders would each wait for the other.
-pub static LOCK_ORDER: Group = Group {
+pub(super) static LOCK_ORDER: Group = Group {
     names: &["neg.lock-order"],
     run: lock_order,
     manual: true,
@@ -182,7 +182,7 @@ fn lock_order(r: &mut Report, _: &BootInfo) {
 
 /// Taking a lock already held must stop the system rather than wait for
 /// itself forever.
-pub static LOCK_TWICE: Group = Group {
+pub(super) static LOCK_TWICE: Group = Group {
     names: &["neg.lock-twice"],
     run: lock_twice,
     manual: true,
@@ -199,7 +199,7 @@ fn lock_twice(r: &mut Report, _: &BootInfo) {
 }
 
 /// "Lowering" the IRQL to a higher level must stop the system.
-pub static IRQL_LOWER: Group = Group {
+pub(super) static IRQL_LOWER: Group = Group {
     names: &["neg.irql-lower"],
     run: irql_lower,
     manual: true,
@@ -215,7 +215,7 @@ fn irql_lower(r: &mut Report, _: &BootInfo) {
 }
 
 /// Dropping nested `Raised` IRQL guards out of LIFO order must stop the system.
-pub static IRQL_LIFO: Group = Group {
+pub(super) static IRQL_LIFO: Group = Group {
     names: &["neg.irql-lifo"],
     run: irql_lifo,
     manual: true,
@@ -235,7 +235,7 @@ fn irql_lifo(r: &mut Report, _: &BootInfo) {
 
 /// Calling a driver routine with `Guard::Nothing` while an uncovered thread
 /// RAII guard is live must stop the system.
-pub static SEH_LIVE_GUARD: Group = Group {
+pub(super) static SEH_LIVE_GUARD: Group = Group {
     names: &["neg.seh-live-guard"],
     run: seh_live_guard,
     manual: true,
@@ -253,7 +253,7 @@ fn seh_live_guard(r: &mut Report, _: &BootInfo) {
 
 /// A breakpoint executed as a driver's `DbgBreakPoint` would execute it:
 /// with no debugger, the system must stop, as Windows does.
-pub static BREAKPOINT: Group = Group {
+pub(super) static BREAKPOINT: Group = Group {
     names: &["neg.breakpoint"],
     run: breakpoint,
     manual: true,
@@ -269,7 +269,7 @@ fn breakpoint(r: &mut Report, _: &BootInfo) {
 
 /// Kernel code closing a kernel handle that is protected from close
 /// must stop the system, as on Windows; user mode is only refused.
-pub static PROTECTED_CLOSE: Group = Group {
+pub(super) static PROTECTED_CLOSE: Group = Group {
     names: &["neg.protected-close"],
     run: protected_close,
     manual: true,
@@ -285,7 +285,7 @@ fn protected_close(r: &mut Report, _: &BootInfo) {
 /// A routine NK exports as a trap must stop the system naming itself
 /// when a driver calls it: a driver that reaches one is not let go on
 /// with an answer NK never worked out.
-pub static TRAP: Group = Group {
+pub(super) static TRAP: Group = Group {
     names: &["neg.trap"],
     run: trap,
     manual: true,
@@ -333,7 +333,7 @@ fn trap(r: &mut Report, _: &BootInfo) {
 /// This file's test groups, in the order they run.
 /// A fatal hardware error reported to the HAL must stop the system as
 /// Windows stops for one.
-pub static HARDWARE_ERROR: Group = Group {
+pub(super) static HARDWARE_ERROR: Group = Group {
     names: &["neg.hardware-error"],
     run: hardware_error,
     manual: true,
@@ -347,7 +347,7 @@ fn hardware_error(_: &mut Report, _: &BootInfo) {
 /// Releasing system address space a mapping does not hold
 /// (`MmUnmapIoSpace` of more pages than were mapped) must stop the
 /// system as Windows' `MiReleasePtes` does: `SYSTEM_PTE_MISUSE`, 0x302.
-pub static UNMAP_IO_SPACE: Group = Group {
+pub(super) static UNMAP_IO_SPACE: Group = Group {
     names: &["neg.unmap-io-space"],
     run: unmap_io_space,
     manual: true,
@@ -375,7 +375,7 @@ fn unmap_io_space(r: &mut Report, _: &BootInfo) {
 /// Direct kernel dereference of a user-accessible (`Prot::USER_RW`) page
 /// outside the user-access leaf must trigger a SMAP (x86-64) or PAN (arm64)
 /// violation bugcheck.
-pub static SMAP_VIOLATION: Group = Group {
+pub(super) static SMAP_VIOLATION: Group = Group {
     names: &["neg.smap-violation"],
     run: smap_violation,
     manual: true,
@@ -412,7 +412,7 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
 /// Holding an uncovered thread RAII guard and entering `seh::drop_on_unwind`
 /// with a non-guard owner (`()`) must bugcheck rather than silently blessing
 /// the outer uncovered guard.
-pub static SEH_UNDO_BLESSING: Group = Group {
+pub(super) static SEH_UNDO_BLESSING: Group = Group {
     names: &["neg.seh-undo-blessing"],
     run: seh_undo_blessing,
     manual: true,
@@ -432,7 +432,7 @@ fn seh_undo_blessing(r: &mut Report, _: &BootInfo) {
 
 /// Raising an SEH exception from NK while holding an uncovered thread RAII
 /// guard must bugcheck in `seh::raise` rather than unwinding past the guard.
-pub static SEH_RAISE_GUARD: Group = Group {
+pub(super) static SEH_RAISE_GUARD: Group = Group {
     names: &["neg.seh-raise-guard"],
     run: seh_raise_guard,
     manual: true,
@@ -451,7 +451,7 @@ fn seh_raise_guard(r: &mut Report, _: &BootInfo) {
     );
 }
 
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &PANIC,
     &UNMAP_IO_SPACE,
     &SMAP_VIOLATION,

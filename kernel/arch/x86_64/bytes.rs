@@ -155,7 +155,7 @@ unsafe extern "C" {
 /// When `len > 0`, `src` must be readable and `dst` must be writable for `len`
 /// bytes, and the two ranges must not overlap.
 #[inline]
-pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
+pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
     if len == 0 {
         return;
     }
@@ -169,7 +169,7 @@ pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
 /// When `len > 0`, `src` must be readable and `dst` must be writable for `len`
 /// bytes.
 #[inline]
-pub unsafe fn move_(dst: *mut u8, src: *const u8, len: usize) {
+pub(crate) unsafe fn move_(dst: *mut u8, src: *const u8, len: usize) {
     if len == 0 || core::ptr::eq(dst.cast_const(), src) {
         return;
     }
@@ -182,7 +182,7 @@ pub unsafe fn move_(dst: *mut u8, src: *const u8, len: usize) {
 /// # Safety
 /// When `len > 0`, `dst` must be writable for `len` bytes.
 #[inline]
-pub unsafe fn fill(dst: *mut u8, byte: u8, len: usize) {
+pub(crate) unsafe fn fill(dst: *mut u8, byte: u8, len: usize) {
     if len == 0 {
         return;
     }
@@ -195,7 +195,7 @@ pub unsafe fn fill(dst: *mut u8, byte: u8, len: usize) {
 /// # Safety
 /// When `len > 0`, both `a` and `b` must be readable for `len` bytes.
 #[inline]
-pub unsafe fn compare(a: *const u8, b: *const u8, len: usize) -> usize {
+pub(crate) unsafe fn compare(a: *const u8, b: *const u8, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
@@ -209,7 +209,7 @@ pub unsafe fn compare(a: *const u8, b: *const u8, len: usize) -> usize {
 /// # Safety
 /// Every byte before the first match (up to `max` bytes) must be readable.
 #[inline]
-pub unsafe fn scan8(ptr: *const u8, byte: u8, max: usize) -> usize {
+pub(crate) unsafe fn scan8(ptr: *const u8, byte: u8, max: usize) -> usize {
     if max == 0 {
         return 0;
     }
@@ -224,7 +224,7 @@ pub unsafe fn scan8(ptr: *const u8, byte: u8, max: usize) -> usize {
 /// # Safety
 /// Every `u16` unit before the first match (up to `max` units) must be readable.
 #[inline]
-pub unsafe fn scan16(ptr: *const u16, unit: u16, max: usize) -> usize {
+pub(crate) unsafe fn scan16(ptr: *const u16, unit: u16, max: usize) -> usize {
     if max == 0 {
         return 0;
     }

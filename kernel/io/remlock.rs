@@ -15,7 +15,7 @@ use nk_ntabi::io::IO_REMOVE_LOCK;
 use nk_ntabi::status::*;
 
 /// The device is being removed.
-pub const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
+pub(crate) const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
 
 /// # Safety
 /// `lock` points to a live `IO_REMOVE_LOCK`.
@@ -37,7 +37,7 @@ unsafe fn removed<'a>(lock: *mut IO_REMOVE_LOCK) -> &'a AtomicU8 {
 ///
 /// # Safety
 /// `lock` points to writable storage for an `IO_REMOVE_LOCK`.
-pub unsafe extern "C" fn IoInitializeRemoveLockEx(
+pub(crate) unsafe extern "C" fn IoInitializeRemoveLockEx(
     lock: *mut IO_REMOVE_LOCK,
     _allocate_tag: u32,
     _max_locked_minutes: u32,
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn IoInitializeRemoveLockEx(
 ///
 /// # Safety
 /// `lock` is a live, initialised `IO_REMOVE_LOCK`.
-pub unsafe extern "C" fn IoAcquireRemoveLockEx(
+pub(crate) unsafe extern "C" fn IoAcquireRemoveLockEx(
     lock: *mut IO_REMOVE_LOCK,
     _tag: *mut c_void,
     _file: *const u8,
@@ -90,7 +90,7 @@ pub unsafe extern "C" fn IoAcquireRemoveLockEx(
 ///
 /// # Safety
 /// `lock` is a live, initialised `IO_REMOVE_LOCK` the caller acquired.
-pub unsafe extern "C" fn IoReleaseRemoveLockEx(
+pub(crate) unsafe extern "C" fn IoReleaseRemoveLockEx(
     lock: *mut IO_REMOVE_LOCK,
     _tag: *mut c_void,
     _remlock_size: u32,
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn IoReleaseRemoveLockEx(
 /// # Safety
 /// `lock` is a live, initialised `IO_REMOVE_LOCK` the caller acquired;
 /// the caller is at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoReleaseRemoveLockAndWaitEx(
+pub(crate) unsafe extern "C" fn IoReleaseRemoveLockAndWaitEx(
     lock: *mut IO_REMOVE_LOCK,
     _tag: *mut c_void,
     _remlock_size: u32,

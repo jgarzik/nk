@@ -13,7 +13,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATU
 ///
 /// # Safety
 /// `device_flags` is null or writable.
-pub unsafe extern "C" fn KseQueryDeviceFlags(
+pub(crate) unsafe extern "C" fn KseQueryDeviceFlags(
     _device_key: *const u16,
     _device_class: *const u16,
     device_flags: *mut u64,
@@ -28,7 +28,7 @@ pub unsafe extern "C" fn KseQueryDeviceFlags(
 /// `KseRegisterShim` (undocumented): register a shim with the engine.
 /// As in Windows' own routine, no shim is `STATUS_INVALID_PARAMETER`
 /// and an engine that is not running is `STATUS_UNSUCCESSFUL`.
-pub extern "C" fn KseRegisterShim(
+pub(crate) extern "C" fn KseRegisterShim(
     shim: *const c_void,
     _ignored: *const c_void,
     _flags: u32,

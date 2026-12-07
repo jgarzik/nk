@@ -832,14 +832,17 @@ unsafe extern "C" {
 /// `save` is writable; `load` came from an earlier switch away from a
 /// thread that is not running anywhere, or from [`new_context`]. The
 /// caller is at DISPATCH_LEVEL and holds no lock.
-pub unsafe fn context_switch(save: *mut u64, load: u64) {
+pub(crate) unsafe fn context_switch(save: *mut u64, load: u64) {
     // SAFETY: per the contract.
     unsafe { nk_context_switch(save, load) }
 }
 
 /// Prepare the freshly allocated kernel `stack` so that switching to the
 /// returned stack pointer calls `entry` on it.
-pub fn new_context(stack: &mut crate::mm::stack::KernelStack, entry: extern "C" fn() -> !) -> u64 {
+pub(crate) fn new_context(
+    stack: &mut crate::mm::stack::KernelStack,
+    entry: extern "C" fn() -> !,
+) -> u64 {
     // Above the switch's frame, the zero frame record that ends a walk of
     // this stack (see `nk_thread_start`).
     let sentinel = stack.top() - 16;
@@ -877,7 +880,7 @@ pub fn new_context(stack: &mut crate::mm::stack::KernelStack, entry: extern "C" 
 /// # Safety
 /// `top` is the 16-byte-aligned top of a mapped stack nothing else is
 /// using, and nothing switches threads until `call` has returned.
-pub unsafe fn call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argument: usize) {
+pub(crate) unsafe fn call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argument: usize) {
     // SAFETY: per the contract.
     unsafe { nk_call_on_stack(top, call, argument) }
 }
@@ -904,7 +907,7 @@ pub(in crate::arch) fn wait_for_interrupt_raw(daif: u64) {
 /// Fill every register a call preserves, the vector ones included, with
 /// values made from `seed`; call `call`; report whether all of them came
 /// back unchanged. For the test that switches threads inside `call`.
-pub fn callee_saved_survive(seed: u64, call: extern "C" fn()) -> bool {
+pub(crate) fn callee_saved_survive(seed: u64, call: extern "C" fn()) -> bool {
     // SAFETY: the routine saves and restores everything it changes.
     unsafe { nk_callee_saved_check(seed, call) == 1 }
 }
@@ -914,7 +917,7 @@ pub fn callee_saved_survive(seed: u64, call: extern "C" fn()) -> bool {
 /// and look at them `looks` times, calling nothing. Whether none
 /// changed. For the test that is interrupted and switched away from
 /// while this runs.
-pub fn all_registers_survive(seed: u64, looks: u64) -> bool {
+pub(crate) fn all_registers_survive(seed: u64, looks: u64) -> bool {
     // SAFETY: the routine saves and restores what a call must preserve.
     unsafe { nk_all_registers_check(seed, looks) == 1 }
 }

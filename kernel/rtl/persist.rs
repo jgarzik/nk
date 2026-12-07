@@ -74,7 +74,7 @@ unsafe fn give(units: &[u16], target: *mut u16, length: u32, needed: *mut u32) -
 /// `source_id`, and `custom_value` and `default_path` where not null,
 /// are NUL-terminated strings; `target_path` is writable for
 /// `buffer_length_in` bytes; `buffer_length_out` is null or writable.
-pub unsafe extern "system" fn RtlGetPersistedStateLocation(
+pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
     source_id: *const u16,
     custom_value: *const u16,
     default_path: *const u16,
@@ -174,7 +174,7 @@ const REG_SZ: u32 = 1;
 /// NK has no NVDIMM hardware; `_nv_token`, `_size`, and `_flags` are unused
 /// after validating `nv_buffer` and issuing a full memory fence.
 #[allow(non_snake_case)]
-pub extern "C" fn RtlFlushNonVolatileMemory(
+pub(crate) extern "C" fn RtlFlushNonVolatileMemory(
     _nv_token: *mut core::ffi::c_void,
     nv_buffer: *mut core::ffi::c_void,
     _size: usize,
@@ -195,7 +195,7 @@ pub extern "C" fn RtlFlushNonVolatileMemory(
 /// # Safety
 /// `nv_destination` is writable and `source` is readable for `size` bytes.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlWriteNonVolatileMemory(
+pub(crate) unsafe extern "C" fn RtlWriteNonVolatileMemory(
     nv_token: *mut core::ffi::c_void,
     nv_destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,

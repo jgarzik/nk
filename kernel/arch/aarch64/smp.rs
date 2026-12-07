@@ -103,7 +103,7 @@ fn physical(va: u64) -> Option<u64> {
 }
 
 /// Build what every start needs. Done once.
-pub fn prepare(_: &BootInfo) -> Result<(), &'static str> {
+pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
     // SAFETY: the stub above and the word that states its length.
     let (start, len) = unsafe { (&raw const nk_ap_stub as u64, nk_ap_stub_len) };
     // Aligned to 256 bytes and no longer: it lies within one page.
@@ -187,7 +187,7 @@ fn cpu_on(conduit: Psci, target: u64, entry: u64, context: u64) -> i64 {
 /// # Safety
 /// `prepare` must have been called, `cpu_prepare(number)` must have succeeded,
 /// and `stack_top` must be the top of an exclusively owned mapped stack.
-pub unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
+pub(crate) unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static str> {
     let conduit = platform::get()
         .firmware
         .psci

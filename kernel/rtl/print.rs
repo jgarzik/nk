@@ -18,15 +18,26 @@ use nk_rtl::format::{format, snprintf_result};
 
 unsafe extern "C" {
     /// [`DbgPrint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprint).
-    pub fn nk_variadic_DbgPrint(format: *const u8, ...) -> u32;
+    pub(crate) fn nk_variadic_DbgPrint(format: *const u8, ...) -> u32;
     /// [`DbgPrintEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprintex).
-    pub fn nk_variadic_DbgPrintEx(component: u32, level: u32, format: *const u8, ...) -> u32;
+    pub(crate) fn nk_variadic_DbgPrintEx(component: u32, level: u32, format: *const u8, ...)
+    -> u32;
     /// [`_snwprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/snprintf-snprintf-snprintf-l-snwprintf-snwprintf-l).
-    pub fn nk_variadic__snwprintf(buffer: *mut u16, count: usize, format: *const u16, ...) -> i32;
+    pub(crate) fn nk_variadic__snwprintf(
+        buffer: *mut u16,
+        count: usize,
+        format: *const u16,
+        ...
+    ) -> i32;
     /// [`sprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-s-sprintf-s-l-swprintf-s-swprintf-s-l).
-    pub fn nk_variadic_sprintf_s(buffer: *mut u8, size: usize, format: *const u8, ...) -> i32;
+    pub(crate) fn nk_variadic_sprintf_s(
+        buffer: *mut u8,
+        size: usize,
+        format: *const u8,
+        ...
+    ) -> i32;
     /// [`_snprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/snprintf-s-snprintf-s-l-snwprintf-s-snwprintf-s-l).
-    pub fn nk_variadic__snprintf_s(
+    pub(crate) fn nk_variadic__snprintf_s(
         buffer: *mut u8,
         size: usize,
         count: usize,
@@ -34,7 +45,7 @@ unsafe extern "C" {
         ...
     ) -> i32;
     /// [`_snwprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/snprintf-s-snprintf-s-l-snwprintf-s-snwprintf-s-l).
-    pub fn nk_variadic__snwprintf_s(
+    pub(crate) fn nk_variadic__snwprintf_s(
         buffer: *mut u16,
         size: usize,
         count: usize,
@@ -42,15 +53,25 @@ unsafe extern "C" {
         ...
     ) -> i32;
     /// [`swprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-s-sprintf-s-l-swprintf-s-swprintf-s-l).
-    pub fn nk_variadic_swprintf_s(buffer: *mut u16, size: usize, format: *const u16, ...) -> i32;
+    pub(crate) fn nk_variadic_swprintf_s(
+        buffer: *mut u16,
+        size: usize,
+        format: *const u16,
+        ...
+    ) -> i32;
     /// [`sprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-sprintf-l-swprintf-swprintf-l-swprintf-l).
-    pub fn nk_variadic_sprintf(buffer: *mut u8, format: *const u8, ...) -> i32;
+    pub(crate) fn nk_variadic_sprintf(buffer: *mut u8, format: *const u8, ...) -> i32;
     /// [`_snprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/snprintf-snprintf-snprintf-l-snwprintf-snwprintf-l).
-    pub fn nk_variadic__snprintf(buffer: *mut u8, count: usize, format: *const u8, ...) -> i32;
+    pub(crate) fn nk_variadic__snprintf(
+        buffer: *mut u8,
+        count: usize,
+        format: *const u8,
+        ...
+    ) -> i32;
     /// Legacy MSVC `swprintf(wchar_t *buffer, const wchar_t *format, ...)`.
-    pub fn nk_variadic_swprintf(buffer: *mut u16, format: *const u16, ...) -> i32;
+    pub(crate) fn nk_variadic_swprintf(buffer: *mut u16, format: *const u16, ...) -> i32;
     /// [`sscanf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sscanf-s-sscanf-s-l-swscanf-s-swscanf-s-l).
-    pub fn nk_variadic_sscanf_s(buffer: *const u8, format: *const u8, ...) -> i32;
+    pub(crate) fn nk_variadic_sscanf_s(buffer: *const u8, format: *const u8, ...) -> i32;
 }
 
 mod adapter {
@@ -211,7 +232,7 @@ static COMPONENT_MASKS: [AtomicU32; dbgfilter::COMPONENTS] =
 static WIN2000_MASK: AtomicU32 = AtomicU32::new(dbgfilter::WIN2000_AT_BOOT);
 
 /// Whether a message of `component` at `level` is let through.
-pub fn debug_filter_passes(component: u32, level: u32) -> bool {
+pub(crate) fn debug_filter_passes(component: u32, level: u32) -> bool {
     let (decides, wanted) = dbgfilter::message(component, level);
     dbgfilter::passes(
         wanted,
@@ -222,7 +243,7 @@ pub fn debug_filter_passes(component: u32, level: u32) -> bool {
 
 /// Enable every `DbgPrintEx` component/level (boot option `dbgprint=1` /
 /// `trace=dbgprint`).
-pub fn enable_debug_print_all() {
+pub(crate) fn enable_debug_print_all() {
     WIN2000_MASK.store(u32::MAX, Ordering::Relaxed);
 }
 
@@ -255,7 +276,7 @@ unsafe extern "C" fn nk_dbg_print_ex(args: *const u64) -> u32 {
 /// # Safety
 /// `prefix` and `format_string` are NUL-terminated; `arguments` is a
 /// `va_list` of at least the arguments the format names.
-pub unsafe extern "C" fn vDbgPrintExWithPrefix(
+pub(crate) unsafe extern "C" fn vDbgPrintExWithPrefix(
     prefix: *const u8,
     component: u32,
     level: u32,
@@ -273,7 +294,7 @@ pub unsafe extern "C" fn vDbgPrintExWithPrefix(
 /// turn `level` on or off in a component's filter mask. A component
 /// number of -1 names the mask that applies to every component; any
 /// other number past the table names the default component's.
-pub extern "C" fn DbgSetDebugFilterState(component: u32, level: u32, state: u8) -> NTSTATUS {
+pub(crate) extern "C" fn DbgSetDebugFilterState(component: u32, level: u32, state: u8) -> NTSTATUS {
     let mask = match dbgfilter::slot(component) {
         dbgfilter::Slot::Component(index) => &COMPONENT_MASKS[index],
         dbgfilter::Slot::Win2000 => &WIN2000_MASK,
@@ -293,7 +314,7 @@ pub extern "C" fn DbgSetDebugFilterState(component: u32, level: u32, state: u8) 
 /// then an exception, `0x80000003`, like any breakpoint
 /// (`doc/design/system.md`, "Breakpoints and the debugger"); NK's debugger
 /// that always says go has nobody to type, and the response is empty.
-pub extern "C" fn DbgPrompt(_prompt: *const u8, _response: *mut u8, _length: u32) -> u32 {
+pub(crate) extern "C" fn DbgPrompt(_prompt: *const u8, _response: *mut u8, _length: u32) -> u32 {
     crate::arch::driver_breakpoint();
     0
 }
@@ -301,7 +322,7 @@ pub extern "C" fn DbgPrompt(_prompt: *const u8, _response: *mut u8, _length: u32
 /// `DbgCommandString` (undocumented): hand the debugger a command to
 /// run. With no debugger Windows' stub passes over the request, and
 /// nothing is done.
-pub extern "C" fn DbgCommandString(_name: *const u8, _command: *const u8) {}
+pub(crate) extern "C" fn DbgCommandString(_name: *const u8, _command: *const u8) {}
 
 /// `_snwprintf`, entered from its stub: buffer, count, format, then the
 /// format's arguments.
@@ -361,7 +382,7 @@ unsafe extern "C" fn nk_sprintf_s(args: *const u64) -> i32 {
 /// # Safety
 /// `buffer` is writable for `size` bytes; `format_string` is NUL-terminated;
 /// `args` holds the format arguments.
-pub unsafe extern "C" fn vsprintf_s(
+pub(crate) unsafe extern "C" fn vsprintf_s(
     buffer: *mut u8,
     size: usize,
     format_string: *const u8,
@@ -391,7 +412,7 @@ pub unsafe extern "C" fn vsprintf_s(
 ///
 /// # Safety
 /// `format_string` is NUL-terminated; `args` holds the format arguments.
-pub unsafe extern "C" fn vDbgPrintEx(
+pub(crate) unsafe extern "C" fn vDbgPrintEx(
     component: u32,
     level: u32,
     format_string: *const u8,
@@ -544,7 +565,7 @@ unsafe extern "C" fn nk_swprintf_s(args: *const u64) -> i32 {
 /// # Safety
 /// `buffer` is null or writable for `size` `u16`s; `format_string` is null
 /// or NUL-terminated; `arguments` holds the arguments referenced by the format.
-pub unsafe extern "C" fn vswprintf_s(
+pub(crate) unsafe extern "C" fn vswprintf_s(
     buffer: *mut u16,
     size: usize,
     format_string: *const u16,
@@ -575,7 +596,7 @@ pub unsafe extern "C" fn vswprintf_s(
 /// `buffer` is null or writable for `size` bytes, `format` is null or
 /// NUL-terminated, and `arguments` is a `va_list` of at least the
 /// arguments the format names.
-pub unsafe extern "C" fn _vsnprintf_s(
+pub(crate) unsafe extern "C" fn _vsnprintf_s(
     buffer: *mut u8,
     size: usize,
     count: usize,
@@ -613,7 +634,7 @@ pub unsafe extern "C" fn _vsnprintf_s(
 /// `buffer` is writable for `count` characters, `format` is
 /// NUL-terminated, and `arguments` is a `va_list` of at least the
 /// arguments the format names.
-pub unsafe extern "C" fn _vsnwprintf(
+pub(crate) unsafe extern "C" fn _vsnwprintf(
     buffer: *mut u16,
     count: usize,
     format_string: *const u16,
@@ -651,7 +672,7 @@ pub unsafe extern "C" fn _vsnwprintf(
 /// `buffer` is writable for `count` characters, `format` is
 /// NUL-terminated, and `arguments` is a `va_list` of at least the
 /// arguments the format names.
-pub unsafe extern "C" fn _vsnprintf(
+pub(crate) unsafe extern "C" fn _vsnprintf(
     buffer: *mut u8,
     count: usize,
     format_string: *const u8,
@@ -688,7 +709,7 @@ pub unsafe extern "C" fn _vsnprintf(
 ///
 /// # Safety
 /// `string` is NUL-terminated.
-pub unsafe extern "C" fn wcschr(string: *const u16, character: u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn wcschr(string: *const u16, character: u16) -> *mut u16 {
     let mut at = string;
     loop {
         // SAFETY: per the contract, up to the terminator.
@@ -709,7 +730,7 @@ pub unsafe extern "C" fn wcschr(string: *const u16, character: u16) -> *mut u16 
 ///
 /// # Safety
 /// Both strings are NUL-terminated or at least `count` long.
-pub unsafe extern "C" fn _wcsnicmp(a: *const u16, b: *const u16, count: usize) -> i32 {
+pub(crate) unsafe extern "C" fn _wcsnicmp(a: *const u16, b: *const u16, count: usize) -> i32 {
     let lower = |c: u16| match c {
         0x41..=0x5A => c + 0x20,
         _ => c,
@@ -738,7 +759,7 @@ pub unsafe extern "C" fn _wcsnicmp(a: *const u16, b: *const u16, count: usize) -
 /// # Safety
 /// `buffer` is writable for the formatted output plus NUL; `format_string` is
 /// NUL-terminated; `arguments` holds the format arguments.
-pub unsafe extern "C" fn vsprintf(
+pub(crate) unsafe extern "C" fn vsprintf(
     buffer: *mut u8,
     format_string: *const u8,
     arguments: *const u64,
@@ -935,7 +956,7 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
 ///
 /// # Safety
 /// `string` is a counted string whose buffer is null or from the pool.
-pub unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::UNICODE_STRING) {
+pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::UNICODE_STRING) {
     // SAFETY: per the contract.
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();

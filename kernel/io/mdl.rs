@@ -68,7 +68,7 @@ unsafe fn pages(mdl: *mut MDL) -> usize {
 
 /// [`MmSizeOfMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmsizeofmdl):
 /// number of bytes required for an MDL describing `length` bytes starting at `base`.
-pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
+pub(crate) extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
     mdl_size(base as usize, length)
 }
 
@@ -79,7 +79,7 @@ pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
 /// # Safety
 /// `mdl` is a live MDL whose PFN array has been populated (locked or built for
 /// non-paged pool / allocated pages).
-pub unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
+pub(crate) unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
     if mdl.is_null() {
         return 1;
     }
@@ -117,7 +117,11 @@ pub unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
 ///
 /// # Safety
 /// `mdl` is null or writable for `MmSizeOfMdl(base, length)` bytes.
-pub unsafe extern "C" fn MmCreateMdl(mdl: *mut MDL, base: *mut c_void, length: usize) -> *mut MDL {
+pub(crate) unsafe extern "C" fn MmCreateMdl(
+    mdl: *mut MDL,
+    base: *mut c_void,
+    length: usize,
+) -> *mut MDL {
     let Ok(len32) = u32::try_from(length) else {
         return core::ptr::null_mut();
     };
@@ -148,7 +152,7 @@ pub unsafe extern "C" fn MmCreateMdl(mdl: *mut MDL, base: *mut c_void, length: u
 ///
 /// # Safety
 /// `irp` must be null or a live IRP.
-pub unsafe extern "C" fn IoAllocateMdl(
+pub(crate) unsafe extern "C" fn IoAllocateMdl(
     virtual_address: *mut c_void,
     length: u32,
     secondary_buffer: u8,
@@ -227,7 +231,7 @@ unsafe fn unmap(mdl: *mut MDL) {
 ///
 /// # Safety
 /// `mdl` must be a live MDL from `IoAllocateMdl`.
-pub unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
+pub(crate) unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
@@ -357,7 +361,7 @@ impl Drop for FreshMdlGuard {
 ///   `MDL_PAGES_LOCKED` set by this `IoLockedMdl`.
 /// - `pins` holds NK's exact per-page pin ownership (`LockedPage`) matching
 ///   the `page_count` pages locked into `mdl`.
-pub struct IoLockedMdl {
+pub(crate) struct IoLockedMdl {
     mdl: NonNull<MDL>,
     page_count: usize,
     pins: pool::PoolVec<LockedPage>,
@@ -371,7 +375,7 @@ impl IoLockedMdl {
     /// # Safety
     /// For `PreviousMode::Kernel`, the buffer at `va..va + len` must remain
     /// valid until this `IoLockedMdl` is dropped.
-    pub unsafe fn probe_and_lock(
+    pub(crate) unsafe fn probe_and_lock(
         va: *mut c_void,
         len: u32,
         mode: PreviousMode,
@@ -421,7 +425,7 @@ impl IoLockedMdl {
     /// # Safety
     /// For `PreviousMode::Kernel`, every segment page in `segs` must remain
     /// valid until this `IoLockedMdl` is dropped.
-    pub unsafe fn probe_and_lock_scatter(
+    pub(crate) unsafe fn probe_and_lock_scatter(
         segs: &[usize],
         total_len: u32,
         mode: PreviousMode,
@@ -486,13 +490,13 @@ impl IoLockedMdl {
     }
 
     /// Raw ABI pointer to the underlying `MDL`.
-    pub fn as_ptr(&self) -> *mut MDL {
+    pub(crate) fn as_ptr(&self) -> *mut MDL {
         self.mdl.as_ptr()
     }
 
     /// Map this locked MDL into cached system space, returning the mapped VA
     /// or null on VA exhaustion. The mapping is released automatically on `Drop`.
-    pub fn map_system_cached(&self) -> *mut c_void {
+    pub(crate) fn map_system_cached(&self) -> *mut c_void {
         // SAFETY: `self.mdl` is a live locked MDL owned by `self`.
         unsafe {
             MmMapLockedPagesSpecifyCache(
@@ -549,7 +553,7 @@ impl Drop for IoLockedMdl {
 ///
 /// # Safety
 /// `mdl` must be a live MDL whose pages are not already locked.
-pub unsafe fn probe_and_lock(
+pub(crate) unsafe fn probe_and_lock(
     mdl: *mut MDL,
     mode: PreviousMode,
     operation: u32,
@@ -655,7 +659,7 @@ unsafe extern "C" fn nk_probe_and_lock_pages(
 ///
 /// # Safety
 /// `mdl` must be a live MDL with locked pages.
-pub unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
+pub(crate) unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         if (*mdl).MdlFlags & MDL_PAGES_LOCKED == 0 {
@@ -684,7 +688,7 @@ pub unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
 /// # Safety
 /// `source` is a live MDL whose page array is filled in; `target` is an
 /// MDL from `IoAllocateMdl` that describes no pages of its own.
-pub unsafe extern "C" fn IoBuildPartialMdl(
+pub(crate) unsafe extern "C" fn IoBuildPartialMdl(
     source: *mut MDL,
     target: *mut MDL,
     virtual_address: *mut c_void,
@@ -750,7 +754,7 @@ fn raise_status(status: NTSTATUS) -> ! {
 /// # Safety
 /// `mdl` must be a live MDL with locked pages, a part of one
 /// (`IoBuildPartialMdl`), or one built over non-paged memory.
-pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
+pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
     mdl: *mut MDL,
     access_mode: i8,
     cache_type: u32,
@@ -833,7 +837,7 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
 ///
 /// # Safety
 /// As [`MmMapLockedPagesSpecifyCache`].
-pub unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8) -> *mut c_void {
+pub(crate) unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8) -> *mut c_void {
     const MM_CACHED: u32 = 1;
     const NORMAL_PAGE_PRIORITY: u32 = 16;
     // SAFETY: per the contract.
@@ -860,7 +864,7 @@ pub unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8) -> *mu
 ///
 /// # Safety
 /// `mdl` must be a live MDL.
-pub unsafe extern "C" fn MmUnmapLockedPages(base_address: *mut c_void, mdl: *mut MDL) {
+pub(crate) unsafe extern "C" fn MmUnmapLockedPages(base_address: *mut c_void, mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         let flags = (*mdl).MdlFlags;
@@ -893,7 +897,7 @@ pub unsafe extern "C" fn MmUnmapLockedPages(base_address: *mut c_void, mdl: *mut
 ///
 /// # Safety
 /// `mdl` must be a live MDL from `IoAllocateMdl`, not locked or mapped.
-pub unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
+pub(crate) unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         let start = (*mdl).StartVa as u64;
@@ -920,7 +924,7 @@ const MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS: u32 = 0x20;
 ///
 /// # Safety
 /// As [`MmAllocatePagesForMdlEx`].
-pub unsafe extern "C" fn MmAllocatePagesForMdl(
+pub(crate) unsafe extern "C" fn MmAllocatePagesForMdl(
     low_address: i64,
     high_address: i64,
     skip_bytes: i64,
@@ -943,7 +947,7 @@ pub unsafe extern "C" fn MmAllocatePagesForMdl(
 /// # Safety
 /// None beyond being called as a driver calls it; unsafe because it
 /// hands out memory the caller must give back with `MmFreePagesFromMdl`.
-pub unsafe extern "C" fn MmAllocatePagesForMdlEx(
+pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
     low_address: i64,
     high_address: i64,
     skip_bytes: i64,
@@ -1022,7 +1026,7 @@ pub unsafe extern "C" fn MmAllocatePagesForMdlEx(
 /// # Safety
 /// `mdl` came from `MmAllocatePagesForMdlEx` and its pages are not used
 /// afterwards.
-pub unsafe extern "C" fn MmFreePagesFromMdl(mdl: *mut MDL) {
+pub(crate) unsafe extern "C" fn MmFreePagesFromMdl(mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
@@ -1047,7 +1051,10 @@ pub unsafe extern "C" fn MmFreePagesFromMdl(mdl: *mut MDL) {
 ///
 /// # Safety
 /// `mdl` must be a live MDL.
-pub unsafe extern "C" fn MmProtectMdlSystemAddress(mdl: *mut MDL, new_protect: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn MmProtectMdlSystemAddress(
+    mdl: *mut MDL,
+    new_protect: u32,
+) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA == 0 {
@@ -1079,7 +1086,7 @@ pub unsafe extern "C" fn MmProtectMdlSystemAddress(mdl: *mut MDL, new_protect: u
 /// reading back driver-writable `MDL.Process` or PFN entries), even if a driver
 /// replaced or cleared `IRP.MdlAddress`. Any driver-allocated MDLs remaining on
 /// the chain fall back to `MmUnlockPages` + `IoFreeMdl`.
-pub fn release_chain(view: &super::irp::DrvIrp<'_>) {
+pub(crate) fn release_chain(view: &super::irp::DrvIrp<'_>) {
     let mut owned = super::irp::take_owned_mdl(view);
     let mut mdl = view.mdl_address();
     view.clear_mdl_address();
@@ -1108,7 +1115,7 @@ pub fn release_chain(view: &super::irp::DrvIrp<'_>) {
 /// # Safety
 /// As [`MmAllocatePagesForMdlEx`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
+pub(crate) unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
     low_address: i64,
     high_address: i64,
     skip_bytes: i64,
@@ -1133,7 +1140,10 @@ pub unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
 /// [`MmAllocateMappingAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatemappingaddress):
 /// reserve system virtual address space for later use by
 /// [`MmMapLockedPagesWithReservedMapping`].
-pub extern "C" fn MmAllocateMappingAddress(number_of_bytes: usize, pool_tag: u32) -> *mut c_void {
+pub(crate) extern "C" fn MmAllocateMappingAddress(
+    number_of_bytes: usize,
+    pool_tag: u32,
+) -> *mut c_void {
     if number_of_bytes == 0 {
         return core::ptr::null_mut();
     }
@@ -1147,7 +1157,7 @@ pub extern "C" fn MmAllocateMappingAddress(number_of_bytes: usize, pool_tag: u32
 /// # Safety
 /// `base_address` came from `MmAllocateMappingAddress` with `pool_tag` and is
 /// no longer in use.
-pub unsafe extern "C" fn MmFreeMappingAddress(base_address: *mut c_void, pool_tag: u32) {
+pub(crate) unsafe extern "C" fn MmFreeMappingAddress(base_address: *mut c_void, pool_tag: u32) {
     if base_address.is_null() {
         return;
     }
@@ -1162,7 +1172,7 @@ pub unsafe extern "C" fn MmFreeMappingAddress(base_address: *mut c_void, pool_ta
 /// # Safety
 /// `mapping_address` came from `MmAllocateMappingAddress` with `pool_tag`;
 /// `mdl` is a live MDL whose pages are locked, partial, or non-paged pool.
-pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
+pub(crate) unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
     mapping_address: *mut c_void,
     pool_tag: u32,
     mdl: *mut MDL,
@@ -1211,7 +1221,7 @@ pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
 /// # Safety
 /// `base_address` came from `MmMapLockedPagesWithReservedMapping` with
 /// `pool_tag` and `mdl`.
-pub unsafe extern "C" fn MmUnmapReservedMapping(
+pub(crate) unsafe extern "C" fn MmUnmapReservedMapping(
     base_address: *mut c_void,
     pool_tag: u32,
     mdl: *mut MDL,
@@ -1238,7 +1248,7 @@ pub unsafe extern "C" fn MmUnmapReservedMapping(
 ///
 /// # Safety
 /// `mdl` is a live unlocked MDL; `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn MmProbeAndLockProcessPages(
+pub(crate) unsafe extern "C" fn MmProbeAndLockProcessPages(
     mdl: *mut MDL,
     process: *mut crate::ps::process::Process,
     access_mode: i8,
@@ -1272,7 +1282,7 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
 ///
 /// # Safety
 /// `mdl` is a live MDL whose PFN array is populated.
-pub unsafe extern "C" fn MmAreMdlPagesCached(mdl: *mut MDL) -> u8 {
+pub(crate) unsafe extern "C" fn MmAreMdlPagesCached(mdl: *mut MDL) -> u8 {
     if mdl.is_null() {
         return 0;
     }
@@ -1296,7 +1306,7 @@ pub unsafe extern "C" fn MmAreMdlPagesCached(mdl: *mut MDL) -> u8 {
 ///
 /// # Safety
 /// `mdl` is an unlocked MDL; `segment_array` holds `pages(mdl)` `u64` page VAs.
-pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
+pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
     mdl: *mut MDL,
     segment_array: *const u64,
     access_mode: i8,
@@ -1394,7 +1404,7 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
 ///
 /// # Safety
 /// `mdl` is a live locked/built MDL; `callback` is null or a valid `PMM_MDL_ROUTINE`.
-pub unsafe extern "C" fn MmMapMdl(
+pub(crate) unsafe extern "C" fn MmMapMdl(
     mdl: *mut MDL,
     protect: u32,
     callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
@@ -1480,7 +1490,7 @@ pub unsafe extern "C" fn MmMapMdl(
 /// `MmMapMemoryDumpMdlEx`: crash-dump MDL mapping helper (`pmem.sys`). NK has
 /// no crash-dump channel; returns `STATUS_NOT_SUPPORTED`. Parameters are unused
 /// while crash-dump I/O is absent.
-pub extern "C" fn MmMapMemoryDumpMdlEx(
+pub(crate) extern "C" fn MmMapMemoryDumpMdlEx(
     _va: *mut c_void,
     _page_count: usize,
     _mdl: *mut MDL,
@@ -1495,7 +1505,7 @@ pub extern "C" fn MmMapMemoryDumpMdlEx(
 ///
 /// # Safety
 /// `mdl` is a live MDL.
-pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NTSTATUS {
     if mdl.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }

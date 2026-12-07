@@ -48,7 +48,7 @@ unsafe impl nk_ke::LockWrite<SessionsLock> for crate::ex::pushlock::WriteGuard<'
 /// followed by NK's canonical per-session state (PDPT, views, Win32k shadow
 /// tables, Win32k callout pointer, and session-space region heaps).
 #[repr(C)]
-pub struct Session {
+pub(crate) struct Session {
     /// Total live references: `1` owned by [`SESSIONS`] while member processes
     /// exist (permanently for Session 0), plus `1` per active [`SessionRef`].
     /// `Session` and its `pdpt` are freed only when this count reaches `0`.
@@ -78,7 +78,7 @@ pub struct Session {
 impl Session {
     /// Read the registered Win32k callout routine address for this session (`0` if none).
     #[inline]
-    pub fn win32_callout(&self) -> usize {
+    pub(crate) fn win32_callout(&self) -> usize {
         self.win32_callout.load(Ordering::Acquire)
     }
 
@@ -88,7 +88,7 @@ impl Session {
     /// `addr` must be `0` or a valid `Win32CalloutFn` code address that remains
     /// mapped for as long as it is registered.
     #[inline]
-    pub unsafe fn set_win32_callout(&self, addr: usize) {
+    pub(crate) unsafe fn set_win32_callout(&self, addr: usize) {
         self.win32_callout.store(addr, Ordering::Release);
     }
 }
@@ -104,7 +104,7 @@ const _: () = {
 /// # Invariants
 /// - `self.0` points to a live, heap-allocated [`Session`] whose
 ///   `reference_count` includes one owned `+1` pin released by `Drop`.
-pub struct SessionRef(*mut Session);
+pub(crate) struct SessionRef(*mut Session);
 
 // SAFETY: `Session` fields are synchronized via `PushLock`s and atomics.
 unsafe impl Send for SessionRef {}
@@ -123,7 +123,7 @@ impl Deref for SessionRef {
 impl SessionRef {
     /// Convert into a raw non-zero provenance address without decrementing
     /// `reference_count` (paired with [`SessionRef::from_raw`]).
-    pub fn into_raw(self) -> usize {
+    pub(crate) fn into_raw(self) -> usize {
         let this = core::mem::ManuallyDrop::new(self);
         this.0.expose_provenance()
     }
@@ -133,7 +133,7 @@ impl SessionRef {
     /// # Safety
     /// `raw` must be a non-zero address returned by [`SessionRef::into_raw`]
     /// and not yet reconstructed.
-    pub unsafe fn from_raw(raw: usize) -> Self {
+    pub(crate) unsafe fn from_raw(raw: usize) -> Self {
         Self(core::ptr::with_exposed_provenance_mut(raw))
     }
 }
@@ -192,18 +192,18 @@ static SESSIONS: PushLock<SessionsTable> = PushLock::ranked(
 static ACTIVE_CONSOLE_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Return the active local console session ID.
-pub fn active_console_id() -> u32 {
+pub(crate) fn active_console_id() -> u32 {
     ACTIVE_CONSOLE_ID.load(Ordering::Acquire)
 }
 
 /// Set the active local console session ID and mirror it to `KUSER_SHARED_DATA`.
-pub fn set_active_console_id(session_id: u32) {
+pub(crate) fn set_active_console_id(session_id: u32) {
     ACTIVE_CONSOLE_ID.store(session_id, Ordering::Release);
     crate::ke::time::set_shared_active_console_id(session_id);
 }
 
 /// Set the active console session's foreground PID in `KUSER_SHARED_DATA`.
-pub fn set_console_foreground_pid(pid: u64) {
+pub(crate) fn set_console_foreground_pid(pid: u64) {
     crate::ke::time::set_shared_console_foreground_pid(pid);
 }
 
@@ -299,14 +299,14 @@ unsafe fn release_session_for_process(sess: *mut Session) {
 /// Return the session ID of the current (or attached) process, or `None` if it
 /// belongs to no session (e.g. the System process). Wait-free and safe at any
 /// IRQL.
-pub fn current_session_id() -> Option<u32> {
+pub(crate) fn current_session_id() -> Option<u32> {
     super::process::with_active_address_space(super::process::Process::session_id_opt)?
 }
 
 #[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` held permanently by allocated session records and
 /// their view-table arrays (excluded from per-test leak checks).
-pub fn storage() -> (usize, usize) {
+pub(crate) fn storage() -> (usize, usize) {
     let table = SESSIONS.read();
     let mut blocks = usize::from(table.0.capacity() != 0);
     let mut bytes = table.0.capacity() * size_of::<(u32, usize)>();
@@ -331,7 +331,7 @@ pub fn storage() -> (usize, usize) {
 
 /// Acquire a counted [`SessionRef`] for `session_id` if that session is
 /// currently live, or `None` otherwise.
-pub fn session_ref(session_id: u32) -> Option<SessionRef> {
+pub(crate) fn session_ref(session_id: u32) -> Option<SessionRef> {
     let table = SESSIONS.read();
     let &(_, ptr) = table.0.iter().find(|&&(id, _)| id == session_id)?;
     let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
@@ -353,7 +353,7 @@ pub fn session_ref(session_id: u32) -> Option<SessionRef> {
 /// Synchronized under `SESSIONS.read()` so `release_session_for_process`
 /// (which acquires `SESSIONS.lock()` exclusively before dropping the session's
 /// last reference) can never free the session beneath this lookup.
-pub fn current_session_ref() -> Option<SessionRef> {
+pub(crate) fn current_session_ref() -> Option<SessionRef> {
     let _guard = SESSIONS.read();
     // `SESSIONS.read()` prevents any concurrent `release_session_for_process`
     // from freeing `raw` before we bump `reference_count`.
@@ -393,7 +393,7 @@ static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Allocate the next session ID (`0`, `1`, `2`, ...) and advance
 /// `KUSER_SHARED_DATA.ActiveConsoleId` when creating an interactive session.
-pub fn alloc_session_id() -> u32 {
+pub(crate) fn alloc_session_id() -> u32 {
     let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::AcqRel);
     if sid > 0 {
         set_active_console_id(sid);
@@ -405,7 +405,7 @@ pub fn alloc_session_id() -> u32 {
 /// PDPT in PML4 slot 498, updates `EPROCESS.Session`, `Process::session_id`,
 /// `PEB.SessionId` (if a user process with a mapped PEB), and the process's
 /// primary token session ID.
-pub fn set_process_session(proc: &super::process::Process, session_id: u32) -> NTSTATUS {
+pub(crate) fn set_process_session(proc: &super::process::Process, session_id: u32) -> NTSTATUS {
     let sess = match acquire_session_for_process(session_id) {
         Ok(s) => s,
         Err(st) => return st,
@@ -446,7 +446,7 @@ pub fn set_process_session(proc: &super::process::Process, session_id: u32) -> N
 /// Detach a live `EPROCESS` from its current session (`SystemSessionDetach`):
 /// clears `EPROCESS.Session`, unmaps PML4[498] (if non-System), resets cached
 /// session ID, and releases the process's `process_refs` pin on the old session.
-pub fn detach_process_session(proc: &super::process::Process) {
+pub(crate) fn detach_process_session(proc: &super::process::Process) {
     // Swap atomically under `space.lock()`.
     let old_sess = if !proc.is_system()
         && let Some(space) = proc.space()

@@ -23,7 +23,7 @@
 
 use crate::arch::{self, InterruptVectors};
 use crate::ke::{self, Rank, SpinLock};
-pub use nk_hal::interrupt::{Line, Polarity, Trigger};
+pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
 use nk_ntabi::interrupt::{INTERRUPT_CONNECTION_CONTROLLER_INPUT, INTERRUPT_VECTOR_DATA};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_SUCH_DEVICE,
@@ -32,7 +32,7 @@ use nk_ntabi::status::{
 
 /// An interrupt source before it has a vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Raw {
+pub(crate) enum Raw {
     /// An interrupt line.
     Line(Line),
     /// This many message-signalled interrupts (legacy MSI), whose vectors are
@@ -48,7 +48,7 @@ pub enum Raw {
 /// resource holds (`Level`, `Vector`, `Affinity`). For messages, the
 /// first vector; the rest follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Translated {
+pub(crate) struct Translated {
     /// The IRQL the service routine runs at.
     pub level: u8,
     pub vector: u32,
@@ -58,7 +58,7 @@ pub struct Translated {
 
 /// What is known of a vector that a translation gave out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Info {
+pub(crate) struct Info {
     pub level: u8,
     /// The processor the interrupt is sent to.
     pub processor: u8,
@@ -139,7 +139,7 @@ fn spread(vector: u32) -> u32 {
 /// - `STATUS_NO_SUCH_DEVICE`: no interrupt controller has such a line.
 /// - `STATUS_NOT_SUPPORTED`: messages, where NK cannot deliver them.
 /// - `STATUS_INSUFFICIENT_RESOURCES`: no vector is free.
-pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
+pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
     let allowed = affinity & ke::smp::online();
     let mut state = STATE.lock();
     let translated = |vector: u32, info: Info| Translated {
@@ -285,7 +285,7 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
 
 /// Undo one [`translate`] that returned `vector`. When the last is
 /// undone the vector is free again, and a line masked.
-pub fn release(vector: u32) {
+pub(crate) fn release(vector: u32) {
     let mut state = STATE.lock();
     let vector = state.current(vector);
     let Some(entry) = state
@@ -322,7 +322,7 @@ pub fn release(vector: u32) {
 /// Where the interrupt translated as `vector` arrives now, and what is
 /// known of it: the same vector, unless the interrupt arbiter has since
 /// moved its line to another ([`assign_line`]).
-pub fn placed(vector: u32) -> Option<(u32, Info)> {
+pub(crate) fn placed(vector: u32) -> Option<(u32, Info)> {
     let state = STATE.lock();
     let current = state.current(vector);
     state
@@ -349,7 +349,12 @@ pub fn placed(vector: u32) -> Option<(u32, Info)> {
 /// - `STATUS_UNSUCCESSFUL`: the vector is not a free device vector; the
 ///   line is in use; more lines were moved than NK keeps track of.
 /// - `STATUS_NO_SUCH_DEVICE`: no interrupt controller has such a line.
-pub fn assign_line(line: Line, vector: u32, level: u8, affinity: u64) -> Result<(), NTSTATUS> {
+pub(crate) fn assign_line(
+    line: Line,
+    vector: u32,
+    level: u8,
+    affinity: u64,
+) -> Result<(), NTSTATUS> {
     let allowed = affinity & ke::smp::online();
     let Some(processor) = nk_hal::interrupt::target(allowed, spread(vector)) else {
         return Err(STATUS_INVALID_PARAMETER);
@@ -429,7 +434,7 @@ pub fn assign_line(line: Line, vector: u32, level: u8, affinity: u64) -> Result<
 /// # Safety
 /// `vectors` points to `count` writable `INTERRUPT_VECTOR_DATA`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn HalAddInterruptRemapping(
+pub(crate) unsafe extern "C" fn HalAddInterruptRemapping(
     _bus: u32,
     _slot: u32,
     _device: usize,
@@ -469,7 +474,7 @@ pub unsafe extern "C" fn HalAddInterruptRemapping(
 }
 
 /// What is known of `vector`, if a translation gave it out.
-pub fn info(vector: u32) -> Option<Info> {
+pub(crate) fn info(vector: u32) -> Option<Info> {
     let state = STATE.lock();
     state
         .entries
@@ -481,20 +486,20 @@ pub fn info(vector: u32) -> Option<Info> {
 /// The line an ISA interrupt (0 to 15) arrives on, where the machine
 /// has ISA interrupts: the MADT's interrupt source overrides say which
 /// global system interrupt, and how it signals.
-pub fn isa(irq: u8) -> Option<Line> {
+pub(crate) fn isa(irq: u8) -> Option<Line> {
     arch::isa_line(irq)
 }
 
 /// What a device writes, and where, to raise a message vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Message {
+pub(crate) struct Message {
     pub address: u64,
     pub data: u32,
 }
 
 /// The message for `vector`, one a translation of messages gave out.
 /// The bus driver programs it into the device.
-pub fn message(vector: u32) -> Option<Message> {
+pub(crate) fn message(vector: u32) -> Option<Message> {
     let info = info(vector).filter(|i| i.line.is_none())?;
     arch::interrupt_message(vector, usize::from(info.processor))
         .map(|(address, data)| Message { address, data })
@@ -503,7 +508,7 @@ pub fn message(vector: u32) -> Option<Message> {
 /// Let the interrupt on `vector` arrive, or hold it back: a line is
 /// unmasked or masked at its controller. A message has no gate here;
 /// its device is told to stop by its driver.
-pub fn enable(vector: u32, on: bool) {
+pub(crate) fn enable(vector: u32, on: bool) {
     let mut state = STATE.lock();
     let gsi = if let Some(entry) = state
         .entries
@@ -527,7 +532,7 @@ pub fn enable(vector: u32, on: bool) {
 /// learns how many lines the controller has
 /// (`nk_hal::interrupt::apic_version`).
 #[allow(non_snake_case)]
-pub extern "C" fn HalInterruptGetApicVersion(gsi_base: u32) -> u32 {
+pub(crate) extern "C" fn HalInterruptGetApicVersion(gsi_base: u32) -> u32 {
     let lines = STATE.lock().controller.line_set(gsi_base);
     nk_hal::interrupt::apic_version(lines.map(|(_, count)| count))
 }
@@ -538,12 +543,12 @@ pub extern "C" fn HalInterruptGetApicVersion(gsi_base: u32) -> u32 {
 /// controller, so no interrupt number is in a secondary range.
 /// `acpi.sys`'s arbiter asks it of every line it gives out.
 #[allow(non_snake_case)]
-pub extern "C" fn HalIsInterruptTypeSecondary(_kind: u32, _gsiv: u32) -> u8 {
+pub(crate) extern "C" fn HalIsInterruptTypeSecondary(_kind: u32, _gsiv: u32) -> u8 {
     0
 }
 
 /// Put the routines of this file in their slots.
-pub fn init() {
+pub(crate) fn init() {
     use super::dispatch::{HalAcpiDispatchTable, HalPrivateDispatchTable, acpi_slot, private_slot};
     HalPrivateDispatchTable.provide(
         private_slot("HalIsInterruptTypeSecondary"),
@@ -563,7 +568,7 @@ pub fn init() {
 /// For the self-tests: the controller's version asked as `acpi.sys`
 /// asks it, through the slot at Windows' offset, for the first line a
 /// controller has and for one no controller has.
-pub fn version_test() -> Result<(), &'static str> {
+pub(crate) fn version_test() -> Result<(), &'static str> {
     // SAFETY: the slot holds `HalInterruptGetApicVersion`, of this type.
     let version: extern "C" fn(u32) -> u32 = unsafe {
         core::mem::transmute(
@@ -615,7 +620,7 @@ pub fn version_test() -> Result<(), &'static str> {
 /// nothing uses. Returns whether the line could be moved to a vector
 /// of the arbiter's choosing, which a line whose vector is its own
 /// number cannot.
-pub fn arbiter_test() -> Result<bool, &'static str> {
+pub(crate) fn arbiter_test() -> Result<bool, &'static str> {
     type Add =
         unsafe extern "C" fn(u32, u32, usize, u8, *mut INTERRUPT_VECTOR_DATA, u32) -> NTSTATUS;
     // SAFETY: the slot holds `HalAddInterruptRemapping`, of this type.
@@ -737,6 +742,6 @@ pub fn arbiter_test() -> Result<bool, &'static str> {
 }
 
 /// Whether `vector` is in the range device interrupts have.
-pub fn is_device_vector(vector: u32) -> bool {
+pub(crate) fn is_device_vector(vector: u32) -> bool {
     InterruptVectors::is_device(vector) && (vector as usize) < VECTORS
 }

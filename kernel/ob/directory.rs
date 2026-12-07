@@ -891,7 +891,7 @@ pub(crate) fn query_object(
 /// # Safety
 /// `is_locally_mapped` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
+pub(crate) unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
     index: u32,
     is_locally_mapped: *mut u8,
 ) -> NTSTATUS {
@@ -981,7 +981,7 @@ mod embedded_tests {
     /// Directories made and unmade by handle, as `disk.sys` makes
     /// `\Device\HarddiskN`: permanent and temporary names, what is in a
     /// directory, and what is refused. Returns the directories asked for.
-    pub fn directory_test() -> Result<u32, &'static str> {
+    pub(crate) fn directory_test() -> Result<u32, &'static str> {
         use crate::mm::pool;
         const KERNEL: u32 = 0x240;
         const PERMANENT: u32 = KERNEL | OBJ_PERMANENT;
@@ -1196,4 +1196,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

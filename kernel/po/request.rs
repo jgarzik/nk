@@ -62,7 +62,7 @@ struct Request {
 /// # Safety
 /// `device` is a live device object; `completion` is null or a
 /// `REQUEST_POWER_COMPLETE`; `irp_out` is null or writable.
-pub unsafe extern "C" fn PoRequestPowerIrp(
+pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
     device: *mut DEVICE_OBJECT,
     minor: u8,
     state: u32,
@@ -276,19 +276,19 @@ fn with_wait_wake<R>(request_addr: usize, f: impl FnOnce(&mut bool) -> R) -> Opt
 /// that is not a wait-wake is left alone, as on Windows; so is one the
 /// power manager did not make, which has no such mark (Windows reads
 /// the mark out of whatever such an IRP's topmost location holds).
-pub extern "C" fn PoSetSystemWake(request: *mut IRP) {
+pub(crate) extern "C" fn PoSetSystemWake(request: *mut IRP) {
     with_wait_wake(request.addr(), |mark| *mark = true);
 }
 
 /// [`PoSetSystemWakeDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetsystemwakedevice):
 /// record that `device` contributed to waking the system. NK remains in S0
 /// continuously, so no wake source tracking is needed.
-pub extern "C" fn PoSetSystemWakeDevice(_device: *mut DEVICE_OBJECT) {}
+pub(crate) extern "C" fn PoSetSystemWakeDevice(_device: *mut DEVICE_OBJECT) {}
 
 /// [`PoGetSystemWake`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pogetsystemwake):
 /// whether a wait-wake request has been marked as one that woke the
 /// system. `FALSE` for any other request.
-pub extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
+pub(crate) extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
     u8::from(with_wait_wake(request.addr(), |mark| *mark).unwrap_or(false))
 }
 
@@ -300,7 +300,7 @@ pub extern "C" fn PoGetSystemWake(request: *mut IRP) -> u8 {
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn PoSetPowerState(
+pub(crate) unsafe extern "C" fn PoSetPowerState(
     device: *mut DEVICE_OBJECT,
     state_type: u32,
     state: u32,
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn PoSetPowerState(
 /// has left. `FALSE`, and nothing written: NK runs no watchdog on a
 /// power request, which is the pinned kernel's answer for a device
 /// whose request has none.
-pub extern "C" fn PoQueryWatchdogTime(_pdo: *mut DEVICE_OBJECT, _seconds: *mut u32) -> u8 {
+pub(crate) extern "C" fn PoQueryWatchdogTime(_pdo: *mut DEVICE_OBJECT, _seconds: *mut u32) -> u8 {
     0
 }
 
@@ -337,7 +337,7 @@ const DRIPS_DEFINED: u32 = 0x3F;
 ///
 /// # Safety
 /// `device` is null or a live device object.
-pub unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
+pub(crate) unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
     device: *mut DEVICE_OBJECT,
     flags: u32,
 ) -> NTSTATUS {
@@ -366,7 +366,7 @@ pub unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
 ///
 /// # Safety
 /// `device` is null or a live device object.
-pub unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -> NTSTATUS {
+pub(crate) unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         if device.is_null()
@@ -393,7 +393,7 @@ pub unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe fn test_state(device: *mut DEVICE_OBJECT) -> (usize, u32) {
+pub(crate) unsafe fn test_state(device: *mut DEVICE_OBJECT) -> (usize, u32) {
     let power = POWER.lock();
     // SAFETY: per the contract; read under the lock.
     let flags = unsafe {

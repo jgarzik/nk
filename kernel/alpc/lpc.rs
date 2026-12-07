@@ -404,7 +404,7 @@ pub(crate) fn secure_connect_port(
 /// # Safety
 /// `port_object` is a live `AlpcPort` object body; `request_message` is a valid
 /// kernel-mode `PORT_MESSAGE`.
-pub unsafe extern "C" fn LpcRequestPort(
+pub(crate) unsafe extern "C" fn LpcRequestPort(
     port_object: *mut AlpcPort,
     request_message: *const PORT_MESSAGE,
 ) -> NTSTATUS {
@@ -446,7 +446,7 @@ pub unsafe extern "C" fn LpcRequestPort(
 /// # Safety
 /// `port_object` is a live `AlpcPort` object body; message/length/timeout
 /// pointers are valid kernel-mode pointers when non-null.
-pub unsafe extern "C" fn LpcSendWaitReceivePort(
+pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
     port_object: *mut AlpcPort,
     flags: u32,
     send_message: *const PORT_MESSAGE,

@@ -134,7 +134,7 @@ static POOL: SpinLock<Pool> = SpinLock::new(
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoolError {
+pub(crate) enum PoolError {
     /// The pointer was not returned by `alloc`, or was already freed.
     NotAllocated,
     /// The allocation was written past its end.
@@ -257,7 +257,7 @@ fn alloc_large(pool: &mut Pool, size: usize, tag: u32, within: Option<&Within>) 
 
 /// Allocate `size` bytes labelled `tag`. Null if memory is exhausted.
 /// The contents are unspecified, as with the Windows routine.
-pub fn alloc(size: usize, tag: u32) -> *mut u8 {
+pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
     let mut pool = POOL.lock();
     if size >= LARGE_MIN {
         return alloc_large(&mut pool, size, tag, None);
@@ -289,7 +289,7 @@ pub fn alloc(size: usize, tag: u32) -> *mut u8 {
 /// Allocate `size` bytes labelled `tag` as whole, zeroed pages whose
 /// frames are one run where `within` allows. Null if there is no such
 /// run free. The block is freed like any other.
-pub fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
+pub(crate) fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
     alloc_large(&mut POOL.lock(), size.max(1), tag, Some(within))
 }
 
@@ -299,7 +299,7 @@ pub fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
 /// `ptr` must be a live allocation from [`alloc`], [`alloc_zeroed`], or
 /// [`alloc_contiguous`] that has not already been freed and has no remaining
 /// live references or pointers dereferencing it.
-pub unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
+pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     let addr = ptr as usize;
     let mut pool = POOL.lock();
     if let Some(l) = pooltab::remove(pool.slots(), addr) {
@@ -316,7 +316,7 @@ pub unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
 }
 
 /// Size and tag of the live allocation at `ptr`, if it is one.
-pub fn info(ptr: *const u8) -> Option<(usize, u32)> {
+pub(crate) fn info(ptr: *const u8) -> Option<(usize, u32)> {
     let addr = ptr as usize;
     let mut pool = POOL.lock();
     if let Some(at) = pooltab::find(pool.slots(), addr) {
@@ -333,7 +333,7 @@ pub fn info(ptr: *const u8) -> Option<(usize, u32)> {
 /// # Safety
 /// `pool_block` is a live pool allocation; `quota_charged` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExQueryPoolBlockSize(
+pub(crate) unsafe extern "C" fn ExQueryPoolBlockSize(
     pool_block: *const core::ffi::c_void,
     quota_charged: *mut u8,
 ) -> usize {
@@ -348,7 +348,7 @@ pub unsafe extern "C" fn ExQueryPoolBlockSize(
 }
 
 /// Allocate `size` zeroed bytes. Null if memory is exhausted.
-pub fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
+pub(crate) fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
     let ptr = alloc(size, tag);
     if !ptr.is_null() {
         // SAFETY: `ptr` is a fresh allocation of `size` bytes.
@@ -359,7 +359,7 @@ pub fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
 
 #[cfg(feature = "selftest")]
 /// Live allocations: how many, and how many bytes were asked for.
-pub fn usage() -> Usage {
+pub(crate) fn usage() -> Usage {
     let mut pool = POOL.lock();
     let mut total = Usage::default();
     for (_, arena) in pool.arenas.as_slice() {
@@ -377,7 +377,7 @@ pub fn usage() -> Usage {
 /// Live pool usage excluding dynamic executive worker thread storage, read
 /// consistently across worker creation/retirement transitions so leak checks
 /// running after `work::GROUPS` are not skewed by a worker's idle retirement.
-pub fn usage_excluding_workers() -> Usage {
+pub(crate) fn usage_excluding_workers() -> Usage {
     loop {
         let (gen_before, in_flight_before) = crate::ke::thread::uncounted_state();
         if in_flight_before != 0 {
@@ -407,7 +407,7 @@ pub fn usage_excluding_workers() -> Usage {
 /// out, so it must not count these frames as lost as well: a block that
 /// only grew past a page, and moved from an arena to pages of its own,
 /// is not a leak, nor is the record that grew to note it.
-pub fn frames() -> u64 {
+pub(crate) fn frames() -> u64 {
     let mut pool = POOL.lock();
     let arenas = pool.arenas.len * ARENA_PAGES + pool.arenas.frames();
     let large: usize = pool
@@ -421,7 +421,7 @@ pub fn frames() -> u64 {
 
 #[cfg(feature = "selftest")]
 /// Walk every arena checking headers and guard bytes.
-pub fn check() -> Result<(), HeapError> {
+pub(crate) fn check() -> Result<(), HeapError> {
     POOL.lock()
         .arenas
         .as_slice()
@@ -430,7 +430,7 @@ pub fn check() -> Result<(), HeapError> {
 }
 
 #[cfg(feature = "selftest")]
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkTs");
     let before = usage();
     let small = alloc(100, TAG);
@@ -530,7 +530,7 @@ fn raise_no_memory() -> ! {
 /// `POOL_RAISE_IF_ALLOCATION_FAILURE` in the pool type the exception
 /// `STATUS_INSUFFICIENT_RESOURCES`. The contents are unspecified.
 #[allow(non_snake_case)]
-pub extern "C" fn ExAllocatePoolWithTag(
+pub(crate) extern "C" fn ExAllocatePoolWithTag(
     pool_type: u32,
     number_of_bytes: usize,
     tag: u32,
@@ -553,7 +553,7 @@ pub extern "C" fn ExAllocatePoolWithTag(
 /// Partial: quota charging, session pool and cache alignment, which no
 /// binary NK runs asks for, stop the system by name.
 #[allow(non_snake_case)]
-pub extern "C" fn ExAllocatePool2(
+pub(crate) extern "C" fn ExAllocatePool2(
     flags: u64,
     number_of_bytes: usize,
     tag: u32,
@@ -591,7 +591,10 @@ pub extern "C" fn ExAllocatePool2(
 /// `ExAllocatePoolWithTag` under the tag Windows gives a caller that
 /// names none, `None`.
 #[allow(non_snake_case)]
-pub extern "C" fn ExAllocatePool(pool_type: u32, number_of_bytes: usize) -> *mut core::ffi::c_void {
+pub(crate) extern "C" fn ExAllocatePool(
+    pool_type: u32,
+    number_of_bytes: usize,
+) -> *mut core::ffi::c_void {
     ExAllocatePoolWithTag(pool_type, number_of_bytes, u32::from_le_bytes(*b"None"))
 }
 
@@ -600,7 +603,7 @@ pub extern "C" fn ExAllocatePool(pool_type: u32, number_of_bytes: usize) -> *mut
 /// it raises `STATUS_INSUFFICIENT_RESOURCES`, unless the caller asked
 /// for null instead (`POOL_QUOTA_FAIL_INSTEAD_OF_RAISE`).
 #[allow(non_snake_case)]
-pub extern "C" fn ExAllocatePoolWithQuotaTag(
+pub(crate) extern "C" fn ExAllocatePoolWithQuotaTag(
     pool_type: u32,
     number_of_bytes: usize,
     tag: u32,
@@ -639,7 +642,7 @@ fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
 ///   [`alloc`] holding an initialized `T` aligned to `align_of::<T>()`.
 /// - When `size_of::<T>() == 0`, `ptr` is `NonNull::dangling()`.
 #[must_use]
-pub struct PoolBox<T> {
+pub(crate) struct PoolBox<T> {
     ptr: NonNull<T>,
     _marker: PhantomData<T>,
 }
@@ -669,7 +672,7 @@ impl<T> PoolBox<T> {
     }
 
     /// Fallibly allocate `value` in the executive pool under `tag`.
-    pub fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
         let ptr = Self::alloc_raw(tag)?;
         // SAFETY: `ptr` is a fresh aligned slot for `T` (or dangling for ZST).
         unsafe { ptr.as_ptr().write(value) };
@@ -681,7 +684,7 @@ impl<T> PoolBox<T> {
 
     /// Fallibly allocate a zero-initialized `T` in the executive pool under `tag`.
     #[allow(dead_code)]
-    pub fn try_new_zeroed(tag: u32) -> Result<Self, NTSTATUS>
+    pub(crate) fn try_new_zeroed(tag: u32) -> Result<Self, NTSTATUS>
     where
         T: nk_pod::FromBytes,
     {
@@ -700,21 +703,21 @@ impl<T> PoolBox<T> {
     /// Raw pointer to the owned allocation.
     #[inline]
     #[allow(dead_code)]
-    pub const fn as_ptr(&self) -> *const T {
+    pub(crate) const fn as_ptr(&self) -> *const T {
         self.ptr.as_ptr()
     }
 
     /// Raw mutable pointer to the owned allocation.
     #[inline]
     #[allow(dead_code)]
-    pub fn as_mut_ptr(&mut self) -> *mut T {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr.as_ptr()
     }
 
     /// Consume the owner without freeing, transferring ownership to the raw pointer.
     #[inline]
     #[allow(dead_code)]
-    pub fn into_raw(self) -> *mut T {
+    pub(crate) fn into_raw(self) -> *mut T {
         let this = ManuallyDrop::new(self);
         this.ptr.as_ptr()
     }
@@ -727,7 +730,7 @@ impl<T> PoolBox<T> {
     /// must not be aliased or freed elsewhere.
     #[inline]
     #[allow(dead_code)]
-    pub unsafe fn from_raw(ptr: *mut T) -> Self {
+    pub(crate) unsafe fn from_raw(ptr: *mut T) -> Self {
         let ptr = NonNull::new(ptr).expect("PoolBox::from_raw called with null pointer");
         Self {
             ptr,
@@ -780,7 +783,7 @@ struct PoolArcInner<T> {
 /// `inner` points to a live [`PoolArcInner<T>`] allocated via [`PoolBox`] whose
 /// strong `count >= 1` for the lifetime of this handle.
 #[must_use]
-pub struct PoolArc<T> {
+pub(crate) struct PoolArc<T> {
     inner: NonNull<PoolArcInner<T>>,
     _marker: PhantomData<T>,
 }
@@ -794,7 +797,7 @@ unsafe impl<T: Send + Sync> Sync for PoolArc<T> {}
 impl<T> PoolArc<T> {
     /// Fallibly allocate `value` in a reference-counted pool block under `tag`.
     #[allow(dead_code)]
-    pub fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
         let boxed = PoolBox::try_new(
             tag,
             PoolArcInner {
@@ -812,13 +815,13 @@ impl<T> PoolArc<T> {
     /// True if `a` and `b` point to the same allocation.
     #[inline]
     #[allow(dead_code)]
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.inner == b.inner
     }
 
     /// Consume one strong reference and return a raw pointer to `T`.
     #[inline]
-    pub fn into_raw(this: Self) -> *const T {
+    pub(crate) fn into_raw(this: Self) -> *const T {
         let this = ManuallyDrop::new(this);
         this.inner.as_ptr().cast::<T>()
     }
@@ -829,7 +832,7 @@ impl<T> PoolArc<T> {
     /// `ptr` must have come from [`PoolArc::<T>::into_raw`] and the strong
     /// reference it represents must not have been reclaimed already.
     #[inline]
-    pub unsafe fn from_raw(ptr: *const T) -> Self {
+    pub(crate) unsafe fn from_raw(ptr: *const T) -> Self {
         let inner = NonNull::new(ptr.cast_mut().cast::<PoolArcInner<T>>())
             .expect("PoolArc::from_raw called with null pointer");
         Self {
@@ -885,22 +888,22 @@ impl<T> Drop for PoolArc<T> {
 /// accidentally trigger an alloc-error abort on user-reachable paths.
 #[derive(Debug)]
 #[allow(dead_code)]
-pub struct PoolVec<T>(alloc::vec::Vec<T>);
+pub(crate) struct PoolVec<T>(alloc::vec::Vec<T>);
 
 #[allow(dead_code)]
 impl<T> PoolVec<T> {
     /// Empty vector (no allocation).
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(alloc::vec::Vec::new())
     }
 
     /// Fallibly pre-allocate room for `cap` elements.
-    pub fn try_with_capacity(cap: usize) -> Result<Self, NTSTATUS> {
+    pub(crate) fn try_with_capacity(cap: usize) -> Result<Self, NTSTATUS> {
         Ok(Self(crate::rt::try_vec_with_capacity(cap)?))
     }
 
     /// Fallibly clone `src` into a new `PoolVec<T>`.
-    pub fn try_from_slice(src: &[T]) -> Result<Self, NTSTATUS>
+    pub(crate) fn try_from_slice(src: &[T]) -> Result<Self, NTSTATUS>
     where
         T: Clone,
     {
@@ -908,21 +911,21 @@ impl<T> PoolVec<T> {
     }
 
     /// Fallibly reserve capacity for at least `additional` more elements.
-    pub fn try_reserve(&mut self, additional: usize) -> Result<(), NTSTATUS> {
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), NTSTATUS> {
         self.0
             .try_reserve(additional)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
     }
 
     /// Fallibly append one element.
-    pub fn try_push(&mut self, value: T) -> Result<(), NTSTATUS> {
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), NTSTATUS> {
         self.try_reserve(1)?;
         self.0.push(value);
         Ok(())
     }
 
     /// Fallibly append all elements of `src`.
-    pub fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NTSTATUS>
+    pub(crate) fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NTSTATUS>
     where
         T: Copy,
     {
@@ -931,31 +934,31 @@ impl<T> PoolVec<T> {
         Ok(())
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
 
-    pub fn pop(&mut self) -> Option<T> {
+    pub(crate) fn pop(&mut self) -> Option<T> {
         self.0.pop()
     }
 
-    pub fn remove(&mut self, index: usize) -> T {
+    pub(crate) fn remove(&mut self, index: usize) -> T {
         self.0.remove(index)
     }
 
-    pub fn swap_remove(&mut self, index: usize) -> T {
+    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
         self.0.swap_remove(index)
     }
 
-    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+    pub(crate) fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
         self.0.retain(f);
     }
 
-    pub fn truncate(&mut self, len: usize) {
+    pub(crate) fn truncate(&mut self, len: usize) {
         self.0.truncate(len);
     }
 
-    pub fn into_vec(self) -> alloc::vec::Vec<T> {
+    pub(crate) fn into_vec(self) -> alloc::vec::Vec<T> {
         self.0
     }
 }
@@ -998,7 +1001,7 @@ impl<T> IntoIterator for PoolVec<T> {
 /// # Safety
 /// `p` came from a pool allocation routine and is not used afterwards.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
+pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     check_free_result(p as usize, unsafe { free(p.cast()) });
 }
@@ -1009,7 +1012,7 @@ pub unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32)
 /// # Safety
 /// As `ExFreePoolWithTag`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
     // SAFETY: per the contract.
     unsafe { ExFreePoolWithTag(p, 0) }
 }
@@ -1018,7 +1021,7 @@ pub unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
 /// The priority says how readily Windows may refuse when memory runs
 /// low. NK refuses only when it has none, which every priority allows.
 #[allow(non_snake_case)]
-pub extern "C" fn ExAllocatePoolWithTagPriority(
+pub(crate) extern "C" fn ExAllocatePoolWithTagPriority(
     pool_type: u32,
     number_of_bytes: usize,
     tag: u32,
@@ -1032,7 +1035,7 @@ pub extern "C" fn ExAllocatePoolWithTagPriority(
 /// size, a block for no bytes, null (and nothing worse) for more than
 /// there is; and the free that names no tag gives it all back. Returns
 /// the blocks allocated and freed.
-pub fn variants_test() -> Result<u32, &'static str> {
+pub(crate) fn variants_test() -> Result<u32, &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkPv");
     /// `HighPoolPriority`, `LowPoolPriority`, `NormalPoolPriority`.
     const PRIORITIES: [u32; 3] = [32, 0, 16];

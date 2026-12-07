@@ -7,7 +7,7 @@ use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "work.runs",
         "work.many",
@@ -105,7 +105,7 @@ fn delete_race() -> Result<u64, &'static str> {
 }
 
 /// A work routine that returns with the IRQL raised must stop the system.
-pub static BAD_RETURN: Group = Group {
+pub(super) static BAD_RETURN: Group = Group {
     names: &["neg.work-bad-irql"],
     run: bad_return,
     manual: true,
@@ -121,4 +121,4 @@ fn bad_return(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &BAD_RETURN];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &BAD_RETURN];

@@ -119,7 +119,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
 /// says; `subject` is a captured subject context; `privileges` is null
 /// or writable; `mapping` points to a mapping; `granted` and `status`
 /// are writable.
-pub unsafe extern "C" fn SeAccessCheck(
+pub(crate) unsafe extern "C" fn SeAccessCheck(
     sd: *mut c_void,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
     _subject_locked: u8,
@@ -195,7 +195,10 @@ pub unsafe extern "C" fn SeAccessCheck(
 ///
 /// # Safety
 /// `access_mask` is writable; `mapping` points to a `GENERIC_MAPPING`.
-pub unsafe extern "C" fn RtlMapGenericMask(access_mask: *mut u32, mapping: *const GENERIC_MAPPING) {
+pub(crate) unsafe extern "C" fn RtlMapGenericMask(
+    access_mask: *mut u32,
+    mapping: *const GENERIC_MAPPING,
+) {
     if access_mask.is_null() || mapping.is_null() {
         return;
     }
@@ -312,7 +315,7 @@ unsafe fn access_check_with_token(
 /// Same pointer validity contracts as [`SeAccessCheck`]; `primary_info` (and
 /// non-null `client_info`) point to valid `TOKEN_ACCESS_INFORMATION` blocks.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn SeAccessCheckFromState(
+pub(crate) unsafe extern "C" fn SeAccessCheckFromState(
     sd: *mut c_void,
     primary_info: *const TOKEN_ACCESS_INFORMATION,
     client_info: *const TOKEN_ACCESS_INFORMATION,
@@ -366,7 +369,7 @@ pub unsafe extern "C" fn SeAccessCheckFromState(
 /// # Safety
 /// Same pointer validity contracts as [`SeAccessCheck`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn SeAccessCheckFromStateEx(
+pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
     sd: *mut c_void,
     primary_token: *mut token::DriverToken,
     client_token: *mut token::DriverToken,
@@ -418,7 +421,7 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
 ///
 /// # Safety
 /// `subject` must point to a captured `SECURITY_SUBJECT_CONTEXT`.
-pub unsafe fn check_subject_sd_slice(
+pub(crate) unsafe fn check_subject_sd_slice(
     sd_bytes: &[u8],
     subject: *mut SECURITY_SUBJECT_CONTEXT,
     mapping: GENERIC_MAPPING,
@@ -479,7 +482,7 @@ pub unsafe fn check_subject_sd_slice(
 ///
 /// For `KernelMode` without `force_access_check`, bypasses the descriptor and
 /// grants the generic-mapped `desired` rights directly, as Windows does.
-pub fn check_current_subject_with_prev(
+pub(crate) fn check_current_subject_with_prev(
     sd: Option<&[u8]>,
     mapping: GENERIC_MAPPING,
     desired: u32,
@@ -573,7 +576,7 @@ unsafe fn copied_set(set: *const PRIVILEGE_SET) -> Option<(u32, Vec<Privilege>)>
 /// # Safety
 /// `required` points to a privilege set the caller may write;
 /// `subject` is a captured subject context.
-pub unsafe extern "C" fn SePrivilegeCheck(
+pub(crate) unsafe extern "C" fn SePrivilegeCheck(
     required: *mut PRIVILEGE_SET,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
     access_mode: i8,
@@ -621,7 +624,7 @@ pub(crate) fn check_privilege(rq: &crate::svc::capture::Requestor<'_>, luid: u64
 
 /// Whether the calling thread's subject holds `privilege` enabled under
 /// `access_mode` (always `true` for `PreviousMode::Kernel`).
-pub fn single_privilege_check(
+pub(crate) fn single_privilege_check(
     privilege: LUID,
     access_mode: crate::svc::capture::PreviousMode,
 ) -> bool {
@@ -640,7 +643,7 @@ pub fn single_privilege_check(
 /// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
 /// whether the calling thread's subject holds one privilege, enabled.
 #[deprecated(note = "NT export shim; interior code must call `single_privilege_check`")]
-pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
+pub(crate) extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
     u8::from(single_privilege_check(
         privilege,
         crate::svc::capture::PreviousMode::from_raw(access_mode),
@@ -648,7 +651,7 @@ pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8
 }
 
 /// Requestor-scoped privilege check matching [`single_privilege_check`].
-pub fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+pub(crate) fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -> bool {
     if rq.is_kernel() {
         return true;
     }
@@ -657,7 +660,7 @@ pub fn has_privilege(privilege: LUID, rq: &crate::svc::capture::Requestor<'_>) -
 
 /// Convenience wrapper around [`has_privilege`] for a `nk_se::token::SE_*_PRIVILEGE`
 /// LUID number.
-pub fn has_privilege_id(luid: u64, rq: &crate::svc::capture::Requestor<'_>) -> bool {
+pub(crate) fn has_privilege_id(luid: u64, rq: &crate::svc::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {
             LowPart: luid as u32,
@@ -683,7 +686,7 @@ const fn set_size(count: u32) -> usize {
 /// # Safety
 /// `state` is an access state from `SeCreateAccessState`; `set` points
 /// to a privilege set with the entries its count says.
-pub unsafe extern "C" fn SeAppendPrivileges(
+pub(crate) unsafe extern "C" fn SeAppendPrivileges(
     state: *mut ACCESS_STATE,
     set: *const PRIVILEGE_SET,
 ) -> NTSTATUS {
@@ -832,7 +835,7 @@ fn nt_access_check_core<'s>(
 /// check whether `client_token` is granted `desired_access` by
 /// `security_descriptor` under `generic_mapping`.
 #[allow(clippy::too_many_arguments)]
-pub fn nt_access_check<'s>(
+pub(crate) fn nt_access_check<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
     security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
     client_token: nk_ntabi::ob::Handle,
@@ -862,7 +865,7 @@ pub fn nt_access_check<'s>(
 
 /// `NtAccessCheckByType`: object-type-aware access check (`services.exe`, `svchost.exe`).
 #[allow(clippy::too_many_arguments)]
-pub fn nt_access_check_by_type<'s>(
+pub(crate) fn nt_access_check_by_type<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
     security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
     principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
@@ -898,7 +901,7 @@ pub fn nt_access_check_by_type<'s>(
 /// `NtAccessCheckAndAuditAlarm`: evaluate access against the calling thread's
 /// effective subject context and report `GenerateOnClose = FALSE` while auditing is off.
 #[allow(clippy::too_many_arguments)]
-pub fn nt_access_check_and_audit_alarm<'s>(
+pub(crate) fn nt_access_check_and_audit_alarm<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
     subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
     handle_id: crate::svc::capture::UserVa,
@@ -941,7 +944,7 @@ pub fn nt_access_check_and_audit_alarm<'s>(
 /// `NtAccessCheckByTypeAndAuditAlarm`: object-type-aware access check with
 /// audit alarm (`lsasrv.dll`, `svchost.exe`).
 #[allow(clippy::too_many_arguments)]
-pub fn nt_access_check_by_type_and_audit_alarm<'s>(
+pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
     subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
     handle_id: crate::svc::capture::UserVa,
@@ -988,7 +991,7 @@ pub fn nt_access_check_by_type_and_audit_alarm<'s>(
 /// # Safety
 /// `privileges` is a privilege set from `SeAccessCheck`, not freed
 /// since.
-pub unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
+pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
     unsafe { pool::ExFreePoolWithTag(privileges.cast(), 0) };
 }
@@ -999,7 +1002,7 @@ pub unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
 ///
 /// # Safety
 /// Same as [`SeAccessCheck`].
-pub unsafe extern "C" fn SeAccessCheckWithHint(
+pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     sd: *mut c_void,
     _desired_access_hint: u32,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
@@ -1040,7 +1043,7 @@ struct SeSdWrapper {
 /// Request structure passed to `SeAccessCheckEx` (0x38 bytes, verified against
 /// Windows 10 `ntoskrnl`).
 #[repr(C)]
-pub struct SE_ACCESS_REQUEST {
+pub(crate) struct SE_ACCESS_REQUEST {
     size: u32,
     flags: u32,
     sd_wrapper: *const SeSdWrapper,
@@ -1054,7 +1057,7 @@ pub struct SE_ACCESS_REQUEST {
 /// Reply structure passed to `SeAccessCheckEx` (0x28 bytes, verified against
 /// Windows 10 `ntoskrnl`).
 #[repr(C)]
-pub struct SE_ACCESS_REPLY {
+pub(crate) struct SE_ACCESS_REPLY {
     size: u32,
     flags: u32,
     granted_access: *mut u32,
@@ -1067,7 +1070,7 @@ pub struct SE_ACCESS_REPLY {
 ///
 /// # Safety
 /// `subject`, `request`, and `reply` point to valid caller structures.
-pub unsafe extern "C" fn SeAccessCheckEx(
+pub(crate) unsafe extern "C" fn SeAccessCheckEx(
     subject: *mut SECURITY_SUBJECT_CONTEXT,
     subject_locked: u8,
     request: *const SE_ACCESS_REQUEST,
@@ -1125,7 +1128,7 @@ pub unsafe extern "C" fn SeAccessCheckEx(
 ///
 /// # Safety
 /// `access_state` is null or points to a valid `ACCESS_STATE`.
-pub unsafe extern "C" fn SeAdjustAccessStateForAccessConstraints(
+pub(crate) unsafe extern "C" fn SeAdjustAccessStateForAccessConstraints(
     _access_state: *mut ACCESS_STATE,
     _parent_sd: *mut c_void,
     _sd: *mut c_void,
@@ -1136,7 +1139,7 @@ pub unsafe extern "C" fn SeAdjustAccessStateForAccessConstraints(
 /// `SeShouldCheckForAccessRightsFromParent`: whether the caller should
 /// additionally check `DELETE_CHILD` on the parent directory. Returns `0`
 /// unless the child descriptor has no explicit deny/grant deciding `DELETE`.
-pub extern "C" fn SeShouldCheckForAccessRightsFromParent(
+pub(crate) extern "C" fn SeShouldCheckForAccessRightsFromParent(
     _sd: *const c_void,
     _parent_sd: *const c_void,
     _access_state: *const ACCESS_STATE,
@@ -1152,7 +1155,7 @@ pub extern "C" fn SeShouldCheckForAccessRightsFromParent(
 /// # Safety
 /// `token` is null or a live `TOKEN_TYPE` object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeSrpAccessCheck(
+pub(crate) unsafe extern "C" fn SeSrpAccessCheck(
     token: *mut token::DriverToken,
     _flags: u32,
     _enterprise_id: *const c_void,

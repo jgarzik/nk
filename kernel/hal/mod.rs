@@ -1,21 +1,21 @@
 //! Platform services below the kernel proper: firmware runtime calls and
 //! the description of the machine.
 
-pub mod acpi;
-pub mod bus;
-pub mod description;
-pub mod dispatch;
-pub mod dma;
-pub mod fatal;
-pub mod interrupt;
-pub mod pci;
-pub mod platform;
-pub mod pm;
-pub mod query;
-pub mod sysinfo;
-pub mod target;
-pub mod variables;
-pub mod x86bios;
+pub(crate) mod acpi;
+pub(crate) mod bus;
+pub(crate) mod description;
+pub(crate) mod dispatch;
+pub(crate) mod dma;
+pub(crate) mod fatal;
+pub(crate) mod interrupt;
+pub(crate) mod pci;
+pub(crate) mod platform;
+pub(crate) mod pm;
+pub(crate) mod query;
+pub(crate) mod sysinfo;
+pub(crate) mod target;
+pub(crate) mod variables;
+pub(crate) mod x86bios;
 
 use crate::arch;
 use core::ffi::c_void;
@@ -134,7 +134,7 @@ pub(crate) fn runtime_services() -> RuntimeTable {
     }
 }
 
-pub fn init(info: &BootInfo) {
+pub(crate) fn init(info: &BootInfo) {
     EFI_RUNTIME.init(info.efi_runtime);
     acpi::init();
     interrupt::init();
@@ -168,7 +168,7 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 /// Power the machine off through UEFI runtime services, falling back to ACPI
 /// PM1a/PM1b `_S5` sleep (`SLP_TYPx | SLP_EN`) if firmware offers none or
 /// `ResetSystem` returns, and finally halting.
-pub fn power_off_or_halt() -> ! {
+pub(crate) fn power_off_or_halt() -> ! {
     if let Some(reset) = runtime_services().reset_system {
         let do_reset = || {
             firmware_call(|| {
@@ -213,7 +213,7 @@ fn acpi_pm1_power_off() {
 
 /// Reboot the machine through UEFI runtime services (`EfiResetCold`); halt if
 /// firmware offers none.
-pub fn reboot_or_halt() -> ! {
+pub(crate) fn reboot_or_halt() -> ! {
     reset_or_halt(RESET_COLD)
 }
 

@@ -59,7 +59,7 @@ static CHILD: BootOncePtr<DEVICE_OBJECT> = BootOncePtr::new();
 
 /// Whether `pdo` is the device the HAL reported: its child's interrupt
 /// resources are vectors as they stand, not lines to translate.
-pub fn is_hal_device(pdo: usize) -> bool {
+pub(crate) fn is_hal_device(pdo: usize) -> bool {
     pdo != 0 && pdo == REPORTED.get_or_null() as usize
 }
 
@@ -299,7 +299,7 @@ unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IR
 /// Make the HAL's driver, report its device, attach to it, and make
 /// the child. After the Plug and Play manager's root exists, before
 /// any driver starts.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let driver = driver::builtin(SERVICE, |object| {
         // SAFETY: the driver object being set up.
         unsafe {

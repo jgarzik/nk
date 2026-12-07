@@ -47,7 +47,7 @@ const NOT_TOKEN: usize = 0x7;
 /// [`object::ObRef`] to the impersonated [`token::TokenBody`] so references
 /// can never be leaked or double-dereferenced.
 #[must_use]
-pub struct Worn {
+pub(crate) struct Worn {
     /// Counted reference to the impersonated token object.
     pub token: object::ObRef<token::TokenBody>,
     /// A `SECURITY_IMPERSONATION_LEVEL`.
@@ -105,7 +105,7 @@ unsafe fn current(thread: *mut Thread) -> Option<RawImpersonation> {
 /// # Safety
 /// `thread` is a thread the caller holds a reference to, or the
 /// running thread.
-pub unsafe fn reference(thread: *mut Thread) -> Option<Worn> {
+pub(crate) unsafe fn reference(thread: *mut Thread) -> Option<Worn> {
     let _lock = IMPERSONATION.lock();
     // SAFETY: `thread` is live and `IMPERSONATION` keeps the thread's token
     // reference alive until we increment the reference count.
@@ -127,7 +127,7 @@ pub unsafe fn reference(thread: *mut Thread) -> Option<Worn> {
 ///
 /// # Safety
 /// `thread` is a thread the caller holds a reference to, or the running thread.
-pub unsafe fn set(thread: *mut Thread, new: Option<Worn>) {
+pub(crate) unsafe fn set(thread: *mut Thread, new: Option<Worn>) {
     let old = {
         let _lock = IMPERSONATION.lock();
         // SAFETY: `thread` is live and `IMPERSONATION` serializes `ClientSecurity`.
@@ -176,7 +176,7 @@ pub unsafe fn set(thread: *mut Thread, new: Option<Worn>) {
 ///
 /// # Safety
 /// `body` is a thread object nothing refers to any more.
-pub unsafe extern "C" fn thread_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn thread_deleted(body: *mut c_void) {
     // SAFETY: per the contract: nothing else can reach the thread, so
     // no lock is needed to read what it names.
     unsafe {
@@ -195,7 +195,7 @@ pub unsafe extern "C" fn thread_deleted(body: *mut c_void) {
 /// # Safety
 /// `thread` is a thread the caller holds a reference to, or the
 /// running thread; the three results are writable.
-pub unsafe extern "C" fn PsReferenceImpersonationToken(
+pub(crate) unsafe extern "C" fn PsReferenceImpersonationToken(
     thread: *mut thread::Thread,
     copy_on_open: *mut u8,
     effective_only: *mut u8,
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn PsReferenceImpersonationToken(
 ///
 /// # Safety
 /// `token` is null or a token the caller holds a reference to.
-pub unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut token::TokenBody) {
+pub(crate) unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut token::TokenBody) {
     if !token.is_null() {
         // SAFETY: per the contract.
         unsafe { object::dereference(token.cast()) };
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut token::Toke
 
 /// [`PsRevertToSelf`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreverttoself):
 /// end any client impersonation on the calling thread.
-pub extern "C" fn PsRevertToSelf() {
+pub(crate) extern "C" fn PsRevertToSelf() {
     // SAFETY: `thread::current()` is the running thread.
     unsafe { set(thread::current(), None) };
 }
@@ -240,7 +240,7 @@ pub extern "C" fn PsRevertToSelf() {
 /// # Safety
 /// `target_thread` is a live `ETHREAD`; `token` is null or a live `TOKEN_TYPE`
 /// object.
-pub unsafe extern "C" fn PsImpersonateClient(
+pub(crate) unsafe extern "C" fn PsImpersonateClient(
     target_thread: *mut thread::Thread,
     token: *mut token::TokenBody,
     copy_on_open: u8,
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn PsImpersonateClient(
 /// `thread` is a thread the caller holds a reference to, or the
 /// running thread; `qos` points to a quality of service; `context` is
 /// writable for a `SECURITY_CLIENT_CONTEXT`.
-pub unsafe extern "C" fn SeCreateClientSecurity(
+pub(crate) unsafe extern "C" fn SeCreateClientSecurity(
     thread: *mut thread::Thread,
     qos: *const SECURITY_QUALITY_OF_SERVICE,
     remote_session: u8,
@@ -358,7 +358,7 @@ pub unsafe extern "C" fn SeCreateClientSecurity(
 /// # Safety
 /// `subject_context` was captured by `SeCaptureSubjectContext(Ex)` and has not
 /// been released; `qos` points to a quality of service; `context` is writable.
-pub unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
+pub(crate) unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
     subject_context: *const SECURITY_SUBJECT_CONTEXT,
     qos: *const SECURITY_QUALITY_OF_SERVICE,
     remote_session: u8,
@@ -423,7 +423,7 @@ pub unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
 /// `context` was filled in by [`SeCreateClientSecurity`] and not
 /// deleted since; `server_thread` is null or a thread the caller holds
 /// a reference to.
-pub unsafe extern "C" fn SeImpersonateClientEx(
+pub(crate) unsafe extern "C" fn SeImpersonateClientEx(
     context: *const SECURITY_CLIENT_CONTEXT,
     server_thread: *mut thread::Thread,
 ) -> NTSTATUS {
@@ -516,7 +516,7 @@ pub(crate) fn cap_impersonation_level(
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
 /// its token copies it: so the pinned kernel. Refuses a user-mode
 /// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`).
-pub fn impersonate_anonymous_token(
+pub(crate) fn impersonate_anonymous_token(
     rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
@@ -551,7 +551,7 @@ pub fn impersonate_anonymous_token(
 /// (`STATUS_BAD_TOKEN_TYPE`); the thread impersonates at the token's
 /// own level (subject to `SeTokenCanImpersonate` downgrade in `UserMode`),
 /// and opening the thread's token then opens that token itself.
-pub fn set_thread_impersonation_token(
+pub(crate) fn set_thread_impersonation_token(
     rq: &crate::svc::capture::Requestor<'_>,
     thread: &Thread,
     token_handle: nk_ntabi::ob::Handle,
@@ -644,7 +644,7 @@ impl Drop for SuspendedImpersonation {
 /// `OpenAsSelf` chooses whose security the access check of the open is
 /// made with. An open by kernel mode is not checked, so it changes
 /// nothing here.
-pub fn open_thread_token_ex(
+pub(crate) fn open_thread_token_ex(
     rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
@@ -722,7 +722,7 @@ pub fn open_thread_token_ex(
 /// make `server_thread_handle` impersonate `client_thread_handle`'s security
 /// context (effective impersonation token or owning process primary token)
 /// at the level requested in `security_qos`.
-pub fn impersonate_thread(
+pub(crate) fn impersonate_thread(
     rq: &crate::svc::capture::Requestor<'_>,
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,

@@ -7,7 +7,7 @@ use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "wait.notification",
         "wait.synchronization",
@@ -81,7 +81,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// A wait that has to block at DISPATCH_LEVEL must stop the system.
-pub static AT_DISPATCH: Group = Group {
+pub(super) static AT_DISPATCH: Group = Group {
     names: &["neg.wait-at-dispatch"],
     run: at_dispatch,
     manual: true,
@@ -97,7 +97,7 @@ fn at_dispatch(r: &mut Report, _: &BootInfo) {
 }
 
 /// A wait in a DPC routine must stop the system.
-pub static IN_DPC: Group = Group {
+pub(super) static IN_DPC: Group = Group {
     names: &["neg.wait-in-dpc"],
     run: in_dpc,
     manual: true,
@@ -114,7 +114,7 @@ fn in_dpc(r: &mut Report, _: &BootInfo) {
 
 /// So must a DPC routine that lowers the IRQL and then waits: the thread
 /// would be left on the processor's DPC stack.
-pub static SWITCH_IN_DPC: Group = Group {
+pub(super) static SWITCH_IN_DPC: Group = Group {
     names: &["neg.switch-in-dpc"],
     run: switch_in_dpc,
     manual: true,
@@ -130,4 +130,4 @@ fn switch_in_dpc(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &AT_DISPATCH, &IN_DPC, &SWITCH_IN_DPC];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &AT_DISPATCH, &IN_DPC, &SWITCH_IN_DPC];

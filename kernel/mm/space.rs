@@ -58,13 +58,13 @@ use crate::arch::USER_ROOT_SLOTS;
 /// Windows' `VirtualLock` contract: repeated locks require only one unlock), while
 /// system locks (`MAP_SYSTEM`) track an explicit count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PageLockState {
+pub(crate) struct PageLockState {
     pub process: bool,
     pub system_count: u32,
 }
 
 impl PageLockState {
-    pub fn is_locked(self) -> bool {
+    pub(crate) fn is_locked(self) -> bool {
         self.process || self.system_count > 0
     }
 }
@@ -75,7 +75,7 @@ const MAX_SECURED_RANGES: usize = 4096;
 /// Pre-allocated per-VAD bitmap for `MEM_WRITE_WATCH` dirty-page tracking.
 /// Allocated once when the VAD is created so page faults and
 /// working-set trims record dirty pages in O(1) with zero heap allocation.
-pub struct WriteWatchBitmap {
+pub(crate) struct WriteWatchBitmap {
     base: u64,
     pages: usize,
     words: Vec<u64>,
@@ -83,7 +83,7 @@ pub struct WriteWatchBitmap {
 
 impl WriteWatchBitmap {
     /// Fallibly allocate a zeroed bitmap covering `[start, end)`.
-    pub fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+    pub(crate) fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
         let pages = ((end.saturating_sub(start)) / PAGE_SIZE as u64) as usize;
         let nwords = pages.div_ceil(64);
         let mut words = crate::rt::try_vec_with_capacity::<u64>(nwords)?;
@@ -97,7 +97,7 @@ impl WriteWatchBitmap {
 
     /// Record a write to `page` (O(1), zero heap allocation).
     #[inline]
-    pub fn mark(&mut self, page: u64) {
+    pub(crate) fn mark(&mut self, page: u64) {
         if page < self.base {
             return;
         }
@@ -108,7 +108,7 @@ impl WriteWatchBitmap {
     }
 
     /// Clear recorded writes in `[start, end)` (zero heap allocation).
-    pub fn clear_range(&mut self, start: u64, end: u64) {
+    pub(crate) fn clear_range(&mut self, start: u64, end: u64) {
         let lo = start.max(self.base);
         let hi = end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
         if lo >= hi {
@@ -123,7 +123,7 @@ impl WriteWatchBitmap {
 
     /// Collect up to `limit` dirty page addresses in `[start, end)` in ascending
     /// order, optionally clearing each collected bit when `reset` is true.
-    pub fn collect(
+    pub(crate) fn collect(
         &mut self,
         start: u64,
         end: u64,
@@ -179,7 +179,7 @@ impl WriteWatchBitmap {
 
     /// Fallibly slice `[new_start, new_end)` into a fresh bitmap when partial
     /// `MEM_RELEASE` splits a `MEM_WRITE_WATCH` VAD.
-    pub fn try_slice(
+    pub(crate) fn try_slice(
         &self,
         new_start: u64,
         new_end: u64,
@@ -204,13 +204,13 @@ impl WriteWatchBitmap {
 /// reference (when `VadKind::Mapped`). Non-`Copy` so teardown
 /// ([`super::view::unmap_vad_finish`]) consumes ownership once and cannot
 /// double-dereference or use a stale section pointer.
-pub struct DetachedVad {
+pub(crate) struct DetachedVad {
     pub vad: nk_mm::vad::Vad,
     pub section: Option<crate::ob::object::ObRef<super::section::Section>>,
 }
 
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
-pub struct AddressSpaceInner {
+pub(crate) struct AddressSpaceInner {
     /// Physical address of the owning address space's root page table (immutable).
     root: u64,
     pub vads: VadTree,
@@ -237,20 +237,20 @@ pub struct AddressSpaceInner {
 
 impl AddressSpaceInner {
     /// Physical address of this address space's root page table.
-    pub fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> u64 {
         self.root
     }
 
     /// Borrow the owned [`Section`](super::section::Section) backing the mapped
     /// VAD at `vad_start`, tied to the lifetime of this lock guard.
-    pub fn section_of(&self, vad_start: u64) -> Option<&super::section::Section> {
+    pub(crate) fn section_of(&self, vad_start: u64) -> Option<&super::section::Section> {
         self.mapped_sections.get(&vad_start).map(|r| &**r)
     }
 
     /// Clone a counted reference to the [`Section`](super::section::Section)
     /// backing the mapped VAD at `vad_start` so callers can drop the lock
     /// safely before performing blocking I/O.
-    pub fn section_ref_of(
+    pub(crate) fn section_ref_of(
         &self,
         vad_start: u64,
     ) -> Option<crate::ob::object::ObRef<super::section::Section>> {
@@ -260,7 +260,7 @@ impl AddressSpaceInner {
     /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
     /// returning the unique monotonic [`nk_mm::vad::Vad::generation`] assigned
     /// to the VAD.
-    pub fn insert_mapped_vad(
+    pub(crate) fn insert_mapped_vad(
         &mut self,
         vad: nk_mm::vad::Vad,
         section: crate::ob::object::ObRef<super::section::Section>,
@@ -272,7 +272,7 @@ impl AddressSpaceInner {
 
     /// Remove the VAD starting at `start` along with its owned section
     /// reference (if mapped), returning a non-`Copy` [`DetachedVad`].
-    pub fn remove_mapped_vad(&mut self, start: u64) -> Option<DetachedVad> {
+    pub(crate) fn remove_mapped_vad(&mut self, start: u64) -> Option<DetachedVad> {
         let vad = self.vads.remove(start)?;
         let section = self.mapped_sections.remove(&start);
         Some(DetachedVad { vad, section })
@@ -280,7 +280,7 @@ impl AddressSpaceInner {
 
     /// Drain every VAD and its owned section reference (if mapped) for address-
     /// space teardown.
-    pub fn drain_all_vads(&mut self) -> Vec<DetachedVad> {
+    pub(crate) fn drain_all_vads(&mut self) -> Vec<DetachedVad> {
         let vads = self.vads.drain_all();
         let mut sections = core::mem::take(&mut self.mapped_sections);
         vads.into_iter()
@@ -292,20 +292,20 @@ impl AddressSpaceInner {
     }
 
     /// Read the raw leaf PTE for low-half `va`.
-    pub fn read_pte(&self, va: u64) -> u64 {
+    pub(crate) fn read_pte(&self, va: u64) -> u64 {
         debug_assert!(va >> 63 == 0);
         read_leaf_raw(self.root, va)
     }
 
     /// Ensure all intermediate user page tables exist for low-half `va` without
     /// modifying the leaf PTE.
-    pub fn ensure_pt(&mut self, va: u64) -> Result<(), MapError> {
+    pub(crate) fn ensure_pt(&mut self, va: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
         ensure_leaf_table(self.root, va)
     }
 
     /// Write raw leaf PTE `entry` for low-half `va`.
-    pub fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
+    pub(crate) fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
         write_leaf_raw(self.root, va, entry)
     }
@@ -313,7 +313,7 @@ impl AddressSpaceInner {
     /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
     /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
     /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
+    pub(crate) fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
         debug_assert!(va >> 63 == 0);
         leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
     }
@@ -321,7 +321,7 @@ impl AddressSpaceInner {
     /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
     /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
     /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
+    pub(crate) fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
         debug_assert!(va >> 63 == 0);
         leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
     }
@@ -332,7 +332,7 @@ impl AddressSpaceInner {
     /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
     /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
     /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
-    pub fn replace_pte_bbm(&mut self, va: u64, new: u64) -> Option<(u64, bool)> {
+    pub(crate) fn replace_pte_bbm(&mut self, va: u64, new: u64) -> Option<(u64, bool)> {
         debug_assert!(va >> 63 == 0);
         let slot = leaf_atomic(self.root, va)?;
         let arch_pt = arch::pt_arch();
@@ -353,7 +353,12 @@ impl AddressSpaceInner {
     /// Visit every non-zero leaf PTE in low-half `[start, end)`, skipping
     /// absent PML4/PDPT/PD subtrees in O(1). Stops early if `f(va, slot)`
     /// returns `false`.
-    pub fn walk_ptes(&self, start: u64, end: u64, mut f: impl FnMut(u64, &AtomicU64) -> bool) {
+    pub(crate) fn walk_ptes(
+        &self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64, &AtomicU64) -> bool,
+    ) {
         if self.root == 0 || start >= end {
             return;
         }
@@ -365,7 +370,7 @@ impl AddressSpaceInner {
     /// Walk every non-zero leaf PTE in low-half `[start, end)` while passing a
     /// mutable reference to the write-watch bitmap for `vad_start` (if any),
     /// enabling O(1) dirty-bit harvesting without extra allocation.
-    pub fn walk_ptes_with_write_watch(
+    pub(crate) fn walk_ptes_with_write_watch(
         &mut self,
         vad_start: u64,
         start: u64,
@@ -386,7 +391,7 @@ impl AddressSpaceInner {
 
     /// Return the first virtual address in `[start, end)` whose leaf PTE is
     /// non-zero, skipping absent page-table subtrees in O(1).
-    pub fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
+    pub(crate) fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
         let mut found = None;
         self.walk_ptes(start, end, |va, _| {
             found = Some(va);
@@ -398,7 +403,7 @@ impl AddressSpaceInner {
     /// Atomically swap every non-zero leaf PTE in low-half `[start, end)` to
     /// `0`, skipping absent subtrees in O(1), and invoke `on_old(va, old_raw)`
     /// for each non-zero entry cleared.
-    pub fn clear_range(&mut self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
+    pub(crate) fn clear_range(&mut self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
         self.walk_ptes(start, end, |va, slot| {
             let old = slot.swap(0, Ordering::AcqRel);
             if old != 0 {
@@ -412,7 +417,7 @@ impl AddressSpaceInner {
     /// (PT/PD/PDPT) touching `[start, end)`. When `flush_tlb` is true, shoots
     /// down cached paging-structure entries across CPUs BEFORE freeing detached
     /// table frames.
-    pub fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
+    pub(crate) fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
         if self.root == 0 || start >= end {
             return;
         }
@@ -428,13 +433,13 @@ impl AddressSpaceInner {
     }
 
     /// True once the process is terminating or its user mappings have been torn down.
-    pub fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.torn_down || self.terminating
     }
     /// Charge `pages` against both the system-wide commit limit and this
     /// address space's commit counter. Returns `false` if the global commit
     /// limit would be exceeded.
-    pub fn try_charge_commit(&mut self, pages: u64) -> bool {
+    pub(crate) fn try_charge_commit(&mut self, pages: u64) -> bool {
         if !super::try_charge_commit(pages) {
             return false;
         }
@@ -445,20 +450,20 @@ impl AddressSpaceInner {
         true
     }
 
-    pub fn uncharge_commit(&mut self, pages: u64) {
+    pub(crate) fn uncharge_commit(&mut self, pages: u64) {
         let actual = pages.min(self.committed_pages);
         self.committed_pages -= actual;
         super::uncharge_commit(actual);
     }
 
     /// True if any secured range overlaps `[start, end)`.
-    pub fn is_secured(&self, start: u64, end: u64) -> bool {
+    pub(crate) fn is_secured(&self, start: u64, end: u64) -> bool {
         self.secured.iter().any(|r| r.overlaps(start, end))
     }
 
     /// True if changing `[start, end)` to `new_protect` violates any overlapping
     /// `MmSecureVirtualMemory` range.
-    pub fn protect_blocked_by_secure(&self, start: u64, end: u64, new_protect: u32) -> bool {
+    pub(crate) fn protect_blocked_by_secure(&self, start: u64, end: u64, new_protect: u32) -> bool {
         self.secured
             .iter()
             .any(|r| r.overlaps(start, end) && !r.allows_protect(new_protect))
@@ -466,7 +471,7 @@ impl AddressSpaceInner {
 
     /// Register a new secured range and return its unique id, or `None` on
     /// quota/allocation failure.
-    pub fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> Option<u64> {
+    pub(crate) fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> Option<u64> {
         if self.secured.len() >= MAX_SECURED_RANGES || self.secured.try_reserve(1).is_err() {
             return None;
         }
@@ -482,7 +487,7 @@ impl AddressSpaceInner {
     }
 
     /// Remove a secured range by id.
-    pub fn remove_secure(&mut self, id: u64) -> bool {
+    pub(crate) fn remove_secure(&mut self, id: u64) -> bool {
         if let Some(pos) = self.secured.iter().position(|r| r.id == id) {
             self.secured.swap_remove(pos);
             true
@@ -492,14 +497,14 @@ impl AddressSpaceInner {
     }
 
     /// True if `page` is locked in the working set via `NtLockVirtualMemory`.
-    pub fn is_page_locked(&self, page: u64) -> bool {
+    pub(crate) fn is_page_locked(&self, page: u64) -> bool {
         self.locked_pages
             .get(&page)
             .is_some_and(|state| state.is_locked())
     }
 
     /// Drop any working-set lock records inside `[start, end)` without allocating.
-    pub fn clear_locks_in(&mut self, start: u64, end: u64) {
+    pub(crate) fn clear_locks_in(&mut self, start: u64, end: u64) {
         if self.locked_pages.is_empty() {
             return;
         }
@@ -508,7 +513,7 @@ impl AddressSpaceInner {
 
     /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at
     /// `vad_start` (O(1), zero heap allocation on page fault / trim).
-    pub fn record_write_watch(&mut self, vad_start: u64, page: u64) {
+    pub(crate) fn record_write_watch(&mut self, vad_start: u64, page: u64) {
         if let Some(bm) = self.write_watch.get_mut(&vad_start) {
             bm.mark(page);
         }
@@ -516,7 +521,7 @@ impl AddressSpaceInner {
 }
 
 /// One non-System process's page-table hierarchy and VAD tree.
-pub struct AddressSpace {
+pub(crate) struct AddressSpace {
     /// Typed root page-table capability (CR3 / TTBR0_EL1), or `None` once
     /// destroyed. Immutable while live so context switch and attach can read
     /// it lock-free at `DISPATCH_LEVEL`.
@@ -531,7 +536,7 @@ pub struct AddressSpace {
 
 /// Construct a valid user-mode 4 KiB hardware PTE, optionally setting the
 /// architecture's OS-available copy-on-write bit.
-pub fn valid_user_pte(pa: u64, prot: Prot, cow: bool) -> u64 {
+pub(crate) fn valid_user_pte(pa: u64, prot: Prot, cow: bool) -> u64 {
     let arch_pt = arch::pt_arch();
     let mut entry = arch_pt.leaf(pa, 0, prot);
     if cow {
@@ -636,7 +641,7 @@ impl AddressSpace {
     /// Allocate a fresh user address space with an empty low half, the shared
     /// kernel half, and a read-only user mapping of `KUSER_SHARED_DATA` at
     /// `0x7FFE_0000`.
-    pub fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let frame = super::OwnedFrame::alloc()?;
         let root_cap = arch::PageTableRoot::from_owned_frame(&frame);
         let root = frame.into_pa();
@@ -683,7 +688,7 @@ impl AddressSpace {
     /// Every UEFI runtime firmware region mapped in the low half is
     /// pre-reserved and secured in the VAD tree so dynamic allocations never
     /// collide with firmware identity mappings.
-    pub fn for_system() -> Self {
+    pub(crate) fn for_system() -> Self {
         use nk_mm::protect::PAGE_NOACCESS;
         use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad};
 
@@ -751,33 +756,33 @@ impl AddressSpace {
     }
 
     /// Typed root page-table capability of this live address space.
-    pub fn root_cap(&self) -> arch::PageTableRoot {
+    pub(crate) fn root_cap(&self) -> arch::PageTableRoot {
         self.root.expect("AddressSpace::root_cap after destroy")
     }
 
     /// Physical address of this address space's root page table (`0` once destroyed).
-    pub fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> u64 {
         self.root.map_or(0, arch::PageTableRoot::pa)
     }
 
     /// Acquire the address-space lock exclusively for VAD + PTE updates.
-    pub fn lock(&self) -> WriteGuard<'_, AddressSpaceInner> {
+    pub(crate) fn lock(&self) -> WriteGuard<'_, AddressSpaceInner> {
         self.lock.lock()
     }
 
     /// Acquire the address-space lock shared for read-only queries.
-    pub fn read(&self) -> ReadGuard<'_, AddressSpaceInner> {
+    pub(crate) fn read(&self) -> ReadGuard<'_, AddressSpaceInner> {
         self.lock.read()
     }
 
     /// Serialize multi-phase swap-out operations on this address space.
-    pub fn lock_swap(&self) -> WriteGuard<'_, ()> {
+    pub(crate) fn lock_swap(&self) -> WriteGuard<'_, ()> {
         self.swap_lock.lock()
     }
 
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
     /// `pa` with protection `prot`.
-    pub fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    pub(crate) fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::map_page on kernel address {va:#x}"
@@ -792,7 +797,7 @@ impl AddressSpace {
     /// Unmap the 4 KiB page at low-half virtual address `va`, returning its
     /// physical frame if mapped, and flush the TLB across processors.
     #[cfg(feature = "selftest")]
-    pub fn unmap_page(&self, va: u64) -> Option<u64> {
+    pub(crate) fn unmap_page(&self, va: u64) -> Option<u64> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::unmap_page on kernel address {va:#x}"
@@ -806,7 +811,7 @@ impl AddressSpace {
 
     /// Translate `va` in this address space.
     #[cfg(feature = "selftest")]
-    pub fn translate(&self, va: u64) -> Option<u64> {
+    pub(crate) fn translate(&self, va: u64) -> Option<u64> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();
         pt::translate(&UserTables, &arch_pt, self.root(), va)
@@ -816,7 +821,7 @@ impl AddressSpace {
     /// yet. Used when a sibling thread did not finish exiting before the exit
     /// wait timeout, deferring frame/page-table teardown to [`Self::destroy`]
     /// once every thread has exited and dropped its process reference.
-    pub fn mark_terminating(&self) {
+    pub(crate) fn mark_terminating(&self) {
         self.lock.lock().terminating = true;
     }
 
@@ -825,7 +830,7 @@ impl AddressSpace {
     /// (`MmCleanProcessAddressSpace`, `M-04`), leaving only `root` and the
     /// `KUSER_SHARED_DATA` mapping alive until `Drop`. Safe to call even from
     /// the exiting process's own last thread; idempotent.
-    pub fn clean_user_mappings(&self) {
+    pub(crate) fn clean_user_mappings(&self) {
         self.clean_user_mappings_inner(true);
     }
 
@@ -933,7 +938,7 @@ impl AddressSpace {
     /// Free all remaining private committed frames tracked by VADs, all user
     /// intermediate page-table frames, and the root table. No processor may be
     /// executing in this address space.
-    pub fn destroy(&mut self) {
+    pub(crate) fn destroy(&mut self) {
         let Some(root_cap) = self.root else {
             return;
         };

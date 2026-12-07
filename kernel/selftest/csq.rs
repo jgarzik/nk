@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IO_CSQ, IO_CSQ_IRP_CONTEXT, IRP, SL_PENDING_RETURNED};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["io.csq", "io.csq-cancel", "io.csq-race", "io.wdm-version"],
     run,
     manual: false,
@@ -410,4 +410,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

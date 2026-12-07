@@ -151,7 +151,7 @@ unsafe extern "C" fn nk_cc_mdl_read(
 ///
 /// # Safety
 /// `file` is a cached file object; `out` writable.
-pub unsafe fn mdl_read(
+pub(crate) unsafe fn mdl_read(
     file: *mut FILE_OBJECT,
     offset: u64,
     length: u32,
@@ -203,7 +203,7 @@ unsafe fn fast_io(file: *mut FILE_OBJECT, offset: usize) -> Option<(usize, usize
 ///
 /// # Safety
 /// `chain` came from `CcMdlRead`.
-pub unsafe fn mdl_read_complete2(chain: *mut MDL) {
+pub(crate) unsafe fn mdl_read_complete2(chain: *mut MDL) {
     // SAFETY: per the contract.
     unsafe { release_chain(chain) };
 }
@@ -214,7 +214,7 @@ pub unsafe fn mdl_read_complete2(chain: *mut MDL) {
 ///
 /// # Safety
 /// `file` is the file object `chain` was read through.
-pub unsafe extern "C" fn CcMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) {
+pub(crate) unsafe extern "C" fn CcMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         if let Some((routine, device)) = fast_io(file, FAST_IO_MDL_READ_COMPLETE)
@@ -260,7 +260,7 @@ unsafe extern "C" fn nk_cc_prepare_mdl_write(
 ///
 /// # Safety
 /// As [`mdl_read`].
-pub unsafe fn prepare_mdl_write(
+pub(crate) unsafe fn prepare_mdl_write(
     file: *mut FILE_OBJECT,
     offset: u64,
     length: u32,
@@ -315,7 +315,7 @@ fn close_write(scm: &Scm) {
 ///
 /// # Safety
 /// `chain` came from `CcPrepareMdlWrite` on `file`.
-pub unsafe fn mdl_write_complete2(
+pub(crate) unsafe fn mdl_write_complete2(
     file: *mut FILE_OBJECT,
     mut offset: u64,
     mut chain: *mut MDL,
@@ -399,7 +399,7 @@ unsafe extern "C" fn nk_cc_mdl_write_complete(
 ///
 /// # Safety
 /// `chain` came from `CcPrepareMdlWrite` on `file`.
-pub unsafe extern "C" fn CcMdlWriteAbort(file: *mut FILE_OBJECT, chain: *mut MDL) {
+pub(crate) unsafe extern "C" fn CcMdlWriteAbort(file: *mut FILE_OBJECT, chain: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         let scm = cached(file, "CcMdlWriteAbort");

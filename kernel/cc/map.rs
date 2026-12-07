@@ -109,7 +109,7 @@ fn link(m: &mut MasterGuard, scm: &Scm) {
 }
 
 /// Every published (no longer `BEING_CREATED`) shared cache map, under `MASTER`.
-pub fn each(m: &MasterGuard, mut f: impl FnMut(&MasterGuard, &Scm)) {
+pub(crate) fn each(m: &MasterGuard, mut f: impl FnMut(&MasterGuard, &Scm)) {
     let mut at = m.head;
     // SAFETY: maps on the list are live under the lock.
     while let Some(scm) = unsafe { at.as_ref() } {
@@ -122,7 +122,7 @@ pub fn each(m: &MasterGuard, mut f: impl FnMut(&MasterGuard, &Scm)) {
 
 /// Move `scm` to the tail of `m`'s list so subsequent scans visit other
 /// maps before retrying `scm`.
-pub fn move_to_tail(m: &mut MasterGuard, scm: &Scm) {
+pub(crate) fn move_to_tail(m: &mut MasterGuard, scm: &Scm) {
     let ptr = core::ptr::from_ref(scm).cast_mut();
     if m.tail == ptr {
         return;
@@ -151,7 +151,7 @@ pub fn move_to_tail(m: &mut MasterGuard, scm: &Scm) {
 
 /// Traverse every map currently on `m`'s list at most once, rotating any
 /// map for which `f` returns `true` to the tail for round-robin fairness.
-pub fn scan_fair(m: &mut MasterGuard, mut f: impl FnMut(&mut MasterGuard, &Scm) -> bool) {
+pub(crate) fn scan_fair(m: &mut MasterGuard, mut f: impl FnMut(&mut MasterGuard, &Scm) -> bool) {
     let orig_tail = m.tail;
     if orig_tail.is_null() {
         return;
@@ -196,7 +196,7 @@ fn unlink(m: &mut MasterGuard, scm: &Scm) {
 ///
 /// # Safety
 /// As `CcInitializeCacheMap`.
-pub unsafe extern "C" fn CcInitializeCacheMapEx(
+pub(crate) unsafe extern "C" fn CcInitializeCacheMapEx(
     file: *mut FILE_OBJECT,
     sizes: *const CC_FILE_SIZES,
     pin_access: u8,
@@ -470,7 +470,7 @@ fn release(scm: &Scm) {
 
 /// Grow `scm`'s section for an allocation size, as `CcSetFileSizes`
 /// does: to the size rounded up to 1 MiB, when it is larger.
-pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
+pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     if allocation <= scm.section_size.peek_acquire() {
         return Ok(());
     }
@@ -496,7 +496,7 @@ pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
 /// `file` is a live file object; `truncate` null or readable; `event`
 /// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
 /// until signalled. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn CcUninitializeCacheMap(
+pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
     file: *mut FILE_OBJECT,
     truncate: *const i64,
     event: *mut CACHE_UNINITIALIZE_EVENT,
@@ -647,7 +647,7 @@ fn unlink_pcm(m: &mut MasterGuard, scm: &Scm, pcm: *mut Pcm) {
 }
 
 /// Start deleting `scm`, under the lock: nobody else finds it to use.
-pub fn begin_delete(m: &mut MasterGuard, scm: &Scm) {
+pub(crate) fn begin_delete(m: &mut MasterGuard, scm: &Scm) {
     let f = scm.flags.get(m) | flag::BEING_DELETED;
     scm.set_flags(m, f);
     unlink(m, scm);
@@ -662,7 +662,7 @@ pub fn begin_delete(m: &mut MasterGuard, scm: &Scm) {
 /// # Safety
 /// `scm_ptr` was detached via [`begin_delete`] and is exclusively owned by
 /// this deletion; no `&Scm` reference may remain live across this call.
-pub unsafe fn delete(scm_ptr: *mut Scm) {
+pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
     let (waiters, file) = {
         // SAFETY: `scm_ptr` is live until `free_in_pool` after this scope ends.
         let scm = unsafe { &*scm_ptr };

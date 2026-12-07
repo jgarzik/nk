@@ -42,7 +42,7 @@ unsafe fn abandoned(run_once: *mut c_void) {
 ///
 /// # Safety
 /// `run_once` is writable.
-pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut RTL_RUN_ONCE) {
+pub(crate) unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut RTL_RUN_ONCE) {
     // SAFETY: per the contract.
     unsafe { run_once.write_unaligned(RTL_RUN_ONCE::new(once::NEW)) };
 }
@@ -58,7 +58,7 @@ pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut RTL_RUN_ONCE) {
 /// # Safety
 /// `run_once` points to an initialised `RTL_RUN_ONCE`; `init_fn` is an
 /// `RTL_RUN_ONCE_INIT_FN`; `context` is null or writable.
-pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
+pub(crate) unsafe extern "C" fn RtlRunOnceExecuteOnce(
     run_once: *mut RTL_RUN_ONCE,
     init_fn: *const c_void,
     parameter: *mut c_void,
@@ -131,7 +131,7 @@ const RTL_RUN_ONCE_INIT_FAILED: u32 = 0x0000_0004;
 ///
 /// # Safety
 /// `run_once` points to an initialized `RTL_RUN_ONCE`; `context` is null or writable.
-pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
+pub(crate) unsafe extern "C" fn RtlRunOnceBeginInitialize(
     run_once: *mut RTL_RUN_ONCE,
     flags: u32,
     context: *mut *mut c_void,
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
 ///
 /// # Safety
 /// `run_once` points to an `RTL_RUN_ONCE` currently in the pending state.
-pub unsafe extern "C" fn RtlRunOnceComplete(
+pub(crate) unsafe extern "C" fn RtlRunOnceComplete(
     run_once: *mut RTL_RUN_ONCE,
     flags: u32,
     context: *mut c_void,
@@ -219,7 +219,7 @@ unsafe extern "C" fn initialise(
 #[cfg(feature = "selftest")]
 /// The routine runs until it succeeds and never again, and every caller
 /// gets the context it left. Returns the times it ran.
-pub fn self_test() -> Result<u32, &'static str> {
+pub(crate) fn self_test() -> Result<u32, &'static str> {
     RUNS.store(0, Ordering::Release);
     let mut storage = RTL_RUN_ONCE::new(0);
     let once = &raw mut storage;

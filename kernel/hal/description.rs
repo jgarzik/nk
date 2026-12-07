@@ -65,7 +65,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
 
 /// Write the description into the registry. After the registry is
 /// built and before any driver starts.
-pub fn publish() -> Result<(), &'static str> {
+pub(crate) fn publish() -> Result<(), &'static str> {
     const FAILED: &str = "the machine's description could not be written to the registry";
     let adapter = |number: u32, identifier: &str, configuration: &[u8]| {
         cm::write_path(
@@ -170,7 +170,7 @@ fn loader_reserved_resource_list(phys: u64, size: u64) -> [u8; 40] {
 /// # Safety
 /// Pointers are null or valid per Microsoft's `IoQueryDeviceDescription` contract.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn IoQueryDeviceDescription(
+pub(crate) unsafe extern "C" fn IoQueryDeviceDescription(
     _bus_type: *const u32,
     _bus_number: *const u32,
     _controller_type: *const u32,
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn IoQueryDeviceDescription(
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: the keys are there and say what the machine is.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let key = |number: u32| alloc::format!("{SYSTEM}\\MultifunctionAdapter\\{number}");
     let (kind, identifier) = cm::read(&key(0), "Identifier").map_err(|_| "no ACPI BIOS key")?;
     if kind != REG_SZ || identifier != wide("ACPI BIOS") {
@@ -239,7 +239,7 @@ pub fn test() -> Result<(), &'static str> {
 /// `child` is null or the root of a valid `CONFIGURATION_COMPONENT_DATA` tree;
 /// `key` is null or points to a readable `u32`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeFindConfigurationEntry(
+pub(crate) unsafe extern "C" fn KeFindConfigurationEntry(
     child: *mut nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA,
     class: u32,
     kind: u32,

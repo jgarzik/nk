@@ -5,7 +5,8 @@
 //! subsystems. Existing subsystem-local hooks are tracked by a shrinking
 //! allowlist in `tools/test_arch.py`.
 
-pub use crate::rt::{unwatch, watch};
+#[allow(unused_imports)] // Used by x86-64-only `selftest::hardening`.
+pub(crate) use crate::rt::{unwatch, watch};
 
 /// Run `f` with `KTHREAD.PreviousMode` lowered to `USER_MODE`, unconditionally
 /// restoring the prior mode on return or SEH unwind via `ke::seh::drop_on_unwind`.
@@ -13,7 +14,7 @@ pub use crate::rt::{unwatch, watch};
 /// Safe because this helper can only *lower* privilege to `USER_MODE` (if the
 /// caller was already in `USER_MODE`, restoring `old` leaves it in `USER_MODE`)
 /// and the internal guard cannot be leaked via `core::mem::forget`.
-pub fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(crate::svc::capture::PreviousMode);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -31,7 +32,8 @@ pub fn with_user_previous_mode<R>(f: impl FnOnce() -> R) -> R {
 
 /// Build a minimal `UserProcessState` for selftest processes created via
 /// `ps::process::create_minimal`.
-pub fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserProcessState> {
+#[allow(dead_code)] // Used by x86-64-only `selftest::hardening`.
+pub(crate) fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserProcessState> {
     crate::ps::user::UserProcessState::minimal_for_test()
 }
 
@@ -40,12 +42,12 @@ pub fn minimal_user_process_state() -> alloc::boxed::Box<crate::ps::user::UserPr
 static FBCON_MAPPED_VRAM: nk_ke::BootOnce<(usize, usize)> = nk_ke::BootOnce::new();
 
 /// Record that the GOP framebuffer console sink attached to `kd::CONSOLE`.
-pub fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
+pub(crate) fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
     FBCON_MAPPED_VRAM.try_init((base_addr, total_pixels)).ok();
 }
 
 /// Whether the GOP framebuffer console sink is currently attached.
-pub fn fbcon_is_attached() -> bool {
+pub(crate) fn fbcon_is_attached() -> bool {
     FBCON_MAPPED_VRAM.is_initialized()
 }
 
@@ -59,7 +61,7 @@ fn fbcon_mapped_vram() -> Option<(*mut u32, usize)> {
 
 /// Single-pass count of pixels within the top `scanlines` rows of the
 /// WC-mapped GOP framebuffer matching `pixel_a` and `pixel_b` (`selftest::fbcon`).
-pub fn fbcon_count_two_pixels(
+pub(crate) fn fbcon_count_two_pixels(
     scanlines: usize,
     pixel_a: u32,
     pixel_b: u32,
@@ -92,7 +94,7 @@ pub fn fbcon_count_two_pixels(
 
 /// Write a sentinel pixel into the bottom-right corner of the mapped GOP
 /// framebuffer (simulating a display driver drawing while it owns the screen).
-pub fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
+pub(crate) fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
     let Some(fb) = crate::ex::bootgfx::framebuffer() else {
         return false;
     };
@@ -110,7 +112,7 @@ pub fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
 }
 
 /// Read the bottom-right corner pixel of the mapped GOP framebuffer.
-pub fn fbcon_read_corner_pixel() -> Option<u32> {
+pub(crate) fn fbcon_read_corner_pixel() -> Option<u32> {
     let fb = crate::ex::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
     let idx = (fb.height as usize - 1) * (fb.stride as usize) + (fb.width as usize - 1);
@@ -123,7 +125,7 @@ pub fn fbcon_read_corner_pixel() -> Option<u32> {
 
 /// FNV-1a checksum of the first character row (`0..GLYPH_HEIGHT`) of VRAM so
 /// `selftest::fbcon` can verify scrolling actually updated VRAM pixels.
-pub fn fbcon_top_row_checksum() -> Option<u64> {
+pub(crate) fn fbcon_top_row_checksum() -> Option<u64> {
     let fb = crate::ex::bootgfx::framebuffer()?;
     let (base, total) = fbcon_mapped_vram()?;
     let rows = nk_bootinfo::font8x16::GLYPH_HEIGHT.min(fb.height as usize);
@@ -152,12 +154,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Record a successful non-RAW filesystem mount.
-pub fn note_mount() {
+pub(crate) fn note_mount() {
     MOUNT_COUNT.fetch_add(1, Ordering::Release);
 }
 
 /// Number of successful non-RAW filesystem mounts since boot.
-pub fn mount_count() -> u64 {
+pub(crate) fn mount_count() -> u64 {
     MOUNT_COUNT.load(Ordering::Acquire)
 }
 
@@ -166,12 +168,12 @@ pub fn mount_count() -> u64 {
 static PAGING_FAIL_NEXT: AtomicBool = AtomicBool::new(false);
 
 /// Have the next paging request fail for want of an IRP.
-pub fn fail_next_allocation() {
+pub(crate) fn fail_next_allocation() {
     PAGING_FAIL_NEXT.store(true, Ordering::Release);
 }
 
 /// Consume the paging fault-injection flag.
-pub fn take_paging_fail() -> bool {
+pub(crate) fn take_paging_fail() -> bool {
     PAGING_FAIL_NEXT.swap(false, Ordering::AcqRel)
 }
 
@@ -180,17 +182,17 @@ pub fn take_paging_fail() -> bool {
 static ACPI_DRIVER_TABLE: AtomicUsize = AtomicUsize::new(0);
 
 /// Record the driver table address passed to `HalInitPowerManagement`.
-pub fn record_acpi_driver_table(addr: usize) {
+pub(crate) fn record_acpi_driver_table(addr: usize) {
     ACPI_DRIVER_TABLE.store(addr, Ordering::Release);
 }
 
 /// Read the last recorded ACPI driver table address.
-pub fn acpi_driver_table() -> usize {
+pub(crate) fn acpi_driver_table() -> usize {
     ACPI_DRIVER_TABLE.load(Ordering::Acquire)
 }
 
 /// Swap the recorded ACPI driver table address, returning the previous value.
-pub fn swap_acpi_driver_table(addr: usize) -> usize {
+pub(crate) fn swap_acpi_driver_table(addr: usize) -> usize {
     ACPI_DRIVER_TABLE.swap(addr, Ordering::AcqRel)
 }
 
@@ -199,12 +201,12 @@ pub fn swap_acpi_driver_table(addr: usize) -> usize {
 static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
 
 /// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
-pub fn set_test_callback_dispatcher(va: u64) {
+pub(crate) fn set_test_callback_dispatcher(va: u64) {
     TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
 }
 
 /// Read the synthetic callback dispatcher VA (or `0` when none is installed).
-pub fn test_callback_dispatcher() -> u64 {
+pub(crate) fn test_callback_dispatcher() -> u64 {
     TEST_CALLBACK_DISPATCHER.load(Ordering::Acquire)
 }
 
@@ -216,7 +218,7 @@ static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
 
 /// Arm or disarm the user-mode exception observer used by `user.stub`.
-pub fn set_exception_observer(armed: bool) {
+pub(crate) fn set_exception_observer(armed: bool) {
     if armed {
         OBSERVER_CODE.store(0, Ordering::Relaxed);
         OBSERVER_PC.store(0, Ordering::Relaxed);
@@ -228,7 +230,7 @@ pub fn set_exception_observer(armed: bool) {
 
 /// Last user-mode exception recorded while the observer was armed:
 /// `(code, pc, info0, info1)`.
-pub fn observed_exception() -> (u32, u64, u64, u64) {
+pub(crate) fn observed_exception() -> (u32, u64, u64, u64) {
     (
         OBSERVER_CODE.load(Ordering::Acquire),
         OBSERVER_PC.load(Ordering::Acquire),
@@ -239,7 +241,7 @@ pub fn observed_exception() -> (u32, u64, u64, u64) {
 
 /// If the selftest exception observer is armed, record `(code, pc, info0, info1)`,
 /// disarm the observer, and return `true` so the caller terminates the thread.
-pub fn capture_user_observer(code: u32, pc: u64, info0: u64, info1: u64) -> bool {
+pub(crate) fn capture_user_observer(code: u32, pc: u64, info0: u64, info1: u64) -> bool {
     if OBSERVER_ARMED.load(Ordering::Acquire) {
         OBSERVER_CODE.store(code, Ordering::Relaxed);
         OBSERVER_PC.store(pc, Ordering::Relaxed);
@@ -257,12 +259,12 @@ pub fn capture_user_observer(code: u32, pc: u64, info0: u64, info1: u64) -> bool
 static TABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Record one permanent kernel page-table frame allocation.
-pub fn note_table_frame() {
+pub(crate) fn note_table_frame() {
     TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Permanent kernel page-table frames allocated since boot.
-pub fn table_frames() -> u64 {
+pub(crate) fn table_frames() -> u64 {
     TABLE_FRAMES.load(Ordering::Relaxed)
 }
 
@@ -270,12 +272,12 @@ pub fn table_frames() -> u64 {
 static ABSENT_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Record one absent `MmGetSystemRoutineAddress` lookup.
-pub fn note_absent_lookup() {
+pub(crate) fn note_absent_lookup() {
     ABSENT_LOOKUPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Number of absent `MmGetSystemRoutineAddress` lookups since boot.
-pub fn absent_lookups() -> usize {
+pub(crate) fn absent_lookups() -> usize {
     ABSENT_LOOKUPS.load(Ordering::Relaxed)
 }
 
@@ -283,12 +285,12 @@ pub fn absent_lookups() -> usize {
 static MUP_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Record the MUP callback table address passed to `FsRtlRegisterMupCalls`.
-pub fn note_mup_calls(addr: usize) {
+pub(crate) fn note_mup_calls(addr: usize) {
     MUP_CALLS.store(addr, Ordering::Release);
 }
 
 /// Whether `mup.sys` has registered its UNC callback table.
-pub fn mup_calls_registered() -> bool {
+pub(crate) fn mup_calls_registered() -> bool {
     MUP_CALLS.load(Ordering::Acquire) != 0
 }
 
@@ -304,10 +306,10 @@ static UNCOUNTED_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Guards an uncounted worker thread's allocation or teardown so leak checks
 /// retry instead of observing intermediate pool/frame states.
-pub struct UncountedTransition(bool);
+pub(crate) struct UncountedTransition(bool);
 
 impl UncountedTransition {
-    pub fn begin(uncounted: bool) -> Self {
+    pub(crate) fn begin(uncounted: bool) -> Self {
         if uncounted {
             UNCOUNTED_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
             UNCOUNTED_GEN.fetch_add(1, Ordering::SeqCst);
@@ -326,7 +328,7 @@ impl Drop for UncountedTransition {
 }
 
 /// Record a newly created thread (counted or uncounted worker).
-pub fn note_thread_created(counted: bool) {
+pub(crate) fn note_thread_created(counted: bool) {
     if counted {
         THREADS.fetch_add(1, Ordering::AcqRel);
     } else {
@@ -336,7 +338,7 @@ pub fn note_thread_created(counted: bool) {
 }
 
 /// Record a thread's stack being freed (`abort_unstarted` or `after_switch`).
-pub fn note_thread_stack_freed(counted: bool, decrement_counted_thread: bool) {
+pub(crate) fn note_thread_stack_freed(counted: bool, decrement_counted_thread: bool) {
     if counted {
         if decrement_counted_thread {
             THREADS.fetch_sub(1, Ordering::AcqRel);
@@ -347,29 +349,29 @@ pub fn note_thread_stack_freed(counted: bool, decrement_counted_thread: bool) {
 }
 
 /// Record a counted thread being buried.
-pub fn note_counted_thread_buried() {
+pub(crate) fn note_counted_thread_buried() {
     THREADS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Record an uncounted worker thread object being deleted.
-pub fn note_uncounted_thread_deleted() {
+pub(crate) fn note_uncounted_thread_deleted() {
     UNCOUNTED_OBJECTS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Current live counted thread count.
-pub fn thread_count() -> u32 {
+pub(crate) fn thread_count() -> u32 {
     THREADS.load(Ordering::Acquire)
 }
 
 /// `(epoch, in_flight)` for uncounted worker thread lifecycle transitions.
-pub fn uncounted_state() -> (u64, usize) {
+pub(crate) fn uncounted_state() -> (u64, usize) {
     let in_flight = UNCOUNTED_IN_FLIGHT.load(Ordering::SeqCst);
     let epoch = UNCOUNTED_GEN.load(Ordering::SeqCst);
     (epoch, in_flight)
 }
 
 /// `(objects, stacks)` currently held by live uncounted worker threads.
-pub fn uncounted_counts() -> (usize, usize) {
+pub(crate) fn uncounted_counts() -> (usize, usize) {
     (
         UNCOUNTED_OBJECTS.load(Ordering::Acquire),
         UNCOUNTED_STACKS.load(Ordering::Acquire),
@@ -385,27 +387,27 @@ static HANDLER_FP_STATE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Record a resumed kernel breakpoint exception and return whether `fp_trap_test`
 /// wants the handler to clobber volatile FP registers.
-pub fn on_resumed_breakpoint() -> bool {
+pub(crate) fn on_resumed_breakpoint() -> bool {
     BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
     FP_CLOBBER.load(Ordering::Relaxed)
 }
 
 /// Count of resumed kernel breakpoint exceptions.
-pub fn breakpoints() -> u32 {
+pub(crate) fn breakpoints() -> u32 {
     BREAKPOINTS.load(Ordering::Relaxed)
 }
 
 /// Enable or disable volatile FP clobbering during `fp_trap_test`.
-pub fn set_fp_clobber(active: bool) {
+pub(crate) fn set_fp_clobber(active: bool) {
     FP_CLOBBER.store(active, Ordering::Relaxed);
 }
 
 /// Record the MXCSR/FPCR value observed by the breakpoint handler.
-pub fn record_handler_fp_state(state: u64) {
+pub(crate) fn record_handler_fp_state(state: u64) {
     HANDLER_FP_STATE.store(state, Ordering::Relaxed);
 }
 
 /// Read the MXCSR/FPCR value observed by the breakpoint handler.
-pub fn handler_fp_state() -> u64 {
+pub(crate) fn handler_fp_state() -> u64 {
     HANDLER_FP_STATE.load(Ordering::Relaxed)
 }

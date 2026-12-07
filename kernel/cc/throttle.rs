@@ -35,7 +35,7 @@ enum Then {
 }
 
 /// A deferred write (`_DEFERRED_WRITE`).
-pub struct Deferred {
+pub(crate) struct Deferred {
     next: *mut Deferred,
     pages: u64,
     then: Then,
@@ -44,12 +44,12 @@ pub struct Deferred {
 }
 
 /// The queue of deferred writes, under [`DIRTY`].
-pub struct Queue {
+pub(crate) struct Queue {
     head: *mut Deferred,
 }
 
 impl Queue {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             head: core::ptr::null_mut(),
         }
@@ -114,7 +114,7 @@ fn fits(dirty: u64, pages: u64) -> bool {
 }
 
 /// The pages the queued writers wait to dirty.
-pub fn pending_pages() -> u64 {
+pub(crate) fn pending_pages() -> u64 {
     let d = DIRTY.lock();
     let mut at = d.deferred.head;
     let mut total = 0;
@@ -128,7 +128,7 @@ pub fn pending_pages() -> u64 {
 
 /// `CcPostDeferredWrites`: let the queued writers go, in order, while
 /// their pages fit.
-pub fn post_deferred() {
+pub(crate) fn post_deferred() {
     loop {
         let e = {
             let mut d = DIRTY.lock();
@@ -171,7 +171,7 @@ pub fn post_deferred() {
 ///
 /// # Safety
 /// `file` is a live file object. With `wait`, at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn CcCanIWrite(
+pub(crate) unsafe extern "C" fn CcCanIWrite(
     _file: *mut FILE_OBJECT,
     bytes: u32,
     wait_for_it: u8,
@@ -263,7 +263,7 @@ pub unsafe extern "C" fn CcCanIWrite(
 /// # Safety
 /// `post` is the file system's routine, callable at `PASSIVE_LEVEL` with
 /// the contexts.
-pub unsafe extern "C" fn CcDeferWrite(
+pub(crate) unsafe extern "C" fn CcDeferWrite(
     _file: *mut FILE_OBJECT,
     post: usize,
     context1: *mut c_void,

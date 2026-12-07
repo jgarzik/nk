@@ -486,12 +486,12 @@ extern "C" fn compat_syscall_abort() -> ! {
 }
 
 /// Entry address programmed into `IA32_LSTAR`.
-pub fn syscall_entry_addr() -> u64 {
+pub(crate) fn syscall_entry_addr() -> u64 {
     nk_syscall_entry as *const () as usize as u64
 }
 
 /// Entry address programmed into `IA32_CSTAR`.
-pub fn cstar_entry_addr() -> u64 {
+pub(crate) fn cstar_entry_addr() -> u64 {
     nk_cstar_entry as *const () as usize as u64
 }
 
@@ -502,7 +502,7 @@ pub fn cstar_entry_addr() -> u64 {
 /// The current thread must belong to a user address space with valid user
 /// mappings at `rip` (executable) and `rsp` (writable stack), at `PASSIVE_LEVEL`
 /// with no locks held.
-pub unsafe fn enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> ! {
+pub(crate) unsafe fn enter_user_mode(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> ! {
     // SAFETY: per the contract.
     unsafe { nk_enter_user_mode(rip, rsp, arg0, arg1) }
 }
@@ -800,7 +800,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
 
 /// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
 /// restore the calling thread's user-mode `CONTEXT` and optionally test for alerts/user APCs.
-pub fn continue_thread(
+pub(crate) fn continue_thread(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     test_alert: u8,
@@ -814,7 +814,7 @@ pub fn continue_thread(
 
 /// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
 /// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-pub fn continue_ex(
+pub(crate) fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     continue_argument: capture::UserContinueArg<'_>,
@@ -829,7 +829,7 @@ pub fn continue_ex(
 
 /// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
 /// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
-pub fn raise_exception(
+pub(crate) fn raise_exception(
     _rq: &capture::Requestor<'_>,
     exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
     context_record: capture::UserIn<'_, CONTEXT>,
@@ -968,7 +968,7 @@ const _: () = {
 /// # Safety
 /// `input_buffer` must be readable for `input_length` bytes when `input_length > 0`;
 /// `output_buffer` and `output_length` must be valid writable kernel pointers.
-pub unsafe extern "C" fn KeUserModeCallback(
+pub(crate) unsafe extern "C" fn KeUserModeCallback(
     api_number: u32,
     input_buffer: *const c_void,
     input_length: u32,
@@ -1154,7 +1154,7 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
 /// into `frame.rcx`/`frame.rdx`, and returns `2` so `nk_trap_common` transfers
 /// directly to `nk_callback_return` once `trap_handler` has returned.
 /// Otherwise notifies thread exit and calls `thread::exit()`.
-pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
+pub(crate) fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
     let me = thread::current();
     // SAFETY: called at the end of `trap_handler` for a Ring 3 trap; if a
     // callback frame is active we return `2` straight to `nk_trap_common`.
@@ -1173,7 +1173,7 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
 
 /// Mark the current process terminated with `status` and either unwind an
 /// active `KeUserModeCallback` (returning `2`) or exit the thread cleanly.
-pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
+pub(crate) fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
     // SAFETY: terminating a Ring 3 trap at PASSIVE_LEVEL with no masked-IRQ guard held.
     unsafe { super::enable_interrupts() };
     crate::ps::user::request_terminate_current_process(status);
@@ -1191,7 +1191,7 @@ pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
 ///
 /// # Safety
 /// Must only be invoked via NT system service slot 5 from Ring 3.
-pub unsafe extern "C" fn NtCallbackReturn(
+pub(crate) unsafe extern "C" fn NtCallbackReturn(
     output_buffer: *mut c_void,
     output_length: u32,
     status: NTSTATUS,
@@ -1437,7 +1437,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
 
 /// Classify a Ring 3 `#GP` as `STATUS_PRIVILEGED_INSTRUCTION` if the faulting
 /// opcode is a privileged instruction, else `STATUS_ACCESS_VIOLATION`.
-pub fn gp_exception_code(rip: u64) -> u32 {
+pub(crate) fn gp_exception_code(rip: u64) -> u32 {
     let mut bytes = [0u8; 2];
     let Some(range) = crate::mm::user::UserRange::new(rip as usize, bytes.len()) else {
         return STATUS_ACCESS_VIOLATION as u32;
@@ -1471,7 +1471,7 @@ pub fn gp_exception_code(rip: u64) -> u32 {
 }
 
 #[cfg(feature = "selftest")]
-pub use crate::testhooks::{
+pub(crate) use crate::testhooks::{
     observed_exception, set_exception_observer, set_test_callback_dispatcher,
 };
 
@@ -1488,7 +1488,7 @@ fn exit_observer() -> ! {
 /// (or report to the `user.stub` observer when armed).
 /// Returns `0` for normal `iretq` return, or `2` to unwind an active
 /// `KeUserModeCallback` via `nk_callback_return`.
-pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
+pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     if crate::testhooks::capture_user_observer(
         code,
         frame.rip,
@@ -1574,7 +1574,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
 
 /// Deliver a pending user-mode APC when returning from a hardware interrupt to
 /// Ring 3, matching ARM64 (`arch/aarch64/trap.rs`) and Windows.
-pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
+pub(crate) fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
     let Some(sysdll) = current_sysdll() else {
         return false;
     };
@@ -1599,7 +1599,7 @@ pub fn deliver_user_apc_from_trap(frame: &mut Frame) -> bool {
 ///
 /// Windows treats `__fastfail` as non-continuable and bypasses user-mode SEH,
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
-pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
+pub(crate) fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     if crate::testhooks::capture_user_observer(STATUS_STACK_BUFFER_OVERRUN, frame.rip, frame.rcx, 0)
     {
         exit_observer();

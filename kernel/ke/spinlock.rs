@@ -30,7 +30,7 @@ use nk_ke::TicketLock;
 /// and Band 2–4 locks (`100..=250`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Rank {
+pub(crate) enum Rank {
     // ---- Band 1: Dispatcher & Subsystem Tables (10..=55, DISPATCH_LEVEL) ----
     /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`);
     /// strictly outer to `KQUEUE`'s [`Rank::DispatcherObject`] lock.
@@ -338,7 +338,7 @@ const _: () = {
 };
 
 /// Number of ranked NK spin locks currently held on this processor.
-pub fn held_depth() -> usize {
+pub(crate) fn held_depth() -> usize {
     let irq = arch::InterruptsOff::new();
     super::percpu::PerCpu::held_depth(&irq)
 }
@@ -441,7 +441,7 @@ fn release(lock: &TicketLock, id: usize, old_irql: u8) {
 /// the rules of rank apply to it as to any other. Dropping it does the
 /// reverse; the word is to be free again by then.
 #[must_use = "dropping the guard immediately releases the ranked lock"]
-pub struct Ranked {
+pub(crate) struct Ranked {
     id: usize,
     old_irql: u8,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -489,7 +489,7 @@ fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
 }
 
 impl Ranked {
-    pub fn enter(id: usize, rank: Rank) -> Self {
+    pub(crate) fn enter(id: usize, rank: Rank) -> Self {
         let (old_irql, _) = enter_guard(id, rank);
         Self {
             id,
@@ -505,7 +505,7 @@ impl Drop for Ranked {
     }
 }
 
-pub struct SpinLock<T> {
+pub(crate) struct SpinLock<T> {
     lock: TicketLock,
     rank: Rank,
     value: UnsafeCell<T>,
@@ -515,7 +515,7 @@ pub struct SpinLock<T> {
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 #[must_use = "dropping the guard immediately releases the spin lock"]
-pub struct Guard<'a, T> {
+pub(crate) struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
     /// The IRQL to return to.
     old_irql: u8,
@@ -532,10 +532,10 @@ unsafe impl<T: Sync> Sync for Guard<'_, T> {}
 
 /// The lock taken by force on the way to stopping the system. It is never
 /// released: nothing runs afterwards.
-pub struct Forced<'a, T>(&'a SpinLock<T>);
+pub(crate) struct Forced<'a, T>(&'a SpinLock<T>);
 
 impl<T> SpinLock<T> {
-    pub const fn new(rank: Rank, value: T) -> Self {
+    pub(crate) const fn new(rank: Rank, value: T) -> Self {
         Self {
             lock: TicketLock::new(),
             rank,
@@ -547,7 +547,7 @@ impl<T> SpinLock<T> {
         core::ptr::from_ref(self).addr()
     }
 
-    pub fn lock(&self) -> Guard<'_, T> {
+    pub(crate) fn lock(&self) -> Guard<'_, T> {
         let (old_irql, irql_depth) = enter_guard(self.id(), self.rank);
         self.lock.lock();
         Guard {
@@ -559,7 +559,7 @@ impl<T> SpinLock<T> {
     }
 
     /// Take the lock only if immediately uncontended; never spins.
-    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+    pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
         let (old_irql, irql_depth) = enter_guard(self.id(), self.rank);
         if self.lock.try_lock() {
             Some(Guard {
@@ -588,7 +588,7 @@ impl<T> SpinLock<T> {
     /// Every other online processor must be stopped (or this processor must be
     /// the sole stopping CPU in `kd::stop`), so no live `Guard` can concurrently
     /// mutate `T` while `Forced<'_, T>` holds `&T`.
-    pub unsafe fn force_lock(&self) -> Forced<'_, T> {
+    pub(crate) unsafe fn force_lock(&self) -> Forced<'_, T> {
         // SAFETY: fatal bugcheck path; the processor will not return.
         unsafe { arch::set_irql(irql::HIGH_LEVEL) };
         self.lock.force();
@@ -600,7 +600,7 @@ impl SpinLock<()> {
     /// Take a lock that guards no value of its own, for a pair of
     /// exports that take it in one call and release it in another
     /// (`IoAcquireVpbSpinLock`). Returns the IRQL to give back.
-    pub fn acquire_split(&self) -> u8 {
+    pub(crate) fn acquire_split(&self) -> u8 {
         acquire(&self.lock, self.id(), self.rank)
     }
 
@@ -609,7 +609,7 @@ impl SpinLock<()> {
     /// # Safety
     /// This processor holds the lock from `acquire_split`, which
     /// returned `old_irql`.
-    pub unsafe fn release_split(&self, old_irql: u8) {
+    pub(crate) unsafe fn release_split(&self, old_irql: u8) {
         release(&self.lock, self.id(), old_irql);
     }
 }
@@ -626,14 +626,14 @@ unsafe impl<T> nk_ke::LockGuard<T> for Guard<'_, T> {
 impl<T> Guard<'_, T> {
     /// Borrow a [`nk_ke::LockWitness`] proving this `SpinLock<T>` instance is held.
     #[inline]
-    pub fn witness(&self) -> nk_ke::LockWitness<'_, T> {
+    pub(crate) fn witness(&self) -> nk_ke::LockWitness<'_, T> {
         nk_ke::LockWitness::from_guard(self)
     }
 
     /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
     /// can mutate the payload while passing the lock witness to weak upgrades.
     #[inline]
-    pub fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
         let id = self.lock.id();
         // SAFETY: holding `&mut self` holds the spinlock exclusively for the
         // returned borrow lifetime.
@@ -742,7 +742,7 @@ mod embedded_tests {
     /// and so at any instant, while this one takes and releases a lock as
     /// fast as it can. The record of locks held must survive. Returns how
     /// many times the handler took its lock.
-    pub fn interrupted_test() -> Result<u64, &'static str> {
+    pub(crate) fn interrupted_test() -> Result<u64, &'static str> {
         let (vector, level) = arch::TEST_LOW;
         *INNER.lock() = 0;
         HANDLED.store(0, Ordering::Relaxed);
@@ -777,4 +777,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -40,7 +40,7 @@ const _: () = {
 /// [`IoCreateController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatecontroller):
 /// allocate and initialize a [`CONTROLLER_OBJECT`] with an optional trailing
 /// extension of `size` bytes.
-pub extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT {
+pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT {
     let ext = size as usize;
     let Some(total) = size_of::<CONTROLLER_OBJECT>().checked_add(ext) else {
         return core::ptr::null_mut();
@@ -77,7 +77,7 @@ pub extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT {
 /// # Safety
 /// `controller` is null or came from `IoCreateController` with no active
 /// holders or waiters.
-pub unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) {
+pub(crate) unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) {
     if controller.is_null() {
         return;
     }
@@ -117,7 +117,7 @@ unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut 
 /// # Safety
 /// `controller` came from `IoCreateController`; `device_object` is a live
 /// `DEVICE_OBJECT`; `execution_routine` is a valid `DRIVER_CONTROL`.
-pub unsafe extern "C" fn IoAllocateController(
+pub(crate) unsafe extern "C" fn IoAllocateController(
     controller: *mut CONTROLLER_OBJECT,
     device_object: *mut DEVICE_OBJECT,
     execution_routine: Option<DRIVER_CONTROL>,
@@ -179,7 +179,7 @@ pub unsafe extern "C" fn IoAllocateController(
 /// # Safety
 /// `controller` came from `IoCreateController` and is currently owned by the
 /// caller.
-pub unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
+pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
     if controller.is_null() {
         return;
     }

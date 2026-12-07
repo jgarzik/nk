@@ -15,17 +15,17 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
 
-pub static GROUP: Group = Group {
+pub(crate) static GROUP: Group = Group {
     names: &["mup.load"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(crate) static GROUPS: &[&Group] = &[&GROUP];
 
 /// Exercise `ExBlockOnAddressPushLock` / `ExUnblockOnAddressPushLockEx` and
 /// `RtlUnicodeStringToInt64` across both x86-64 and aarch64.
-pub fn address_wait_unit_test() -> Result<(), &'static str> {
+pub(crate) fn address_wait_unit_test() -> Result<(), &'static str> {
     static CELL: AtomicU32 = AtomicU32::new(1);
     static WOKEN: AtomicU32 = AtomicU32::new(0);
     static WAIT_LOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

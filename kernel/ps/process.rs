@@ -24,7 +24,7 @@ use nk_ntabi::thread as thread_layout;
 /// the System process. Written once, before the first thread and long
 /// before the first driver.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): exported PsInitialSystemProcess pointer published once at boot
-pub static PsInitialSystemProcess: crate::export::Variable<AtomicPtr<Process>> =
+pub(crate) static PsInitialSystemProcess: crate::export::Variable<AtomicPtr<Process>> =
     crate::export::Variable::new(AtomicPtr::new(core::ptr::null_mut()));
 
 /// The next thread id. Process and thread ids come from one sequence
@@ -35,13 +35,13 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(layout::SYSTEM_PROCESS_ID + 4);
 
 /// Make the System process, created at `time` (system time).
 /// `IoPriorityNormal`.
-pub const IO_PRIORITY_NORMAL: u32 = 2;
+pub(crate) const IO_PRIORITY_NORMAL: u32 = 2;
 /// `MEMORY_PRIORITY_NORMAL`, the page priority of a normal thread.
-pub const MEMORY_PRIORITY_NORMAL: u32 = 5;
+pub(crate) const MEMORY_PRIORITY_NORMAL: u32 = 5;
 
 /// Mutable per-process configuration queried and updated by
 /// `Nt{Query,Set}InformationProcess` and `Ps{Get,Set}ProcessPriorityClass`.
-pub struct ProcessConfig {
+pub(crate) struct ProcessConfig {
     /// `ProcessPriorityClass`: low byte = Foreground (`0`/`1`), high byte = PriorityClass (`1..=6`, default `2`).
     pub priority_class: u16,
     /// `ProcessDefaultHardErrorMode` (class 12).
@@ -77,7 +77,7 @@ impl ProcessConfig {
 /// driver-visible prefix bytes) so any `PEPROCESS` pointer drivers hold is
 /// directly a `*mut Process`, followed by NK's own process state.
 #[repr(C, align(16))]
-pub struct Process {
+pub(crate) struct Process {
     object: object::Opaque<[u8; layout::EPROCESS_SIZE]>,
     /// Per-process user address space (`None` only if absent; System owns its
     /// kernel-space descriptor). Immutable after in-place creation.
@@ -129,7 +129,7 @@ const _: () = {
 impl Process {
     /// Take an owned [`object::ObRef<Process>`] on this live `Process`.
     #[inline]
-    pub fn to_ref(&self) -> object::ObRef<Process> {
+    pub(crate) fn to_ref(&self) -> object::ObRef<Process> {
         // SAFETY: `self` is a live `Process` (`SafeBody`).
         unsafe { object::ObRef::new_typed(core::ptr::from_ref(self).cast_mut()) }
     }
@@ -193,49 +193,49 @@ impl Process {
 
     /// Monotonic never-reused process sequence number.
     #[inline(always)]
-    pub fn seq(&self) -> u64 {
+    pub(crate) fn seq(&self) -> u64 {
         self.seq
     }
 
     /// True if `self` is the Initial System Process.
     #[inline(always)]
-    pub fn is_system(&self) -> bool {
+    pub(crate) fn is_system(&self) -> bool {
         core::ptr::eq(self, system())
     }
 
     /// Address of this `Process` body (used as a stable identity key).
     #[inline(always)]
-    pub fn addr(&self) -> usize {
+    pub(crate) fn addr(&self) -> usize {
         core::ptr::from_ref(self).addr()
     }
 
     /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
     #[inline(always)]
-    pub fn win32_callout_state(&self) -> &core::sync::atomic::AtomicU8 {
+    pub(crate) fn win32_callout_state(&self) -> &core::sync::atomic::AtomicU8 {
         &self.win32_callout_state
     }
 
     /// The process's [`AddressSpace`].
     #[inline(always)]
-    pub fn space(&self) -> Option<&AddressSpace> {
+    pub(crate) fn space(&self) -> Option<&AddressSpace> {
         self.space.as_ref()
     }
 
     /// The user process's [`super::user::UserProcessState`], if initialized.
     #[inline(always)]
-    pub fn user_state(&self) -> Option<&super::user::UserProcessState> {
+    pub(crate) fn user_state(&self) -> Option<&super::user::UserProcessState> {
         self.user.try_get().map(alloc::boxed::Box::as_ref)
     }
 
     /// Attach `state` once to a newly created user process.
-    pub fn set_user_state(&self, state: alloc::boxed::Box<super::user::UserProcessState>) {
+    pub(crate) fn set_user_state(&self, state: alloc::boxed::Box<super::user::UserProcessState>) {
         self.user.try_init(state).ok();
     }
 
     /// Typed root page-table capability for this process (`AddressSpace::root_cap`
     /// for user processes, or `arch::kernel_address_space()` for System).
     #[inline]
-    pub fn page_table_root(&self) -> arch::PageTableRoot {
+    pub(crate) fn page_table_root(&self) -> arch::PageTableRoot {
         self.space()
             .map(crate::mm::space::AddressSpace::root_cap)
             .unwrap_or_else(|| {
@@ -246,14 +246,14 @@ impl Process {
 
     /// Unique process ID (`EPROCESS.UniqueProcessId`).
     #[inline]
-    pub fn pid(&self) -> u64 {
+    pub(crate) fn pid(&self) -> u64 {
         // SAFETY: immutable once initialized in place before publication.
         unsafe { self.field_ptr(layout::field::UNIQUE_PROCESS_ID).read() }
     }
 
     /// Parent process ID (`EPROCESS.InheritedFromUniqueProcessId`).
     #[inline]
-    pub fn parent_pid(&self) -> u64 {
+    pub(crate) fn parent_pid(&self) -> u64 {
         // SAFETY: written once during process creation before publication.
         unsafe {
             self.field_ptr(layout::field::INHERITED_FROM_UNIQUE_PROCESS_ID)
@@ -263,58 +263,58 @@ impl Process {
 
     /// Process creation time (`EPROCESS.CreateTime`).
     #[inline]
-    pub fn create_time(&self) -> i64 {
+    pub(crate) fn create_time(&self) -> i64 {
         // SAFETY: immutable once initialized in place before publication.
         unsafe { self.field_ptr(layout::field::CREATE_TIME).read() }
     }
 
     /// User-mode PEB virtual address (`EPROCESS.Peb`), or 0 for System.
     #[inline]
-    pub fn peb(&self) -> u64 {
+    pub(crate) fn peb(&self) -> u64 {
         self.atomic_u64(layout::field::PEB).load(Ordering::Acquire)
     }
 
     /// User-mode primary image base address (`EPROCESS.SectionBaseAddress`).
     #[inline]
-    pub fn section_base_address(&self) -> u64 {
+    pub(crate) fn section_base_address(&self) -> u64 {
         self.atomic_u64(layout::field::SECTION_BASE_ADDRESS)
             .load(Ordering::Acquire)
     }
 
     /// Raw pointer to the 15-byte NUL-padded `EPROCESS.ImageFileName` buffer.
     #[inline]
-    pub fn image_file_name_ptr(&self) -> *const u8 {
+    pub(crate) fn image_file_name_ptr(&self) -> *const u8 {
         self.field_ptr(layout::field::IMAGE_FILE_NAME).cast()
     }
 
     /// Copy of the 15-byte NUL-padded `EPROCESS.ImageFileName` buffer.
     #[inline]
-    pub fn image_file_name(&self) -> [u8; layout::IMAGE_FILE_NAME_LEN] {
+    pub(crate) fn image_file_name(&self) -> [u8; layout::IMAGE_FILE_NAME_LEN] {
         // SAFETY: initialized in place before publication and never mutated afterward.
         unsafe { self.field_ptr(layout::field::IMAGE_FILE_NAME).read() }
     }
 
     /// Atomic `KPROCESS.BasePriority` byte.
     #[inline]
-    pub fn base_priority_atomic(&self) -> &core::sync::atomic::AtomicU8 {
+    pub(crate) fn base_priority_atomic(&self) -> &core::sync::atomic::AtomicU8 {
         self.atomic_u8(layout::field::BASE_PRIORITY)
     }
 
     /// Current base priority (`KPROCESS.BasePriority`).
     #[inline]
-    pub fn base_priority(&self) -> u8 {
+    pub(crate) fn base_priority(&self) -> u8 {
         self.base_priority_atomic().load(Ordering::Acquire)
     }
 
     /// Atomic `EPROCESS.ActiveThreads` count.
     #[inline]
-    pub fn active_threads_atomic(&self) -> &core::sync::atomic::AtomicU32 {
+    pub(crate) fn active_threads_atomic(&self) -> &core::sync::atomic::AtomicU32 {
         self.atomic_u32(layout::field::ACTIVE_THREADS)
     }
 
     /// This process's handle table (`EPROCESS.ObjectTable`), if still present.
     #[inline]
-    pub fn object_table(&self) -> Option<&crate::ob::handle::HandleTable> {
+    pub(crate) fn object_table(&self) -> Option<&crate::ob::handle::HandleTable> {
         // SAFETY: `ObjectTable` is initialized once before publication and only
         // freed in `process::deleted` after all references to `self` are gone.
         let ptr = unsafe {
@@ -332,69 +332,69 @@ impl Process {
 
     /// Server silo pointer (`EPROCESS.ServerSilo`), or null for the host silo.
     #[inline]
-    pub fn server_silo(&self) -> *mut c_void {
+    pub(crate) fn server_silo(&self) -> *mut c_void {
         self.atomic_ptr(layout::field::SERVER_SILO)
             .load(Ordering::Acquire)
     }
 
     /// Whether `EPROCESS.Flags` has `BACKGROUND` set.
     #[inline]
-    pub fn is_background(&self) -> bool {
+    pub(crate) fn is_background(&self) -> bool {
         self.flags_atomic().load(Ordering::Relaxed) & layout::BACKGROUND != 0
     }
 
     /// Process disk counters pointer (`EPROCESS.DiskCounters`), or null.
     #[inline]
-    pub fn disk_counters(&self) -> *mut c_void {
+    pub(crate) fn disk_counters(&self) -> *mut c_void {
         // SAFETY: aligned pointer word inside `EPROCESS`.
         unsafe { self.field_ptr(layout::field::DISK_COUNTERS).read() }
     }
 
     /// Atomic `EPROCESS.ExitStatus` word.
     #[inline]
-    pub fn exit_status_atomic(&self) -> &core::sync::atomic::AtomicU32 {
+    pub(crate) fn exit_status_atomic(&self) -> &core::sync::atomic::AtomicU32 {
         self.atomic_u32(layout::field::EXIT_STATUS)
     }
 
     /// Current process exit status (`STATUS_PENDING` while alive).
     #[inline]
-    pub fn exit_status(&self) -> NTSTATUS {
+    pub(crate) fn exit_status(&self) -> NTSTATUS {
         self.exit_status_atomic().load(Ordering::Acquire) as NTSTATUS
     }
 
     /// Whether this process has begun termination (`ExitStatus != STATUS_PENDING`).
     #[inline]
-    pub fn is_terminating(&self) -> bool {
+    pub(crate) fn is_terminating(&self) -> bool {
         self.exit_status() != nk_ntabi::status::STATUS_PENDING
     }
 
     /// Atomic `EPROCESS.ExitTime` word (0 while alive).
     #[inline]
-    pub fn exit_time_atomic(&self) -> &core::sync::atomic::AtomicI64 {
+    pub(crate) fn exit_time_atomic(&self) -> &core::sync::atomic::AtomicI64 {
         self.atomic_i64(layout::field::EXIT_TIME)
     }
 
     /// Process exit time (`0` while alive).
     #[inline]
-    pub fn exit_time(&self) -> i64 {
+    pub(crate) fn exit_time(&self) -> i64 {
         self.exit_time_atomic().load(Ordering::Acquire)
     }
 
     /// Atomic `EPROCESS.Flags` word.
     #[inline]
-    pub fn flags_atomic(&self) -> &core::sync::atomic::AtomicU32 {
+    pub(crate) fn flags_atomic(&self) -> &core::sync::atomic::AtomicU32 {
         self.atomic_u32(layout::field::FLAGS)
     }
 
     /// Atomic `EPROCESS.Flags2` word.
     #[inline]
-    pub fn flags2_atomic(&self) -> &core::sync::atomic::AtomicU32 {
+    pub(crate) fn flags2_atomic(&self) -> &core::sync::atomic::AtomicU32 {
         self.atomic_u32(layout::field::FLAGS2)
     }
 
     /// Default I/O and page priority bits for new threads (`CrossThreadFlags`).
     #[inline]
-    pub fn thread_priorities(&self) -> u32 {
+    pub(crate) fn thread_priorities(&self) -> u32 {
         let io =
             (self.flags_atomic().load(Ordering::Relaxed) >> layout::DEFAULT_IO_PRIORITY_SHIFT) & 7;
         let page = (self.flags2_atomic().load(Ordering::Relaxed)
@@ -454,14 +454,14 @@ impl Process {
 
     /// Atomic `EPROCESS.Win32KFilterSet` word.
     #[inline]
-    pub fn win32k_filter_set(&self) -> u32 {
+    pub(crate) fn win32k_filter_set(&self) -> u32 {
         self.atomic_u32(layout::field::WIN32K_FILTER_SET)
             .load(Ordering::Acquire)
     }
 
     /// Cached atomic session ID (`None` when not attached to any session).
     #[inline]
-    pub fn session_id_opt(&self) -> Option<u32> {
+    pub(crate) fn session_id_opt(&self) -> Option<u32> {
         self.session_id_plus_one
             .load(Ordering::Acquire)
             .checked_sub(1)
@@ -469,19 +469,19 @@ impl Process {
 
     /// Update the cached atomic session ID alongside `EPROCESS.Session`.
     #[inline]
-    pub fn set_session_id_opt(&self, sid: Option<u32>) {
+    pub(crate) fn set_session_id_opt(&self, sid: Option<u32>) {
         let encoded = sid.map_or(0, |s| s.wrapping_add(1));
         self.session_id_plus_one.store(encoded, Ordering::Release);
     }
 
     /// Atomically load `EPROCESS.Session`.
     #[inline]
-    pub fn load_session_ptr(&self) -> *mut c_void {
+    pub(crate) fn load_session_ptr(&self) -> *mut c_void {
         self.session_slot().load(Ordering::Acquire)
     }
 
     /// Owned reference to this process's primary token (`EPROCESS.Token`).
-    pub fn primary_token(&self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+    pub(crate) fn primary_token(&self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
         let ptr = self
             .token_slot()
             .load(Ordering::Acquire)
@@ -497,7 +497,7 @@ impl Process {
 
     /// Safely take a live [`object::ObRef`] on this process's assigned `Job`,
     /// synchronized against concurrent [`Process::take_job`] during process exit.
-    pub fn reference_job(&self) -> Option<object::ObRef<crate::ps::job::Job>> {
+    pub(crate) fn reference_job(&self) -> Option<object::ObRef<crate::ps::job::Job>> {
         let _g = JOB_LINK_LOCK.lock();
         let ptr = self
             .job_slot()
@@ -625,7 +625,7 @@ impl Process {
     }
 
     /// Drain all active `PsAcquireProcessExitSynchronization` holders.
-    pub fn wait_exit_rundown(&self) {
+    pub(crate) fn wait_exit_rundown(&self) {
         // SAFETY: `self.exit_rundown` was initialized in place before publication.
         unsafe {
             crate::ex::rundown::ExWaitForRundownProtectionRelease(self.exit_rundown.as_ptr());
@@ -633,23 +633,23 @@ impl Process {
     }
 
     /// Publish this process into `PspCidTable`.
-    pub fn publish_cid(&self) {
+    pub(crate) fn publish_cid(&self) {
         super::cid::insert_process(self.pid(), self);
     }
 }
 
 crate::define_right!(Process =>
-    pub struct ProcessTerminate = 0x0001;
-    pub struct ProcessCreateThread = 0x0002;
-    pub struct ProcessVmOperation = 0x0008;
-    pub struct ProcessVmRead = 0x0010;
-    pub struct ProcessVmWrite = 0x0020;
-    pub struct ProcessDupHandle = 0x0040;
-    pub struct ProcessCreateProcess = 0x0080;
-    pub struct ProcessSetInformation = 0x0200;
-    pub struct ProcessQueryInformation = 0x0400;
-    pub struct ProcessAssignJob = 0x0100 | 0x0001;
-    pub struct ProcessQueryAny = 0x0400 | 0x1000;
+    pub(crate) struct ProcessTerminate = 0x0001;
+    pub(crate) struct ProcessCreateThread = 0x0002;
+    pub(crate) struct ProcessVmOperation = 0x0008;
+    pub(crate) struct ProcessVmRead = 0x0010;
+    pub(crate) struct ProcessVmWrite = 0x0020;
+    pub(crate) struct ProcessDupHandle = 0x0040;
+    pub(crate) struct ProcessCreateProcess = 0x0080;
+    pub(crate) struct ProcessSetInformation = 0x0200;
+    pub(crate) struct ProcessQueryInformation = 0x0400;
+    pub(crate) struct ProcessAssignJob = 0x0100 | 0x0001;
+    pub(crate) struct ProcessQueryAny = 0x0400 | 0x1000;
 );
 
 /// Monotonic generator for `Process::seq` (1 = System process).
@@ -658,7 +658,7 @@ static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Monotonic sequence number of the current thread's owning process (never
 /// reused even if a PID is recycled).
-pub fn current_process_seq() -> u64 {
+pub(crate) fn current_process_seq() -> u64 {
     CurrentProcess::get().map_or(0, |cp| cp.with(Process::seq))
 }
 
@@ -668,14 +668,14 @@ pub fn current_process_seq() -> u64 {
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PsGetProcessSecurityPort(_process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessSecurityPort(_process: *mut Process) -> *mut c_void {
     core::ptr::null_mut()
 }
 
 /// `PsIsCurrentThreadPrefetching`: whether the current thread is performing
 /// Superfetch/prefetch I/O (`fileinfo.sys`). Prefetcher is disabled -> `0`.
 #[allow(non_snake_case)]
-pub extern "C" fn PsIsCurrentThreadPrefetching() -> u8 {
+pub(crate) extern "C" fn PsIsCurrentThreadPrefetching() -> u8 {
     0
 }
 
@@ -683,7 +683,7 @@ pub extern "C" fn PsIsCurrentThreadPrefetching() -> u8 {
 /// (`fileinfo.sys`), returning the previous value (`0`). Flag is ignored while
 /// prefetcher is absent.
 #[allow(non_snake_case)]
-pub extern "C" fn PsSetCurrentThreadPrefetching(_prefetching: u8) -> u8 {
+pub(crate) extern "C" fn PsSetCurrentThreadPrefetching(_prefetching: u8) -> u8 {
     0
 }
 
@@ -691,12 +691,16 @@ pub extern "C" fn PsSetCurrentThreadPrefetching(_prefetching: u8) -> u8 {
 /// registration (`fileinfo.sys`). No-op while prefetcher is absent; parameters
 /// are ignored.
 #[allow(non_snake_case)]
-pub extern "C" fn PfFileInfoNotify(_kind: u32, _info: *mut c_void, _info_len: u32) -> NTSTATUS {
+pub(crate) extern "C" fn PfFileInfoNotify(
+    _kind: u32,
+    _info: *mut c_void,
+    _info_len: u32,
+) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
 /// Allocate a new unique process or thread id (multiples of 4, starting at 8).
-pub fn new_id() -> u64 {
+pub(crate) fn new_id() -> u64 {
     NEXT_ID.fetch_add(4, Ordering::Relaxed)
 }
 
@@ -771,7 +775,7 @@ impl Drop for EmptyTableGuard {
     }
 }
 
-pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
+pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let sys_token = if winpe {
         nk_se::token::Token::system_winpe()
     } else {
@@ -827,7 +831,7 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
 /// from `parent`, and optional `OBJ_INHERIT` handle duplication, and publish
 /// its PID in `PspCidTable`.
 #[cfg(feature = "selftest")]
-pub fn create_minimal(
+pub(crate) fn create_minimal(
     name: &[u8],
     parent: &Process,
     inherit: bool,
@@ -844,7 +848,7 @@ pub fn create_minimal(
 /// When `explicit_token` is `Some`, it is installed directly into
 /// `EPROCESS.Token` during in-place initialization before header publication;
 /// otherwise `parent`'s primary token is duplicated.
-pub fn create_minimal_unpublished(
+pub(crate) fn create_minimal_unpublished(
     name: &[u8],
     parent: &Process,
     inherit: bool,
@@ -923,7 +927,7 @@ pub fn create_minimal_unpublished(
 ///
 /// # Safety
 /// `body` is a `Process` object with no remaining references.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let proc_ptr = body.cast::<Process>();
     // SAFETY: per the contract; exclusive access during object deletion.
     unsafe {
@@ -958,14 +962,14 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 }
 
 /// The System process object (raw pointer for ABI boundaries).
-pub fn system() -> *mut Process {
+pub(crate) fn system() -> *mut Process {
     PsInitialSystemProcess.0.load(Ordering::Acquire)
 }
 
 /// Shared reference to the System process, or `None` during early boot before
 /// [`init`] publishes `PsInitialSystemProcess`.
 #[inline]
-pub fn system_opt() -> Option<&'static Process> {
+pub(crate) fn system_opt() -> Option<&'static Process> {
     let p = system();
     if p.is_null() {
         None
@@ -977,14 +981,14 @@ pub fn system_opt() -> Option<&'static Process> {
 
 /// Shared reference to the System process (panics if called before [`init`]).
 #[inline]
-pub fn system_ref() -> &'static Process {
+pub(crate) fn system_ref() -> &'static Process {
     system_opt().expect("ps::process::system_ref called before ps::process::init")
 }
 
 #[cfg(feature = "selftest")]
 /// The System process's primary token, with a reference for the caller
 /// to drop (`object::dereference`).
-pub fn reference_primary_token() -> *mut crate::se::token::TokenBody {
+pub(crate) fn reference_primary_token() -> *mut crate::se::token::TokenBody {
     // SAFETY: the System process, which lives for ever.
     unsafe { PsReferencePrimaryToken(system()) }
 }
@@ -999,14 +1003,14 @@ pub fn reference_primary_token() -> *mut crate::se::token::TokenBody {
 /// raw-pointer contracts at internal call sites. For testing which address
 /// space is currently active (`ApcState.Process`), use [`in_address_space`].
 #[derive(Clone, Copy)]
-pub struct CurrentProcess(core::marker::PhantomData<*mut ()>);
+pub(crate) struct CurrentProcess(core::marker::PhantomData<*mut ()>);
 
 impl CurrentProcess {
     /// Obtain the capability for the calling thread's own process
     /// (`KTHREAD.Process`), or `None` during early boot, in a DPC, or at ISR
     /// level (`IRQL > DISPATCH_LEVEL`).
     #[inline]
-    pub fn get() -> Option<Self> {
+    pub(crate) fn get() -> Option<Self> {
         let _ = thread::CurrentThread::get()?;
         if PsGetCurrentThreadProcess().is_null() {
             None
@@ -1018,37 +1022,37 @@ impl CurrentProcess {
     /// Non-null raw pointer to the calling thread's own [`Process`]
     /// (`KTHREAD.Process`).
     #[inline]
-    pub fn ptr(self) -> *mut Process {
+    pub(crate) fn ptr(self) -> *mut Process {
         PsGetCurrentThreadProcess()
     }
 
     /// Owned reference to the current process's primary token.
-    pub fn primary_token(self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
+    pub(crate) fn primary_token(self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
         self.with(Process::primary_token)
     }
 
     /// Borrow the current [`Process`] for the duration of `f`.
     #[inline]
-    pub fn with<R>(self, f: impl FnOnce(&Process) -> R) -> R {
+    pub(crate) fn with<R>(self, f: impl FnOnce(&Process) -> R) -> R {
         // SAFETY: `self` witnesses a live current process (`SafeBody`).
         f(unsafe { &*self.ptr() })
     }
 
     /// Take an owned [`object::ObRef<Process>`] on the current process.
     #[inline]
-    pub fn reference(self) -> object::ObRef<Process> {
+    pub(crate) fn reference(self) -> object::ObRef<Process> {
         self.with(Process::to_ref)
     }
 
     /// True if `other` is the calling thread's current process.
     #[inline]
-    pub fn ptr_eq(self, other: &Process) -> bool {
+    pub(crate) fn ptr_eq(self, other: &Process) -> bool {
         core::ptr::eq(self.ptr(), other)
     }
 }
 
 /// Owned reference to `process`'s primary token.
-pub fn primary_token_of(
+pub(crate) fn primary_token_of(
     process: &object::ObRef<Process>,
 ) -> Option<object::ObRef<crate::se::token::TokenBody>> {
     process.primary_token()
@@ -1058,7 +1062,7 @@ pub fn primary_token_of(
 /// (`KTHREAD.ApcState.Process`, following any active process attach), or
 /// `None` during early boot. Wait-free and valid at any IRQL.
 #[inline]
-pub fn with_active_address_space<R>(f: impl FnOnce(&Process) -> R) -> Option<R> {
+pub(crate) fn with_active_address_space<R>(f: impl FnOnce(&Process) -> R) -> Option<R> {
     let p = current_ptr();
     if p.is_null() {
         None
@@ -1072,21 +1076,21 @@ pub fn with_active_address_space<R>(f: impl FnOnce(&Process) -> R) -> Option<R> 
 /// is currently active (`KTHREAD.ApcState.Process`, following any active
 /// process attach), or `None` during early boot.
 #[inline]
-pub fn active_address_space_ref() -> Option<object::ObRef<Process>> {
+pub(crate) fn active_address_space_ref() -> Option<object::ObRef<Process>> {
     with_active_address_space(Process::to_ref)
 }
 
 /// Whether the calling thread is currently running in `process`'s address
 /// space (`KTHREAD.ApcState.Process == process`).
 #[inline]
-pub fn in_address_space(process: &Process) -> bool {
+pub(crate) fn in_address_space(process: &Process) -> bool {
     core::ptr::eq(current_ptr(), process)
 }
 
 /// Typed internal equivalent of `PsGetCurrentProcess` / `IoGetCurrentProcess`:
 /// the process whose address space the calling thread is in (`ApcState.Process`).
 #[inline]
-pub fn current_ptr() -> *mut Process {
+pub(crate) fn current_ptr() -> *mut Process {
     let me = thread::current();
     if me.is_null() {
         return core::ptr::null_mut();
@@ -1157,7 +1161,10 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
 /// # Safety
 /// `process` is a live process object; `apc_state` points to room for a
 /// `KAPC_STATE`.
-pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: *mut KAPC_STATE) {
+pub(crate) unsafe extern "C" fn KeStackAttachProcess(
+    process: *mut Process,
+    apc_state: *mut KAPC_STATE,
+) {
     let current = current_ptr();
     if crate::ke::dpc::running() || process.is_null() {
         crate::kd::bugcheck(format_args!(
@@ -1202,7 +1209,7 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut Process, apc_state: 
 /// [`KeIsAttachedProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keisattachedprocess):
 /// `TRUE` if the calling thread is currently attached to another process's
 /// address space via `KeStackAttachProcess`.
-pub extern "C" fn KeIsAttachedProcess() -> u8 {
+pub(crate) extern "C" fn KeIsAttachedProcess() -> u8 {
     let me = thread::current();
     // SAFETY: `me` is the running thread and `APC_STATE_INDEX` is a byte field of KTHREAD.
     let index = unsafe { thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX).read() };
@@ -1217,7 +1224,7 @@ pub extern "C" fn KeIsAttachedProcess() -> u8 {
 ///
 /// # Safety
 /// `apc_state` is the state a `KeStackAttachProcess` filled in.
-pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
+pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
     // SAFETY: per the contract.
     let saved_proc = unsafe { (&raw const (*apc_state).Process).read_unaligned() };
     if saved_proc.addr() == KAPC_STATE_NOT_ATTACHED {
@@ -1283,7 +1290,7 @@ unsafe fn detach_process_unwind(ctx: *mut c_void) {
 /// `!Send` and `!Sync` so the witness cannot escape the attached closure.
 /// Required by [`crate::svc::capture::UserHalf::attached`] to access user
 /// memory belonging to the attached process while `ApcStateIndex != 0`.
-pub struct Attached<'a> {
+pub(crate) struct Attached<'a> {
     process: &'a Process,
     _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
@@ -1291,7 +1298,7 @@ pub struct Attached<'a> {
 impl<'a> Attached<'a> {
     /// Borrow the attached [`Process`].
     #[inline]
-    pub fn process(&self) -> &'a Process {
+    pub(crate) fn process(&self) -> &'a Process {
         self.process
     }
 }
@@ -1300,7 +1307,7 @@ impl<'a> Attached<'a> {
 /// `f`, yielding an [`Attached`] witness and guaranteeing
 /// [`KeUnstackDetachProcess`] runs on normal return, early return, or SEH
 /// unwind without moving the pinned `KAPC_STATE`.
-pub fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attached<'_>) -> R) -> R {
+pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attached<'_>) -> R) -> R {
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     let witness = Attached {
         process,
@@ -1333,7 +1340,7 @@ pub fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attached<'_>)
 ///
 /// # Safety
 /// `process` is a live process object.
-pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
+pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
     let current = current_ptr();
     if crate::ke::dpc::running() || process.is_null() {
         crate::kd::bugcheck(format_args!(
@@ -1368,7 +1375,7 @@ pub unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
 /// [`KeDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kedetachprocess):
 /// undo [`KeAttachProcess`]. Unlike [`KeUnstackDetachProcess`], detaching
 /// while not attached is a no-op (matching a prior `KeAttachProcess(current)`).
-pub extern "C" fn KeDetachProcess() {
+pub(crate) extern "C" fn KeDetachProcess() {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let deliver_apc = unsafe {
@@ -1413,7 +1420,7 @@ pub extern "C" fn KeDetachProcess() {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsChargeProcessPoolQuota(
+pub(crate) unsafe extern "C" fn PsChargeProcessPoolQuota(
     process: *mut Process,
     _pool_type: u32,
     _amount: usize,
@@ -1429,7 +1436,7 @@ pub unsafe extern "C" fn PsChargeProcessPoolQuota(
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsReturnPoolQuota(
+pub(crate) unsafe extern "C" fn PsReturnPoolQuota(
     _process: *mut Process,
     _pool_type: u32,
     _amount: usize,
@@ -1444,7 +1451,7 @@ pub unsafe extern "C" fn PsReturnPoolQuota(
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsChargeProcessPagedPoolQuota(
+pub(crate) unsafe extern "C" fn PsChargeProcessPagedPoolQuota(
     process: *mut Process,
     _amount: usize,
 ) -> NTSTATUS {
@@ -1459,7 +1466,11 @@ pub unsafe extern "C" fn PsChargeProcessPagedPoolQuota(
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsReturnProcessPagedPoolQuota(_process: *mut Process, _amount: usize) {}
+pub(crate) unsafe extern "C" fn PsReturnProcessPagedPoolQuota(
+    _process: *mut Process,
+    _amount: usize,
+) {
+}
 
 /// The running thread's client id: its process's id, then its own.
 fn current_client_id() -> [*mut c_void; 2] {
@@ -1472,13 +1483,13 @@ fn current_client_id() -> [*mut c_void; 2] {
 
 /// [`PsGetCurrentProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocessid):
 /// the id of the calling thread's process, from the thread's client id.
-pub extern "C" fn PsGetCurrentProcessId() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentProcessId() -> *mut c_void {
     current_client_id()[0]
 }
 
 /// [`PsGetCurrentThreadId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentthreadid):
 /// the calling thread's id.
-pub extern "C" fn PsGetCurrentThreadId() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentThreadId() -> *mut c_void {
     current_client_id()[1]
 }
 
@@ -1487,7 +1498,7 @@ pub extern "C" fn PsGetCurrentThreadId() -> *mut c_void {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process) -> *const u8 {
+pub(crate) unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process) -> *const u8 {
     if process.is_null() {
         return c"System".as_ptr().cast();
     }
@@ -1499,7 +1510,7 @@ pub unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process) -> *co
 ///
 /// # Safety
 /// `process` is a process object.
-pub unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     core::ptr::without_provenance_mut(unsafe { &*process }.pid() as usize)
 }
@@ -1510,7 +1521,7 @@ pub unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *mut c_void {
     // SAFETY: per the contract; the field is pointer-aligned and
     // written once.
     unsafe {
@@ -1527,7 +1538,7 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *m
 ///
 /// # Safety
 /// `process` is a process object.
-pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut Process) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetProcessSessionId(process: *mut Process) -> u32 {
     if process.is_null() {
         return 0;
     }
@@ -1546,14 +1557,14 @@ static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u32 {
     // SAFETY: per the contract.
     unsafe { PsGetProcessSessionId(PsGetThreadProcess(thread)) }
 }
 
 /// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
 /// process (0 on NK's single-session kernel).
-pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
+pub(crate) extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
     with_active_address_space(|p| p.session_id_opt().unwrap_or(0)).unwrap_or(0)
 }
 
@@ -1562,7 +1573,7 @@ pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -> u32 {
     if process.is_null() {
         return u32::MAX;
     }
@@ -1574,7 +1585,7 @@ pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -> u32 {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessWin32Process(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessWin32Process(process: *mut Process) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -1589,7 +1600,7 @@ pub unsafe extern "C" fn PsGetProcessWin32Process(process: *mut Process) -> *mut
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsSetProcessWin32Process(
+pub(crate) unsafe extern "C" fn PsSetProcessWin32Process(
     process: *mut Process,
     new_value: *mut c_void,
     old_value: *mut c_void,
@@ -1613,7 +1624,7 @@ pub unsafe extern "C" fn PsSetProcessWin32Process(
 }
 
 /// `PsGetCurrentProcessWin32Process`: `EPROCESS.Win32Process` of current process.
-pub extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
     // SAFETY: current process is live.
     unsafe { PsGetProcessWin32Process(current_ptr()) }
 }
@@ -1622,7 +1633,9 @@ pub extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessWin32WindowStation(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessWin32WindowStation(
+    process: *mut Process,
+) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -1636,7 +1649,7 @@ pub unsafe extern "C" fn PsGetProcessWin32WindowStation(process: *mut Process) -
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsSetProcessWindowStation(
+pub(crate) unsafe extern "C" fn PsSetProcessWindowStation(
     process: *mut Process,
     window_station: *mut c_void,
 ) {
@@ -1653,7 +1666,7 @@ pub unsafe extern "C" fn PsSetProcessWindowStation(
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessDxgProcess(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessDxgProcess(process: *mut Process) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -1667,7 +1680,10 @@ pub unsafe extern "C" fn PsGetProcessDxgProcess(process: *mut Process) -> *mut c
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsSetProcessDxgProcess(process: *mut Process, dxg_process: *mut c_void) {
+pub(crate) unsafe extern "C" fn PsSetProcessDxgProcess(
+    process: *mut Process,
+    dxg_process: *mut c_void,
+) {
     if process.is_null() {
         return;
     }
@@ -1681,7 +1697,7 @@ pub unsafe extern "C" fn PsSetProcessDxgProcess(process: *mut Process, dxg_proce
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
@@ -1701,7 +1717,7 @@ pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> 
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn PsSetThreadWin32Thread(
+pub(crate) unsafe extern "C" fn PsSetThreadWin32Thread(
     thread: *mut thread::Thread,
     new_value: *mut c_void,
     old_value: *mut c_void,
@@ -1737,7 +1753,7 @@ pub unsafe extern "C" fn PsSetThreadWin32Thread(
 }
 
 /// `PsGetCurrentThreadWin32Thread`: `KTHREAD.Win32Thread` of current thread.
-pub extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
     // SAFETY: current thread is live.
     unsafe { PsGetThreadWin32Thread(crate::ke::pcr::current_thread().cast()) }
 }
@@ -1748,7 +1764,7 @@ pub extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
 ///
 /// # Safety
 /// `out_process_id` may be null or a writable pointer receiving the process ID.
-pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
+pub(crate) unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
     out_process_id: *mut *mut c_void,
 ) -> *mut c_void {
     if !out_process_id.is_null() {
@@ -1761,47 +1777,47 @@ pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
 
 /// `PsGetWin32KFilterSet`: Win32k syscall filter set for the current process
 /// (0 = unfiltered). Takes no parameters (`gs:0x188 -> ApcState.Process + 0x968`).
-pub extern "C" fn PsGetWin32KFilterSet() -> u32 {
+pub(crate) extern "C" fn PsGetWin32KFilterSet() -> u32 {
     CurrentProcess::get().map_or(0, |cp| cp.with(Process::win32k_filter_set))
 }
 
-pub extern "C" fn PsIsWin32KFilterEnabled() -> u8 {
+pub(crate) extern "C" fn PsIsWin32KFilterEnabled() -> u8 {
     0
 }
 
-pub extern "C" fn PsIsWin32KFilterEnabledForProcess(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsWin32KFilterEnabledForProcess(_process: *mut Process) -> u8 {
     0
 }
 
 /// `PsIsProcessCommitRelinquished`: whether `process` has relinquished its
 /// commit charge (imported by `dxgmms2.sys`). Always `0` (`FALSE`).
-pub extern "C" fn PsIsProcessCommitRelinquished(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsProcessCommitRelinquished(_process: *mut Process) -> u8 {
     0
 }
 
-pub extern "C" fn PsIsWin32KFilterAuditEnabled() -> u8 {
+pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabled() -> u8 {
     0
 }
 
-pub extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut Process) -> u8 {
     0
 }
 
 /// `PsGetCurrentThreadProcess`: owning `EPROCESS` of the current thread (not
 /// the attached process).
-pub extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
+pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
     // SAFETY: current thread is live.
     unsafe { PsGetThreadProcess(crate::ke::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
-pub extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
     // SAFETY: current thread is live.
     unsafe { PsGetThreadProcessId(crate::ke::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadPreviousMode`: `PreviousMode` of the current thread.
-pub extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
+pub(crate) extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
     crate::ke::thread::ExGetPreviousMode()
 }
 
@@ -1809,7 +1825,7 @@ pub extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadId(thread: *mut thread::Thread) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetThreadId(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
@@ -1827,7 +1843,7 @@ pub unsafe extern "C" fn PsGetThreadId(thread: *mut thread::Thread) -> *mut c_vo
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -1839,7 +1855,9 @@ pub unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c_void {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessSectionBaseAddress(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessSectionBaseAddress(
+    process: *mut Process,
+) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -1851,7 +1869,7 @@ pub unsafe extern "C" fn PsGetProcessSectionBaseAddress(process: *mut Process) -
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
+pub(crate) unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
     process: *mut Process,
 ) -> *mut c_void {
     if process.is_null() {
@@ -1866,7 +1884,9 @@ pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsAcquireProcessExitSynchronization(process: *mut Process) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
+    process: *mut Process,
+) -> NTSTATUS {
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1890,7 +1910,7 @@ pub unsafe extern "C" fn PsAcquireProcessExitSynchronization(process: *mut Proce
 ///
 /// # Safety
 /// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
-pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Process) {
+pub(crate) unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Process) {
     if !process.is_null() {
         // SAFETY: balances `ExAcquireRundownProtection` and `reference`.
         unsafe {
@@ -1905,7 +1925,7 @@ pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Proce
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.
-pub unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTATUS {
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1926,15 +1946,15 @@ pub unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTATUS {
 /// `ExEnterPriorityRegionAndAcquireResourceShared` with
 /// `ExReleaseResourceAndLeaveCriticalRegion` followed by
 /// `PsLeavePriorityRegion`.
-pub extern "C" fn PsEnterPriorityRegion() {}
+pub(crate) extern "C" fn PsEnterPriorityRegion() {}
 
 /// `PsLeavePriorityRegion`: leave a priority region entered by
 /// `PsEnterPriorityRegion` or `ExEnterPriorityRegionAndAcquireResourceShared`.
-pub extern "C" fn PsLeavePriorityRegion() {}
+pub(crate) extern "C" fn PsLeavePriorityRegion() {}
 
 /// `PsGetProcessDebugPort`: return debug port of `process` (null; no user-mode
 /// debug object attached).
-pub extern "C" fn PsGetProcessDebugPort(_process: *mut Process) -> *mut c_void {
+pub(crate) extern "C" fn PsGetProcessDebugPort(_process: *mut Process) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -1951,7 +1971,7 @@ impl Process {
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut Process) -> u8 {
+pub(crate) unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut Process) -> u8 {
     if process.is_null() {
         return 2;
     }
@@ -1963,7 +1983,10 @@ pub unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut Process) -> u8 
 ///
 /// # Safety
 /// `process` must be null or point to a live `EPROCESS`.
-pub unsafe extern "C" fn PsSetProcessPriorityClass(process: *mut Process, priority_class: u8) {
+pub(crate) unsafe extern "C" fn PsSetProcessPriorityClass(
+    process: *mut Process,
+    priority_class: u8,
+) {
     if process.is_null() {
         return;
     }
@@ -1975,10 +1998,10 @@ pub unsafe extern "C" fn PsSetProcessPriorityClass(process: *mut Process, priori
 }
 
 /// `PsSetProcessPriorityByClass`: apply priority class mode (accepted no-op).
-pub extern "C" fn PsSetProcessPriorityByClass(_process: *mut Process, _mode: u32) {}
+pub(crate) extern "C" fn PsSetProcessPriorityByClass(_process: *mut Process, _mode: u32) {}
 
 /// `PsGetThreadFreezeCount`: return thread freeze count (`0`).
-pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut thread::Thread) -> u32 {
+pub(crate) extern "C" fn PsGetThreadFreezeCount(_thread: *mut thread::Thread) -> u32 {
     0
 }
 
@@ -1987,7 +2010,7 @@ pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut thread::Thread) -> u32 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thread) -> u8 {
+pub(crate) unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thread) -> u8 {
     if thread.is_null() {
         return 0;
     }
@@ -2013,13 +2036,13 @@ pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thread) ->
 }
 
 /// `PsReferenceKernelStack`: pin `thread`'s kernel stack (no-op; NK never swaps stacks).
-pub extern "C" fn PsReferenceKernelStack(_thread: *mut thread::Thread) {}
+pub(crate) extern "C" fn PsReferenceKernelStack(_thread: *mut thread::Thread) {}
 
 /// `PsDereferenceKernelStack`: unpin `thread`'s kernel stack (no-op).
-pub extern "C" fn PsDereferenceKernelStack(_thread: *mut thread::Thread) {}
+pub(crate) extern "C" fn PsDereferenceKernelStack(_thread: *mut thread::Thread) {}
 
 /// `PsChargeProcessWakeCounter`: charge power wake attribution (no-op).
-pub extern "C" fn PsChargeProcessWakeCounter(
+pub(crate) extern "C" fn PsChargeProcessWakeCounter(
     _process: *mut Process,
     _reason: u32,
     _count: u32,
@@ -2029,7 +2052,7 @@ pub extern "C" fn PsChargeProcessWakeCounter(
 }
 
 /// `PsReleaseProcessWakeCounter`: release power wake attribution (no-op).
-pub extern "C" fn PsReleaseProcessWakeCounter(
+pub(crate) extern "C" fn PsReleaseProcessWakeCounter(
     _process: *mut Process,
     _reason: u32,
     _owner: *mut c_void,
@@ -2037,7 +2060,7 @@ pub extern "C" fn PsReleaseProcessWakeCounter(
 }
 
 /// `PsSetProcessFaultInformation`: record process fault flags (accepted no-op).
-pub extern "C" fn PsSetProcessFaultInformation(
+pub(crate) extern "C" fn PsSetProcessFaultInformation(
     _process: *mut Process,
     _flags: *const u32,
 ) -> NTSTATUS {
@@ -2045,18 +2068,23 @@ pub extern "C" fn PsSetProcessFaultInformation(
 }
 
 /// `PsIsCurrentThreadInServerSilo`: NK runs no server silos; returns `0`.
-pub extern "C" fn PsIsCurrentThreadInServerSilo() -> u8 {
+pub(crate) extern "C" fn PsIsCurrentThreadInServerSilo() -> u8 {
     0
 }
 
 /// `PsUpdateComponentPower`: power accounting hint (no-op).
-pub extern "C" fn PsUpdateComponentPower(_process: *mut Process, _component: u32, _delta: u64) {}
+pub(crate) extern "C" fn PsUpdateComponentPower(
+    _process: *mut Process,
+    _component: u32,
+    _delta: u64,
+) {
+}
 
 /// `PsGetProcessSequenceNumber`: monotonic process sequence number.
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessSequenceNumber(process: *mut Process) -> u64 {
+pub(crate) unsafe extern "C" fn PsGetProcessSequenceNumber(process: *mut Process) -> u64 {
     if process.is_null() {
         return 0;
     }
@@ -2068,7 +2096,7 @@ pub unsafe extern "C" fn PsGetProcessSequenceNumber(process: *mut Process) -> u6
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessExitStatus(process: *mut Process) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsGetProcessExitStatus(process: *mut Process) -> NTSTATUS {
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2080,7 +2108,7 @@ pub unsafe extern "C" fn PsGetProcessExitStatus(process: *mut Process) -> NTSTAT
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessExitProcessCalled(process: *mut Process) -> u8 {
+pub(crate) unsafe extern "C" fn PsGetProcessExitProcessCalled(process: *mut Process) -> u8 {
     if process.is_null() {
         return 0;
     }
@@ -2089,7 +2117,7 @@ pub unsafe extern "C" fn PsGetProcessExitProcessCalled(process: *mut Process) ->
 }
 
 /// `PsIsSystemProcess`: non-zero if `process` is the Initial System Process.
-pub extern "C" fn PsIsSystemProcess(process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsSystemProcess(process: *mut Process) -> u8 {
     u8::from(process == system())
 }
 
@@ -2097,7 +2125,7 @@ pub extern "C" fn PsIsSystemProcess(process: *mut Process) -> u8 {
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsSystemThread(thread: *mut thread::Thread) -> u8 {
+pub(crate) unsafe extern "C" fn PsIsSystemThread(thread: *mut thread::Thread) -> u8 {
     if thread.is_null() {
         return 0;
     }
@@ -2106,37 +2134,37 @@ pub unsafe extern "C" fn PsIsSystemThread(thread: *mut thread::Thread) -> u8 {
 }
 
 /// `PsIsProtectedProcessLight`: NK runs no PPL processes yet (Phase 14).
-pub extern "C" fn PsIsProtectedProcessLight(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsProtectedProcessLight(_process: *mut Process) -> u8 {
     0
 }
 
 /// `PsIsProcessBeingDebugged`: NK attaches no user-mode debuggers yet.
-pub extern "C" fn PsIsProcessBeingDebugged(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsProcessBeingDebugged(_process: *mut Process) -> u8 {
     0
 }
 
 /// `PsGetCurrentProcessWow64Process`: NK runs native 64-bit processes (no WOW64).
-pub extern "C" fn PsGetCurrentProcessWow64Process() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentProcessWow64Process() -> *mut c_void {
     core::ptr::null_mut()
 }
 
 /// `PsGetProcessWow64Process`: NK runs native 64-bit processes (no WOW64).
-pub extern "C" fn PsGetProcessWow64Process(_process: *mut Process) -> *mut c_void {
+pub(crate) extern "C" fn PsGetProcessWow64Process(_process: *mut Process) -> *mut c_void {
     core::ptr::null_mut()
 }
 
 /// `PsWow64GetProcessMachine`: native machine type (`IMAGE_FILE_MACHINE_AMD64` / `ARM64`).
-pub extern "C" fn PsWow64GetProcessMachine(_process: *mut Process) -> u16 {
+pub(crate) extern "C" fn PsWow64GetProcessMachine(_process: *mut Process) -> u16 {
     nk_pe::MACHINE_NATIVE
 }
 
 /// `PsGetServerSiloServiceSessionId`: services session ID for a silo (0 in host silo).
-pub extern "C" fn PsGetServerSiloServiceSessionId(_silo: *mut c_void) -> u32 {
+pub(crate) extern "C" fn PsGetServerSiloServiceSessionId(_silo: *mut c_void) -> u32 {
     0
 }
 
 /// `PsGetProcessServerSilo`: server silo of `process` (host silo = null).
-pub extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut c_void {
+pub(crate) extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -2146,7 +2174,7 @@ pub extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut c_void 
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut thread::Thread) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetThreadTeb(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
@@ -2159,7 +2187,7 @@ pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut thread::Thread) -> *mut c_v
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessStartKey(process: *mut Process) -> u64 {
+pub(crate) unsafe extern "C" fn PsGetProcessStartKey(process: *mut Process) -> u64 {
     if process.is_null() {
         return 0;
     }
@@ -2173,7 +2201,7 @@ pub unsafe extern "C" fn PsGetProcessStartKey(process: *mut Process) -> u64 {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c_void {
     if process.is_null() {
         return core::ptr::null_mut();
     }
@@ -2187,7 +2215,7 @@ pub unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c_void {
 ///
 /// # Safety
 /// `thread` is a thread object.
-pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) -> *mut Process {
+pub(crate) unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) -> *mut Process {
     // SAFETY: per the contract: a thread names its process, which
     // lives at least as long, at a pointer-aligned offset.
     unsafe {
@@ -2204,7 +2232,7 @@ pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) -> *mut
 ///
 /// # Safety
 /// `thread` is a live thread object.
-pub unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut Process {
+pub(crate) unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut Process {
     // SAFETY: per the contract.
     unsafe { PsGetThreadProcess(thread) }
 }
@@ -2218,7 +2246,7 @@ pub unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut 
 ///
 /// # Safety
 /// `process` is a process object.
-pub unsafe extern "C" fn PsReferencePrimaryToken(
+pub(crate) unsafe extern "C" fn PsReferencePrimaryToken(
     process: *mut Process,
 ) -> *mut crate::se::token::TokenBody {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
@@ -2235,20 +2263,20 @@ pub unsafe extern "C" fn PsReferencePrimaryToken(
 /// # Safety
 /// `token` came from [`PsReferencePrimaryToken`] and the caller owns
 /// that reference.
-pub unsafe extern "C" fn PsDereferencePrimaryToken(token: *mut crate::se::token::TokenBody) {
+pub(crate) unsafe extern "C" fn PsDereferencePrimaryToken(token: *mut crate::se::token::TokenBody) {
     // SAFETY: per the contract.
     unsafe { object::dereference(token.cast()) };
 }
 
 /// An id for a new thread.
-pub fn new_thread_id() -> u64 {
+pub(crate) fn new_thread_id() -> u64 {
     new_id()
 }
 
 /// [`PsGetCurrentThreadTeb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentthreadteb):
 /// the user-mode `TEB` pointer of the calling thread (`KTHREAD.Teb`), or null
 /// for a system thread.
-pub extern "C" fn PsGetCurrentThreadTeb() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentThreadTeb() -> *mut c_void {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     unsafe { thread::object_field::<*mut c_void>(me, thread_layout::TEB).read() }
@@ -2259,14 +2287,14 @@ pub extern "C" fn PsGetCurrentThreadTeb() -> *mut c_void {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetProcessCreateTimeQuadPart(process: *mut Process) -> i64 {
+pub(crate) unsafe extern "C" fn PsGetProcessCreateTimeQuadPart(process: *mut Process) -> i64 {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     unsafe { &*process }.create_time()
 }
 
 /// [`PsGetProcessExitTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetprocessexittime):
 /// exit time of the current process (`EPROCESS.ExitTime`), or 0 while alive.
-pub extern "C" fn PsGetProcessExitTime() -> i64 {
+pub(crate) extern "C" fn PsGetProcessExitTime() -> i64 {
     CurrentProcess::get().map_or(0, |cp| cp.with(Process::exit_time))
 }
 
@@ -2276,7 +2304,7 @@ pub extern "C" fn PsGetProcessExitTime() -> i64 {
 /// # Safety
 /// `process` is a live `EPROCESS`; `command_line` is null or writable for
 /// `buffer_length` bytes; `return_length` is null or writable.
-pub unsafe extern "C" fn PsQueryProcessCommandLine(
+pub(crate) unsafe extern "C" fn PsQueryProcessCommandLine(
     process: *mut Process,
     command_line: *mut nk_ntabi::io::UNICODE_STRING,
     buffer_length: u32,
@@ -2323,7 +2351,7 @@ pub unsafe extern "C" fn PsQueryProcessCommandLine(
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn PsIsThreadTerminating(thread: *mut thread::Thread) -> u8 {
+pub(crate) unsafe extern "C" fn PsIsThreadTerminating(thread: *mut thread::Thread) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let state = thread.cast::<u8>().add(thread_layout::STATE).read();
@@ -2337,7 +2365,7 @@ pub unsafe extern "C" fn PsIsThreadTerminating(thread: *mut thread::Thread) -> u
 }
 
 /// `PsIsProtectedProcess`: NK does not run PPL/Protected Processes.
-pub extern "C" fn PsIsProtectedProcess(_process: *mut Process) -> u8 {
+pub(crate) extern "C" fn PsIsProtectedProcess(_process: *mut Process) -> u8 {
     0
 }
 
@@ -2346,7 +2374,7 @@ pub extern "C" fn PsIsProtectedProcess(_process: *mut Process) -> u8 {
 /// turns the counters off only for the registry value
 /// `Session Manager\kernel\DisableDiskCounters`, which NK does not
 /// read: the counters are on, as on Windows without the value.
-pub extern "C" fn PsIsDiskCountersEnabled() -> u8 {
+pub(crate) extern "C" fn PsIsDiskCountersEnabled() -> u8 {
     1
 }
 
@@ -2357,7 +2385,7 @@ pub extern "C" fn PsIsDiskCountersEnabled() -> u8 {
 ///
 /// # Safety
 /// `process` is a process object.
-pub unsafe extern "C" fn PsUpdateDiskCounters(
+pub(crate) unsafe extern "C" fn PsUpdateDiskCounters(
     process: *mut Process,
     bytes_read: u64,
     bytes_written: u64,
@@ -2398,7 +2426,7 @@ mod embedded_tests {
 
     /// The System process as a binary reading it would find it, and the
     /// calling thread's place in it.
-    pub fn self_test() -> Result<(), &'static str> {
+    pub(crate) fn self_test() -> Result<(), &'static str> {
         use crate::ob::handle;
         let process = system();
         // What a driver reads from the variable it imports, and what the
@@ -2663,7 +2691,7 @@ mod embedded_tests {
     /// every route, each thread has an id of its own from the same
     /// sequence, and process and threads are in session 0. Returns the
     /// questions asked.
-    pub fn identity_test() -> Result<u32, &'static str> {
+    pub(crate) fn identity_test() -> Result<u32, &'static str> {
         fn peer(_: usize) {
             PEER[0].store(PsGetCurrentProcessId().addr() as u64, Ordering::Release);
             PEER[1].store(PsGetCurrentThreadId().addr() as u64, Ordering::Release);
@@ -2726,7 +2754,7 @@ mod embedded_tests {
     /// distinct per-process address spaces with isolation at the same VA,
     /// firmware CR3 save/restore while attached, and zero frame/pool leak on
     /// teardown.
-    pub fn attach_test() -> Result<(), &'static str> {
+    pub(crate) fn attach_test() -> Result<(), &'static str> {
         let process = system();
         let before = crate::ke::irql::current();
         let mut state = [0xAAu8; size_of::<KAPC_STATE>()];
@@ -2853,7 +2881,7 @@ mod embedded_tests {
     /// The System process is charged no quota: any amount is fine, giving
     /// it back is too, and neither touches the process's quota block,
     /// which it does not have.
-    pub fn quota_test() -> Result<(), &'static str> {
+    pub(crate) fn quota_test() -> Result<(), &'static str> {
         let process = system();
         let pool = crate::mm::pool::usage().blocks;
         // SAFETY: the System process, here and below.
@@ -2897,7 +2925,7 @@ mod embedded_tests {
     /// thread and by threads on every processor at once: the same token
     /// each time, a token object, with no reference lost or left. Returns
     /// the references taken.
-    pub fn token_test() -> Result<u32, &'static str> {
+    pub(crate) fn token_test() -> Result<u32, &'static str> {
         const ROUNDS: u32 = 2000;
         fn body(expected: usize) {
             for _ in 0..ROUNDS {
@@ -2973,4 +3001,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

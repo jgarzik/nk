@@ -31,7 +31,7 @@ struct Waiter {
 }
 
 /// One view.
-pub struct Vacb {
+pub(crate) struct Vacb {
     slot: CacheSlot,
     /// The map whose view it is, or null.
     scm: *const Scm,
@@ -47,7 +47,7 @@ pub struct Vacb {
 }
 
 /// The pool of views.
-pub struct Vacbs {
+pub(crate) struct Vacbs {
     vacbs: Vec<Vacb>,
     tick: u64,
     waiters: *mut Waiter,
@@ -58,7 +58,7 @@ pub struct Vacbs {
 unsafe impl Send for Vacbs {}
 
 /// The views and every map's index of them.
-pub static VACBS: SpinLock<Option<Vacbs>> = SpinLock::new(Rank::CcVacbs, None);
+pub(crate) static VACBS: SpinLock<Option<Vacbs>> = SpinLock::new(Rank::CcVacbs, None);
 
 /// Signal every waiter detached from `Vacbs::waiters`, with `VACBS` dropped.
 ///
@@ -85,7 +85,7 @@ unsafe fn wake_waiters(mut head: *mut Waiter) {
 /// # Invariants
 /// `vacb` is a valid index in [`VACBS`] with `active >= 1` owned by this
 /// handle, and `[va, va + left)` lies inside that mapped view.
-pub struct MappedView {
+pub(crate) struct MappedView {
     va: usize,
     left: u32,
     vacb: usize,
@@ -94,27 +94,27 @@ pub struct MappedView {
 impl MappedView {
     /// Virtual address of the requested file offset within this view.
     #[inline]
-    pub fn va(&self) -> usize {
+    pub(crate) fn va(&self) -> usize {
         self.va
     }
 
     /// Bytes remaining from `va` to the end of this view (clamped to section size).
     #[inline]
-    pub fn left(&self) -> u32 {
+    pub(crate) fn left(&self) -> u32 {
         self.left
     }
 
     /// Consume this handle without decrementing `active`, returning the raw
     /// VACB index to store in a [`super::pin::Bcb`].
     #[inline]
-    pub fn into_raw_vacb(self) -> usize {
+    pub(crate) fn into_raw_vacb(self) -> usize {
         let this = ManuallyDrop::new(self);
         this.vacb
     }
 
     /// Consume this handle without decrementing `active`, returning the driver
     /// mapping handle (`&vacbs[i] + 1`) returned by `CcMapData`.
-    pub fn into_driver_handle(self) -> usize {
+    pub(crate) fn into_driver_handle(self) -> usize {
         let vacb = self.into_raw_vacb();
         with(|p| p.handle(vacb))
     }
@@ -127,7 +127,7 @@ impl Drop for MappedView {
 }
 
 /// Make the pool of `count` views (`CcInitializePartitionVacbs`).
-pub fn init(count: usize) -> Result<(), &'static str> {
+pub(crate) fn init(count: usize) -> Result<(), &'static str> {
     let slots = cache::reserve_cache_slots(count).map_err(|_| "no system-cache slots")?;
     let mut vacbs = Vec::new();
     vacbs
@@ -176,12 +176,12 @@ impl Vacbs {
     }
 
     /// The handle `CcMapData` gives for VACB `i`: its address plus one.
-    pub fn handle(&self, i: usize) -> usize {
+    pub(crate) fn handle(&self, i: usize) -> usize {
         core::ptr::from_ref(&self.vacbs[i]).addr() + 1
     }
 
     /// The VACB a mapping handle names, if it names one.
-    pub fn vacb_of_handle(&self, address: usize) -> Option<usize> {
+    pub(crate) fn vacb_of_handle(&self, address: usize) -> Option<usize> {
         let base = self.vacbs.as_ptr().addr();
         let offset = address.checked_sub(base)?;
         (offset % size_of::<Vacb>() == 0 && offset / size_of::<Vacb>() < self.vacbs.len())
@@ -202,14 +202,18 @@ fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> MappedView {
 /// `CcGetVirtualAddress`: the view of `scm` holding `offset`, mapped if
 /// it is not, with one more user. Waits for an in-flight mapping or
 /// eviction of that range.
-pub fn get_va(scm: &Scm, offset: u64) -> Result<MappedView, NTSTATUS> {
+pub(crate) fn get_va(scm: &Scm, offset: u64) -> Result<MappedView, NTSTATUS> {
     get_va_wait(scm, offset, true).map(|v| v.expect("waiting get_va always yields a view"))
 }
 
 /// As [`get_va`], honoring `wait` when the requested range is currently
 /// being mapped or evicted on another processor: returns `Ok(None)` when
 /// `!wait` rather than sleeping.
-pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<MappedView>, NTSTATUS> {
+pub(crate) fn get_va_wait(
+    scm: &Scm,
+    offset: u64,
+    wait_ok: bool,
+) -> Result<Option<MappedView>, NTSTATUS> {
     let section_size = scm.section_size.peek_acquire();
     if offset >= section_size {
         cache_manager_bugcheck(format_args!(
@@ -434,7 +438,7 @@ fn free_va(i: usize) {
 
 /// Whether to wait for views in use, or fail.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Busy {
+pub(crate) enum Busy {
     Fail,
     Wait,
 }
@@ -442,7 +446,7 @@ pub enum Busy {
 /// Unmap up to `max_views` oldest inactive (`active == 0 && ready`) system-cache
 /// views under memory pressure so their pages move onto Standby/Modified.
 /// Uses the same two-phase unmap protocol as LRU eviction.
-pub fn trim_inactive(max_views: usize) -> usize {
+pub(crate) fn trim_inactive(max_views: usize) -> usize {
     let mut trimmed = 0usize;
     while trimmed < max_views {
         let picked = {
@@ -495,7 +499,7 @@ pub fn trim_inactive(max_views: usize) -> usize {
 /// `CcUnmapVacbArray`: take back every view of `scm` from view
 /// `first` on. A view in use fails the call (with [`Busy::Fail`],
 /// unmapping nothing) or is waited for.
-pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
+pub(crate) fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
     let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
     #[expect(
         clippy::disallowed_methods,
@@ -574,13 +578,13 @@ pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
 }
 
 /// Run `f` on the pool with its lock held.
-pub fn with<R>(f: impl FnOnce(&Vacbs) -> R) -> R {
+pub(crate) fn with<R>(f: impl FnOnce(&Vacbs) -> R) -> R {
     f(VACBS.lock().as_ref().expect("started"))
 }
 
 /// The index of a map's views, made for a section of `size` bytes and
 /// installed, or `STATUS_INSUFFICIENT_RESOURCES`.
-pub fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
+pub(crate) fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
     let index = nk_cc::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old = {
         let _g = VACBS.lock();
@@ -592,7 +596,7 @@ pub fn make_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
 }
 
 /// Grow a map's index for a section of `size` bytes, keeping its views.
-pub fn grow_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
+pub(crate) fn grow_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
     let mut index =
         nk_cc::vacbidx::VacbIndex::new(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let old_views = {
@@ -622,7 +626,7 @@ pub fn grow_index(scm: &Scm, size: u64) -> Result<(), NTSTATUS> {
 }
 
 /// Drop a map's index once its views are taken back.
-pub fn drop_index(scm: &Scm) {
+pub(crate) fn drop_index(scm: &Scm) {
     let old = {
         let _g = VACBS.lock();
         // SAFETY: guarded by the lock.
@@ -645,7 +649,7 @@ mod embedded_tests {
     /// Exercise concurrent VACB eviction (both `get_va` recycling and
     /// `unmap_views`) against waiting and no-wait lookups of the evicted view
     /// from another processor.
-    pub fn evict_race_test(scm: &Scm) -> Result<(), &'static str> {
+    pub(crate) fn evict_race_test(scm: &Scm) -> Result<(), &'static str> {
         use crate::ke::thread;
         use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -802,4 +806,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

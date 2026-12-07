@@ -23,7 +23,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 
 /// Windows 10 `FSRTL_EOF_LOCK` (`0x28` bytes).
 #[repr(C)]
-pub struct FsRtlEofLock {
+pub(crate) struct FsRtlEofLock {
     pub owner_thread: *mut Thread,
     pub wait_list: LIST_ENTRY,
     pub header: *mut FSRTL_ADVANCED_FCB_HEADER,
@@ -75,7 +75,7 @@ unsafe fn header_mutex(eof: *const FsRtlEofLock) -> *mut FAST_MUTEX {
 ///
 /// # Safety
 /// `eof` is writable (`0x28` bytes); `header` is the owning advanced FCB header.
-pub unsafe extern "C" fn FsRtlInitializeEofLock(
+pub(crate) unsafe extern "C" fn FsRtlInitializeEofLock(
     eof: *mut FsRtlEofLock,
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
 ) {
@@ -100,7 +100,7 @@ pub unsafe extern "C" fn FsRtlInitializeEofLock(
 ///
 /// # Safety
 /// `eof` is an initialized `FsRtlEofLock` with a valid `FastMutex`.
-pub unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
+pub(crate) unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
     if eof.is_null() {
         return;
     }
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, counter
 ///
 /// # Safety
 /// `eof` is an initialized `FsRtlEofLock` with a valid `FastMutex`.
-pub unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
+pub(crate) unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
     eof: *mut FsRtlEofLock,
     counter: *mut i32,
 ) -> u8 {
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
 ///
 /// # Safety
 /// Current thread holds `eof->header->FastMutex`.
-pub unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
+pub(crate) unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
     if eof.is_null() {
         return;
     }
@@ -211,7 +211,7 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// `eof` is an initialized `FsRtlEofLock`; IRQL <= `APC_LEVEL`.
-pub unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
+pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
     if eof.is_null() {
         return;
     }
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, counter: *m
 ///
 /// # Safety
 /// Current thread holds `eof`.
-pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
+pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
     if eof.is_null() {
         return;
     }
@@ -278,7 +278,7 @@ pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *m
 /// # Safety
 /// `eof` is initialized (and caller holds `eof->header->FastMutex`, matching
 /// `ntoskrnl.exe` `FsRtlGetIoAtEof`); `acquired` is writable.
-pub unsafe extern "C" fn FsRtlGetIoAtEof(
+pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
     eof: *mut FsRtlEofLock,
     counter: *mut i32,
     starting_offset: i64,

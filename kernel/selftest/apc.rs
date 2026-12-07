@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::{KAPC, PKNORMAL_ROUTINE};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "ke.apc.order",
         "ke.apc.critical",
@@ -24,7 +24,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 static RANK_APC_LOCK: PushLock<u32> = PushLock::ranked(PassiveRank::AddressSpace, 0);
 static RANK_APC_RAN: AtomicU32 = AtomicU32::new(0);

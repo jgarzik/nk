@@ -169,7 +169,7 @@ fn may_bounce(limits: &Limits) -> bool {
 /// many map registers it has: the pages a transfer may span, plus one.
 /// `None` for a description NK makes no adapter for (`nk_hal::dma`) or
 /// when there is no memory.
-pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)> {
+pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)> {
     let limits = dma::limits(description)?;
     let block = pool::alloc(size_of::<Block>(), TAG_ADAPTER).cast::<Block>();
     if block.is_null() {
@@ -208,7 +208,7 @@ pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)>
 /// # Safety
 /// `description` points to a `DEVICE_DESCRIPTION` of the version it
 /// states; `number_of_map_registers` is valid for a write.
-pub unsafe extern "C" fn IoGetDmaAdapter(
+pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
     _physical_device_object: *mut DEVICE_OBJECT,
     description: *const DEVICE_DESCRIPTION,
     number_of_map_registers: *mut u32,
@@ -2124,7 +2124,7 @@ mod absent {
     macro_rules! absent {
         ($($name:ident),* $(,)?) => {
             $(
-                pub extern "C" fn $name() -> ! {
+                pub(super) extern "C" fn $name() -> ! {
                     crate::kd::bugcheck(format_args!(concat!(
                         "DMA_OPERATIONS.",
                         stringify!($name),
@@ -2205,7 +2205,7 @@ static OPERATIONS: Operations = Operations(DMA_OPERATIONS {
 /// # Safety
 /// `address_space` and `translated_address` are valid for reads and
 /// writes.
-pub unsafe extern "C" fn HalTranslateBusAddress(
+pub(crate) unsafe extern "C" fn HalTranslateBusAddress(
     _interface_type: u32,
     _bus_number: u32,
     bus_address: i64,
@@ -2226,6 +2226,9 @@ pub unsafe extern "C" fn HalTranslateBusAddress(
 
 /// [`IoGetIommuInterface`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiommuinterface):
 /// NK runs without a hardware IOMMU; honestly reports `STATUS_NOT_SUPPORTED`.
-pub extern "C" fn IoGetIommuInterface(_version: u32, _interface_out: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn IoGetIommuInterface(
+    _version: u32,
+    _interface_out: *mut c_void,
+) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }

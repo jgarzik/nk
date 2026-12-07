@@ -9,7 +9,7 @@
 #![allow(non_snake_case)]
 #![warn(clippy::cast_possible_truncation)]
 
-pub mod trace;
+pub(crate) mod trace;
 
 use crate::ke::bugcheck::KeBugCheckEx;
 use alloc::vec::Vec;
@@ -35,7 +35,7 @@ static PROVIDERS: Registrations<MAX_PROVIDERS> = Registrations::new();
 #[cfg(feature = "selftest")]
 /// How many providers are registered: what a driver leaks if it is
 /// unloaded without unregistering.
-pub fn registered() -> usize {
+pub(crate) fn registered() -> usize {
     PROVIDERS.count()
 }
 
@@ -65,7 +65,7 @@ const BAD_REGISTRATION: usize = 4;
 ///
 /// # Safety
 /// `provider` points to a GUID and `handle` is writable.
-pub unsafe extern "C" fn EtwRegister(
+pub(crate) unsafe extern "C" fn EtwRegister(
     provider: *const GUID,
     callback: Option<ETW_ENABLE_CALLBACK>,
     context: *mut c_void,
@@ -122,7 +122,7 @@ unsafe fn register(
 ///
 /// # Safety
 /// `provider` points to a GUID and `handle` is writable.
-pub unsafe extern "C" fn EtwRegisterClassicProvider(
+pub(crate) unsafe extern "C" fn EtwRegisterClassicProvider(
     provider: *const GUID,
     _kind: u32,
     callback: Option<ETW_CLASSIC_CALLBACK>,
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn EtwRegisterClassicProvider(
 /// `EVENT_TRACING_FATAL_ERROR`, the bugcheck Windows has for a
 /// registration handle that is not one; on Windows such a handle points
 /// into freed memory and what happens is anything.
-pub extern "C" fn EtwUnregister(handle: REGHANDLE) -> NTSTATUS {
+pub(crate) extern "C" fn EtwUnregister(handle: REGHANDLE) -> NTSTATUS {
     if handle == 0 {
         return STATUS_INVALID_HANDLE;
     }
@@ -172,7 +172,7 @@ pub extern "C" fn EtwUnregister(handle: REGHANDLE) -> NTSTATUS {
 ///
 /// # Safety
 /// `information` is null or readable for `length` bytes.
-pub unsafe extern "C" fn EtwSetInformation(
+pub(crate) unsafe extern "C" fn EtwSetInformation(
     handle: REGHANDLE,
     class: u32,
     information: *const c_void,
@@ -235,7 +235,7 @@ pub unsafe extern "C" fn EtwSetInformation(
 /// goes nowhere and the answer is success, as Windows gives it without
 /// looking at the event. A handle that names no registration is
 /// `STATUS_INVALID_HANDLE`. Callable at any IRQL.
-pub extern "C" fn EtwWriteTransfer(
+pub(crate) extern "C" fn EtwWriteTransfer(
     handle: REGHANDLE,
     _descriptor: *const EVENT_DESCRIPTOR,
     _activity: *const GUID,
@@ -260,7 +260,7 @@ pub extern "C" fn EtwWriteTransfer(
 /// and length ended by a null pointer. None is read, and the fixed
 /// ones arrive as they do for any function, so no entry stub is
 /// needed.
-pub extern "C" fn WmiTraceMessage(
+pub(crate) extern "C" fn WmiTraceMessage(
     _logger: u64,
     _flags: u32,
     _guid: *const GUID,
@@ -273,7 +273,7 @@ pub extern "C" fn WmiTraceMessage(
 /// `WmiTraceMessage` with its pairs in a `va_list`. No session exists,
 /// so the answer is the same, and nothing is read:
 /// `STATUS_INVALID_HANDLE`.
-pub extern "C" fn WmiTraceMessageVa(
+pub(crate) extern "C" fn WmiTraceMessageVa(
     _logger: u64,
     _flags: u32,
     _guid: *const GUID,
@@ -285,7 +285,7 @@ pub extern "C" fn WmiTraceMessageVa(
 
 /// [`EtwWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwwrite):
 /// write an event: `EtwWriteTransfer` with no related activity.
-pub extern "C" fn EtwWrite(
+pub(crate) extern "C" fn EtwWrite(
     handle: REGHANDLE,
     descriptor: *const EVENT_DESCRIPTOR,
     activity: *const GUID,
@@ -306,13 +306,16 @@ pub extern "C" fn EtwWrite(
 /// whether a session would take the event. No session has any
 /// provider enabled: false, which is also Windows' answer for no
 /// handle.
-pub extern "C" fn EtwEventEnabled(_handle: REGHANDLE, _descriptor: *const EVENT_DESCRIPTOR) -> u8 {
+pub(crate) extern "C" fn EtwEventEnabled(
+    _handle: REGHANDLE,
+    _descriptor: *const EVENT_DESCRIPTOR,
+) -> u8 {
     0
 }
 
 /// [`EtwProviderEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwproviderenabled):
 /// whether any session has enabled this provider at `level`/`keyword`.
-pub extern "C" fn EtwProviderEnabled(_handle: REGHANDLE, _level: u8, _keyword: u64) -> u8 {
+pub(crate) extern "C" fn EtwProviderEnabled(_handle: REGHANDLE, _level: u8, _keyword: u64) -> u8 {
     0
 }
 
@@ -330,7 +333,10 @@ static ACTIVITY_COUNT: AtomicU64 = AtomicU64::new(0);
 ///
 /// # Safety
 /// `activity_id` points to room for a GUID.
-pub unsafe extern "C" fn EtwActivityIdControl(code: u32, activity_id: *mut GUID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn EtwActivityIdControl(
+    code: u32,
+    activity_id: *mut GUID,
+) -> NTSTATUS {
     if code != activity::CREATE_ID {
         return activity::without_teb(code);
     }
@@ -350,7 +356,7 @@ pub unsafe extern "C" fn EtwActivityIdControl(code: u32, activity_id: *mut GUID)
 /// `information` is null or writable for `length` bytes, `required` is
 /// null or writable, and `buffer` is null or what the class reads: a
 /// `WNODE_HEADER`, a session's number, or a counted string.
-pub unsafe extern "C" fn WmiQueryTraceInformation(
+pub(crate) unsafe extern "C" fn WmiQueryTraceInformation(
     class: u32,
     information: *mut c_void,
     length: u32,

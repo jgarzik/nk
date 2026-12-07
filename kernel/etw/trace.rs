@@ -301,7 +301,7 @@ unsafe extern "C" fn delete_etw_consumer(obj: *mut c_void) {
 }
 
 /// Register `ETW_REG_TYPE` and `ETW_CONSUMER_TYPE` object procedures during boot.
-pub fn init() {
+pub(crate) fn init() {
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
         object::Kind::<EtwRegObject>::new().register(TypeProcedures {
@@ -1571,7 +1571,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 
 /// Reclaim any ETW consumers, provider registrations, and notification state
 /// owned by an exiting process without allocating on the teardown path.
-pub fn on_process_exit(pid: u64) {
+pub(crate) fn on_process_exit(pid: u64) {
     {
         let mut g = TRACE_STATE.lock();
         g.regs.retain(|r| r.pid != pid);

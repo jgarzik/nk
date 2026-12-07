@@ -2,14 +2,14 @@
 
 use crate::hal::platform::MAX_CPUS;
 use nk_hal::arm::MPIDR_AFFINITY;
-pub use nk_hal::arm::usable_cpu;
+pub(crate) use nk_hal::arm::usable_cpu;
 
 /// Where the interrupt controllers are (`nk_hal::arm`): room for one
 /// stretch of redistributors per processor.
-pub type Controllers = nk_hal::arm::Controllers<MAX_CPUS>;
+pub(crate) type Controllers = nk_hal::arm::Controllers<MAX_CPUS>;
 
 /// MPIDR affinity of the processor running this code.
-pub fn current_cpu_id() -> u64 {
+pub(crate) fn current_cpu_id() -> u64 {
     let mpidr: u64;
     // SAFETY: reading an identification register has no side effects.
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
@@ -18,18 +18,18 @@ pub fn current_cpu_id() -> u64 {
 
 /// Whether the processor says it runs under a hypervisor. arm64 has no
 /// CPUID to say so, and NK asks no hypervisor: none.
-pub fn hypervisor_present() -> bool {
+pub(crate) fn hypervisor_present() -> bool {
     false
 }
 
 /// The feature words of a hypervisor that offers Microsoft's
 /// interface: none is asked, so zeros.
-pub fn hypervisor_features() -> [u32; 4] {
+pub(crate) fn hypervisor_features() -> [u32; 4] {
     [0; 4]
 }
 
 /// What else firmware says that arm64 needs.
-pub struct Firmware {
+pub(crate) struct Firmware {
     /// The interrupt of the generic timer's virtual timer, where firmware
     /// names one.
     pub virtual_timer: Option<u32>,
@@ -43,7 +43,7 @@ pub struct Firmware {
 
 /// Physical `(base, length)` MMIO ranges owned by the GIC and console UART,
 /// used to seed PnP resource reservations.
-pub fn controller_mmio_ranges(
+pub(crate) fn controller_mmio_ranges(
     controllers: &Controllers,
     firmware: &Firmware,
 ) -> alloc::vec::Vec<(u64, u64)> {
@@ -65,7 +65,7 @@ pub fn controller_mmio_ranges(
 }
 
 /// Read it from the ACPI tables `find` returns.
-pub fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
+pub(crate) fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
     Firmware {
         virtual_timer: find(b"GTDT").and_then(|t| nk_acpi::virtual_timer_interrupt(&t)),
         psci: find(b"FACP").and_then(|t| nk_acpi::psci(&t)),

@@ -46,7 +46,7 @@ const PS_ATTR_JOB_LIST: usize = 19;
 /// `PS_CREATE_INFO` (88 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PsCreateInfo {
+pub(crate) struct PsCreateInfo {
     pub size: usize,
     pub state: u32,
     pub _pad0: u32,
@@ -107,7 +107,7 @@ crate::impl_from_bytes_struct!(PsAttribute {
 });
 
 /// Captured `RTL_USER_PROCESS_PARAMETERS` strings and environment from caller.
-pub struct CapturedParams {
+pub(crate) struct CapturedParams {
     pub image_path: Vec<u16>,
     pub command_line: Vec<u16>,
     pub current_dir: Vec<u16>,
@@ -275,7 +275,7 @@ fn capture_process_params(
 /// # Safety
 /// `out_params` must be a writable kernel pointer; `in_params` must point to a
 /// readable `RTL_USER_PROCESS_PARAMETERS` in either user or kernel space.
-pub unsafe extern "C" fn PsCaptureUserProcessParameters(
+pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     out_params: *mut *mut c_void,
     in_params: *const c_void,
 ) -> NTSTATUS {
@@ -406,7 +406,7 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
 
 /// `NtCreateUserProcess` (slot 200, 11 args / 7 stack).
 #[allow(clippy::too_many_arguments)]
-pub fn create_user_process<'s>(
+pub(crate) fn create_user_process<'s>(
     rq: &'s capture::Requestor<'s>,
     process_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
     thread_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,

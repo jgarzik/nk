@@ -22,7 +22,7 @@ static BOOT_FB: BootOnce<Framebuffer> = BootOnce::new();
 static DISPLAY_OWNED_BY_DRIVER: AtomicBool = AtomicBool::new(false);
 
 /// Record the UEFI GOP framebuffer descriptor handed over by `nkload`.
-pub fn init(info: &BootInfo) {
+pub(crate) fn init(info: &BootInfo) {
     let fb = info.framebuffer;
     if let Some(valid) =
         Framebuffer::validate(fb.phys, fb.size, fb.width, fb.height, fb.stride, fb.format)
@@ -41,18 +41,18 @@ pub fn init(info: &BootInfo) {
 }
 
 /// Active linear boot framebuffer, or `None` on headless boots.
-pub fn framebuffer() -> Option<Framebuffer> {
+pub(crate) fn framebuffer() -> Option<Framebuffer> {
     BOOT_FB.try_get().copied().filter(Framebuffer::is_present)
 }
 
 /// True once a display driver (`dxgkrnl.sys`) has claimed ownership of the
 /// boot framebuffer via `InbvNotifyDisplayOwnershipChange`.
-pub fn is_owned_by_driver() -> bool {
+pub(crate) fn is_owned_by_driver() -> bool {
     DISPLAY_OWNED_BY_DRIVER.load(Ordering::Acquire)
 }
 
 /// True if physical range `[addr, addr + len)` overlaps the boot framebuffer.
-pub fn overlaps_framebuffer(addr: u64, len: u64) -> bool {
+pub(crate) fn overlaps_framebuffer(addr: u64, len: u64) -> bool {
     framebuffer().is_some_and(|fb| fb.overlaps(addr, len))
 }
 
@@ -61,7 +61,10 @@ pub fn overlaps_framebuffer(addr: u64, len: u64) -> bool {
 /// when no boot framebuffer exists (matching `ntoskrnl.exe`), otherwise
 /// synchronizes with `kd::CONSOLE` so no in-flight boot-console VRAM writes
 /// survive a claim and resuming after release clears stale driver graphics.
-pub extern "C" fn InbvNotifyDisplayOwnershipChange(flags: u32, _callback: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn InbvNotifyDisplayOwnershipChange(
+    flags: u32,
+    _callback: *mut c_void,
+) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -83,7 +86,7 @@ pub extern "C" fn InbvNotifyDisplayOwnershipChange(flags: u32, _callback: *mut c
 
 /// `InbvSetVirtualFrameBuffer`: called by `dxgkrnl.sys` to publish the kernel
 /// virtual mapping of the linear framebuffer.
-pub extern "C" fn InbvSetVirtualFrameBuffer(_virtual_fb: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn InbvSetVirtualFrameBuffer(_virtual_fb: *mut c_void) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -92,7 +95,13 @@ pub extern "C" fn InbvSetVirtualFrameBuffer(_virtual_fb: *mut c_void) -> NTSTATU
 
 /// `BgkDisplayCharacter`: boot graphics console character draw (no-op once
 /// display is owned by `dxgkrnl`, `STATUS_NOT_IMPLEMENTED` headless).
-pub extern "C" fn BgkDisplayCharacter(_ch: u16, _x: u32, _y: u32, _fg: u32, _bg: u32) -> NTSTATUS {
+pub(crate) extern "C" fn BgkDisplayCharacter(
+    _ch: u16,
+    _x: u32,
+    _y: u32,
+    _fg: u32,
+    _bg: u32,
+) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -103,7 +112,7 @@ pub extern "C" fn BgkDisplayCharacter(_ch: u16, _x: u32, _y: u32, _fg: u32, _bg:
 ///
 /// # Safety
 /// `state` must be null or writable for 4 bytes.
-pub unsafe extern "C" fn BgkGetConsoleState(state: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn BgkGetConsoleState(state: *mut u32) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -115,7 +124,7 @@ pub unsafe extern "C" fn BgkGetConsoleState(state: *mut u32) -> NTSTATUS {
 }
 
 /// `BgkSetCursor`: set boot graphics console cursor position.
-pub extern "C" fn BgkSetCursor(_x: u32, _y: u32, _visible: u8) -> NTSTATUS {
+pub(crate) extern "C" fn BgkSetCursor(_x: u32, _y: u32, _visible: u8) -> NTSTATUS {
     if framebuffer().is_none() {
         return STATUS_NOT_IMPLEMENTED;
     }

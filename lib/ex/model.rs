@@ -12,7 +12,7 @@ use std::hash::Hash;
 /// A state with no step that is not finished is a deadlock: somebody
 /// sleeps and nobody is left to wake them. Returns how many distinct
 /// states were seen and how many of them were finished.
-pub fn explore<S: Clone + Eq + Hash + Debug>(
+pub(crate) fn explore<S: Clone + Eq + Hash + Debug>(
     start: S,
     steps: impl Fn(&S) -> Vec<S>,
     finished: impl Fn(&S) -> bool,

@@ -24,11 +24,11 @@ use nk_ke::BootOnce;
 #[cfg(feature = "selftest")]
 /// `(interrupt id, IRQL)` pairs the interrupt self-test uses: software
 /// generated interrupts this processor sends itself.
-pub const TEST_LOW: (u32, u8) = (5, 5);
+pub(crate) const TEST_LOW: (u32, u8) = (5, 5);
 #[cfg(feature = "selftest")]
-pub const TEST_HIGH: (u32, u8) = (7, 7);
+pub(crate) const TEST_HIGH: (u32, u8) = (7, 7);
 #[cfg(feature = "selftest")]
-pub const TEST_STRAY: (u32, u8) = (6, 6);
+pub(crate) const TEST_STRAY: (u32, u8) = (6, 6);
 
 /// Interrupt ids below this are private to each processor (software
 /// generated 0-15, private peripheral 16-31).
@@ -139,7 +139,7 @@ fn find_redistributor() -> Option<Mmio<'static>> {
 
 /// Set the priority mask for IRQL `level`. Not `nomem`, as x86-64's
 /// IRQL write is not: memory accesses stay on their side of the change.
-pub fn set_mask(level: u8) {
+pub(super) fn set_mask(level: u8) {
     // SAFETY: writing the priority mask only changes which interrupts
     // this processor accepts; `dsb sy` guarantees Redistributor visibility
     // when lowering IRQL (ARM GICv3 §12.1.6).
@@ -155,7 +155,7 @@ pub fn set_mask(level: u8) {
 }
 
 /// The IRQL the priority mask stands for.
-pub fn mask_level() -> u8 {
+pub(super) fn mask_level() -> u8 {
     let mask: u64;
     // SAFETY: reading the priority mask has no side effects.
     unsafe { asm!("mrs {}, icc_pmr_el1", out(reg) mask, options(nomem, nostack)) };
@@ -164,7 +164,7 @@ pub fn mask_level() -> u8 {
 
 /// Turn on the system-register interface to the GIC. Needed before the
 /// priority mask can be written, which the first lock does.
-pub fn enable_system_registers() {
+pub(super) fn enable_system_registers() {
     // SAFETY: SRE (bit 0) selects the system-register interface that
     // GICv3 requires; bits 1 and 2 disable the legacy bypasses.
     unsafe { asm!("msr icc_sre_el1, {}", "isb", in(reg) 7u64, options(nomem, nostack)) };
@@ -172,7 +172,7 @@ pub fn enable_system_registers() {
 
 /// Bring up the distributor and this processor's redistributor and
 /// interface, with nothing enabled but what NK asks for.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let controllers = &platform::get().controllers;
     if controllers.distributor == 0 {
         return Err("the MADT names no GIC distributor");
@@ -205,7 +205,7 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Bring up the redistributor and interface of the processor running
 /// this code, which is processor `number`.
-pub fn init_cpu(number: usize) -> Result<(), &'static str> {
+pub(super) fn init_cpu(number: usize) -> Result<(), &'static str> {
     let redistributor = find_redistributor().ok_or("no GIC redistributor for a processor")?;
     // Wake the redistributor: clear ProcessorSleep, wait for
     // ChildrenAsleep to clear.
@@ -270,7 +270,7 @@ fn enable_on(redistributor: Mmio<'_>, vector: u32) {
 /// Have interrupt `vector` run at IRQL `level`. A private interrupt is
 /// enabled, on every processor running and every one started later; a
 /// device's line is enabled by `LineController::line_enable`, once routed.
-pub fn interrupt_enable(vector: u32, level: u8) {
+pub(crate) fn interrupt_enable(vector: u32, level: u8) {
     LEVELS[vector as usize].store(level, Ordering::Release);
     if vector >= PRIVATE {
         return;
@@ -295,7 +295,7 @@ fn send(id: u64, vector: u32) {
 }
 
 /// Send software-generated interrupt `vector` to this processor.
-pub fn self_interrupt(vector: u32) {
+pub(crate) fn self_interrupt(vector: u32) {
     // Mask interrupts so the thread cannot migrate between reading `MPIDR_EL1`
     // and writing `ICC_SGI1R_EL1`.
     let _irq = crate::arch::InterruptsOff::new();
@@ -303,13 +303,13 @@ pub fn self_interrupt(vector: u32) {
 }
 
 /// Send software-generated interrupt `vector` to processor `number`.
-pub fn send_interrupt(number: usize, vector: u32) {
+pub(super) fn send_interrupt(number: usize, vector: u32) {
     send(platform::get().cpus()[number].hw_id, vector);
 }
 
 /// Send every other running processor the interrupt that stops it. One
 /// that has interrupts masked altogether does not take it.
-pub fn stop_others() {
+pub(crate) fn stop_others() {
     let me = super::platform::current_cpu_id();
     for cpu in platform::get().cpus().iter().filter(|c| c.hw_id != me) {
         send(cpu.hw_id, STOP);
@@ -318,7 +318,7 @@ pub fn stop_others() {
 
 /// An interrupt exception arrived. Called from the trap handler with
 /// interrupts disabled.
-pub fn interrupt() {
+pub(super) fn interrupt() {
     let id: u64;
     // SAFETY: acknowledging takes the most urgent pending interrupt.
     // Omit `nomem` and follow with `dsb sy; isb` so subsequent loads of
@@ -350,19 +350,19 @@ pub fn interrupt() {
 /// (such as `InterruptsOff` or a `PerCpu` exclusive borrow) whose soundness
 /// requires local interrupts to remain masked, and the exception vectors and
 /// GIC must be initialized.
-pub unsafe fn enable_interrupts() {
+pub(crate) unsafe fn enable_interrupts() {
     // SAFETY: per caller contract; not `nomem` so it acts as a compiler barrier.
     unsafe { asm!("msr daifclr, #2", options(nostack)) };
 }
 
-pub fn disable_interrupts() {
+pub(crate) fn disable_interrupts() {
     // SAFETY: masks interrupts. Not `nomem`: acts as compiler barrier so
     // critical-section accesses stay inside the masked region.
     unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
 /// Whether interrupts (IRQ) are enabled on this processor.
-pub fn interrupts_enabled() -> bool {
+pub(crate) fn interrupts_enabled() -> bool {
     let daif: u64;
     // SAFETY: reads the mask bits.
     unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };

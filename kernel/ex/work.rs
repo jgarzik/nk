@@ -107,7 +107,7 @@ impl Queue {
 
 /// Start the base worker threads and the dynamic-worker spawner. Once,
 /// after every processor is running.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let _ = SPAWN_EVENT.init(crate::ke::EventKind::Synchronization, false);
     for (index, queue) in QUEUE.iter().enumerate() {
         {
@@ -243,7 +243,7 @@ fn worker(index: usize) {
 /// # Safety
 /// `item` was set up by `ExInitializeWorkItem`, is on no queue, and
 /// stays valid until its routine is called.
-pub unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
+pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
     let Some(queue) = queue_of(queue_type) else {
         crate::kd::bugcheck(format_args!(
             "0x000000E4 WORKER_INVALID: a work item for queue {queue_type}"
@@ -288,7 +288,10 @@ pub unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type:
 ///
 /// # Safety
 /// As [`ExQueueWorkItem`].
-pub unsafe extern "C" fn ExTryQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) -> u8 {
+pub(crate) unsafe extern "C" fn ExTryQueueWorkItem(
+    item: *mut WORK_QUEUE_ITEM,
+    queue_type: u32,
+) -> u8 {
     // SAFETY: per the contract.
     unsafe { ExQueueWorkItem(item, queue_type) };
     1
@@ -319,7 +322,7 @@ const ITEM_ROUTINE: u32 = 0;
 /// [`IoSizeofWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosizeofworkitem):
 /// how much memory a driver sets aside for a work item it initialises
 /// itself: Windows' `IO_WORKITEM`, which NK's is.
-pub extern "C" fn IoSizeofWorkItem() -> u32 {
+pub(crate) extern "C" fn IoSizeofWorkItem() -> u32 {
     size_of::<IO_WORKITEM>() as u32
 }
 
@@ -332,7 +335,10 @@ pub extern "C" fn IoSizeofWorkItem() -> u32 {
 /// # Safety
 /// `io_object` is a live device or driver object; `item` is writable
 /// for `IoSizeofWorkItem()` bytes and is not queued.
-pub unsafe extern "C" fn IoInitializeWorkItem(io_object: *mut c_void, item: *mut IO_WORKITEM) {
+pub(crate) unsafe extern "C" fn IoInitializeWorkItem(
+    io_object: *mut c_void,
+    item: *mut IO_WORKITEM,
+) {
     // SAFETY: per the contract; both kinds of object begin with their
     // type.
     unsafe {
@@ -358,7 +364,7 @@ pub unsafe extern "C" fn IoInitializeWorkItem(io_object: *mut c_void, item: *mut
 ///
 /// # Safety
 /// `item` was initialised by `IoInitializeWorkItem`.
-pub unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
+pub(crate) unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
     // SAFETY: per the contract.
     if !unsafe { (&raw const (*item).WorkItem.List.Flink).read() }.is_null() {
         crate::kd::bugcheck(format_args!(
@@ -372,7 +378,7 @@ pub unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
 ///
 /// # Safety
 /// `device` is a live device object, or a driver object.
-pub unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut IO_WORKITEM {
+pub(crate) unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut IO_WORKITEM {
     let item = pool::alloc_zeroed(size_of::<IO_WORKITEM>(), TAG).cast::<IO_WORKITEM>();
     if !item.is_null() {
         // SAFETY: a fresh block of the right size.
@@ -385,7 +391,7 @@ pub unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut 
 ///
 /// # Safety
 /// `item` came from `IoAllocateWorkItem` and is not queued.
-pub unsafe extern "C" fn IoFreeWorkItem(item: *mut IO_WORKITEM) {
+pub(crate) unsafe extern "C" fn IoFreeWorkItem(item: *mut IO_WORKITEM) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let freed = unsafe { pool::free(item.cast()) };
     debug_assert!(freed.is_ok());
@@ -476,7 +482,7 @@ unsafe fn queue_io_item(
 /// `item` came from `IoAllocateWorkItem` or `IoInitializeWorkItem`, is
 /// not queued, and its device is live; `routine` may be called with
 /// `context` at any later time.
-pub unsafe extern "C" fn IoQueueWorkItem(
+pub(crate) unsafe extern "C" fn IoQueueWorkItem(
     item: *mut IO_WORKITEM,
     routine: Option<IoWorkRoutine>,
     queue_type: u32,
@@ -502,7 +508,7 @@ pub(crate) type IoWorkRoutineEx = unsafe extern "C" fn(*mut c_void, *mut c_void,
 ///
 /// # Safety
 /// As [`IoQueueWorkItem`].
-pub unsafe extern "C" fn IoQueueWorkItemEx(
+pub(crate) unsafe extern "C" fn IoQueueWorkItemEx(
     item: *mut IO_WORKITEM,
     routine: Option<IoWorkRoutineEx>,
     queue_type: u32,
@@ -521,7 +527,7 @@ pub unsafe extern "C" fn IoQueueWorkItemEx(
 ///
 /// # Safety
 /// Same as [`IoQueueWorkItemEx`].
-pub unsafe extern "C" fn IoTryQueueWorkItem(
+pub(crate) unsafe extern "C" fn IoTryQueueWorkItem(
     item: *mut IO_WORKITEM,
     routine: Option<IoWorkRoutineEx>,
     queue_type: u32,
@@ -609,7 +615,7 @@ mod embedded_tests {
     /// A work item's routine runs once, at PASSIVE_LEVEL, in another thread,
     /// on each of the three queues, and the item can be queued again
     /// afterwards. Returns the routines run.
-    pub fn runs_test() -> Result<u64, &'static str> {
+    pub(crate) fn runs_test() -> Result<u64, &'static str> {
         reset();
         for queue_type in 0..QUEUES as u32 {
             prepare(queue_type as usize);
@@ -637,7 +643,7 @@ mod embedded_tests {
 
     /// Many items queued at once, from threads on every processor and from
     /// DPC routines, each run exactly once. Returns the items.
-    pub fn many_test() -> Result<u64, &'static str> {
+    pub(crate) fn many_test() -> Result<u64, &'static str> {
         /// Queue the items `first..first + 32` from a thread.
         fn from_thread(first: usize) {
             for index in first..first + 32 {
@@ -724,7 +730,7 @@ mod embedded_tests {
     /// can be queued again and freed by its own routine, and the device is
     /// referenced exactly while an item is on its way. Returns the routines
     /// run.
-    pub fn io_test(device_object: *mut DEVICE_OBJECT) -> Result<u64, &'static str> {
+    pub(crate) fn io_test(device_object: *mut DEVICE_OBJECT) -> Result<u64, &'static str> {
         let references = || {
             // SAFETY: the caller's device is live.
             unsafe { (&raw const (*device_object).ReferenceCount).read_volatile() }
@@ -776,7 +782,7 @@ mod embedded_tests {
     /// meet in every order. The device must be freed exactly once, by
     /// whichever comes second. `make_device` creates one. Returns the
     /// devices deleted.
-    pub fn delete_race_test(
+    pub(crate) fn delete_race_test(
         make_device: fn() -> Option<*mut DEVICE_OBJECT>,
     ) -> Result<u64, &'static str> {
         /// # Safety
@@ -824,7 +830,7 @@ mod embedded_tests {
     /// Blocking every existing worker on a queue and queueing another item
     /// grows the pool dynamically so the extra item still runs, without
     /// perturbing `thread::count()`. Returns the items run.
-    pub fn dynamic_test() -> Result<u64, &'static str> {
+    pub(crate) fn dynamic_test() -> Result<u64, &'static str> {
         static BLOCK_RELEASE: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
         static EXTRA_RAN: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
         static ENTERED: AtomicU32 = AtomicU32::new(0);
@@ -921,7 +927,7 @@ mod embedded_tests {
 
     /// A work routine that returns with the IRQL raised. The system must
     /// stop.
-    pub fn bad_return_test() {
+    pub(crate) fn bad_return_test() {
         /// # Safety
         /// Called as a work routine.
         unsafe extern "C" fn raise(_: *mut c_void) {
@@ -939,4 +945,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

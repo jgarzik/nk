@@ -54,7 +54,7 @@ const TEB_DEALLOCATION_STACK: u64 = 0x1478;
 
 /// Outcome of resolving a page fault on a user-mode virtual address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserFault {
+pub(crate) enum UserFault {
     /// Page is now valid and satisfies the faulting access; resume execution.
     Resolved,
     /// Non-stack `PAGE_GUARD` was cleared; raise `STATUS_GUARD_PAGE_VIOLATION`.
@@ -2246,7 +2246,7 @@ pub(crate) fn write_virtual_memory(
 /// `from_process` and `to_process` are live `EPROCESS` pointers; `return_size`
 /// is a valid writable kernel pointer (or null).
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn MmCopyVirtualMemory(
+pub(crate) unsafe extern "C" fn MmCopyVirtualMemory(
     from_process: *mut process::Process,
     from_address: *const c_void,
     to_process: *mut process::Process,
@@ -2410,7 +2410,7 @@ fn fault_and_pin(
 /// Resolve and PFN-pin a user page (faulting in demand-zero / CoW / mapped
 /// pages if needed), returning the RAII [`super::pfn::FramePin`] alongside its
 /// physical page address.
-pub fn probe_and_lock_user_pin(
+pub(crate) fn probe_and_lock_user_pin(
     va: u64,
     write: bool,
 ) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
@@ -2895,7 +2895,7 @@ fn resolve_in_space(
 }
 
 /// True if `va` falls inside a VAD of the current (or attached) process's [`AddressSpace`].
-pub fn has_vad_at(va: u64) -> bool {
+pub(crate) fn has_vad_at(va: u64) -> bool {
     process::with_active_address_space(|proc| {
         proc.space()
             .is_some_and(|space| space.read().vads.find_containing(va).is_some())
@@ -2904,7 +2904,7 @@ pub fn has_vad_at(va: u64) -> bool {
 }
 
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.
-pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
+pub(crate) fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
     process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return UserFault::NotUser;
@@ -2959,7 +2959,7 @@ struct SecureHandle {
 /// cannot be freed, unmapped, or protected below `probe_mode` until
 /// [`MmUnsecureVirtualMemory`].
 #[allow(non_snake_case)]
-pub extern "C" fn MmSecureVirtualMemory(
+pub(crate) extern "C" fn MmSecureVirtualMemory(
     address: *mut c_void,
     size: usize,
     probe_mode: u32,
@@ -3031,7 +3031,7 @@ pub extern "C" fn MmSecureVirtualMemory(
 /// `secure_handle` must have been returned by [`MmSecureVirtualMemory`] and not
 /// already released.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmUnsecureVirtualMemory(secure_handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn MmUnsecureVirtualMemory(secure_handle: *mut c_void) {
     if secure_handle.is_null() {
         return;
     }
@@ -3048,7 +3048,7 @@ pub unsafe extern "C" fn MmUnsecureVirtualMemory(secure_handle: *mut c_void) {
 /// rotate physical backing pages of a user virtual range (used by WDDM aperture
 /// managers on discrete GPUs; unsupported on linear GOP/WARP adapters).
 #[allow(non_snake_case)]
-pub extern "C" fn MmRotatePhysicalView(
+pub(crate) extern "C" fn MmRotatePhysicalView(
     _virtual_address: *mut c_void,
     _number_of_bytes: *mut usize,
     _new_mdl: *mut c_void,

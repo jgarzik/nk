@@ -38,13 +38,13 @@ static ONLINE: AtomicU64 = AtomicU64::new(1);
 /// [`KeNumberProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/kenumberprocessors):
 /// exported single-byte count of active processors in group 0.
 #[allow(non_upper_case_globals)]
-pub static KeNumberProcessors: crate::kd::variables::Variable<AtomicU8> =
+pub(crate) static KeNumberProcessors: crate::kd::variables::Variable<AtomicU8> =
     crate::kd::variables::Variable::new(AtomicU8::new(1));
 
 /// [`KeQueryActiveProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessors):
 /// the bitmask of currently active processors in group 0.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryActiveProcessors() -> usize {
+pub(crate) extern "C" fn KeQueryActiveProcessors() -> usize {
     online() as usize
 }
 
@@ -58,7 +58,7 @@ static STACKS: [super::SpinLock<Option<KernelStack>>; platform::MAX_CPUS] =
     [const { super::SpinLock::new(super::Rank::TableLeaf, None) }; platform::MAX_CPUS];
 
 /// Record the stack processor `number` starts on, returning its bounds.
-pub fn set_stack(number: usize, stack: KernelStack) -> StackBounds {
+pub(crate) fn set_stack(number: usize, stack: KernelStack) -> StackBounds {
     let bounds = stack.bounds();
     let prev = STACKS[number].lock().replace(stack);
     debug_assert!(prev.is_none(), "CPU {number} boot stack set twice");
@@ -66,7 +66,7 @@ pub fn set_stack(number: usize, stack: KernelStack) -> StackBounds {
 }
 
 /// Take ownership of the stack processor `number` started on for its idle thread.
-pub fn take_stack(number: usize) -> KernelStack {
+pub(crate) fn take_stack(number: usize) -> KernelStack {
     STACKS[number]
         .lock()
         .take()
@@ -74,11 +74,11 @@ pub fn take_stack(number: usize) -> KernelStack {
 }
 
 /// The mask of running processors.
-pub fn online() -> u64 {
+pub(crate) fn online() -> u64 {
     ONLINE.load(Ordering::Acquire)
 }
 
-pub fn online_count() -> usize {
+pub(crate) fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire).count_ones() as usize
 }
 
@@ -90,7 +90,7 @@ const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
 /// group, number 0, as on any Windows system of up to 64 processors;
 /// another group has none.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
+pub(crate) extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
     match group {
         ALL_PROCESSOR_GROUPS | 0 => online_count() as u32,
         _ => 0,
@@ -105,7 +105,7 @@ pub extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
 /// # Safety
 /// `mask` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryActiveProcessorCount(mask: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn KeQueryActiveProcessorCount(mask: *mut u64) -> u32 {
     if mask.is_null() {
         return KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
     }
@@ -115,13 +115,13 @@ pub unsafe extern "C" fn KeQueryActiveProcessorCount(mask: *mut u64) -> u32 {
     online.count_ones()
 }
 
-pub fn is_online(number: usize) -> bool {
+pub(crate) fn is_online(number: usize) -> bool {
     ONLINE.load(Ordering::Acquire) & 1 << number != 0
 }
 
 /// Start every processor firmware listed besides this one. Returns how
 /// many are running; a processor that cannot be started is an error.
-pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
+pub(crate) fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
     let cpus = platform::get().cpus().len();
     if cpus > 1 {
         arch::smp_prepare(info)?;
@@ -152,7 +152,7 @@ pub fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
 
 /// Where a started processor arrives once the architecture layer has set
 /// up its tables, its PCR and its interrupt controller.
-pub fn ap_main(number: usize) -> ! {
+pub(crate) fn ap_main(number: usize) -> ! {
     debug_assert_eq!(super::pcr::current_processor() as usize, number);
     // SAFETY: AP bootstrap completes at `PASSIVE_LEVEL` before entering idle loop.
     unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
@@ -171,7 +171,7 @@ pub fn ap_main(number: usize) -> ! {
 #[cfg(feature = "selftest")]
 /// Every processor firmware listed is running, and each takes its own
 /// clock interrupts. Returns the number running.
-pub fn self_test() -> Result<usize, &'static str> {
+pub(crate) fn self_test() -> Result<usize, &'static str> {
     let cpus = platform::get().cpus().len();
     if online_count() != cpus {
         return Err("not every processor firmware listed is running");
@@ -205,7 +205,9 @@ pub fn self_test() -> Result<usize, &'static str> {
 /// # Safety
 /// `number` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeGetCurrentProcessorNumberEx(number: *mut PROCESSOR_NUMBER) -> u32 {
+pub(crate) unsafe extern "C" fn KeGetCurrentProcessorNumberEx(
+    number: *mut PROCESSOR_NUMBER,
+) -> u32 {
     let index = super::pcr::current_processor();
     if !number.is_null() {
         // SAFETY: per the contract.
@@ -225,7 +227,9 @@ pub unsafe extern "C" fn KeGetCurrentProcessorNumberEx(number: *mut PROCESSOR_NU
 /// # Safety
 /// `number` is readable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeGetProcessorIndexFromNumber(number: *const PROCESSOR_NUMBER) -> u32 {
+pub(crate) unsafe extern "C" fn KeGetProcessorIndexFromNumber(
+    number: *const PROCESSOR_NUMBER,
+) -> u32 {
     // SAFETY: per the contract.
     let number = unsafe { number.read_unaligned() };
     topology::index_from_number(
@@ -241,7 +245,7 @@ pub unsafe extern "C" fn KeGetProcessorIndexFromNumber(number: *const PROCESSOR_
 /// # Safety
 /// `number` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeGetProcessorNumberFromIndex(
+pub(crate) unsafe extern "C" fn KeGetProcessorNumberFromIndex(
     index: u32,
     number: *mut PROCESSOR_NUMBER,
 ) -> NTSTATUS {
@@ -263,7 +267,7 @@ pub unsafe extern "C" fn KeGetProcessorNumberFromIndex(
 /// the most processors a group can have, which is what it has: none is
 /// added while the system runs.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
+pub(crate) extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
     topology::count_in_group(group, online_count() as u32)
 }
 
@@ -271,7 +275,7 @@ pub extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
 /// maximum processors in NUMA node `node_number` (`rdbss.sys`). NK runs a
 /// single NUMA node (`0`).
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
+pub(crate) extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
     if node_number == 0 {
         online_count() as u16
     } else {
@@ -282,21 +286,21 @@ pub extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
 /// [`KeQueryActiveGroupCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactivegroupcount):
 /// one.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryActiveGroupCount() -> u16 {
+pub(crate) extern "C" fn KeQueryActiveGroupCount() -> u16 {
     1
 }
 
 /// [`KeQueryMaximumGroupCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerymaximumgroupcount):
 /// one.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryMaximumGroupCount() -> u16 {
+pub(crate) extern "C" fn KeQueryMaximumGroupCount() -> u16 {
     1
 }
 
 /// [`KeQueryGroupAffinity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerygroupaffinity):
 /// the running processors of a group, as a mask.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryGroupAffinity(group: u16) -> usize {
+pub(crate) extern "C" fn KeQueryGroupAffinity(group: u16) -> usize {
     topology::group_affinity(group, online()) as usize
 }
 
@@ -304,13 +308,13 @@ pub extern "C" fn KeQueryGroupAffinity(group: u16) -> usize {
 /// the NUMA node of the processor running the caller. There is one
 /// node.
 #[allow(non_snake_case)]
-pub extern "C" fn KeGetCurrentNodeNumber() -> u16 {
+pub(crate) extern "C" fn KeGetCurrentNodeNumber() -> u16 {
     0
 }
 
 /// [`KeQueryHighestNodeNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryhighestnodenumber).
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryHighestNodeNumber() -> u16 {
+pub(crate) extern "C" fn KeQueryHighestNodeNumber() -> u16 {
     0
 }
 
@@ -321,7 +325,7 @@ pub extern "C" fn KeQueryHighestNodeNumber() -> u16 {
 /// # Safety
 /// Each of `affinity` and `count` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryNodeActiveAffinity(
+pub(crate) unsafe extern "C" fn KeQueryNodeActiveAffinity(
     node: u16,
     affinity: *mut GROUP_AFFINITY,
     count: *mut u16,
@@ -352,7 +356,7 @@ pub unsafe extern "C" fn KeQueryNodeActiveAffinity(
 /// `number` is null or readable; `length` is readable and writable;
 /// `information` is writable for `*length` bytes.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
+pub(crate) unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
     number: *const PROCESSOR_NUMBER,
     relationship: u32,
     information: *mut u8,
@@ -400,7 +404,10 @@ pub unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
 /// # Safety
 /// `affinity` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeProcessorGroupAffinity(affinity: *mut GROUP_AFFINITY, index: u32) {
+pub(crate) unsafe extern "C" fn KeProcessorGroupAffinity(
+    affinity: *mut GROUP_AFFINITY,
+    index: u32,
+) {
     let Some((group, in_group)) = topology::number_from_index(index, online_count() as u32) else {
         crate::kd::bugcheck(format_args!(
             "KeProcessorGroupAffinity for processor {index}, which there is not"
@@ -422,7 +429,7 @@ pub unsafe extern "C" fn KeProcessorGroupAffinity(affinity: *mut GROUP_AFFINITY,
 /// architecture needs it, whether or not this was reported
 /// (`KeFlushIoBuffers`), so there is nothing to record.
 #[allow(non_snake_case)]
-pub extern "C" fn KeReportCacheIncoherentDevice() {}
+pub(crate) extern "C" fn KeReportCacheIncoherentDevice() {}
 
 /// The name of the callback object processor changes are notified
 /// through, which Windows and NK make at start.
@@ -524,7 +531,7 @@ unsafe fn notify_processor(
 /// # Safety
 /// `function` may be called with `context` until it is unregistered.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeRegisterProcessorChangeCallback(
+pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     function: PROCESSOR_CALLBACK_FUNCTION,
     context: *mut c_void,
     flags: u32,
@@ -587,7 +594,7 @@ pub unsafe extern "C" fn KeRegisterProcessorChangeCallback(
 /// [`KeGetRecommendedSharedDataAlignment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetrecommendedshareddataalignment):
 /// the bytes of a cache line.
 #[allow(non_snake_case)]
-pub extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
+pub(crate) extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
     crate::ex::rundown::CACHE_LINE
 }
 
@@ -600,7 +607,7 @@ pub extern "C" fn KeGetRecommendedSharedDataAlignment() -> u32 {
 /// # Safety
 /// `mdl` describes a buffer mapped in the address space.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeFlushIoBuffers(
+pub(crate) unsafe extern "C" fn KeFlushIoBuffers(
     mdl: *const nk_ntabi::io::MDL,
     _read_operation: u8,
     _dma_operation: u8,
@@ -619,7 +626,7 @@ pub unsafe extern "C" fn KeFlushIoBuffers(
 /// have every store this processor has made reach memory before
 /// anything after is done.
 #[allow(non_snake_case)]
-pub extern "C" fn KeFlushWriteBuffer() {
+pub(crate) extern "C" fn KeFlushWriteBuffer() {
     // SeqCst: full-barrier ABI required by `KeFlushWriteBuffer`.
     core::sync::atomic::fence(Ordering::SeqCst);
 }
@@ -817,7 +824,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
 #[cfg(feature = "selftest")]
 /// The processor queries answer for one group and one node holding
 /// every running processor. Returns the processors.
-pub fn queries_test() -> Result<u32, &'static str> {
+pub(crate) fn queries_test() -> Result<u32, &'static str> {
     let processors = online_count() as u32;
     let mut number = PROCESSOR_NUMBER {
         Group: 9,
@@ -925,7 +932,7 @@ pub fn queries_test() -> Result<u32, &'static str> {
 /// static SMP processor topology discovered at boot, so hot-adding processors
 /// at runtime honestly reports `STATUS_NOT_SUPPORTED`.
 #[allow(non_snake_case)]
-pub extern "C" fn KeStartDynamicProcessor(
+pub(crate) extern "C" fn KeStartDynamicProcessor(
     _processor_number: u32,
     _proc_number: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {

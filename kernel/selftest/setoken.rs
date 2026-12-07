@@ -27,7 +27,7 @@ use nk_ntabi::se::{
     TOKEN_HAS_TRAVERSE_PRIVILEGE,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "se.subject-context",
         "se.access-state",
@@ -3186,7 +3186,7 @@ fn acl_enforcement() -> Result<(), &'static str> {
     on_a_thread(acl_enforcement_on_thread)
 }
 
-pub static ACL_GROUP: Group = Group {
+pub(super) static ACL_GROUP: Group = Group {
     names: &["se.acl"],
     run: |r, _| {
         r.check("se.acl", acl_enforcement);
@@ -3195,4 +3195,4 @@ pub static ACL_GROUP: Group = Group {
 };
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &ACL_GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &ACL_GROUP];

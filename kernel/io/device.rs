@@ -33,7 +33,7 @@ use nk_ntabi::status::*;
 
 /// Buffering policy selected by `DEVICE_OBJECT.Flags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoMethod {
+pub(crate) enum IoMethod {
     Buffered,
     Direct,
     Neither,
@@ -45,18 +45,18 @@ pub enum IoMethod {
 /// `raw` points to a live `DEVOBJ_EXTENSION` owned by a live `DEVICE_OBJECT`
 /// valid for `'a`. Field accesses use raw pointers or atomics and never form
 /// `&DEVOBJ_EXTENSION`/`&mut DEVOBJ_EXTENSION`.
-pub struct DevExtPtr<'a> {
+pub(crate) struct DevExtPtr<'a> {
     raw: NonNull<DEVOBJ_EXTENSION>,
     _scope: PhantomData<&'a ()>,
 }
 
 impl<'a> DevExtPtr<'a> {
-    pub fn start_io_count(&self) -> &'a core::sync::atomic::AtomicI32 {
+    pub(crate) fn start_io_count(&self) -> &'a core::sync::atomic::AtomicI32 {
         // SAFETY: `self.raw` is live for `'a` and `StartIoCount` is atomic.
         unsafe { &(*self.raw.as_ptr()).StartIoCount }
     }
 
-    pub fn start_io_flags(&self) -> &'a core::sync::atomic::AtomicU32 {
+    pub(crate) fn start_io_flags(&self) -> &'a core::sync::atomic::AtomicU32 {
         // SAFETY: `self.raw` is live for `'a` and `StartIoFlags` is atomic.
         unsafe { &(*self.raw.as_ptr()).StartIoFlags }
     }
@@ -65,7 +65,7 @@ impl<'a> DevExtPtr<'a> {
     ///
     /// # Safety
     /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
-    pub unsafe fn set_vpb(&self, vpb: *mut VPB) {
+    pub(crate) unsafe fn set_vpb(&self, vpb: *mut VPB) {
         // SAFETY: `self.raw` is live; caller holds the VPB lock.
         unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
     }
@@ -77,7 +77,7 @@ impl<'a> DevExtPtr<'a> {
 /// `raw` points to a live, properly aligned `DEVICE_OBJECT` valid for `'a`.
 /// Never forms `&DEVICE_OBJECT`/`&mut DEVICE_OBJECT`; `Flags` is accessed
 /// atomically.
-pub struct DevPtr<'a> {
+pub(crate) struct DevPtr<'a> {
     raw: NonNull<DEVICE_OBJECT>,
     _scope: PhantomData<&'a ()>,
 }
@@ -87,7 +87,7 @@ impl<'a> DevPtr<'a> {
     ///
     /// # Safety
     /// `raw` must point to a live `DEVICE_OBJECT` valid for `'a`.
-    pub unsafe fn from_raw(raw: *mut DEVICE_OBJECT) -> Self {
+    pub(crate) unsafe fn from_raw(raw: *mut DEVICE_OBJECT) -> Self {
         let Some(ptr) = NonNull::new(raw) else {
             kd::bugcheck(format_args!("DevPtr::from_raw: null DEVICE_OBJECT"));
         };
@@ -101,7 +101,7 @@ impl<'a> DevPtr<'a> {
     ///
     /// # Safety
     /// `raw` must be null or point to a live `DEVICE_OBJECT` valid for `'a`.
-    pub unsafe fn try_from_raw(raw: *mut DEVICE_OBJECT) -> Option<Self> {
+    pub(crate) unsafe fn try_from_raw(raw: *mut DEVICE_OBJECT) -> Option<Self> {
         NonNull::new(raw).map(|ptr| Self {
             raw: ptr,
             _scope: PhantomData,
@@ -109,7 +109,7 @@ impl<'a> DevPtr<'a> {
     }
 
     /// Safe view from a referenced `ObRef<DEVICE_OBJECT>`.
-    pub fn from_ref(dev: &'a ob::object::ObRef<DEVICE_OBJECT>) -> Self {
+    pub(crate) fn from_ref(dev: &'a ob::object::ObRef<DEVICE_OBJECT>) -> Self {
         let Some(ptr) = NonNull::new(dev.as_ptr()) else {
             kd::bugcheck(format_args!("DevPtr::from_ref: null ObRef<DEVICE_OBJECT>"));
         };
@@ -119,21 +119,21 @@ impl<'a> DevPtr<'a> {
         }
     }
 
-    pub fn as_ptr(&self) -> *mut DEVICE_OBJECT {
+    pub(crate) fn as_ptr(&self) -> *mut DEVICE_OBJECT {
         self.raw.as_ptr()
     }
 
-    pub fn flags(&self) -> u32 {
+    pub(crate) fn flags(&self) -> u32 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
         unsafe { (*self.raw.as_ptr()).Flags.load(Ordering::Acquire) }
     }
 
-    pub fn or_flags(&self, bits: u32) {
+    pub(crate) fn or_flags(&self, bits: u32) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
         unsafe { (*self.raw.as_ptr()).Flags.fetch_or(bits, Ordering::AcqRel) };
     }
 
-    pub fn clear_flags(&self, bits: u32) {
+    pub(crate) fn clear_flags(&self, bits: u32) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
         unsafe {
             (*self.raw.as_ptr())
@@ -142,7 +142,7 @@ impl<'a> DevPtr<'a> {
         };
     }
 
-    pub fn io_method(&self) -> IoMethod {
+    pub(crate) fn io_method(&self) -> IoMethod {
         let f = self.flags();
         if f & DO_BUFFERED_IO != 0 {
             IoMethod::Buffered
@@ -153,57 +153,57 @@ impl<'a> DevPtr<'a> {
         }
     }
 
-    pub fn stack_size(&self) -> i8 {
+    pub(crate) fn stack_size(&self) -> i8 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).StackSize).read() }
     }
 
-    pub fn set_stack_size(&self, size: i8) {
+    pub(crate) fn set_stack_size(&self, size: i8) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).StackSize).write(size) }
     }
 
-    pub fn device_type(&self) -> u32 {
+    pub(crate) fn device_type(&self) -> u32 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).DeviceType).read() }
     }
 
-    pub fn characteristics(&self) -> u32 {
+    pub(crate) fn characteristics(&self) -> u32 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).Characteristics).read() }
     }
 
-    pub fn sector_size(&self) -> u16 {
+    pub(crate) fn sector_size(&self) -> u16 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).SectorSize).read() }
     }
 
-    pub fn set_sector_size(&self, size: u16) {
+    pub(crate) fn set_sector_size(&self, size: u16) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).SectorSize).write(size) }
     }
 
-    pub fn alignment_requirement(&self) -> u32 {
+    pub(crate) fn alignment_requirement(&self) -> u32 {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).AlignmentRequirement).read() }
     }
 
-    pub fn set_alignment_requirement(&self, align: u32) {
+    pub(crate) fn set_alignment_requirement(&self, align: u32) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).AlignmentRequirement).write(align) }
     }
 
-    pub fn driver_object(&self) -> *mut DRIVER_OBJECT {
+    pub(crate) fn driver_object(&self) -> *mut DRIVER_OBJECT {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).DriverObject).read() }
     }
 
-    pub fn device_extension(&self) -> *mut core::ffi::c_void {
+    pub(crate) fn device_extension(&self) -> *mut core::ffi::c_void {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).DeviceExtension).read() }
     }
 
-    pub fn vpb(&self) -> *mut VPB {
+    pub(crate) fn vpb(&self) -> *mut VPB {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).Vpb).read().cast() }
     }
@@ -212,22 +212,22 @@ impl<'a> DevPtr<'a> {
     ///
     /// # Safety
     /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
-    pub unsafe fn set_vpb(&self, vpb: *mut VPB) {
+    pub(crate) unsafe fn set_vpb(&self, vpb: *mut VPB) {
         // SAFETY: `self.raw` is live; caller holds the VPB lock.
         unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
     }
 
-    pub fn device_lock_ptr(&self) -> *mut KEVENT {
+    pub(crate) fn device_lock_ptr(&self) -> *mut KEVENT {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { &raw mut (*self.raw.as_ptr()).DeviceLock }
     }
 
-    pub fn current_irp(&self) -> *mut IRP {
+    pub(crate) fn current_irp(&self) -> *mut IRP {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).CurrentIrp).read() }
     }
 
-    pub fn clear_current_irp(&self) {
+    pub(crate) fn clear_current_irp(&self) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(core::ptr::null_mut()) }
     }
@@ -236,22 +236,22 @@ impl<'a> DevPtr<'a> {
     ///
     /// # Safety
     /// Caller holds the cancel spin lock or StartIo serialization.
-    pub unsafe fn set_current_irp(&self, irp: *mut IRP) {
+    pub(crate) unsafe fn set_current_irp(&self, irp: *mut IRP) {
         // SAFETY: `self.raw` is live; caller holds StartIo/cancel lock.
         unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(irp) }
     }
 
-    pub fn device_queue_ptr(&self) -> *mut KDEVICE_QUEUE {
+    pub(crate) fn device_queue_ptr(&self) -> *mut KDEVICE_QUEUE {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { &raw mut (*self.raw.as_ptr()).DeviceQueue }
     }
 
-    pub fn queue_wait_entry_ptr(&self) -> *mut KDEVICE_QUEUE_ENTRY {
+    pub(crate) fn queue_wait_entry_ptr(&self) -> *mut KDEVICE_QUEUE_ENTRY {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).Queue.WaitQueueEntry).cast() }
     }
 
-    pub fn queue_callback(&self) -> (usize, *mut core::ffi::c_void) {
+    pub(crate) fn queue_callback(&self) -> (usize, *mut core::ffi::c_void) {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe {
             let q = &raw const (*self.raw.as_ptr()).Queue;
@@ -267,7 +267,11 @@ impl<'a> DevPtr<'a> {
     /// # Safety
     /// `routine_addr` is a valid `DRIVER_CONTROL` entry point and `context`
     /// stays valid until the callback runs.
-    pub unsafe fn set_queue_callback(&self, routine_addr: usize, context: *mut core::ffi::c_void) {
+    pub(crate) unsafe fn set_queue_callback(
+        &self,
+        routine_addr: usize,
+        context: *mut core::ffi::c_void,
+    ) {
         // SAFETY: `self.raw` is live; caller guarantees callback and context validity.
         unsafe {
             let q = &raw mut (*self.raw.as_ptr()).Queue;
@@ -277,7 +281,7 @@ impl<'a> DevPtr<'a> {
         }
     }
 
-    pub fn extension(&self) -> Option<DevExtPtr<'a>> {
+    pub(crate) fn extension(&self) -> Option<DevExtPtr<'a>> {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         let ext = unsafe { (&raw const (*self.raw.as_ptr()).DeviceObjectExtension).read() };
         NonNull::new(ext).map(|raw| DevExtPtr {
@@ -298,7 +302,7 @@ const MAX_EXTENSION: u32 = 0xFFFF - size_of::<DEVICE_OBJECT>() as u32;
 ///
 /// # Safety
 /// `device` must be readable for two bytes.
-pub unsafe fn check(device: *mut DEVICE_OBJECT, caller: &str) {
+pub(crate) unsafe fn check(device: *mut DEVICE_OBJECT, caller: &str) {
     // SAFETY: per the contract.
     if device.is_null() || unsafe { (*device).Type } != IO_TYPE_DEVICE {
         kd::bugcheck(format_args!("{caller}: {device:p} is not a device object"));
@@ -324,7 +328,7 @@ static AUTOGENERATED: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 /// # Safety
 /// `driver` must be a driver object from this kernel, `name` null or a
 /// valid counted string, and `device_out` writable.
-pub unsafe extern "C" fn IoCreateDevice(
+pub(crate) unsafe extern "C" fn IoCreateDevice(
     driver: *mut DRIVER_OBJECT,
     extension_size: u32,
     name: *const UNICODE_STRING,
@@ -504,7 +508,10 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `base` is a live `DEVICE_OBJECT`; `hint` is a caller-supplied device pointer
 /// validated solely by pointer equality against live stack members.
-pub unsafe fn reference_in_stack(base: *mut DEVICE_OBJECT, hint: *mut DEVICE_OBJECT) -> bool {
+pub(crate) unsafe fn reference_in_stack(
+    base: *mut DEVICE_OBJECT,
+    hint: *mut DEVICE_OBJECT,
+) -> bool {
     if base.is_null() || hint.is_null() {
         return false;
     }
@@ -529,7 +536,7 @@ pub unsafe fn reference_in_stack(base: *mut DEVICE_OBJECT, hint: *mut DEVICE_OBJ
 ///
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT` (typically a PDO held by the PnP tree).
-pub unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
     if device.is_null() {
         return;
     }
@@ -553,7 +560,7 @@ pub unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `body` is a device object nothing refers to any more.
-pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     // SAFETY: per the contract; the descriptor is a pool block of the
     // kernel's, put there by `replace_security`.
     unsafe {
@@ -590,7 +597,7 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
 ///
 /// # Safety
 /// `device` is a live device object the caller holds a pointer reference to.
-pub unsafe fn copy_security(
+pub(crate) unsafe fn copy_security(
     device: *mut DEVICE_OBJECT,
 ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
     let _database = DATABASE.lock();
@@ -614,7 +621,7 @@ pub unsafe fn copy_security(
 /// # Safety
 /// Called by the object manager with valid pointers for the requested
 /// `SECURITY_OPERATION_CODE`.
-pub unsafe extern "C" fn security_procedure(
+pub(crate) unsafe extern "C" fn security_procedure(
     object: *mut core::ffi::c_void,
     operation: u32,
     security_information: *mut u32,
@@ -696,7 +703,7 @@ pub unsafe extern "C" fn security_procedure(
 ///
 /// # Safety
 /// `device` is a device object the caller holds a pointer reference to.
-pub unsafe fn replace_security(
+pub(crate) unsafe fn replace_security(
     device: *mut DEVICE_OBJECT,
     make: impl FnOnce(*const u8) -> Option<*mut u8>,
 ) -> Option<()> {
@@ -750,7 +757,7 @@ pub(super) fn database() -> crate::ke::spinlock::Guard<'static, IoDatabase> {
 ///
 /// # Safety
 /// `device` must be a device object created by `IoCreateDevice`.
-pub unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
     // SAFETY: `device` is readable per the contract; `check` validates it.
     unsafe {
         check(device, "IoDeleteDevice");
@@ -888,7 +895,7 @@ unsafe fn top_locked(
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
+pub(crate) unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
     let database = DATABASE.lock();
     // SAFETY: per the contract.
     unsafe { top_locked(device, &database) }
@@ -899,7 +906,7 @@ pub unsafe fn top(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT`.
 #[inline]
-pub unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
+pub(crate) unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
     // SAFETY: per the contract; `DEVICE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*device)
@@ -913,7 +920,7 @@ pub unsafe fn set_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT`.
 #[inline]
-pub unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
+pub(crate) unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
     // SAFETY: per the contract; `DEVICE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*device)
@@ -927,7 +934,7 @@ pub unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
 ///
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`.
-pub unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT) {
+pub(crate) unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT) {
     let _database = DATABASE.lock();
     // SAFETY: `DATABASE` protects `DRIVER_OBJECT.DeviceObject` and `NextDevice`.
     unsafe {
@@ -953,7 +960,7 @@ pub unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT) {
 ///
 /// # Safety
 /// Both are live device objects, and `source` is attached to nothing.
-pub unsafe extern "C" fn IoAttachDeviceToDeviceStack(
+pub(crate) unsafe extern "C" fn IoAttachDeviceToDeviceStack(
     source: *mut DEVICE_OBJECT,
     target: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
@@ -990,7 +997,7 @@ pub unsafe extern "C" fn IoAttachDeviceToDeviceStack(
 ///
 /// # Safety
 /// `target` is a live device object with a device attached to it.
-pub unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract; `check` validates it.
     unsafe {
         check(target, "IoDetachDevice");
@@ -1020,7 +1027,9 @@ pub unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoGetLowerDeviceObject(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
+pub(crate) unsafe extern "C" fn IoGetLowerDeviceObject(
+    device: *mut DEVICE_OBJECT,
+) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract; the stack chain belongs to `DATABASE`.
     unsafe {
         check(device, "IoGetLowerDeviceObject");
@@ -1042,7 +1051,7 @@ pub unsafe extern "C" fn IoGetLowerDeviceObject(device: *mut DEVICE_OBJECT) -> *
 /// # Safety
 /// `driver` is a live driver object; `actual` is writable; `list` is null or
 /// writable for `list_size` bytes.
-pub unsafe extern "C" fn IoEnumerateDeviceObjectList(
+pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
     driver: *mut DRIVER_OBJECT,
     list: *mut *mut DEVICE_OBJECT,
     list_size: u32,
@@ -1081,7 +1090,7 @@ pub unsafe extern "C" fn IoEnumerateDeviceObjectList(
 }
 
 /// Return an owned reference to the highest-level device attached to `device`.
-pub fn attached_device_ref(device: &DevPtr<'_>) -> ob::object::ObRef<DEVICE_OBJECT> {
+pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> ob::object::ObRef<DEVICE_OBJECT> {
     let raw = device.as_ptr();
     // SAFETY: `device` is a valid `DevPtr`; `top_locked` walks `AttachedDevice`
     // under `DATABASE` and references the top before releasing the lock.
@@ -1098,7 +1107,7 @@ pub fn attached_device_ref(device: &DevPtr<'_>) -> ob::object::ObRef<DEVICE_OBJE
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoGetAttachedDeviceReference(
+pub(crate) unsafe extern "C" fn IoGetAttachedDeviceReference(
     device: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract.
@@ -1114,7 +1123,9 @@ pub unsafe extern "C" fn IoGetAttachedDeviceReference(
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoGetAttachedDevice(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
+pub(crate) unsafe extern "C" fn IoGetAttachedDevice(
+    device: *mut DEVICE_OBJECT,
+) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract.
     unsafe {
         check(device, "IoGetAttachedDevice");
@@ -1129,7 +1140,7 @@ pub unsafe extern "C" fn IoGetAttachedDevice(device: *mut DEVICE_OBJECT) -> *mut
 ///
 /// # Safety
 /// `source` and `target` are live device objects; `attached_to` is writable.
-pub unsafe extern "C" fn IoAttachDeviceToDeviceStackSafe(
+pub(crate) unsafe extern "C" fn IoAttachDeviceToDeviceStackSafe(
     source: *mut DEVICE_OBJECT,
     target: *mut DEVICE_OBJECT,
     attached_to: *mut *mut DEVICE_OBJECT,
@@ -1152,7 +1163,7 @@ pub unsafe extern "C" fn IoAttachDeviceToDeviceStackSafe(
 ///
 /// # Safety
 /// `file_object` is a live `FILE_OBJECT`.
-pub unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
+pub(crate) unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
     file_object: *mut FILE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
     if file_object.is_null() {
@@ -1190,7 +1201,7 @@ pub unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
 ///
 /// # Safety
 /// `file_system_device` is a live `DEVICE_OBJECT`; `disk_device` is writable.
-pub unsafe extern "C" fn IoGetDiskDeviceObject(
+pub(crate) unsafe extern "C" fn IoGetDiskDeviceObject(
     file_system_device: *mut DEVICE_OBJECT,
     disk_device: *mut *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
@@ -1238,7 +1249,7 @@ pub unsafe extern "C" fn IoGetDiskDeviceObject(
 /// # Safety
 /// `source` and `target` are live device objects; `adjusted` is null or
 /// writable.
-pub unsafe extern "C" fn IoAdjustStackSizeForRedirection(
+pub(crate) unsafe extern "C" fn IoAdjustStackSizeForRedirection(
     source: *mut DEVICE_OBJECT,
     target: *mut DEVICE_OBJECT,
     adjusted: *mut u8,
@@ -1278,7 +1289,7 @@ pub unsafe extern "C" fn IoAdjustStackSizeForRedirection(
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
+pub(crate) unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
     device: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract; as `IoGetAttachedDeviceReference`.
@@ -1302,7 +1313,7 @@ pub unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
 /// # Safety
 /// `device` is a device object whose memory the caller keeps alive (a
 /// pointer reference).
-pub unsafe fn reference_unless_deleted(device: *mut DEVICE_OBJECT) -> bool {
+pub(crate) unsafe fn reference_unless_deleted(device: *mut DEVICE_OBJECT) -> bool {
     let _database = DATABASE.lock();
     // SAFETY: per the contract; the mark and the count belong to the
     // lock. The private block is part of the device's own allocation.
@@ -1319,7 +1330,7 @@ pub unsafe fn reference_unless_deleted(device: *mut DEVICE_OBJECT) -> bool {
 ///
 /// # Safety
 /// `device` must be a live device object.
-pub unsafe fn reference(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn reference(device: *mut DEVICE_OBJECT) {
     let _database = DATABASE.lock();
     // SAFETY: per the contract; the count belongs to the lock.
     unsafe { (*device).ReferenceCount += 1 };
@@ -1330,7 +1341,7 @@ pub unsafe fn reference(device: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `pdo` must be a live device object.
-pub unsafe fn stack_has_references(pdo: *mut DEVICE_OBJECT) -> bool {
+pub(crate) unsafe fn stack_has_references(pdo: *mut DEVICE_OBJECT) -> bool {
     let _database = DATABASE.lock();
     // SAFETY: per the contract; the attachment chain and ReferenceCount belong
     // to the device database lock.
@@ -1352,7 +1363,7 @@ pub unsafe fn stack_has_references(pdo: *mut DEVICE_OBJECT) -> bool {
 /// # Safety
 /// `device` must be a live device object the caller holds a reference
 /// on, which it gives up.
-pub unsafe fn dereference(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn dereference(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract. Nothing of the device is read after the
     // lock is dropped unless this call is the one to free it.
     unsafe {
@@ -1377,7 +1388,7 @@ pub unsafe fn dereference(device: *mut DEVICE_OBJECT) {
 const TAG_IO_TIMER: u32 = u32::from_le_bytes(*b"IoTm");
 
 /// Driver callback registered with [`IoInitializeTimer`].
-pub type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ffi::c_void);
+pub(crate) type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ffi::c_void);
 
 /// Per-device 1-second periodic timer state stored at `DEVICE_OBJECT.Timer`.
 /// `routine`, `context`, and `active` are synchronized by `lock` (`TableLeaf`)
@@ -1452,7 +1463,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT`; `timer_routine` is a valid callback.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoInitializeTimer(
+pub(crate) unsafe extern "C" fn IoInitializeTimer(
     device: *mut DEVICE_OBJECT,
     timer_routine: Option<IoTimerRoutine>,
     context: *mut core::ffi::c_void,
@@ -1502,7 +1513,7 @@ pub unsafe extern "C" fn IoInitializeTimer(
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT` initialized by [`IoInitializeTimer`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
     if device.is_null() {
         return;
     }
@@ -1541,7 +1552,7 @@ pub unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
     if device.is_null() {
         return;
     }

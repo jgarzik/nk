@@ -34,7 +34,7 @@ fn page_up(offset: u64) -> u64 {
 ///
 /// # Safety
 /// `file` is a live file object whose file system set its pointers.
-pub unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> NTSTATUS {
+pub(crate) unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> NTSTATUS {
     // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
     let Some(sop) = (unsafe { Sop::from_driver((*file).SectionObjectPointer.cast()) }) else {
         return STATUS_SUCCESS;
@@ -100,7 +100,7 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
 ///
 /// # Safety
 /// As [`set_file_sizes`]; `sizes` readable. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn CcSetFileSizesEx(
+pub(crate) unsafe extern "C" fn CcSetFileSizesEx(
     file: *mut FILE_OBJECT,
     sizes: *const CC_FILE_SIZES,
 ) -> NTSTATUS {
@@ -135,7 +135,7 @@ unsafe extern "C" fn nk_cc_set_file_sizes(
 }
 
 /// `CcPurgeCacheSection`'s work: `range` as the memory manager takes it.
-pub fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
+pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
     let Some(scm) = super::acquire_map(sop) else {
         return flush::purge_section(sop, range, false);
     };
@@ -229,7 +229,7 @@ pub fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> bool {
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`; `offset` is readable.
-pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
+pub(crate) unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     _length: u32,
@@ -264,7 +264,7 @@ pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
 /// # Safety
 /// `sop` is a file's section object pointers; `offset` null or readable.
 /// At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn CcPurgeCacheSection(
+pub(crate) unsafe extern "C" fn CcPurgeCacheSection(
     sop: *mut SECTION_OBJECT_POINTERS,
     offset: *const i64,
     length: u32,
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn CcPurgeCacheSection(
 ///
 /// # Safety
 /// As [`CcPurgeCacheSection`]; `iosb` writable.
-pub unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
+pub(crate) unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
     sop: *mut SECTION_OBJECT_POINTERS,
     offset: *const i64,
     length: u32,
@@ -533,7 +533,7 @@ unsafe fn zero_data_on_disk(
 ///
 /// # Safety
 /// `file` is a live file object of a file system.
-pub unsafe fn zero_data(
+pub(crate) unsafe fn zero_data(
     file: *mut FILE_OBJECT,
     start: u64,
     end: u64,
@@ -601,7 +601,10 @@ pub unsafe fn zero_data(
 ///
 /// # Safety
 /// `file` is a cached file object.
-pub unsafe extern "C" fn CcSetReadAheadGranularity(file: *mut FILE_OBJECT, granularity: u32) {
+pub(crate) unsafe extern "C" fn CcSetReadAheadGranularity(
+    file: *mut FILE_OBJECT,
+    granularity: u32,
+) {
     // SAFETY: per the contract.
     if let Some(pcm) = unsafe { pcm_of(file) } {
         let mut m = MASTER.lock();
@@ -611,7 +614,7 @@ pub unsafe extern "C" fn CcSetReadAheadGranularity(file: *mut FILE_OBJECT, granu
 
 /// `READ_AHEAD_PARAMETERS` passed to [`CcSetReadAheadGranularityEx`] (`ntifs.h`).
 #[repr(C)]
-pub struct ReadAheadParameters {
+pub(crate) struct ReadAheadParameters {
     pub node_byte_size: u16,
     pub _pad: u16,
     pub granularity: u32,
@@ -626,7 +629,7 @@ pub struct ReadAheadParameters {
 /// # Safety
 /// `file` is a cached file object; `parameters` is null or readable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn CcSetReadAheadGranularityEx(
+pub(crate) unsafe extern "C" fn CcSetReadAheadGranularityEx(
     file: *mut FILE_OBJECT,
     parameters: *const ReadAheadParameters,
 ) {
@@ -653,7 +656,7 @@ fn check_open_locked(m: &super::MasterGuard, scm: &Scm, routine: &str) {
 ///
 /// # Safety
 /// As [`CcSetReadAheadGranularity`].
-pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
+pub(crate) unsafe extern "C" fn CcSetAdditionalCacheAttributes(
     file: *mut FILE_OBJECT,
     disable_read_ahead: u8,
     disable_write_behind: u8,
@@ -684,7 +687,10 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
 ///
 /// # Safety
 /// As [`CcSetReadAheadGranularity`].
-pub unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(file: *mut FILE_OBJECT, flags: u32) {
+pub(crate) unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(
+    file: *mut FILE_OBJECT,
+    flags: u32,
+) {
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributesEx") };
     // SAFETY: as above.

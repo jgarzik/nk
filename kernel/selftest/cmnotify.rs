@@ -20,7 +20,7 @@ use nk_ntabi::status::{
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PENDING, STATUS_SUCCESS,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["cm.notify", "cm.rtl-keys", "cm.volatile-keys"],
     run,
     manual: false,
@@ -553,4 +553,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

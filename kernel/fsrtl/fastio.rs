@@ -183,7 +183,7 @@ unsafe fn read_path(
 /// # Safety
 /// As the fast-I/O read routine of a file system using the cache.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlCopyRead(
+pub(crate) unsafe extern "C" fn FsRtlCopyRead(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -206,7 +206,7 @@ pub unsafe extern "C" fn FsRtlCopyRead(
 ///
 /// # Safety
 /// As [`FsRtlMdlReadDev`].
-pub unsafe extern "C" fn FsRtlMdlRead(
+pub(crate) unsafe extern "C" fn FsRtlMdlRead(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -233,7 +233,10 @@ pub unsafe extern "C" fn FsRtlMdlRead(
 ///
 /// # Safety
 /// `chain` came from an MDL read of `file`.
-pub unsafe extern "C" fn FsRtlMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlMdlReadComplete(
+    file: *mut FILE_OBJECT,
+    chain: *mut MDL,
+) -> u8 {
     // SAFETY: per the contract.
     unsafe { FsRtlMdlReadCompleteDev(file, chain, core::ptr::null_mut()) }
 }
@@ -243,7 +246,7 @@ pub unsafe extern "C" fn FsRtlMdlReadComplete(file: *mut FILE_OBJECT, chain: *mu
 /// # Safety
 /// As the fast-I/O MDL read routine of a file system using the cache;
 /// `chain` writable.
-pub unsafe extern "C" fn FsRtlMdlReadDev(
+pub(crate) unsafe extern "C" fn FsRtlMdlReadDev(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -265,7 +268,7 @@ pub unsafe extern "C" fn FsRtlMdlReadDev(
 ///
 /// # Safety
 /// `chain` came from an MDL read of `file`.
-pub unsafe extern "C" fn FsRtlMdlReadCompleteDev(
+pub(crate) unsafe extern "C" fn FsRtlMdlReadCompleteDev(
     _file: *mut FILE_OBJECT,
     chain: *mut MDL,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
@@ -412,7 +415,7 @@ unsafe fn write_path(
 /// # Safety
 /// As the fast-I/O write routine of a file system using the cache.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlCopyWrite(
+pub(crate) unsafe extern "C" fn FsRtlCopyWrite(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -435,7 +438,7 @@ pub unsafe extern "C" fn FsRtlCopyWrite(
 /// # Safety
 /// As the fast-I/O prepare-MDL-write routine of a file system using the
 /// cache; `chain` writable.
-pub unsafe extern "C" fn FsRtlPrepareMdlWriteDev(
+pub(crate) unsafe extern "C" fn FsRtlPrepareMdlWriteDev(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -479,7 +482,7 @@ unsafe extern "C" fn nk_fsrtl_mdl_write_complete_dev(
 ///
 /// # Safety
 /// As [`FsRtlMdlRead`].
-pub unsafe extern "C" fn FsRtlMdlReadEx(
+pub(crate) unsafe extern "C" fn FsRtlMdlReadEx(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -515,7 +518,7 @@ pub unsafe extern "C" fn FsRtlMdlReadEx(
 ///
 /// # Safety
 /// As [`FsRtlPrepareMdlWriteDev`].
-pub unsafe extern "C" fn FsRtlPrepareMdlWriteEx(
+pub(crate) unsafe extern "C" fn FsRtlPrepareMdlWriteEx(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -548,20 +551,20 @@ pub unsafe extern "C" fn FsRtlPrepareMdlWriteEx(
 
 /// `FsRtlIncrementCcFastMdlReadWait`: fast MDL read wait counter (no-op; no
 /// reader is exposed).
-pub extern "C" fn FsRtlIncrementCcFastMdlReadWait() {}
+pub(crate) extern "C" fn FsRtlIncrementCcFastMdlReadWait() {}
 
 /// `FsRtlIncrementCcFastReadNoWait`: fast read no-wait counter (no-op; no
 /// reader is exposed).
-pub extern "C" fn FsRtlIncrementCcFastReadNoWait() {}
+pub(crate) extern "C" fn FsRtlIncrementCcFastReadNoWait() {}
 
 /// `FsRtlIncrementCcFastReadNotPossible`: fast read not-possible counter
 /// (no-op; no reader is exposed).
-pub extern "C" fn FsRtlIncrementCcFastReadNotPossible() {}
+pub(crate) extern "C" fn FsRtlIncrementCcFastReadNotPossible() {}
 
 /// `FsRtlIncrementCcFastReadResourceMiss`: fast read resource-miss counter
 /// (no-op; no reader is exposed).
-pub extern "C" fn FsRtlIncrementCcFastReadResourceMiss() {}
+pub(crate) extern "C" fn FsRtlIncrementCcFastReadResourceMiss() {}
 
 /// `FsRtlIncrementCcFastReadWait`: fast read wait counter (no-op; no reader
 /// is exposed).
-pub extern "C" fn FsRtlIncrementCcFastReadWait() {}
+pub(crate) extern "C" fn FsRtlIncrementCcFastReadWait() {}

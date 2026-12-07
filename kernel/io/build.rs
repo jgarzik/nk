@@ -172,7 +172,7 @@ unsafe fn fsd_request(
 ///
 /// # Safety
 /// As [`fsd_request`]; `event` is valid until the request completes.
-pub unsafe extern "C" fn IoBuildSynchronousFsdRequest(
+pub(crate) unsafe extern "C" fn IoBuildSynchronousFsdRequest(
     major: u32,
     device: *mut DEVICE_OBJECT,
     buffer: *mut c_void,
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn IoBuildSynchronousFsdRequest(
 ///
 /// # Safety
 /// As [`fsd_request`].
-pub unsafe extern "C" fn IoBuildAsynchronousFsdRequest(
+pub(crate) unsafe extern "C" fn IoBuildAsynchronousFsdRequest(
     major: u32,
     device: *mut DEVICE_OBJECT,
     buffer: *mut c_void,
@@ -222,7 +222,7 @@ pub unsafe extern "C" fn IoBuildAsynchronousFsdRequest(
 /// `device` is a live device object; the buffers are kernel memory
 /// valid for their lengths until the request completes, as are `event`
 /// and `status_block`.
-pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
+pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
     code: u32,
     device: *mut DEVICE_OBJECT,
     input: *mut c_void,
@@ -369,7 +369,7 @@ pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATU
 /// # Safety
 /// As `IoCallDriver`; the caller has set no completion routine in the
 /// next stack location, and is at an IRQL where it may wait.
-pub unsafe extern "C" fn IoSynchronousCallDriver(
+pub(crate) unsafe extern "C" fn IoSynchronousCallDriver(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
@@ -385,7 +385,7 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
 ///
 /// # Safety
 /// `master` is a live IRP.
-pub unsafe extern "C" fn IoSetMasterIrpStatus(master: *mut IRP, status: NTSTATUS) {
+pub(crate) unsafe extern "C" fn IoSetMasterIrpStatus(master: *mut IRP, status: NTSTATUS) {
     // SAFETY: per the contract; the status word is only ever written
     // whole.
     let word = unsafe { AtomicI32::from_ptr(DrvIrp::from_driver(master).status_ptr()) };

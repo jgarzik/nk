@@ -5,17 +5,17 @@
 
 #![allow(non_snake_case)]
 
-pub mod cid;
-pub mod create;
-pub mod info;
-pub mod job;
-pub mod notify;
-pub mod process;
-pub mod session;
-pub mod silo;
-pub mod sysdll;
-pub mod user;
-pub mod win32;
+pub(crate) mod cid;
+pub(crate) mod create;
+pub(crate) mod info;
+pub(crate) mod job;
+pub(crate) mod notify;
+pub(crate) mod process;
+pub(crate) mod session;
+pub(crate) mod silo;
+pub(crate) mod sysdll;
+pub(crate) mod user;
+pub(crate) mod win32;
 
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::thread;
@@ -29,7 +29,7 @@ use nk_ob::handles::Attributes;
 
 /// Register process, silo-context, job, and Win32k object-type procedures
 /// with the object manager during early boot.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
@@ -100,7 +100,7 @@ pub fn register_object_types() {
 }
 
 /// `KSTART_ROUTINE`.
-pub type StartRoutine = unsafe extern "C" fn(*mut c_void);
+pub(crate) type StartRoutine = unsafe extern "C" fn(*mut c_void);
 
 /// What a new system thread is to run.
 struct Start {
@@ -156,7 +156,7 @@ fn system_thread(slot: usize) {
 /// [`NtTerminateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminatethread):
 /// terminate the calling thread (`thread_handle` null or `-2`) or request
 /// termination of another thread referenced by `thread_handle` (`THREAD_TERMINATE`).
-pub fn terminate_thread(
+pub(crate) fn terminate_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
@@ -181,7 +181,7 @@ pub fn terminate_thread(
 /// # Safety
 /// `thread_handle` points to room for a handle; `start_routine` may be
 /// called with `start_context` in a new thread.
-pub unsafe extern "C" fn PsCreateSystemThread(
+pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     thread_handle: *mut *mut c_void,
     desired_access: u32,
     object_attributes: *mut c_void,
@@ -278,7 +278,7 @@ pub unsafe extern "C" fn PsCreateSystemThread(
 ///
 /// # Safety
 /// Same safety contract as [`PsCreateSystemThread`].
-pub unsafe extern "C" fn PsCreateSystemThreadEx(
+pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
     thread_handle: *mut *mut c_void,
     desired_access: u32,
     object_attributes: *mut c_void,
@@ -314,7 +314,7 @@ pub unsafe extern "C" fn PsCreateSystemThreadEx(
 ///
 /// # Safety
 /// `routine` may be called with `context` in a new thread.
-pub unsafe fn create_system_thread(
+pub(crate) unsafe fn create_system_thread(
     routine: StartRoutine,
     context: *mut c_void,
     announce: impl FnOnce(*mut u8) -> NTSTATUS,
@@ -352,7 +352,7 @@ pub unsafe fn create_system_thread(
 /// # Safety
 /// Caller must run at `PASSIVE_LEVEL` in a system thread with no live NK locks
 /// or Rust RAII guards on the stack (this call never returns).
-pub unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTATUS {
     thread::CurrentThread::current().set_exit_status(exit_status);
     // SAFETY: WDK contract requires drivers calling `PsTerminateSystemThread`
     // to have released all locks and kernel resources at `PASSIVE_LEVEL`.
@@ -362,7 +362,7 @@ pub unsafe extern "C" fn PsTerminateSystemThread(exit_status: NTSTATUS) -> NTSTA
 /// Access check for opening a process or thread handle, honoring
 /// `SeDebugPrivilege` as Windows `PsOpenProcess` / `PsOpenThread` /
 /// `AlpcpOpenSenderProcess` do.
-pub fn check_process_or_thread_access<T>(
+pub(crate) fn check_process_or_thread_access<T>(
     obj: &object::ObRef<T>,
     desired_access: u32,
     rq: &capture::Requestor<'_>,
@@ -382,7 +382,7 @@ pub fn check_process_or_thread_access<T>(
 
 /// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
 /// open a handle to an existing process identified by `client_id`.
-pub fn open_process(
+pub(crate) fn open_process(
     rq: &capture::Requestor<'_>,
     process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
@@ -436,7 +436,7 @@ pub fn open_process(
 
 /// [`NtOpenThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenthread):
 /// open a handle to an existing thread identified by `client_id`.
-pub fn open_thread(
+pub(crate) fn open_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
@@ -481,13 +481,16 @@ pub fn open_thread(
 }
 
 /// [`ZwClose`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose).
-pub fn close(rq: &capture::Requestor<'_>, handle: nk_ntabi::ob::Handle) -> NtResult {
+pub(crate) fn close(rq: &capture::Requestor<'_>, handle: nk_ntabi::ob::Handle) -> NtResult {
     NtSuccess::from_status(handle::close_for(handle.as_u64(), rq))
 }
 
 /// `ZwAlertThread` (`ntifs.h`):
 /// alert the thread a handle names.
-pub fn alert_thread(rq: &capture::Requestor<'_>, thread_handle: nk_ntabi::ob::Handle) -> NtResult {
+pub(crate) fn alert_thread(
+    rq: &capture::Requestor<'_>,
+    thread_handle: nk_ntabi::ob::Handle,
+) -> NtResult {
     let thread = handle::lookup::<thread::Thread, thread::ThreadAlert>(thread_handle, rq)?;
     // SAFETY: a thread, referenced by the look-up until the alert is made.
     unsafe { crate::ke::wait::alert(thread.as_ptr(), rq.mode()) };
@@ -505,7 +508,7 @@ fn with_thread<R: handle::Right<thread::Thread>>(
     NtSuccess::from_status(set(&body))
 }
 
-pub fn set_information_thread(
+pub(crate) fn set_information_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
@@ -671,7 +674,7 @@ pub fn set_information_thread(
 /// What `ZwSetInformationThread` does to a thread's priorities and
 /// what it refuses, the thread being another one that waits. Returns
 /// the calls made.
-pub fn thread_information_test() -> Result<u32, &'static str> {
+pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
     use crate::ke::wait;
     use core::sync::atomic::{AtomicBool, Ordering};
     use nk_ntabi::thread::{BASE_PRIORITY, PRIORITY, SATURATION};
@@ -826,7 +829,9 @@ unsafe fn cross_thread_flags<'a>(thread: *mut thread::Thread) -> &'a core::sync:
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(thread: *mut thread::Thread) -> u8 {
+pub(crate) unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(
+    thread: *mut thread::Thread,
+) -> u8 {
     use core::sync::atomic::Ordering;
     // SAFETY: per the contract.
     let flags = unsafe { cross_thread_flags(thread) }.load(Ordering::Relaxed);
@@ -838,7 +843,7 @@ pub unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(thread: *mut thread::T
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn PsSetThreadHardErrorsAreDisabled(
+pub(crate) unsafe extern "C" fn PsSetThreadHardErrorsAreDisabled(
     thread: *mut thread::Thread,
     disabled: u8,
 ) {
@@ -857,7 +862,7 @@ pub unsafe extern "C" fn PsSetThreadHardErrorsAreDisabled(
 /// whether the calling thread's hard errors are shown from now on;
 /// returns whether they were. NK shows none in any case: the flag is
 /// kept for whoever reads it.
-pub extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
+pub(crate) extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
     let current = thread::current();
     // SAFETY: the calling thread is live.
     unsafe {
@@ -869,7 +874,7 @@ pub extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
 
 /// `PsGetHostSilo` (`ntddk.h`): the host silo, which NK's silo routines
 /// name by null (`silo`).
-pub extern "C" fn PsGetHostSilo() -> *mut c_void {
+pub(crate) extern "C" fn PsGetHostSilo() -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -879,7 +884,7 @@ pub extern "C" fn PsGetHostSilo() -> *mut c_void {
 ///
 /// # Safety
 /// `is_packaged` and `is_app_container` are null or writable `BOOLEAN` pointers.
-pub unsafe extern "C" fn PsQueryProcessAttributesByToken(
+pub(crate) unsafe extern "C" fn PsQueryProcessAttributesByToken(
     _token: *mut c_void,
     is_packaged: *mut u8,
     is_app_container: *mut u8,
@@ -901,7 +906,7 @@ pub unsafe extern "C" fn PsQueryProcessAttributesByToken(
 ///
 /// # Safety
 /// `container_id` must be non-null and writable for 16 bytes.
-pub unsafe extern "C" fn PsGetEffectiveContainerId(
+pub(crate) unsafe extern "C" fn PsGetEffectiveContainerId(
     _flags: u32,
     _thread: *mut thread::Thread,
     container_id: *mut [u8; 16],

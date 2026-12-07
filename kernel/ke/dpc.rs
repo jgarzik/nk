@@ -42,7 +42,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// One processor's queue of DPCs. Queued from any IRQL, so its lock is
 /// held at `HIGH_LEVEL`.
-pub struct Queue {
+pub(crate) struct Queue {
     list: SpinLock<Fifo>,
     /// Lowest address of the stack the routines run on. Set once, before
     /// the processor can take the DPC interrupt, and kept for good.
@@ -50,7 +50,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             list: SpinLock::new(Rank::DpcQueue, Fifo::new()),
             stack: nk_ke::BootOnce::new(),
@@ -58,7 +58,7 @@ impl Queue {
     }
 
     /// The stack this processor's DPC routines run on.
-    pub fn stack(&self) -> StackBounds {
+    pub(crate) fn stack(&self) -> StackBounds {
         let base = self.stack.try_get().copied().unwrap_or(0);
         StackBounds {
             base,
@@ -69,7 +69,7 @@ impl Queue {
 
 /// Give processor `number` the stack its DPC routines run on. Once for
 /// each processor, before it can take the DPC interrupt.
-pub fn prepare_cpu(number: usize) -> Result<(), &'static str> {
+pub(crate) fn prepare_cpu(number: usize) -> Result<(), &'static str> {
     let queue = arch::percpu_of(number)
         .ok_or("a processor without state cannot have a DPC stack")?
         .dpcs();
@@ -101,7 +101,7 @@ unsafe fn queue_word<'a>(dpc: *mut KDPC) -> &'a AtomicPtr<c_void> {
 /// Take the DPC interrupt, on the boot processor's DPC stack; read the
 /// time limit from the command line (`dpc-limit=<ticks>`, for the test
 /// that exceeds it).
-pub fn init(info: &BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     if let Some(ticks) = info.option("dpc-limit").and_then(|v| v.parse::<u64>().ok()) {
         TIME_LIMIT.store(ticks * TIME_INCREMENT, Ordering::Relaxed);
     }
@@ -184,20 +184,20 @@ extern "C" fn drain(_: usize) {
 }
 
 /// Whether a DPC routine is running on this processor.
-pub fn running() -> bool {
+pub(crate) fn running() -> bool {
     super::percpu::PerCpu::dpc_running_since() != 0
 }
 
 /// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
 /// `TRUE` if the current processor is executing a DPC routine.
-pub extern "C" fn KeIsExecutingDpc() -> u32 {
+pub(crate) extern "C" fn KeIsExecutingDpc() -> u32 {
     u32::from(running())
 }
 
 /// [`KeShouldYieldProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keshouldyieldprocessor):
 /// hint to a DPC whether it has consumed half its watchdog budget and
 /// should yield control back to the dispatcher.
-pub extern "C" fn KeShouldYieldProcessor() -> u32 {
+pub(crate) extern "C" fn KeShouldYieldProcessor() -> u32 {
     let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
     u32::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
@@ -205,7 +205,7 @@ pub extern "C" fn KeShouldYieldProcessor() -> u32 {
 
 /// Called from the clock tick: stop the system if the DPC running on
 /// this processor has run too long.
-pub fn watchdog() {
+pub(crate) fn watchdog() {
     let since = super::percpu::PerCpu::dpc_running_since();
     let limit = TIME_LIMIT.load(Ordering::Relaxed);
     if since != 0 && time::interrupt_time().saturating_sub(since) > limit {
@@ -220,7 +220,7 @@ pub fn watchdog() {
 ///
 /// # Safety
 /// `dpc` points to writable storage for a `KDPC`.
-pub unsafe extern "C" fn KeInitializeDpc(
+pub(crate) unsafe extern "C" fn KeInitializeDpc(
     dpc: *mut KDPC,
     deferred_routine: Option<KDEFERRED_ROUTINE>,
     deferred_context: *mut c_void,
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn KeInitializeDpc(
 ///
 /// # Safety
 /// `dpc` points to writable storage for a `KDPC`.
-pub unsafe extern "C" fn KeInitializeThreadedDpc(
+pub(crate) unsafe extern "C" fn KeInitializeThreadedDpc(
     dpc: *mut KDPC,
     deferred_routine: Option<KDEFERRED_ROUTINE>,
     deferred_context: *mut c_void,
@@ -274,7 +274,7 @@ pub unsafe extern "C" fn KeInitializeThreadedDpc(
 ///
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
-pub unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
+pub(crate) unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
     // SAFETY: per the contract.
     unsafe { (&raw mut (*dpc).Importance).write(importance as u8) };
 }
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
 /// [`KeFlushQueuedDpcs`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keflushqueueddpcs):
 /// return once every DPC queued on any processor before the call has
 /// run. For below `DISPATCH_LEVEL`.
-pub extern "C" fn KeFlushQueuedDpcs() {
+pub(crate) extern "C" fn KeFlushQueuedDpcs() {
     flush();
 }
 
@@ -400,7 +400,7 @@ unsafe extern "C" fn generic_call_trampoline(
 /// # Safety
 /// `routine` is a valid DPC routine that calls `KeSignalCallDpcDone` on its
 /// `SystemArgument1`.
-pub unsafe extern "C" fn KeGenericCallDpc(
+pub(crate) unsafe extern "C" fn KeGenericCallDpc(
     routine: Option<KDEFERRED_ROUTINE>,
     context: *mut c_void,
 ) {
@@ -496,7 +496,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
 /// # Safety
 /// `system_argument1` is the `SystemArgument1` passed to a `KeGenericCallDpc`
 /// routine.
-pub unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
+pub(crate) unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
     if system_argument1.is_null() {
         return;
     }
@@ -512,7 +512,7 @@ pub unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
 /// # Safety
 /// `system_argument2` is the `SystemArgument2` passed to a `KeGenericCallDpc`
 /// routine.
-pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u32 {
     if system_argument2.is_null() {
         return 1;
     }
@@ -540,7 +540,7 @@ pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_voi
 ///
 /// # Safety
 /// `info` is writable for a `KDPC_WATCHDOG_INFORMATION` structure.
-pub unsafe extern "C" fn KeQueryDpcWatchdogInformation(
+pub(crate) unsafe extern "C" fn KeQueryDpcWatchdogInformation(
     info: *mut nk_ntabi::ke::KDPC_WATCHDOG_INFORMATION,
 ) -> NTSTATUS {
     if info.is_null() {
@@ -574,7 +574,7 @@ pub unsafe extern "C" fn KeQueryDpcWatchdogInformation(
 ///
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
-pub unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: i8) {
+pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: i8) {
     if number < 0 {
         return;
     }
@@ -598,7 +598,7 @@ pub unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: i8) {
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`; `number` is
 /// readable.
-pub unsafe extern "C" fn KeSetTargetProcessorDpcEx(
+pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpcEx(
     dpc: *mut KDPC,
     number: *const PROCESSOR_NUMBER,
 ) -> NTSTATUS {
@@ -623,7 +623,7 @@ pub unsafe extern "C" fn KeSetTargetProcessorDpcEx(
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc` that stays valid
 /// until it has run or been removed.
-pub unsafe extern "C" fn KeInsertQueueDpc(
+pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
     dpc: *mut KDPC,
     system_argument1: *mut c_void,
     system_argument2: *mut c_void,
@@ -693,7 +693,7 @@ pub unsafe extern "C" fn KeInsertQueueDpc(
 ///
 /// # Safety
 /// `dpc` points to a live `KDPC` set up by `KeInitializeDpc`.
-pub unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
+pub(crate) unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
     loop {
         // SAFETY: per the contract.
         let word = unsafe { queue_word(dpc) };
@@ -756,7 +756,7 @@ unsafe extern "C" fn passed(_: *mut KDPC, left: *mut c_void, _: *mut c_void, _: 
 ///
 /// For a caller below `DISPATCH_LEVEL`, where its own processor's queue
 /// can run.
-pub fn flush() {
+pub(crate) fn flush() {
     let level = irql::current();
     if level >= irql::DISPATCH_LEVEL {
         crate::kd::bugcheck(format_args!(
@@ -819,7 +819,7 @@ mod embedded_tests {
 
     /// A flush returns only when the DPCs queued before it, on every
     /// processor, have run to their end. Returns how many it waited for.
-    pub fn flush_test() -> Result<u32, &'static str> {
+    pub(crate) fn flush_test() -> Result<u32, &'static str> {
         SLOW_DONE.store(0, Ordering::Release);
         // Raised while the DPCs are queued: the thread stays on its
         // processor, whose DPC runs, at once, only when the level comes
@@ -914,7 +914,7 @@ mod embedded_tests {
 
     /// Queued below DISPATCH_LEVEL, a DPC runs at once: once, at
     /// DISPATCH_LEVEL, on the same processor, with what it was queued with.
-    pub fn run_test() -> Result<(), &'static str> {
+    pub(crate) fn run_test() -> Result<(), &'static str> {
         prepare();
         if !insert(0) {
             return Err("a fresh DPC was refused");
@@ -940,7 +940,7 @@ mod embedded_tests {
     /// At DISPATCH_LEVEL DPCs wait, a queued one is refused a second time,
     /// and when the IRQL drops they run in the order queued. Returns the
     /// number run.
-    pub fn order_test() -> Result<u32, &'static str> {
+    pub(crate) fn order_test() -> Result<u32, &'static str> {
         prepare();
         let old = irql::raise(irql::DISPATCH_LEVEL);
         let accepted = insert(1) && insert(0) && insert(2);
@@ -969,7 +969,7 @@ mod embedded_tests {
 
     /// A waiting DPC can be removed, once, from any place in the queue, and
     /// then does not run; the others still do. Returns the number removed.
-    pub fn remove_test() -> Result<u32, &'static str> {
+    pub(crate) fn remove_test() -> Result<u32, &'static str> {
         let mut removed = 0;
         for victim in 0..3 {
             prepare();
@@ -1008,7 +1008,7 @@ mod embedded_tests {
 
     /// A DPC queued from another processor's interrupt handler runs on that
     /// processor. Returns the processor used.
-    pub fn other_cpu_test() -> Result<u32, &'static str> {
+    pub(crate) fn other_cpu_test() -> Result<u32, &'static str> {
         fn queue(_: usize) {
             insert(0);
         }
@@ -1065,7 +1065,7 @@ mod embedded_tests {
     /// DPC keeps its target; a DPC without one notes where it was queued;
     /// a DPC waiting on another processor's queue can be removed from here.
     /// Returns the processors targeted.
-    pub fn target_test() -> Result<u32, &'static str> {
+    pub(crate) fn target_test() -> Result<u32, &'static str> {
         let processors = super::super::smp::online_count() as u32;
         for target in 0..processors {
             prepare();
@@ -1170,7 +1170,7 @@ mod embedded_tests {
 
     /// A DPC of high importance is queued in front of the others. Returns
     /// the number run.
-    pub fn importance_test() -> Result<u32, &'static str> {
+    pub(crate) fn importance_test() -> Result<u32, &'static str> {
         prepare();
         // SAFETY: the test DPCs are static and initialised.
         unsafe { KeSetImportanceDpc(DPCS[2].ptr(), u32::from(HIGH_IMPORTANCE)) };
@@ -1223,7 +1223,7 @@ mod embedded_tests {
     /// thread is on its own stack afterwards; and a thread the routine wakes
     /// runs before the interrupted one goes on. Returns the other processor
     /// used.
-    pub fn stack_test() -> Result<u32, &'static str> {
+    pub(crate) fn stack_test() -> Result<u32, &'static str> {
         fn holds(stack: StackBounds, address: u64) -> bool {
             (stack.base..stack.top).contains(&address)
         }
@@ -1306,7 +1306,7 @@ mod embedded_tests {
     }
 
     /// A DPC that never returns. The clock tick must notice.
-    pub fn stuck_test() {
+    pub(crate) fn stuck_test() {
         /// # Safety
         /// Called as a DPC routine; it dereferences none of its arguments.
         unsafe extern "C" fn spin(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
@@ -1320,4 +1320,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

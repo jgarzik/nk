@@ -13,7 +13,7 @@ use crate::rtl;
 mod shims;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum State {
+pub(crate) enum State {
     /// Does what the Windows routine does, for what the kernel supports.
     Implemented,
     /// Works for the subset the proof drivers use; gaps are documented at
@@ -40,15 +40,15 @@ impl State {
 /// Exported pointer variables hold `&'static U` (for any `U: Sync`), avoiding
 /// hand-rolled `unsafe impl Sync` wrappers per subsystem.
 #[repr(transparent)]
-pub struct Variable<T>(pub(crate) T);
+pub(crate) struct Variable<T>(pub(crate) T);
 
 impl<T> Variable<T> {
-    pub const fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self(value)
     }
 
     /// The address drivers import.
-    pub const fn address(&'static self) -> *const () {
+    pub(crate) const fn address(&'static self) -> *const () {
         (&raw const self.0).cast()
     }
 }
@@ -57,14 +57,14 @@ impl<T> Variable<&'static T> {
     /// The pointed-to static object address that drivers read from this
     /// exported pointer variable.
     #[cfg(feature = "selftest")]
-    pub const fn value(&self) -> *const T {
+    pub(crate) const fn value(&self) -> *const T {
         core::ptr::from_ref(self.0)
     }
 }
 
 /// Hardware SMAP/PAN policy of an exported symbol.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SmapMode {
+pub(crate) enum SmapMode {
     /// Entry arms SMAP/PAN (`clac` / `msr pan, #1`) and exit restores according
     /// to exit IRQL.
     Armed,
@@ -76,7 +76,7 @@ pub enum SmapMode {
     Trap,
 }
 
-pub struct Export {
+pub(crate) struct Export {
     module: &'static str,
     name: &'static str,
     addr: *const (),
@@ -113,7 +113,7 @@ fn all() -> core::slice::Iter<'static, Export> {
 /// `hal.dll` is another name for the kernel here. In the Windows build NK
 /// follows, every export of `hal.dll` forwards to `ntoskrnl.exe`, and
 /// which of the two a driver names for a routine differs by architecture.
-pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
+pub(crate) fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
     if !is_kernel(module) {
         return None;
     }
@@ -137,20 +137,20 @@ const BY_ORDINAL: &[(u16, &str)] = &[
 
 /// The address a driver's import of `module!#ordinal` binds to: that
 /// of the export NK has under the routine's name.
-pub fn resolve_ordinal(module: &[u8], ordinal: u16) -> Option<u64> {
+pub(crate) fn resolve_ordinal(module: &[u8], ordinal: u16) -> Option<u64> {
     let (_, name) = BY_ORDINAL.iter().find(|(number, _)| *number == ordinal)?;
     resolve(module, name.as_bytes())
 }
 
 /// Whether `module` names an extension API set (`ext-ms-*`).
-pub fn is_extension_api_set(module: &[u8]) -> bool {
+pub(crate) fn is_extension_api_set(module: &[u8]) -> bool {
     module
         .get(..7)
         .is_some_and(|start| start.eq_ignore_ascii_case(b"ext-ms-"))
 }
 
 /// Whether `module` names any Windows API-set contract (`api-ms-*` or `ext-ms-*`).
-pub fn is_api_set(module: &[u8]) -> bool {
+pub(crate) fn is_api_set(module: &[u8]) -> bool {
     is_extension_api_set(module)
         || module
             .get(..7)
@@ -159,7 +159,7 @@ pub fn is_api_set(module: &[u8]) -> bool {
 
 /// Whether `module` is a name the kernel's own exports go by: an
 /// import from any other module is from a driver that exports.
-pub fn is_kernel(module: &[u8]) -> bool {
+pub(crate) fn is_kernel(module: &[u8]) -> bool {
     [NT, "hal.dll"]
         .iter()
         .any(|name| name.as_bytes().eq_ignore_ascii_case(module))
@@ -177,7 +177,7 @@ pub fn is_kernel(module: &[u8]) -> bool {
 /// # Safety
 /// `name` points to a valid counted string.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmGetSystemRoutineAddress(
+pub(crate) unsafe extern "C" fn MmGetSystemRoutineAddress(
     name: *const nk_ntabi::io::UNICODE_STRING,
 ) -> *mut core::ffi::c_void {
     // SAFETY: per the contract.
@@ -208,13 +208,13 @@ pub unsafe extern "C" fn MmGetSystemRoutineAddress(
 
 #[cfg(feature = "selftest")]
 /// How many look-ups by name have found nothing, so far.
-pub fn absent_lookups() -> usize {
+pub(crate) fn absent_lookups() -> usize {
     crate::testhooks::absent_lookups()
 }
 
 /// Print the table for the ledger: `NK-EXPORT <module> <name> <state>`,
 /// plus any kernel exports bound by ordinal (`#<ordinal>`).
-pub fn print_all() {
+pub(crate) fn print_all() {
     for e in all() {
         crate::kd::print_serial(format_args!(
             "NK-EXPORT {} {} {}\n",

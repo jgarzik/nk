@@ -89,7 +89,7 @@ fn ioctl_test(file: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "null.load",
         "null.device",
@@ -180,4 +180,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

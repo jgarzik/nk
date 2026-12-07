@@ -111,7 +111,7 @@ mod test {
     //! Minimal boot-abort helper when built without `selftest`.
     use core::fmt;
 
-    pub fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
+    pub(crate) fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
         crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }

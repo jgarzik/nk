@@ -3,10 +3,10 @@
 #![deny(unsafe_code)]
 
 use core::arch::x86_64::__cpuid_count;
-pub use nk_hal::x86::{Controllers, usable_cpu};
+pub(crate) use nk_hal::x86::{Controllers, usable_cpu};
 
 /// Local APIC id of the processor running this code.
-pub fn current_cpu_id() -> u64 {
+pub(crate) fn current_cpu_id() -> u64 {
     // Leaf 0xB reports the full 32-bit x2APIC id; where it is absent (its
     // EBX reads zero) leaf 1 has the 8-bit id.
     let basic = __cpuid_count(0, 0);
@@ -20,7 +20,7 @@ pub fn current_cpu_id() -> u64 {
 }
 
 /// Whether the processor says it runs under a hypervisor.
-pub fn hypervisor_present() -> bool {
+pub(crate) fn hypervisor_present() -> bool {
     nk_hal::x86::hypervisor_present(__cpuid_count(1, 0).ecx, || {
         __cpuid_count(0x4000_0001, 0).eax
     })
@@ -29,7 +29,7 @@ pub fn hypervisor_present() -> bool {
 /// The feature words (CPUID leaf 0x40000003: EAX, EBX, ECX, EDX) of a
 /// hypervisor that offers Microsoft's interface; zeros under any other
 /// and under none.
-pub fn hypervisor_features() -> [u32; 4] {
+pub(crate) fn hypervisor_features() -> [u32; 4] {
     if hypervisor_present()
         && nk_hal::x86::hypervisor_is_microsoft(__cpuid_count(0x4000_0001, 0).eax)
     {
@@ -41,7 +41,7 @@ pub fn hypervisor_features() -> [u32; 4] {
 }
 
 /// What else firmware says that x86-64 needs.
-pub struct Firmware {
+pub(crate) struct Firmware {
     /// The reference the time counter is calibrated against: the ACPI
     /// power-management timer, where the machine has one.
     pub pm_timer: Option<nk_acpi::PmTimer>,
@@ -52,7 +52,7 @@ pub struct Firmware {
 
 /// Physical `(base, length)` MMIO ranges owned by platform interrupt
 /// controllers and fixed timers, used to seed PnP resource reservations.
-pub fn controller_mmio_ranges(
+pub(crate) fn controller_mmio_ranges(
     controllers: &Controllers,
     firmware: &Firmware,
 ) -> alloc::vec::Vec<(u64, u64)> {
@@ -74,7 +74,7 @@ pub fn controller_mmio_ranges(
 }
 
 /// Read it from the ACPI tables `find` returns.
-pub fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
+pub(crate) fn firmware(find: impl Fn(&[u8; 4]) -> Option<alloc::vec::Vec<u8>>) -> Firmware {
     Firmware {
         pm_timer: find(b"FACP").and_then(|t| nk_acpi::pm_timer(&t)),
         hpet: find(b"HPET").and_then(|t| nk_acpi::hpet(&t)),

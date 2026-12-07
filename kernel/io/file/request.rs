@@ -20,7 +20,7 @@ use nk_ntabi::status::*;
 const TAG_IO_WAIT: u32 = u32::from_le_bytes(*b"IoWt");
 
 /// A request that has been sent. It may be complete already.
-pub struct Pending {
+pub(crate) struct Pending {
     wait: irp::SyncWait,
 }
 
@@ -39,7 +39,7 @@ impl Buffer {
 #[cfg(feature = "selftest")]
 impl Pending {
     /// Whether the driver returned `STATUS_PENDING` for this request.
-    pub fn is_pending(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         self.wait.dispatch_status() == STATUS_PENDING
     }
 
@@ -47,7 +47,7 @@ impl Pending {
     /// ([`irp::IoCancelIrp`]). `false` if the driver had no cancel
     /// routine set: the request is past cancelling, or was never
     /// cancellable.
-    pub fn cancel(&self) -> bool {
+    pub(crate) fn cancel(&self) -> bool {
         self.wait.cancel()
     }
 }
@@ -73,7 +73,7 @@ impl Pending {
     /// wait on the completion event before freeing the IRP and returning the
     /// dispatch status, matching Windows I/O Manager behavior without UAF or
     /// bugchecking the system.
-    pub fn wait(self) -> Result<IoResult, IoError> {
+    pub(crate) fn wait(self) -> Result<IoResult, IoError> {
         self.wait_inner(false)
     }
 
@@ -283,7 +283,7 @@ unsafe fn send_referenced_with_iosb(
 
 /// Asynchronous completion target shared across async read/write and control
 /// requests.
-pub struct AsyncCompletion {
+pub(crate) struct AsyncCompletion {
     pub event_handle: Option<u64>,
     pub apc_routine: usize,
     pub apc_context: usize,
@@ -552,7 +552,7 @@ unsafe fn transfer(
 ///
 /// # Safety
 /// For `KernelMode`, `buffer` must stay valid until return.
-pub unsafe fn transfer_referenced_sync(
+pub(crate) unsafe fn transfer_referenced_sync(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
@@ -582,7 +582,7 @@ pub unsafe fn transfer_referenced_sync(
 /// # Safety
 /// `buffer` and `async_comp.iosb` must stay valid until completion.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn transfer_referenced_async(
+pub(crate) unsafe fn transfer_referenced_async(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
@@ -659,7 +659,7 @@ pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
 }
 
 /// Mode-aware `IRP_MJ_FLUSH_BUFFERS` on behalf of `rq`.
-pub fn flush_as(handle: u64, rq: &Requestor<'_>) -> Result<IoResult, IoError> {
+pub(crate) fn flush_as(handle: u64, rq: &Requestor<'_>) -> Result<IoResult, IoError> {
     // SAFETY: the request names no buffer.
     unsafe {
         send(
@@ -681,7 +681,7 @@ const TAG_COMPLETION_CTX: u32 = u32::from_le_bytes(*b"IoCc");
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
-pub unsafe fn set_completion_context(
+pub(crate) unsafe fn set_completion_context(
     rq: &Requestor<'_>,
     file: *mut FILE_OBJECT,
     port_handle: u64,
@@ -733,7 +733,7 @@ pub unsafe fn set_completion_context(
 /// # Safety
 /// As [`transfer_async`].
 #[cfg(feature = "selftest")]
-pub unsafe fn read_async(
+pub(crate) unsafe fn read_async(
     handle: u64,
     event_handle: Option<u64>,
     iosb: *mut IO_STATUS_BLOCK,
@@ -767,7 +767,7 @@ pub unsafe fn read_async(
 /// `buffer` and `iosb` must remain valid until the request completes.
 #[cfg(feature = "selftest")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn transfer_async(
+pub(crate) unsafe fn transfer_async(
     handle: u64,
     major: u8,
     event_handle: Option<u64>,
@@ -813,7 +813,7 @@ pub unsafe fn transfer_async(
 /// # Safety
 /// `iosb` and all `segs` must satisfy `rq` until the request completes.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn transfer_scatter_gather_async(
+pub(crate) unsafe fn transfer_scatter_gather_async(
     handle: u64,
     major: u8,
     event_handle: Option<u64>,
@@ -1023,7 +1023,7 @@ unsafe fn setup_control_buffers(
 /// # Safety
 /// For `KERNEL_MODE`, `input` and `output` must stay valid until return.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn control_referenced_sync(
+pub(crate) unsafe fn control_referenced_sync(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
@@ -1051,7 +1051,7 @@ pub unsafe fn control_referenced_sync(
 /// # Safety
 /// `input`, `output`, and `async_comp.iosb` must stay valid until completion.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn control_referenced_async(
+pub(crate) unsafe fn control_referenced_async(
     file_ref: ObRef<FILE_OBJECT>,
     granted: u32,
     major: u8,
@@ -1090,7 +1090,7 @@ pub unsafe fn control_referenced_async(
 /// `input`, `output`, and `iosb` must remain valid until the request completes.
 #[cfg(feature = "selftest")]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn control_async(
+pub(crate) unsafe fn control_async(
     handle: u64,
     major: u8,
     code: u32,
@@ -1135,7 +1135,7 @@ pub unsafe fn control_async(
 /// # Safety
 /// If `rq.is_kernel()`, `out_buf` must be a valid writable kernel buffer of
 /// `out_buf.len` bytes; if `rq.is_user()`, `out_buf` is probed.
-pub unsafe fn notify_directory_as(
+pub(crate) unsafe fn notify_directory_as(
     handle: u64,
     completion_filter: u32,
     watch_tree: bool,
@@ -1200,7 +1200,7 @@ pub unsafe fn notify_directory_as(
 /// # Safety
 /// `iosb` and `out_buf` must remain valid until completion (probed when `rq.is_user()`).
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn notify_directory_async(
+pub(crate) unsafe fn notify_directory_async(
     handle: u64,
     event_handle: Option<u64>,
     apc_routine: usize,
@@ -1275,7 +1275,7 @@ pub unsafe fn notify_directory_async(
 
 /// Send `IRP_MJ_LOCK_CONTROL` (`IRP_MN_LOCK` or `IRP_MN_UNLOCK_SINGLE`) on
 /// behalf of `rq`.
-pub fn lock_control_as(
+pub(crate) fn lock_control_as(
     handle: u64,
     minor: u8,
     flags: u8,
@@ -1411,7 +1411,7 @@ pub(super) unsafe fn setup_device_buffer(
 /// # Safety
 /// `buffer` must stay valid and unused until the returned request has
 /// been waited for.
-pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
+pub(crate) unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
     // SAFETY: `buffer` is a valid writable slice; the rest per the
     // contract.
     unsafe {
@@ -1427,7 +1427,7 @@ pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoEr
 
 #[cfg(feature = "selftest")]
 /// Write `buffer`.
-pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
+pub(crate) fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
     unsafe {
@@ -1448,7 +1448,7 @@ pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
 /// I/O manager cannot use fails the request with the access violation.
 /// The handle must have been granted the access to read, or to write or
 /// append.
-pub fn user_transfer(handle: u64, major: u8, buffer: Buffer) -> Result<IoResult, IoError> {
+pub(crate) fn user_transfer(handle: u64, major: u8, buffer: Buffer) -> Result<IoResult, IoError> {
     // SAFETY: a user-mode buffer is only used through checks.
     let pending = unsafe { transfer(handle, major, buffer, None, &Requestor::user()) };
     refused(pending.and_then(Pending::wait))
@@ -1512,7 +1512,7 @@ unsafe fn device_control_start_kernel(
 /// For `KERNEL_MODE`, `input` and `output` must be readable/writable as
 /// expected by the driver.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn try_fast_device_control(
+pub(crate) unsafe fn try_fast_device_control(
     file_ref: ObRef<FILE_OBJECT>,
     code: u32,
     input: Buffer,
@@ -1687,14 +1687,14 @@ mod selftest_ops {
     use crate::svc::capture::UserOutBuf;
 
     /// Open `request` under `KernelMode` for selftests.
-    pub fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
+    pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
         // SAFETY: selftest kernel-mode open helper.
         let rq = unsafe { Requestor::kernel() };
         open_for(request, &rq)
     }
 
     /// Open `request` under explicit `rq` for selftests.
-    pub fn open_for(
+    pub(crate) fn open_for(
         request: &super::super::OpenRequest<'_>,
         rq: &Requestor<'_>,
     ) -> Result<(u64, usize), NTSTATUS> {
@@ -1706,38 +1706,46 @@ mod selftest_ops {
     }
 
     /// Close a file handle opened by selftests.
-    pub fn close(handle: u64) -> NTSTATUS {
+    pub(crate) fn close(handle: u64) -> NTSTATUS {
         super::super::close_kernel_handle(handle)
     }
 
     /// Read up to `buffer.len()` bytes (selftest helper).
-    pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
         // SAFETY: the buffer is borrowed until the request has been waited for, here.
         unsafe { read_start(handle, buffer) }?.wait()
     }
 
     /// Read up to `buffer.len()` bytes at byte `offset` (selftest helper).
-    pub fn read_at(handle: u64, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn read_at(
+        handle: u64,
+        offset: i64,
+        buffer: &mut [u8],
+    ) -> Result<IoResult, IoError> {
         read_at_kernel(handle, offset, buffer)
     }
 
     /// Write `buffer` at byte `offset` (selftest helper).
-    pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
         write_at_kernel(handle, offset, buffer)
     }
 
     /// Flush buffered writes (selftest helper).
-    pub fn flush(handle: u64) -> Result<IoResult, IoError> {
+    pub(crate) fn flush(handle: u64) -> Result<IoResult, IoError> {
         flush_kernel(handle)
     }
 
     /// Set file information `class` from `input` (selftest helper).
-    pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn set_information(
+        handle: u64,
+        class: u32,
+        input: &[u8],
+    ) -> Result<IoResult, IoError> {
         super::super::set_information_kernel(handle, class, input)
     }
 
     /// Query file information `class` into `output` (selftest helper).
-    pub fn query_information(
+    pub(crate) fn query_information(
         handle: u64,
         class: u32,
         output: &mut [u8],
@@ -1746,7 +1754,7 @@ mod selftest_ops {
     }
 
     /// Query volume information `class` into `output` (selftest helper).
-    pub fn query_volume_information(
+    pub(crate) fn query_volume_information(
         handle: u64,
         class: u32,
         output: &mut [u8],
@@ -1761,7 +1769,7 @@ mod selftest_ops {
     }
 
     /// Query directory entries into `output` (selftest helper).
-    pub fn query_directory(
+    pub(crate) fn query_directory(
         handle: u64,
         class: u32,
         file_name: Option<&[u16]>,
@@ -1784,7 +1792,7 @@ mod selftest_ops {
     }
 
     /// Send a device control request and wait for it (selftest helper).
-    pub fn device_control(
+    pub(crate) fn device_control(
         handle: u64,
         code: u32,
         input: &[u8],
@@ -1798,7 +1806,7 @@ mod selftest_ops {
     /// # Safety
     /// `output` must stay valid and unused until the returned request has
     /// been waited for.
-    pub unsafe fn device_control_start(
+    pub(crate) unsafe fn device_control_start(
         handle: u64,
         code: u32,
         input: &[u8],
@@ -1809,7 +1817,7 @@ mod selftest_ops {
     }
 
     /// Send a file-system control request and wait for it (selftest helper).
-    pub fn fs_control(
+    pub(crate) fn fs_control(
         handle: u64,
         code: u32,
         input: &[u8],
@@ -1831,7 +1839,7 @@ mod selftest_ops {
     }
 
     /// Send a control request on behalf of user mode and wait for it (selftest helper).
-    pub fn user_control(
+    pub(crate) fn user_control(
         handle: u64,
         major: u8,
         code: u32,
@@ -1845,4 +1853,4 @@ mod selftest_ops {
 }
 
 #[cfg(feature = "selftest")]
-pub use selftest_ops::*;
+pub(crate) use selftest_ops::*;

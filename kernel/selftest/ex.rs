@@ -7,7 +7,7 @@ use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "ex.pushlock.words",
         "ex.pushlock.hand-over",
@@ -171,4 +171,4 @@ fn pool_raise() -> Result<(), &'static str> {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

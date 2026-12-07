@@ -23,16 +23,16 @@ use nk_mm::space::Space;
 use nk_ntabi::status::*;
 
 /// Base of per-session mapped views (x86-64 PML4 slot 498).
-pub const SESSION_VIEW_BASE: u64 = 0xFFFF_F900_0000_0000;
+pub(crate) const SESSION_VIEW_BASE: u64 = 0xFFFF_F900_0000_0000;
 /// End of per-session mapped views (256 GiB).
-pub const SESSION_VIEW_END: u64 = 0xFFFF_F940_0000_0000;
+pub(crate) const SESSION_VIEW_END: u64 = 0xFFFF_F940_0000_0000;
 /// Base of per-session loaded driver images (`win32k*.sys`, `cdd.dll`),
 /// occupying the upper 256 GiB of PML4 slot 498 so every session maps each
 /// session driver at the exact same virtual address with private writable
 /// `.data`/`.bss` frames.
-pub const SESSION_IMAGE_BASE: u64 = 0xFFFF_F940_0000_0000;
+pub(crate) const SESSION_IMAGE_BASE: u64 = 0xFFFF_F940_0000_0000;
 /// End of per-session loaded driver images (top of PML4 slot 498).
-pub const SESSION_IMAGE_END: u64 = 0xFFFF_F980_0000_0000;
+pub(crate) const SESSION_IMAGE_END: u64 = 0xFFFF_F980_0000_0000;
 
 /// Global VA allocator for per-session driver images (every session maps the
 /// same driver at the same VA inside its own `Session::pdpt`).
@@ -42,7 +42,7 @@ static SESSION_IMAGE_VA: PushLock<Space> = PushLock::ranked(
 );
 
 /// Reserve `pages` contiguous 4 KiB pages of session-image VA space.
-pub fn alloc_session_image_va(pages: usize) -> Option<u64> {
+pub(crate) fn alloc_session_image_va(pages: usize) -> Option<u64> {
     if !arch::session_space_supported() {
         return None;
     }
@@ -50,12 +50,17 @@ pub fn alloc_session_image_va(pages: usize) -> Option<u64> {
 }
 
 /// Release a previously reserved session-image VA range.
-pub fn free_session_image_va(base: u64, pages: usize) {
+pub(crate) fn free_session_image_va(base: u64, pages: usize) {
     SESSION_IMAGE_VA.lock().give_back(base, pages);
 }
 
 /// Map one 4 KiB session-image page (`va -> pa`, non-global) into `pdpt`.
-pub fn map_session_image_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+pub(crate) fn map_session_image_page(
+    pdpt: u64,
+    va: u64,
+    pa: u64,
+    prot: Prot,
+) -> Result<(), MapError> {
     if !arch::session_space_supported() {
         return Err(MapError::NoMemory);
     }
@@ -63,7 +68,7 @@ pub fn map_session_image_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result
 }
 
 /// Unmap `pages` 4 KiB session-image pages starting at `base` from `pdpt`.
-pub fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
+pub(crate) fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
     let mut any = false;
     for i in 0..pages {
         let va = base + (i * PAGE_SIZE) as u64;
@@ -77,7 +82,7 @@ pub fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
 }
 
 /// Flush TLB entries across CPUs for a newly mapped session-image range.
-pub fn flush_session_image_range(base: u64, pages: usize) {
+pub(crate) fn flush_session_image_range(base: u64, pages: usize) {
     if pages > 0 {
         arch::flush_tlb_range(base, pages);
     }
@@ -120,7 +125,7 @@ fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
 /// Tear down any remaining session-space mapped views on session exit,
 /// dropping `SessionViews` lock BEFORE unmapping or dropping section
 /// references (section teardown may invoke `IRP_MJ_CLOSE`).
-pub fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
+pub(crate) fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
     let drained: Vec<SessionView> = {
         let mut views = views_lock.lock();
         let mut out = Vec::new();
@@ -168,7 +173,7 @@ fn pt_cas_slot(table: u64, idx: usize, expected: u64, new: u64) -> Result<(), u6
 /// # Safety
 /// No live process PML4 still references `pdpt` and all session views/images
 /// have already been unmapped.
-pub unsafe fn free_session_pdpt(pdpt: u64) {
+pub(crate) unsafe fn free_session_pdpt(pdpt: u64) {
     if pdpt == 0 {
         return;
     }
@@ -203,13 +208,13 @@ struct SessionView {
 }
 
 /// Per-session VA allocator and view list, protected by `Session::views`.
-pub struct SessionViews {
+pub(crate) struct SessionViews {
     va: Space,
     mappings: Vec<SessionView>,
 }
 
 impl SessionViews {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             va: Space::new(SESSION_VIEW_BASE, SESSION_VIEW_END),
             mappings: Vec::new(),
@@ -218,7 +223,7 @@ impl SessionViews {
 
     /// Pool `(blocks, bytes)` kept by the view table itself (not active views).
     #[cfg(feature = "selftest")]
-    pub fn storage(&self) -> (usize, usize) {
+    pub(crate) fn storage(&self) -> (usize, usize) {
         let cap = self.mappings.capacity();
         if cap == 0 {
             (0, 0)
@@ -306,21 +311,21 @@ fn is_session_page_mapped(pdpt: u64, va: u64) -> bool {
 
 /// Whether `va` lies inside the per-session mapped-view range.
 #[inline]
-pub fn is_session_va(va: u64) -> bool {
+pub(crate) fn is_session_va(va: u64) -> bool {
     (SESSION_VIEW_BASE..SESSION_VIEW_END).contains(&va)
 }
 
 /// Whether `va` lies anywhere inside per-session kernel address space
 /// (mapped views or per-session driver images).
 #[inline]
-pub fn is_session_address(va: u64) -> bool {
+pub(crate) fn is_session_address(va: u64) -> bool {
     (SESSION_VIEW_BASE..SESSION_IMAGE_END).contains(&va)
 }
 
 /// Resolve a kernel-mode page fault inside per-session space when the
 /// underlying section page has already been committed (e.g. via a user-mode
 /// `NtAllocateVirtualMemory(MEM_COMMIT)` on a shared `SEC_RESERVE` section).
-pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+pub(crate) fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     if !arch::session_space_supported() || user_mode || !is_session_va(va) {
         return None;
     }
@@ -383,7 +388,7 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
 /// # Safety
 /// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`
 /// are valid writable kernel pointers; `section_offset` is null or readable.
-pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
+pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
@@ -520,7 +525,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
 ///
 /// # Safety
 /// Same as [`MmMapViewInSessionSpaceEx`].
-pub unsafe extern "C" fn MmMapViewInSessionSpace(
+pub(crate) unsafe extern "C" fn MmMapViewInSessionSpace(
     section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
@@ -531,7 +536,7 @@ pub unsafe extern "C" fn MmMapViewInSessionSpace(
 
 /// [`MmUnmapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsessionspace):
 /// unmap a view previously mapped in the current process's session space.
-pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATUS {
     if !arch::session_space_supported() {
         return STATUS_NOT_SUPPORTED;
     }
@@ -557,7 +562,10 @@ pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATU
 /// [`MmCommitSessionMappedView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-wdm-mmcommitsessionmappedview):
 /// commit backing frames for `[address, address + view_size)` inside a session
 /// view (commonly used for `SEC_RESERVE` desktop heaps).
-pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usize) -> NTSTATUS {
+pub(crate) extern "C" fn MmCommitSessionMappedView(
+    address: *mut c_void,
+    view_size: usize,
+) -> NTSTATUS {
     if !arch::session_space_supported() {
         return STATUS_NOT_SUPPORTED;
     }
@@ -659,13 +667,13 @@ static SYSTEM_VIEW_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::
 
 /// Fast lock-free check whether any global system-space views are mapped.
 #[inline]
-pub fn has_system_views() -> bool {
+pub(crate) fn has_system_views() -> bool {
     SYSTEM_VIEW_COUNT.load(Ordering::Acquire) != 0
 }
 
 /// Resolve a kernel-mode demand fault inside a `SEC_RESERVE` system-space view
 /// (`MmMapViewInSystemSpace`) once the backing section page has been committed.
-pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+pub(crate) fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     if user_mode || !has_system_views() {
         return None;
     }
@@ -719,7 +727,7 @@ pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS
 
 #[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.
-pub fn system_views_storage() -> (usize, usize) {
+pub(crate) fn system_views_storage() -> (usize, usize) {
     let cap = SYSTEM_VIEWS.lock().capacity();
     if cap == 0 {
         (0, 0)
@@ -736,7 +744,7 @@ pub fn system_views_storage() -> (usize, usize) {
 /// # Safety
 /// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
 /// are valid writable kernel pointers.
-pub unsafe extern "C" fn MmMapViewInSystemSpace(
+pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
     section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
@@ -831,7 +839,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
 ///
 /// # Safety
 /// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or readable.
-pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
+pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     section: *mut super::section::Section,
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
@@ -899,7 +907,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
 
 /// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):
 /// unmap a view mapped by [`MmMapViewInSystemSpace`].
-pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {
     let base = mapped_base.addr() as u64;
     let removed = {
         let mut views = SYSTEM_VIEWS.lock();

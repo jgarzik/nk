@@ -19,11 +19,11 @@
 //! to it, so a directory that lost its name lives on, reachable by
 //! handle alone, until it is empty.
 
-pub mod directory;
-pub mod event;
-pub mod handle;
-pub mod object;
-pub mod security;
+pub(crate) mod directory;
+pub(crate) mod event;
+pub(crate) mod handle;
+pub(crate) mod object;
+pub(crate) mod security;
 
 use crate::ex::pushlock::PushLock;
 use alloc::vec::Vec;
@@ -123,7 +123,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// The name an object called `path` has in its directory: what follows
 /// the last backslash.
-pub fn leaf(path: &[u16]) -> &[u16] {
+pub(crate) fn leaf(path: &[u16]) -> &[u16] {
     let start = path
         .iter()
         .rposition(|&c| c == u16::from(b'\\'))
@@ -132,7 +132,7 @@ pub fn leaf(path: &[u16]) -> &[u16] {
 }
 
 /// Safe wrapper around [`resolve_parent_dir`] accepting an optional [`ObRef`].
-pub fn resolve_parent_dir_ref(
+pub(crate) fn resolve_parent_dir_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
 ) -> Option<ObRef> {
@@ -145,7 +145,7 @@ pub fn resolve_parent_dir_ref(
 ///
 /// # Safety
 /// If `start` is `Some(p)`, `p` must be a live referenced directory object.
-pub unsafe fn resolve_parent_dir(start: Option<*mut u8>, path: &[u16]) -> Option<ObRef> {
+pub(crate) unsafe fn resolve_parent_dir(start: Option<*mut u8>, path: &[u16]) -> Option<ObRef> {
     if path.is_empty() {
         return None;
     }
@@ -201,7 +201,7 @@ fn record(ns: &mut Namespace, dir: DirId, body: *mut u8) -> bool {
 
 /// Make the root directory, the directories in it, and `\DosDevices`,
 /// a link to `\??` (which is `\GLOBAL??`: there is one session).
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::se::public_directory_sd().ok_or(NO_MEMORY)?;
     let bno_sd = crate::se::base_named_objects_sd().ok_or(NO_MEMORY)?;
@@ -328,7 +328,7 @@ pub fn init() -> Result<(), &'static str> {
 /// `body` is an object from `object::create_named`, made with the last
 /// component of `path` as its name. The caller holds a reference to it
 /// and calls [`remove`] before giving that reference up.
-pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
+pub(crate) unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
     match ns
         .tree
@@ -355,7 +355,7 @@ pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
 ///
 /// # Safety
 /// `body` is an object the caller holds a reference to.
-pub unsafe fn remove(body: *mut u8) -> bool {
+pub(crate) unsafe fn remove(body: *mut u8) -> bool {
     let (directory, owned_refs) = {
         let mut ns = NAMESPACE.lock();
         let mut owned_refs = 0usize;
@@ -396,7 +396,7 @@ pub unsafe fn remove(body: *mut u8) -> bool {
 ///
 /// # Safety
 /// `body` is a live referenced object kept alive until [`remove_alias`].
-pub unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
+pub(crate) unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
     match ns
         .tree
@@ -413,7 +413,7 @@ pub unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
 ///
 /// # Safety
 /// `body` is a live referenced object.
-pub unsafe fn remove_alias(path: &[u16], body: *mut u8) {
+pub(crate) unsafe fn remove_alias(path: &[u16], body: *mut u8) {
     let mut ns = NAMESPACE.lock();
     let is_matching_alias = matches!(
         ns.tree.lookup(None, path, OPTIONS),
@@ -496,7 +496,7 @@ pub(super) fn create_link_as(
 }
 
 /// One entry returned by [`list_directory`] for `NtQueryDirectoryObject`.
-pub struct DirectoryEntry {
+pub(crate) struct DirectoryEntry {
     pub name: Vec<u16>,
     pub type_name: Vec<u16>,
 }
@@ -506,7 +506,7 @@ pub struct DirectoryEntry {
 /// bounded by `avail_bytes` (or 1 entry when `single_entry` is true) so
 /// `NtQueryDirectoryObject(ReturnSingleEntry)` never snapshots the entire
 /// directory or allocates infallibly.
-pub struct DirectoryPage {
+pub(crate) struct DirectoryPage {
     pub entries: Vec<DirectoryEntry>,
     pub has_more: bool,
     pub needed_if_empty: Option<u32>,
@@ -515,7 +515,7 @@ pub struct DirectoryPage {
 /// Enumerate directory `dir` starting at index `start_idx`, collecting
 /// only the entries that fit in `avail_bytes` (with per-record overhead
 /// `rec_size`, stopping after 1 entry when `single_entry` is true).
-pub fn list_directory_page(
+pub(crate) fn list_directory_page(
     dir: &ObRef<object::DirectoryBody>,
     start_idx: usize,
     rec_size: usize,
@@ -581,7 +581,9 @@ pub fn list_directory_page(
 
 /// Snapshot `(entry_name_utf16, type_name_utf16)` for every entry currently in
 /// the namespace directory object `dir` (fallible).
-pub fn list_directory(dir: &ObRef<object::DirectoryBody>) -> Result<Vec<DirectoryEntry>, NTSTATUS> {
+pub(crate) fn list_directory(
+    dir: &ObRef<object::DirectoryBody>,
+) -> Result<Vec<DirectoryEntry>, NTSTATUS> {
     match list_directory_page(dir, 0, 0, usize::MAX, false) {
         Ok(page) => Ok(page.entries),
         Err(STATUS_NO_MORE_ENTRIES) => Ok(Vec::new()),
@@ -605,7 +607,7 @@ fn contains_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> bool {
 ///
 /// Returns `(drive_map, drive_type)` where bit `i` (`0..26`) marks drive
 /// `'A' + i` and `drive_type[i]` holds its Win32 `DRIVE_*` classification.
-pub fn query_dos_device_map() -> (u32, [u8; 32]) {
+pub(crate) fn query_dos_device_map() -> (u32, [u8; 32]) {
     const DRIVE_REMOVABLE: u8 = 2;
     const DRIVE_FIXED: u8 = 3;
     const DRIVE_CDROM: u8 = 5;
@@ -657,7 +659,7 @@ pub fn query_dos_device_map() -> (u32, [u8; 32]) {
 
 /// Make the symbolic link `path`, which leads to `target`. The target
 /// is not looked at until the link is followed.
-pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
+pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
     let Some(link) = new_link(leaf(path), target) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -690,7 +692,7 @@ pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
 
 /// Remove the symbolic link called `path`. Anything else of that name
 /// stays, and the caller is told it is no link.
-pub fn remove_link(path: &[u16]) -> NTSTATUS {
+pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
     let (link, directory) = {
         let mut ns = NAMESPACE.lock();
         match ns.tree.lookup(None, path, THE_LINK) {
@@ -727,13 +729,13 @@ pub fn remove_link(path: &[u16]) -> NTSTATUS {
 ///
 /// The path is absolute, or relative to the directory object `start`
 /// (the `RootDirectory` of `OBJECT_ATTRIBUTES`).
-pub fn lookup(start: Option<*mut u8>, path: &[u16]) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+pub(crate) fn lookup(start: Option<*mut u8>, path: &[u16]) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
     lookup_with(start, path, false)
 }
 
 /// As [`lookup`], stopping at a trailing symbolic link when `open_link` is
 /// set (`OBJ_OPENLINK`).
-pub fn lookup_with(
+pub(crate) fn lookup_with(
     start: Option<*mut u8>,
     path: &[u16],
     open_link: bool,
@@ -821,7 +823,7 @@ fn lookup_with_access(
 /// non-directory object fails with `STATUS_OBJECT_TYPE_MISMATCH` if that type
 /// has a `ParseProcedure` (device, file, key), or `STATUS_INVALID_HANDLE`
 /// otherwise.
-pub fn resolve_namespace_root(
+pub(crate) fn resolve_namespace_root(
     root: *mut core::ffi::c_void,
     name_empty: bool,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -848,7 +850,7 @@ pub fn resolve_namespace_root(
 ///
 /// # Safety
 /// `body` is a live object the caller holds a reference to.
-pub unsafe fn check_access(
+pub(crate) unsafe fn check_access(
     body: *mut u8,
     desired: u32,
     mode: crate::svc::capture::PreviousMode,
@@ -859,7 +861,7 @@ pub unsafe fn check_access(
 }
 
 /// Safe typed wrapper around [`check_access`] for an owned [`object::ObRef<T>`].
-pub fn check_access_typed<T: object::TypedBody>(
+pub(crate) fn check_access_typed<T: object::TypedBody>(
     obj: &object::ObRef<T>,
     desired: u32,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -874,7 +876,7 @@ pub fn check_access_typed<T: object::TypedBody>(
 ///
 /// # Safety
 /// `body` is a live object the caller holds a reference to.
-pub unsafe fn check_access_with_prev(
+pub(crate) unsafe fn check_access_with_prev(
     body: *mut u8,
     desired: u32,
     previously_granted: u32,
@@ -912,7 +914,7 @@ use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_OPENLINK};
 /// # Invariants
 /// - `self.0` is null or points to the parse context expected by the target
 ///   object type's `ParseProcedure` per the driver's WDK contract.
-pub struct DriverParseContext(*mut core::ffi::c_void);
+pub(crate) struct DriverParseContext(*mut core::ffi::c_void);
 
 impl DriverParseContext {
     /// Wrap a raw driver-supplied parse context pointer.
@@ -921,7 +923,7 @@ impl DriverParseContext {
     /// `ptr` must be null or match the parse context contract of the target
     /// `ObjectType`'s `ParseProcedure`.
     #[inline(always)]
-    pub unsafe fn new(ptr: *mut core::ffi::c_void) -> Self {
+    pub(crate) unsafe fn new(ptr: *mut core::ffi::c_void) -> Self {
         Self(ptr)
     }
 
@@ -934,7 +936,7 @@ impl DriverParseContext {
 /// Typed parser for NK-internal namespace sub-trees (such as registry keys),
 /// eliminating erased `*mut c_void` context casts while keeping `ob` decoupled
 /// from upper subsystems.
-pub trait TypedParser {
+pub(crate) trait TypedParser {
     /// Expected object type at the namespace parse boundary.
     fn target_type(&self) -> &'static object::ObjectType;
 
@@ -952,7 +954,7 @@ pub trait TypedParser {
 /// Typed parse context passed into [`open_by_name`] and
 /// [`open_by_name_with_state`], replacing erased `*mut c_void` casts across
 /// NK's own namespace parsers.
-pub enum ParseContext<'a, 'b> {
+pub(crate) enum ParseContext<'a, 'b> {
     /// No custom parse context (null).
     None,
     /// Typed NK-internal namespace parser (e.g. registry key open/create).
@@ -970,7 +972,7 @@ pub enum ParseContext<'a, 'b> {
 /// `SeAccessCheck` (`ObOpenObjectByName` / `ObpLookupObjectName`).
 ///
 /// Returns the opened object (referenced) and the granted access mask.
-pub fn open_by_name(
+pub(crate) fn open_by_name(
     root: nk_ntabi::ob::Handle,
     path: &[u16],
     attributes: u32,
@@ -998,7 +1000,7 @@ pub fn open_by_name(
 
 /// Safe typed wrapper around [`open_by_name`] for objects without a custom
 /// parse context.
-pub fn open_by_name_typed<T: object::TypedBody>(
+pub(crate) fn open_by_name_typed<T: object::TypedBody>(
     root: nk_ntabi::ob::Handle,
     path: &[u16],
     attributes: u32,
@@ -1030,7 +1032,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
 /// # Safety
 /// `access_state` is null or points to a valid `ACCESS_STATE`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn open_by_name_with_state(
+pub(crate) unsafe fn open_by_name_with_state(
     root: *mut core::ffi::c_void,
     path: &[u16],
     attributes: u32,
@@ -1484,13 +1486,13 @@ fn create_directory_with_sd_inner(
 ///
 /// The inner [`ObRef`] is private so callers cannot open a handle to an
 /// existing object without authorising access via [`Self::authorize`].
-pub struct UncheckedExisting<T: object::TypedBody>(ObRef<T>);
+pub(crate) struct UncheckedExisting<T: object::TypedBody>(ObRef<T>);
 
 impl<T: object::TypedBody> UncheckedExisting<T> {
     /// Check caller access against the existing object's security descriptor
     /// and `OBJ_EXCLUSIVE` state, returning the referenced object and granted
     /// access mask.
-    pub fn authorize(
+    pub(crate) fn authorize(
         self,
         desired: u32,
         rq: &crate::svc::capture::Requestor<'_>,
@@ -1506,7 +1508,7 @@ impl<T: object::TypedBody> UncheckedExisting<T> {
 /// `rollback_name` flag is set calls [`make_temporary_ref`] so a failed handle
 /// reservation or copy-out never leaves an orphan namespace entry behind.
 #[must_use = "commit a PendingName after publishing its handle, or drop it to roll back"]
-pub struct PendingName<T: object::TypedBody> {
+pub(crate) struct PendingName<T: object::TypedBody> {
     obj: ObRef<T>,
     rollback_name: bool,
 }
@@ -1514,7 +1516,7 @@ pub struct PendingName<T: object::TypedBody> {
 impl<T: object::TypedBody> PendingName<T> {
     /// Wrap an unnamed or pre-existing object (no namespace rollback on drop).
     #[inline]
-    pub fn untracked(obj: ObRef<T>) -> Self {
+    pub(crate) fn untracked(obj: ObRef<T>) -> Self {
         Self {
             obj,
             rollback_name: false,
@@ -1533,7 +1535,7 @@ impl<T: object::TypedBody> PendingName<T> {
 
     /// Disarm namespace rollback after the object's handle has been published.
     #[inline]
-    pub fn commit(mut self) {
+    pub(crate) fn commit(mut self) {
         self.rollback_name = false;
     }
 }
@@ -1557,7 +1559,7 @@ impl<T: object::TypedBody> Drop for PendingName<T> {
 
 /// Outcome of [`insert_named_typed`], distinguishing a newly inserted object
 /// from a pre-existing `OBJ_OPENIF` match that still requires an access check.
-pub enum Inserted<T: object::TypedBody> {
+pub(crate) enum Inserted<T: object::TypedBody> {
     /// The newly created object (named or unnamed).
     Created(PendingName<T>),
     /// An object of type `T` already existed under the requested name.
@@ -1568,7 +1570,7 @@ impl<T: object::TypedBody> Inserted<T> {
     /// Construct an [`Inserted::Created`] for an unnamed object that needs no
     /// namespace rollback on failure.
     #[inline]
-    pub fn unnamed(obj: ObRef<T>) -> Self {
+    pub(crate) fn unnamed(obj: ObRef<T>) -> Self {
         Self::Created(PendingName::untracked(obj))
     }
 
@@ -1578,7 +1580,7 @@ impl<T: object::TypedBody> Inserted<T> {
     /// Returns `(pending_name, granted_access, existed)`. Callers must invoke
     /// [`PendingName::commit`] once the handle is published; dropping it before
     /// commit rolls back any newly inserted namespace entry automatically.
-    pub fn authorize_or_resolve(
+    pub(crate) fn authorize_or_resolve(
         self,
         desired: u32,
         rq: &crate::svc::capture::Requestor<'_>,
@@ -1602,7 +1604,7 @@ impl<T: object::TypedBody> Inserted<T> {
 /// [`Inserted::Existing`]. When an object already exists, `obj` is dropped and
 /// callers must authorise access before opening a handle to the pre-existing
 /// object.
-pub fn insert_named_typed<T: object::TypedBody>(
+pub(crate) fn insert_named_typed<T: object::TypedBody>(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     obj: ObRef<T>,
@@ -2002,7 +2004,7 @@ pub(super) unsafe fn check_deferred_name_delete(body: *mut u8) {
 /// # Safety
 /// `body` is a directory or event object the caller holds a reference
 /// to.
-pub unsafe fn make_temporary(body: *mut u8) {
+pub(crate) unsafe fn make_temporary(body: *mut u8) {
     {
         let _ns = NAMESPACE.lock();
         // SAFETY: `body` is live and `NAMESPACE.lock()` serializes permanence.
@@ -2019,7 +2021,7 @@ pub(super) fn make_temporary_ref<T: object::TypedBody>(obj: &ObRef<T>) {
 }
 
 /// Mark a named object permanent under `NAMESPACE.lock()`.
-pub fn make_permanent(held: &ObRef) {
+pub(crate) fn make_permanent(held: &ObRef) {
     let _ns = NAMESPACE.lock();
     if held.has_name() {
         held.set_permanent(true);
@@ -2033,7 +2035,7 @@ pub fn make_permanent(held: &ObRef) {
 /// # Safety
 /// `object` is null or a live referenced object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObMakeTemporaryObject(object: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn ObMakeTemporaryObject(object: *mut core::ffi::c_void) {
     if !object.is_null() {
         // SAFETY: per the contract.
         unsafe { make_temporary(object.cast()) };
@@ -2048,7 +2050,7 @@ pub unsafe extern "C" fn ObMakeTemporaryObject(object: *mut core::ffi::c_void) {
 /// `object_name` points to a readable `UNICODE_STRING`; `object_type` is null
 /// or a valid `OBJECT_TYPE`; `object` is writable.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn ObReferenceObjectByName(
+pub(crate) unsafe extern "C" fn ObReferenceObjectByName(
     object_name: *const UNICODE_STRING,
     attributes: u32,
     access_state: *mut core::ffi::c_void,
@@ -2126,7 +2128,7 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
 /// `object_attributes` points to a readable `OBJECT_ATTRIBUTES`, `object_type`
 /// is null or a valid `OBJECT_TYPE`, and `handle_out` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObOpenObjectByName(
+pub(crate) unsafe extern "C" fn ObOpenObjectByName(
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
     object_type: *const object::ObjectType,
     access_mode: i8,
@@ -2244,7 +2246,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
 ///
 /// # Safety
 /// `body` is a live referenced object.
-pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
+pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
@@ -2400,7 +2402,7 @@ pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTST
 /// `object` is a live referenced object; `object_name_info` is null or writable
 /// for `length` bytes; `return_length` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObQueryNameString(
+pub(crate) unsafe extern "C" fn ObQueryNameString(
     object: *mut core::ffi::c_void,
     object_name_info: *mut core::ffi::c_void,
     length: u32,
@@ -2490,7 +2492,7 @@ pub unsafe extern "C" fn ObQueryNameString(
 ///
 /// # Safety
 /// `object` is a directory object nothing refers to any more.
-pub unsafe extern "C" fn directory_deleted(object: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn directory_deleted(object: *mut core::ffi::c_void) {
     let mut ns = NAMESPACE.lock();
     let Some(at) = ns
         .directories
@@ -2512,7 +2514,7 @@ pub unsafe extern "C" fn directory_deleted(object: *mut core::ffi::c_void) {
 #[cfg(feature = "selftest")]
 /// Number of entries in the namespace, the boot directories included
 /// (for leak checks, which compare).
-pub fn count() -> usize {
+pub(crate) fn count() -> usize {
     NAMESPACE.read().tree.counts().total()
 }
 
@@ -2546,7 +2548,7 @@ mod embedded_tests {
 
     /// Paths: what is missing where, what is malformed, case, collisions
     /// and the remainder below an object. Returns the look-ups made.
-    pub fn paths_test() -> Result<u32, &'static str> {
+    pub(crate) fn paths_test() -> Result<u32, &'static str> {
         const AT: &str = "\\BaseNamedObjects\\NkPaths";
         let before = (count(), pool::usage().blocks);
         let (first, second) = (named_event(AT)?, named_event(AT)?);
@@ -2649,7 +2651,7 @@ mod embedded_tests {
     /// Symbolic links: followed in the middle of a path and at its end,
     /// through the three names of the DOS-devices directory; rings and
     /// links to nothing lead nowhere. Returns the look-ups made.
-    pub fn links_test() -> Result<u32, &'static str> {
+    pub(crate) fn links_test() -> Result<u32, &'static str> {
         const TARGET: &str = "\\BaseNamedObjects\\NkTarget";
         let before = (count(), pool::usage().blocks);
         let target = named_event(TARGET)?;
@@ -2792,7 +2794,7 @@ mod embedded_tests {
     /// A named object's header leads to its name and its directory, as on
     /// Windows; an unnamed object's says it has neither; and both kinds
     /// are freed whole.
-    pub fn name_info_test() -> Result<(), &'static str> {
+    pub(crate) fn name_info_test() -> Result<(), &'static str> {
         const AT: &str = "\\KernelObjects\\NkNamed";
         let before = (count(), pool::usage().blocks);
         let (root, directory) = (find("\\"), find("\\KernelObjects"));
@@ -3237,4 +3239,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

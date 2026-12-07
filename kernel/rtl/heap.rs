@@ -147,7 +147,7 @@ fn align_up(v: usize, a: usize) -> Option<usize> {
 /// # Safety
 /// `heap_base` is null or a valid mapped virtual address range of at least
 /// `reserve_size.max(commit_size)` bytes; `parameters` is null or readable.
-pub unsafe extern "C" fn RtlCreateHeap(
+pub(crate) unsafe extern "C" fn RtlCreateHeap(
     flags: u32,
     heap_base: *mut c_void,
     reserve_size: usize,
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn RtlCreateHeap(
 ///
 /// # Safety
 /// `heap_handle` was returned by [`RtlCreateHeap`].
-pub unsafe extern "C" fn RtlAllocateHeap(
+pub(crate) unsafe extern "C" fn RtlAllocateHeap(
     heap_handle: *mut c_void,
     flags: u32,
     size: usize,
@@ -413,7 +413,7 @@ pub unsafe extern "C" fn RtlAllocateHeap(
 /// # Safety
 /// `heap_handle` was returned by [`RtlCreateHeap`]; `base_address` is null or
 /// a live allocation from `heap_handle`.
-pub unsafe extern "C" fn RtlFreeHeap(
+pub(crate) unsafe extern "C" fn RtlFreeHeap(
     heap_handle: *mut c_void,
     _flags: u32,
     base_address: *mut c_void,
@@ -462,7 +462,7 @@ pub unsafe extern "C" fn RtlFreeHeap(
 ///
 /// # Safety
 /// `heap_handle` was returned by [`RtlCreateHeap`] and is not used afterwards.
-pub unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void {
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }

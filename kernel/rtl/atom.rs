@@ -56,7 +56,7 @@ unsafe fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
 /// # Safety
 /// `atom_name` is either an integer atom encoded as a pointer (`< 0x10000`) or
 /// a NUL-terminated UTF-16 string; `atom` is null or writable.
-pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16) -> u8 {
+pub(crate) unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16) -> u8 {
     let addr = atom_name.addr();
     if addr == 0 {
         return 0;
@@ -89,7 +89,7 @@ pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16
 ///
 /// # Safety
 /// `atom_table_handle` is readable and writable.
-pub unsafe extern "C" fn RtlCreateAtomTableEx(
+pub(crate) unsafe extern "C" fn RtlCreateAtomTableEx(
     _number_of_buckets: u32,
     tag: u32,
     atom_table_handle: *mut *mut c_void,
@@ -122,7 +122,7 @@ pub unsafe extern "C" fn RtlCreateAtomTableEx(
 ///
 /// # Safety
 /// `atom_table_handle` is readable and writable.
-pub unsafe extern "C" fn RtlCreateAtomTable(
+pub(crate) unsafe extern "C" fn RtlCreateAtomTable(
     number_of_buckets: u32,
     atom_table_handle: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn RtlCreateAtomTable(
 /// # Safety
 /// `atom_table_handle` must be a live handle returned by `RtlCreateAtomTable{,Ex}`
 /// and not used afterwards.
-pub unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> NTSTATUS {
     if atom_table_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> 
 ///
 /// # Safety
 /// `atom_table_handle` is a live atom table; `atom_name` and `atom` follow NT ABI.
-pub unsafe extern "C" fn RtlAddAtomToAtomTableEx(
+pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTableEx(
     atom_table_handle: *mut c_void,
     atom_name: *const u16,
     atom: *mut u16,
@@ -190,7 +190,7 @@ pub unsafe extern "C" fn RtlAddAtomToAtomTableEx(
 ///
 /// # Safety
 /// Same as [`RtlAddAtomToAtomTableEx`].
-pub unsafe extern "C" fn RtlAddAtomToAtomTable(
+pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTable(
     atom_table_handle: *mut c_void,
     atom_name: *const u16,
     atom: *mut u16,
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn RtlAddAtomToAtomTable(
 ///
 /// # Safety
 /// `atom_table_handle` is a live atom table; `atom_name` and `atom` follow NT ABI.
-pub unsafe extern "C" fn RtlLookupAtomInAtomTable(
+pub(crate) unsafe extern "C" fn RtlLookupAtomInAtomTable(
     atom_table_handle: *mut c_void,
     atom_name: *const u16,
     atom: *mut u16,
@@ -246,7 +246,7 @@ pub unsafe extern "C" fn RtlLookupAtomInAtomTable(
 ///
 /// # Safety
 /// `atom_table_handle` is a live atom table.
-pub unsafe extern "C" fn RtlPinAtomInAtomTable(
+pub(crate) unsafe extern "C" fn RtlPinAtomInAtomTable(
     atom_table_handle: *mut c_void,
     atom: u16,
 ) -> NTSTATUS {
@@ -267,7 +267,7 @@ pub unsafe extern "C" fn RtlPinAtomInAtomTable(
 ///
 /// # Safety
 /// `atom_table_handle` is a live atom table.
-pub unsafe extern "C" fn RtlDeleteAtomFromAtomTable(
+pub(crate) unsafe extern "C" fn RtlDeleteAtomFromAtomTable(
     atom_table_handle: *mut c_void,
     atom: u16,
 ) -> NTSTATUS {
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn RtlDeleteAtomFromAtomTable(
 ///
 /// # Safety
 /// Output pointers are null or valid writable pointers per NT ABI.
-pub unsafe extern "C" fn RtlQueryAtomInAtomTable(
+pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
     atom_table_handle: *mut c_void,
     atom: u16,
     ref_count: *mut u32,

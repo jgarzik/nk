@@ -402,7 +402,7 @@ unsafe fn remove_entry(node: *mut NotifyChange) {
 ///
 /// # Safety
 /// `sync` is writable.
-pub unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
     let object = pool::alloc(size_of::<Sync>(), TAG).cast::<Sync>();
     // SAFETY: per caller contract; `object` is a fresh pool block.
     unsafe {
@@ -420,7 +420,7 @@ pub unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
 ///
 /// # Safety
 /// `sync` points to null or an unheld `REAL_NOTIFY_SYNC`.
-pub unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_void) {
     // SAFETY: per caller contract.
     unsafe {
         let object = sync.read_unaligned();
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_void) {
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,
@@ -474,7 +474,7 @@ pub unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,
@@ -632,7 +632,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,
@@ -715,7 +715,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFullReportChange(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFullReportChange(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     full_target_name: *const UNICODE_STRING,
@@ -750,7 +750,7 @@ pub unsafe extern "C" fn FsRtlNotifyFullReportChange(
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     full_target_name: *const UNICODE_STRING,
@@ -960,7 +960,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlNotifyFilterReportChangeLiteEx(
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChangeLiteEx(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     full_target_name: *const UNICODE_STRING,
@@ -995,7 +995,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChangeLiteEx(
 ///
 /// # Safety
 /// Caller supplies valid `notify_sync` and `notify_list`.
-pub unsafe extern "C" fn FsRtlNotifyCleanup(
+pub(crate) unsafe extern "C" fn FsRtlNotifyCleanup(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,

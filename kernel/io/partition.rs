@@ -154,7 +154,7 @@ fn query_sector_size(dev: &DevPtr<'_>) -> u64 {
 /// # Safety
 /// `device_object` is null or a live `DEVICE_OBJECT`; `partition_buffer` is
 /// null or writable.
-pub unsafe extern "C" fn IoReadPartitionTableEx(
+pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     device_object: *mut DEVICE_OBJECT,
     partition_buffer: *mut *mut c_void,
 ) -> NTSTATUS {

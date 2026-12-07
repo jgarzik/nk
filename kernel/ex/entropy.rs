@@ -154,7 +154,7 @@ static CSPRNG: SpinLock<Csprng> = SpinLock::new(Rank::Entropy, Csprng::new());
 /// Seed the kernel CSPRNG early in boot directly from `BootInfo.entropy`
 /// (read-only, without consuming or wiping the loader's `BOOT_ENTROPY_LDR_RESULT`
 /// so `cng.sys` still observes it intact once) plus boot time and CPU counter.
-pub fn seed_csprng(info: &BootInfo) {
+pub(crate) fn seed_csprng(info: &BootInfo) {
     let mut rng = CSPRNG.lock();
     let mut header_mix = [0u8; 24];
     header_mix[0..8].copy_from_slice(&info.boot_time.to_le_bytes());
@@ -181,19 +181,19 @@ pub fn seed_csprng(info: &BootInfo) {
 }
 
 /// Fill `dst` with cryptographically strong pseudo-random bytes from the kernel CSPRNG.
-pub fn random_bytes(dst: &mut [u8]) {
+pub(crate) fn random_bytes(dst: &mut [u8]) {
     CSPRNG.lock().fill(dst);
 }
 
 /// Draw a 32-bit random value from the kernel CSPRNG.
-pub fn random_u32() -> u32 {
+pub(crate) fn random_u32() -> u32 {
     let mut buf = [0u8; 4];
     random_bytes(&mut buf);
     u32::from_le_bytes(buf)
 }
 
 /// Draw a 64-bit random value from the kernel CSPRNG.
-pub fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut buf = [0u8; 8];
     random_bytes(&mut buf);
     u64::from_le_bytes(buf)
@@ -201,7 +201,7 @@ pub fn random_u64() -> u64 {
 
 /// Take the loader's block. A loader that gathered nothing hands none,
 /// and every query then fails as a second one does.
-pub fn init(info: &BootInfo) {
+pub(crate) fn init(info: &BootInfo) {
     if info.entropy != 0 {
         let block = crate::mm::phys_to_virt(info.entropy).cast::<BOOT_ENTROPY_LDR_RESULT>();
         BLOCK.store(block, Ordering::Release);
@@ -211,7 +211,7 @@ pub fn init(info: &BootInfo) {
 /// `ExQueryBootEntropyInformation`: the first call copies the head of
 /// the loader's block into `buffer` (when provided) and wipes it;
 /// any other call is `STATUS_UNSUCCESSFUL`.
-pub fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>) -> NTSTATUS {
+pub(crate) fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>) -> NTSTATUS {
     let block = BLOCK.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if block.is_null() {
         return STATUS_UNSUCCESSFUL;
@@ -241,6 +241,6 @@ pub fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>) ->
 
 /// Wipe the head of the loader's block if no one has asked for it:
 /// what Windows does once its boot and system drivers have started.
-pub fn wipe() {
+pub(crate) fn wipe() {
     let _ = query(None);
 }

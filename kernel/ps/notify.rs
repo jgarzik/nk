@@ -172,7 +172,7 @@ fn set_process(routine: usize, flags: u32) -> NTSTATUS {
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE` function pointer that
 /// remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
     routine: *mut c_void,
     remove: u8,
 ) -> NTSTATUS {
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
 /// that remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
     routine: *mut c_void,
     remove: u8,
 ) -> NTSTATUS {
@@ -198,7 +198,7 @@ const NOTIFY_SUBSYSTEMS: u32 = 0;
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
 /// that remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
     notify_type: u32,
     routine: *mut c_void,
     remove: u8,
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
 /// # Safety
 /// `routine` must be a valid `PCREATE_THREAD_NOTIFY_ROUTINE` function pointer
 /// that remains mapped until removed via [`PsRemoveCreateThreadNotifyRoutine`].
-pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.thread.iter_mut().find(|slot| slot.is_none()) {
@@ -232,7 +232,7 @@ pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) ->
 }
 
 /// [`PsRemoveCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremovecreatethreadnotifyroutine).
-pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let wanted = routine.addr();
     let removed = {
         let mut tables = TABLES.lock();
@@ -258,7 +258,7 @@ static IMAGE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomic
 /// Fast lock-free check for whether any `PsSetLoadImageNotifyRoutine` callback
 /// is currently registered.
 #[inline]
-pub fn has_image_callbacks() -> bool {
+pub(crate) fn has_image_callbacks() -> bool {
     IMAGE_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
@@ -267,7 +267,7 @@ pub fn has_image_callbacks() -> bool {
 /// # Safety
 /// `routine` must be a valid `PLOAD_IMAGE_NOTIFY_ROUTINE` function pointer
 /// that remains mapped until removed via [`PsRemoveLoadImageNotifyRoutine`].
-pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.image.iter_mut().find(|slot| slot.is_none()) {
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NT
 }
 
 /// [`PsRemoveLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremoveloadimagenotifyroutine).
-pub extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let wanted = routine.addr();
     let removed = {
         let mut tables = TABLES.lock();
@@ -334,7 +334,7 @@ fn snapshot_acquired<T: Copy + PartialEq>(
 /// `create_info` (if `Some`) and its embedded `UNICODE_STRING` pointers are valid
 /// for the call.
 #[allow(dead_code)]
-pub unsafe fn dispatch_process(
+pub(crate) unsafe fn dispatch_process(
     process: &super::process::Process,
     parent_pid: u64,
     pid: u64,
@@ -412,7 +412,7 @@ pub unsafe fn dispatch_process(
 
 /// Dispatch registered thread-creation or thread-exit notify routines at `PASSIVE_LEVEL`.
 #[allow(dead_code)]
-pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
+pub(crate) fn dispatch_thread(pid: u64, tid: u64, create: bool) {
     let (mut snapshot, count) = {
         let tables = TABLES.lock();
         snapshot_acquired(&tables.thread)
@@ -448,7 +448,7 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
 
 /// Check whether any registered process, thread, or image-load notify routine
 /// points into `[base, end)`. Returns the count of surviving pointers.
-pub fn check_range_unused(base: u64, end: u64) -> usize {
+pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     let in_range = |addr: usize| {
         let a = addr as u64;
         a >= base && a < end
@@ -474,7 +474,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
 }
 
 /// Parameters for [`notify_image_load`].
-pub struct ImageLoadInfo<'a> {
+pub(crate) struct ImageLoadInfo<'a> {
     pub name_utf16: &'a [u16],
     pub pid: u64,
     pub base: u64,
@@ -484,7 +484,7 @@ pub struct ImageLoadInfo<'a> {
 
 /// Safe convenience wrapper to dispatch registered load-image callbacks at
 /// `PASSIVE_LEVEL` when an image is loaded (driver or `SEC_IMAGE` view).
-pub fn notify_image_load(load: ImageLoadInfo<'_>) {
+pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     if !has_image_callbacks() {
         return;
     }
@@ -513,7 +513,7 @@ pub fn notify_image_load(load: ImageLoadInfo<'_>) {
 ///
 /// # Safety
 /// `full_image_name` (if non-null) and `image_info` are valid for the call.
-pub unsafe fn dispatch_image(
+pub(crate) unsafe fn dispatch_image(
     full_image_name: *const UNICODE_STRING,
     pid: u64,
     image_info: *const IMAGE_INFO,

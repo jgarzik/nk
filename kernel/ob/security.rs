@@ -47,7 +47,7 @@ static STORE: SpinLock<Store> = SpinLock::new(Rank::Descriptors, Store::new());
 
 #[cfg(feature = "selftest")]
 /// Descriptors stored.
-pub fn stored() -> usize {
+pub(crate) fn stored() -> usize {
     STORE.lock().len()
 }
 
@@ -123,7 +123,7 @@ unsafe fn release_many(descriptor: *mut u8, count: usize) {
 /// # Safety
 /// `descriptor` came from [`reference`] (or was an object's own) and
 /// the caller owns one of its references.
-pub unsafe fn release(descriptor: *mut u8) {
+pub(crate) unsafe fn release(descriptor: *mut u8) {
     // SAFETY: per the contract.
     unsafe { release_many(descriptor, 1) };
 }
@@ -140,7 +140,7 @@ pub unsafe fn release(descriptor: *mut u8) {
 /// # Safety
 /// `input` points to a self-relative security descriptor; `output`
 /// points to room for a pointer.
-pub unsafe extern "C" fn ObLogSecurityDescriptor(
+pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
     input: *const c_void,
     output: *mut *mut c_void,
     ref_bias: u32,
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn ObLogSecurityDescriptor(
 /// # Safety
 /// `descriptor` is a stored descriptor the caller holds a reference
 /// to.
-pub unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
+pub(crate) unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
     if descriptor.is_null() || count == 0 {
         return;
     }
@@ -186,7 +186,10 @@ pub unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, 
 /// # Safety
 /// `descriptor` is a stored descriptor and the caller owns `count` of
 /// its references.
-pub unsafe extern "C" fn ObDereferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
+pub(crate) unsafe extern "C" fn ObDereferenceSecurityDescriptor(
+    descriptor: *mut c_void,
+    count: u32,
+) {
     if descriptor.is_null() || count == 0 {
         return;
     }
@@ -227,7 +230,7 @@ unsafe fn locked<R>(body: *mut u8, f: impl FnOnce(*mut *mut c_void) -> R) -> R {
 /// # Safety
 /// `body` is a live object the caller holds a reference to; the IRQL
 /// is at most `DISPATCH_LEVEL`.
-pub unsafe fn set(body: *mut u8, descriptor: &[u8]) -> bool {
+pub(crate) unsafe fn set(body: *mut u8, descriptor: &[u8]) -> bool {
     // SAFETY: the slice is readable for its length.
     let Some(new) = (unsafe { log(descriptor.as_ptr(), descriptor.len(), 1) }) else {
         return false;
@@ -244,7 +247,7 @@ pub unsafe fn set(body: *mut u8, descriptor: &[u8]) -> bool {
 }
 
 /// Safe typed wrapper around [`set`] for an owned [`object::ObRef<T>`].
-pub fn set_typed<T: object::TypedBody>(obj: &object::ObRef<T>, descriptor: &[u8]) -> bool {
+pub(crate) fn set_typed<T: object::TypedBody>(obj: &object::ObRef<T>, descriptor: &[u8]) -> bool {
     // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
     unsafe { set(obj.as_ptr().cast(), descriptor) }
 }
@@ -257,7 +260,7 @@ pub fn set_typed<T: object::TypedBody>(obj: &object::ObRef<T>, descriptor: &[u8]
 /// # Safety
 /// `body` is a live object the caller holds a reference to; the IRQL is at
 /// most `DISPATCH_LEVEL`.
-pub unsafe fn compare_and_set(
+pub(crate) unsafe fn compare_and_set(
     body: *mut u8,
     expected: *mut u8,
     descriptor: &[u8],
@@ -304,7 +307,7 @@ pub unsafe fn compare_and_set(
 ///   reference count released by `Drop`.
 /// - Stored descriptors are immutable while referenced.
 #[must_use = "dropping SdRef immediately releases the security descriptor reference"]
-pub struct SdRef(*mut u8);
+pub(crate) struct SdRef(*mut u8);
 
 impl SdRef {
     /// Obtain a counted reference to `body`'s stored security descriptor, or
@@ -313,7 +316,7 @@ impl SdRef {
     /// # Safety
     /// `body` is a live object the caller holds a reference to; IRQL <= `DISPATCH_LEVEL`.
     #[inline]
-    pub unsafe fn get(body: *mut u8) -> Option<Self> {
+    pub(crate) unsafe fn get(body: *mut u8) -> Option<Self> {
         // SAFETY: per the contract.
         let p = unsafe { reference(body) };
         if p.is_null() { None } else { Some(Self(p)) }
@@ -321,7 +324,7 @@ impl SdRef {
 
     /// Borrow the immutable self-relative security descriptor bytes.
     #[inline]
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `self` owns a positive reference to this immutable stored
         // descriptor for the lifetime of `&self`.
         unsafe { Entry::descriptor_bytes(self.0) }
@@ -341,7 +344,7 @@ impl Drop for SdRef {
 ///
 /// # Safety
 /// As [`set`].
-pub unsafe fn reference(body: *mut u8) -> *mut u8 {
+pub(crate) unsafe fn reference(body: *mut u8) -> *mut u8 {
     // SAFETY: per the contract; the object's own reference keeps the
     // descriptor while the lock is held.
     unsafe {
@@ -370,12 +373,12 @@ pub(super) unsafe fn object_freed(body: *mut u8) {
 }
 
 /// `SECURITY_OPERATION_CODE` values passed to `ObjectType::security_procedure`.
-pub const SET_SECURITY_DESCRIPTOR: u32 = 0;
-pub const QUERY_SECURITY_DESCRIPTOR: u32 = 1;
-pub const DELETE_SECURITY_DESCRIPTOR: u32 = 2;
-pub const ASSIGN_SECURITY_DESCRIPTOR: u32 = 3;
+pub(crate) const SET_SECURITY_DESCRIPTOR: u32 = 0;
+pub(crate) const QUERY_SECURITY_DESCRIPTOR: u32 = 1;
+pub(crate) const DELETE_SECURITY_DESCRIPTOR: u32 = 2;
+pub(crate) const ASSIGN_SECURITY_DESCRIPTOR: u32 = 3;
 /// `OWNER | GROUP | DACL | SACL | LABEL` security information bits.
-pub const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
+pub(crate) const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
 
 /// Query an object's security descriptor via its registered
 /// `OB_SECURITY_METHOD` (`QUERY_SECURITY_DESCRIPTOR`). Returns `Ok(None)` when
@@ -383,7 +386,7 @@ pub const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
 ///
 /// # Safety
 /// `body` must be a live referenced object compatible with `proc`.
-pub unsafe fn query_via_procedure(
+pub(crate) unsafe fn query_via_procedure(
     body: *mut u8,
     proc: crate::ke::seh::DriverFn<object::OB_SECURITY_METHOD>,
     information: u32,
@@ -481,7 +484,7 @@ pub unsafe fn query_via_procedure(
 ///
 /// # Safety
 /// `body` must be a live referenced kernel object.
-pub unsafe fn with_object_sd<R>(
+pub(crate) unsafe fn with_object_sd<R>(
     body: *mut u8,
     f: impl FnOnce(Option<&[u8]>) -> R,
 ) -> Result<R, NTSTATUS> {
@@ -507,7 +510,7 @@ pub unsafe fn with_object_sd<R>(
 /// # Safety
 /// `object` is a live referenced object; `security_descriptor` and
 /// `memory_allocated` are writable.
-pub unsafe extern "C" fn ObGetObjectSecurity(
+pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
     object: *mut c_void,
     security_descriptor: *mut *mut c_void,
     memory_allocated: *mut u8,
@@ -559,7 +562,7 @@ pub unsafe extern "C" fn ObGetObjectSecurity(
 /// # Safety
 /// `security_descriptor` and `memory_allocated` came from a matching
 /// `ObGetObjectSecurity` call.
-pub unsafe extern "C" fn ObReleaseObjectSecurity(
+pub(crate) unsafe extern "C" fn ObReleaseObjectSecurity(
     security_descriptor: *mut c_void,
     memory_allocated: u8,
 ) {
@@ -625,7 +628,7 @@ mod embedded_tests {
     /// are, give one stored copy, counted; other bytes another; the copy
     /// goes with its last reference and not before. Returns the
     /// descriptors logged.
-    pub fn store_test() -> Result<u32, &'static str> {
+    pub(crate) fn store_test() -> Result<u32, &'static str> {
         let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
         let elsewhere = first.clone();
         let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
@@ -700,7 +703,7 @@ mod embedded_tests {
     /// Threads on every processor log and let go of the same descriptor at
     /// once: while any holds it they all hold one copy, and it is gone
     /// when the last lets go. Returns the descriptors logged.
-    pub fn store_smp_test() -> Result<u32, &'static str> {
+    pub(crate) fn store_smp_test() -> Result<u32, &'static str> {
         use crate::ke::thread;
         const ROUNDS: u32 = 2000;
         fn body(_: usize) {
@@ -755,7 +758,7 @@ mod embedded_tests {
     /// it; a reader's reference outlives a replacement; the object's going
     /// frees what it carried; and objects with equal descriptors share one
     /// stored copy.
-    pub fn self_test() -> Result<(), &'static str> {
+    pub(crate) fn self_test() -> Result<(), &'static str> {
         use nk_ntabi::ob::{OBJECT_BODY, OBJECT_HEADER};
         let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
         let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
@@ -833,4 +836,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

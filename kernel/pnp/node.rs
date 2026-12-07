@@ -31,7 +31,7 @@ use nk_ntabi::pnp::DEVICE_NODE;
 /// Replaces raw `usize` PDO handles so every PnP node, queued action, query,
 /// and device-relations builder carries a live OB reference by type.
 #[derive(Clone)]
-pub struct Pdo(ObRef<DEVICE_OBJECT>);
+pub(crate) struct Pdo(ObRef<DEVICE_OBJECT>);
 
 impl Pdo {
     /// Take ownership of an existing OB reference on `ptr`.
@@ -40,7 +40,7 @@ impl Pdo {
     /// `ptr` is a live `DEVICE_OBJECT` whose caller owns one OB reference to
     /// transfer into `Self`.
     #[inline]
-    pub unsafe fn adopt(ptr: *mut DEVICE_OBJECT) -> Self {
+    pub(crate) unsafe fn adopt(ptr: *mut DEVICE_OBJECT) -> Self {
         // SAFETY: caller transfers one live `DEVICE_OBJECT` reference.
         Self(unsafe { ObRef::adopt_typed(ptr) })
     }
@@ -50,33 +50,33 @@ impl Pdo {
     /// # Safety
     /// `ptr` is a live `DEVICE_OBJECT` with non-zero reference count.
     #[inline]
-    pub unsafe fn reference(ptr: *mut DEVICE_OBJECT) -> Self {
+    pub(crate) unsafe fn reference(ptr: *mut DEVICE_OBJECT) -> Self {
         // SAFETY: caller proves `ptr` is a live `DEVICE_OBJECT`.
         Self(unsafe { ObRef::new_typed(ptr) })
     }
 
     /// Raw typed pointer to the referenced `DEVICE_OBJECT`.
     #[inline]
-    pub fn as_ptr(&self) -> *mut DEVICE_OBJECT {
+    pub(crate) fn as_ptr(&self) -> *mut DEVICE_OBJECT {
         self.0.as_ptr()
     }
 
     /// Numeric address of the `DEVICE_OBJECT` (opaque key for tree/dependency tables).
     #[inline]
-    pub fn addr(&self) -> usize {
+    pub(crate) fn addr(&self) -> usize {
         self.0.as_ptr().addr()
     }
 
     /// Consume `self` and return the raw `DEVICE_OBJECT` pointer, transferring
     /// ownership of its OB reference to the caller.
     #[inline]
-    pub fn into_raw(self) -> *mut DEVICE_OBJECT {
+    pub(crate) fn into_raw(self) -> *mut DEVICE_OBJECT {
         self.0.into_typed_raw()
     }
 
     /// Borrow the underlying typed OB reference.
     #[inline]
-    pub fn as_ob_ref(&self) -> &ObRef<DEVICE_OBJECT> {
+    pub(crate) fn as_ob_ref(&self) -> &ObRef<DEVICE_OBJECT> {
         &self.0
     }
 }
@@ -98,7 +98,7 @@ impl core::fmt::Debug for Pdo {
 
 /// How far a device has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
+pub(crate) enum State {
     /// Reported by its bus; nothing has been asked of it.
     New,
     /// Its identifiers are known and its key exists; its drivers have
@@ -122,25 +122,25 @@ pub enum State {
 /// Windows' problem codes
 /// ([`CM_PROB_*`](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/device-manager-error-messages)),
 /// those NK gives.
-pub const PROBLEM_NONE: u32 = 0;
-pub const CM_PROB_OUT_OF_MEMORY: u32 = 3;
-pub const CM_PROB_INVALID_DATA: u32 = 9;
-pub const CM_PROB_FAILED_START: u32 = 10;
-pub const CM_PROB_NORMAL_CONFLICT: u32 = 12;
-pub const CM_PROB_WILL_BE_REMOVED: u32 = 21;
-pub const CM_PROB_FAILED_INSTALL: u32 = 28;
-pub const CM_PROB_FAILED_ADD: u32 = 31;
-pub const CM_PROB_DISABLED_SERVICE: u32 = 32;
-pub const CM_PROB_NEED_CLASS_CONFIG: u32 = 56;
-pub const CM_PROB_FAILED_DRIVER_ENTRY: u32 = 37;
-pub const CM_PROB_DRIVER_FAILED_LOAD: u32 = 39;
-pub const CM_PROB_DUPLICATE_DEVICE: u32 = 42;
-pub const CM_PROB_FAILED_POST_START: u32 = 43;
-pub const CM_PROB_WAITING_ON_DEPENDENCY: u32 = 51;
+pub(crate) const PROBLEM_NONE: u32 = 0;
+pub(crate) const CM_PROB_OUT_OF_MEMORY: u32 = 3;
+pub(crate) const CM_PROB_INVALID_DATA: u32 = 9;
+pub(crate) const CM_PROB_FAILED_START: u32 = 10;
+pub(crate) const CM_PROB_NORMAL_CONFLICT: u32 = 12;
+pub(crate) const CM_PROB_WILL_BE_REMOVED: u32 = 21;
+pub(crate) const CM_PROB_FAILED_INSTALL: u32 = 28;
+pub(crate) const CM_PROB_FAILED_ADD: u32 = 31;
+pub(crate) const CM_PROB_DISABLED_SERVICE: u32 = 32;
+pub(crate) const CM_PROB_NEED_CLASS_CONFIG: u32 = 56;
+pub(crate) const CM_PROB_FAILED_DRIVER_ENTRY: u32 = 37;
+pub(crate) const CM_PROB_DRIVER_FAILED_LOAD: u32 = 39;
+pub(crate) const CM_PROB_DUPLICATE_DEVICE: u32 = 42;
+pub(crate) const CM_PROB_FAILED_POST_START: u32 = 43;
+pub(crate) const CM_PROB_WAITING_ON_DEPENDENCY: u32 = 51;
 
 /// What a bus driver answered `IRP_MN_QUERY_BUS_INFORMATION` with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BusInformation {
+pub(crate) struct BusInformation {
     pub bus_type: [u8; 16],
     pub legacy_bus_type: u32,
     pub bus_number: u32,
@@ -148,7 +148,7 @@ pub struct BusInformation {
 
 /// One device.
 #[derive(Debug, Clone)]
-pub struct Node {
+pub(crate) struct Node {
     /// Owned reference to this node's physical device object.
     pdo: Pdo,
     /// The parent's device, or zero for the root.
@@ -215,24 +215,24 @@ pub struct Node {
 impl Node {
     /// Numeric address of this node's physical device object (read-only key).
     #[inline]
-    pub fn pdo(&self) -> usize {
+    pub(crate) fn pdo(&self) -> usize {
         self.pdo.addr()
     }
 
     /// Borrow the owned reference to this node's physical device object.
     #[inline]
-    pub fn pdo_ref(&self) -> &Pdo {
+    pub(crate) fn pdo_ref(&self) -> &Pdo {
         &self.pdo
     }
 
     /// Address of this node's driver-visible `DEVICE_NODE` block (read-only).
     #[inline]
     #[allow(dead_code)]
-    pub fn visible(&self) -> usize {
+    pub(crate) fn visible(&self) -> usize {
         self.visible
     }
 
-    pub fn new(pdo: Pdo, parent: usize, level: u32) -> Self {
+    pub(crate) fn new(pdo: Pdo, parent: usize, level: u32) -> Self {
         Self {
             pdo,
             parent,
@@ -284,7 +284,7 @@ const TAG: u32 = u32::from_le_bytes(*b"PpDn");
 /// its `DEVICE_NODE`, linked in as its parent's last child. `None` if
 /// there is no memory or the device has a node already (dropping `node`
 /// outside `TREE.lock()`).
-pub fn insert(mut node: Node) -> Option<usize> {
+pub(crate) fn insert(mut node: Node) -> Option<usize> {
     let pdo_addr = node.pdo.addr();
     let pdo_ptr = node.pdo.as_ptr();
     let parent = node.parent;
@@ -336,7 +336,7 @@ pub fn insert(mut node: Node) -> Option<usize> {
 /// parent's children, and free its `DEVICE_NODE`. Its own children are
 /// the caller's to have taken out first, and the device's `DeviceNode`
 /// field the caller's to have cleared.
-pub fn remove(pdo: usize) -> Option<Node> {
+pub(crate) fn remove(pdo: usize) -> Option<Node> {
     let mut tree = TREE.lock();
     let at = tree.iter().position(|node| node.pdo.addr() == pdo)?;
     let node = tree.swap_remove(at);
@@ -383,7 +383,7 @@ pub fn remove(pdo: usize) -> Option<Node> {
 }
 
 /// Run `f` on the node of the device `pdo`. `None` if it has none.
-pub fn with<R>(pdo: usize, f: impl FnOnce(&mut Node) -> R) -> Option<R> {
+pub(crate) fn with<R>(pdo: usize, f: impl FnOnce(&mut Node) -> R) -> Option<R> {
     let mut tree = TREE.lock();
     tree.iter_mut()
         .find(|node| node.pdo.addr() == pdo)
@@ -391,12 +391,12 @@ pub fn with<R>(pdo: usize, f: impl FnOnce(&mut Node) -> R) -> Option<R> {
 }
 
 /// A copy of the node of the device `pdo`.
-pub fn get(pdo: usize) -> Option<Node> {
+pub(crate) fn get(pdo: usize) -> Option<Node> {
     with(pdo, |node| node.clone())
 }
 
 /// Clone the owned [`Pdo`] reference for `pdo_addr` if present in the tree.
-pub fn find_pdo(pdo_addr: usize) -> Option<Pdo> {
+pub(crate) fn find_pdo(pdo_addr: usize) -> Option<Pdo> {
     let tree = TREE.lock();
     tree.iter()
         .find(|node| node.pdo.addr() == pdo_addr)
@@ -404,7 +404,7 @@ pub fn find_pdo(pdo_addr: usize) -> Option<Pdo> {
 }
 
 /// Clone owned [`Pdo`] references for every child currently listed under `parent`.
-pub fn children_pdos(parent: usize) -> Vec<Pdo> {
+pub(crate) fn children_pdos(parent: usize) -> Vec<Pdo> {
     let tree = TREE.lock();
     let Some(node) = tree.iter().find(|n| n.pdo.addr() == parent) else {
         return Vec::new();
@@ -420,7 +420,7 @@ pub fn children_pdos(parent: usize) -> Vec<Pdo> {
 }
 
 /// The device whose instance path is `instance`, letter case aside.
-pub fn by_instance(instance: &str) -> Option<usize> {
+pub(crate) fn by_instance(instance: &str) -> Option<usize> {
     let tree = TREE.lock();
     tree.iter()
         .find(|node| node.instance.eq_ignore_ascii_case(instance))
@@ -428,7 +428,7 @@ pub fn by_instance(instance: &str) -> Option<usize> {
 }
 
 /// The devices of every node, parents before their children.
-pub fn all() -> Vec<usize> {
+pub(crate) fn all() -> Vec<usize> {
     let tree = TREE.lock();
     let mut order = Vec::new();
     let mut next: Vec<usize> = tree
@@ -446,7 +446,7 @@ pub fn all() -> Vec<usize> {
 }
 
 /// Owned [`Pdo`] handles for every node, parents before their children.
-pub fn all_pdos() -> Vec<Pdo> {
+pub(crate) fn all_pdos() -> Vec<Pdo> {
     let tree = TREE.lock();
     let mut order = Vec::new();
     let mut next: Vec<usize> = tree
@@ -464,7 +464,7 @@ pub fn all_pdos() -> Vec<Pdo> {
 }
 
 /// Whether `ancestor` is the device `pdo` or one above it in the tree.
-pub fn is_at_or_above(ancestor: usize, pdo: usize) -> bool {
+pub(crate) fn is_at_or_above(ancestor: usize, pdo: usize) -> bool {
     let tree = TREE.lock();
     let mut at = pdo;
     while at != 0 {

@@ -20,7 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["stor.load", "stor.enumerate", "stor.io"],
     run,
     manual: true,
@@ -288,4 +288,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

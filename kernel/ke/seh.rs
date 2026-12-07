@@ -21,14 +21,14 @@
 #![allow(non_snake_case)]
 
 use super::unwind::{self, WalkError};
-pub use crate::arch::seh::Context;
+pub(crate) use crate::arch::seh::Context;
 use crate::arch::seh::{self as cpu, DispatcherContext, Handler};
 use crate::arch::unwind as frames;
 use crate::{kd, ldr};
 use core::ffi::c_void;
 use core::fmt;
 use nk_ntabi::seh::{EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_POINTERS, EXCEPTION_RECORD};
-pub use nk_unwind::dispatch::EXCEPTION_NONCONTINUABLE;
+pub(crate) use nk_unwind::dispatch::EXCEPTION_NONCONTINUABLE;
 use nk_unwind::dispatch::{
     EXCEPTION_COLLIDED_UNWIND, EXCEPTION_COLLIDED_UNWIND_DISPOSITION, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_NESTED_CALL, EXCEPTION_NESTED_EXCEPTION,
@@ -37,24 +37,24 @@ use nk_unwind::dispatch::{
 };
 use nk_unwind::scope::{self, Action, Phase};
 
-pub const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
-pub const STATUS_BREAKPOINT: u32 = 0x8000_0003;
-pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+pub(crate) const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+pub(crate) const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+pub(crate) const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 /// A page could not be read in: `ExceptionInformation` holds the access,
 /// the address and the read's status.
-pub const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
-pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
-pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+pub(crate) const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
+pub(crate) const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+pub(crate) const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
 
 /// The first parameter of an access violation: what the access was.
-pub const ACCESS_READ: u64 = 0;
-pub const ACCESS_WRITE: u64 = 1;
-pub const ACCESS_EXECUTE: u64 = 8;
+pub(crate) const ACCESS_READ: u64 = 0;
+pub(crate) const ACCESS_WRITE: u64 = 1;
+pub(crate) const ACCESS_EXECUTE: u64 = 8;
 
 /// How the system stops for an exception nothing handles: which of
 /// Windows' bugchecks, by where the exception was raised.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Unhandled {
+pub(crate) enum Unhandled {
     /// In a system service made on behalf of user mode:
     /// `SYSTEM_SERVICE_EXCEPTION`.
     SystemService,
@@ -68,7 +68,7 @@ pub enum Unhandled {
 
 /// What a call into a driver owes if the driver's routine does not
 /// return because an exception passed through it.
-pub enum Guard {
+pub(crate) enum Guard {
     /// The call may be unwound, and NK owes nothing then.
     Nothing,
     /// The call may be unwound; `undo(context)` is then called, once, when the
@@ -102,7 +102,7 @@ pub enum Guard {
 /// Argument list accepted by [`call`]: fixed-length arrays `[usize; N]`
 /// (`N <= 10`) or an internal [`PackedArgs`] from [`DriverCall`], enforcing
 /// the 10-argument ceiling at compile time.
-pub trait CallArgs: sealed::Sealed {
+pub(crate) trait CallArgs: sealed::Sealed {
     fn as_args(&self) -> &[usize];
 }
 
@@ -242,7 +242,7 @@ unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
 /// `routine` is the address of a function of the Windows calling
 /// convention that may be called with these arguments now.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
-pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
+pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize {
     let slice = args.as_args();
     if matches!(guard, Guard::Builtin) {
         if ldr::is_external_address(routine as u64) {
@@ -414,7 +414,7 @@ fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
     });
 }
 
-pub use nk_ntabi::{DriverFn, DriverSig, Reg, Ret};
+pub(crate) use nk_ntabi::{DriverFn, DriverSig, Reg, Ret};
 
 /// Construct a [`DriverFn<F>`] from a raw code address (for example, a loaded
 /// PE driver entry point or a Ring 3 user APC routine address).
@@ -423,7 +423,7 @@ pub use nk_ntabi::{DriverFn, DriverSig, Reg, Ret};
 /// `addr` must be `0` or a valid code address compatible with signature `F`
 /// (or a Ring 3 address dispatched solely to user mode).
 #[inline(always)]
-pub unsafe fn driver_fn_from_addr<F: DriverSig>(addr: usize) -> DriverFn<F> {
+pub(crate) unsafe fn driver_fn_from_addr<F: DriverSig>(addr: usize) -> DriverFn<F> {
     const {
         assert!(size_of::<DriverFn<F>>() == size_of::<usize>());
     }
@@ -433,12 +433,12 @@ pub unsafe fn driver_fn_from_addr<F: DriverSig>(addr: usize) -> DriverFn<F> {
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Sealed ABI descriptor mapping a C/system-ABI function pointer type to its
 /// statically typed argument tuple and return type.
-pub trait DriverAbi: DriverSig {
+pub(crate) trait DriverAbi: DriverSig {
     type Args;
     type Out: Ret;
     const ARITY: usize;
@@ -516,7 +516,7 @@ impl_driver_abi!(10; A0: 0, A1: 1, A2: 2, A3: 3, A4: 4, A5: 5, A6: 6, A7: 7, A8:
 
 /// Typed calling surface for [`DriverFn<F>`], routing every external callback
 /// through [`call`].
-pub trait DriverCall: Copy {
+pub(crate) trait DriverCall: Copy {
     type Args;
     type Out: Ret;
 
@@ -559,7 +559,7 @@ impl<F: DriverAbi> DriverCall for DriverFn<F> {
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
-pub fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
+pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
     struct Slot<G, F, R> {
         guards: core::cell::UnsafeCell<core::mem::ManuallyDrop<G>>,
         work: core::cell::Cell<Option<F>>,
@@ -727,7 +727,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
 /// state before `body(item)` invokes any driver callback, preventing LLVM
 /// `noalias` store-sinking across `nk_guarded_call`.
 #[inline]
-pub fn for_each_drop_on_unwind<I: Iterator>(iter: I, mut body: impl FnMut(I::Item)) {
+pub(crate) fn for_each_drop_on_unwind<I: Iterator>(iter: I, mut body: impl FnMut(I::Item)) {
     drop_on_unwind(core::cell::RefCell::new(iter), |cell| {
         loop {
             let Some(item) = cell.borrow_mut().next() else {
@@ -746,7 +746,7 @@ pub fn for_each_drop_on_unwind<I: Iterator>(iter: I, mut body: impl FnMut(I::Ite
 /// # Safety
 /// `undo` must be safe to call once with `context` during SEH unwind.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
-pub unsafe fn with_undo<R, F: FnOnce() -> R>(
+pub(crate) unsafe fn with_undo<R, F: FnOnce() -> R>(
     undo: unsafe fn(*mut c_void),
     context: *mut c_void,
     work: F,
@@ -767,7 +767,7 @@ pub unsafe fn with_undo<R, F: FnOnce() -> R>(
 /// exception nothing inside it handles stops the system with
 /// `SYSTEM_SERVICE_EXCEPTION`, as on Windows.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
-pub fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
+pub(crate) fn system_service<R, F: FnOnce() -> R>(service: F) -> R {
     extern "C" fn run<R, F: FnOnce() -> R>(slot: &mut (Option<F>, Option<R>)) {
         slot.1 = slot.0.take().map(|service| service());
     }
@@ -793,7 +793,7 @@ fn is_internal_handler(handler: cpu::Handler) -> bool {
 ///
 /// # Safety
 /// Called by the dispatcher for that frame.
-pub unsafe extern "C" fn guard_handler(
+pub(crate) unsafe extern "C" fn guard_handler(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,
@@ -851,7 +851,7 @@ pub unsafe extern "C" fn guard_handler(
 ///
 /// # Safety
 /// Called by the dispatcher for that frame.
-pub unsafe extern "C" fn nested_handler(
+pub(crate) unsafe extern "C" fn nested_handler(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     _context: *mut Context,
@@ -874,7 +874,7 @@ pub unsafe extern "C" fn nested_handler(
 ///
 /// # Safety
 /// Called by the dispatcher for that frame.
-pub unsafe extern "C" fn collided_handler(
+pub(crate) unsafe extern "C" fn collided_handler(
     _record: *mut EXCEPTION_RECORD,
     frame: u64,
     _context: *mut Context,
@@ -1045,7 +1045,11 @@ fn dispatcher_for(
 /// # Safety
 /// `record` and `context` are valid and nothing else uses them;
 /// `context` describes a frame of the stack this is called on.
-pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, interrupted: bool) {
+pub(crate) unsafe fn dispatch(
+    record: *mut EXCEPTION_RECORD,
+    context: *mut Context,
+    interrupted: bool,
+) {
     // SAFETY: per the contract.
     let (mut current, mut flags) = unsafe {
         (
@@ -1175,7 +1179,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
 /// `target_frame` is a frame beneath the caller on this stack and
 /// `target_pc` a place its function can be continued at; `record` is
 /// null or valid. Nothing in any NK frame between needs a destructor.
-pub unsafe fn unwind(
+pub(crate) unsafe fn unwind(
     target_frame: u64,
     target_pc: u64,
     record: *mut EXCEPTION_RECORD,
@@ -1280,7 +1284,7 @@ pub unsafe fn unwind(
 ///
 /// # Safety
 /// As [`unwind`], with no exception.
-pub unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
+pub(crate) unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
     // SAFETY: per the contract.
     unsafe { unwind(frame, target, core::ptr::null_mut(), 0) }
 }
@@ -1333,7 +1337,7 @@ type Termination = unsafe extern "C" fn(u8, u64);
 /// # Safety
 /// Called by the dispatcher, or by a driver's own handler passing on
 /// what the dispatcher gave it.
-pub unsafe extern "C" fn __C_specific_handler(
+pub(crate) unsafe extern "C" fn __C_specific_handler(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,
@@ -1479,7 +1483,7 @@ unsafe fn dispatch_or_resume(record: &mut EXCEPTION_RECORD, context: *mut Contex
 /// # Safety
 /// `context` is valid and describes a frame of this stack; nothing in
 /// any NK frame between needs a destructor.
-pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[u64]) -> ! {
+pub(crate) unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[u64]) -> ! {
     // SAFETY: per the contract.
     let address = cpu::pc(unsafe { &*context });
     assert_no_uncovered_guards("seh::raise", address);
@@ -1499,7 +1503,7 @@ pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[
 /// `context` describes the code the trap interrupted, on this stack;
 /// the trap handler's own frames hold nothing a destructor must give
 /// back.
-pub unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
+pub(crate) unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
     // SAFETY: per the contract.
     let pc = cpu::pc(unsafe { &*context });
     if !ldr::is_external_address(pc) {
@@ -1512,7 +1516,7 @@ pub unsafe fn fault(context: *mut Context, code: u32, parameters: &[u64]) {
 
 /// Why a memory fault stops the system instead of becoming an
 /// exception: the first line of its bugcheck.
-pub struct FaultStop {
+pub(crate) struct FaultStop {
     verdict: MemoryFault,
     address: u64,
     access: u64,
@@ -1560,7 +1564,7 @@ impl fmt::Display for FaultStop {
 
 /// The first line of a fatal trap's report: the bugcheck Windows names
 /// for it, when it has one.
-pub struct StopLine(pub Option<FaultStop>);
+pub(crate) struct StopLine(pub Option<FaultStop>);
 
 impl fmt::Display for StopLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1573,7 +1577,7 @@ impl fmt::Display for StopLine {
 
 /// Decide a memory fault on `address` by the code at `pc`: `None` if it
 /// is an access violation to deliver, else why the system stops.
-pub fn memory_fault(address: u64, access: u64, pc: u64) -> Option<FaultStop> {
+pub(crate) fn memory_fault(address: u64, access: u64, pc: u64) -> Option<FaultStop> {
     let level = super::irql::current();
     let verdict = nk_unwind::dispatch::memory_fault(address, level >= super::irql::DISPATCH_LEVEL);
     (verdict != MemoryFault::Exception).then(|| FaultStop {

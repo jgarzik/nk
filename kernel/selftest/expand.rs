@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "ke.expand.switch",
         "ke.expand.inline",
@@ -22,7 +22,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ke.expand.switch", expand::switch_test);

@@ -26,33 +26,33 @@ const DATABASES: [&str; 2] = [
     "Machine\\DRIVERS\\DriverDatabase",
 ];
 
-pub const REG_SZ: u32 = 1;
-pub const REG_DWORD: u32 = 4;
-pub const REG_MULTI_SZ: u32 = 7;
-pub const REG_RESOURCE_LIST: u32 = 8;
-pub const REG_RESOURCE_REQUIREMENTS_LIST: u32 = 10;
+pub(crate) const REG_SZ: u32 = 1;
+pub(crate) const REG_DWORD: u32 = 4;
+pub(crate) const REG_MULTI_SZ: u32 = 7;
+pub(crate) const REG_RESOURCE_LIST: u32 = 8;
+pub(crate) const REG_RESOURCE_REQUIREMENTS_LIST: u32 = 10;
 
 /// The container every device that cannot be removed from the machine
 /// is in: the machine itself.
 const SYSTEM_CONTAINER: &str = "{00000000-0000-0000-ffff-ffffffffffff}";
 
 /// The key of the device whose instance path is `instance`.
-pub fn enum_key(instance: &str) -> String {
+pub(crate) fn enum_key(instance: &str) -> String {
     format!("{CONTROL_SET}\\Enum\\{instance}")
 }
 
 /// The key of the device class `class`.
-pub fn class_key(class: &str) -> String {
+pub(crate) fn class_key(class: &str) -> String {
     format!("{CONTROL_SET}\\Control\\Class\\{class}")
 }
 
 /// The key of the service `service`.
-pub fn service_key(service: &str) -> String {
+pub(crate) fn service_key(service: &str) -> String {
     format!("{CONTROL_SET}\\Services\\{service}")
 }
 
 /// The text of the string value `name` of the key at `path`.
-pub fn string(path: &str, name: &str) -> Option<String> {
+pub(crate) fn string(path: &str, name: &str) -> Option<String> {
     match cm::read(path, name) {
         Ok((REG_SZ | 2, data)) => Some(ids::from_sz(&data)),
         _ => None,
@@ -61,7 +61,7 @@ pub fn string(path: &str, name: &str) -> Option<String> {
 
 /// The strings of the multi-string value `name` of the key at `path`;
 /// a plain string counts as a list of one.
-pub fn strings(path: &str, name: &str) -> Vec<String> {
+pub(crate) fn strings(path: &str, name: &str) -> Vec<String> {
     match cm::read(path, name) {
         Ok((REG_MULTI_SZ, data)) => ids::from_multi_sz(&data),
         Ok((REG_SZ, data)) => alloc::vec![ids::from_sz(&data)],
@@ -70,7 +70,7 @@ pub fn strings(path: &str, name: &str) -> Vec<String> {
 }
 
 /// The number the value `name` of the key at `path` holds.
-pub fn dword(path: &str, name: &str) -> Option<u32> {
+pub(crate) fn dword(path: &str, name: &str) -> Option<u32> {
     match cm::read(path, name) {
         Ok((REG_DWORD, data)) => Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?)),
         _ => None,
@@ -88,7 +88,7 @@ fn multi(strings: &[String]) -> Vec<u8> {
 /// in their instance identifiers: the one in its key, or a new one,
 /// which is then written there (`ParentIdPrefix`) and counted under
 /// `Enum` (`NextParentID.<hash>.<level>`), as Windows does.
-pub fn parent_prefix(parent: &str, level: u32) -> Result<String, i32> {
+pub(crate) fn parent_prefix(parent: &str, level: u32) -> Result<String, i32> {
     let key = enum_key(parent);
     if let Some(prefix) = string(&key, "ParentIdPrefix") {
         return Ok(prefix);
@@ -108,7 +108,7 @@ pub fn parent_prefix(parent: &str, level: u32) -> Result<String, i32> {
 
 /// Write what enumeration learned of a device into its key, creating
 /// the key and the subkeys every device has.
-pub fn write_identity(node: &Node) -> Result<(), i32> {
+pub(crate) fn write_identity(node: &Node) -> Result<(), i32> {
     let key = enum_key(&node.instance);
     let capabilities = ids::registry_capabilities(node.capabilities).to_le_bytes();
     let hardware = multi(&node.hardware_ids);
@@ -171,7 +171,7 @@ pub fn write_identity(node: &Node) -> Result<(), i32> {
 
 /// What the driver database says of a device.
 #[derive(Debug, Clone)]
-pub struct Record {
+pub(crate) struct Record {
     /// The identifier that matched.
     pub id: String,
     pub inf: String,
@@ -235,7 +235,7 @@ fn record(id: &str, hardware: &[String], compatible: &[String]) -> Option<Record
 /// The driver database's record for a device with these identifiers:
 /// that of its first hardware identifier that has one, else of its
 /// first compatible identifier that has one.
-pub fn find_driver(hardware: &[String], compatible: &[String]) -> Option<Record> {
+pub(crate) fn find_driver(hardware: &[String], compatible: &[String]) -> Option<Record> {
     let matched = database::select(hardware, compatible, |id| {
         record(id, hardware, compatible).is_some()
     })?;
@@ -261,7 +261,7 @@ fn new_driver_key(class: &str) -> Option<String> {
 /// The text Windows puts behind the `;` of `DeviceDesc` and `Mfg` is
 /// the INF's string, which the driver database does not hold: NK puts
 /// the bus's description there, or nothing.
-pub fn install(node: &Node, record: &Record) -> Result<(), i32> {
+pub(crate) fn install(node: &Node, record: &Record) -> Result<(), i32> {
     let key = enum_key(&node.instance);
     let indirect = |token: &Option<String>, text: &str| {
         token
@@ -332,7 +332,7 @@ pub fn install(node: &Node, record: &Record) -> Result<(), i32> {
 /// Record in the key of `service` that it serves the device
 /// `instance`: the `Enum` subkey's `Count`, `NextInstance` and one
 /// numbered value per device, as Windows keeps them.
-pub fn service_serves(service: &str, instance: &str) -> Result<(), i32> {
+pub(crate) fn service_serves(service: &str, instance: &str) -> Result<(), i32> {
     let key = format!("{}\\Enum", service_key(service));
     let count = dword(&key, "Count").unwrap_or(0);
     let listed = (0..count).any(|n| {
@@ -353,7 +353,7 @@ pub fn service_serves(service: &str, instance: &str) -> Result<(), i32> {
 }
 
 /// Take the device `instance` out of the list `service_serves` keeps.
-pub fn service_stopped_serving(service: &str, instance: &str) {
+pub(crate) fn service_stopped_serving(service: &str, instance: &str) {
     let key = format!("{}\\Enum", service_key(service));
     let count = dword(&key, "Count").unwrap_or(0);
     let mut kept: Vec<String> = (0..count)
@@ -380,7 +380,7 @@ pub fn service_stopped_serving(service: &str, instance: &str) {
 /// Write what a started device was given into its `Control` key:
 /// the requirements as its drivers filtered them and the raw resources
 /// assigned.
-pub fn write_allocation(instance: &str, filtered: &[u8], raw: &[u8]) -> Result<(), i32> {
+pub(crate) fn write_allocation(instance: &str, filtered: &[u8], raw: &[u8]) -> Result<(), i32> {
     let key = format!("{}\\Control", enum_key(instance));
     let mut values: Vec<(&str, u32, &[u8])> = Vec::new();
     if !filtered.is_empty() {
@@ -397,7 +397,7 @@ pub fn write_allocation(instance: &str, filtered: &[u8], raw: &[u8]) -> Result<(
 }
 
 /// Forget what `write_allocation` wrote: the device is not started.
-pub fn clear_allocation(instance: &str) {
+pub(crate) fn clear_allocation(instance: &str) {
     let key = format!("{}\\Control", enum_key(instance));
     cm::delete_value(&key, "FilteredConfigVector");
     cm::delete_value(&key, "AllocConfig");
@@ -405,7 +405,7 @@ pub fn clear_allocation(instance: &str) {
 
 /// The key a property of the device `instance` is kept in, as Windows
 /// keeps it: `Properties\{category}\NNNN` under the device's key.
-pub fn property_key(instance: &str, category: &[u8; 16], number: u32) -> String {
+pub(crate) fn property_key(instance: &str, category: &[u8; 16], number: u32) -> String {
     format!(
         "{}\\Properties\\{}\\{number:04X}",
         enum_key(instance),
@@ -415,7 +415,7 @@ pub fn property_key(instance: &str, category: &[u8; 16], number: u32) -> String 
 
 /// What a property's registry value carries its type behind, and
 /// `DEVPROP_TYPE_BINARY`.
-pub const DEVPROP_REGISTRY_TYPE: u32 = 0xFFFF_0000;
+pub(crate) const DEVPROP_REGISTRY_TYPE: u32 = 0xFFFF_0000;
 const DEVPROP_TYPE_BINARY: u32 = 0x1003;
 
 fn connection_key(instance: &str) -> String {
@@ -425,7 +425,7 @@ fn connection_key(instance: &str) -> String {
 
 /// Give the device its interrupt connection data, as the property a
 /// bus driver reads it by (`IoGetDevicePropertyData`).
-pub fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
+pub(crate) fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
     cm::write_path(
         &connection_key(instance),
         &[("", DEVPROP_REGISTRY_TYPE | DEVPROP_TYPE_BINARY, data)],
@@ -433,6 +433,6 @@ pub fn write_connection(instance: &str, data: &[u8]) -> Result<(), i32> {
 }
 
 /// Take the device's interrupt connection data away.
-pub fn clear_connection(instance: &str) {
+pub(crate) fn clear_connection(instance: &str) {
     cm::delete_tree(&connection_key(instance)).ok();
 }

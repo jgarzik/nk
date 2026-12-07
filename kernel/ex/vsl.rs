@@ -6,7 +6,7 @@
 /// `VslGetSecurePciEnabled` (undocumented): whether the secure kernel
 /// guards PCI devices. Without virtual secure mode Windows' routine
 /// answers false before asking anything.
-pub extern "C" fn VslGetSecurePciEnabled() -> u8 {
+pub(crate) extern "C" fn VslGetSecurePciEnabled() -> u8 {
     0
 }
 
@@ -14,7 +14,7 @@ pub extern "C" fn VslGetSecurePciEnabled() -> u8 {
 /// (undocumented): the function number the secure kernel lets a PCI
 /// device do DMA under. With no secure kernel connected Windows'
 /// routine answers 0xFF, none.
-pub extern "C" fn VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
+pub(crate) extern "C" fn VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
     _segment: u32,
     _bus: u8,
     _device: u8,
@@ -30,7 +30,7 @@ pub extern "C" fn VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
 ///
 /// # Safety
 /// `answer` points to 16 writable bytes.
-pub unsafe extern "C" fn VslQuerySecureDevice(
+pub(crate) unsafe extern "C" fn VslQuerySecureDevice(
     _device: *const nk_ntabi::io::DEVICE_OBJECT,
     answer: *mut [u8; 16],
 ) -> nk_ntabi::status::NTSTATUS {
@@ -43,7 +43,7 @@ pub unsafe extern "C" fn VslQuerySecureDevice(
 /// the secure kernel. With no secure kernel connected Windows' routine
 /// fails with `STATUS_DEVICE_NOT_CONNECTED` and leaves the buffer as it
 /// was.
-pub extern "C" fn VslExchangeEntropy(_entropy: *mut [u8; 64]) -> nk_ntabi::status::NTSTATUS {
+pub(crate) extern "C" fn VslExchangeEntropy(_entropy: *mut [u8; 64]) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_DEVICE_NOT_CONNECTED
 }
 
@@ -53,7 +53,7 @@ pub extern "C" fn VslExchangeEntropy(_entropy: *mut [u8; 64]) -> nk_ntabi::statu
 ///
 /// # Safety
 /// `section_handle` is null or writable.
-pub unsafe extern "C" fn VslCreateSecureSection(
+pub(crate) unsafe extern "C" fn VslCreateSecureSection(
     section_handle: *mut *mut core::ffi::c_void,
     _size: u64,
     _attributes: u32,
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn VslCreateSecureSection(
 
 /// `VslDeleteSecureSection` (undocumented): delete a VTL1 secure section.
 /// With virtual secure mode disabled, returns `STATUS_DEVICE_NOT_CONNECTED`.
-pub extern "C" fn VslDeleteSecureSection(
+pub(crate) extern "C" fn VslDeleteSecureSection(
     _section_handle: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_DEVICE_NOT_CONNECTED
@@ -78,7 +78,7 @@ pub extern "C" fn VslDeleteSecureSection(
 /// secure kernel. In the normal kernel Windows' routine answers
 /// `STATUS_NOT_IMPLEMENTED`, so a driver built for both knows it is
 /// not.
-pub extern "C" fn SkIsSecureKernel() -> nk_ntabi::status::NTSTATUS {
+pub(crate) extern "C" fn SkIsSecureKernel() -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_NOT_IMPLEMENTED
 }
 
@@ -88,6 +88,6 @@ pub extern "C" fn SkIsSecureKernel() -> nk_ntabi::status::NTSTATUS {
 /// the normal kernel every one of them is the same routine, which stops
 /// the system with bugcheck 0x123 and no parameters. A driver calls them
 /// only after `SkIsSecureKernel` said it runs there.
-pub extern "C" fn secure_kernel_only() -> ! {
+pub(crate) extern "C" fn secure_kernel_only() -> ! {
     crate::ke::bugcheck::KeBugCheckEx(0x123, 0, 0, 0, 0)
 }

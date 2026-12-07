@@ -11,7 +11,7 @@ use crate::mm;
 use nk_acpi::{PM_TIMER_HZ, PmTimer, PmTimerAddress, pm_timer_delta};
 
 /// `(vector, IRQL)` of the clock interrupt: Windows' CLOCK_LEVEL.
-pub const CLOCK: (u32, u8) = (0xD1, 13);
+pub(crate) const CLOCK: (u32, u8) = (0xD1, 13);
 
 /// Number of calibration samples taken; the median suppresses single-window jitter.
 const SAMPLES: usize = 3;
@@ -221,7 +221,7 @@ fn check_invariant_tsc() {
 }
 
 /// Measure the TSC's frequency, and the APIC timer's against it.
-pub fn calibrate() -> Result<u64, &'static str> {
+pub(crate) fn calibrate() -> Result<u64, &'static str> {
     check_invariant_tsc();
     let fw = &platform::get().firmware;
     if let Some(timer) = fw.pm_timer {
@@ -244,9 +244,9 @@ pub fn calibrate() -> Result<u64, &'static str> {
 
 /// Start the periodic clock interrupt. The period is given in counter
 /// ticks; the APIC timer has its own rate, measured in `calibrate`.
-pub fn start(period: u64, frequency: u64) {
+pub(super) fn start(period: u64, frequency: u64) {
     apic::timer_periodic(CLOCK.0, period, frequency);
 }
 
 /// Nothing to do: the APIC timer reloads itself.
-pub fn next(_period: u64) {}
+pub(crate) fn next(_period: u64) {}

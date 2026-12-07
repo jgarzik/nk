@@ -340,7 +340,7 @@ fn enqueue_event(event: NotifyEvent) {
 
 /// Wait until all queued async PnP notifications have been delivered.
 /// Called at `PASSIVE_LEVEL` with no PnP lock held.
-pub fn wait_idle() {
+pub(crate) fn wait_idle() {
     loop {
         {
             let queue = DISPATCH_QUEUE.lock();
@@ -373,7 +373,7 @@ pub fn wait_idle() {
 /// `pdo` that the device has been removed (`GUID_TARGET_DEVICE_REMOVE_COMPLETE`).
 /// Delivered on the serialized notification queue so callers holding the PnP
 /// engine mutex do not deadlock with callbacks that unregister or close handles.
-pub fn device_removed(pdo: usize) {
+pub(crate) fn device_removed(pdo: usize) {
     let targets: Vec<(u64, usize)> = REGISTRATIONS
         .lock()
         .iter()
@@ -389,7 +389,7 @@ pub fn device_removed(pdo: usize) {
 /// The interface `link` of `class` was enabled or disabled: queue delivery to
 /// every registration for the class on the serialized notification queue,
 /// preserving FIFO arrival/removal order while avoiding lock inversions.
-pub fn interface_changed(class: &[u8; 16], link: &str, arrived: bool) {
+pub(crate) fn interface_changed(class: &[u8; 16], link: &str, arrived: bool) {
     let ids: Vec<u64> = REGISTRATIONS
         .lock()
         .iter()
@@ -425,7 +425,7 @@ pub fn interface_changed(class: &[u8; 16], link: &str, arrived: bool) {
 /// `driver` is a live driver object; `callback` is a notification
 /// callback of that driver; for interface changes `data` points to a
 /// GUID; `handle` is writable.
-pub unsafe extern "C" fn IoRegisterPlugPlayNotification(
+pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
     category: u32,
     flags: u32,
     data: *const c_void,
@@ -518,7 +518,9 @@ pub unsafe extern "C" fn IoRegisterPlugPlayNotification(
 /// # Safety
 /// `handle` came from `IoRegisterPlugPlayNotification` and has not
 /// been taken back.
-pub unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(handle: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
+    handle: *mut c_void,
+) -> NTSTATUS {
     let own = handle as usize;
     let me = crate::ke::pcr::current_thread() as usize;
     let claim = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -572,7 +574,7 @@ pub unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(handle: *mut c_void)
 ///
 /// # Safety
 /// As `IoUnregisterPlugPlayNotificationEx`.
-pub unsafe extern "C" fn IoUnregisterPlugPlayNotification(handle: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotification(handle: *mut c_void) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { IoUnregisterPlugPlayNotificationEx(handle) }
 }
@@ -594,7 +596,9 @@ struct Report {
 ///
 /// # Safety
 /// `file` is an open file object. Called at `PASSIVE_LEVEL`.
-pub unsafe fn related_target(file: *mut nk_ntabi::io::FILE_OBJECT) -> Result<usize, NTSTATUS> {
+pub(crate) unsafe fn related_target(
+    file: *mut nk_ntabi::io::FILE_OBJECT,
+) -> Result<usize, NTSTATUS> {
     // SAFETY: per the contract, `file` is an open file object whose related device is live.
     let related = unsafe { super::node::Pdo::reference(crate::io::file::related_device(file)) };
     let reported =
@@ -678,7 +682,7 @@ unsafe fn report(
 /// # Safety
 /// `device` is a physical device object; `notification` is readable for
 /// its `Size`; `callback` is null or a routine of the caller's.
-pub unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
+pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
     device: *mut nk_ntabi::io::DEVICE_OBJECT,
     notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
     callback: usize,
@@ -707,7 +711,7 @@ pub unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
 ///
 /// # Safety
 /// As [`IoReportTargetDeviceChangeAsynchronous`], at `PASSIVE_LEVEL`.
-pub unsafe fn report_target_change(
+pub(crate) unsafe fn report_target_change(
     device: *mut nk_ntabi::io::DEVICE_OBJECT,
     notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
 ) -> NTSTATUS {
@@ -727,7 +731,7 @@ pub unsafe fn report_target_change(
 ///
 /// # Safety
 /// Same as [`IoReportTargetDeviceChangeAsynchronous`], called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoReportTargetDeviceChange(
+pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
     physical_device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     notification_structure: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
 ) -> NTSTATUS {

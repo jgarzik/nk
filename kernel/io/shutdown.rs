@@ -20,7 +20,7 @@ use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_SHUTDOWN};
 use nk_ntabi::status::*;
 
 /// `DO_SHUTDOWN_REGISTERED`: the device is in a shutdown queue.
-pub const DO_SHUTDOWN_REGISTERED: u32 = 0x0000_0800;
+pub(crate) const DO_SHUTDOWN_REGISTERED: u32 = 0x0000_0800;
 
 /// A registered device. The queue holds a reference to it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +62,9 @@ unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
 /// # Safety
 /// `device` is a live device object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoRegisterShutdownNotification(device: *mut DEVICE_OBJECT) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoRegisterShutdownNotification(
+    device: *mut DEVICE_OBJECT,
+) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { register(device, false) }
 }
@@ -72,7 +74,7 @@ pub unsafe extern "C" fn IoRegisterShutdownNotification(device: *mut DEVICE_OBJE
 /// # Safety
 /// `device` is a live device object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
+pub(crate) unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
     device: *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
@@ -86,7 +88,7 @@ pub unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
 /// # Safety
 /// `device` is a live device object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OBJECT) {
     let removed = {
         let mut queues = QUEUES.lock();
         let before = queues.0.len() + queues.1.len();
@@ -133,7 +135,7 @@ fn shutdown_file_systems() {
 /// then the file systems, then the last-chance queue. A queued device
 /// leaves its queue as it is sent, and its reference is given up
 /// after. Called at `PASSIVE_LEVEL` by whatever ends a run.
-pub fn shutdown_system() {
+pub(crate) fn shutdown_system() {
     for last_chance in [false, true] {
         if last_chance {
             shutdown_file_systems();

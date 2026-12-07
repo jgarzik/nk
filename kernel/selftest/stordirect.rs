@@ -26,7 +26,7 @@ use nk_pnp::resources::{
     TYPE_PORT,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "stor.direct",
         "stor.direct.failed-start",
@@ -38,7 +38,7 @@ pub static GROUP: Group = Group {
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// The images of the stack above the bus.
 const IMAGES: [&str; 4] = ["storport.sys", "storahci.sys", "classpnp.sys", "disk.sys"];

@@ -31,7 +31,7 @@ const DACL_SECURITY_INFORMATION: u32 = 0x4;
 ///
 /// # Safety
 /// As `IoCreateDevice`; `sddl` and `class` are null or valid.
-pub unsafe extern "C" fn IoCreateDeviceSecure(
+pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     driver: *mut DRIVER_OBJECT,
     extension_size: u32,
     name: *const UNICODE_STRING,

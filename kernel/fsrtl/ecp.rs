@@ -35,12 +35,12 @@ const IRP_CREATE_OPERATION: u32 = 0x80;
 const FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL: u32 = 0x2;
 
 /// `PFSRTL_EXTRA_CREATE_PARAMETER_CLEANUP_CALLBACK`.
-pub type EcpCleanupCallback = unsafe extern "C" fn(*mut c_void, *const GUID);
+pub(crate) type EcpCleanupCallback = unsafe extern "C" fn(*mut c_void, *const GUID);
 
 /// Internal header (`0x48` bytes, matching Win10 `ntoskrnl.exe` `ECP_HEADER`
 /// layout) placed directly before every ECP context buffer.
 #[repr(C)]
-pub struct EcpHeader {
+pub(crate) struct EcpHeader {
     signature: u32,
     _pad0: u32,
     list_entry: LIST_ENTRY,
@@ -115,7 +115,7 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
 ///
 /// # Safety
 /// `ecp_list` is writable.
-pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameterList(
+pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameterList(
     flags: u32,
     ecp_list: *mut *mut ECP_LIST,
 ) -> NTSTATUS {
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameterList(
 /// # Safety
 /// `ecp_list` came from [`FsRtlAllocateExtraCreateParameterList`] and is no
 /// longer shared.
-pub unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LIST) {
+pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LIST) {
     if ecp_list.is_null() {
         return;
     }
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LI
 ///
 /// # Safety
 /// `ecp_type` is readable; `ecp_context` is writable.
-pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
     ecp_type: *const GUID,
     size_of_context: u32,
     _flags: u32,
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
 ///
 /// # Safety
 /// `ecp_list` is null or writable `ECP_LIST` storage.
-pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
+pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
     ecp_list: *mut ECP_LIST,
 ) -> NTSTATUS {
     if ecp_list.is_null() {
@@ -254,7 +254,7 @@ pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
 ///
 /// # Safety
 /// `ecp` points to writable `0x48`-byte `EcpHeader` storage; `ecp_type` is readable.
-pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
     ecp: *mut EcpHeader,
     flags: u32,
     cleanup_callback: Option<EcpCleanupCallback>,
@@ -290,7 +290,7 @@ pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
 /// # Safety
 /// `ecp_context` came from [`FsRtlAllocateExtraCreateParameter`] (or
 /// lookaside) and is not currently inserted in any list.
-pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void) {
     if ecp_context.is_null() {
         return;
     }
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
 ///
 /// # Safety
 /// `ecp_list` and `ecp_context` are live ECP structures.
-pub unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
     ecp_list: *mut ECP_LIST,
     ecp_context: *mut c_void,
 ) -> NTSTATUS {
@@ -377,7 +377,7 @@ pub unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
 /// # Safety
 /// `ecp_list` and `ecp_type` are readable; non-null output pointers are
 /// writable.
-pub unsafe extern "C" fn FsRtlFindExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlFindExtraCreateParameter(
     ecp_list: *const ECP_LIST,
     ecp_type: *const GUID,
     ecp_context: *mut *mut c_void,
@@ -420,7 +420,7 @@ pub unsafe extern "C" fn FsRtlFindExtraCreateParameter(
 /// # Safety
 /// `ecp_list` is writable; `ecp_type` is readable; non-null output pointers
 /// are writable.
-pub unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
     ecp_list: *mut ECP_LIST,
     ecp_type: *const GUID,
     ecp_context: *mut *mut c_void,
@@ -470,7 +470,7 @@ pub unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
 /// # Safety
 /// `ecp_list` is readable; `current` is null or an ECP in `ecp_list`;
 /// non-null output pointers are writable.
-pub unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
+pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
     ecp_list: *const ECP_LIST,
     current: *const c_void,
     ecp_type: *mut GUID,
@@ -516,7 +516,7 @@ pub unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
 ///
 /// # Safety
 /// `ecp_context` is a live ECP context.
-pub unsafe extern "C" fn FsRtlAcknowledgeEcp(ecp_context: *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlAcknowledgeEcp(ecp_context: *mut c_void) {
     if !ecp_context.is_null() {
         // SAFETY: per the contract.
         unsafe { (*header_of(ecp_context)).flags |= ECP_FLAG_ACKNOWLEDGED };
@@ -527,7 +527,7 @@ pub unsafe extern "C" fn FsRtlAcknowledgeEcp(ecp_context: *mut c_void) {
 ///
 /// # Safety
 /// `ecp_context` is a live ECP context.
-pub unsafe extern "C" fn FsRtlIsEcpAcknowledged(ecp_context: *const c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlIsEcpAcknowledged(ecp_context: *const c_void) -> u8 {
     if ecp_context.is_null() {
         return 0;
     }
@@ -539,7 +539,7 @@ pub unsafe extern "C" fn FsRtlIsEcpAcknowledged(ecp_context: *const c_void) -> u
 ///
 /// # Safety
 /// `ecp_context` is a live ECP context.
-pub unsafe extern "C" fn FsRtlIsEcpFromUserMode(ecp_context: *const c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlIsEcpFromUserMode(ecp_context: *const c_void) -> u8 {
     if ecp_context.is_null() {
         return 0;
     }
@@ -551,7 +551,7 @@ pub unsafe extern "C" fn FsRtlIsEcpFromUserMode(ecp_context: *const c_void) -> u
 ///
 /// # Safety
 /// `ecp_context` is a live ECP context.
-pub unsafe extern "C" fn FsRtlPrepareToReuseEcp(ecp_context: *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlPrepareToReuseEcp(ecp_context: *mut c_void) {
     if !ecp_context.is_null() {
         // SAFETY: per the contract.
         unsafe { (*header_of(ecp_context)).flags &= !ECP_FLAG_ACKNOWLEDGED };
@@ -564,7 +564,7 @@ pub unsafe extern "C" fn FsRtlPrepareToReuseEcp(ecp_context: *mut c_void) {
 ///
 /// # Safety
 /// `irp` is a live IRP; `ecp_list` is null or a live `ECP_LIST`.
-pub unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
+pub(crate) unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
     irp: *mut IRP,
     ecp_list: *mut ECP_LIST,
 ) -> NTSTATUS {
@@ -586,7 +586,7 @@ pub unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
 ///
 /// # Safety
 /// `irp` is a live create IRP; `extra_create_parameter` is null or a live `ECP_LIST`.
-pub unsafe extern "C" fn IoSetIrpExtraCreateParameter(
+pub(crate) unsafe extern "C" fn IoSetIrpExtraCreateParameter(
     irp: *mut IRP,
     extra_create_parameter: *mut ECP_LIST,
 ) -> NTSTATUS {
@@ -599,7 +599,7 @@ pub unsafe extern "C" fn IoSetIrpExtraCreateParameter(
 /// # Safety
 /// `lookaside` points to caller-owned `PAGED_LOOKASIDE_LIST` or
 /// `NPAGED_LOOKASIDE_LIST` storage.
-pub unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
+pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
     lookaside_ptr: *mut c_void,
     flags: u32,
     size: usize,
@@ -640,7 +640,7 @@ pub unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
 /// # Safety
 /// `lookaside` was initialized by
 /// [`FsRtlInitExtraCreateParameterLookasideList`].
-pub unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
+pub(crate) unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
     lookaside_ptr: *mut c_void,
     flags: u32,
 ) {
@@ -661,7 +661,7 @@ pub unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
 ///
 /// # Safety
 /// `ecp_type` is readable; `ecp_context` is writable.
-pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameterFromLookasideList(
+pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameterFromLookasideList(
     ecp_type: *const GUID,
     size_of_context: u32,
     flags: u32,

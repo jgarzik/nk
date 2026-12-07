@@ -30,13 +30,13 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_MORE_PROCESSING_REQUIRED, STATUS_PENDING, STATUS_SUCCESS, nt_success,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["net.tcpip.boot", "net.tcpip.loopback", "net.tcpip.external"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const POOL_TAG: u32 = u32::from_le_bytes(*b"NkTc");
 const AF_INET: u16 = 2;

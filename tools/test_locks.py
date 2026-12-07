@@ -13,8 +13,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def parse_enum_variants(text: str, enum_name: str) -> list[tuple[str, int]]:
-    """Extract `(variant_name, integer_value)` pairs from a Rust `pub enum`."""
-    m = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{(.*?)\n\}}", text, re.S)
+    """Extract `(variant_name, integer_value)` pairs from a Rust `pub` enum."""
+    m = re.search(
+        rf"pub(?:\([^)]*\))?\s+enum\s+{re.escape(enum_name)}\s*\{{(.*?)\n\}}",
+        text,
+        re.S,
+    )
     if not m:
         raise AssertionError(f"enum {enum_name} not found")
     body = m.group(1)

@@ -148,7 +148,7 @@ unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
 /// `device` is a live device object whose driver has a `StartIo`
 /// routine; `request` is a request the driver holds; `key` is null or
 /// readable.
-pub unsafe extern "C" fn IoStartPacket(
+pub(crate) unsafe extern "C" fn IoStartPacket(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
     key: *const u32,
@@ -277,7 +277,7 @@ unsafe fn start_next(device: *mut DEVICE_OBJECT, cancelable: bool) {
 /// # Safety
 /// `device` is a live device object whose driver has a `StartIo`
 /// routine, and the caller is at `DISPATCH_LEVEL`.
-pub unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelable: u8) {
+pub(crate) unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelable: u8) {
     const ASKED: u32 = DOE_SIO_NO_KEY | DOE_SIO_CANCELABLE;
     // SAFETY: per the contract.
     let dev = unsafe { DevPtr::from_raw(device) };
@@ -324,7 +324,7 @@ pub unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelabl
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoSetStartIoAttributes(
+pub(crate) unsafe extern "C" fn IoSetStartIoAttributes(
     device: *mut DEVICE_OBJECT,
     deferred_start: u8,
     non_cancelable: u8,

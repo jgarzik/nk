@@ -4,7 +4,7 @@
 /// Runs of status codes: (first code, how many, entry width in
 /// 16-bit units, index of the first entry in [`ENTRIES`]).
 #[rustfmt::skip]
-pub static RUNS: [(u32, u8, u8, u16); 309] = [
+pub(super) static RUNS: [(u32, u8, u8, u16); 309] = [
     (0x00000000, 4, 1, 0),
     (0x0000003F, 1, 1, 4),
     (0x00000080, 1, 1, 5),
@@ -318,7 +318,7 @@ pub static RUNS: [(u32, u8, u8, u16); 309] = [
 
 /// The Windows error codes, 16 bits a unit.
 #[rustfmt::skip]
-pub static ENTRIES: [u16; 3848] = [
+pub(super) static ENTRIES: [u16; 3848] = [
     0, 731, 732, 733, 734, 128, 736, 737, 0, 738, 739, 1460,
     997, 741, 234, 1300, 1301, 742, 743, 744, 745, 1022, 1302, 746,
     747, 748, 749, 750, 751, 752, 753, 754, 755, 756, 757, 8201,

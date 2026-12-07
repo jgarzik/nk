@@ -33,7 +33,7 @@ use nk_ntabi::status::*;
 /// `device` is a live device object, and `parameters` names nothing
 /// that goes away before the request has completed. The caller is at
 /// `PASSIVE_LEVEL`.
-pub unsafe fn send_synchronous(
+pub(crate) unsafe fn send_synchronous(
     device: *mut DEVICE_OBJECT,
     major: u8,
     minor: u8,
@@ -183,7 +183,7 @@ pub(super) fn ioctl_to_device(
 ///
 /// # Safety
 /// `device` is a live device object. Caller is at `PASSIVE_LEVEL`.
-pub unsafe fn ioctl_synchronous(
+pub(crate) unsafe fn ioctl_synchronous(
     device: *mut DEVICE_OBJECT,
     code: u32,
     input: &[u8],

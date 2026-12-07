@@ -201,7 +201,7 @@ unsafe fn insert_sorted(head: *mut LIST_ENTRY, entry: *mut RTL_DYNAMIC_HASH_TABL
 ///
 /// # Safety
 /// `hash_table` points to a readable/writable `*mut RTL_DYNAMIC_HASH_TABLE`.
-pub unsafe extern "C" fn RtlCreateHashTableEx(
+pub(crate) unsafe extern "C" fn RtlCreateHashTableEx(
     hash_table: *mut *mut RTL_DYNAMIC_HASH_TABLE,
     initial_size: u32,
     shift: u32,
@@ -281,7 +281,7 @@ pub unsafe extern "C" fn RtlCreateHashTableEx(
 ///
 /// # Safety
 /// As [`RtlCreateHashTableEx`].
-pub unsafe extern "C" fn RtlCreateHashTable(
+pub(crate) unsafe extern "C" fn RtlCreateHashTable(
     hash_table: *mut *mut RTL_DYNAMIC_HASH_TABLE,
     shift: u32,
     flags: u32,
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn RtlCreateHashTable(
 ///
 /// # Safety
 /// `hash_table` came from `RtlCreateHashTable*` and is not used afterwards.
-pub unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TABLE) {
+pub(crate) unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TABLE) {
     if hash_table.is_null() {
         return;
     }
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TA
 ///
 /// # Safety
 /// `hash_table` is a live hash table and caller holds exclusive access.
-pub unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TABLE) -> u8 {
+pub(crate) unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TABLE) -> u8 {
     if hash_table.is_null() {
         return 0;
     }
@@ -391,7 +391,9 @@ pub unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TA
 ///
 /// # Safety
 /// `hash_table` is a live hash table and caller holds exclusive access.
-pub unsafe extern "C" fn RtlContractHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TABLE) -> u8 {
+pub(crate) unsafe extern "C" fn RtlContractHashTable(
+    hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
+) -> u8 {
     if hash_table.is_null() {
         return 0;
     }
@@ -447,7 +449,7 @@ pub unsafe extern "C" fn RtlContractHashTable(hash_table: *mut RTL_DYNAMIC_HASH_
 /// # Safety
 /// `hash_table` is live; `entry` is writable and unlinked; `context` is null
 /// or a valid `RTL_DYNAMIC_HASH_TABLE_CONTEXT`.
-pub unsafe extern "C" fn RtlInsertEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlInsertEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     entry: *mut RTL_DYNAMIC_HASH_TABLE_ENTRY,
     signature: usize,
@@ -499,7 +501,7 @@ pub unsafe extern "C" fn RtlInsertEntryHashTable(
 /// # Safety
 /// `hash_table` is live; `entry` is currently linked in `hash_table`;
 /// `context` is null or valid.
-pub unsafe extern "C" fn RtlRemoveEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlRemoveEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     entry: *mut RTL_DYNAMIC_HASH_TABLE_ENTRY,
     context: *mut RTL_DYNAMIC_HASH_TABLE_CONTEXT,
@@ -538,7 +540,7 @@ pub unsafe extern "C" fn RtlRemoveEntryHashTable(
 ///
 /// # Safety
 /// `hash_table` is live; `context` is null or writable.
-pub unsafe extern "C" fn RtlLookupEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlLookupEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     signature: usize,
     context: *mut RTL_DYNAMIC_HASH_TABLE_CONTEXT,
@@ -585,7 +587,7 @@ pub unsafe extern "C" fn RtlLookupEntryHashTable(
 /// # Safety
 /// `hash_table` is live; `context` was populated by
 /// `RtlLookupEntryHashTable`.
-pub unsafe extern "C" fn RtlGetNextEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlGetNextEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     context: *mut RTL_DYNAMIC_HASH_TABLE_CONTEXT,
 ) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
@@ -631,7 +633,7 @@ pub unsafe extern "C" fn RtlGetNextEntryHashTable(
 /// # Safety
 /// `hash_table` is live; `enumerator` is writable and stays pinned until
 /// `RtlEndWeakEnumerationHashTable`.
-pub unsafe extern "C" fn RtlInitWeakEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlInitWeakEnumerationHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> u8 {
@@ -658,7 +660,7 @@ pub unsafe extern "C" fn RtlInitWeakEnumerationHashTable(
 ///
 /// # Safety
 /// `enumerator` was initialised by `RtlInit[Weak]EnumerationHashTable`.
-pub unsafe extern "C" fn RtlWeaklyEnumerateEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlWeaklyEnumerateEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
@@ -710,7 +712,7 @@ pub unsafe extern "C" fn RtlWeaklyEnumerateEntryHashTable(
 ///
 /// # Safety
 /// `enumerator` was initialised by `RtlInit[Weak]EnumerationHashTable`.
-pub unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) {
@@ -733,7 +735,7 @@ pub unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
 ///
 /// # Safety
 /// As [`RtlInitWeakEnumerationHashTable`].
-pub unsafe extern "C" fn RtlInitEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlInitEnumerationHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> u8 {
@@ -745,7 +747,7 @@ pub unsafe extern "C" fn RtlInitEnumerationHashTable(
 ///
 /// # Safety
 /// As [`RtlWeaklyEnumerateEntryHashTable`].
-pub unsafe extern "C" fn RtlEnumerateEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlEnumerateEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
@@ -757,7 +759,7 @@ pub unsafe extern "C" fn RtlEnumerateEntryHashTable(
 ///
 /// # Safety
 /// As [`RtlEndWeakEnumerationHashTable`].
-pub unsafe extern "C" fn RtlEndEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlEndEnumerationHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) {
@@ -771,7 +773,7 @@ pub unsafe extern "C" fn RtlEndEnumerationHashTable(
 /// # Safety
 /// `hash_table` is live and not mutated during strong enumeration;
 /// `enumerator` is writable.
-pub unsafe extern "C" fn RtlInitStrongEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlInitStrongEnumerationHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> u8 {
@@ -792,7 +794,7 @@ pub unsafe extern "C" fn RtlInitStrongEnumerationHashTable(
 ///
 /// # Safety
 /// `enumerator` was initialised by `RtlInitStrongEnumerationHashTable`.
-pub unsafe extern "C" fn RtlStronglyEnumerateEntryHashTable(
+pub(crate) unsafe extern "C" fn RtlStronglyEnumerateEntryHashTable(
     hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
@@ -838,7 +840,7 @@ pub unsafe extern "C" fn RtlStronglyEnumerateEntryHashTable(
 ///
 /// # Safety
 /// `enumerator` was initialised by `RtlInitStrongEnumerationHashTable`.
-pub unsafe extern "C" fn RtlEndStrongEnumerationHashTable(
+pub(crate) unsafe extern "C" fn RtlEndStrongEnumerationHashTable(
     _hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
     enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
 ) {

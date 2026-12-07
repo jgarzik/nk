@@ -2,30 +2,30 @@
 
 #![allow(non_snake_case)]
 
-pub mod atom;
-pub mod avl;
-pub mod bitmap;
-pub mod compress;
-pub mod counted;
-pub mod crt;
-pub mod feature;
-pub mod gen83;
-pub mod generic_table;
-pub mod hashtable;
-pub mod heap;
-pub mod image;
-pub mod ip;
-pub mod name;
-pub mod nls;
-pub mod oem;
-pub mod once;
-pub mod persist;
-pub mod prefix;
-pub mod print;
-pub mod range;
-pub mod resource;
-pub mod splay;
-pub mod string;
+pub(crate) mod atom;
+pub(crate) mod avl;
+pub(crate) mod bitmap;
+pub(crate) mod compress;
+pub(crate) mod counted;
+pub(crate) mod crt;
+pub(crate) mod feature;
+pub(crate) mod gen83;
+pub(crate) mod generic_table;
+pub(crate) mod hashtable;
+pub(crate) mod heap;
+pub(crate) mod image;
+pub(crate) mod ip;
+pub(crate) mod name;
+pub(crate) mod nls;
+pub(crate) mod oem;
+pub(crate) mod once;
+pub(crate) mod persist;
+pub(crate) mod prefix;
+pub(crate) mod print;
+pub(crate) mod range;
+pub(crate) mod resource;
+pub(crate) mod splay;
+pub(crate) mod string;
 
 use nk_ntabi::io::{RTL_OSVERSIONINFOEXW, UNICODE_STRING};
 use nk_ntabi::status::{
@@ -37,7 +37,7 @@ use nk_ntabi::status::{
 /// # Safety
 /// `us` must be null or point to a `UNICODE_STRING` whose buffer holds
 /// `Length` bytes.
-pub unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<u16> {
+pub(crate) unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<u16> {
     let mut out = alloc::vec::Vec::new();
     if us.is_null() {
         return out;
@@ -60,7 +60,9 @@ pub unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<u16> {
 ///
 /// # Safety
 /// `portable` is writable.
-pub unsafe extern "system" fn RtlCheckPortableOperatingSystem(portable: *mut u8) -> NTSTATUS {
+pub(crate) unsafe extern "system" fn RtlCheckPortableOperatingSystem(
+    portable: *mut u8,
+) -> NTSTATUS {
     let set = matches!(
         crate::cm::read(
             "Machine\\System\\CurrentControlSet\\Control",
@@ -78,7 +80,7 @@ pub unsafe extern "system" fn RtlCheckPortableOperatingSystem(portable: *mut u8)
 ///
 /// # Safety
 /// `destination` must be writable; `source` must be null or NUL terminated.
-pub unsafe extern "C" fn RtlInitUnicodeString(
+pub(crate) unsafe extern "C" fn RtlInitUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const u16,
 ) {
@@ -102,7 +104,7 @@ pub unsafe extern "C" fn RtlInitUnicodeString(
 
 /// The Windows version NK presents: 10.0, build 19045, the build its
 /// reference machine runs.
-pub const VERSION: (u32, u32, u32) = (10, 0, 19045);
+pub(crate) const VERSION: (u32, u32, u32) = (10, 0, 19045);
 
 /// [`RtlGetVersion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetversion).
 /// Fills in as much of the structure as its size field says is there.
@@ -110,7 +112,7 @@ pub const VERSION: (u32, u32, u32) = (10, 0, 19045);
 /// # Safety
 /// `info` points to an `RTL_OSVERSIONINFOW` or `RTL_OSVERSIONINFOEXW`
 /// whose size field says which.
-pub unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -> NTSTATUS {
     /// `VER_PLATFORM_WIN32_NT`.
     const PLATFORM_NT: u32 = 2;
     /// `VER_NT_WORKSTATION`.
@@ -138,7 +140,7 @@ pub unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -> NTSTA
 /// [`RtlNtStatusToDosErrorNoTeb`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
 /// the Windows error code for `status`, by the pinned kernel's table
 /// (`nk_rtl::doserror`).
-pub extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
+pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
     nk_rtl::doserror::dos_error(status as u32)
 }
 
@@ -146,45 +148,45 @@ pub extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
 /// the same. Windows also keeps `status` as the last status in the
 /// calling thread's TEB; NK's threads have no TEB, as Windows' system
 /// threads have none, and for those Windows keeps nothing either.
-pub extern "C" fn RtlNtStatusToDosError(status: NTSTATUS) -> u32 {
+pub(crate) extern "C" fn RtlNtStatusToDosError(status: NTSTATUS) -> u32 {
     RtlNtStatusToDosErrorNoTeb(status)
 }
 
 /// [`RtlIsStateSeparationEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlisstateseparationenabled):
 /// whether OS state separation is enabled. False on NK (and standard
 /// Windows 10 desktop installations).
-pub extern "C" fn RtlIsStateSeparationEnabled() -> u8 {
+pub(crate) extern "C" fn RtlIsStateSeparationEnabled() -> u8 {
     0
 }
 
 /// [`RtlGetActiveConsoleId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetactiveconsoleid):
 /// session id of the active local console session.
-pub extern "C" fn RtlGetActiveConsoleId() -> u32 {
+pub(crate) extern "C" fn RtlGetActiveConsoleId() -> u32 {
     crate::ps::session::active_console_id()
 }
 
 /// `RtlSetActiveConsoleId`: set the active local console session ID and mirror
 /// it to `KUSER_SHARED_DATA.ActiveConsoleId`.
-pub extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
+pub(crate) extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
     crate::ps::session::set_active_console_id(session_id);
 }
 
 /// `RtlSetConsoleSessionForegroundProcessId`: update the foreground process ID
 /// of the active console session in `KUSER_SHARED_DATA`.
-pub extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
+pub(crate) extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
     crate::ps::session::set_console_foreground_pid(pid as u64);
 }
 
 /// `RtlGetCurrentServiceSessionId`: session ID of the services session (0 in
 /// the host silo).
-pub extern "C" fn RtlGetCurrentServiceSessionId() -> u32 {
+pub(crate) extern "C" fn RtlGetCurrentServiceSessionId() -> u32 {
     0
 }
 
 /// [`RtlIsNtDdiVersionAvailable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlisntddiversionavailable):
 /// whether the OS supports at least the given `NTDDI_*` version.
 /// Windows 10 2004–22H2 (build 19041–19045) is `NTDDI_WIN10_VB` (`0x0A00_0008`).
-pub extern "C" fn RtlIsNtDdiVersionAvailable(version: u32) -> u8 {
+pub(crate) extern "C" fn RtlIsNtDdiVersionAvailable(version: u32) -> u8 {
     const NTDDI_WIN10_VB: u32 = 0x0A00_0008;
     u8::from(version <= NTDDI_WIN10_VB)
 }
@@ -192,7 +194,7 @@ pub extern "C" fn RtlIsNtDdiVersionAvailable(version: u32) -> u8 {
 /// [`VerSetConditionMask`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-versetconditionmask):
 /// record comparison operator `condition` (1..=7) for each version field bit
 /// set in `type_mask`.
-pub extern "C" fn VerSetConditionMask(
+pub(crate) extern "C" fn VerSetConditionMask(
     mut condition_mask: u64,
     type_mask: u32,
     condition: u8,
@@ -228,7 +230,7 @@ fn version_matches(actual: u32, asked: u32, condition: u8) -> bool {
 ///
 /// # Safety
 /// `version_info` points to a readable `RTL_OSVERSIONINFOEXW`.
-pub unsafe extern "C" fn RtlVerifyVersionInfo(
+pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
     version_info: *const RTL_OSVERSIONINFOEXW,
     type_mask: u32,
     condition_mask: u64,
@@ -334,7 +336,7 @@ const CAPABILITY_SID_ROOM: usize = 0x30;
 /// # Safety
 /// `name` is a counted string; the buffers are writable for a SID of
 /// nine and of ten sub-authorities.
-pub unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
+pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
     name: *const UNICODE_STRING,
     group_sid: *mut u8,
     capability_sid: *mut u8,
@@ -376,7 +378,7 @@ static NT_SYSTEM_ROOT: [u16; 11] = [
 ];
 
 /// `RtlGetNtSystemRoot`: NUL-terminated UTF-16 Windows directory (`C:\Windows`).
-pub extern "C" fn RtlGetNtSystemRoot() -> *const u16 {
+pub(crate) extern "C" fn RtlGetNtSystemRoot() -> *const u16 {
     NT_SYSTEM_ROOT.as_ptr()
 }
 
@@ -385,7 +387,7 @@ pub extern "C" fn RtlGetNtSystemRoot() -> *const u16 {
 ///
 /// # Safety
 /// `product_type` is writable.
-pub unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
+pub(crate) unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
     if product_type.is_null() {
         return 0;
     }
@@ -395,7 +397,7 @@ pub unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
 }
 
 /// `RtlGetSuiteMask`: suite bitmask (`VER_SUITE_TERMINAL | VER_SUITE_SINGLEUSERTS = 0x110`).
-pub extern "C" fn RtlGetSuiteMask() -> u32 {
+pub(crate) extern "C" fn RtlGetSuiteMask() -> u32 {
     0x0110
 }
 
@@ -403,7 +405,7 @@ pub extern "C" fn RtlGetSuiteMask() -> u32 {
 ///
 /// # Safety
 /// `returned_product_type` is writable.
-pub unsafe extern "C" fn RtlGetProductInfo(
+pub(crate) unsafe extern "C" fn RtlGetProductInfo(
     _os_major: u32,
     _os_minor: u32,
     _sp_major: u32,
@@ -419,7 +421,7 @@ pub unsafe extern "C" fn RtlGetProductInfo(
 }
 
 /// `RtlIsMultiSessionSku`: workstation SKU is single-session (`FALSE`).
-pub extern "C" fn RtlIsMultiSessionSku() -> u8 {
+pub(crate) extern "C" fn RtlIsMultiSessionSku() -> u8 {
     0
 }
 
@@ -428,7 +430,7 @@ pub extern "C" fn RtlIsMultiSessionSku() -> u8 {
 ///
 /// # Safety
 /// `dst` is writable and `src` is readable for 8 bytes.
-pub unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
+pub(crate) unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
     if !dst.is_null() && !src.is_null() {
         // SAFETY: per the contract.
         unsafe { dst.write_unaligned(src.read_unaligned()) };
@@ -440,7 +442,7 @@ pub unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
 ///
 /// # Safety
 /// `source` is readable for `length & !3` bytes.
-pub unsafe extern "C" fn RtlCompareMemoryUlong(
+pub(crate) unsafe extern "C" fn RtlCompareMemoryUlong(
     source: *const u32,
     length: usize,
     pattern: u32,
@@ -463,7 +465,7 @@ pub unsafe extern "C" fn RtlCompareMemoryUlong(
 ///
 /// # Safety
 /// `destination` and `source` point to valid `STRING` headers and buffers.
-pub unsafe extern "C" fn RtlAppendStringToString(
+pub(crate) unsafe extern "C" fn RtlAppendStringToString(
     destination: *mut nk_ntabi::rtl::STRING,
     source: *const nk_ntabi::rtl::STRING,
 ) -> NTSTATUS {
@@ -498,7 +500,7 @@ pub unsafe extern "C" fn RtlAppendStringToString(
 ///
 /// # Safety
 /// `current_user_key_path` is writable.
-pub unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
+pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     current_user_key_path: *mut UNICODE_STRING,
 ) -> NTSTATUS {
     if current_user_key_path.is_null() {
@@ -592,7 +594,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 /// # Safety
 /// `namespace_guid` and `guid_out` point to 16-byte `GUID`s; `input` is readable
 /// for `input_len` bytes when `input_len > 0`.
-pub unsafe extern "C" fn RtlGenerateClass5Guid(
+pub(crate) unsafe extern "C" fn RtlGenerateClass5Guid(
     namespace_guid: *const nk_ntabi::rtl::GUID,
     input: *const u8,
     input_len: u32,
@@ -643,7 +645,7 @@ pub unsafe extern "C" fn RtlGenerateClass5Guid(
 ///
 /// # Safety
 /// `destination` is writable; `source` is null or NUL-terminated.
-pub unsafe extern "C" fn RtlInitUnicodeStringEx(
+pub(crate) unsafe extern "C" fn RtlInitUnicodeStringEx(
     destination: *mut UNICODE_STRING,
     source: *const u16,
 ) -> NTSTATUS {
@@ -684,7 +686,7 @@ pub unsafe extern "C" fn RtlInitUnicodeStringEx(
 ///
 /// # Safety
 /// `string` is writable for `length` bytes.
-pub unsafe extern "C" fn RtlIntegerToChar(
+pub(crate) unsafe extern "C" fn RtlIntegerToChar(
     mut value: u32,
     base: u32,
     length: i32,
@@ -740,7 +742,7 @@ pub unsafe extern "C" fn RtlIntegerToChar(
 ///
 /// # Safety
 /// `string1` and `string2` point to readable `STRING` headers.
-pub unsafe extern "C" fn RtlPrefixString(
+pub(crate) unsafe extern "C" fn RtlPrefixString(
     string1: *const nk_ntabi::rtl::STRING,
     string2: *const nk_ntabi::rtl::STRING,
     case_insensitive: u8,
@@ -770,12 +772,12 @@ pub unsafe extern "C" fn RtlPrefixString(
 }
 
 /// `RtlAreAllAccessesGranted`: true if every bit in `desired` is in `granted`.
-pub extern "C" fn RtlAreAllAccessesGranted(granted: u32, desired: u32) -> u8 {
+pub(crate) extern "C" fn RtlAreAllAccessesGranted(granted: u32, desired: u32) -> u8 {
     u8::from((granted & desired) == desired)
 }
 
 /// `RtlAreAnyAccessesGranted`: true if any bit in `desired` is in `granted`.
-pub extern "C" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
+pub(crate) extern "C" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
     u8::from((granted & desired) != 0)
 }
 
@@ -783,7 +785,7 @@ pub extern "C" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
 ///
 /// # Safety
 /// `seed` points to a readable/writable `u32`.
-pub unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
     if seed.is_null() {
         return 0;
     }
@@ -802,13 +804,13 @@ pub unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
 ///
 /// # Safety
 /// `seed` points to a readable/writable `u32`.
-pub unsafe extern "C" fn RtlRandom(seed: *mut u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlRandom(seed: *mut u32) -> u32 {
     // SAFETY: forwarded to `RtlRandomEx`.
     unsafe { RtlRandomEx(seed) }
 }
 
 /// `RtlGetNtGlobalFlags`: return the system `NtGlobalFlag` mask (`0`).
-pub extern "C" fn RtlGetNtGlobalFlags() -> u32 {
+pub(crate) extern "C" fn RtlGetNtGlobalFlags() -> u32 {
     0
 }
 
@@ -816,7 +818,7 @@ pub extern "C" fn RtlGetNtGlobalFlags() -> u32 {
 ///
 /// # Safety
 /// `flags` is writable when non-null.
-pub unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTATUS {
     if !flags.is_null() {
         // SAFETY: per the contract.
         unsafe { flags.write_unaligned(0) };
@@ -828,7 +830,7 @@ pub unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTATUS {
 ///
 /// # Safety
 /// `lang_id` is writable when non-null.
-pub unsafe extern "C" fn RtlGetThreadLangIdByIndex(
+pub(crate) unsafe extern "C" fn RtlGetThreadLangIdByIndex(
     _teb: *mut core::ffi::c_void,
     index: u32,
     lang_id: *mut u16,
@@ -848,7 +850,7 @@ pub unsafe extern "C" fn RtlGetThreadLangIdByIndex(
 ///
 /// # Safety
 /// `has_capability` is writable when non-null.
-pub unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
+pub(crate) unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
     _token_handle: *mut core::ffi::c_void,
     _capability_name: *const UNICODE_STRING,
     has_capability: *mut u8,
@@ -862,7 +864,7 @@ pub unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
 }
 
 /// `RtlQueryPackageClaims`: AppX package identity claims (none on NK).
-pub extern "C" fn RtlQueryPackageClaims(
+pub(crate) extern "C" fn RtlQueryPackageClaims(
     _token_handle: *mut core::ffi::c_void,
     _package_full_name: *mut u16,
     _package_size: *mut usize,
@@ -880,7 +882,7 @@ pub extern "C" fn RtlQueryPackageClaims(
 ///
 /// # Safety
 /// `callers` is writable for `count` pointers.
-pub unsafe extern "C" fn RtlWalkFrameChain(
+pub(crate) unsafe extern "C" fn RtlWalkFrameChain(
     callers: *mut *mut core::ffi::c_void,
     count: u32,
     flags: u32,
@@ -900,7 +902,7 @@ pub unsafe extern "C" fn RtlWalkFrameChain(
 /// # Safety
 /// `destination` is writable and `source` is readable for `length` bytes,
 /// and the ranges do not overlap.
-pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
+pub(crate) unsafe extern "C" fn RtlCopyMemoryNonTemporal(
     destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     length: usize,
@@ -920,7 +922,7 @@ pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
 ///
 /// # Safety
 /// `buffer` is readable for `size` bytes when `size > 0`.
-pub unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u64) -> u64 {
+pub(crate) unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u64) -> u64 {
     if size == 0 || buffer.is_null() {
         return initial_crc;
     }
@@ -936,7 +938,7 @@ pub unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u
 ///
 /// # Safety
 /// `destination` is writable; `source` is null or a valid `STRING`.
-pub unsafe extern "C" fn RtlCopyString(
+pub(crate) unsafe extern "C" fn RtlCopyString(
     destination: *mut nk_ntabi::rtl::STRING,
     source: *const nk_ntabi::rtl::STRING,
 ) {
@@ -967,7 +969,7 @@ pub unsafe extern "C" fn RtlCopyString(
 ///
 /// # Safety
 /// `destination` is writable; `source` is a valid `STRING`.
-pub unsafe extern "C" fn RtlUpperString(
+pub(crate) unsafe extern "C" fn RtlUpperString(
     destination: *mut nk_ntabi::rtl::STRING,
     source: *const nk_ntabi::rtl::STRING,
 ) {
@@ -998,7 +1000,7 @@ pub unsafe extern "C" fn RtlUpperString(
 /// # Safety
 /// `message_format` is a NUL-terminated UTF-16 string; `buffer` is writable
 /// for `length` bytes; `return_length` is null or writable.
-pub unsafe extern "C" fn RtlFormatMessage(
+pub(crate) unsafe extern "C" fn RtlFormatMessage(
     message_format: *const u16,
     _maximum_width: u32,
     ignore_inserts: u8,
@@ -1116,7 +1118,7 @@ pub unsafe extern "C" fn RtlFormatMessage(
 /// [`RtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnonemptydirectoryreparsepointallowed):
 /// whether a non-empty directory may carry `reparse_tag` (bit 28 set or
 /// `IO_REPARSE_TAG_WOF` / `0x80000018`, verified against Windows 10 `ntoskrnl`).
-pub extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
+pub(crate) extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
     u8::from((reparse_tag & (1u32 << 28)) != 0 || reparse_tag == 0x8000_0018)
 }
 
@@ -1125,7 +1127,7 @@ pub extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) ->
 ///
 /// # Safety
 /// `nv_token` is writable.
-pub unsafe extern "C" fn RtlGetNonVolatileToken(
+pub(crate) unsafe extern "C" fn RtlGetNonVolatileToken(
     _nv_buffer: *mut core::ffi::c_void,
     _size: usize,
     nv_token: *mut *mut core::ffi::c_void,
@@ -1140,7 +1142,7 @@ pub unsafe extern "C" fn RtlGetNonVolatileToken(
 
 /// [`RtlFreeNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlfreenonvolatiletoken):
 /// validate and release a token obtained from [`RtlGetNonVolatileToken`].
-pub extern "C" fn RtlFreeNonVolatileToken(nv_token: *mut core::ffi::c_void) -> NTSTATUS {
+pub(crate) extern "C" fn RtlFreeNonVolatileToken(nv_token: *mut core::ffi::c_void) -> NTSTATUS {
     if (nv_token as usize) & 1 == 0 {
         STATUS_INVALID_PARAMETER
     } else {
@@ -1153,7 +1155,7 @@ pub extern "C" fn RtlFreeNonVolatileToken(nv_token: *mut core::ffi::c_void) -> N
 ///
 /// # Safety
 /// `nv_destination` is writable for `size` bytes.
-pub unsafe extern "C" fn RtlFillNonVolatileMemory(
+pub(crate) unsafe extern "C" fn RtlFillNonVolatileMemory(
     nv_token: *mut core::ffi::c_void,
     nv_destination: *mut core::ffi::c_void,
     size: usize,
@@ -1174,7 +1176,7 @@ pub unsafe extern "C" fn RtlFillNonVolatileMemory(
 /// [`RtlMapSecurityErrorToNtStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlmapsecurityerrortontstatus):
 /// translate a `SECURITY_STATUS` (`SEC_E_*` / `SEC_I_*`) code to its
 /// `NTSTATUS` equivalent (`ksecdd.sys`).
-pub extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS {
+pub(crate) extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS {
     nk_rtl::doserror::map_security_error(security_error)
 }
 
@@ -1184,7 +1186,7 @@ pub extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS
 /// # Safety
 /// `string` points to a valid `UNICODE_STRING`; `value` is writable;
 /// `end_pointer` is null or writable.
-pub unsafe extern "C" fn RtlUnicodeStringToInt64(
+pub(crate) unsafe extern "C" fn RtlUnicodeStringToInt64(
     string: *const UNICODE_STRING,
     base: u32,
     value: *mut i64,
@@ -1223,7 +1225,7 @@ pub unsafe extern "C" fn RtlUnicodeStringToInt64(
 ///
 /// # Safety
 /// `volume_root_path` is null or points to a readable `UNICODE_STRING`.
-pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
+pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     volume_root_path: *const UNICODE_STRING,
 ) -> NTSTATUS {
     use nk_ntabi::io::{FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK};

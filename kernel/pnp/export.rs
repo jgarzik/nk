@@ -31,7 +31,10 @@ use nk_pnp::{database, ids};
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoInvalidateDeviceRelations(device: *mut DEVICE_OBJECT, relation: u32) {
+pub(crate) unsafe extern "C" fn IoInvalidateDeviceRelations(
+    device: *mut DEVICE_OBJECT,
+    relation: u32,
+) {
     // SAFETY: per the contract.
     unsafe {
         crate::io::device::check(device, "IoInvalidateDeviceRelations");
@@ -171,7 +174,7 @@ pub(super) fn property(found: &Node, which: u32) -> Option<Vec<u8>> {
 /// # Safety
 /// `device` is a live device object; `buffer` is writable for
 /// `buffer_length` bytes; `result_length` is writable.
-pub unsafe extern "C" fn IoGetDeviceProperty(
+pub(crate) unsafe extern "C" fn IoGetDeviceProperty(
     device: *mut DEVICE_OBJECT,
     which: u32,
     buffer_length: u32,
@@ -223,7 +226,7 @@ const REGKEY_CURRENT_HWPROFILE: u32 = 4;
 ///
 /// # Safety
 /// `device` is a live device object; `handle` is writable.
-pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
+pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
     device: *mut DEVICE_OBJECT,
     key_type: u32,
     desired_access: u32,
@@ -285,7 +288,7 @@ pub unsafe extern "C" fn IoOpenDeviceRegistryKey(
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
     unsafe { crate::io::device::check(device, "IoInvalidateDeviceState") };
     if node::get(device as usize).is_none() {
@@ -310,7 +313,7 @@ pub unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `device` is null or a live device object; `node_number` is writable.
-pub unsafe extern "C" fn IoGetDeviceNumaNode(
+pub(crate) unsafe extern "C" fn IoGetDeviceNumaNode(
     device: *mut DEVICE_OBJECT,
     node_number: *mut u16,
 ) -> NTSTATUS {
@@ -363,7 +366,7 @@ unsafe fn property_key(found: &Node, key: *const DEVPROPKEY) -> String {
 /// # Safety
 /// `device` is a live device object; `key` points to a `DEVPROPKEY`;
 /// `data` is readable for `size` bytes.
-pub unsafe extern "C" fn IoSetDevicePropertyData(
+pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
     device: *mut DEVICE_OBJECT,
     key: *const DEVPROPKEY,
     lcid: u32,
@@ -420,7 +423,7 @@ pub unsafe extern "C" fn IoSetDevicePropertyData(
 /// `device` is a live device object; `key` points to a `DEVPROPKEY`;
 /// `data` is writable for `size` bytes; `required_size` and `kind`
 /// are writable or null.
-pub unsafe extern "C" fn IoGetDevicePropertyData(
+pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
     device: *mut DEVICE_OBJECT,
     key: *const DEVPROPKEY,
     lcid: u32,
@@ -522,7 +525,7 @@ pub(super) fn computed(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)>
 ///
 /// # Safety
 /// `device` is a live device object.
-pub unsafe fn device_name(device: *mut DEVICE_OBJECT) -> Option<String> {
+pub(crate) unsafe fn device_name(device: *mut DEVICE_OBJECT) -> Option<String> {
     // SAFETY: per the contract; a named object's name is a counted
     // string that stays while the object does.
     let name = unsafe {
@@ -568,7 +571,7 @@ static CONFIGURATION: Configuration =
 /// [`IoGetConfigurationInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetconfigurationinformation):
 /// the one `CONFIGURATION_INFORMATION` of the system, which class and
 /// port drivers count their devices in. All counts start at zero.
-pub extern "C" fn IoGetConfigurationInformation() -> *mut CONFIGURATION_INFORMATION {
+pub(crate) extern "C" fn IoGetConfigurationInformation() -> *mut CONFIGURATION_INFORMATION {
     CONFIGURATION.0.get()
 }
 
@@ -593,7 +596,7 @@ unsafe fn queue_eject_work(
 ///
 /// # Safety
 /// `pdo` is null or a live physical `DEVICE_OBJECT`.
-pub unsafe extern "C" fn IoRequestDeviceEject(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoRequestDeviceEject(pdo: *mut DEVICE_OBJECT) {
     if pdo.is_null() {
         return;
     }
@@ -607,7 +610,7 @@ pub unsafe extern "C" fn IoRequestDeviceEject(pdo: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `pdo` is null or a live physical `DEVICE_OBJECT`; `callback` is null or a
 /// valid `PIO_DEVICE_EJECT_CALLBACK`.
-pub unsafe extern "C" fn IoRequestDeviceEjectEx(
+pub(crate) unsafe extern "C" fn IoRequestDeviceEjectEx(
     pdo: *mut DEVICE_OBJECT,
     callback: *mut c_void,
     context: *mut c_void,
@@ -625,7 +628,7 @@ pub unsafe extern "C" fn IoRequestDeviceEjectEx(
 ///
 /// # Safety
 /// `device_object` is null or a live `DEVICE_OBJECT`.
-pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
+pub(crate) unsafe extern "C" fn IoRequestDeviceRemovalForReset(
     device_object: *mut DEVICE_OBJECT,
     _flags: u32,
 ) -> NTSTATUS {
@@ -650,7 +653,7 @@ pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
 ///
 /// # Safety
 /// `conflict_detected` is null or writable.
-pub unsafe extern "C" fn IoReportResourceForDetection(
+pub(crate) unsafe extern "C" fn IoReportResourceForDetection(
     _driver_object: *mut nk_ntabi::io::DRIVER_OBJECT,
     _driver_list: *mut c_void,
     _driver_list_size: u32,

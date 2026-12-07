@@ -16,7 +16,8 @@ use core::ffi::c_void;
 use nk_ntabi::ke::KEVENT;
 
 /// `PFSRTL_STACK_OVERFLOW_ROUTINE`.
-pub type StackOverflowRoutine = unsafe extern "C" fn(context: *mut c_void, event: *mut KEVENT);
+pub(crate) type StackOverflowRoutine =
+    unsafe extern "C" fn(context: *mut c_void, event: *mut KEVENT);
 
 struct OverflowItem {
     context: *mut c_void,
@@ -84,7 +85,7 @@ fn worker_loop(queue_idx: usize) {
 }
 
 /// Start the two dedicated stack-overflow worker threads during kernel boot.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
@@ -102,7 +103,7 @@ pub fn init() -> Result<(), &'static str> {
 ///
 /// # Safety
 /// `routine` may be invoked on the worker thread with `(context, event)`.
-pub unsafe extern "C" fn FsRtlPostStackOverflow(
+pub(crate) unsafe extern "C" fn FsRtlPostStackOverflow(
     context: *mut c_void,
     event: *mut KEVENT,
     stack_overflow_routine: StackOverflowRoutine,
@@ -119,7 +120,7 @@ pub unsafe extern "C" fn FsRtlPostStackOverflow(
 ///
 /// # Safety
 /// `routine` may be invoked on the worker thread with `(context, event)`.
-pub unsafe extern "C" fn FsRtlPostPagingFileStackOverflow(
+pub(crate) unsafe extern "C" fn FsRtlPostPagingFileStackOverflow(
     context: *mut c_void,
     event: *mut KEVENT,
     stack_overflow_routine: StackOverflowRoutine,

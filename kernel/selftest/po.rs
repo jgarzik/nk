@@ -22,7 +22,7 @@ use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_po::setting::{GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "po.information",
         "po.request-power-irp",
@@ -51,7 +51,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// What happened, in order: `EVENT << 8 | minor function`.
 const AT_FUNCTION: u32 = 1;

@@ -7,7 +7,7 @@ use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "mutex.ownership",
         "mutex.exclusion",
@@ -38,7 +38,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// A thread that ends holding a mutex must stop the system.
-pub static EXIT_HOLDING: Group = Group {
+pub(super) static EXIT_HOLDING: Group = Group {
     names: &["neg.mutex-held-at-exit"],
     run: exit_holding,
     manual: true,
@@ -54,4 +54,4 @@ fn exit_holding(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &EXIT_HOLDING];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &EXIT_HOLDING];

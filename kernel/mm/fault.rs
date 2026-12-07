@@ -44,11 +44,11 @@ use nk_ntabi::status::*;
 const TAG_IN_PAGE: u32 = u32::from_le_bytes(*b"MmIn");
 /// The largest read: the faulting page and fifteen after it, as many as
 /// Windows' in-page block (`_MMINPAGE_SUPPORT`) has room for.
-pub const CLUSTER: usize = 16;
+pub(crate) const CLUSTER: usize = 16;
 
 /// How a page is wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// In memory, reading it if need be.
     FaultIn,
     /// In memory, with no read: a page in the file only gets a zeroed
@@ -60,7 +60,7 @@ pub enum Mode {
 
 /// What became of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Got {
+pub(crate) enum Got {
     Resident,
     /// [`Mode::NoIo`], and the page is in the file only.
     NeedsIo,
@@ -74,7 +74,7 @@ pub enum Got {
 /// then stop the system); else the page made valid, or the status of the
 /// read that failed, which the faulting code gets as
 /// `STATUS_IN_PAGE_ERROR`.
-pub fn page_fault(
+pub(crate) fn page_fault(
     va: u64,
     access: u64,
     user_mode: bool,
@@ -152,7 +152,7 @@ const _: () = {
 /// numbers passed at initialization/preparation; `abi.mdl` is initialized with
 /// `MDL_PAGES_LOCKED` whenever `count > 0`.
 #[repr(C)]
-pub struct PagingMdl<const N: usize> {
+pub(crate) struct PagingMdl<const N: usize> {
     abi: AbiMdl<N>,
     owned_pfns: [u64; N],
     count: usize,
@@ -160,7 +160,7 @@ pub struct PagingMdl<const N: usize> {
 
 impl<const N: usize> PagingMdl<N> {
     /// Create an empty zeroed paging MDL ready for [`prepare_read`] or [`prepare_write`].
-    pub fn new_zeroed() -> Self {
+    pub(crate) fn new_zeroed() -> Self {
         Self {
             abi: AbiMdl {
                 mdl: MDL {
@@ -183,26 +183,26 @@ impl<const N: usize> PagingMdl<N> {
     }
 
     /// Build a paging-read MDL (`MDL_PAGES_LOCKED | MDL_IO_PAGE_READ`) for `pfns`.
-    pub fn new_read(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_read(start_va: u64, pfns: &[u64]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_read(start_va, pfns);
         mdl
     }
 
     /// Build a paging-write MDL (`MDL_PAGES_LOCKED`) for `pfns`.
-    pub fn new_write(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_write(start_va: u64, pfns: &[u64]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_write(start_va, pfns);
         mdl
     }
 
     /// Reinitialize this MDL for a paging read of `pfns` at `start_va`.
-    pub fn prepare_read(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_read(&mut self, start_va: u64, pfns: &[u64]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED | MDL_IO_PAGE_READ, pfns);
     }
 
     /// Reinitialize this MDL for a paging write of `pfns` at `start_va`.
-    pub fn prepare_write(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_write(&mut self, start_va: u64, pfns: &[u64]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED, pfns);
     }
 
@@ -232,18 +232,18 @@ impl<const N: usize> PagingMdl<N> {
     }
 
     /// Raw ABI `*mut MDL` pointer for `io::paging::{page_read, synchronous_page_write}`.
-    pub fn as_mdl_ptr(&mut self) -> *mut MDL {
+    pub(crate) fn as_mdl_ptr(&mut self) -> *mut MDL {
         &raw mut self.abi.mdl
     }
 
     /// Authoritative NK-owned PFN list (immune to driver edits of the ABI array).
-    pub fn owned_pfns(&self) -> &[u64] {
+    pub(crate) fn owned_pfns(&self) -> &[u64] {
         &self.owned_pfns[..self.count]
     }
 
     /// Release any temporary system mapping a driver created via
     /// `MmGetSystemAddressForMdlSafe`.
-    pub fn unmap_system(&mut self) {
+    pub(crate) fn unmap_system(&mut self) {
         let mdl = &raw mut self.abi.mdl;
         // SAFETY: `self.abi.mdl` is live and no driver holds it anymore.
         unsafe {
@@ -345,7 +345,7 @@ enum ResolveTarget<'a> {
 /// Make page `index` of subsection `ss` resident as `mode` asks and, with
 /// `view` (the page-table entry of a mapped view of it), valid there.
 /// `Err` is the status of a read that failed.
-pub fn resolve(
+pub(crate) fn resolve(
     ss: &SubsectionHold,
     index: usize,
     view: Option<&AtomicU64>,
@@ -361,7 +361,7 @@ pub fn resolve(
 /// Make page `index` of subsection `ss` resident (`Mode::FaultIn`) and
 /// atomically take a PFN share count under the PFN lock before returning its
 /// PFN, preventing concurrent standby reclaim between resolution and sharing.
-pub fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<u64, NTSTATUS> {
+pub(crate) fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<u64, NTSTATUS> {
     let mut frame = 0u64;
     resolve_inner(
         ss,

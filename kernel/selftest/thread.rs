@@ -3,7 +3,7 @@
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "thread.lifecycle",
         "thread.buried",
@@ -211,7 +211,7 @@ fn starvation_test() -> Result<(), &'static str> {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 use crate::arch;
 use crate::ke::thread::{
@@ -240,7 +240,7 @@ fn note(tag: u64) {
 
 /// Threads are created, run on their own stacks at PASSIVE_LEVEL as the
 /// current thread, exit, and leave nothing behind. Returns how many ran.
-pub fn lifecycle_test() -> Result<u32, &'static str> {
+pub(super) fn lifecycle_test() -> Result<u32, &'static str> {
     fn body(argument: usize) {
         let sp = &raw const argument as u64;
         let (base, top) = active_stack_bounds();
@@ -279,7 +279,7 @@ pub fn lifecycle_test() -> Result<u32, &'static str> {
 /// asked and was told it had ended, finds it no longer counted, its
 /// stack returned and its own reference dropped, so that its memory
 /// goes with the caller's reference. Returns the threads seen off.
-pub fn buried_test() -> Result<u32, &'static str> {
+pub(super) fn buried_test() -> Result<u32, &'static str> {
     fn body(_: usize) {}
     const ROUNDS: u32 = 600;
     let me = pcr::current_processor() as usize;
@@ -345,7 +345,7 @@ pub fn buried_test() -> Result<u32, &'static str> {
 
 /// Threads of one priority take turns in the order they became ready;
 /// a yield goes to the back.
-pub fn turns_test() -> Result<(), &'static str> {
+pub(super) fn turns_test() -> Result<(), &'static str> {
     fn body(tag: usize) {
         note(tag as u64);
         yield_now();
@@ -367,7 +367,7 @@ pub fn turns_test() -> Result<(), &'static str> {
 
 /// A yield gives way to a higher priority and to an equal one, never to
 /// a lower one.
-pub fn priority_test() -> Result<(), &'static str> {
+pub(super) fn priority_test() -> Result<(), &'static str> {
     fn body(tag: usize) {
         note(tag as u64);
     }
@@ -398,7 +398,7 @@ pub fn priority_test() -> Result<(), &'static str> {
 
 /// A thread that changes its own priority gets the old one back, and
 /// gives way at once when it steps below a ready thread.
-pub fn set_priority_test() -> Result<(), &'static str> {
+pub(super) fn set_priority_test() -> Result<(), &'static str> {
     fn body(tag: usize) {
         note(tag as u64);
     }
@@ -450,7 +450,7 @@ static OTHER: crate::test::Slot<nk_ntabi::ke::KEVENT> = crate::test::Slot::new()
 /// Another thread's priority is changed wherever that thread is: while
 /// it waits, while it is ready, while it runs on another processor, and
 /// while it moves between all three. Returns the changes made.
-pub fn set_other_priority_test() -> Result<u32, &'static str> {
+pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     use crate::ke::wait;
     fn waits(tag: usize) {
         // SAFETY: a static, initialised event.
@@ -652,7 +652,7 @@ pub fn set_other_priority_test() -> Result<u32, &'static str> {
 /// this processor's queue for a thread to take, where the one about to
 /// be raised is the best there is and not theirs to have. Returns the
 /// threads raised.
-pub fn raise_ready_test() -> Result<u32, &'static str> {
+pub(super) fn raise_ready_test() -> Result<u32, &'static str> {
     fn body(_: usize) {
         RAN.fetch_add(1, Ordering::Release);
     }
@@ -716,7 +716,7 @@ static RAISED: AtomicBool = AtomicBool::new(false);
 /// priority is woken to push it aside, round after round, while this
 /// thread raises the runner above the pusher at that moment; the pusher
 /// counts how long it runs while outranked. Returns the rounds.
-pub fn raise_preempted_test() -> Result<u32, &'static str> {
+pub(super) fn raise_preempted_test() -> Result<u32, &'static str> {
     use crate::ke::wait;
     const ROUNDS: u32 = 3000;
     const PUSHER: u8 = NORMAL_PRIORITY + 2;
@@ -837,7 +837,7 @@ pub fn raise_preempted_test() -> Result<u32, &'static str> {
 
 /// A thread created for another processor runs there. Returns that
 /// processor's number.
-pub fn other_cpu_test() -> Result<u32, &'static str> {
+pub(super) fn other_cpu_test() -> Result<u32, &'static str> {
     fn body(_: usize) {
         note(u64::from(pcr::current_processor()) + 1);
     }
@@ -854,7 +854,7 @@ pub fn other_cpu_test() -> Result<u32, &'static str> {
 
 /// Registers a call preserves, vector ones included, survive switches:
 /// two threads fill them with different values and yield to each other.
-pub fn registers_test() -> Result<u32, &'static str> {
+pub(super) fn registers_test() -> Result<u32, &'static str> {
     extern "C" fn switch_away() {
         yield_now();
     }
@@ -885,7 +885,7 @@ pub fn registers_test() -> Result<u32, &'static str> {
 
 /// A thread of higher priority runs the moment it is made ready, before
 /// its creator's next step; one of lower priority does not.
-pub fn preempt_test() -> Result<(), &'static str> {
+pub(super) fn preempt_test() -> Result<(), &'static str> {
     fn body(tag: usize) {
         note(tag as u64);
     }
@@ -922,7 +922,7 @@ static SPINS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Threads of one priority that never give up the processor still share
 /// it: the clock takes it from each in turn. Returns the switches made.
-pub fn quantum_test() -> Result<u64, &'static str> {
+pub(super) fn quantum_test() -> Result<u64, &'static str> {
     fn body(which: usize) {
         while !STOP.load(Ordering::Acquire) {
             SPINS[which].fetch_add(1, Ordering::Relaxed);
@@ -966,7 +966,7 @@ pub fn quantum_test() -> Result<u64, &'static str> {
 /// switched away from: threads that never call anything hold values in
 /// all of them while the clock moves the processor between them.
 /// Returns the checks made.
-pub fn preempt_registers_test() -> Result<u64, &'static str> {
+pub(super) fn preempt_registers_test() -> Result<u64, &'static str> {
     fn body(seed: usize) {
         let until = crate::ke::time::interrupt_time() + 2_500_000;
         while crate::ke::time::interrupt_time() < until {
@@ -1003,7 +1003,7 @@ static RUNNER_ON: AtomicU32 = AtomicU32::new(u32::MAX);
 /// processor is idle, and what a call preserves survives the move. A
 /// runner is chased from processor to processor by threads pinned to
 /// whichever one it is on. Returns the moves it made.
-pub fn migrate_test() -> Result<u64, &'static str> {
+pub(super) fn migrate_test() -> Result<u64, &'static str> {
     extern "C" fn switch_away() {
         yield_now();
     }
@@ -1072,7 +1072,7 @@ pub fn migrate_test() -> Result<u64, &'static str> {
 
 /// A thread runs only where its affinity allows, however often it gives
 /// up the processor and whoever is idle. Returns the checks made.
-pub fn affinity_test() -> Result<u64, &'static str> {
+pub(super) fn affinity_test() -> Result<u64, &'static str> {
     fn body(allowed: usize) {
         for _ in 0..2000 {
             if allowed & 1 << pcr::current_processor() == 0 {
@@ -1111,7 +1111,7 @@ pub fn affinity_test() -> Result<u64, &'static str> {
 /// for the IRQL to come down; reverting goes back by the same steps to
 /// the thread's own affinity; an affinity of no processor changes
 /// none. Returns the processors the thread was moved to.
-pub fn system_affinity_test() -> Result<u32, &'static str> {
+pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
     fn group_0(mask: u64) -> GROUP_AFFINITY {
         GROUP_AFFINITY {
             Mask: mask as usize,
@@ -1241,7 +1241,7 @@ pub fn system_affinity_test() -> Result<u32, &'static str> {
 /// This thread sleeps, its processor has nothing left, and the second
 /// must run here, at once: nothing else would ever give it a processor.
 /// Returns the processor it ran on.
-pub fn steal_behind_test() -> Result<u32, &'static str> {
+pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     use crate::ke::wait;
     fn spinner(_: usize) {
         RUNNER_ON.store(pcr::current_processor(), Ordering::Release);
@@ -1312,7 +1312,7 @@ pub fn steal_behind_test() -> Result<u32, &'static str> {
 /// coming free. Each keeps asking who it is, what the IRQL is, and
 /// whether the processor it reaches through the per-processor register
 /// is the one it is running on. Returns the checks made.
-pub fn identity_test() -> Result<u64, &'static str> {
+pub(super) fn identity_test() -> Result<u64, &'static str> {
     fn check(me: *mut Thread) {
         if current() != me || irql::current() != irql::PASSIVE_LEVEL {
             WRONG.fetch_add(1, Ordering::Relaxed);

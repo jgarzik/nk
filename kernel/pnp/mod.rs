@@ -11,29 +11,29 @@
 //!
 //! `doc/design/pnp.md` says what is NK's own decision here.
 
-pub mod depend;
-pub mod devapi;
-pub mod devquery;
-pub mod engine;
-pub mod export;
-pub mod interface;
-pub mod node;
-pub mod notify;
-pub mod query;
-pub mod registry;
-pub mod root;
+pub(crate) mod depend;
+pub(crate) mod devapi;
+pub(crate) mod devquery;
+pub(crate) mod engine;
+pub(crate) mod export;
+pub(crate) mod interface;
+pub(crate) mod node;
+pub(crate) mod notify;
+pub(crate) mod query;
+pub(crate) mod registry;
+pub(crate) mod root;
 
-pub use engine::{boot_drivers_loaded, driver_failed, settle};
+pub(crate) use engine::{boot_drivers_loaded, driver_failed, settle};
 #[cfg(feature = "selftest")]
-pub use root::remove_reported_device;
-pub use root::report_detected_device;
+pub(crate) use root::remove_reported_device;
+pub(crate) use root::report_detected_device;
 
 /// Pool tag of the manager's allocations, as Windows spells its own.
-pub const TAG: u32 = u32::from_le_bytes(*b"Pnp ");
+pub(crate) const TAG: u32 = u32::from_le_bytes(*b"Pnp ");
 
 /// Make the root of the device tree and the manager's driver. Before
 /// any driver is started.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     engine::init()?;
     root::init()?;
     devapi::init()

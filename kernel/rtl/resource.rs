@@ -14,7 +14,7 @@ use nk_rtl::resource::{self, EncodeError};
 ///
 /// # Safety
 /// `descriptor` is readable and `start` is null or writable.
-pub unsafe extern "C" fn RtlCmDecodeMemIoResource(
+pub(crate) unsafe extern "C" fn RtlCmDecodeMemIoResource(
     descriptor: *const CM_PARTIAL_RESOURCE_DESCRIPTOR,
     start: *mut u64,
 ) -> u64 {
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn RtlCmDecodeMemIoResource(
 ///
 /// # Safety
 /// `descriptor` is writable.
-pub unsafe extern "C" fn RtlCmEncodeMemIoResource(
+pub(crate) unsafe extern "C" fn RtlCmEncodeMemIoResource(
     descriptor: *mut CM_PARTIAL_RESOURCE_DESCRIPTOR,
     resource_type: u8,
     length: u64,
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn RtlCmEncodeMemIoResource(
 ///
 /// # Safety
 /// `descriptor` is readable and each of the others is null or writable.
-pub unsafe extern "C" fn RtlIoDecodeMemIoResource(
+pub(crate) unsafe extern "C" fn RtlIoDecodeMemIoResource(
     descriptor: *const IO_RESOURCE_DESCRIPTOR,
     alignment: *mut u64,
     minimum: *mut u64,
@@ -114,7 +114,7 @@ pub unsafe extern "C" fn RtlIoDecodeMemIoResource(
 ///
 /// # Safety
 /// `descriptor` is writable.
-pub unsafe extern "C" fn RtlIoEncodeMemIoResource(
+pub(crate) unsafe extern "C" fn RtlIoEncodeMemIoResource(
     descriptor: *mut IO_RESOURCE_DESCRIPTOR,
     resource_type: u8,
     length: u64,
@@ -152,7 +152,10 @@ pub unsafe extern "C" fn RtlIoEncodeMemIoResource(
 ///
 /// # Safety
 /// `target` is writable.
-pub unsafe extern "C" fn RtlFindClosestEncodableLength(source: u64, target: *mut u64) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlFindClosestEncodableLength(
+    source: u64,
+    target: *mut u64,
+) -> NTSTATUS {
     let (length, found) = resource::closest_encodable(source);
     // SAFETY: per the contract.
     unsafe { target.write_unaligned(length) };

@@ -16,7 +16,7 @@ use nk_rtl::fatname;
 ///
 /// # Safety
 /// `path` is a counted string; the outputs are writable.
-pub unsafe extern "C" fn FsRtlDissectName(
+pub(crate) unsafe extern "C" fn FsRtlDissectName(
     path: UNICODE_STRING,
     first: *mut UNICODE_STRING,
     remaining: *mut UNICODE_STRING,
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn FsRtlDissectName(
 ///
 /// # Safety
 /// The names are counted strings; `table` is null or 65536 units.
-pub unsafe extern "C" fn FsRtlAreNamesEqual(
+pub(crate) unsafe extern "C" fn FsRtlAreNamesEqual(
     a: *const UNICODE_STRING,
     b: *const UNICODE_STRING,
     ignore_case: u8,
@@ -83,7 +83,7 @@ pub unsafe extern "C" fn FsRtlAreNamesEqual(
 ///
 /// # Safety
 /// `name` is a counted string.
-pub unsafe extern "C" fn FsRtlDoesNameContainWildCards(name: *const UNICODE_STRING) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlDoesNameContainWildCards(name: *const UNICODE_STRING) -> u8 {
     // SAFETY: per the contract.
     let units: Vec<u16> = unsafe { Wide::of(name) }.units().collect();
     u8::from(fatname::contains_wildcards(&units))
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn FsRtlDoesNameContainWildCards(name: *const UNICODE_STRI
 ///
 /// # Safety
 /// `name` is a counted string.
-pub unsafe extern "C" fn FsRtlIsFatDbcsLegal(
+pub(crate) unsafe extern "C" fn FsRtlIsFatDbcsLegal(
     name: STRING,
     wildcards: u8,
     path: u8,
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn FsRtlIsFatDbcsLegal(
 ///
 /// # Safety
 /// `expression` and `name` are valid counted strings; `table` is null or 65536 units.
-pub unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
+pub(crate) unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
     expression: *const UNICODE_STRING,
     name: *const UNICODE_STRING,
     ignore_case: u8,
@@ -180,7 +180,7 @@ pub unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
 ///
 /// # Safety
 /// Both are counted strings.
-pub unsafe extern "C" fn FsRtlIsDbcsInExpression(
+pub(crate) unsafe extern "C" fn FsRtlIsDbcsInExpression(
     expression: *const STRING,
     name: *const STRING,
 ) -> u8 {

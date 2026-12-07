@@ -68,28 +68,28 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
 
 /// [`KfRaiseIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keraiseirql):
 /// what `KeRaiseIrql` compiles to. Returns the previous level.
-pub extern "C" fn KfRaiseIrql(new_irql: KIRQL) -> KIRQL {
+pub(crate) extern "C" fn KfRaiseIrql(new_irql: KIRQL) -> KIRQL {
     set_irql(new_irql, true)
 }
 
 /// [`KeLowerIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kelowerirql).
-pub extern "C" fn KeLowerIrql(new_irql: KIRQL) {
+pub(crate) extern "C" fn KeLowerIrql(new_irql: KIRQL) {
     set_irql(new_irql, false);
 }
 
 /// `KfLowerIrql`: the name arm64 drivers import `KeLowerIrql` under.
-pub extern "C" fn KfLowerIrql(new_irql: KIRQL) {
+pub(crate) extern "C" fn KfLowerIrql(new_irql: KIRQL) {
     set_irql(new_irql, false);
 }
 
 /// [`KeGetCurrentIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentirql).
-pub extern "C" fn KeGetCurrentIrql() -> KIRQL {
+pub(crate) extern "C" fn KeGetCurrentIrql() -> KIRQL {
     irql::current()
 }
 
 /// Acquire a kernel-owned `KSPIN_LOCK` (such as the global IRP cancel lock),
 /// raising IRQL to at least `DISPATCH_LEVEL` and returning the prior IRQL.
-pub fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
+pub(crate) fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
     let old = irql::current();
     if old < irql::DISPATCH_LEVEL {
         let _ = irql::raise(irql::DISPATCH_LEVEL);
@@ -102,7 +102,7 @@ pub fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
 
 /// Release a kernel-owned `KSPIN_LOCK` acquired via [`acquire_global`] and
 /// restore `new_irql`, reporting via `kd::verify` if it was not held.
-pub fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
+pub(crate) fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
     if lock.swap(0, Ordering::Release) == 0 {
         crate::kd::verify(format_args!("{name} released while not held"));
     }
@@ -113,7 +113,7 @@ pub fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
 ///
 /// # Safety
 /// `lock` points to a `KSPIN_LOCK` the caller owns.
-pub unsafe extern "C" fn KeInitializeSpinLock(lock: *mut KSPIN_LOCK) {
+pub(crate) unsafe extern "C" fn KeInitializeSpinLock(lock: *mut KSPIN_LOCK) {
     // SAFETY: per the contract.
     unsafe { word(lock) }.store(0, Ordering::Release);
 }
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn KeInitializeSpinLock(lock: *mut KSPIN_LOCK) {
 ///
 /// # Safety
 /// `lock` points to an initialised `KSPIN_LOCK`.
-pub unsafe extern "C" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSPIN_LOCK) -> KIRQL {
+pub(crate) unsafe extern "C" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSPIN_LOCK) -> KIRQL {
     let old = set_irql(irql::DISPATCH_LEVEL, true);
     // SAFETY: per the contract.
     unsafe { acquire(lock) };
@@ -134,7 +134,7 @@ pub unsafe extern "C" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSPIN_LOCK) -> K
 ///
 /// # Safety
 /// `lock` is held by the caller, taken with the routine above.
-pub unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQL) {
+pub(crate) unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQL) {
     // SAFETY: per the contract.
     unsafe { word(lock) }.store(0, Ordering::Release);
     set_irql(new_irql, false);
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQ
 /// RAII guard for a Windows [`KSPIN_LOCK`] backed by a LIFO-checked
 /// [`irql::Raised`] guard.
 #[must_use = "dropping the guard immediately releases the spin lock"]
-pub struct KSpinLockGuard {
+pub(crate) struct KSpinLockGuard {
     lock: *mut KSPIN_LOCK,
     _irql: irql::Raised,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -155,7 +155,7 @@ impl KSpinLockGuard {
     /// # Safety
     /// `lock` points to an initialized `KSPIN_LOCK` that outlives the guard.
     #[inline]
-    pub unsafe fn acquire(lock: *mut KSPIN_LOCK) -> Self {
+    pub(crate) unsafe fn acquire(lock: *mut KSPIN_LOCK) -> Self {
         let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
         // SAFETY: per the contract.
         unsafe { acquire(lock) };
@@ -181,7 +181,7 @@ impl Drop for KSpinLockGuard {
 /// # Safety
 /// `lock` points to an initialised `KSPIN_LOCK`; the caller is at
 /// DISPATCH_LEVEL or above.
-pub unsafe extern "C" fn KeAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) {
+pub(crate) unsafe extern "C" fn KeAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) {
     // SAFETY: per the contract.
     unsafe { acquire(lock) };
 }
@@ -190,7 +190,7 @@ pub unsafe extern "C" fn KeAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) {
 ///
 /// # Safety
 /// `lock` is held by the caller.
-pub unsafe extern "C" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSPIN_LOCK) {
+pub(crate) unsafe extern "C" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSPIN_LOCK) {
     // SAFETY: per the contract.
     unsafe { word(lock) }.store(0, Ordering::Release);
 }
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSPIN_LOCK) {
 ///
 /// # Safety
 /// As `KeAcquireSpinLockAtDpcLevel`.
-pub unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) -> u8 {
+pub(crate) unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) -> u8 {
     // SAFETY: per the contract.
     let taken = unsafe { word(lock) }
         .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK)
 ///
 /// # Safety
 /// `lock` points to an initialised `KSPIN_LOCK`.
-pub unsafe extern "C" fn KeTestSpinLock(lock: *mut KSPIN_LOCK) -> u8 {
+pub(crate) unsafe extern "C" fn KeTestSpinLock(lock: *mut KSPIN_LOCK) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { word(lock) }.load(Ordering::Relaxed) == 0)
 }
@@ -308,7 +308,7 @@ unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
 /// `lock` points to an initialised `KSPIN_LOCK` used only through the
 /// queued routines, and `handle` to storage the caller keeps until the
 /// matching release.
-pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
+pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
     lock: *mut KSPIN_LOCK,
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
@@ -324,7 +324,7 @@ pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
 ///
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
-pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLock(handle: *mut KLOCK_QUEUE_HANDLE) {
+pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLock(handle: *mut KLOCK_QUEUE_HANDLE) {
     // SAFETY: per the contract. The level is read first: the handle is
     // the caller's again once the lock is passed on.
     unsafe {
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLock(handle: *mut KLOCK_QUEUE
 /// # Safety
 /// As [`KeAcquireInStackQueuedSpinLock`]; the caller is at
 /// `DISPATCH_LEVEL` or above.
-pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLockAtDpcLevel(
+pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockAtDpcLevel(
     lock: *mut KSPIN_LOCK,
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
@@ -352,7 +352,7 @@ pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLockAtDpcLevel(
 ///
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
-pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockFromDpcLevel(
+pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockFromDpcLevel(
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
     // SAFETY: per the contract.
@@ -366,7 +366,7 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockFromDpcLevel(
 ///
 /// # Safety
 /// As [`KeAcquireInStackQueuedSpinLock`].
-pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
+pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
     lock: *mut KSPIN_LOCK,
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
@@ -385,7 +385,9 @@ pub unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
 ///
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
-pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(handle: *mut KLOCK_QUEUE_HANDLE) {
+pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(
+    handle: *mut KLOCK_QUEUE_HANDLE,
+) {
     // SAFETY: per the contract.
     unsafe {
         let old = (&raw const (*handle).OldIrql).read();
@@ -399,7 +401,7 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(handle: *mut KLOCK
 /// [`KeAcquireQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirequeuedspinlock):
 /// raise to `DISPATCH_LEVEL` and acquire the system queued spin lock numbered
 /// `number` (`KSPIN_LOCK_QUEUE_NUMBER`), returning the previous IRQL.
-pub extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
+pub(crate) extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
     const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
@@ -431,7 +433,7 @@ pub extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
 
 /// [`KeReleaseQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasequeuedspinlock):
 /// release system queued spin lock `number` and lower IRQL to `old_irql`.
-pub extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
+pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
     const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
@@ -460,7 +462,7 @@ pub extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
 /// the IRQL. Windows answers `HIGH_LEVEL` instead while the processor
 /// has interrupts turned off below that level; NK turns them off only
 /// by raising the IRQL, so the level is the answer.
-pub extern "C" fn KeGetEffectiveIrql() -> KIRQL {
+pub(crate) extern "C" fn KeGetEffectiveIrql() -> KIRQL {
     irql::current()
 }
 
@@ -469,7 +471,7 @@ pub extern "C" fn KeGetEffectiveIrql() -> KIRQL {
 /// is zero when free; the routines move the IRQL as they say; and a
 /// second handle queued behind the first is handed the lock by its
 /// release. Returns the handles used.
-pub fn queued_test() -> Result<u32, &'static str> {
+pub(crate) fn queued_test() -> Result<u32, &'static str> {
     let mut lock: KSPIN_LOCK = KSPIN_LOCK::new(0);
     let lock = &raw mut lock;
     let level = irql::current();

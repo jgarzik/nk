@@ -24,7 +24,7 @@ use nk_ntabi::ke::KDPC;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.stack.attach",
         "io.stack.open-goes-to-the-top",
@@ -38,7 +38,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// The bus driver's device, which has the name.
 pub(super) const PDO_NAME: &str = "\\Device\\NkStackPdo";

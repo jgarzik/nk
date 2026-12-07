@@ -734,7 +734,7 @@ unsafe fn query_table(
 /// says so; `table` points to entries, the last with neither routine
 /// nor name, whose members are what Microsoft documents for their
 /// flags.
-pub unsafe extern "C" fn RtlQueryRegistryValues(
+pub(crate) unsafe extern "C" fn RtlQueryRegistryValues(
     relative_to: u32,
     path: *const u16,
     table: *const RTL_QUERY_REGISTRY_TABLE,
@@ -753,7 +753,7 @@ pub unsafe extern "C" fn RtlQueryRegistryValues(
 ///
 /// # Safety
 /// As [`RtlQueryRegistryValues`].
-pub unsafe extern "C" fn RtlQueryRegistryValuesEx(
+pub(crate) unsafe extern "C" fn RtlQueryRegistryValuesEx(
     relative_to: u32,
     path: *const u16,
     table: *const RTL_QUERY_REGISTRY_TABLE,

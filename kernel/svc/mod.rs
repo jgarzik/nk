@@ -19,9 +19,9 @@
 
 #![allow(non_snake_case)]
 
-pub mod capture;
-pub mod pod;
-pub mod shadow;
+pub(crate) mod capture;
+pub(crate) mod pod;
+pub(crate) mod shadow;
 
 use crate::export::State;
 use crate::kd;
@@ -46,7 +46,7 @@ include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 
 /// Maximum total arguments of any Windows 10 19045.2006 NT system service
 /// (4 register arguments + up to 13 stack arguments).
-pub const MAX_SYSCALL_ARGS: usize = 17;
+pub(crate) const MAX_SYSCALL_ARGS: usize = 17;
 
 // Compile-time proof that every `services.tsv` row's `stack_args` fits inside
 // the `[usize; MAX_SYSCALL_ARGS]` argument array copied at syscall entry.
@@ -494,7 +494,7 @@ impl<'s> SyscallBufArg<'s> for UserInOutBuf<'s> {
 
 /// A registered system-service dispatch entry.
 #[derive(Clone, Copy)]
-pub struct ServiceSlot {
+pub(crate) struct ServiceSlot {
     pub trampoline: unsafe fn(&[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS,
     pub state: State,
 }
@@ -612,7 +612,7 @@ macro_rules! define_nt_fn {
     (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: arms SMAP/PAN, mints a scoped `Requestor`, and delegates to the safe `NtResult` Rust implementation.")]
         #[allow(clippy::too_many_arguments)]
-        pub extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+        pub(crate) extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
             let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();
             let st = match $impl_path(&rq, $($arg),*) {
@@ -626,7 +626,7 @@ macro_rules! define_nt_fn {
     (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $([$len:expr])?),* $(,)?)) => {
         #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: arms SMAP/PAN, mints a scoped `Requestor`, wraps raw caller pointers into non-`Copy` `User*` handles, and delegates to the safe `NtResult` Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $nt($($arg: <$ty as SyscallSlot>::Raw),*) -> NTSTATUS {
+        pub(crate) unsafe extern "C" fn $nt($($arg: <$ty as SyscallSlot>::Raw),*) -> NTSTATUS {
             let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();
             let ($($arg,)*) = (
@@ -650,7 +650,7 @@ macro_rules! define_zw_fn {
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: arms SMAP/PAN, sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
-        pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+        pub(crate) extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             let smap = crate::arch::smap_enter();
             // SAFETY: `Zw*` thunks are exported to drivers via PE EAT (or selftest harnesses).
             let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
@@ -661,7 +661,7 @@ macro_rules! define_zw_fn {
     (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $([$len:expr])?),* $(,)?)) => {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: arms SMAP/PAN, sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
         #[allow(clippy::too_many_arguments)]
-        pub unsafe extern "C" fn $zw($($arg: <$ty as SyscallSlot>::Raw),*) -> NTSTATUS {
+        pub(crate) unsafe extern "C" fn $zw($($arg: <$ty as SyscallSlot>::Raw),*) -> NTSTATUS {
             let smap = crate::arch::smap_enter();
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
             let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
@@ -675,7 +675,7 @@ macro_rules! define_zw_fn {
 macro_rules! define_export_const {
     (usermode_only, $name:ident, $target:path) => {};
     ($safety:ident, $name:ident, $target:path) => {
-        pub const $name: *const () = $target as *const ();
+        pub(crate) const $name: *const () = $target as *const ();
     };
 }
 
@@ -709,7 +709,7 @@ macro_rules! register_services {
 
         /// Non-callable `*const ()` export-table addresses for generated `Nt*` thunks.
         #[allow(dead_code, non_upper_case_globals)]
-        pub mod nt_export {
+        pub(crate) mod nt_export {
             $(
                 define_export_const!($safety, $nt, super::nt_raw::$nt);
             )*
@@ -717,7 +717,7 @@ macro_rules! register_services {
 
         /// Non-callable `*const ()` export-table addresses for generated `Zw*` thunks.
         #[allow(dead_code, non_upper_case_globals)]
-        pub mod zw_export {
+        pub(crate) mod zw_export {
             $(
                 define_export_const!($safety, $zw, super::zw_raw::$zw);
             )*
@@ -726,15 +726,15 @@ macro_rules! register_services {
         /// Callable `Nt*` boundary thunks for selftest harnesses only.
         #[cfg(feature = "selftest")]
         #[allow(dead_code)]
-        pub mod nt {
-            pub use super::nt_raw::*;
+        pub(crate) mod nt {
+            pub(crate) use super::nt_raw::*;
         }
 
         /// Callable `Zw*` driver-role thunks for selftest harnesses only.
         #[cfg(feature = "selftest")]
         #[allow(dead_code)]
-        pub mod zw {
-            pub use super::zw_raw::*;
+        pub(crate) mod zw {
+            pub(crate) use super::zw_raw::*;
         }
 
         mod trampolines {
@@ -2937,7 +2937,7 @@ register_services! {
 
 /// Print the SSDT service table for the ledger: `NK-SVC-TOTAL <count>` and
 /// `NK-SVC <number> <name> <state>` for every registered service.
-pub fn print_all() {
+pub(crate) fn print_all() {
     crate::kd::print_serial(format_args!("NK-SVC-TOTAL {SERVICE_COUNT}\n"));
     for (num, slot) in HANDLERS.iter().enumerate() {
         if let Some(slot) = slot {
@@ -2951,13 +2951,13 @@ pub fn print_all() {
 }
 
 /// Metadata for NT service `index` (`0..SERVICE_COUNT`), if in range.
-pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
+pub(crate) fn meta(index: u32) -> Option<&'static ServiceMeta> {
     SERVICE_META.get(index as usize)
 }
 
 /// Whether NT service `index` has a registered handler in `HANDLERS`.
 #[cfg(feature = "selftest")]
-pub fn is_registered(index: u32) -> bool {
+pub(crate) fn is_registered(index: u32) -> bool {
     HANDLERS.get(index as usize).is_some_and(Option::is_some)
 }
 
@@ -2988,7 +2988,7 @@ fn claim_unimplemented_log_slot(index: usize) -> bool {
 /// # Safety
 /// `args` must satisfy the contract of the invoked service for the current
 /// thread's `PreviousMode`.
-pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS {
+pub(crate) unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS {
     let Some(entry) = SERVICE_META.get(index as usize) else {
         return STATUS_INVALID_SYSTEM_SERVICE;
     };
@@ -3039,7 +3039,7 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
 #[cfg(feature = "selftest")]
 /// Exercise `ExGetPreviousMode`, `with_user_previous_mode`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     use crate::ke::thread::ExGetPreviousMode;
     use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};

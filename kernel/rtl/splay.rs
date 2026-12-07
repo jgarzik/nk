@@ -79,7 +79,7 @@ type Node = *mut RTL_SPLAY_LINKS;
 ///
 /// # Safety
 /// `links` is a node of a well-formed tree the caller holds.
-pub unsafe extern "C" fn RtlSplay(links: Node) -> Node {
+pub(crate) unsafe extern "C" fn RtlSplay(links: Node) -> Node {
     // SAFETY: per the contract.
     let (mut tree, node) = unsafe { Tree::new(links) };
     splay::splay(&mut tree, node).as_ptr()
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn RtlSplay(links: Node) -> Node {
 ///
 /// # Safety
 /// As [`RtlSplay`].
-pub unsafe extern "C" fn RtlDelete(links: Node) -> Node {
+pub(crate) unsafe extern "C" fn RtlDelete(links: Node) -> Node {
     // SAFETY: per the contract.
     let (mut tree, node) = unsafe { Tree::new(links) };
     splay::delete(&mut tree, node).as_ptr()
@@ -102,7 +102,7 @@ pub unsafe extern "C" fn RtlDelete(links: Node) -> Node {
 ///
 /// # Safety
 /// `links` is a node of a well-formed tree rooted at `*root`.
-pub unsafe extern "C" fn RtlDeleteNoSplay(links: Node, root: *mut Node) {
+pub(crate) unsafe extern "C" fn RtlDeleteNoSplay(links: Node, root: *mut Node) {
     // SAFETY: per the contract.
     let (mut tree, node) = unsafe { Tree::new(links) };
     if let Some(new_root) = splay::delete_no_splay(&mut tree, node)

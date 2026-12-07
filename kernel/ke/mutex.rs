@@ -95,7 +95,7 @@ fn mutant_list(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
 ///
 /// # Safety
 /// `thread` is a thread being created.
-pub unsafe fn init_thread(thread: *mut thread::Thread) {
+pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
     let head = mutant_list(thread);
     // SAFETY: per the contract. An empty list points at itself.
     unsafe {
@@ -112,7 +112,7 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 ///
 /// # Safety
 /// `thread` is a thread that has ended and not yet been freed.
-pub unsafe fn check_none_held(thread: *mut thread::Thread) {
+pub(crate) unsafe fn check_none_held(thread: *mut thread::Thread) {
     let head = mutant_list(thread);
     // SAFETY: per the contract.
     unsafe {
@@ -180,7 +180,7 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
 ///
 /// # Safety
 /// `body` is a `KMUTANT` object whose reference count has reached zero.
-pub unsafe extern "C" fn delete_mutant(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn delete_mutant(body: *mut c_void) {
     let mutant = body.cast::<KMUTANT>();
     let header = body.cast::<DISPATCHER_HEADER>();
     // SAFETY: per the contract. Refcount is zero so no live waiter holds a
@@ -204,7 +204,7 @@ pub unsafe extern "C" fn delete_mutant(body: *mut c_void) {
 ///
 /// # Safety
 /// `mutant` is live and its lock is held.
-pub unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
+pub(crate) unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
     // SAFETY: per the contract.
     unsafe { (&raw const (*mutant).OwnerThread).read().cast() }
 }
@@ -213,7 +213,7 @@ pub unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
 ///
 /// # Safety
 /// `mutant` is live and its lock is held.
-pub unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
+pub(crate) unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
     // SAFETY: per the contract.
     unsafe { ((&raw const (*mutant).MutantFlags).read() & 1) != 0 }
 }
@@ -226,7 +226,7 @@ pub unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
 /// `mutant` is live and its lock is held; the mutex is free or `thread`
 /// owns it; `thread` is the running thread or one the caller has
 /// claimed.
-pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
+pub(crate) unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
     debug_assert!(
         !thread.is_null(),
         "ke::mutex::taken requires a non-null owning thread"
@@ -259,7 +259,7 @@ pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
 ///
 /// # Safety
 /// `mutex` points to writable storage for a `KMUTANT`.
-pub unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u32) {
+pub(crate) unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u32) {
     // SAFETY: per the contract.
     unsafe {
         mutex.cast::<u8>().write_bytes(0, size_of::<KMUTANT>());
@@ -278,7 +278,7 @@ pub unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u32) {
 ///
 /// # Safety
 /// `mutex` is a live, initialised `KMUTANT`.
-pub unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
+pub(crate) unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
     let me = thread::current();
     // SAFETY: per the contract.
     unsafe {
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
 ///
 /// # Safety
 /// `mutant` points to writable storage for a `KMUTANT`.
-pub unsafe fn init_mutant(mutant: *mut KMUTANT, initial_owner: bool) {
+pub(crate) unsafe fn init_mutant(mutant: *mut KMUTANT, initial_owner: bool) {
     // SAFETY: per the contract.
     unsafe {
         mutant.cast::<u8>().write_bytes(0, size_of::<KMUTANT>());
@@ -341,7 +341,9 @@ pub unsafe fn init_mutant(mutant: *mut KMUTANT, initial_owner: bool) {
 ///
 /// # Safety
 /// `mutant` is a live, initialized `KMUTANT`.
-pub unsafe fn try_release_mutant(mutant: *mut KMUTANT) -> Result<i32, nk_ntabi::status::NTSTATUS> {
+pub(crate) unsafe fn try_release_mutant(
+    mutant: *mut KMUTANT,
+) -> Result<i32, nk_ntabi::status::NTSTATUS> {
     let me = thread::current();
     // SAFETY: per the contract.
     unsafe {
@@ -376,7 +378,7 @@ pub unsafe fn try_release_mutant(mutant: *mut KMUTANT) -> Result<i32, nk_ntabi::
 ///
 /// # Safety
 /// `mutex` is a live, initialised `KMUTANT`.
-pub unsafe extern "C" fn KeReadStateMutex(mutex: *mut KMUTANT) -> i32 {
+pub(crate) unsafe extern "C" fn KeReadStateMutex(mutex: *mut KMUTANT) -> i32 {
     // SAFETY: per the contract.
     unsafe { object::read_signal(mutex.cast()) }
 }
@@ -384,7 +386,7 @@ pub unsafe extern "C" fn KeReadStateMutex(mutex: *mut KMUTANT) -> i32 {
 /// Enter a kernel critical region, disabling normal kernel APCs on the
 /// current thread until a matching [`leave_critical_region`].
 #[inline]
-pub fn enter_critical_region() {
+pub(crate) fn enter_critical_region() {
     // SAFETY: the running thread, live while it runs this.
     unsafe { apc_disable(thread::current()) }.fetch_sub(1, Ordering::Relaxed);
 }
@@ -392,19 +394,19 @@ pub fn enter_critical_region() {
 /// Leave a kernel critical region; leaving the outermost one lets the
 /// thread's queued kernel APCs run.
 #[inline]
-pub fn leave_critical_region() {
+pub(crate) fn leave_critical_region() {
     super::apc::kernel_disable_raised(1);
 }
 
 /// RAII guard for a kernel critical region (`enter_critical_region` /
 /// `leave_critical_region`). `!Send` so it stays on the entering thread.
 #[must_use = "dropping the guard immediately leaves the critical region"]
-pub struct CriticalRegionGuard(core::marker::PhantomData<*mut ()>);
+pub(crate) struct CriticalRegionGuard(core::marker::PhantomData<*mut ()>);
 
 impl CriticalRegionGuard {
     /// Enter a kernel critical region; leaves automatically when dropped.
     #[inline]
-    pub fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         enter_critical_region();
         thread::guard_enter();
         Self(core::marker::PhantomData)
@@ -422,7 +424,7 @@ impl Drop for CriticalRegionGuard {
 /// RAII guard for a `FAST_MUTEX` backed by a LIFO-checked [`irql::Raised`]
 /// guard at `APC_LEVEL`.
 #[must_use = "dropping the guard immediately releases the fast mutex"]
-pub struct FastMutexGuard {
+pub(crate) struct FastMutexGuard {
     mutex: *mut FAST_MUTEX,
     _irql: irql::Raised,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -435,7 +437,7 @@ impl FastMutexGuard {
     /// `mutex` points to an initialized `FAST_MUTEX` that outlives the guard;
     /// caller is at or below `APC_LEVEL`.
     #[inline]
-    pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
+    pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         let _irql = irql::raise_to(APC_LEVEL);
         // SAFETY: per the contract; IRQL is now `APC_LEVEL`.
         unsafe { ExAcquireFastMutexUnsafe(mutex) };
@@ -458,7 +460,7 @@ impl Drop for FastMutexGuard {
 
 /// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutexUnsafe`].
 #[must_use = "dropping the guard immediately releases the fast mutex"]
-pub struct FastMutexUnsafeGuard {
+pub(crate) struct FastMutexUnsafeGuard {
     mutex: *mut FAST_MUTEX,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -470,7 +472,7 @@ impl FastMutexUnsafeGuard {
     /// `mutex` points to an initialized `FAST_MUTEX` that outlives the guard;
     /// caller is at `APC_LEVEL` or inside a critical region.
     #[inline]
-    pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
+    pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         // SAFETY: per the contract.
         unsafe { ExAcquireFastMutexUnsafe(mutex) };
         thread::guard_enter();
@@ -492,7 +494,7 @@ impl Drop for FastMutexUnsafeGuard {
 
 /// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled):
 /// whether the thread is in a critical or guarded region.
-pub extern "C" fn KeAreApcsDisabled() -> u8 {
+pub(crate) extern "C" fn KeAreApcsDisabled() -> u8 {
     let combined = thread::CurrentThread::get().map_or(0, |me| me.thread().combined_apc_disable());
     u8::from(combined != 0)
 }
@@ -510,7 +512,7 @@ unsafe fn count<'a>(mutex: *mut FAST_MUTEX) -> &'a AtomicI32 {
 ///
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` initialised by `ExInitializeFastMutex`.
-pub unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe {
         if count(mutex).fetch_sub(1, Ordering::AcqRel) != 1 {
@@ -528,7 +530,7 @@ pub unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds.
-pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe {
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
@@ -544,7 +546,9 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// `mutex` points to an initialized `FAST_MUTEX`; caller is at or below `APC_LEVEL`.
-pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(
+    mutex: *mut FAST_MUTEX,
+) {
     enter_critical_region();
     // SAFETY: per the contract.
     unsafe { ExAcquireFastMutexUnsafe(mutex) };
@@ -555,7 +559,9 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(mutex: *
 ///
 /// # Safety
 /// `mutex` is held by the current thread inside a critical region.
-pub unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
+    mutex: *mut FAST_MUTEX,
+) {
     // SAFETY: per the contract.
     unsafe { ExReleaseFastMutexUnsafe(mutex) };
     leave_critical_region();
@@ -566,7 +572,7 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(mutex: *
 ///
 /// # Safety
 /// As `ExAcquireFastMutexUnsafe`; the caller is at or below `APC_LEVEL`.
-pub unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
     let old = irql::current();
     if old > APC_LEVEL {
         crate::kd::verify(format_args!("a fast mutex acquired at IRQL {old}"));
@@ -587,7 +593,7 @@ pub unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExAcquireFastMutex`.
-pub unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
+pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
     let old = irql::current();
     // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
     // raises to `APC_LEVEL` (or keeps higher).
@@ -613,7 +619,7 @@ pub unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds, taken with
 /// `ExAcquireFastMutex` or `ExTryToAcquireFastMutex`.
-pub unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract. Read before releasing: afterwards the
     // field is the next holder's.
     unsafe {
@@ -629,7 +635,7 @@ pub unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// `mutex` points to writable storage for a `KGUARDED_MUTEX`.
-pub unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe {
         (*mutex).Count.store(1, Ordering::Relaxed);
@@ -650,7 +656,7 @@ pub unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExAcquireFastMutex`.
-pub unsafe extern "C" fn KeAcquireGuardedMutex(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn KeAcquireGuardedMutex(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe { ExAcquireFastMutex(mutex) }
 }
@@ -659,7 +665,7 @@ pub unsafe extern "C" fn KeAcquireGuardedMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExReleaseFastMutex`.
-pub unsafe extern "C" fn KeReleaseGuardedMutex(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe extern "C" fn KeReleaseGuardedMutex(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
     unsafe { ExReleaseFastMutex(mutex) }
 }
@@ -669,7 +675,7 @@ pub unsafe extern "C" fn KeReleaseGuardedMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExTryToAcquireFastMutex`.
-pub unsafe extern "C" fn KeTryToAcquireGuardedMutex(mutex: *mut FAST_MUTEX) -> u8 {
+pub(crate) unsafe extern "C" fn KeTryToAcquireGuardedMutex(mutex: *mut FAST_MUTEX) -> u8 {
     // SAFETY: per the contract.
     unsafe { ExTryToAcquireFastMutex(mutex) }
 }
@@ -741,7 +747,7 @@ mod embedded_tests {
     /// A mutex has one owner, who may take it again and must release it as
     /// often; while held, kernel APCs are off for the owner and no other
     /// thread gets it.
-    pub fn ownership_test() -> Result<(), &'static str> {
+    pub(crate) fn ownership_test() -> Result<(), &'static str> {
         fn try_it(_: usize) {
             let status = take_mutex(true);
             if status == wait::STATUS_SUCCESS {
@@ -832,7 +838,7 @@ mod embedded_tests {
     }
 
     /// Four threads contend for a mutex. Returns the times it was taken.
-    pub fn mutex_exclusion_test() -> Result<u64, &'static str> {
+    pub(crate) fn mutex_exclusion_test() -> Result<u64, &'static str> {
         // SAFETY: static storage for a mutex nobody holds.
         unsafe { KeInitializeMutex(MUTEX.ptr(), 0) };
         let taken = exclusion(
@@ -874,7 +880,7 @@ mod embedded_tests {
     /// A fast mutex raises the IRQL to APC_LEVEL while held, refuses a
     /// second taker, and keeps four contending threads apart. Returns the
     /// times it was taken.
-    pub fn fast_mutex_test() -> Result<u64, &'static str> {
+    pub(crate) fn fast_mutex_test() -> Result<u64, &'static str> {
         fn try_it(_: usize) {
             // SAFETY: a static, initialised fast mutex.
             let got = unsafe { ExTryToAcquireFastMutex(FAST.ptr()) };
@@ -934,7 +940,7 @@ mod embedded_tests {
 
     /// Critical regions nest, and turn kernel APCs off for exactly as long
     /// as the thread is inside one. Returns the depth tried.
-    pub fn region_test() -> Result<u32, &'static str> {
+    pub(crate) fn region_test() -> Result<u32, &'static str> {
         const DEPTH: u32 = 5;
         if KeAreApcsDisabled() != 0 {
             return Err("APCs are off outside any critical region");
@@ -955,7 +961,7 @@ mod embedded_tests {
     }
 
     /// A thread ends while it holds a mutex. The system must stop.
-    pub fn exit_holding_test() -> Result<(), &'static str> {
+    pub(crate) fn exit_holding_test() -> Result<(), &'static str> {
         fn body(_: usize) {
             take_mutex(false);
         }
@@ -965,4 +971,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

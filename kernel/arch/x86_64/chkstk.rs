@@ -48,13 +48,13 @@ nk_chkstk:
 
 unsafe extern "C" {
     /// `__chkstk`, entered with the size in `rax`.
-    pub fn nk_chkstk();
+    pub(crate) fn nk_chkstk();
 }
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: a probe of three pages returns with the
 /// registers it uses unchanged.
-pub fn chkstk_test() -> Result<(), &'static str> {
+pub(crate) fn chkstk_test() -> Result<(), &'static str> {
     let (mut size, mut r10, mut r11) = (0x3000u64, 0x1010u64, 0x1111u64);
     // SAFETY: the routine's contract: the size in rax, nothing changed
     // but the flags. Three pages lie well within this thread's stack.

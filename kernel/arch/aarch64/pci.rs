@@ -6,38 +6,38 @@
 ///
 /// # Invariants
 /// - Uninhabited on aarch64; no instance can exist.
-pub enum PciPorts {}
+pub(crate) enum PciPorts {}
 
 impl PciPorts {
     /// Whether this architecture implements legacy PCI/I/O port space.
-    pub const SUPPORTED: bool = false;
+    pub(crate) const SUPPORTED: bool = false;
 
     /// No legacy PCI configuration I/O ports exist on aarch64.
     ///
     /// # Safety
     /// Mirrors x86-64's `PciPorts::new` contract.
-    pub const unsafe fn new() -> Option<Self> {
+    pub(crate) const unsafe fn new() -> Option<Self> {
         None
     }
 
-    pub fn read(&mut self, _address: u32, _lane: u32, _width: u8) -> u32 {
+    pub(crate) fn read(&mut self, _address: u32, _lane: u32, _width: u8) -> u32 {
         match *self {}
     }
 
-    pub fn write(&mut self, _address: u32, _lane: u32, _width: u8, _value: u32) {
+    pub(crate) fn write(&mut self, _address: u32, _lane: u32, _width: u8, _value: u32) {
         match *self {}
     }
 }
 
 /// The I/O ports firmware's AML code must not touch: this machine has
 /// no I/O ports.
-pub const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[];
+pub(crate) const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[];
 
 /// Read an I/O port: this machine has none.
 ///
 /// # Safety
 /// None is needed: nothing is read.
-pub unsafe fn port_read(_port: u16, _bytes: u32) -> Option<u32> {
+pub(crate) unsafe fn port_read(_port: u16, _bytes: u32) -> Option<u32> {
     None
 }
 
@@ -45,6 +45,6 @@ pub unsafe fn port_read(_port: u16, _bytes: u32) -> Option<u32> {
 ///
 /// # Safety
 /// None is needed: nothing is written.
-pub unsafe fn port_write(_port: u16, _bytes: u32, _value: u32) -> bool {
+pub(crate) unsafe fn port_write(_port: u16, _bytes: u32, _value: u32) -> bool {
     false
 }

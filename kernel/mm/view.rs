@@ -846,7 +846,7 @@ fn build_image_info(h: &nk_pe::Headers, file_size: u32) -> SECTION_IMAGE_INFORMA
 
 /// Create a pagefile-backed `SECTION_TYPE` object for kernel helpers (NLS, API-set, etc.).
 #[allow(dead_code)]
-pub fn create_pagefile_section(
+pub(crate) fn create_pagefile_section(
     max_size: u64,
     protect: u32,
     committed: bool,
@@ -858,7 +858,7 @@ pub fn create_pagefile_section(
 /// `bytes` (zero-padded to a page boundary). Used for shared read-only NLS and
 /// API-set sections mapped into every user process.
 #[allow(dead_code)]
-pub fn create_pagefile_section_from_bytes(
+pub(crate) fn create_pagefile_section_from_bytes(
     bytes: &[u8],
     protect: u32,
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
@@ -969,7 +969,7 @@ fn create_pagefile_section_named(
 /// Create a `SEC_IMAGE` section directly from in-memory PE32+ bytes (e.g. boot
 /// modules like `ntdll.dll` or self-test fixtures).
 #[allow(dead_code)]
-pub fn create_image_section_from_bytes(
+pub(crate) fn create_image_section_from_bytes(
     name: &[u16],
     bytes: &[u8],
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
@@ -984,7 +984,7 @@ pub fn create_image_section_from_bytes(
 /// # Safety
 /// `section_body` points to a live `SECTION_TYPE` object.
 #[allow(dead_code)]
-pub unsafe fn image_info(
+pub(crate) unsafe fn image_info(
     section_body: *const section::Section,
 ) -> Option<SECTION_IMAGE_INFORMATION> {
     // SAFETY: per the contract.
@@ -1298,7 +1298,7 @@ fn view_protect_compatible(section_protect: u32, view_protect: u32) -> bool {
 /// # Safety
 /// `section_body` is a live `SECTION_TYPE` object.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn map_view_in_space(
+pub(crate) unsafe fn map_view_in_space(
     section_body: *mut section::Section,
     space: &AddressSpace,
     req_base: u64,
@@ -1332,7 +1332,7 @@ pub unsafe fn map_view_in_space(
 /// inserted, so a concurrent unmap + remap at the same VA can never lose its
 /// replacement view.
 #[must_use = "commit a PendingView once copy-out succeeds or drop it to roll back"]
-pub struct PendingView<'a> {
+pub(crate) struct PendingView<'a> {
     space: &'a AddressSpace,
     base: u64,
     size: u64,
@@ -1343,25 +1343,25 @@ pub struct PendingView<'a> {
 impl PendingView<'_> {
     /// Page-aligned base virtual address of the mapped view.
     #[inline]
-    pub fn base(&self) -> u64 {
+    pub(crate) fn base(&self) -> u64 {
         self.base
     }
 
     /// Byte size of the mapped view.
     #[inline]
-    pub fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         self.size
     }
 
     /// Monotonic [`Vad::generation`] stamped when this view was inserted.
     #[inline]
-    pub fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Disarm rollback once output parameters have been copied out.
     #[inline]
-    pub fn commit(mut self) -> (u64, u64) {
+    pub(crate) fn commit(mut self) -> (u64, u64) {
         self.committed = true;
         (self.base, self.size)
     }
@@ -1379,7 +1379,7 @@ impl Drop for PendingView<'_> {
 /// helpers like ALPC/LPC can return a rollback-guarded view across function
 /// boundaries without borrowing an [`AddressSpace`].
 #[must_use = "commit a PendingProcessView once copy-out succeeds or drop it to roll back"]
-pub struct PendingProcessView {
+pub(crate) struct PendingProcessView {
     process: object::ObRef<crate::ps::process::Process>,
     base: u64,
     size: u64,
@@ -1390,19 +1390,19 @@ pub struct PendingProcessView {
 impl PendingProcessView {
     /// Base virtual address as `usize`.
     #[inline]
-    pub fn base_usize(&self) -> usize {
+    pub(crate) fn base_usize(&self) -> usize {
         self.base as usize
     }
 
     /// Byte size of the mapped view.
     #[inline]
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.size as usize
     }
 
     /// Disarm rollback once output parameters have been copied out.
     #[inline]
-    pub fn commit(mut self) -> (u64, u64) {
+    pub(crate) fn commit(mut self) -> (u64, u64) {
         self.committed = true;
         (self.base, self.size)
     }
@@ -1421,7 +1421,7 @@ impl Drop for PendingProcessView {
 /// Map a view of `section` into the current process's address space, returning
 /// an owned [`PendingProcessView`] whose [`Drop`] performs a generation-checked
 /// rollback unless [`PendingProcessView::commit`] is called.
-pub fn map_view_in_current_pending(
+pub(crate) fn map_view_in_current_pending(
     section: &object::ObRef<section::Section>,
     section_offset: u64,
     req_view_size: u64,
@@ -1459,7 +1459,7 @@ pub fn map_view_in_current_pending(
 /// # Safety
 /// `section_body` is a live `SECTION_TYPE` object.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn map_view_in_space_commit(
+pub(crate) unsafe fn map_view_in_space_commit(
     section_body: *mut section::Section,
     space: &AddressSpace,
     req_base: u64,
@@ -1489,7 +1489,7 @@ pub unsafe fn map_view_in_space_commit(
 
 /// Core view mapping returning a generation-guarded [`PendingView`].
 #[allow(clippy::too_many_arguments)]
-pub fn map_view_in_space_pending<'a>(
+pub(crate) fn map_view_in_space_pending<'a>(
     section: &object::ObRef<section::Section>,
     space: &'a AddressSpace,
     req_base: u64,
@@ -1753,7 +1753,7 @@ pub(super) fn section_backing_ca_ref(sec: &section::Section) -> Option<&CaRef> {
 ///
 /// The caller must follow with [`unmap_vad_finish`] after dropping
 /// `space.lock()`.
-pub fn unmap_vad_ptes(
+pub(crate) fn unmap_vad_ptes(
     inner: &mut super::space::AddressSpaceInner,
     vad: Vad,
     section: &section::Section,
@@ -1849,7 +1849,7 @@ pub fn unmap_vad_ptes(
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
 /// has been dropped: decrement `ControlArea` view counts and consume the VAD's
 /// owned `ObRef<Section>`.
-pub fn unmap_vad_finish(detached: super::space::DetachedVad) {
+pub(crate) fn unmap_vad_finish(detached: super::space::DetachedVad) {
     let VadKind::Mapped {
         section: _,
         offset,
@@ -1999,7 +1999,7 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: u64, dirty: 
 /// # Safety
 /// `old_pa` must have been replaced in the user PTE and TLB-flushed before
 /// releasing its share count or freeing it.
-pub unsafe fn cow_released_frame(
+pub(crate) unsafe fn cow_released_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
@@ -2028,7 +2028,7 @@ pub unsafe fn cow_released_frame(
 /// True if `pa` is currently a section-owned shared prototype frame for `(vad, page)`
 /// (as opposed to a private CoW copy or relocated image frame owned exclusively by
 /// this process's PTE).
-pub fn is_shared_frame(
+pub(crate) fn is_shared_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
@@ -2065,7 +2065,7 @@ pub fn is_shared_frame(
 
 /// True if `section` is a `SEC_RESERVE` pagefile section whose view ranges
 /// may be committed via `NtAllocateVirtualMemory(MEM_COMMIT)` (`M-14`).
-pub fn is_reserve_section(section: &section::Section) -> bool {
+pub(crate) fn is_reserve_section(section: &section::Section) -> bool {
     matches!(
         section.user_section(),
         Some(UserSection::Pagefile(pf)) if (pf.alloc_attrs & SEC_RESERVE) != 0
@@ -2074,7 +2074,7 @@ pub fn is_reserve_section(section: &section::Section) -> bool {
 
 /// True if `new_protect` is compatible with the maximum protection of the
 /// section backing `vad` (for `NtProtectVirtualMemory`, `M-14`).
-pub fn section_protect_allows(
+pub(crate) fn section_protect_allows(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     new_protect: u32,
@@ -2097,7 +2097,11 @@ pub fn section_protect_allows(
 
 /// Return the Win32 protection of a not-yet-faulted `UserSwPte::Prototype` page
 /// inside a mapped VAD (for `NtQueryVirtualMemory`).
-pub fn prototype_page_protect(inner: &super::space::AddressSpaceInner, vad: Vad, page: u64) -> u32 {
+pub(crate) fn prototype_page_protect(
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+    page: u64,
+) -> u32 {
     if !matches!(vad.kind, VadKind::Mapped { .. }) {
         return vad.protect;
     }
@@ -2122,7 +2126,10 @@ pub fn prototype_page_protect(inner: &super::space::AddressSpaceInner, vad: Vad,
 
 /// Return the UTF-16 mapped filename for a `VadKind::Mapped` VAD (for
 /// `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`).
-pub fn mapped_filename(inner: &super::space::AddressSpaceInner, vad: Vad) -> Option<Vec<u16>> {
+pub(crate) fn mapped_filename(
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+) -> Option<Vec<u16>> {
     if !matches!(vad.kind, VadKind::Mapped { .. }) {
         return None;
     }
@@ -2175,7 +2182,7 @@ fn vad_still_expected(
 ///
 /// `section_ref` MUST have been acquired while holding `space`'s lock before
 /// dropping it so concurrent unmap cannot free the section object.
-pub fn fault_mapped_page(
+pub(crate) fn fault_mapped_page(
     space: &AddressSpace,
     vad: Vad,
     section_ref: &object::ObRef<section::Section>,
@@ -2938,13 +2945,17 @@ pub(crate) fn map_view_of_section(
 }
 
 /// Unmap the mapped view containing `base_va` from `space`.
-pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
+pub(crate) fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
     unmap_view_in_space_checked(space, base_va, None)
 }
 
 /// Unmap the mapped view starting at `base_va` from `space` ONLY if its
 /// [`Vad::generation`] matches `expected_gen`.
-pub fn unmap_view_if_generation(space: &AddressSpace, base_va: u64, expected_gen: u64) -> NTSTATUS {
+pub(crate) fn unmap_view_if_generation(
+    space: &AddressSpace,
+    base_va: u64,
+    expected_gen: u64,
+) -> NTSTATUS {
     unmap_view_in_space_checked(space, base_va, Some(expected_gen))
 }
 
@@ -3309,7 +3320,7 @@ pub(crate) fn extend_section(
 
 /// Create the permanent `\Device\PhysicalMemory` section object (opened by
 /// `dxgmms2.sys` and other kernel drivers via `ZwOpenSection`).
-pub fn init_physical_memory_section() {
+pub(crate) fn init_physical_memory_section() {
     let leaf: alloc::vec::Vec<u16> = "PhysicalMemory".encode_utf16().collect();
     let full: alloc::vec::Vec<u16> = "\\Device\\PhysicalMemory".encode_utf16().collect();
     let Ok(sec_ref) = section::create_user_section(
@@ -3486,7 +3497,7 @@ pub(crate) unsafe fn section_unshare_frame(
 /// `section_object` is writable; `maximum_size` and `object_attributes` are valid
 /// kernel pointers when non-null.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn MmCreateSection(
+pub(crate) unsafe extern "C" fn MmCreateSection(
     section_object: *mut *mut section::Section,
     desired_access: u32,
     object_attributes: *const OBJECT_ATTRIBUTES,
@@ -3597,7 +3608,7 @@ pub unsafe extern "C" fn MmCreateSection(
 /// `section_object` and `process` are live kernel objects; pointer outputs are
 /// valid kernel pointers.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn MmMapViewOfSection(
+pub(crate) unsafe extern "C" fn MmMapViewOfSection(
     section_object: *mut section::Section,
     process: *mut crate::ps::process::Process,
     base_address: *mut *mut c_void,
@@ -3681,7 +3692,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe extern "C" fn MmUnmapViewOfSection(
+pub(crate) unsafe extern "C" fn MmUnmapViewOfSection(
     process: *mut crate::ps::process::Process,
     base_address: *mut c_void,
 ) -> NTSTATUS {

@@ -24,15 +24,15 @@
 
 #![allow(non_snake_case)]
 
-pub mod copy;
-pub mod flush;
-pub mod lazy;
-pub mod map;
-pub mod mdl;
-pub mod pin;
-pub mod size;
-pub mod throttle;
-pub mod vacb;
+pub(crate) mod copy;
+pub(crate) mod flush;
+pub(crate) mod lazy;
+pub(crate) mod map;
+pub(crate) mod mdl;
+pub(crate) mod pin;
+pub(crate) mod size;
+pub(crate) mod throttle;
+pub(crate) mod vacb;
 
 use crate::arch::seh::Context;
 use crate::ke::seh::{self, EXCEPTION_NONCONTINUABLE, Guard, raise};
@@ -57,31 +57,31 @@ const TAG_PCM: u32 = u32::from_le_bytes(*b"CcPc");
 const TAG_BCB: u32 = u32::from_le_bytes(*b"CcBc");
 
 /// `STATUS_UNEXPECTED_MM_CREATE_ERR`, `_MAP_ERROR`, `_EXTEND_ERR`.
-pub const STATUS_UNEXPECTED_MM_CREATE_ERR: NTSTATUS = 0xC000_00EA_u32 as NTSTATUS;
-pub const STATUS_UNEXPECTED_MM_MAP_ERROR: NTSTATUS = 0xC000_00EB_u32 as NTSTATUS;
-pub const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = 0xC000_00EC_u32 as NTSTATUS;
+pub(crate) const STATUS_UNEXPECTED_MM_CREATE_ERR: NTSTATUS = 0xC000_00EA_u32 as NTSTATUS;
+pub(crate) const STATUS_UNEXPECTED_MM_MAP_ERROR: NTSTATUS = 0xC000_00EB_u32 as NTSTATUS;
+pub(crate) const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = 0xC000_00EC_u32 as NTSTATUS;
 
 /// A shared cache map's `Flags`, Windows' values.
-pub mod flag {
-    pub const DISABLE_READ_AHEAD: u32 = 0x1;
-    pub const DISABLE_WRITE_BEHIND: u32 = 0x2;
-    pub const PIN_ACCESS: u32 = 0x4;
-    pub const TRUNCATE_REQUIRED: u32 = 0x10;
-    pub const WRITE_QUEUED: u32 = 0x20;
-    pub const BEING_CREATED: u32 = 0x100;
-    pub const MODIFIED_WRITE_DISABLED: u32 = 0x200;
+pub(crate) mod flag {
+    pub(crate) const DISABLE_READ_AHEAD: u32 = 0x1;
+    pub(crate) const DISABLE_WRITE_BEHIND: u32 = 0x2;
+    pub(crate) const PIN_ACCESS: u32 = 0x4;
+    pub(crate) const TRUNCATE_REQUIRED: u32 = 0x10;
+    pub(crate) const WRITE_QUEUED: u32 = 0x20;
+    pub(crate) const BEING_CREATED: u32 = 0x100;
+    pub(crate) const MODIFIED_WRITE_DISABLED: u32 = 0x200;
     /// NK's: the map is being deleted; whoever finds it waits for that.
-    pub const BEING_DELETED: u32 = 0x8000_0000;
+    pub(crate) const BEING_DELETED: u32 = 0x8000_0000;
 }
 
 /// Lock witness tag for [`MASTER`] (`Rank::CcMaster`).
-pub struct CcMasterLock;
+pub(crate) struct CcMasterLock;
 
 /// Lock witness tag for [`DIRTY`] (`Rank::CcDirty`).
-pub struct CcDirtyLock;
+pub(crate) struct CcDirtyLock;
 
 /// Guard proving [`MASTER`] is held.
-pub type MasterGuard = SpinGuard<'static, Master>;
+pub(crate) type MasterGuard = SpinGuard<'static, Master>;
 
 // SAFETY: `MASTER` is a singleton `SpinLock<Master>`; holding `SpinGuard<'_, Master>`
 // proves exclusive ownership of `CcMasterLock`.
@@ -96,7 +96,7 @@ unsafe impl LockRead<CcDirtyLock> for SpinGuard<'_, Dirty> {}
 unsafe impl LockWrite<CcDirtyLock> for SpinGuard<'_, Dirty> {}
 
 /// A private cache map: one per file object caching a file.
-pub struct Pcm {
+pub(crate) struct Pcm {
     pub file_object: LockedCell<*mut FILE_OBJECT, CcMasterLock>,
     pub scm: LockedCell<*mut Scm, CcMasterLock>,
     /// The next on the shared cache map's list, under [`MASTER`].
@@ -108,10 +108,11 @@ pub struct Pcm {
 }
 
 /// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
-pub type FlushToLsnCallback = unsafe extern "C" fn(log_handle: *mut core::ffi::c_void, lsn: i64);
+pub(crate) type FlushToLsnCallback =
+    unsafe extern "C" fn(log_handle: *mut core::ffi::c_void, lsn: i64);
 
 /// `PDIRTY_PAGE_ROUTINE` callback passed to [`CcGetDirtyPages`].
-pub type DirtyPageRoutine = unsafe extern "C" fn(
+pub(crate) type DirtyPageRoutine = unsafe extern "C" fn(
     file_object: *mut FILE_OBJECT,
     file_offset: *const i64,
     length: u32,
@@ -123,7 +124,7 @@ pub type DirtyPageRoutine = unsafe extern "C" fn(
 
 /// Typed entry in [`Scm`]'s BCB list (`Scm::bcbs`).
 #[derive(Clone, Copy)]
-pub struct BcbSlot(NonNull<pin::Bcb>);
+pub(crate) struct BcbSlot(NonNull<pin::Bcb>);
 
 impl BcbSlot {
     #[inline]
@@ -138,7 +139,7 @@ impl BcbSlot {
 }
 
 /// A shared cache map: one per cached file.
-pub struct Scm {
+pub(crate) struct Scm {
     pub open_count: LockedCell<u32, CcMasterLock>,
     /// References the cache manager's own work holds: a flush, a
     /// creation or deletion in progress. The map is not deleted while
@@ -192,7 +193,7 @@ pub struct Scm {
 
 /// A thread waiting for a shared cache map's creation or deletion on
 /// `sop` to finish, living on the sleeper's stack until signalled.
-pub struct LifecycleWaiter {
+pub(crate) struct LifecycleWaiter {
     next: *mut LifecycleWaiter,
     sop: Sop,
     event: *mut KEVENT,
@@ -201,7 +202,7 @@ pub struct LifecycleWaiter {
 /// What [`MASTER`] guards beyond the maps' own fields: the doubly-linked
 /// list of every shared cache map and waiters blocked on a lifecycle
 /// transition.
-pub struct Master {
+pub(crate) struct Master {
     head: *mut Scm,
     tail: *mut Scm,
     waiters: *mut LifecycleWaiter,
@@ -214,7 +215,7 @@ impl Master {
     /// # Safety
     /// `waiter` points to a live `LifecycleWaiter` that stays valid until
     /// detached and signalled via [`wake_lifecycle_waiters`].
-    pub unsafe fn enqueue_waiter(&mut self, waiter: *mut LifecycleWaiter) {
+    pub(crate) unsafe fn enqueue_waiter(&mut self, waiter: *mut LifecycleWaiter) {
         // SAFETY: per caller contract.
         unsafe { (*waiter).next = self.waiters };
         self.waiters = waiter;
@@ -225,7 +226,7 @@ impl Master {
     ///
     /// # Safety
     /// Every waiter currently on `self.waiters` is still live.
-    pub unsafe fn take_waiters_for(&mut self, sop: Sop) -> *mut LifecycleWaiter {
+    pub(crate) unsafe fn take_waiters_for(&mut self, sop: Sop) -> *mut LifecycleWaiter {
         let mut woken = core::ptr::null_mut();
         let mut cursor = &raw mut self.waiters;
         // SAFETY: per caller contract.
@@ -251,7 +252,7 @@ impl Master {
 /// # Safety
 /// Every node reachable from `head` is a live `LifecycleWaiter` exclusively
 /// owned by this wake pass.
-pub unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
+pub(crate) unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
     while !head.is_null() {
         // SAFETY: per caller contract; read `next` before waking.
         unsafe {
@@ -267,7 +268,7 @@ pub unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
 unsafe impl Send for Master {}
 
 /// The shared cache maps, their counts, flags, sizes and list.
-pub static MASTER: SpinLock<Master> = SpinLock::new(
+pub(crate) static MASTER: SpinLock<Master> = SpinLock::new(
     Rank::CcMaster,
     Master {
         head: core::ptr::null_mut(),
@@ -278,7 +279,7 @@ pub static MASTER: SpinLock<Master> = SpinLock::new(
 
 /// What [`DIRTY`] guards: the dirty pages in the cache, the workers'
 /// queue and the lazy writer's state, and the deferred writes.
-pub struct Dirty {
+pub(crate) struct Dirty {
     pub pages: u64,
     pub queue: lazy::Queue,
     pub deferred: throttle::Queue,
@@ -288,7 +289,7 @@ pub struct Dirty {
 
 /// Dirty-page counts, the BCBs' dirty marks, the work queue and the
 /// deferred writes.
-pub static DIRTY: SpinLock<Dirty> = SpinLock::new(
+pub(crate) static DIRTY: SpinLock<Dirty> = SpinLock::new(
     Rank::CcDirty,
     Dirty {
         pages: 0,
@@ -304,14 +305,14 @@ const VIEWS: usize = 256;
 
 /// Start the cache manager (`CcInitializeCacheManager`): reserve its
 /// views. Once, before any file system starts.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     vacb::init(VIEWS)?;
     lazy::init()?;
     Ok(())
 }
 
 /// A line of `trace=cc`.
-pub fn trace(what: core::fmt::Arguments<'_>) {
+pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
     if crate::kd::trace_cc() {
         kprintln!("NK-CC {what}");
     }
@@ -319,7 +320,7 @@ pub fn trace(what: core::fmt::Arguments<'_>) {
 
 /// Stop the system for a broken rule of the cache manager's
 /// (`CACHE_MANAGER`, 0x34), as Windows' internal checks do.
-pub fn cache_manager_bugcheck(why: core::fmt::Arguments<'_>) -> ! {
+pub(crate) fn cache_manager_bugcheck(why: core::fmt::Arguments<'_>) -> ! {
     crate::kd::bugcheck(format_args!("0x00000034 CACHE_MANAGER: {why}"))
 }
 
@@ -328,7 +329,7 @@ pub fn cache_manager_bugcheck(why: core::fmt::Arguments<'_>) -> ! {
 /// # Safety
 /// `context` is the one `nk_with_caller_context` made for the routine
 /// being run; the caller holds nothing and owes nothing.
-pub unsafe fn raise_status(context: *mut Context, status: NTSTATUS) -> ! {
+pub(crate) unsafe fn raise_status(context: *mut Context, status: NTSTATUS) -> ! {
     // SAFETY: per the contract.
     unsafe { raise(context, status as u32, EXCEPTION_NONCONTINUABLE, &[]) }
 }
@@ -337,7 +338,7 @@ pub unsafe fn raise_status(context: *mut Context, status: NTSTATUS) -> ! {
 ///
 /// # Safety
 /// As [`raise_status`].
-pub unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
+pub(crate) unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
     match r {
         Ok(v) => v,
         // SAFETY: per the contract.
@@ -348,8 +349,8 @@ pub unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
 /// `STATUS_INVALID_USER_BUFFER`, what a fault on a caller's buffer
 /// becomes; `STATUS_UNEXPECTED_IO_ERROR`, what a status a file system
 /// would not expect does.
-pub const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00E8_u32 as NTSTATUS;
-pub const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9_u32 as NTSTATUS;
+pub(crate) const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00E8_u32 as NTSTATUS;
+pub(crate) const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9_u32 as NTSTATUS;
 
 /// `STATUS_CACHE_MANAGER_CALLBACK_NEEDED` (`0xC000A008`).
 const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = 0xC000_A008u32 as NTSTATUS;
@@ -357,7 +358,7 @@ const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = 0xC000_A008u32 as NTSTATU
 impl Scm {
     /// Invoke the stream's registered WAL `FlushToLsn` callback (if any) before
     /// flushing dirty logged pages up to `lsn` to disk.
-    pub fn flush_log_to_lsn(&self, lsn: i64) {
+    pub(crate) fn flush_log_to_lsn(&self, lsn: i64) {
         if lsn == 0 {
             return;
         }
@@ -384,7 +385,7 @@ impl Scm {
 ///
 /// # Safety
 /// `file` is a cached `FILE_OBJECT`.
-pub unsafe extern "C" fn CcSetLogHandleForFileEx(
+pub(crate) unsafe extern "C" fn CcSetLogHandleForFileEx(
     file: *mut FILE_OBJECT,
     log_handle: *mut core::ffi::c_void,
     flush_to_lsn: Option<FlushToLsnCallback>,
@@ -410,7 +411,7 @@ pub unsafe extern "C" fn CcSetLogHandleForFileEx(
 ///
 /// # Safety
 /// `callback` is callable with the 7 `PDIRTY_PAGE_ROUTINE` arguments.
-pub unsafe extern "C" fn CcGetDirtyPages(
+pub(crate) unsafe extern "C" fn CcGetDirtyPages(
     log_handle: *mut core::ffi::c_void,
     callback: Option<DirtyPageRoutine>,
     context1: *mut core::ffi::c_void,
@@ -554,7 +555,7 @@ pub unsafe extern "C" fn CcGetDirtyPages(
 ///
 /// # Safety
 /// `number_of_dirty_pages` is null or writable.
-pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
+pub(crate) unsafe extern "C" fn CcIsThereDirtyLoggedPages(
     log_handle: *mut core::ffi::c_void,
     number_of_dirty_pages: *mut u32,
 ) -> u8 {
@@ -587,7 +588,7 @@ pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
 ///
 /// # Safety
 /// `log_handle` is null or a valid cache-manager log handle per the WDK contract.
-pub unsafe extern "C" fn CcSetLoggedDataThreshold(
+pub(crate) unsafe extern "C" fn CcSetLoggedDataThreshold(
     log_handle: *mut core::ffi::c_void,
     dirty_page_threshold: u32,
 ) {
@@ -604,7 +605,7 @@ pub unsafe extern "C" fn CcSetLoggedDataThreshold(
 ///
 /// # Safety
 /// `sop` is null or a valid `SECTION_OBJECT_POINTERS`.
-pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
+pub(crate) unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
     sop: *const SECTION_OBJECT_POINTERS,
 ) -> u32 {
     if sop.is_null() {
@@ -626,22 +627,24 @@ pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
 ///
 /// # Safety
 /// `file` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn CcSetParallelFlushFile(_file: *mut FILE_OBJECT, _enable: u8) {}
+pub(crate) unsafe extern "C" fn CcSetParallelFlushFile(_file: *mut FILE_OBJECT, _enable: u8) {}
 
 /// `CcIsCacheManagerCallbackNeeded`: true iff `status == STATUS_CACHE_MANAGER_CALLBACK_NEEDED`
 /// (`0xC000A008`), matching Win10 `ntoskrnl.exe`.
-pub extern "C" fn CcIsCacheManagerCallbackNeeded(status: NTSTATUS) -> u8 {
+pub(crate) extern "C" fn CcIsCacheManagerCallbackNeeded(status: NTSTATUS) -> u8 {
     u8::from(status == STATUS_CACHE_MANAGER_CALLBACK_NEEDED)
 }
 
 /// `CcErrorCallbackRoutine`: cache manager error callback entry (`STATUS_SUCCESS`).
-pub extern "C" fn CcErrorCallbackRoutine(_error_context: *mut core::ffi::c_void) -> NTSTATUS {
+pub(crate) extern "C" fn CcErrorCallbackRoutine(
+    _error_context: *mut core::ffi::c_void,
+) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
 /// An I/O status as the cache manager raises it: itself if a file
 /// system expects it, else `STATUS_UNEXPECTED_IO_ERROR`.
-pub fn io_status(status: NTSTATUS) -> NTSTATUS {
+pub(crate) fn io_status(status: NTSTATUS) -> NTSTATUS {
     nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_IO_ERROR as u32) as NTSTATUS
 }
 
@@ -649,7 +652,7 @@ pub fn io_status(status: NTSTATUS) -> NTSTATUS {
 ///
 /// # Safety
 /// `file` is a live file object.
-pub unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
+pub(crate) unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
     // SAFETY: per the contract; the field is the cache manager's.
     unsafe { (*file).PrivateCacheMap.cast::<Pcm>().as_ref() }
 }
@@ -659,11 +662,11 @@ pub unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
 /// # Invariants
 /// `0` points to a live [`Scm`] whose `refs >= 1` for the entire lifetime of
 /// this handle. Dropping decrements `refs` under [`MASTER`].
-pub struct ScmRef(NonNull<Scm>);
+pub(crate) struct ScmRef(NonNull<Scm>);
 
 impl ScmRef {
     /// Take one counted reference on a live `scm` under [`MASTER`].
-    pub fn from_live(scm: &Scm) -> Self {
+    pub(crate) fn from_live(scm: &Scm) -> Self {
         let mut m = MASTER.lock();
         Self::from_locked(scm, &mut m)
     }
@@ -676,14 +679,14 @@ impl ScmRef {
 
     /// Borrow the referenced [`Scm`].
     #[inline]
-    pub fn as_ref(&self) -> &Scm {
+    pub(crate) fn as_ref(&self) -> &Scm {
         // SAFETY: `self` owns one `Scm::refs` increment keeping `self.0` live.
         unsafe { self.0.as_ref() }
     }
 
     /// Raw pointer to the underlying [`Scm`].
     #[inline]
-    pub fn as_ptr(&self) -> *mut Scm {
+    pub(crate) fn as_ptr(&self) -> *mut Scm {
         self.0.as_ptr()
     }
 
@@ -709,7 +712,7 @@ impl Drop for ScmRef {
 
 /// Wait on [`MASTER`] for a `BEING_CREATED` or `BEING_DELETED` map on
 /// `sop` to finish its transition, dropping `m` while sleeping.
-pub fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
+pub(crate) fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: stack event, signalled before this function returns.
     unsafe {
@@ -736,7 +739,7 @@ pub fn wait_lifecycle(mut m: crate::ke::spinlock::Guard<'_, Master>, sop: Sop) {
 /// any `BEING_CREATED` or `BEING_DELETED` transition to settle, then
 /// revalidates `(*sop).SharedCacheMap`. Returns `None` if no shared cache
 /// map remains.
-pub fn acquire_map(sop: Sop) -> Option<ScmRef> {
+pub(crate) fn acquire_map(sop: Sop) -> Option<ScmRef> {
     loop {
         let mut m = MASTER.lock();
         // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS`; the field is the
@@ -755,17 +758,17 @@ pub fn acquire_map(sop: Sop) -> Option<ScmRef> {
 
 impl Scm {
     /// Lock-free acquire peek of the lifecycle and attribute flags.
-    pub fn flags(&self) -> u32 {
+    pub(crate) fn flags(&self) -> u32 {
         self.flags.peek_acquire()
     }
 
     /// Replace the flag word while holding [`MASTER`].
-    pub fn set_flags(&self, m: &mut MasterGuard, value: u32) {
+    pub(crate) fn set_flags(&self, m: &mut MasterGuard, value: u32) {
         self.flags.set_release(m, value);
     }
 
     /// The file's section.
-    pub fn section(&self) -> &SectionRef {
+    pub(crate) fn section(&self) -> &SectionRef {
         // SAFETY: set before the map is found by anyone but its creator,
         // cleared only by its deletion, which nothing else runs beside.
         unsafe { (*self.section.get()).as_ref() }.expect("a shared cache map with no section")
@@ -773,14 +776,17 @@ impl Scm {
 
     /// Run `f` on the BCB list and dirty bitmap, with the map's mutex
     /// held. At or below `APC_LEVEL`.
-    pub fn with_bcbs<R>(&self, f: impl FnOnce(&mut alloc::vec::Vec<BcbSlot>, &mut Mbcb) -> R) -> R {
+    pub(crate) fn with_bcbs<R>(
+        &self,
+        f: impl FnOnce(&mut alloc::vec::Vec<BcbSlot>, &mut Mbcb) -> R,
+    ) -> R {
         let _guard = self.bcb_lock.lock();
         // SAFETY: `bcb_lock` guards both; the references end with `f`.
         unsafe { f(&mut *self.bcbs.get(), &mut *self.mbcb.get()) }
     }
 
     /// The first private map on the list, or null. Under [`MASTER`].
-    pub fn first_private(&self, m: &MasterGuard) -> *mut Pcm {
+    pub(crate) fn first_private(&self, m: &MasterGuard) -> *mut Pcm {
         self.privates.read(m)
     }
 
@@ -809,7 +815,7 @@ impl Scm {
 /// # Safety
 /// `file` is a live file object whose file system set its section
 /// object pointers.
-pub unsafe fn scm_of(file: *mut FILE_OBJECT) -> *mut Scm {
+pub(crate) unsafe fn scm_of(file: *mut FILE_OBJECT) -> *mut Scm {
     // SAFETY: per the contract; the pointer is the cache manager's.
     unsafe {
         let sop = (*file)
@@ -827,7 +833,7 @@ pub unsafe fn scm_of(file: *mut FILE_OBJECT) -> *mut Scm {
 ///
 /// # Safety
 /// As [`scm_of`]; the file system keeps the file cached while it calls.
-pub unsafe fn cached(file: *mut FILE_OBJECT, routine: &str) -> &'static Scm {
+pub(crate) unsafe fn cached(file: *mut FILE_OBJECT, routine: &str) -> &'static Scm {
     // SAFETY: per the contract.
     match unsafe { scm_of(file).as_ref() } {
         Some(scm) => scm,

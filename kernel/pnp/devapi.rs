@@ -1476,7 +1476,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
 }
 
 /// Register `\Driver\DeviceApi` and create `\Device\DeviceApi`.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let drv = driver::builtin_in("\\Driver\\", "DeviceApi", |obj| {
         // SAFETY: fresh driver object being initialized.
         unsafe {

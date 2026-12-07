@@ -17,6 +17,7 @@ publish = false
 unsafe_op_in_unsafe_fn = "deny"
 static_mut_refs = "deny"
 unused_unsafe = "deny"
+unreachable_pub = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]

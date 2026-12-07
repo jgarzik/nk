@@ -70,7 +70,7 @@ fn keys(class: &[u8; 16], link: &str) -> (String, String) {
 /// # Safety
 /// `device` is a live device object; `class` points to a GUID;
 /// `reference` is null or a counted string; `link_name` is writable.
-pub unsafe extern "C" fn IoRegisterDeviceInterface(
+pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
     device: *mut DEVICE_OBJECT,
     class: *const [u8; 16],
     reference: *const UNICODE_STRING,
@@ -195,7 +195,7 @@ fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
 ///
 /// # Safety
 /// `link_name` points to a counted string.
-pub unsafe extern "C" fn IoSetDeviceInterfaceState(
+pub(crate) unsafe extern "C" fn IoSetDeviceInterfaceState(
     link_name: *const UNICODE_STRING,
     enable: u8,
 ) -> NTSTATUS {
@@ -254,7 +254,7 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
 
 /// The device `pdo` has started: the interfaces its drivers enabled
 /// before that are enabled now.
-pub fn device_started(pdo: &Pdo) {
+pub(crate) fn device_started(pdo: &Pdo) {
     let pdo_addr = pdo.addr();
     let arrivals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
@@ -278,7 +278,7 @@ pub fn device_started(pdo: &Pdo) {
 /// The device `pdo` is not started any more, or is gone (`forgotten`):
 /// its interfaces are disabled, and for a device that is gone taken
 /// off the list with their records.
-pub fn device_stopped(pdo: &Pdo, forgotten: bool) {
+pub(crate) fn device_stopped(pdo: &Pdo, forgotten: bool) {
     let pdo_addr = pdo.addr();
     let removals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
@@ -317,7 +317,7 @@ pub fn device_stopped(pdo: &Pdo, forgotten: bool) {
 
 /// The links of the enabled interfaces of the class `class`, for a
 /// registration that asks to be told of those that exist already.
-pub fn enabled_of(class: &[u8; 16]) -> Vec<String> {
+pub(crate) fn enabled_of(class: &[u8; 16]) -> Vec<String> {
     INTERFACES
         .read()
         .iter()
@@ -343,7 +343,7 @@ pub fn enabled_of(class: &[u8; 16]) -> Vec<String> {
 /// # Safety
 /// `link_name` points to a counted string; `key` to a `DEVPROPKEY`;
 /// `data` is readable for `size` bytes.
-pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
+pub(crate) unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
     link_name: *const UNICODE_STRING,
     key: *const nk_ntabi::pnp::DEVPROPKEY,
     lcid: u32,
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
 
 /// Return the symbolic link names of all currently enabled device interfaces
 /// of class `class`.
-pub fn enabled_links(class: &[u8; 16]) -> Vec<String> {
+pub(crate) fn enabled_links(class: &[u8; 16]) -> Vec<String> {
     let list = INTERFACES.read();
     list.iter()
         .filter(|iface| iface.enabled && iface.class == *class)
@@ -409,7 +409,7 @@ pub fn enabled_links(class: &[u8; 16]) -> Vec<String> {
 /// # Safety
 /// `class` points to a 16-byte GUID; `physical_device_object` is null or a live
 /// PDO; `symlink_list` is writable.
-pub unsafe extern "C" fn IoGetDeviceInterfaces(
+pub(crate) unsafe extern "C" fn IoGetDeviceInterfaces(
     class: *const [u8; 16],
     physical_device_object: *mut DEVICE_OBJECT,
     flags: u32,
@@ -461,7 +461,7 @@ pub unsafe extern "C" fn IoGetDeviceInterfaces(
 ///
 /// # Safety
 /// `symbolic_link_name` is a readable `UNICODE_STRING`; `device_interface_key` is writable.
-pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
+pub(crate) unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     symbolic_link_name: *const UNICODE_STRING,
     desired_access: u32,
     device_interface_key: *mut nk_ntabi::ob::Handle,

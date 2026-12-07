@@ -23,7 +23,7 @@ use crate::arch;
 use crate::ke::{Rank, SpinLock};
 use crate::mm::{self, io::Mmio};
 use core::ffi::c_void;
-pub use nk_hal::pci::Function;
+pub(crate) use nk_hal::pci::Function;
 use nk_hal::pci::{self, Piece};
 
 /// Lock-owned PCI configuration state: the singleton legacy configuration port
@@ -214,7 +214,7 @@ static CONFIG: SpinLock<ConfigState> = SpinLock::new(Rank::PciConfig, ConfigStat
 /// Map the configuration space the MCFG describes. A stretch that cannot
 /// be mapped is reported and left out: its buses are then reached
 /// through the ports, or not at all.
-pub fn init() {
+pub(crate) fn init() {
     for (index, entry) in platform::get().ecam() {
         let (base, bytes) = entry.span();
         match mm::map::map_device_for_good(base, bytes).and_then(|va| {
@@ -246,7 +246,7 @@ pub fn init() {
 ///
 /// # Safety
 /// `buffer` is writable for `length` bytes.
-pub unsafe extern "C" fn HalPciInterfaceReadConfig(
+pub(crate) unsafe extern "C" fn HalPciInterfaceReadConfig(
     _context: *mut c_void,
     bus: u32,
     slot: u32,
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn HalPciInterfaceReadConfig(
 ///
 /// # Safety
 /// `buffer` is readable for `length` bytes.
-pub unsafe extern "C" fn HalPciInterfaceWriteConfig(
+pub(crate) unsafe extern "C" fn HalPciInterfaceWriteConfig(
     _context: *mut c_void,
     bus: u32,
     slot: u32,
@@ -306,10 +306,10 @@ pub unsafe extern "C" fn HalPciInterfaceWriteConfig(
 /// highest and answers its bus-data exports only up to it. NK's
 /// (`hal::bus`) answer for every bus a configuration mechanism reaches,
 /// so there is no maximum to raise.
-pub extern "C" fn HalSetMaxLegacyPciBusNumber(_bus: u32) {}
+pub(crate) extern "C" fn HalSetMaxLegacyPciBusNumber(_bus: u32) {}
 
 /// Put the routines of this file in their slots.
-pub fn provide() {
+pub(crate) fn provide() {
     use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
     HalAcpiDispatchTable.provide(
         acpi_slot("HalPciInterfaceReadConfig"),
@@ -329,7 +329,7 @@ pub fn provide() {
 /// For the self-tests: the host bridge's first registers read as
 /// `acpi.sys` reads them, through the slot at Windows' offset, and a
 /// function no mechanism reaches.
-pub fn interface_test() -> Result<(), &'static str> {
+pub(crate) fn interface_test() -> Result<(), &'static str> {
     type Read = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, u32, u32) -> u32;
     let slot = |offset: usize| {
         // SAFETY: the table is pointers after its header.
@@ -398,7 +398,7 @@ pub fn interface_test() -> Result<(), &'static str> {
 /// Bytes of configuration space `function` has, as far as NK can reach
 /// them: 4096 through memory, 256 through the ports, 0 for a bus that
 /// does not exist. Says nothing about whether a device is there.
-pub fn space(function: Function) -> u32 {
+pub(crate) fn space(function: Function) -> u32 {
     CONFIG.lock().space(function)
 }
 
@@ -460,7 +460,7 @@ pub(super) fn aml_port_access(
 /// space ends, none for a bus that does not exist. A function that is
 /// not there reads as all ones, as the bus itself answers.
 #[cfg(feature = "selftest")]
-pub fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
+pub(crate) fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
     let mut state = CONFIG.lock();
     let space = state.space(function);
     if space == 0 {
@@ -474,7 +474,7 @@ pub fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
 /// Write `data` to `function`'s configuration space at `offset`. Returns
 /// how many bytes were written, as [`read`] counts them.
 #[cfg(feature = "selftest")]
-pub fn write(function: Function, offset: u32, data: &[u8]) -> usize {
+pub(crate) fn write(function: Function, offset: u32, data: &[u8]) -> usize {
     let mut state = CONFIG.lock();
     let space = state.space(function);
     if space == 0 {
@@ -510,7 +510,7 @@ fn named_function(bus_data_type: u32, bus_number: u32, slot_number: u32) -> Opti
 ///
 /// # Safety
 /// `buffer` is valid for `length` bytes of writes.
-pub unsafe extern "C" fn HalGetBusDataByOffset(
+pub(crate) unsafe extern "C" fn HalGetBusDataByOffset(
     bus_data_type: u32,
     bus_number: u32,
     slot_number: u32,
@@ -546,7 +546,7 @@ pub unsafe extern "C" fn HalGetBusDataByOffset(
 ///
 /// # Safety
 /// `buffer` is valid for `length` bytes of reads.
-pub unsafe extern "C" fn HalSetBusDataByOffset(
+pub(crate) unsafe extern "C" fn HalSetBusDataByOffset(
     bus_data_type: u32,
     bus_number: u32,
     slot_number: u32,
@@ -571,7 +571,7 @@ pub unsafe extern "C" fn HalSetBusDataByOffset(
 #[cfg(feature = "selftest")]
 /// The first 64 bytes of `function`, read through memory and through
 /// the ports: `None` unless both mechanisms reach it.
-pub fn both_mechanisms(function: Function) -> Option<([u8; 64], [u8; 64])> {
+pub(crate) fn both_mechanisms(function: Function) -> Option<([u8; 64], [u8; 64])> {
     let mut state = CONFIG.lock();
     let mmio = state.memory(function)?;
     if !state.has_ports(function) {

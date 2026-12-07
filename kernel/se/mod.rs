@@ -10,14 +10,14 @@
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-pub mod access;
-pub mod audit;
-pub mod descriptor;
-pub mod impersonate;
-pub mod rm;
-pub mod sid;
-pub mod token;
-pub mod zwtoken;
+pub(crate) mod access;
+pub(crate) mod audit;
+pub(crate) mod descriptor;
+pub(crate) mod impersonate;
+pub(crate) mod rm;
+pub(crate) mod sid;
+pub(crate) mod token;
+pub(crate) mod zwtoken;
 
 use crate::mm::pool;
 use alloc::vec::Vec;
@@ -97,11 +97,11 @@ static SYSTEM: Sid = well_known(16, &[0x4000]);
 static WIN_TCB: Sid = well_known(19, &[1024, 8192]);
 
 #[repr(transparent)]
-pub struct Exports(SE_EXPORTS);
+pub(crate) struct Exports(SE_EXPORTS);
 
 impl Exports {
     /// The underlying `SE_EXPORTS` table pointer.
-    pub fn table(&self) -> *const SE_EXPORTS {
+    pub(crate) fn table(&self) -> *const SE_EXPORTS {
         &raw const self.0
     }
 }
@@ -185,7 +185,7 @@ static EXPORTS: Exports = Exports(SE_EXPORTS {
 });
 
 /// `SeExports` (`ntifs.h`): the kernel's well-known SIDs and privileges.
-pub static SeExports: crate::export::Variable<&'static Exports> =
+pub(crate) static SeExports: crate::export::Variable<&'static Exports> =
     crate::export::Variable::new(&EXPORTS);
 
 /// Static immutable public default DACL (`ACL` revision 2, 2 ACEs):
@@ -194,7 +194,7 @@ pub static SeExports: crate::export::Variable<&'static Exports> =
 ///
 /// Total size: 8 (ACL) + 20 (SYSTEM ACE) + 20 (WORLD ACE) = 48 bytes.
 #[repr(C, align(8))]
-pub struct StaticAcl([u8; 48]);
+pub(crate) struct StaticAcl([u8; 48]);
 
 static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
     // ACL header: AclRevision=2, Sbz1=0, AclSize=48, AceCount=2, Sbz2=0
@@ -206,7 +206,7 @@ static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
 ]);
 
 /// `SePublicDefaultDacl` (`ntifs.h`): pointer to the kernel's public default DACL.
-pub static SePublicDefaultDacl: crate::export::Variable<&'static StaticAcl> =
+pub(crate) static SePublicDefaultDacl: crate::export::Variable<&'static StaticAcl> =
     crate::export::Variable::new(&PUBLIC_DEFAULT_DACL_BYTES);
 
 /// The length a SID says it has.
@@ -232,7 +232,7 @@ unsafe fn acl_length(acl: *const u8) -> usize {
 ///
 /// # Safety
 /// `from` is readable for `len` bytes.
-pub unsafe fn copied(from: *const u8, len: usize) -> Option<Vec<u8>> {
+pub(crate) unsafe fn copied(from: *const u8, len: usize) -> Option<Vec<u8>> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(len).ok()?;
     // SAFETY: per the contract.
@@ -411,7 +411,7 @@ impl Copies {
 ///
 /// # Safety
 /// `sid` points to a SID.
-pub unsafe extern "C" fn RtlLengthSid(sid: PSID) -> u32 {
+pub(crate) unsafe extern "C" fn RtlLengthSid(sid: PSID) -> u32 {
     // SAFETY: per the contract.
     unsafe { sid_length(sid) as u32 }
 }
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn RtlLengthSid(sid: PSID) -> u32 {
 ///
 /// # Safety
 /// `sd` is writable for a `SECURITY_DESCRIPTOR`.
-pub unsafe extern "C" fn RtlCreateSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlCreateSecurityDescriptor(
     sd: *mut SECURITY_DESCRIPTOR,
     revision: u32,
 ) -> NTSTATUS {
@@ -451,7 +451,7 @@ unsafe fn known_revision(sd: *const u8) -> bool {
 ///
 /// # Safety
 /// `sd` points to a security descriptor the caller may write.
-pub unsafe extern "C" fn RtlSetDaclSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlSetDaclSecurityDescriptor(
     sd: *mut SECURITY_DESCRIPTOR,
     present: u8,
     dacl: *mut c_void,
@@ -487,7 +487,7 @@ pub unsafe extern "C" fn RtlSetDaclSecurityDescriptor(
 ///
 /// # Safety
 /// `sd` points to a security descriptor the caller may write.
-pub unsafe extern "C" fn RtlSetSaclSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlSetSaclSecurityDescriptor(
     sd: *mut SECURITY_DESCRIPTOR,
     present: u8,
     sacl: *mut c_void,
@@ -553,7 +553,7 @@ unsafe fn get_acl(
 ///
 /// # Safety
 /// `sd` points to a security descriptor; the results are writable.
-pub unsafe extern "C" fn RtlGetDaclSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlGetDaclSecurityDescriptor(
     sd: *const c_void,
     present: *mut u8,
     dacl: *mut *mut c_void,
@@ -577,7 +577,7 @@ pub unsafe extern "C" fn RtlGetDaclSecurityDescriptor(
 ///
 /// # Safety
 /// `sd` points to a security descriptor; the results are writable.
-pub unsafe extern "C" fn RtlGetSaclSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlGetSaclSecurityDescriptor(
     sd: *const c_void,
     present: *mut u8,
     sacl: *mut *mut c_void,
@@ -625,7 +625,7 @@ unsafe fn get_sid(
 ///
 /// # Safety
 /// `sd` points to a security descriptor; the results are writable.
-pub unsafe extern "C" fn RtlGetOwnerSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlGetOwnerSecurityDescriptor(
     sd: *const c_void,
     owner: *mut *mut c_void,
     defaulted: *mut u8,
@@ -638,7 +638,7 @@ pub unsafe extern "C" fn RtlGetOwnerSecurityDescriptor(
 ///
 /// # Safety
 /// `sd` points to a security descriptor; the results are writable.
-pub unsafe extern "C" fn RtlGetGroupSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlGetGroupSecurityDescriptor(
     sd: *const c_void,
     group: *mut *mut c_void,
     defaulted: *mut u8,
@@ -687,7 +687,7 @@ unsafe fn set_sid(
 ///
 /// # Safety
 /// `sd` points to a security descriptor the caller may write.
-pub unsafe extern "C" fn RtlSetOwnerSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlSetOwnerSecurityDescriptor(
     sd: *mut SECURITY_DESCRIPTOR,
     owner: *mut c_void,
     defaulted: u8,
@@ -708,7 +708,7 @@ pub unsafe extern "C" fn RtlSetOwnerSecurityDescriptor(
 ///
 /// # Safety
 /// `sd` points to a security descriptor the caller may write.
-pub unsafe extern "C" fn RtlSetGroupSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlSetGroupSecurityDescriptor(
     sd: *mut SECURITY_DESCRIPTOR,
     group: *mut c_void,
     defaulted: u8,
@@ -732,7 +732,7 @@ pub unsafe extern "C" fn RtlSetGroupSecurityDescriptor(
 ///
 /// # Safety
 /// `sd` points to a security descriptor.
-pub unsafe extern "C" fn RtlValidSecurityDescriptor(sd: *const c_void) -> u8 {
+pub(crate) unsafe extern "C" fn RtlValidSecurityDescriptor(sd: *const c_void) -> u8 {
     // SAFETY: per the contract. Each part's header is read and judged
     // before the length it states is believed.
     unsafe {
@@ -765,7 +765,7 @@ pub unsafe extern "C" fn RtlValidSecurityDescriptor(sd: *const c_void) -> u8 {
 ///
 /// # Safety
 /// `sd` points to a security descriptor whose parts are where it says.
-pub unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -> u32 {
+pub(crate) unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let (control, parts) = parts_of(sd.cast());
@@ -792,7 +792,7 @@ pub unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -> u32 {
 /// # Safety
 /// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
 /// SID.
-pub unsafe extern "C" fn RtlAddAccessAllowedAce(
+pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAce(
     acl: *mut u8,
     revision: u32,
     mask: u32,
@@ -807,7 +807,7 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAce(
 /// # Safety
 /// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
 /// SID.
-pub unsafe extern "C" fn RtlAddAccessAllowedAceEx(
+pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
     acl: *mut u8,
     revision: u32,
     flags: u32,
@@ -843,7 +843,7 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAceEx(
 /// # Safety
 /// `acl` points to an initialized `ACL`; `sid` points to a valid `SID`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlAddProcessTrustLabelAce(
+pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     acl: *mut u8,
     revision: u32,
     flags: u32,
@@ -879,7 +879,11 @@ pub unsafe extern "C" fn RtlAddProcessTrustLabelAce(
 ///
 /// # Safety
 /// `acl` points to a readable ACL; `ace` is writable.
-pub unsafe extern "C" fn RtlGetAce(acl: *const u8, index: u32, ace: *mut *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlGetAce(
+    acl: *const u8,
+    index: u32,
+    ace: *mut *mut c_void,
+) -> NTSTATUS {
     if acl.is_null() || ace.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -907,7 +911,7 @@ pub unsafe extern "C" fn RtlGetAce(acl: *const u8, index: u32, ace: *mut *mut c_
 /// # Safety
 /// `acl` points to a writable `ACL` of size `AclSize`; `ace_list` is readable
 /// for `ace_list_length` bytes.
-pub unsafe extern "C" fn RtlAddAce(
+pub(crate) unsafe extern "C" fn RtlAddAce(
     acl: *mut u8,
     ace_revision: u32,
     starting_ace_index: u32,
@@ -992,7 +996,7 @@ pub unsafe extern "C" fn RtlAddAce(
 ///
 /// # Safety
 /// `sid` points to a valid SID; `is_member` is writable.
-pub unsafe extern "C" fn RtlCheckTokenMembership(
+pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
     token_handle: *mut c_void,
     sid: PSID,
     is_member: *mut u8,
@@ -1051,7 +1055,7 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
 ///
 /// # Safety
 /// `capability_name` is a readable `UNICODE_STRING`; `has_capability` is writable.
-pub unsafe extern "C" fn RtlCapabilityCheck(
+pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
     _token_handle: *mut c_void,
     capability_name: *const nk_ntabi::io::UNICODE_STRING,
     has_capability: *mut u8,
@@ -1070,7 +1074,7 @@ pub unsafe extern "C" fn RtlCapabilityCheck(
 ///
 /// # Safety
 /// `sd` is null or readable for `length` bytes.
-pub unsafe extern "C" fn RtlValidRelativeSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlValidRelativeSecurityDescriptor(
     sd: *const c_void,
     length: u32,
     required_info: u32,
@@ -1094,7 +1098,7 @@ pub unsafe extern "C" fn RtlValidRelativeSecurityDescriptor(
 /// size pointer is writable and each non-null output buffer has at least
 /// the bytes indicated by its corresponding size pointer.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
+pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
     self_relative: *const c_void,
     absolute_sd: *mut SECURITY_DESCRIPTOR,
     absolute_sd_size: *mut u32,
@@ -1220,7 +1224,7 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
 /// # Safety
 /// `sd` points to a readable/writable buffer of `*buffer_size` bytes;
 /// `buffer_size` is writable.
-pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
+pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
     sd: *mut c_void,
     buffer_size: *mut u32,
 ) -> NTSTATUS {
@@ -1309,7 +1313,7 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
 /// # Safety
 /// `absolute` points to a security descriptor; `relative` is writable
 /// for `*length` bytes.
-pub unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
+pub(crate) unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
     absolute: *const c_void,
     relative: *mut u8,
     length: *mut u32,
@@ -1348,7 +1352,7 @@ pub unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
 ///
 /// # Safety
 /// `acl` is a valid ACL; `index` is null or readable/writable.
-pub unsafe extern "C" fn RtlFindAceByType(
+pub(crate) unsafe extern "C" fn RtlFindAceByType(
     acl: *const u8,
     ace_type: u8,
     index: *mut u32,
@@ -1392,7 +1396,7 @@ pub unsafe extern "C" fn RtlFindAceByType(
 ///
 /// # Safety
 /// `acl` is null or points to a valid `ACL`.
-pub unsafe extern "C" fn RtlOwnerAcesPresent(acl: *const u8) -> u8 {
+pub(crate) unsafe extern "C" fn RtlOwnerAcesPresent(acl: *const u8) -> u8 {
     // S-1-3-4 (Creator Authority 3, SubAuthority 4 = Owner Rights).
     const OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
     const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -1442,7 +1446,7 @@ pub unsafe extern "C" fn RtlOwnerAcesPresent(acl: *const u8) -> u8 {
 /// # Safety
 /// `sd` points to a valid self-relative SD pointer of `sd_length` bytes;
 /// `new_sd` and `new_sd_length` are null or writable.
-pub unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
+pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
     sd: *mut *mut c_void,
     sd_length: u32,
     new_sd: *mut *mut c_void,
@@ -1524,7 +1528,7 @@ pub unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
 ///
 /// # Safety
 /// `sd`, `old_sid`, and `new_sid` are valid; `num_changes` is writable.
-pub unsafe extern "C" fn RtlReplaceSidInSd(
+pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
     sd: *mut c_void,
     old_sid: PSID,
     new_sid: PSID,
@@ -1633,7 +1637,7 @@ impl Copies {
 }
 
 /// [`NtQuerySecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerysecurityobject).
-pub fn query_security_object(
+pub(crate) fn query_security_object(
     rq: &crate::svc::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     security_information: u32,
@@ -1881,7 +1885,7 @@ pub(crate) unsafe fn capture_sd(
 /// replace the parts of the object's security descriptor that `information`
 /// names with those of `descriptor`, checking the handle's granted access and
 /// capturing `descriptor` according to `PreviousMode`.
-pub fn set_security_object(
+pub(crate) fn set_security_object(
     rq: &crate::svc::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     information: u32,
@@ -2057,7 +2061,7 @@ pub(crate) unsafe fn capture_self_relative_bytes(
 /// Safe wrapper around [`assign_created_sd_from_copies`] for a
 /// [`CapturedObjectAttributes`](crate::svc::capture::CapturedObjectAttributes)
 /// whose `SecurityDescriptor` was eagerly captured at `capture_oa` time.
-pub fn assign_created_sd_from_oa(
+pub(crate) fn assign_created_sd_from_oa(
     oa: Option<&crate::svc::capture::CapturedObjectAttributes>,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
@@ -2078,7 +2082,7 @@ pub fn assign_created_sd_from_oa(
 
 /// Safe `SeAssignSecurity` over an already-captured explicit security descriptor
 /// ([`Copies`]) and optional parent directory [`ObRef`](crate::ob::object::ObRef).
-pub fn assign_created_sd_from_copies(
+pub(crate) fn assign_created_sd_from_copies(
     parent_body: Option<&crate::ob::object::ObRef>,
     explicit: Option<&Copies>,
     is_directory: bool,
@@ -2101,7 +2105,7 @@ pub fn assign_created_sd_from_copies(
 /// # Safety
 /// `explicit` must satisfy `mode` (`KernelMode` valid pointer or `UserMode`
 /// probed pointer); `mapping` must point to a valid `GENERIC_MAPPING`.
-pub unsafe fn assign_created_sd(
+pub(crate) unsafe fn assign_created_sd(
     explicit: *const c_void,
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
@@ -2118,7 +2122,7 @@ pub unsafe fn assign_created_sd(
 /// # Safety
 /// `parent_body` (if `Some`) is a live object body; `explicit` is null or
 /// readable per `mode`; `mapping` is a valid `GENERIC_MAPPING`.
-pub unsafe fn assign_created_sd_with_parent(
+pub(crate) unsafe fn assign_created_sd_with_parent(
     parent_body: Option<*mut u8>,
     explicit: *const c_void,
     is_directory: bool,
@@ -2182,7 +2186,7 @@ fn assign_created_sd_inner(
 ///
 /// # Safety
 /// `body` is a live kernel object body whose type has a static `GENERIC_MAPPING`.
-pub unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
+pub(crate) unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
     // SAFETY: `body` is a live object.
     let ty = unsafe { crate::ob::object::type_of(body) };
     // SAFETY: `ty.generic_mapping()` is a static `GENERIC_MAPPING`.
@@ -2208,7 +2212,7 @@ pub unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
 /// `Administrators` get `DIRECTORY_ALL_ACCESS` (`0x000F_000F`), while
 /// `Everyone` (`S-1-1-0`) gets `DIRECTORY_QUERY | DIRECTORY_TRAVERSE |
 /// READ_CONTROL` (`0x0002_0003`).
-pub fn public_directory_sd() -> Option<Vec<u8>> {
+pub(crate) fn public_directory_sd() -> Option<Vec<u8>> {
     nk_se::sddl::parse("O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x00020003;;;WD)")
         .ok()
 }
@@ -2218,7 +2222,7 @@ pub fn public_directory_sd() -> Option<Vec<u8>> {
 /// so `LocalService`, `NetworkService`, authenticated users, and
 /// `WRITE_RESTRICTED` services (`WD` / `S-1-5-33`) can open and create
 /// synchronization objects.
-pub fn base_named_objects_sd() -> Option<Vec<u8>> {
+pub(crate) fn base_named_objects_sd() -> Option<Vec<u8>> {
     nk_se::sddl::parse(
         "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)",
     )
@@ -2227,7 +2231,7 @@ pub fn base_named_objects_sd() -> Option<Vec<u8>> {
 
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
 /// enabled (Windows bypass-traverse-checking privilege).
-pub fn subject_has_traverse_privilege() -> bool {
+pub(crate) fn subject_has_traverse_privilege() -> bool {
     let Some(cur) = crate::ke::thread::CurrentThread::get() else {
         return true;
     };
@@ -2244,7 +2248,7 @@ pub fn subject_has_traverse_privilege() -> bool {
 /// # Safety
 /// `object` is a referenced object; `descriptor` points to a security
 /// descriptor whose parts are where it says.
-pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
+pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
     object: *mut c_void,
     information: u32,
     descriptor: *const c_void,
@@ -2294,7 +2298,7 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
 /// block (`IopCreateDefaultDeviceSecurityDescriptor`): Owner `SYSTEM`, Group
 /// `SYSTEM`, DACL granting `SYSTEM` and `Administrators` `GENERIC_ALL` and
 /// `Everyone` `GENERIC_READ | GENERIC_EXECUTE`. Returns `None` without memory.
-pub fn default_device_sd() -> Option<*mut u8> {
+pub(crate) fn default_device_sd() -> Option<*mut u8> {
     let map = nk_ntabi::io::FILE_GENERIC_MAPPING;
     let all = map.GenericAll;
     let read_exec = map.GenericRead | map.GenericExecute;
@@ -2327,7 +2331,7 @@ pub fn default_device_sd() -> Option<*mut u8> {
 ///
 /// # Safety
 /// `sd` points to a security descriptor whose parts are where it says.
-pub unsafe fn capture(sd: *const u8) -> Option<*mut u8> {
+pub(crate) unsafe fn capture(sd: *const u8) -> Option<*mut u8> {
     // SAFETY: per the contract.
     unsafe { Copies::block(&Copies::of(sd)?.parts()) }
 }
@@ -2340,7 +2344,7 @@ pub unsafe fn capture(sd: *const u8) -> Option<*mut u8> {
 /// # Safety
 /// `sd` is null or points to a security descriptor; `captured` is
 /// writable.
-pub unsafe extern "C" fn SeCaptureSecurityDescriptor(
+pub(crate) unsafe extern "C" fn SeCaptureSecurityDescriptor(
     sd: *mut c_void,
     _requestor_mode: i8,
     _pool_type: u32,
@@ -2370,7 +2374,7 @@ pub unsafe extern "C" fn SeCaptureSecurityDescriptor(
 /// `SeSecurityAttributePresent`: return whether a token carries a named
 /// security attribute (`WIN://...` claim). NK tokens carry no custom security
 /// attributes, so this always returns `FALSE` (`0`).
-pub extern "C" fn SeSecurityAttributePresent(
+pub(crate) extern "C" fn SeSecurityAttributePresent(
     _token: *mut token::DriverToken,
     _name: *const c_void,
 ) -> u8 {
@@ -2383,7 +2387,7 @@ pub extern "C" fn SeSecurityAttributePresent(
 ///
 /// # Safety
 /// `return_length` is null or writable.
-pub unsafe extern "C" fn SeQuerySecurityAttributesToken(
+pub(crate) unsafe extern "C" fn SeQuerySecurityAttributesToken(
     _token: *mut token::DriverToken,
     _attributes: *const c_void,
     _number_of_attributes: u32,
@@ -2406,7 +2410,7 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesToken(
 ///
 /// # Safety
 /// `return_length` is null or writable.
-pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
+pub(crate) unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
     _access_info: *const c_void,
     _attributes: *const c_void,
     _number_of_attributes: u32,
@@ -2427,7 +2431,7 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
 /// # Safety
 /// Pointers follow the NT `SeAssignSecurityEx` contract.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn SeAssignSecurityEx(
+pub(crate) unsafe extern "C" fn SeAssignSecurityEx(
     parent_descriptor: *mut c_void,
     explicit_descriptor: *mut c_void,
     new_descriptor: *mut *mut c_void,
@@ -2458,7 +2462,7 @@ pub unsafe extern "C" fn SeAssignSecurityEx(
 ///
 /// # Safety
 /// `string_sd` is a readable `UNICODE_STRING`; output pointers are writable.
-pub unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescriptor(
+pub(crate) unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescriptor(
     string_sd: *const nk_ntabi::io::UNICODE_STRING,
     string_sd_revision: u32,
     security_descriptor: *mut *mut c_void,
@@ -2488,7 +2492,7 @@ pub unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescriptor(
 }
 
 /// `SeIsParentOfChildAppContainer`: NK has no AppContainer hierarchy; returns 0.
-pub extern "C" fn SeIsParentOfChildAppContainer(
+pub(crate) extern "C" fn SeIsParentOfChildAppContainer(
     _parent_sid: *const c_void,
     _child_sid: *const c_void,
 ) -> u8 {
@@ -2496,7 +2500,7 @@ pub extern "C" fn SeIsParentOfChildAppContainer(
 }
 
 /// `SePrivilegeObjectAuditAlarm`: security audit logging no-op.
-pub extern "C" fn SePrivilegeObjectAuditAlarm(
+pub(crate) extern "C" fn SePrivilegeObjectAuditAlarm(
     _handle: *mut c_void,
     _subject_context: *const c_void,
     _desired_access: u32,
@@ -2512,7 +2516,7 @@ pub extern "C" fn SePrivilegeObjectAuditAlarm(
 ///
 /// # Safety
 /// `token` is null or points to a live `TOKEN_TYPE` body or access-info pseudo-token.
-pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut token::DriverToken) -> u8 {
+pub(crate) unsafe extern "C" fn SeTokenIsRestricted(token: *mut token::DriverToken) -> u8 {
     if token.is_null() {
         return 0;
     }
@@ -2530,7 +2534,7 @@ pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut token::DriverToken) -> 
 /// # Safety
 /// `token` is null or a live `TOKEN_TYPE` object / access-info pseudo-token;
 /// `authentication_id` is writable.
-pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
+pub(crate) unsafe extern "C" fn SeQueryAuthenticationIdToken(
     token: *mut token::DriverToken,
     authentication_id: *mut nk_ntabi::se::LUID,
 ) -> NTSTATUS {
@@ -2558,7 +2562,7 @@ pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
 /// # Safety
 /// `captured_sd` was returned by `SeCaptureSecurityDescriptor` with the same
 /// `access_mode` and `capture_if_kernel`.
-pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
+pub(crate) unsafe extern "C" fn SeReleaseSecurityDescriptor(
     captured_sd: *mut c_void,
     access_mode: i8,
     capture_if_kernel: u8,
@@ -2576,7 +2580,7 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
 ///
 /// # Safety
 /// `buffer` is null or a pool buffer allocated by kernel LSA.
-pub unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
     if !buffer.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { crate::mm::pool::free(buffer.cast()) }.ok();

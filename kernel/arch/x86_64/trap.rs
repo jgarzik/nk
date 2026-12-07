@@ -26,7 +26,7 @@ compile_error!("kernel x86-64 SEH XMM6..XMM15 capture/restore requires soft-floa
 /// preserved by every function that uses them, under the calling
 /// convention, and are not saved here.
 #[repr(C)]
-pub struct Frame {
+pub(crate) struct Frame {
     pub xmm: [[u64; 2]; 6],
     /// MXCSR of the interrupted code, in the low 32 bits.
     pub mxcsr: u64,
@@ -84,7 +84,7 @@ const DEBUG_SERVICE: u64 = 0x2d;
 
 #[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
-pub fn breakpoints() -> u32 {
+pub(crate) fn breakpoints() -> u32 {
     crate::testhooks::breakpoints()
 }
 
@@ -404,7 +404,7 @@ const KERNEL_MXCSR: u32 = 0x1F80;
 /// code it interrupts, even when the handler (as a driver's code may)
 /// uses every volatile one; and the handler must run with the kernel's
 /// own MXCSR, not the interrupted code's.
-pub fn fp_trap_test() -> Result<(), &'static str> {
+pub(crate) fn fp_trap_test() -> Result<(), &'static str> {
     let mut load = FpBlock {
         xmm: [[0; 2]; 6],
         // Round toward zero: a value no kernel code sets, so finding it
@@ -568,7 +568,7 @@ fn x87_exception_code() -> u32 {
 
 /// Map unmasked pending SSE/AVX exception flags in `MXCSR` to the
 /// corresponding Windows `STATUS_FLOAT_*` code.
-pub const fn simd_exception_code(mxcsr: u32) -> u32 {
+pub(crate) const fn simd_exception_code(mxcsr: u32) -> u32 {
     let active = (mxcsr & 0x3F) & !((mxcsr >> 7) & 0x3F);
     if (active & 0x01) != 0 {
         STATUS_FLOAT_INVALID_OPERATION
@@ -956,7 +956,7 @@ static IDT: Idt = Idt(UnsafeCell::new(
 /// Build and load the IDT. `code_selector` is the kernel code segment;
 /// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
 /// double fault (vector 8), NMI (vector 2), and machine check (vector 18).
-pub fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
+pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     // SAFETY: single-threaded early boot; nothing else references the IDT.
     let idt = unsafe { &mut *IDT.0.get() };
     for (vector, gate) in idt.iter_mut().enumerate() {
@@ -996,7 +996,7 @@ pub fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
 
 /// Load the IDT `init` built on a processor that is starting up. Every
 /// processor shares the one table.
-pub fn load() {
+pub(super) fn load() {
     let pointer = super::cpu::TablePointer {
         limit: (size_of::<[Gate; 256]>() - 1) as u16,
         base: IDT.0.get() as u64,
@@ -1009,7 +1009,7 @@ pub fn load() {
 
 #[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
-pub fn breakpoint() {
+pub(crate) fn breakpoint() {
     crate::kd::expect_breakpoint(true);
     // SAFETY: `int3` traps to the handler above, which resumes after it.
     unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
@@ -1018,7 +1018,7 @@ pub fn breakpoint() {
 
 /// Execute a breakpoint instruction the way a driver's `DbgBreakPoint`
 /// does: unannounced.
-pub fn driver_breakpoint() {
+pub(crate) fn driver_breakpoint() {
     // SAFETY: `int3` traps to the handler above.
     unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
 }

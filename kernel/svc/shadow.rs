@@ -85,7 +85,7 @@ impl Drop for ActiveShadowGuard {
 /// Release any in-flight [`ShadowTable`] pins held by the exiting thread so
 /// [`KeRemoveSystemServiceTable`] cannot hang if a Win32k service terminates
 /// the thread mid-callout. Lock-free and zero-allocation.
-pub fn on_thread_exit() {
+pub(crate) fn on_thread_exit() {
     crate::ke::thread::drain_shadow_pins(|raw, session_raw| {
         // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
         let table =
@@ -119,7 +119,7 @@ pub(crate) fn drain_session_tables(tables: &PushLock<[Option<Arc<ShadowTable>>; 
 /// Field drop order is load-bearing: `table` MUST drop before `_session` so
 /// releasing the last `SessionRef` (which runs `drain_session_tables`) cannot
 /// self-deadlock on our own `Arc<ShadowTable>`.
-pub struct ShadowCall {
+pub(crate) struct ShadowCall {
     table: Arc<ShadowTable>,
     entry: ShadowEntry,
     _session: Option<crate::ps::session::SessionRef>,
@@ -128,7 +128,7 @@ pub struct ShadowCall {
 impl ShadowCall {
     /// Number of 8-byte stack arguments beyond the 4 register arguments.
     #[inline]
-    pub fn stack_args(&self) -> u8 {
+    pub(crate) fn stack_args(&self) -> u8 {
         self.entry.stack_args
     }
 
@@ -143,7 +143,7 @@ impl ShadowCall {
     /// # Safety
     /// Must be called from Ring 3 syscall dispatch with `PreviousMode == UserMode`
     /// and `args` populated for at least `4 + self.stack_args()` slots.
-    pub unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
+    pub(crate) unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
         let ShadowCall {
             table,
             entry,
@@ -223,7 +223,7 @@ impl ShadowCall {
 /// # Safety
 /// `base` must point to `limit` readable `u32` entries and `number` to `limit`
 /// readable `u8` argument-byte entries.
-pub unsafe extern "C" fn KeAddSystemServiceTable(
+pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
     base: *const u32,
     _count: *const u32,
     limit: u32,
@@ -293,7 +293,7 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
 /// neither the table nor its owning image can be reclaimed while a handler is
 /// still executing. Returns `1` (`TRUE`) if a table was removed, `0` (`FALSE`)
 /// otherwise.
-pub extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
+pub(crate) extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
     let Some(slot) = slot_idx(index) else {
         return 0;
     };
@@ -317,7 +317,7 @@ pub extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
 
 /// Resolve Win32k shadow syscall `nr` (`0x1000..`) once, returning a
 /// [`ShadowCall`] that pins the snapshot from argument capture through return.
-pub fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
+pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
     let cur = crate::ps::session::current_session_ref();
     let (table, from_session0) = if let Some(ref sess) = cur {
         if let Some(own) = sess.shadow_tables.read()[0].clone() {

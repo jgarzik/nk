@@ -67,7 +67,7 @@ fn room<T>(count: u32) -> Option<Vec<T>> {
 /// as their counts say, each GUID pointer in them null or valid;
 /// `handle` is null or points to room for a pointer; `driver` is null
 /// or a driver object the caller holds.
-pub unsafe extern "C" fn EmProviderRegister(
+pub(crate) unsafe extern "C" fn EmProviderRegister(
     driver: *mut nk_ntabi::io::DRIVER_OBJECT,
     entries: *const EM_ENTRY_REGISTRATION,
     entry_count: u32,
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn EmProviderRegister(
 /// # Safety
 /// `handle` is null or what `EmProviderRegister` gave, not yet
 /// deregistered.
-pub unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -194,7 +194,10 @@ unsafe fn answer(rule: *const GUID, state: *mut u32, complete: bool) -> NTSTATUS
 /// # Safety
 /// `rule` is null or points to a GUID; `state` is null or points to
 /// room for a `u32`.
-pub unsafe extern "C" fn EmClientQueryRuleState(rule: *const GUID, state: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn EmClientQueryRuleState(
+    rule: *const GUID,
+    state: *mut u32,
+) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { answer(rule, state, !rule.is_null() && !state.is_null()) }
 }
@@ -209,7 +212,7 @@ pub unsafe extern "C" fn EmClientQueryRuleState(rule: *const GUID, state: *mut u
 /// # Safety
 /// `rule` is null or points to a GUID; `state` is null or points to
 /// room for a `u32`.
-pub unsafe extern "C" fn EmClientRuleEvaluate(
+pub(crate) unsafe extern "C" fn EmClientRuleEvaluate(
     rule: *const GUID,
     entries: *const c_void,
     count: u32,
@@ -223,7 +226,7 @@ pub unsafe extern "C" fn EmClientRuleEvaluate(
 #[cfg(feature = "selftest")]
 /// For the self-tests: the routine registered for a callback, and how
 /// many providers supply an entry type.
-pub fn registered(callback: &GUID, entry: &GUID) -> (Option<usize>, usize) {
+pub(crate) fn registered(callback: &GUID, entry: &GUID) -> (Option<usize>, usize) {
     let database = DATABASE.lock();
     (
         database.callback(callback).map(|(function, _)| function),

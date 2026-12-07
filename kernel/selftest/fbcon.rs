@@ -16,13 +16,13 @@ use nk_bootinfo::fbcon::{MAX_ROWS, NORMAL_BG, NORMAL_FG, pack_pixel};
 use nk_bootinfo::font8x16::GLYPH_HEIGHT;
 use nk_ntabi::status::STATUS_SUCCESS;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["fbcon.render", "fbcon.handoff", "fbcon.scroll"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 fn run(r: &mut Report, _info: &BootInfo) {
     let Some(fb) = bootgfx::framebuffer() else {

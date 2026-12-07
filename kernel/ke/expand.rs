@@ -79,7 +79,7 @@ impl CalloutStackPool {
 const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017_u32 as NTSTATUS;
 
 /// The largest size a caller may ask for.
-pub const MAXIMUM_EXPANSION: usize = 0x11800;
+pub(crate) const MAXIMUM_EXPANSION: usize = 0x11800;
 /// The size Windows' file systems ask for, which always gets a segment.
 const FILE_SYSTEM_SIZE: usize = 0x6000;
 /// Room on a segment kept for the frames that switch to it and call the
@@ -90,7 +90,7 @@ const STATUS_INVALID_PARAMETER_3: NTSTATUS = 0xC000_00F1_u32 as NTSTATUS;
 const STATUS_INVALID_PARAMETER_4: NTSTATUS = 0xC000_00F2_u32 as NTSTATUS;
 
 /// `PEXPAND_STACK_CALLOUT`.
-pub type ExpandStackCallout = unsafe extern "C" fn(*mut c_void);
+pub(crate) type ExpandStackCallout = unsafe extern "C" fn(*mut c_void);
 
 /// What the routine run on a segment is to call.
 struct Callout {
@@ -110,7 +110,7 @@ fn stack_pointer() -> usize {
 ///
 /// # Safety
 /// `routine` may be called with `parameter` now.
-pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
+pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     routine: ExpandStackCallout,
     parameter: *mut c_void,
     size: usize,
@@ -218,7 +218,7 @@ const LARGE_CALLOUT_STACK_BYTES: usize = 0x10000 + SWITCH_FRAMES;
 
 /// `KeAllocateCalloutStack`: pre-allocate a kernel callout stack segment for
 /// later use with `KeExpandKernelStackAndCalloutEx` / [`KeFreeCalloutStack`].
-pub extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
+pub(crate) extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
     let bytes = if large_stack != 0 {
         LARGE_CALLOUT_STACK_BYTES
     } else {
@@ -239,7 +239,7 @@ pub extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
 ///
 /// # Safety
 /// `stack_context` must be a valid writable pointer.
-pub unsafe extern "C" fn KeAllocateCalloutStackEx(
+pub(crate) unsafe extern "C" fn KeAllocateCalloutStackEx(
     stack_type: u32,
     stack_count: u8,
     reserved: usize,
@@ -280,7 +280,7 @@ pub unsafe extern "C" fn KeAllocateCalloutStackEx(
 /// # Safety
 /// `context` is null or was returned by `KeAllocateCalloutStack{,Ex}` and has
 /// not been freed since.
-pub unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
+pub(crate) unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
     if context.is_null() {
         return;
     }
@@ -377,7 +377,7 @@ mod embedded_tests {
     /// A file system's 0x6000 runs on a segment, which the thread's stack
     /// fields and `IoGetStackLimits` report while it does; afterwards the
     /// thread is back on its own stack, the segment given back.
-    pub fn switch_test() -> Result<(), &'static str> {
+    pub(crate) fn switch_test() -> Result<(), &'static str> {
         let own = thread::current_stack();
         let status = expand(FILE_SYSTEM_SIZE);
         let sp = SEEN_SP.load(Ordering::Relaxed);
@@ -405,7 +405,7 @@ mod embedded_tests {
 
     /// A small size with room to spare runs on the current stack; one
     /// above the maximum fails without running.
-    pub fn inline_test() -> Result<(), &'static str> {
+    pub(crate) fn inline_test() -> Result<(), &'static str> {
         let own = thread::current_stack();
         if expand(0x800) != STATUS_SUCCESS || !on(own, SEEN_SP.load(Ordering::Relaxed)) {
             return Err("a small callout did not run on the current stack");
@@ -435,7 +435,7 @@ mod embedded_tests {
     ///
     /// # Safety
     /// Takes the status to raise.
-    pub unsafe extern "C" fn raise_on_segment(code: usize) {
+    pub(crate) unsafe extern "C" fn raise_on_segment(code: usize) {
         /// Raise the status `code`.
         ///
         /// # Safety
@@ -459,7 +459,7 @@ mod embedded_tests {
     /// After an exception raised on a segment was handled beneath the
     /// switch: the thread is back on its own stack, and the next expansion
     /// works and gives back the segment the unwind left behind.
-    pub fn after_raise_test() -> Result<(), &'static str> {
+    pub(crate) fn after_raise_test() -> Result<(), &'static str> {
         let own = thread::current_stacks().next();
         let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
         // SAFETY: a field of the running thread's block.
@@ -491,7 +491,7 @@ mod embedded_tests {
     ///
     /// # Safety
     /// Takes the status to raise.
-    pub unsafe extern "C" fn raise_expanding_in_unwind(code: usize) {
+    pub(crate) unsafe extern "C" fn raise_expanding_in_unwind(code: usize) {
         UNDO_STACK.store(0, Ordering::Relaxed);
         let guard = Guard::Undo {
             undo: expand_in_undo,
@@ -510,7 +510,7 @@ mod embedded_tests {
     /// After [`raise_expanding_in_unwind`]: the expansion made during the
     /// unwind ran on a segment of its own, not on the one the unwind was
     /// still running on, and the thread is back on its own stack.
-    pub fn unwind_reuse_test() -> Result<(), &'static str> {
+    pub(crate) fn unwind_reuse_test() -> Result<(), &'static str> {
         let undo = UNDO_STACK.load(Ordering::Relaxed);
         let sp = SEEN_SP.load(Ordering::Relaxed) as u64;
         if undo == 0 || sp == 0 {
@@ -523,4 +523,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

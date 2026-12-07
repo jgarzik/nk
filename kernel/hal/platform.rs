@@ -11,14 +11,14 @@ use nk_bootinfo::BootInfo;
 use nk_ke::BootOnce;
 
 /// One processor group, as on Windows: at most 64 logical processors.
-pub const MAX_CPUS: usize = 64;
+pub(crate) const MAX_CPUS: usize = 64;
 
 /// How many stretches of memory-mapped PCI configuration space are kept.
-pub const MAX_ECAM: usize = 16;
+pub(crate) const MAX_ECAM: usize = 16;
 
-pub use nk_acpi::Cpu;
+pub(crate) use nk_acpi::Cpu;
 
-pub struct Platform {
+pub(crate) struct Platform {
     cpus: [Cpu; MAX_CPUS],
     ncpus: usize,
     pub controllers: Controllers,
@@ -30,12 +30,12 @@ pub struct Platform {
 
 impl Platform {
     /// Usable processors; index 0 is the boot processor.
-    pub fn cpus(&self) -> &[Cpu] {
+    pub(crate) fn cpus(&self) -> &[Cpu] {
         &self.cpus[..self.ncpus]
     }
 
     /// The stretches of memory-mapped PCI configuration space.
-    pub fn ecam(&self) -> impl Iterator<Item = (usize, nk_acpi::Ecam)> + '_ {
+    pub(crate) fn ecam(&self) -> impl Iterator<Item = (usize, nk_acpi::Ecam)> + '_ {
         self.ecam
             .iter()
             .enumerate()
@@ -50,7 +50,7 @@ static PLATFORM: BootOnce<Platform> = BootOnce::new();
 static BOOT: BootOnce<&'static BootInfo> = BootOnce::new();
 
 /// The loader's hand-off block, once [`init`] has it.
-pub fn boot_info() -> Option<&'static BootInfo> {
+pub(crate) fn boot_info() -> Option<&'static BootInfo> {
     BOOT.try_get().copied()
 }
 
@@ -58,7 +58,7 @@ pub fn boot_info() -> Option<&'static BootInfo> {
 /// values (`SLP_TYPa`, `SLP_TYPb`) extracted once from FADT/DSDT during boot
 /// so power-off needs no allocation or ACPI table walks at arbitrary IRQL.
 #[derive(Clone, Copy)]
-pub struct AcpiS5 {
+pub(crate) struct AcpiS5 {
     pub pm1_cnt: [Option<nk_acpi::PmRegister>; 2],
     pub slp_typ: (u8, u8),
 }
@@ -66,7 +66,7 @@ pub struct AcpiS5 {
 static ACPI_S5: BootOnce<Option<AcpiS5>> = BootOnce::new();
 
 /// Return the cached ACPI S5 soft-off descriptor, if FADT/DSDT provided one.
-pub fn acpi_s5() -> Option<AcpiS5> {
+pub(crate) fn acpi_s5() -> Option<AcpiS5> {
     ACPI_S5.try_get().copied().flatten()
 }
 
@@ -89,7 +89,7 @@ fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
 /// Callers must never form a shared Rust `&[u8]` slice over memory that
 /// firmware or drivers may mutate concurrently; access mutable firmware blocks
 /// (such as FACS) only through volatile/atomic raw pointer operations.
-pub unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
+pub(crate) unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
     let info = boot_info()?;
     let map = mmap_view(info)?;
     nk_bootinfo::described_source(&map, info.mmap_desc_size as usize, at, length as u64)
@@ -97,14 +97,14 @@ pub unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
 }
 
 /// The physical address of the firmware's root ACPI table.
-pub fn acpi_root() -> Option<u64> {
+pub(crate) fn acpi_root() -> Option<u64> {
     let info = boot_info()?;
     nk_acpi::root_address(&DirectMap(info), info.rsdp)
 }
 
 /// Every ACPI table a HAL hands an ACPI driver that asks for all of
 /// them (`nk_acpi::all_tables`), as validated physical spans.
-pub fn acpi_table_spans() -> impl Iterator<Item = nk_acpi::TableRef> {
+pub(crate) fn acpi_table_spans() -> impl Iterator<Item = nk_acpi::TableRef> {
     boot_info().into_iter().flat_map(|info| {
         let memory = DirectMap(info);
         let tables: alloc::vec::Vec<nk_acpi::TableRef> =
@@ -115,7 +115,7 @@ pub fn acpi_table_spans() -> impl Iterator<Item = nk_acpi::TableRef> {
 
 /// Validated physical span of the firmware ACPI table matching `signature`
 /// (and optional OEM IDs), without forming `&'static [u8]` over firmware memory.
-pub fn acpi_table_span(
+pub(crate) fn acpi_table_span(
     signature: &[u8; 4],
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
@@ -126,7 +126,7 @@ pub fn acpi_table_span(
 
 /// Owned copy of the firmware ACPI table matching `signature` (and optional
 /// OEM IDs) for safe in-kernel parsing without `&'static [u8]` over firmware RAM.
-pub fn acpi_table(
+pub(crate) fn acpi_table(
     signature: &[u8; 4],
     oem_id: Option<&[u8; 6]>,
     oem_table_id: Option<&[u8; 8]>,
@@ -145,7 +145,7 @@ fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
 
 /// Machine-wide reserved physical `(start, length)` ranges collected from UEFI
 /// and ACPI tables to seed PnP resource arbitration.
-pub struct ReservedPhysicalRanges {
+pub(crate) struct ReservedPhysicalRanges {
     pub ram: alloc::vec::Vec<(u64, u64)>,
     pub mmio: alloc::vec::Vec<(u64, u64)>,
 }
@@ -153,7 +153,7 @@ pub struct ReservedPhysicalRanges {
 /// Return machine-wide reserved physical ranges: system RAM (hard-excluded from
 /// device BAR arbitration) and firmware-reserved MMIO (ECAM, APIC/IOAPIC/HPET/
 /// GIC, UEFI reserved regions) kept out of relocatable BAR allocation.
-pub fn reserved_physical_ranges() -> ReservedPhysicalRanges {
+pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
     let mut ram = alloc::vec::Vec::new();
     let mut mmio = alloc::vec::Vec::new();
     if let Some(info) = boot_info()
@@ -188,7 +188,7 @@ pub fn reserved_physical_ranges() -> ReservedPhysicalRanges {
 }
 
 /// The platform description. Panics before [`init`].
-pub fn get() -> &'static Platform {
+pub(crate) fn get() -> &'static Platform {
     PLATFORM.get()
 }
 
@@ -220,7 +220,7 @@ impl PhysMem for DirectMap<'_> {
 }
 
 /// Read the MADT and record the processors and interrupt controllers.
-pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     let mem = DirectMap(info);
     let madt_ref = nk_acpi::find_table(&mem, info.rsdp, b"APIC").ok_or("no ACPI MADT")?;
@@ -278,7 +278,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
 /// The census agrees with the processor running this code and, when the
 /// command line states how many processors the machine has (`cpus=<n>`,
 /// set by the test harness to what it asked QEMU for), with that.
-pub fn self_test(info: &BootInfo) -> Result<usize, &'static str> {
+pub(crate) fn self_test(info: &BootInfo) -> Result<usize, &'static str> {
     let cpus = get().cpus();
     if cpus.first().map(|c| c.hw_id) != Some(arch_platform::current_cpu_id()) {
         return Err("processor 0 is not the boot processor");

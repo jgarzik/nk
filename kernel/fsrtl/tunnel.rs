@@ -75,7 +75,7 @@ fn now() -> i64 {
 ///
 /// # Safety
 /// `cache` is the file system's writable `TUNNEL`.
-pub unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
+pub(crate) unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
     // SAFETY: per the contract.
     unsafe {
         KeInitializeGuardedMutex(&raw mut (*cache).Mutex);
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
 ///
 /// # Safety
 /// `cache` is an initialised tunnel cache nothing else uses.
-pub unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
+pub(crate) unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
     if limits().off() {
         return;
     }
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
 /// # Safety
 /// `cache` is an initialised tunnel cache; the names are counted
 /// strings; `data` is readable for `data_length` bytes.
-pub unsafe extern "C" fn FsRtlAddToTunnelCache(
+pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
     cache: *mut TUNNEL,
     directory: u64,
     short: *const UNICODE_STRING,
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn FsRtlAddToTunnelCache(
 /// `cache` is an initialised tunnel cache; `name` is a counted string;
 /// the outputs are writable counted strings and a data buffer large
 /// enough for what the file system stored.
-pub unsafe extern "C" fn FsRtlFindInTunnelCache(
+pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCache(
     cache: *mut TUNNEL,
     directory: u64,
     name: *const UNICODE_STRING,
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn FsRtlFindInTunnelCache(
 ///
 /// # Safety
 /// `cache` is an initialised tunnel cache.
-pub unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL, directory: u64) {
+pub(crate) unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL, directory: u64) {
     let limits = limits();
     if limits.off() {
         return;
@@ -233,7 +233,7 @@ pub unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL, direc
 /// # Safety
 /// As [`FsRtlAddToTunnelCache`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
+pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
     cache: *mut TUNNEL,
     directory: u64,
     short: *const UNICODE_STRING,
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
 /// # Safety
 /// As [`FsRtlFindInTunnelCache`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlFindInTunnelCacheEx(
+pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCacheEx(
     cache: *mut TUNNEL,
     directory: u64,
     name: *const UNICODE_STRING,

@@ -93,7 +93,7 @@ fn insert_source(kind: u32, context: usize, descriptor: usize, packets: [usize; 
 /// The pool memory held for good, as `(blocks, bytes)`: the table, and
 /// the descriptors of removed sources. A leak check must not count it
 /// as lost.
-pub fn storage() -> (usize, usize) {
+pub(crate) fn storage() -> (usize, usize) {
     let sources = SOURCES.lock();
     let table = sources.table.storage();
     (
@@ -303,7 +303,7 @@ fn free_packets(buffer: *mut u8, states: *mut u8) {
 ///
 /// # Safety
 /// `config` points to a version 1 configuration.
-pub unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
+pub(crate) unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
     context: *mut c_void,
     config: *const WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1,
     num_buffers: u32,
@@ -319,7 +319,7 @@ pub unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
 
 /// [`WheaGetErrorSource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheageterrorsource):
 /// the descriptor of the started source `id`, or null.
-pub extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_DESCRIPTOR {
+pub(crate) extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_DESCRIPTOR {
     let found = SOURCES.lock().table.started(id);
     found.map_or(core::ptr::null_mut(), |source| {
         core::ptr::with_exposed_provenance_mut(source.descriptor)
@@ -336,7 +336,7 @@ pub extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_DESCRIPT
 /// source are freed and the descriptor names none; packets named by a
 /// descriptor a driver brought to `WheaAddErrorSource` are the
 /// driver's and are left alone, as Windows' routine leaves them.
-pub extern "C" fn WheaRemoveErrorSource(id: u32) {
+pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
     let (source, block) = {
         let mut sources = SOURCES.lock();
         let Some(source) = sources.table.begin_remove(id) else {
@@ -404,7 +404,7 @@ pub extern "C" fn WheaRemoveErrorSource(id: u32) {
 /// [`WheaRemoveErrorSourceDeviceDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsourcedevicedriver):
 /// remove a device-driver hardware error source registered with
 /// `WheaAddErrorSourceDeviceDriver*` (`scmbus.sys`).
-pub extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTSTATUS {
+pub(crate) extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTSTATUS {
     WheaRemoveErrorSource(error_source_id);
     STATUS_SUCCESS
 }
@@ -422,7 +422,7 @@ pub extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTS
 ///
 /// # Safety
 /// `descriptor` points to a descriptor.
-pub unsafe extern "C" fn WheaAddErrorSource(
+pub(crate) unsafe extern "C" fn WheaAddErrorSource(
     descriptor: *const WHEA_ERROR_SOURCE_DESCRIPTOR,
     context: *mut c_void,
 ) -> NTSTATUS {
@@ -445,7 +445,7 @@ pub unsafe extern "C" fn WheaAddErrorSource(
 ///
 /// # Safety
 /// `configuration` points to a configuration.
-pub unsafe extern "C" fn WheaConfigureErrorSource(
+pub(crate) unsafe extern "C" fn WheaConfigureErrorSource(
     kind: u32,
     configuration: *const WHEA_ERROR_SOURCE_CONFIGURATION,
 ) -> NTSTATUS {
@@ -463,7 +463,7 @@ pub unsafe extern "C" fn WheaConfigureErrorSource(
 /// forget the routines of sources of one kind. As Windows' routine
 /// does, it answers `STATUS_UNSUCCESSFUL` when it has done so, and
 /// `STATUS_INVALID_PARAMETER` for a kind past the device driver's.
-pub extern "C" fn WheaUnconfigureErrorSource(kind: u32) -> NTSTATUS {
+pub(crate) extern "C" fn WheaUnconfigureErrorSource(kind: u32) -> NTSTATUS {
     SOURCES.lock().configurations.unconfigure(kind)
 }
 
@@ -486,7 +486,7 @@ fn next_record_id() -> u64 {
 ///
 /// # Safety
 /// `header` points to room for a record header.
-pub unsafe extern "C" fn WheaInitializeRecordHeader(
+pub(crate) unsafe extern "C" fn WheaInitializeRecordHeader(
     header: *mut WHEA_ERROR_RECORD_HEADER,
 ) -> NTSTATUS {
     let fresh = nk_whea::record_header(time::system_time(), next_record_id());
@@ -502,7 +502,7 @@ pub unsafe extern "C" fn WheaInitializeRecordHeader(
 ///
 /// # Safety
 /// `entry` points to an event log entry.
-pub unsafe extern "C" fn WheaLogInternalEvent(entry: *const WHEA_EVENT_LOG_ENTRY_HEADER) {
+pub(crate) unsafe extern "C" fn WheaLogInternalEvent(entry: *const WHEA_EVENT_LOG_ENTRY_HEADER) {
     // SAFETY: per the contract; a copy of the header alone.
     let event = unsafe { entry.read_unaligned() };
     let (id, kind, owner, payload) = (event.Id, event.Type, event.Owner, event.PayloadLength);
@@ -679,7 +679,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
 /// `data` is readable for `data_length` bytes, `section_type` points to
 /// a GUID, and `device_name` is null or NUL-terminated.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn WheaReportHwErrorDeviceDriverEx(
+pub(crate) unsafe extern "C" fn WheaReportHwErrorDeviceDriverEx(
     id: u32,
     _device: *const nk_ntabi::io::DEVICE_OBJECT,
     data: *const u8,
@@ -716,7 +716,7 @@ pub unsafe extern "C" fn WheaReportHwErrorDeviceDriverEx(
 /// # Safety
 /// As `WheaReportHwErrorDeviceDriverEx`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
+pub(crate) unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
     id: u32,
     _device: *const nk_ntabi::io::DEVICE_OBJECT,
     data: *const u8,
@@ -754,7 +754,7 @@ pub unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
 ///
 /// # Safety
 /// `packet` points to an error packet.
-pub unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACKET_V2) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACKET_V2) -> NTSTATUS {
     const WHEA_ERR_SEV_FATAL: u32 = 1;
     // SAFETY: per the contract; a copy of the head alone.
     let head = unsafe { packet.read_unaligned() };

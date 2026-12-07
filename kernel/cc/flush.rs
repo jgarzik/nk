@@ -25,7 +25,7 @@ use nk_ntabi::status::*;
 /// A dirty run taken out of `scm`'s BCBs or bitmap and currently being
 /// written by `MmFlushSection`, linked on `scm.inflight` under [`MASTER`]
 /// so synchronous flushes wait for it instead of returning early.
-pub struct InFlight {
+pub(crate) struct InFlight {
     next: *mut InFlight,
     start: u64,
     end: u64,
@@ -33,7 +33,7 @@ pub struct InFlight {
 
 /// A synchronous flush waiting for an overlapping [`InFlight`] write to
 /// finish, linked on `scm.flush_waiters` under [`MASTER`].
-pub struct FlushWaiter {
+pub(crate) struct FlushWaiter {
     next: *mut FlushWaiter,
     start: u64,
     end: u64,
@@ -214,7 +214,7 @@ const RUN_PAGES: u64 = 16;
 
 /// `CcSetDirtyInMask`: bytes `[offset, offset + length)` of `scm` are
 /// dirty; their pages are charged to the map and the cache.
-pub fn set_dirty_in_mask(scm: &Scm, offset: u64, length: u64) -> Result<(), NTSTATUS> {
+pub(crate) fn set_dirty_in_mask(scm: &Scm, offset: u64, length: u64) -> Result<(), NTSTATUS> {
     let newly = scm
         .with_bcbs(|_, mbcb| mbcb.set_dirty(offset, length))
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
@@ -226,7 +226,7 @@ pub fn set_dirty_in_mask(scm: &Scm, offset: u64, length: u64) -> Result<(), NTST
 
 /// Add `pages` (negative: take them off) to the dirty counts of `scm`
 /// and the cache.
-pub fn charge(scm: &Scm, pages: i64) {
+pub(crate) fn charge(scm: &Scm, pages: i64) {
     {
         let _m = MASTER.lock();
         let mut d = DIRTY.lock();
@@ -290,7 +290,11 @@ impl Drop for BitmapRunGuard<'_> {
 /// the whole file), at most `budget` pages of them when one is given (the
 /// lazy writer's). A range flush ends with a flush of the whole range, for
 /// pages dirtied through other mappings.
-pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> IO_STATUS_BLOCK {
+pub(crate) fn flush_scm(
+    scm: &Scm,
+    range: Option<(u64, u32)>,
+    budget: Option<u64>,
+) -> IO_STATUS_BLOCK {
     seh::drop_on_unwind(ScmRef::from_live(scm), |_| {
         let mut result = IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
@@ -470,7 +474,7 @@ fn redirty(scm: &Scm, run: Run) {
 /// # Safety
 /// `sop` is a file's section object pointers; `offset` null or
 /// readable; `iosb` null or writable. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn CcFlushCache(
+pub(crate) unsafe extern "C" fn CcFlushCache(
     sop: *mut SECTION_OBJECT_POINTERS,
     offset: *const i64,
     length: u32,
@@ -502,7 +506,7 @@ pub unsafe extern "C" fn CcFlushCache(
 ///
 /// # Safety
 /// `sop` is a file's section object pointers; `lsn` and `iosb` are null or valid.
-pub unsafe extern "C" fn CcFlushCacheToLsn(
+pub(crate) unsafe extern "C" fn CcFlushCacheToLsn(
     sop: *mut SECTION_OBJECT_POINTERS,
     lsn: *const i64,
     iosb: *mut IO_STATUS_BLOCK,
@@ -539,7 +543,10 @@ pub unsafe extern "C" fn CcFlushCacheToLsn(
 
 /// Flush a file by its section object pointers: through its cache map
 /// if it has one, else its section.
-pub fn flush_sop(sop: crate::mm::section::Sop, range: Option<(u64, u32)>) -> IO_STATUS_BLOCK {
+pub(crate) fn flush_sop(
+    sop: crate::mm::section::Sop,
+    range: Option<(u64, u32)>,
+) -> IO_STATUS_BLOCK {
     match super::acquire_map(sop) {
         Some(scm) => seh::drop_on_unwind(scm, |scm| flush_scm(scm.as_ref(), range, None)),
         None => flush::flush_section(sop, range, Some(CC_FLUSH)),
@@ -551,7 +558,7 @@ pub fn flush_sop(sop: crate::mm::section::Sop, range: Option<(u64, u32)>) -> IO_
 ///
 /// # Safety
 /// `vpb` is a volume parameter block.
-pub unsafe extern "C" fn CcIsThereDirtyData(vpb: *mut core::ffi::c_void) -> u8 {
+pub(crate) unsafe extern "C" fn CcIsThereDirtyData(vpb: *mut core::ffi::c_void) -> u8 {
     let m = MASTER.lock();
     let mut dirty = false;
     super::map::each(&m, |m, scm| {

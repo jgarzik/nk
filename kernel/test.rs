@@ -35,12 +35,12 @@ static KEEPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// Said by a group that brings up something meant to stay (a device
 /// stack): what it holds when it returns is not a leak, and is not
 /// compared.
-pub fn keeps_what_it_started() {
+pub(crate) fn keeps_what_it_started() {
     KEEPS.store(true, Ordering::Relaxed);
 }
 
 /// Tests that share set-up, with the names of all their verdicts.
-pub struct Group {
+pub(crate) struct Group {
     /// Every verdict the group reports. At most 64.
     pub names: &'static [&'static str],
     pub run: fn(&mut Report, &BootInfo),
@@ -49,7 +49,7 @@ pub struct Group {
 }
 
 /// Collects one group's verdicts and holds it to its declared names.
-pub struct Report {
+pub(crate) struct Report {
     claims: Claims<'static>,
 }
 
@@ -75,7 +75,7 @@ impl Report {
         }
     }
 
-    pub fn ok(&mut self, name: &str) {
+    pub(crate) fn ok(&mut self, name: &str) {
         if self.claim(name) {
             PASS.fetch_add(1, Ordering::Relaxed);
             kprintln!("NK-TEST {name}:OK");
@@ -84,20 +84,20 @@ impl Report {
 
     /// Pass, stating what was observed (a count, a measurement), so that
     /// a test which checked nothing is visible in the log.
-    pub fn ok_with(&mut self, name: &str, observed: fmt::Arguments<'_>) {
+    pub(crate) fn ok_with(&mut self, name: &str, observed: fmt::Arguments<'_>) {
         if self.claim(name) {
             PASS.fetch_add(1, Ordering::Relaxed);
             kprintln!("NK-TEST {name}:OK {observed}");
         }
     }
 
-    pub fn fail(&mut self, name: &str, why: fmt::Arguments<'_>) {
+    pub(crate) fn fail(&mut self, name: &str, why: fmt::Arguments<'_>) {
         if self.claim(name) {
             count_fail(name, why);
         }
     }
 
-    pub fn skip(&mut self, name: &str, why: fmt::Arguments<'_>) {
+    pub(crate) fn skip(&mut self, name: &str, why: fmt::Arguments<'_>) {
         if self.claim(name) {
             SKIP.fetch_add(1, Ordering::Relaxed);
             kprintln!("NK-TEST {name}:SKIP {why}");
@@ -105,7 +105,7 @@ impl Report {
     }
 
     /// Run one check and report its verdict.
-    pub fn check(&mut self, name: &str, test: impl FnOnce() -> Result<(), &'static str>) {
+    pub(crate) fn check(&mut self, name: &str, test: impl FnOnce() -> Result<(), &'static str>) {
         match test() {
             Ok(()) => self.ok(name),
             Err(why) => self.fail(name, format_args!("{why}")),
@@ -113,7 +113,7 @@ impl Report {
     }
 
     /// Skip every verdict not yet reported: what the tests need is absent.
-    pub fn skip_rest(&mut self, why: fmt::Arguments<'_>) {
+    pub(crate) fn skip_rest(&mut self, why: fmt::Arguments<'_>) {
         for name in self.claims.missing() {
             self.skip(name, why);
         }
@@ -132,13 +132,13 @@ fn selected(group: &Group, pattern: Option<&str>) -> bool {
 }
 
 /// Report a failure that ends the boot before the tests can run.
-pub fn abort(name: &str, why: fmt::Arguments<'_>) -> ! {
+pub(crate) fn abort(name: &str, why: fmt::Arguments<'_>) -> ! {
     count_fail(name, why);
     complete()
 }
 
 /// Run the selected groups, print the totals and power off.
-pub fn run_all(groups: &[&[&Group]], info: &BootInfo) -> ! {
+pub(crate) fn run_all(groups: &[&[&Group]], info: &BootInfo) -> ! {
     let groups = || groups.iter().flat_map(|file| file.iter());
     let pattern = info.option("test");
     let plan: usize = groups()
@@ -195,18 +195,18 @@ fn complete() -> ! {
 
 /// Static storage for an object a test hands to the kernel by pointer,
 /// as a driver would.
-pub struct Slot<T>(core::cell::UnsafeCell<core::mem::MaybeUninit<T>>);
+pub(crate) struct Slot<T>(core::cell::UnsafeCell<core::mem::MaybeUninit<T>>);
 
 // SAFETY: reached only through the kernel routines, which take pointers
 // and do their own locking.
 unsafe impl<T> Sync for Slot<T> {}
 
 impl<T> Slot<T> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()))
     }
 
-    pub fn ptr(&self) -> *mut T {
+    pub(crate) fn ptr(&self) -> *mut T {
         self.0.get().cast()
     }
 }

@@ -12,19 +12,19 @@ use crate::pnp::registry;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["nvme.load", "nvme.enumerate", "nvme.fat"],
     run,
     manual: true,
 };
 
-pub static BRIDGE_MSIX_GROUP: Group = Group {
+pub(super) static BRIDGE_MSIX_GROUP: Group = Group {
     names: &["pci.bridge_msix"],
     run: run_bridge_msix,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP, &BRIDGE_MSIX_GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &BRIDGE_MSIX_GROUP];
 
 const SCSI_ADAPTER: &str = "{4d36e97b-e325-11ce-bfc1-08002be10318}";
 const DISK_DRIVE: &str = "{4d36e967-e325-11ce-bfc1-08002be10318}";

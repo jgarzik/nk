@@ -145,13 +145,13 @@ fn release(irp: &DrvIrp<'_>, kind: Option<u32>, free_block: bool) {
 }
 
 /// An IRP is being freed: its extensions go with it.
-pub fn freed(irp: &DrvIrp<'_>) {
+pub(crate) fn freed(irp: &DrvIrp<'_>) {
     release(irp, None, true);
 }
 
 /// What `IoReuseIrp` carries over the IRP's clearing: the block, and
 /// the activity id if the IRP had one.
-pub struct Kept {
+pub(crate) struct Kept {
     block: *mut IOP_IRP_EXTENSION,
     activity: Option<GUID>,
 }
@@ -159,7 +159,7 @@ pub struct Kept {
 /// Before an IRP is reused: its extensions end, a generic one kept in
 /// the field included, but the block stays the IRP's, and so does the
 /// activity id, as the pinned kernel's `IoReuseIrp` has it.
-pub fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
+pub(crate) fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
     let block = block(irp);
     if block.is_null() {
         return Kept {
@@ -177,7 +177,7 @@ pub fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
 
 /// After the IRP has been cleared for reuse, with the allocation flag
 /// of its block kept: the block is the IRP's again.
-pub fn after_reuse(irp: &DrvIrp<'_>, kept: Kept) {
+pub(crate) fn after_reuse(irp: &DrvIrp<'_>, kept: Kept) {
     if kept.block.is_null() {
         return;
     }
@@ -208,7 +208,7 @@ fn thread_activity() -> *mut *const GUID {
 ///
 /// # Safety
 /// `irp` is a live IRP; `guid` is writable.
-pub unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
     if !has(&view, IRP_EXTENSION_ACTIVITY_ID) {
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> N
 ///
 /// # Safety
 /// `irp` is a live IRP the caller owns; `guid` is null or readable.
-pub unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const GUID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const GUID) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
     let Some(Place::Block(block)) = allocate(&view, IRP_EXTENSION_ACTIVITY_ID) else {
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const GUID) ->
 
 /// [`IoGetActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetactivityidthread):
 /// the activity id the running thread works under, or null.
-pub extern "C" fn IoGetActivityIdThread() -> *const GUID {
+pub(crate) extern "C" fn IoGetActivityIdThread() -> *const GUID {
     // SAFETY: the running thread's own field.
     unsafe { thread_activity().read() }
 }
@@ -267,7 +267,7 @@ pub extern "C" fn IoGetActivityIdThread() -> *const GUID {
 /// # Safety
 /// `original_id` is null or a live `GUID` pointer returned by a prior
 /// [`IoSetActivityIdThread`] / [`IoPropagateActivityIdToThread`] call.
-pub unsafe extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
+pub(crate) unsafe extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
     // SAFETY: the running thread's own field.
     unsafe { thread_activity().write(original_id) };
 }
@@ -278,7 +278,7 @@ pub unsafe extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
 /// # Safety
 /// `activity_id` is null or points to a live `GUID` that remains valid while
 /// associated with the current thread.
-pub unsafe extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *const GUID {
+pub(crate) unsafe extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *const GUID {
     // SAFETY: the running thread's own field.
     unsafe { thread_activity().replace(activity_id) }
 }
@@ -292,7 +292,7 @@ pub unsafe extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *con
 /// # Safety
 /// `irp` is a live IRP; `propagated_id` is writable and stays so until
 /// the thread's id is cleared; `original_id` is writable.
-pub unsafe extern "C" fn IoPropagateActivityIdToThread(
+pub(crate) unsafe extern "C" fn IoPropagateActivityIdToThread(
     irp: *mut IRP,
     propagated_id: *mut GUID,
     original_id: *mut *const GUID,
@@ -316,7 +316,7 @@ pub unsafe extern "C" fn IoPropagateActivityIdToThread(
 /// [`IoIsActivityTracingEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioisactivitytracingenabled):
 /// no. Windows says yes while a trace session listens to the I/O
 /// manager's own provider; NK has no session.
-pub extern "C" fn IoIsActivityTracingEnabled() -> u8 {
+pub(crate) extern "C" fn IoIsActivityTracingEnabled() -> u8 {
     0
 }
 
@@ -327,7 +327,7 @@ pub extern "C" fn IoIsActivityTracingEnabled() -> u8 {
 ///
 /// # Safety
 /// `irp` is a live IRP; `data` is writable for `size` bytes.
-pub unsafe extern "C" fn IoGetGenericIrpExtension(
+pub(crate) unsafe extern "C" fn IoGetGenericIrpExtension(
     irp: *mut IRP,
     data: *mut u8,
     size: u16,
@@ -359,7 +359,7 @@ pub unsafe extern "C" fn IoGetGenericIrpExtension(
 /// # Safety
 /// `irp` is a live IRP the caller owns; `data` is readable for `size`
 /// bytes.
-pub unsafe extern "C" fn IoSetGenericIrpExtension(
+pub(crate) unsafe extern "C" fn IoSetGenericIrpExtension(
     irp: *mut IRP,
     data: *const u8,
     size: u16,
@@ -415,7 +415,7 @@ fn foreign_kind(what: &str) -> ! {
 ///
 /// # Safety
 /// Both are live IRPs; the caller owns `target`.
-pub unsafe extern "C" fn IoPropagateIrpExtensionEx(
+pub(crate) unsafe extern "C" fn IoPropagateIrpExtensionEx(
     source: *mut IRP,
     target: *mut IRP,
     _tracked_offset: i64,
@@ -496,7 +496,7 @@ pub unsafe extern "C" fn IoPropagateIrpExtensionEx(
 ///
 /// # Safety
 /// As [`IoPropagateIrpExtensionEx`].
-pub unsafe extern "C" fn IoPropagateIrpExtension(
+pub(crate) unsafe extern "C" fn IoPropagateIrpExtension(
     source: *mut IRP,
     target: *mut IRP,
     flags: u32,
@@ -512,7 +512,7 @@ pub unsafe extern "C" fn IoPropagateIrpExtension(
 ///
 /// # Safety
 /// `irp` is a live IRP; `handle` is writable.
-pub unsafe extern "C" fn IoGetIoAttributionHandle(
+pub(crate) unsafe extern "C" fn IoGetIoAttributionHandle(
     irp: *mut IRP,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -533,7 +533,7 @@ pub unsafe extern "C" fn IoGetIoAttributionHandle(
 ///
 /// # Safety
 /// `irp` is a live IRP; `parameters` is writable.
-pub unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
+pub(crate) unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
     irp: *mut IRP,
     parameters: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -554,7 +554,7 @@ pub unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
 ///
 /// # Safety
 /// `irp` is a live IRP; `offset` is writable.
-pub unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut u32) -> NTSTATUS {
     // SAFETY: per the contract; the block holds the extension.
     let view = unsafe { DrvIrp::from_driver(irp) };
     if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
@@ -571,7 +571,7 @@ pub unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut u32) -
 ///
 /// # Safety
 /// `irp` is a live IRP the caller owns.
-pub unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
     if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
@@ -591,7 +591,7 @@ pub unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32) -> NTS
 ///
 /// # Safety
 /// `irp` is a live IRP owned by the caller.
-pub unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS {
     if irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -612,7 +612,7 @@ pub unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS
 ///
 /// # Safety
 /// `irp` is a live IRP owned by the caller.
-pub unsafe extern "C" fn IoSetFsTrackOffsetState(
+pub(crate) unsafe extern "C" fn IoSetFsTrackOffsetState(
     irp: *mut IRP,
     context: *mut c_void,
     callback: *mut c_void,
@@ -638,7 +638,7 @@ pub unsafe extern "C" fn IoSetFsTrackOffsetState(
 ///
 /// # Safety
 /// `irp` is a live IRP owned by the caller.
-pub unsafe extern "C" fn IoClearFsTrackOffsetState(irp: *mut IRP) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoClearFsTrackOffsetState(irp: *mut IRP) -> NTSTATUS {
     if irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -656,7 +656,7 @@ pub unsafe extern "C" fn IoClearFsTrackOffsetState(irp: *mut IRP) -> NTSTATUS {
 ///
 /// # Safety
 /// `irp` is null or a live IRP.
-pub unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> u8 {
+pub(crate) unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> u8 {
     if irp.is_null() {
         return 0;
     }
@@ -668,7 +668,7 @@ pub unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> 
 /// [`IoTransferActivityId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iotransferactivityid):
 /// log an ETW activity-ID transfer event between two activity IDs. When I/O
 /// activity tracing is disabled (as on NK), this is a no-op.
-pub extern "C" fn IoTransferActivityId(_dest: *const GUID, _src: *const GUID) {}
+pub(crate) extern "C" fn IoTransferActivityId(_dest: *const GUID, _src: *const GUID) {}
 
 // ---- tests --------------------------------------------------------------
 
@@ -716,7 +716,7 @@ mod embedded_tests {
     /// then in a block, the activity id, what is copied to another IRP,
     /// what survives a reuse, and that the block goes with the IRP.
     /// Returns the facts checked.
-    pub fn extension_test() -> Result<u32, &'static str> {
+    pub(crate) fn extension_test() -> Result<u32, &'static str> {
         use super::super::irp;
         let before = pool::usage().blocks;
         let (first, second) = (irp::alloc(1), irp::alloc(2));
@@ -842,7 +842,7 @@ mod embedded_tests {
 
     /// The activity id a thread works under: taken from an IRP and given
     /// back.
-    pub fn thread_activity_test() -> Result<(), &'static str> {
+    pub(crate) fn thread_activity_test() -> Result<(), &'static str> {
         use super::super::irp;
         if IoIsActivityTracingEnabled() != 0 {
             return Err("I/O tracing was reported as on");
@@ -893,4 +893,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

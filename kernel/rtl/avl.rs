@@ -458,7 +458,7 @@ use adapter::{AvlNode, BalancedNode, BalancedTree, RawRbTree, Table};
 ///
 /// # Safety
 /// `table` is writable for an `RTL_AVL_TABLE`.
-pub unsafe extern "system" fn RtlInitializeGenericTableAvl(
+pub(crate) unsafe extern "system" fn RtlInitializeGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     compare: Option<AvlCompare>,
     allocate: Option<AvlAllocate>,
@@ -493,7 +493,7 @@ pub unsafe extern "system" fn RtlInitializeGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised; `buffer` holds `size` bytes.
-pub unsafe extern "C" fn RtlInsertElementGenericTableAvl(
+pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     size: u32,
@@ -539,7 +539,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableAvl(
 /// `table` was initialised; `buffer` holds `size` bytes; `node_or_parent` and
 /// `search_result` came from a matching `RtlLookupElementGenericTableFullAvl`
 /// without intervening tree modifications.
-pub unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
+pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     size: u32,
@@ -587,7 +587,9 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "system" fn RtlNumberGenericTableElementsAvl(table: *mut RTL_AVL_TABLE) -> u32 {
+pub(crate) unsafe extern "system" fn RtlNumberGenericTableElementsAvl(
+    table: *mut RTL_AVL_TABLE,
+) -> u32 {
     if table.is_null() {
         return 0;
     }
@@ -600,7 +602,7 @@ pub unsafe extern "system" fn RtlNumberGenericTableElementsAvl(table: *mut RTL_A
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "system" fn RtlIsGenericTableEmptyAvl(table: *mut RTL_AVL_TABLE) -> u8 {
+pub(crate) unsafe extern "system" fn RtlIsGenericTableEmptyAvl(table: *mut RTL_AVL_TABLE) -> u8 {
     // SAFETY: per caller contract.
     u8::from(table.is_null() || unsafe { (*table).NumberGenericTableElements == 0 })
 }
@@ -610,7 +612,7 @@ pub unsafe extern "system" fn RtlIsGenericTableEmptyAvl(table: *mut RTL_AVL_TABL
 ///
 /// # Safety
 /// `table` was initialised; `restart_key` is writable.
-pub unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
+pub(crate) unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
     table: *mut RTL_AVL_TABLE,
     restart_key: *mut *mut c_void,
 ) -> *mut c_void {
@@ -645,7 +647,7 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
 ///
 /// # Safety
 /// `table` was initialised; `restart_key` is writable.
-pub unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
+pub(crate) unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     restart_key: *mut *mut c_void,
@@ -684,7 +686,7 @@ pub unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "C" fn RtlLookupElementGenericTableAvl(
+pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> *mut c_void {
@@ -701,7 +703,7 @@ pub unsafe extern "C" fn RtlLookupElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised.
-pub unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
+pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> u8 {
@@ -732,7 +734,7 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
 ///
 /// # Safety
 /// `table` was initialised and `node_or_parent` is a live node in `table`.
-pub unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
+pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
     table: *mut RTL_AVL_TABLE,
     node_or_parent: *mut c_void,
 ) {
@@ -767,7 +769,7 @@ const TABLE_INSERT_AS_RIGHT: u32 = 3;
 ///
 /// # Safety
 /// `table` was initialised; `node_or_parent` and `search_result` are writable.
-pub unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
+pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
     node_or_parent: *mut *mut c_void,
@@ -811,7 +813,7 @@ pub unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
 ///
 /// # Safety
 /// `table` was initialized with [`RtlInitializeGenericTableAvl`].
-pub unsafe extern "system" fn RtlEnumerateGenericTableAvl(
+pub(crate) unsafe extern "system" fn RtlEnumerateGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     restart: u8,
 ) -> *mut c_void {
@@ -851,7 +853,7 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableAvl(
 /// `buffer` is null or a valid key buffer; `match_function` is null or a valid
 /// `PRTL_AVL_MATCH_FUNCTION`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
+pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
     table: *mut RTL_AVL_TABLE,
     match_function: *const c_void,
     match_data: *mut c_void,
@@ -949,7 +951,7 @@ const BALANCED_HEAD: usize = 1;
 ///
 /// # Safety
 /// `tree` and `node` are valid writable pointers; `parent` is null or a node in `tree`.
-pub unsafe extern "C" fn RtlAvlInsertNodeEx(
+pub(crate) unsafe extern "C" fn RtlAvlInsertNodeEx(
     tree: *mut RTL_AVL_TREE,
     parent: *mut RTL_BALANCED_NODE,
     right: u8,
@@ -968,7 +970,10 @@ pub unsafe extern "C" fn RtlAvlInsertNodeEx(
 ///
 /// # Safety
 /// `tree` is a live `RTL_AVL_TREE` containing `node`.
-pub unsafe extern "C" fn RtlAvlRemoveNode(tree: *mut RTL_AVL_TREE, node: *mut RTL_BALANCED_NODE) {
+pub(crate) unsafe extern "C" fn RtlAvlRemoveNode(
+    tree: *mut RTL_AVL_TREE,
+    node: *mut RTL_BALANCED_NODE,
+) {
     if tree.is_null() || node.is_null() {
         return;
     }
@@ -984,7 +989,7 @@ pub unsafe extern "C" fn RtlAvlRemoveNode(tree: *mut RTL_AVL_TREE, node: *mut RT
 ///
 /// # Safety
 /// `tree` and `node` are valid writable pointers; `parent` is null or a node in `tree`.
-pub unsafe extern "C" fn RtlRbInsertNodeEx(
+pub(crate) unsafe extern "C" fn RtlRbInsertNodeEx(
     tree: *mut RTL_RB_TREE,
     parent: *mut RTL_BALANCED_NODE,
     right: u8,
@@ -1003,7 +1008,10 @@ pub unsafe extern "C" fn RtlRbInsertNodeEx(
 ///
 /// # Safety
 /// `tree` is a live `RTL_RB_TREE` containing `node`.
-pub unsafe extern "C" fn RtlRbRemoveNode(tree: *mut RTL_RB_TREE, node: *mut RTL_BALANCED_NODE) {
+pub(crate) unsafe extern "C" fn RtlRbRemoveNode(
+    tree: *mut RTL_RB_TREE,
+    node: *mut RTL_BALANCED_NODE,
+) {
     if tree.is_null() || node.is_null() {
         return;
     }

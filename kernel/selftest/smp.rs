@@ -7,7 +7,7 @@ use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "smp.running",
         "smp.each",
@@ -71,7 +71,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// A processor that stops answering must stop the system.
-pub static STUCK: Group = Group {
+pub(super) static STUCK: Group = Group {
     names: &["neg.cpu-stuck"],
     run: stuck,
     manual: true,
@@ -90,4 +90,4 @@ fn stuck(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &STUCK];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &STUCK];

@@ -35,7 +35,10 @@ unsafe fn scan_wstr(s: *const u16) -> ([u16; MAX_IP_SCAN], usize) {
 ///
 /// # Safety
 /// `addr` points to 4 bytes; `s` is writable for at least 16 `u16`s.
-pub unsafe extern "C" fn RtlIpv4AddressToStringW(addr: *const [u8; 4], s: *mut u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn RtlIpv4AddressToStringW(
+    addr: *const [u8; 4],
+    s: *mut u16,
+) -> *mut u16 {
     // SAFETY: per the contract.
     unsafe {
         let (buf, len) = ip::format_ipv4(addr.read_unaligned(), 0);
@@ -55,7 +58,7 @@ pub unsafe extern "C" fn RtlIpv4AddressToStringW(addr: *const [u8; 4], s: *mut u
 /// # Safety
 /// `address` and `address_string_length` are readable/writable as documented;
 /// `address_string` is null or writable for `*address_string_length` units.
-pub unsafe extern "C" fn RtlIpv4AddressToStringExW(
+pub(crate) unsafe extern "C" fn RtlIpv4AddressToStringExW(
     address: *const [u8; 4],
     port: u16,
     address_string: *mut u16,
@@ -85,7 +88,7 @@ pub unsafe extern "C" fn RtlIpv4AddressToStringExW(
 ///
 /// # Safety
 /// `s` is NUL-terminated; `terminator` and `addr` are writable (if non-null).
-pub unsafe extern "C" fn RtlIpv4StringToAddressW(
+pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressW(
     s: *const u16,
     strict: u8,
     terminator: *mut *const u16,
@@ -126,7 +129,7 @@ pub unsafe extern "C" fn RtlIpv4StringToAddressW(
 ///
 /// # Safety
 /// `s` is NUL-terminated; `terminator` and `addr` are writable (if non-null).
-pub unsafe extern "C" fn RtlIpv4StringToAddressA(
+pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressA(
     s: *const u8,
     strict: u8,
     terminator: *mut *const u8,
@@ -176,7 +179,10 @@ pub unsafe extern "C" fn RtlIpv4StringToAddressA(
 ///
 /// # Safety
 /// `addr` points to 16 bytes; `s` is writable for at least 46 `u16`s.
-pub unsafe extern "C" fn RtlIpv6AddressToStringW(addr: *const [u8; 16], s: *mut u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn RtlIpv6AddressToStringW(
+    addr: *const [u8; 16],
+    s: *mut u16,
+) -> *mut u16 {
     // SAFETY: per the contract.
     unsafe {
         let (buf, len) = ip::format_ipv6(addr.read_unaligned(), 0, 0);
@@ -194,7 +200,7 @@ pub unsafe extern "C" fn RtlIpv6AddressToStringW(addr: *const [u8; 16], s: *mut 
 /// # Safety
 /// `address` and `address_string_length` are readable/writable; `address_string`
 /// is null or writable for `*address_string_length` units.
-pub unsafe extern "C" fn RtlIpv6AddressToStringExW(
+pub(crate) unsafe extern "C" fn RtlIpv6AddressToStringExW(
     address: *const [u8; 16],
     scope_id: u32,
     port: u16,
@@ -225,7 +231,7 @@ pub unsafe extern "C" fn RtlIpv6AddressToStringExW(
 ///
 /// # Safety
 /// `s` is NUL-terminated; `terminator` and `addr` are writable (if non-null).
-pub unsafe extern "C" fn RtlIpv6StringToAddressW(
+pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressW(
     s: *const u16,
     terminator: *mut *const u16,
     addr: *mut [u8; 16],
@@ -265,7 +271,7 @@ pub unsafe extern "C" fn RtlIpv6StringToAddressW(
 ///
 /// # Safety
 /// `address_string` is NUL-terminated; `address` and `port` are writable.
-pub unsafe extern "C" fn RtlIpv4StringToAddressExW(
+pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressExW(
     address_string: *const u16,
     strict: u8,
     address: *mut [u8; 4],
@@ -294,7 +300,7 @@ pub unsafe extern "C" fn RtlIpv4StringToAddressExW(
 ///
 /// # Safety
 /// `address_string` is NUL-terminated; `address`, `scope_id`, and `port` are writable.
-pub unsafe extern "C" fn RtlIpv6StringToAddressExW(
+pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressExW(
     address_string: *const u16,
     address: *mut [u8; 16],
     scope_id: *mut u32,
@@ -324,7 +330,7 @@ pub unsafe extern "C" fn RtlIpv6StringToAddressExW(
 ///
 /// # Safety
 /// `string` is a valid `UNICODE_STRING`; `hash_value` is writable.
-pub unsafe extern "C" fn RtlHashUnicodeString(
+pub(crate) unsafe extern "C" fn RtlHashUnicodeString(
     string: *const UNICODE_STRING,
     case_insensitive: u8,
     hash_algorithm: u32,
@@ -346,7 +352,7 @@ pub unsafe extern "C" fn RtlHashUnicodeString(
 ///
 /// # Safety
 /// `altitude1` and `altitude2` are valid `UNICODE_STRING`s.
-pub unsafe extern "C" fn RtlCompareAltitudes(
+pub(crate) unsafe extern "C" fn RtlCompareAltitudes(
     altitude1: *const UNICODE_STRING,
     altitude2: *const UNICODE_STRING,
 ) -> i32 {

@@ -77,7 +77,7 @@ fn index(queue: Queue) -> usize {
 ///
 /// # Safety
 /// `device` is a live control device of a file system driver.
-pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
     ke::irql::expect_passive("IoRegisterFileSystem");
     // SAFETY: per the contract.
     let dev = unsafe { device::DevPtr::from_raw(device) };
@@ -177,7 +177,7 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`; `routine` is a valid
 /// `PDRIVER_FS_NOTIFICATION`.
-pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
+pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     driver: *mut DRIVER_OBJECT,
     routine: Option<unsafe extern "C" fn(*mut DEVICE_OBJECT, u8)>,
     _synchronize_with_mounts: u8,
@@ -263,7 +263,7 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`; `routine` was passed to
 /// `IoRegisterFsRegistrationChange*`.
-pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
+pub(crate) unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     driver: *mut DRIVER_OBJECT,
     routine: Option<unsafe extern "C" fn(*mut DEVICE_OBJECT, u8)>,
 ) {
@@ -301,7 +301,7 @@ pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
 /// # Safety
 /// `driver_list` is null or writable for `list_size` bytes; `actual_count`
 /// is writable.
-pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
+pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
     driver_list: *mut *mut DRIVER_OBJECT,
     list_size: u32,
     actual_count: *mut u32,
@@ -351,7 +351,7 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
 ///
 /// # Safety
 /// `device` was registered with `IoRegisterFileSystem`.
-pub unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
     ke::irql::expect_passive("IoUnregisterFileSystem");
     let removed = {
         let mut database = DATABASE.lock();
@@ -377,7 +377,7 @@ pub unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
 }
 
 /// Report a step of the mount path under `trace=mount`.
-pub fn trace(what: core::fmt::Arguments<'_>) {
+pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
     if crate::kd::trace_mount() {
         kprintln!("mount: {what}");
     }
@@ -385,7 +385,7 @@ pub fn trace(what: core::fmt::Arguments<'_>) {
 
 /// From now on no volume mounts (`STATUS_TOO_LATE`): the file systems
 /// are being shut down.
-pub fn stop_mounting() {
+pub(crate) fn stop_mounting() {
     DATABASE.lock().shut_down = true;
 }
 
@@ -393,7 +393,7 @@ pub fn stop_mounting() {
 /// not in `sent`, counted: the next base file system to send its
 /// shutdown request. The queues are looked at afresh each time, as
 /// Windows walks them, since a file system unregisters as it shuts down.
-pub fn next_base(sent: &[*mut DEVICE_OBJECT]) -> Option<*mut DEVICE_OBJECT> {
+pub(crate) fn next_base(sent: &[*mut DEVICE_OBJECT]) -> Option<*mut DEVICE_OBJECT> {
     let database = DATABASE.lock();
     let device = database.queues[..3]
         .iter()
@@ -414,7 +414,7 @@ pub fn next_base(sent: &[*mut DEVICE_OBJECT]) -> Option<*mut DEVICE_OBJECT> {
 /// # Safety
 /// `real` is a live device with a volume parameter block, counted by
 /// the caller. At `PASSIVE_LEVEL`.
-pub unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
+pub(crate) unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
     /// RAII guard for a storage device's `DeviceLock` synchronization event, paired
     /// with `ke::seh::drop_on_unwind` so a raising filesystem releases the lock
     /// before leaving the critical region.
@@ -679,7 +679,7 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
 
 /// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
 /// the running thread's `ETHREAD.TopLevelIrp`.
-pub extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
+pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
     let slot = ke::thread::object_field::<*mut IRP>(ke::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.read() }
@@ -689,7 +689,7 @@ pub extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
 ///
 /// # Safety
 /// Any value: the slot is the file system's to interpret.
-pub unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
+pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
     let slot = ke::thread::object_field::<*mut IRP>(ke::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.write(value) };
@@ -701,7 +701,7 @@ pub unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoGetDeviceToVerify(
+pub(crate) unsafe extern "C" fn IoGetDeviceToVerify(
     thread: *mut ke::thread::Thread,
 ) -> *mut DEVICE_OBJECT {
     let slot = ke::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
@@ -713,7 +713,7 @@ pub unsafe extern "C" fn IoGetDeviceToVerify(
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoSetDeviceToVerify(
+pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
     thread: *mut ke::thread::Thread,
     device: *mut DEVICE_OBJECT,
 ) {
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn IoSetDeviceToVerify(
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe extern "C" fn IoIsSystemThread(thread: *mut ke::thread::Thread) -> u8 {
+pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut ke::thread::Thread) -> u8 {
     let flags = ke::thread::object_field::<u32>(thread, MISC_FLAGS);
     // SAFETY: per the contract.
     u8::from(unsafe { flags.read() } & MISC_FLAG_SYSTEM_THREAD != 0)
@@ -740,7 +740,7 @@ pub unsafe extern "C" fn IoIsSystemThread(thread: *mut ke::thread::Thread) -> u8
 ///
 /// # Safety
 /// `request` is a live IRP whose current location has a file object.
-pub unsafe extern "C" fn IoIsOperationSynchronous(request: *mut IRP) -> u8 {
+pub(crate) unsafe extern "C" fn IoIsOperationSynchronous(request: *mut IRP) -> u8 {
     // SAFETY: per the contract.
     let req = unsafe { irp::DrvIrp::from_driver(request) };
     let flags = req.flags();
@@ -763,7 +763,9 @@ pub unsafe extern "C" fn IoIsOperationSynchronous(request: *mut IRP) -> u8 {
 ///
 /// # Safety
 /// `file` is a live file object.
-pub unsafe extern "C" fn IoGetRelatedDeviceObject(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
+pub(crate) unsafe extern "C" fn IoGetRelatedDeviceObject(
+    file: *mut FILE_OBJECT,
+) -> *mut DEVICE_OBJECT {
     // SAFETY: per the contract.
     unsafe { super::file::related_device(file) }
 }

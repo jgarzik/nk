@@ -39,7 +39,7 @@ const fn zero_port_message() -> PORT_MESSAGE {
 static POWER_PORT_HANDLE: BootOnce<usize> = BootOnce::new();
 
 /// Create permanent `\PowerPort` and spawn its kernel ALPC listener thread.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let name_buf: Vec<u16> = "\\PowerPort".encode_utf16().collect();
     // SAFETY: kernel-mode initialization of `\PowerPort`.
     let rq = unsafe { Requestor::kernel() };

@@ -22,13 +22,13 @@ use nk_ntabi::dma::{DEALLOCATE_OBJECT, KEEP_OBJECT};
 use nk_ntabi::io::KEYBOARD_INPUT_DATA;
 use nk_ntabi::status::STATUS_SUCCESS;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["ps2.kbd"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// `GUID_DEVINTERFACE_KEYBOARD` = `{884b96c3-56ef-11d1-bc8c-00a0c91405dd}`.
 const GUID_DEVINTERFACE_KEYBOARD: [u8; 16] = [
@@ -40,7 +40,7 @@ const KEY_BREAK: u16 = 1;
 
 /// Unit verification of `Io{Create,Delete,Allocate,Free}Controller` and
 /// `KdChangeOption`. Runs on both x86-64 and aarch64.
-pub fn controller_unit_test() -> Result<(), &'static str> {
+pub(super) fn controller_unit_test() -> Result<(), &'static str> {
     if KdChangeOption(
         0,
         0,

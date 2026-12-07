@@ -15,13 +15,13 @@ const DATA: u16 = 0xCFC;
 /// # Invariants
 /// - At most one `PciPorts` instance exists machine-wide, owned by
 ///   `hal::pci::CONFIG` so `0xCF8`/`0xCFC` transactions are never interleaved.
-pub struct PciPorts {
+pub(crate) struct PciPorts {
     _private: (),
 }
 
 impl PciPorts {
     /// Whether this architecture implements legacy PCI/I/O port space.
-    pub const SUPPORTED: bool = true;
+    pub(crate) const SUPPORTED: bool = true;
 
     /// Mint the singleton PCI configuration port capability on x86-64.
     ///
@@ -29,13 +29,13 @@ impl PciPorts {
     /// Must be called at most once to initialize the lock-owned
     /// `hal::pci::CONFIG` state; concurrent unserialized use of `0xCF8`/`0xCFC`
     /// corrupts PCI configuration transactions.
-    pub const unsafe fn new() -> Option<Self> {
+    pub(crate) const unsafe fn new() -> Option<Self> {
         Some(Self { _private: () })
     }
 
     /// Read `width` bytes (1, 2 or 4) from byte `lane` of the register
     /// `address` selects.
-    pub fn read(&mut self, address: u32, lane: u32, width: u8) -> u32 {
+    pub(crate) fn read(&mut self, address: u32, lane: u32, width: u8) -> u32 {
         let port = DATA + lane as u16;
         // SAFETY: the configuration ports of a PC, exclusively borrowed via
         // `&mut self`; port access touches no memory.
@@ -63,7 +63,7 @@ impl PciPorts {
 
     /// Write `width` bytes of `value` to byte `lane` of the register
     /// `address` selects.
-    pub fn write(&mut self, address: u32, lane: u32, width: u8, value: u32) {
+    pub(crate) fn write(&mut self, address: u32, lane: u32, width: u8, value: u32) {
         let port = DATA + lane as u16;
         // SAFETY: as in `read`.
         unsafe {
@@ -89,7 +89,7 @@ impl PciPorts {
 /// ports). They are the interrupt controllers, timers, clock, DMA
 /// controllers and their page registers, the edge/level registers and
 /// the configuration ports.
-pub const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[
+pub(crate) const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[
     (0x00, 0x10, 1, false),
     (0x20, 0x02, 0, false),
     (0x40, 0x04, 1, false),
@@ -116,7 +116,7 @@ pub const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[
 /// # Safety
 /// Reading the port has no effect the kernel's memory safety rests on:
 /// the caller knows whose port it is.
-pub unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
+pub(crate) unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
     // SAFETY: per the contract; a port read touches no memory.
     unsafe {
         Some(match bytes {
@@ -145,7 +145,7 @@ pub unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
 ///
 /// # Safety
 /// As [`port_read`], for a write.
-pub unsafe fn port_write(port: u16, bytes: u32, value: u32) -> bool {
+pub(crate) unsafe fn port_write(port: u16, bytes: u32, value: u32) -> bool {
     // SAFETY: per the contract; a port write touches no memory.
     unsafe {
         match bytes {

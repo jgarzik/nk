@@ -190,7 +190,7 @@ unsafe fn patch_u32(trampoline: u64, field: *const u8, value: u32) {
 }
 
 /// Put the trampoline in place. Done once, before the first start.
-pub fn prepare(info: &BootInfo) -> Result<(), &'static str> {
+pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     let Some(trampoline) = find_trampoline_page(info) else {
         return Err("no free page below 1 MiB for the start-up trampoline");
     };
@@ -233,7 +233,7 @@ pub fn prepare(info: &BootInfo) -> Result<(), &'static str> {
 }
 
 /// Every processor is running: the trampoline's low mapping goes.
-pub fn finish() {
+pub(crate) fn finish() {
     let trampoline = TRAMPOLINE_PA.lock().take();
     if let Some(trampoline) = trampoline {
         // SAFETY: every processor has left the trampoline for good.
@@ -259,7 +259,7 @@ unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
 /// Wake processor `number` (local APIC id `apic_id`) to run on the stack
 /// ending at `stack_top`. Returns at once; the processor reports in by
 /// itself.
-pub fn start(number: usize, apic_id: u64, stack_top: u64) {
+pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
     let trampoline = TRAMPOLINE_PA
         .lock()
         .expect("AP startup trampoline not prepared");
@@ -316,6 +316,6 @@ extern "C" fn entry(number: u64) -> ! {
 }
 
 /// Local APIC id of each processor NK may start.
-pub fn hardware_id(number: usize) -> u64 {
+pub(super) fn hardware_id(number: usize) -> u64 {
     platform::get().cpus()[number].hw_id
 }

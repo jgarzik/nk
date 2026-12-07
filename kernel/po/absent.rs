@@ -19,7 +19,7 @@ const INTERNAL_POWER_ERROR: u32 = 0xA0;
 /// stopping the call does nothing, as on Windows. A memory map of the
 /// caller's own can only be the pinned kernel's private one, which no
 /// driver has: that stops the system too, saying so.
-pub extern "C" fn PoSetHiberRange(
+pub(crate) extern "C" fn PoSetHiberRange(
     memory_map: *mut c_void,
     _flags: u32,
     _address: *mut c_void,
@@ -43,7 +43,7 @@ pub extern "C" fn PoSetHiberRange(
 /// (`ZwInitiatePowerAction`), which flushes what the file systems hold,
 /// and then calls `KeBugCheckEx` with the code and parameters given.
 /// NK has nothing to flush: it stops with them at once.
-pub extern "C" fn PoShutdownBugCheck(
+pub(crate) extern "C" fn PoShutdownBugCheck(
     _allow_crash_dump: u8,
     code: u32,
     p1: usize,
@@ -57,7 +57,7 @@ pub extern "C" fn PoShutdownBugCheck(
 /// `PoEnergyEstimationEnabled` (undocumented): whether the kernel
 /// estimates each component's energy use, for which drivers then count
 /// their work (`partmgr.sys` counts its writes). NK estimates nothing.
-pub extern "C" fn PoEnergyEstimationEnabled() -> u8 {
+pub(crate) extern "C" fn PoEnergyEstimationEnabled() -> u8 {
     0
 }
 
@@ -69,7 +69,7 @@ const TAG_PO_SLEEP: u32 = u32::from_le_bytes(*b"PoSd");
 /// # Safety
 /// `handle_out` is a writable kernel pointer.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoDisableSleepStates(
+pub(crate) unsafe extern "C" fn PoDisableSleepStates(
     _flags: u32,
     _reason: u32,
     handle_out: *mut *mut c_void,
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn PoDisableSleepStates(
 /// # Safety
 /// `handle` is null or a pointer previously returned by `PoDisableSleepStates`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { crate::mm::pool::free(handle.cast()) }.ok();
@@ -100,11 +100,11 @@ pub unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
 
 /// `PoNotifyVSyncChange`: display VSync power-policy hint (no-op on NK).
 #[allow(non_snake_case)]
-pub extern "C" fn PoNotifyVSyncChange(_enabled: u8) {}
+pub(crate) extern "C" fn PoNotifyVSyncChange(_enabled: u8) {}
 
 /// `TtmNotifyDeviceArrival`: Terminal Timeout Manager device arrival (no-op).
 #[allow(non_snake_case)]
-pub extern "C" fn TtmNotifyDeviceArrival(
+pub(crate) extern "C" fn TtmNotifyDeviceArrival(
     _device_type: u32,
     _device_name: *const c_void,
     _session_id: *const c_void,
@@ -115,7 +115,7 @@ pub extern "C" fn TtmNotifyDeviceArrival(
 
 /// `TtmNotifyDeviceDeparture`: Terminal Timeout Manager device departure (no-op).
 #[allow(non_snake_case)]
-pub extern "C" fn TtmNotifyDeviceDeparture(
+pub(crate) extern "C" fn TtmNotifyDeviceDeparture(
     _device_type: u32,
     _device_name: *const c_void,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -124,18 +124,18 @@ pub extern "C" fn TtmNotifyDeviceDeparture(
 
 /// `TtmNotifyDeviceInput`: Terminal Timeout Manager user-input notification (no-op).
 #[allow(non_snake_case)]
-pub extern "C" fn TtmNotifyDeviceInput(_device_type: u32) {}
+pub(crate) extern "C" fn TtmNotifyDeviceInput(_device_type: u32) {}
 
 /// `PoLatencySensitivityHint`: scheduler latency-sensitivity hint (no-op).
 #[allow(non_snake_case)]
-pub extern "C" fn PoLatencySensitivityHint(_hint: u32) {}
+pub(crate) extern "C" fn PoLatencySensitivityHint(_hint: u32) {}
 
 /// `PoRequestShutdownEvent`: obtain a notification event signaled on system shutdown.
 ///
 /// # Safety
 /// `event` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoRequestShutdownEvent(
+pub(crate) unsafe extern "C" fn PoRequestShutdownEvent(
     event: *mut *mut c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if !event.is_null() {
@@ -156,7 +156,7 @@ pub unsafe extern "C" fn PoRequestShutdownEvent(
 
 /// `PoSetUserPresent`: notify power manager of interactive user presence (no-op).
 #[allow(non_snake_case)]
-pub extern "C" fn PoSetUserPresent(_session_id: u32) {}
+pub(crate) extern "C" fn PoSetUserPresent(_session_id: u32) {}
 
 const TAG_PO_REQ: u32 = u32::from_le_bytes(*b"PoRq");
 const MAX_POWER_REQUEST_TYPES: usize = 6;
@@ -176,7 +176,7 @@ struct PowerRequestObj {
 /// # Safety
 /// `power_request` is a writable pointer.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoCreatePowerRequest(
+pub(crate) unsafe extern "C" fn PoCreatePowerRequest(
     power_request: *mut *mut c_void,
     _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _context: *const c_void,
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn PoCreatePowerRequest(
 /// # Safety
 /// `power_request` was returned by [`PoCreatePowerRequest`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoSetPowerRequest(
+pub(crate) unsafe extern "C" fn PoSetPowerRequest(
     power_request: *mut c_void,
     request_type: u32,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -218,7 +218,7 @@ pub unsafe extern "C" fn PoSetPowerRequest(
 /// # Safety
 /// `power_request` was returned by [`PoCreatePowerRequest`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoClearPowerRequest(
+pub(crate) unsafe extern "C" fn PoClearPowerRequest(
     power_request: *mut c_void,
     request_type: u32,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn PoClearPowerRequest(
 /// # Safety
 /// `power_request` is null or was returned by [`PoCreatePowerRequest`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
     if !power_request.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { crate::mm::pool::free(power_request.cast()) }.ok();
@@ -260,7 +260,7 @@ static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// pointer (`PoSetDeviceBusy` zeroes it). Parameters are ignored because NK
 /// keeps all devices in D0 without idle power-down.
 #[allow(non_snake_case)]
-pub extern "C" fn PoRegisterDeviceForIdleDetection(
+pub(crate) extern "C" fn PoRegisterDeviceForIdleDetection(
     device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _conservation_idle_time: u32,
     _performance_idle_time: u32,
@@ -279,7 +279,7 @@ pub extern "C" fn PoRegisterDeviceForIdleDetection(
 /// `idle_pointer` is null or a valid 4-byte-aligned `u32` counter pointer from
 /// [`PoRegisterDeviceForIdleDetection`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn PoSetDeviceBusyEx(idle_pointer: *mut u32) {
+pub(crate) unsafe extern "C" fn PoSetDeviceBusyEx(idle_pointer: *mut u32) {
     if !idle_pointer.is_null() {
         // SAFETY: per caller contract.
         unsafe {

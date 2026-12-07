@@ -3,4 +3,4 @@
 
 #![deny(unsafe_code)]
 
-pub use nk_pod::{FromBytes, IntoBytes};
+pub(crate) use nk_pod::{FromBytes, IntoBytes};

@@ -320,7 +320,7 @@ fn deregister(device_addr: usize) -> NTSTATUS {
 /// # Safety
 /// `device` is a live device object, unless the action is by callback.
 /// Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoWMIRegistrationControl(
+pub(crate) unsafe extern "C" fn IoWMIRegistrationControl(
     device: *mut DEVICE_OBJECT,
     action: u32,
 ) -> NTSTATUS {
@@ -375,7 +375,7 @@ const TRACELOG_REGISTER_GUIDS: u32 = 0x0004_0000;
 
 /// Body of a `WMI_GUID_TYPE` object handed out by [`IoWMIOpenBlock`].
 #[repr(C)]
-pub struct WmiGuidBlock {
+pub(crate) struct WmiGuidBlock {
     guid: [u8; 16],
 }
 
@@ -407,7 +407,7 @@ unsafe impl ob::object::SafeBody for WmiGuidBlock {}
 ///
 /// # Safety
 /// `guid` is readable; `data_block_object` is writable.
-pub unsafe extern "C" fn IoWMIOpenBlock(
+pub(crate) unsafe extern "C" fn IoWMIOpenBlock(
     guid: *const GUID,
     desired_access: u32,
     data_block_object: *mut *mut WmiGuidBlock,
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
 /// [`IoWMIDeviceObjectToProviderId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmideviceobjecttoproviderid):
 /// the provider id a registered device has; zero for one that is not
 /// registered. Callable at `DISPATCH_LEVEL`.
-pub extern "C" fn IoWMIDeviceObjectToProviderId(device: *mut DEVICE_OBJECT) -> u32 {
+pub(crate) extern "C" fn IoWMIDeviceObjectToProviderId(device: *mut DEVICE_OBJECT) -> u32 {
     WMI.lock().registry.provider_id(device.addr())
 }
 
@@ -558,7 +558,7 @@ unsafe fn block_guid(data_block_object: *mut WmiGuidBlock) -> Option<[u8; 16]> {
 ///
 /// # Safety
 /// `data_block_object` is a `WMI_GUID_TYPE` object; `instance_name` is writable.
-pub unsafe extern "C" fn IoWMIHandleToInstanceName(
+pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     data_block_object: *mut WmiGuidBlock,
     device_handle: *mut c_void,
     instance_name: *mut nk_ntabi::io::UNICODE_STRING,
@@ -649,7 +649,7 @@ pub unsafe extern "C" fn IoWMIHandleToInstanceName(
 ///
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIQuerySingleInstance` contract.
-pub unsafe extern "C" fn IoWMIQuerySingleInstance(
+pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
     data_block_object: *mut WmiGuidBlock,
     instance_name: *const nk_ntabi::io::UNICODE_STRING,
     in_out_buffer_size: *mut u32,
@@ -767,7 +767,7 @@ pub unsafe extern "C" fn IoWMIQuerySingleInstance(
 ///
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIQueryAllData` contract.
-pub unsafe extern "C" fn IoWMIQueryAllData(
+pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
     data_block_object: *mut WmiGuidBlock,
     in_out_buffer_size: *mut u32,
     out_buffer: *mut c_void,
@@ -863,7 +863,7 @@ pub unsafe extern "C" fn IoWMIQueryAllData(
 /// # Safety
 /// `event` is a pool block that begins with a `WNODE_HEADER`. Called at
 /// `DISPATCH_LEVEL` or below.
-pub unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS {
     let header = event.cast::<WNODE_HEADER>();
     // SAFETY: per the contract.
     let (size, flags) = unsafe {
@@ -894,7 +894,7 @@ pub unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS {
 /// [`WmiGetClock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wmistr/nf-wmistr-wmigetclock):
 /// read the requested WMI/ETW timestamp clock (`WmiSystemTime`,
 /// `WmiPerformanceCounter`, or CPU cycle counter).
-pub extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
+pub(crate) extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
     match clock_type {
         // WmiSystemTime / WmiClockSystemTime
         0 | 1 => crate::ke::time::system_time(),
@@ -916,7 +916,7 @@ pub extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
 ///
 /// # Safety
 /// Pointer arguments must satisfy the WDM `IoWMIExecuteMethod` contract.
-pub unsafe extern "C" fn IoWMIExecuteMethod(
+pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
     data_block_object: *mut WmiGuidBlock,
     instance_name: *const nk_ntabi::io::UNICODE_STRING,
     method_id: u32,
@@ -1067,7 +1067,7 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
 ///
 /// # Safety
 /// `object` must be null or a valid WMI block object returned by `IoWMIOpenBlock`.
-pub unsafe extern "C" fn IoWMISetNotificationCallback(
+pub(crate) unsafe extern "C" fn IoWMISetNotificationCallback(
     object: *mut WmiGuidBlock,
     _callback: *mut c_void,
     _context: *mut c_void,

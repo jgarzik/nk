@@ -242,7 +242,7 @@ unsafe fn free(entry: EntryId) {
 ///
 /// # Safety
 /// `list` is writable.
-pub unsafe extern "C" fn RtlInitializeRangeList(list: *mut RTL_RANGE_LIST) {
+pub(crate) unsafe extern "C" fn RtlInitializeRangeList(list: *mut RTL_RANGE_LIST) {
     // SAFETY: per the contract.
     unsafe {
         list.write(RTL_RANGE_LIST {
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn RtlInitializeRangeList(list: *mut RTL_RANGE_LIST) {
 ///
 /// # Safety
 /// `list` is an initialised range list.
-pub unsafe extern "C" fn RtlFreeRangeList(list: *mut RTL_RANGE_LIST) {
+pub(crate) unsafe extern "C" fn RtlFreeRangeList(list: *mut RTL_RANGE_LIST) {
     // SAFETY: per the contract.
     unsafe {
         (&raw mut (*list).Flags).write(0);
@@ -289,7 +289,7 @@ pub unsafe extern "C" fn RtlFreeRangeList(list: *mut RTL_RANGE_LIST) {
 /// # Safety
 /// `list` is an initialised range list; with the flag 0x10,
 /// `user_data` is such a block.
-pub unsafe extern "C" fn RtlAddRange(
+pub(crate) unsafe extern "C" fn RtlAddRange(
     list: *mut RTL_RANGE_LIST,
     start: u64,
     end: u64,
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn RtlAddRange(
 ///
 /// # Safety
 /// `list` is an initialised range list.
-pub unsafe extern "C" fn RtlDeleteRange(
+pub(crate) unsafe extern "C" fn RtlDeleteRange(
     list: *mut RTL_RANGE_LIST,
     start: u64,
     end: u64,
@@ -360,7 +360,7 @@ pub unsafe extern "C" fn RtlDeleteRange(
 ///
 /// # Safety
 /// `list` is an initialised range list.
-pub unsafe extern "C" fn RtlDeleteOwnersRanges(
+pub(crate) unsafe extern "C" fn RtlDeleteOwnersRanges(
     list: *mut RTL_RANGE_LIST,
     owner: *mut c_void,
 ) -> NTSTATUS {
@@ -383,7 +383,7 @@ pub unsafe extern "C" fn RtlDeleteOwnersRanges(
 ///
 /// # Safety
 /// Both are initialised range lists.
-pub unsafe extern "C" fn RtlCopyRangeList(
+pub(crate) unsafe extern "C" fn RtlCopyRangeList(
     copy: *mut RTL_RANGE_LIST,
     source: *mut RTL_RANGE_LIST,
 ) -> NTSTATUS {
@@ -438,7 +438,7 @@ unsafe fn asker(context: *mut c_void, callback: *const c_void) -> impl FnMut(Ent
 /// # Safety
 /// `list` is an initialised range list, `callback` is null or a
 /// `PRTL_CONFLICT_RANGE_CALLBACK`, and `start` is writable.
-pub unsafe extern "C" fn RtlFindRange(
+pub(crate) unsafe extern "C" fn RtlFindRange(
     list: *mut RTL_RANGE_LIST,
     minimum: u64,
     maximum: u64,
@@ -481,7 +481,7 @@ pub unsafe extern "C" fn RtlFindRange(
 /// # Safety
 /// `list` is an initialised range list, `callback` is null or a
 /// `PRTL_CONFLICT_RANGE_CALLBACK`, and `available` is writable.
-pub unsafe extern "C" fn RtlIsRangeAvailable(
+pub(crate) unsafe extern "C" fn RtlIsRangeAvailable(
     list: *mut RTL_RANGE_LIST,
     start: u64,
     end: u64,
@@ -540,7 +540,7 @@ unsafe fn at(
 /// # Safety
 /// `list` is an initialised range list; `iterator` and `found` are
 /// writable.
-pub unsafe extern "C" fn RtlGetFirstRange(
+pub(crate) unsafe extern "C" fn RtlGetFirstRange(
     list: *mut RTL_RANGE_LIST,
     iterator: *mut RTL_RANGE_LIST_ITERATOR,
     found: *mut *mut RTL_RANGE,
@@ -562,7 +562,7 @@ pub unsafe extern "C" fn RtlGetFirstRange(
 /// # Safety
 /// `iterator` was started by `RtlGetFirstRange` on a list that is still
 /// initialised; `found` is writable.
-pub unsafe extern "C" fn RtlGetNextRange(
+pub(crate) unsafe extern "C" fn RtlGetNextRange(
     iterator: *mut RTL_RANGE_LIST_ITERATOR,
     found: *mut *mut RTL_RANGE,
     move_forwards: u8,
@@ -592,7 +592,7 @@ pub unsafe extern "C" fn RtlGetNextRange(
 ///
 /// # Safety
 /// Both are initialised range lists.
-pub unsafe extern "C" fn RtlInvertRangeListEx(
+pub(crate) unsafe extern "C" fn RtlInvertRangeListEx(
     inverted: *mut RTL_RANGE_LIST,
     list: *mut RTL_RANGE_LIST,
     attributes: u8,
@@ -617,7 +617,7 @@ pub unsafe extern "C" fn RtlInvertRangeListEx(
 ///
 /// # Safety
 /// Both are initialised range lists.
-pub unsafe extern "C" fn RtlInvertRangeList(
+pub(crate) unsafe extern "C" fn RtlInvertRangeList(
     inverted: *mut RTL_RANGE_LIST,
     list: *mut RTL_RANGE_LIST,
 ) -> NTSTATUS {

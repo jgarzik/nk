@@ -10,7 +10,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IRP_MJ_READ, IRP_MJ_WRITE, IRP_PRIORITY_HINT_NORMAL};
 use nk_ntabi::status::*;
 
-pub static GROUPS: &[&Group] = &[&SECTION];
+pub(super) static GROUPS: &[&Group] = &[&SECTION];
 
 static SECTION: Group = Group {
     names: &[
@@ -68,13 +68,13 @@ fn slots() -> Result<[CacheSlot; 2], &'static str> {
 /// A once-set word, for the slots.
 mod spin_once {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    pub struct Once(AtomicUsize);
+    pub(super) struct Once(AtomicUsize);
     impl Once {
-        pub const fn new() -> Self {
+        pub(super) const fn new() -> Self {
             Self(AtomicUsize::new(0))
         }
         /// The tests run on one thread: no race to settle.
-        pub fn get_or_init(&self, f: impl FnOnce() -> usize) -> usize {
+        pub(super) fn get_or_init(&self, f: impl FnOnce() -> usize) -> usize {
             match self.0.load(Ordering::Acquire) {
                 0 => {
                     let v = f();

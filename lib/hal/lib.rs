@@ -25,7 +25,7 @@ pub mod x86;
 #[cfg(test)]
 mod table {
     /// A MADT with this local APIC address in its header.
-    pub fn madt(local_apic: u32, entries: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn madt(local_apic: u32, entries: &[Vec<u8>]) -> Vec<u8> {
         let mut t = vec![0u8; 36];
         t.extend_from_slice(&local_apic.to_le_bytes());
         t.extend_from_slice(&1u32.to_le_bytes());
@@ -35,13 +35,13 @@ mod table {
         t
     }
 
-    pub fn local_apic(uid: u8, id: u8, flags: u32) -> Vec<u8> {
+    pub(crate) fn local_apic(uid: u8, id: u8, flags: u32) -> Vec<u8> {
         let mut e = vec![0, 8, uid, id];
         e.extend_from_slice(&flags.to_le_bytes());
         e
     }
 
-    pub fn x2apic(id: u32, flags: u32, uid: u32) -> Vec<u8> {
+    pub(crate) fn x2apic(id: u32, flags: u32, uid: u32) -> Vec<u8> {
         let mut e = vec![9, 16, 0, 0];
         for v in [id, flags, uid] {
             e.extend_from_slice(&v.to_le_bytes());
@@ -49,20 +49,20 @@ mod table {
         e
     }
 
-    pub fn io_apic(id: u8, address: u32, gsi_base: u32) -> Vec<u8> {
+    pub(crate) fn io_apic(id: u8, address: u32, gsi_base: u32) -> Vec<u8> {
         let mut e = vec![1, 12, id, 0];
         e.extend_from_slice(&address.to_le_bytes());
         e.extend_from_slice(&gsi_base.to_le_bytes());
         e
     }
 
-    pub fn local_apic_address(address: u64) -> Vec<u8> {
+    pub(crate) fn local_apic_address(address: u64) -> Vec<u8> {
         let mut e = vec![5, 12, 0, 0];
         e.extend_from_slice(&address.to_le_bytes());
         e
     }
 
-    pub fn gicc(uid: u32, flags: u32, gicr: u64, mpidr: u64) -> Vec<u8> {
+    pub(crate) fn gicc(uid: u32, flags: u32, gicr: u64, mpidr: u64) -> Vec<u8> {
         let mut e = vec![0u8; 80];
         (e[0], e[1]) = (0xB, 80);
         e[8..12].copy_from_slice(&uid.to_le_bytes());
@@ -72,14 +72,14 @@ mod table {
         e
     }
 
-    pub fn gicd(address: u64, version: u8) -> Vec<u8> {
+    pub(crate) fn gicd(address: u64, version: u8) -> Vec<u8> {
         let mut e = vec![0u8; 24];
         (e[0], e[1], e[20]) = (0xC, 24, version);
         e[8..16].copy_from_slice(&address.to_le_bytes());
         e
     }
 
-    pub fn gicr(address: u64, length: u32) -> Vec<u8> {
+    pub(crate) fn gicr(address: u64, length: u32) -> Vec<u8> {
         let mut e = vec![0xE, 16, 0, 0];
         e.extend_from_slice(&address.to_le_bytes());
         e.extend_from_slice(&length.to_le_bytes());

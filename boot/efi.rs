@@ -9,20 +9,20 @@ use core::ffi::c_void;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-pub type Handle = *mut c_void;
-pub type Status = usize;
+pub(crate) type Handle = *mut c_void;
+pub(crate) type Status = usize;
 
-pub const SUCCESS: Status = 0;
+pub(crate) const SUCCESS: Status = 0;
 
 /// `EfiLoaderData`: memory the kernel must treat as in use.
 const LOADER_DATA: u32 = 2;
 const ALLOCATE_ANY_PAGES: u32 = 0;
 const FILE_MODE_READ: u64 = 1;
 /// `EfiResetShutdown`
-pub const RESET_SHUTDOWN: u32 = 2;
+pub(crate) const RESET_SHUTDOWN: u32 = 2;
 
 #[repr(C)]
-pub struct Guid(u32, u16, u16, [u8; 8]);
+pub(crate) struct Guid(u32, u16, u16, [u8; 8]);
 
 const LOADED_IMAGE: Guid = Guid(
     0x5B1B31A1,
@@ -57,13 +57,13 @@ const RNG: Guid = Guid(
 );
 /// `EFI_TCG2_PROTOCOL_GUID` and `EFI_TCG_PROTOCOL_GUID`: a TPM 2.0 and
 /// a TPM 1.2, as firmware offers them.
-pub const TCG2: Guid = Guid(
+pub(crate) const TCG2: Guid = Guid(
     0x607F766C,
     0x7455,
     0x42BE,
     [0x93, 0x0B, 0xE4, 0xD7, 0x6D, 0xB2, 0x72, 0x0F],
 );
-pub const TCG: Guid = Guid(
+pub(crate) const TCG: Guid = Guid(
     0xF541796D,
     0xA62E,
     0x4954,
@@ -101,7 +101,7 @@ struct TableHeader {
 }
 
 #[repr(C)]
-pub struct SystemTable {
+pub(crate) struct SystemTable {
     hdr: TableHeader,
     firmware_vendor: *const u16,
     firmware_revision: u32,
@@ -169,7 +169,7 @@ struct RngProto {
 }
 
 #[repr(C)]
-pub struct RuntimeServices {
+pub(crate) struct RuntimeServices {
     hdr: TableHeader,
     time_and_variables: [usize; 10],
     pub reset_system: Option<unsafe extern "efiapi" fn(u32, Status, usize, *const c_void)>,
@@ -227,14 +227,14 @@ static RUNTIME_TABLE: AtomicPtr<RuntimeServices> = AtomicPtr::new(core::ptr::nul
 ///   `Boot` value is alive (boot services have not been exited).
 /// - No `&'static` references are formed to firmware memory; table fields are
 ///   read through raw pointers only.
-pub struct Boot {
+pub(crate) struct Boot {
     st: *mut SystemTable,
     bs: *mut BootServices,
 }
 
 /// Typestate token witnessing that UEFI `ExitBootServices` has succeeded and
 /// only runtime services remain valid.
-pub struct Runtime {
+pub(crate) struct Runtime {
     _private: (),
 }
 
@@ -243,7 +243,7 @@ pub struct Runtime {
 /// # Safety
 /// Must be called once at image entry with the valid `EFI_SYSTEM_TABLE`
 /// pointer firmware passed, while boot services are active.
-pub unsafe fn init(st: *mut SystemTable) -> Boot {
+pub(crate) unsafe fn init(st: *mut SystemTable) -> Boot {
     // SAFETY: per caller contract, `st` is the live `EFI_SYSTEM_TABLE`.
     let (bs, rt, con) = unsafe {
         (
@@ -277,7 +277,7 @@ struct Time {
 }
 
 /// What firmware's random number generator did.
-pub enum Rng {
+pub(crate) enum Rng {
     /// There is none: the status of looking for it.
     Absent(Status),
     /// It failed with this status.
@@ -286,7 +286,7 @@ pub enum Rng {
 }
 
 /// Power the machine off. Works before and after `ExitBootServices`.
-pub fn shutdown() -> ! {
+pub(crate) fn shutdown() -> ! {
     let rt = RUNTIME_TABLE.load(Ordering::Acquire);
     if !rt.is_null() {
         // SAFETY: `RUNTIME_TABLE` is valid for the life of the system, and
@@ -340,7 +340,7 @@ unsafe fn write_text_output(out: *mut TextOutput, s: &str) {
     flush(&mut buf, &mut n);
 }
 
-pub struct Console<'a>(pub &'a Boot);
+pub(crate) struct Console<'a>(pub &'a Boot);
 
 impl fmt::Write for Console<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -355,7 +355,7 @@ impl fmt::Write for Console<'_> {
 /// Write a panic message to UEFI `ConOut` if boot services are still active.
 /// Returns `false` after `ExitBootServices` so the panic handler falls back
 /// to direct serial UART output without touching freed boot-services memory.
-pub fn write_panic_console(args: fmt::Arguments<'_>) -> bool {
+pub(crate) fn write_panic_console(args: fmt::Arguments<'_>) -> bool {
     if !BOOT_ACTIVE.load(Ordering::Acquire) {
         return false;
     }
@@ -388,7 +388,7 @@ const ALLOCATE_MAX_ADDRESS: u32 = 1;
 
 impl Boot {
     /// The firmware's runtime services table (stays valid after boot services).
-    pub fn runtime(&self) -> *mut RuntimeServices {
+    pub(crate) fn runtime(&self) -> *mut RuntimeServices {
         // SAFETY: per `Boot` invariants, `self.st` is valid.
         unsafe { (&raw const (*self.st).runtime).read() }
     }
@@ -396,13 +396,13 @@ impl Boot {
     /// The firmware clock as `(year, month, day, hour, minute, second)`, if
     /// it has one. Taken as UTC, which is what firmware clocks under QEMU
     /// keep and what Windows expects of a UEFI machine's clock.
-    pub fn time(&self) -> Option<[u32; 6]> {
+    pub(crate) fn time(&self) -> Option<[u32; 6]> {
         self.clock().map(|(fields, _, _)| fields.map(u32::from))
     }
 
     /// The firmware clock as `(year, month, day, hour, minute, second)`,
     /// its nanoseconds and its time zone in minutes, if it has one.
-    pub fn clock(&self) -> Option<([u16; 6], u32, i16)> {
+    pub(crate) fn clock(&self) -> Option<([u16; 6], u32, i16)> {
         type GetTime = unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status;
         let mut t = Time::default();
         let rt = self.runtime();
@@ -431,13 +431,13 @@ impl Boot {
     }
 
     /// Wait `microseconds`.
-    pub fn stall(&self, microseconds: usize) {
+    pub(crate) fn stall(&self, microseconds: usize) {
         // SAFETY: Stall takes a count and nothing else while boot services live.
         unsafe { ((&raw const (*self.bs).stall).read())(microseconds) };
     }
 
     /// Whether firmware offers the protocol `guid`.
-    pub fn has_protocol(&self, guid: &Guid) -> bool {
+    pub(crate) fn has_protocol(&self, guid: &Guid) -> bool {
         let mut interface: *mut c_void = core::ptr::null_mut();
         // SAFETY: LocateProtocol writes one interface pointer.
         unsafe {
@@ -451,7 +451,7 @@ impl Boot {
 
     /// Fill `out` from firmware's `EFI_RNG_PROTOCOL`, with its default
     /// algorithm.
-    pub fn rng(&self, out: &mut [u8]) -> Rng {
+    pub(crate) fn rng(&self, out: &mut [u8]) -> Rng {
         let mut interface: *mut c_void = core::ptr::null_mut();
         // SAFETY: LocateProtocol writes one interface pointer; GetRNG fills
         // `out.len()` bytes of `out`, and a null algorithm is its default.
@@ -478,7 +478,7 @@ impl Boot {
     }
 
     /// Allocate `pages` zeroed 4 KiB pages. Returns the physical address.
-    pub fn alloc_pages(&self, pages: usize) -> Option<u64> {
+    pub(crate) fn alloc_pages(&self, pages: usize) -> Option<u64> {
         let mut addr = 0u64;
         // SAFETY: AllocatePages writes one address through the out pointer.
         let s = unsafe {
@@ -499,7 +499,7 @@ impl Boot {
 
     /// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`
     /// (guarantees x86-64 AP bootstrap CR3 lies below 4 GiB).
-    pub fn alloc_pages_below(&self, pages: usize, max_addr: u64) -> Option<u64> {
+    pub(crate) fn alloc_pages_below(&self, pages: usize, max_addr: u64) -> Option<u64> {
         let mut addr = max_addr;
         // SAFETY: AllocatePages writes one address through the out pointer.
         let s = unsafe {
@@ -520,7 +520,7 @@ impl Boot {
 
     /// The ACPI RSDP from the configuration table (ACPI 2.0 preferred, ACPI 1.0
     /// fallback), or 0.
-    pub fn rsdp(&self) -> u64 {
+    pub(crate) fn rsdp(&self) -> u64 {
         // SAFETY: firmware guarantees `nconfig` entries at `config`.
         let (config, nconfig) = unsafe {
             (
@@ -547,7 +547,7 @@ impl Boot {
     }
 
     /// Read the current memory map into `buf`. Returns (bytes, descriptor size, map key).
-    pub fn memory_map(&self, buf: &mut [u8]) -> Option<(usize, usize, usize)> {
+    pub(crate) fn memory_map(&self, buf: &mut [u8]) -> Option<(usize, usize, usize)> {
         let (mut size, mut key, mut desc, mut ver) = (buf.len(), 0, 0, 0);
         // SAFETY: the out pointers are valid and `size` bounds the buffer.
         let s = unsafe {
@@ -565,7 +565,7 @@ impl Boot {
     /// Leave boot services, consuming `self`. On success, transitions to
     /// [`Runtime`] and disables pool/console boot-service hooks; on failure,
     /// returns `Err(self)` so the caller may refresh the memory map and retry.
-    pub fn exit_boot_services(self, image: Handle, key: usize) -> Result<Runtime, Self> {
+    pub(crate) fn exit_boot_services(self, image: Handle, key: usize) -> Result<Runtime, Self> {
         // SAFETY: `image` is this image's handle and `key` names a memory map.
         let s = unsafe { ((&raw const (*self.bs).exit_boot_services).read())(image, key) };
         if s == SUCCESS {
@@ -581,7 +581,7 @@ impl Boot {
     /// Scan every UEFI `SimpleFileSystem` volume for `\Windows\System32\ntdll.dll`
     /// and return the partition identity from its `EFI_DEVICE_PATH_PROTOCOL` Hard
     /// Drive node, if present.
-    pub fn find_system_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
+    pub(crate) fn find_system_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
         const BY_PROTOCOL: u32 = 2;
         let mut count = 0usize;
         let mut handles: *mut Handle = core::ptr::null_mut();
@@ -655,7 +655,7 @@ impl Boot {
     }
 
     /// The root directory of the volume nkload was started from.
-    pub fn boot_volume(&self, image: Handle) -> Option<File<'_>> {
+    pub(crate) fn boot_volume(&self, image: Handle) -> Option<File<'_>> {
         let mut li: *mut c_void = core::ptr::null_mut();
         let mut fs: *mut c_void = core::ptr::null_mut();
         let mut root: *mut FileProto = core::ptr::null_mut();
@@ -684,7 +684,7 @@ impl Boot {
     /// Query the active UEFI Graphics Output Protocol linear framebuffer before
     /// `ExitBootServices`. Returns `None` on headless systems, BLT-only modes, or
     /// unsupported pixel formats.
-    pub fn find_framebuffer(&self) -> Option<nk_bootinfo::Framebuffer> {
+    pub(crate) fn find_framebuffer(&self) -> Option<nk_bootinfo::Framebuffer> {
         let mut proto: *mut c_void = core::ptr::null_mut();
         // SAFETY: `GRAPHICS_OUTPUT` is a valid protocol GUID; `proto` is writable.
         let s = unsafe {
@@ -750,7 +750,7 @@ impl Boot {
 /// Firmware's pool is 8-byte aligned; stricter alignments are satisfied by
 /// over-allocating and stashing the raw `AllocatePool` pointer immediately
 /// before the aligned block.
-pub struct Pool;
+pub(crate) struct Pool;
 
 /// The alignment `AllocatePool` gives.
 const POOL_ALIGN: usize = 8;
@@ -824,21 +824,21 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
 /// # Safety
 /// `addr` must point to a uniquely owned `alloc_pages` allocation of at least
 /// `len` bytes that has not been aliased by any other slice.
-pub unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
+pub(crate) unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
     // SAFETY: per caller contract.
     unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }
 
 /// An open file or directory on the boot volume, lifetime-bound to [`Boot`]
 /// so it must be closed before [`Boot::exit_boot_services`] can be called.
-pub struct File<'a> {
+pub(crate) struct File<'a> {
     proto: *mut FileProto,
     boot: &'a Boot,
 }
 
 impl<'a> File<'a> {
     /// Open `path` (backslash separated) relative to this directory.
-    pub fn open(&self, path: &str) -> Option<File<'a>> {
+    pub(crate) fn open(&self, path: &str) -> Option<File<'a>> {
         let name: [u16; 128] = ucs2(path);
         let mut out: *mut FileProto = core::ptr::null_mut();
         // SAFETY: `self.proto` is an open file protocol; `name` is NUL terminated.
@@ -860,7 +860,7 @@ impl<'a> File<'a> {
     }
 
     /// Size in bytes.
-    pub fn size(&self) -> Option<usize> {
+    pub(crate) fn size(&self) -> Option<usize> {
         let mut info = [0u64; 64];
         let mut len = size_of_val(&info);
         // SAFETY: `info` is an aligned buffer of `len` bytes.
@@ -876,7 +876,7 @@ impl<'a> File<'a> {
     }
 
     /// Read up to `buf.len()` bytes. Returns the count read.
-    pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
+    pub(crate) fn read(&self, buf: &mut [u8]) -> Option<usize> {
         let mut len = buf.len();
         // SAFETY: `buf` is valid for `len` bytes.
         let s = unsafe {
@@ -886,7 +886,7 @@ impl<'a> File<'a> {
     }
 
     /// Read exactly `buf.len()` bytes in chunks (safe for multi-hundred-MiB files).
-    pub fn read_exact(&self, mut buf: &mut [u8]) -> Option<()> {
+    pub(crate) fn read_exact(&self, mut buf: &mut [u8]) -> Option<()> {
         const CHUNK: usize = 4 << 20;
         while !buf.is_empty() {
             let want = buf.len().min(CHUNK);
@@ -900,7 +900,7 @@ impl<'a> File<'a> {
     }
 
     /// Read the whole file into freshly allocated pages.
-    pub fn read_all(&self) -> Option<&'static mut [u8]> {
+    pub(crate) fn read_all(&self) -> Option<&'static mut [u8]> {
         let size = self.size()?;
         let phys = self.boot.alloc_pages(size.div_ceil(4096).max(1))?;
         // SAFETY: `phys` is a freshly allocated unique buffer of `size` bytes.
@@ -911,7 +911,7 @@ impl<'a> File<'a> {
 
     /// Next entry of a directory: `(name, is_directory)`. The name is ASCII
     /// in `name`; returns its length, or `None` at the end.
-    pub fn next_entry(&self, name: &mut [u8]) -> Option<(usize, bool)> {
+    pub(crate) fn next_entry(&self, name: &mut [u8]) -> Option<(usize, bool)> {
         let mut info = [0u64; 64];
         // SAFETY: `info` is plain data; viewing it as bytes is always valid.
         let bytes = unsafe { core::slice::from_raw_parts_mut(info.as_mut_ptr().cast::<u8>(), 512) };

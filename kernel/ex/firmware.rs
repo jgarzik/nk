@@ -22,7 +22,7 @@ static PROVIDERS: SpinLock<Providers> = SpinLock::new(Rank::TableLeaf, Providers
 ///
 /// # Safety
 /// `information` is null or readable for `length` bytes in `KernelMode`.
-pub unsafe fn register_provider(information: *mut c_void, length: u32) -> NTSTATUS {
+pub(crate) unsafe fn register_provider(information: *mut c_void, length: u32) -> NTSTATUS {
     if information.is_null() || (length as usize) < size_of::<SYSTEM_FIRMWARE_TABLE_HANDLER>() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
@@ -72,7 +72,7 @@ unsafe fn query_table_unwind(context: *mut c_void) {
 #[cfg(feature = "selftest")]
 /// For the self-tests: the routine and the driver object registered
 /// for `signature`.
-pub fn test_provider(signature: u32) -> Option<(usize, usize)> {
+pub(crate) fn test_provider(signature: u32) -> Option<(usize, usize)> {
     PROVIDERS
         .lock()
         .find(signature)
@@ -84,7 +84,7 @@ pub fn test_provider(signature: u32) -> Option<(usize, usize)> {
 ///
 /// `buffer` must be at least 4-byte aligned because the registered C provider
 /// (`PFNFTH`) receives it as `PSYSTEM_FIRMWARE_TABLE_INFORMATION`.
-pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
+pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
     let Ok(length) = u32::try_from(buffer.len()) else {
         return (STATUS_INFO_LENGTH_MISMATCH, None);
@@ -140,7 +140,7 @@ pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
 /// # Safety
 /// `table_buffer` is null or writable for `buffer_length` bytes;
 /// `return_length` is null or writable.
-pub unsafe extern "C" fn ExGetSystemFirmwareTable(
+pub(crate) unsafe extern "C" fn ExGetSystemFirmwareTable(
     provider_signature: u32,
     table_id: u32,
     table_buffer: *mut c_void,
@@ -192,7 +192,7 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
 /// check whether the running Windows product suite includes `suite_type`
 /// (`sacdrv.sys`). Reports `TerminalServer` (`4`) and `SingleUserTS` (`8`),
 /// matching workstation/WinPE (`KUSER_SHARED_DATA.SuiteMask = 0x110`).
-pub extern "C" fn ExVerifySuite(suite_type: u32) -> u8 {
+pub(crate) extern "C" fn ExVerifySuite(suite_type: u32) -> u8 {
     // `TerminalServer` = 4 (`VER_SUITE_TERMINAL`), `SingleUserTS` = 8 (`VER_SUITE_SINGLEUSERTS`).
     u8::from(suite_type == 4 || suite_type == 8)
 }

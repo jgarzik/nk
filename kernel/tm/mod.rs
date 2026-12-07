@@ -5,7 +5,7 @@
 
 #![allow(non_snake_case)]
 
-pub mod syscalls;
+pub(crate) mod syscalls;
 
 use crate::ke::{self, Rank, SpinLock};
 use crate::ob::{handle, object};
@@ -24,7 +24,7 @@ use nk_tm::state::{
 };
 
 /// `PTM_RM_NOTIFICATION` callback registered by [`TmEnableCallbacks`].
-pub type TmRmNotification = unsafe extern "C" fn(
+pub(crate) type TmRmNotification = unsafe extern "C" fn(
     enlistment_object: *mut Enlistment,
     rm_context: *mut c_void,
     transaction_context: *mut c_void,
@@ -36,7 +36,7 @@ pub type TmRmNotification = unsafe extern "C" fn(
 
 /// Queued notification delivered by `NtGetNotificationResourceManager` when a
 /// resource manager polls instead of using [`TmEnableCallbacks`].
-pub struct QueuedNotification {
+pub(crate) struct QueuedNotification {
     pub transaction_key: usize,
     pub notification: u32,
     pub virtual_clock: i64,
@@ -73,7 +73,7 @@ pub(super) fn open_log_file(
 
 /// Body of a `TM_TYPE` (`\ObjectTypes\TmTm`) object.
 #[repr(C)]
-pub struct TransactionManager {
+pub(crate) struct TransactionManager {
     pub guid: GUID,
     pub volatile: bool,
     // ATOMIC(stat): KTM transaction manager virtual clock counter
@@ -111,7 +111,7 @@ unsafe impl object::SafeBody for TransactionManager {}
 // SAFETY: `tm_deleted` acquires `TM_REGISTRY` and removes this TM before freeing.
 unsafe impl object::WeakGuarded<TmRegistry> for TransactionManager {}
 
-pub struct TmInner {
+pub(crate) struct TmInner {
     pub recovered: bool,
     pub rms: Vec<object::Weak<ResourceManager, TmInner>>,
     pub recovered_enlistments: Vec<RecoveredEnlistment>,
@@ -119,7 +119,7 @@ pub struct TmInner {
 
 /// Body of an `RM_TYPE` (`\ObjectTypes\TmRm`) object.
 #[repr(C)]
-pub struct ResourceManager {
+pub(crate) struct ResourceManager {
     pub(super) guid: GUID,
     tm: object::ObRef<TransactionManager>,
     pub(super) create_options: u32,
@@ -163,7 +163,7 @@ pub(super) struct RmInner {
 
 /// Body of a `TX_TYPE` (`\ObjectTypes\TmTx`) object.
 #[repr(C)]
-pub struct Transaction {
+pub(crate) struct Transaction {
     pub(super) guid: GUID,
     tm: Option<object::ObRef<TransactionManager>>,
     pub(super) isolation_level: u32,
@@ -210,7 +210,7 @@ pub(super) struct EnlistmentState {
 
 /// Body of an `EN_TYPE` (`\ObjectTypes\TmEn`) object.
 #[repr(C)]
-pub struct Enlistment {
+pub(crate) struct Enlistment {
     pub(super) guid: GUID,
     pub(super) tx_guid: GUID,
     rm: object::ObRef<ResourceManager>,
@@ -255,12 +255,12 @@ unsafe impl object::WeakGuarded<TxInner> for Enlistment {}
 
 impl TransactionManager {
     /// Return `true` when this TM is volatile or has completed initial recovery.
-    pub fn is_online(&self) -> bool {
+    pub(crate) fn is_online(&self) -> bool {
         self.volatile || self.log_file_name.is_empty() || self.state.lock().recovered
     }
 
     /// Replay this TM's persistent WAL log once (`NtRecoverTransactionManager`).
-    pub fn recover_log(&self) -> NTSTATUS {
+    pub(crate) fn recover_log(&self) -> NTSTATUS {
         // SAFETY: `self` is a live `TransactionManager` at `PASSIVE_LEVEL`.
         unsafe { recover_log(core::ptr::from_ref(self).cast_mut()) }
     }
@@ -268,25 +268,25 @@ impl TransactionManager {
 
 impl ResourceManager {
     /// Complete RM recovery (`NtRecoverResourceManager`).
-    pub fn recover(&self) -> NTSTATUS {
+    pub(crate) fn recover(&self) -> NTSTATUS {
         // SAFETY: `self` is a live `ResourceManager`.
         unsafe { TmRecoverResourceManager(core::ptr::from_ref(self).cast_mut()) }
     }
 
     /// Signal this RM's notification event.
-    pub fn signal_notify(&self) {
+    pub(crate) fn signal_notify(&self) {
         // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
         unsafe { ke::wait::set_event_raw(self.notify_event.as_ptr(), 0) };
     }
 
     /// Reset this RM's notification event.
-    pub fn reset_notify(&self) {
+    pub(crate) fn reset_notify(&self) {
         // SAFETY: `notify_event` was initialized in place via `InitPinned::init_event`.
         unsafe { ke::wait::reset_event_raw(self.notify_event.as_ptr()) };
     }
 
     /// Wait on this RM's notification event with optional timeout and mode.
-    pub fn wait_notify(
+    pub(crate) fn wait_notify(
         &self,
         timeout: Option<i64>,
         mode: crate::svc::capture::PreviousMode,
@@ -305,13 +305,13 @@ impl ResourceManager {
 
 impl Transaction {
     /// Dispatch a wave of 2PC notifications outside all locks.
-    pub fn dispatch_actions(&self, actions: Vec<NotifyAction>) -> NTSTATUS {
+    pub(crate) fn dispatch_actions(&self, actions: Vec<NotifyAction>) -> NTSTATUS {
         // SAFETY: `self` is a live `Transaction`.
         unsafe { dispatch_actions(core::ptr::from_ref(self).cast_mut(), actions) }
     }
 
     /// Wait until this transaction reaches a terminal 2PC state.
-    pub fn wait_done(&self, mode: crate::svc::capture::PreviousMode) -> u32 {
+    pub(crate) fn wait_done(&self, mode: crate::svc::capture::PreviousMode) -> u32 {
         // SAFETY: `done_event` lives inside `self`.
         unsafe { ke::wait::wait_as(Some(self.done_event.as_ptr().cast()), None, mode, false) }
     }
@@ -319,7 +319,7 @@ impl Transaction {
 
 /// Subordinate 2PC completion operation for [`Enlistment::complete`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnlistmentOp {
+pub(crate) enum EnlistmentOp {
     PrePrepare,
     Prepare,
     Commit,
@@ -330,18 +330,18 @@ pub enum EnlistmentOp {
 
 impl Enlistment {
     /// Return the owning `ResourceManager`'s GUID.
-    pub fn rm_guid(&self) -> GUID {
+    pub(crate) fn rm_guid(&self) -> GUID {
         self.rm.guid
     }
 
     /// Persist and update this enlistment's recovery info.
-    pub fn set_recovery_info(&self, bytes: Vec<u8>) -> NTSTATUS {
+    pub(crate) fn set_recovery_info(&self, bytes: Vec<u8>) -> NTSTATUS {
         // SAFETY: `self` is a live `Enlistment`.
         unsafe { set_recovery_info(core::ptr::from_ref(self).cast_mut(), bytes) }
     }
 
     /// Deliver recovered outcome (`NtRecoverEnlistment`).
-    pub fn request_outcome(&self) -> NTSTATUS {
+    pub(crate) fn request_outcome(&self) -> NTSTATUS {
         // SAFETY: `self` is a live `Enlistment`.
         unsafe {
             TmRequestOutcomeEnlistment(core::ptr::from_ref(self).cast_mut(), core::ptr::null())
@@ -349,7 +349,7 @@ impl Enlistment {
     }
 
     /// Complete a subordinate 2PC transition with optional virtual clock.
-    pub fn complete(&self, op: EnlistmentOp, clk: Option<i64>) -> NTSTATUS {
+    pub(crate) fn complete(&self, op: EnlistmentOp, clk: Option<i64>) -> NTSTATUS {
         let clk_ptr = clk.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
         let en = core::ptr::from_ref(self).cast_mut();
         // SAFETY: `self` is a live `Enlistment`; `clk_ptr` is null or local stack.
@@ -634,7 +634,7 @@ pub(super) fn enumerate_en_guids(rm_body: &object::ObRef<ResourceManager>) -> Ve
 }
 
 /// Convert a `GUID` into a comparable 16-byte key.
-pub fn guid_key(g: &GUID) -> [u8; 16] {
+pub(crate) fn guid_key(g: &GUID) -> [u8; 16] {
     let mut k = [0u8; 16];
     k[0..4].copy_from_slice(&g.Data1.to_le_bytes());
     k[4..6].copy_from_slice(&g.Data2.to_le_bytes());
@@ -644,7 +644,7 @@ pub fn guid_key(g: &GUID) -> [u8; 16] {
 }
 
 /// Allocate a fresh deterministic-safe UUID via `ExUuidCreate`.
-pub fn new_guid() -> GUID {
+pub(crate) fn new_guid() -> GUID {
     let mut g = GUID {
         Data1: 0,
         Data2: 0,
@@ -701,7 +701,7 @@ static FREEZERS: SpinLock<Vec<FreezeHold>> = SpinLock::new(Rank::TmFreeze, Vec::
 static FREEZE_EVENT: ke::StaticEvent = ke::StaticEvent::new();
 
 /// Initialize KTM's global freeze notification event (initially signaled).
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let _ = FREEZE_EVENT.get_or_init(ke::EventKind::Notification, true);
     Ok(())
 }
@@ -737,7 +737,7 @@ fn current_owner_pid() -> usize {
 /// Record a freeze hold for the calling process with optional `thaw_timeout`
 /// (NT relative negative or absolute positive 100 ns time) and unsignal the
 /// freeze gate so concurrent commits wait.
-pub fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
+pub(crate) fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
     let ev = freeze_event();
     let now = ke::time::system_time();
     let expires_at = match thaw_timeout {
@@ -769,7 +769,7 @@ pub fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
 /// Release one freeze hold owned by the calling process, waking blocked commits
 /// when no active holds remain. Returns `STATUS_NOT_LOCKED` if the calling
 /// process holds no active freeze (never releasing another process's hold).
-pub fn thaw_transactions() -> NTSTATUS {
+pub(crate) fn thaw_transactions() -> NTSTATUS {
     let now = ke::time::system_time();
     let owner_pid = current_owner_pid();
     let (status, became_empty) = {
@@ -799,7 +799,7 @@ pub fn thaw_transactions() -> NTSTATUS {
 
 /// Release all KTM freeze holds owned by exiting process `pid` so a terminated
 /// or crashed caller can never leave transactions frozen indefinitely.
-pub fn on_process_exit(pid: usize) {
+pub(crate) fn on_process_exit(pid: usize) {
     if pid == 0 {
         return;
     }
@@ -820,7 +820,7 @@ pub fn on_process_exit(pid: usize) {
 
 /// Block until all active `NtFreezeTransactions` holds have been thawed or
 /// expire, returning early if a `UserMode` wait is interrupted.
-pub fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
+pub(crate) fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
     loop {
         let now = ke::time::system_time();
         let next_expiry = {
@@ -848,7 +848,7 @@ pub fn wait_until_thawed(mode: crate::svc::capture::PreviousMode) -> NTSTATUS {
 }
 
 /// Map pure `TxError` to exact Windows `STATUS_TRANSACTION_*` code.
-pub fn tx_err_status(err: TxError) -> NTSTATUS {
+pub(crate) fn tx_err_status(err: TxError) -> NTSTATUS {
     match err {
         TxError::AlreadyCommitted => STATUS_TRANSACTION_ALREADY_COMMITTED,
         TxError::AlreadyAborted => STATUS_TRANSACTION_ALREADY_ABORTED,
@@ -859,7 +859,7 @@ pub fn tx_err_status(err: TxError) -> NTSTATUS {
 
 /// Register KTM object-type delete procedures (`TM_TYPE`, `RM_TYPE`,
 /// `EN_TYPE`, `TX_TYPE`) with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent KTM object creation.
     unsafe {
@@ -888,7 +888,7 @@ pub fn register_object_types() {
 
 /// # Safety
 /// Called by the object manager when the last reference to a `TransactionManager` drops.
-pub unsafe extern "C" fn tm_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn tm_deleted(body: *mut c_void) {
     let tm = body.cast::<TransactionManager>();
     // SAFETY: `tm` is a live `TransactionManager` being torn down.
     let key = unsafe { guid_key(&(*tm).guid) };
@@ -914,7 +914,7 @@ pub unsafe extern "C" fn tm_deleted(body: *mut c_void) {
 /// When the last handle closes (`system_handle_count == 1`), releases any
 /// uncompleted recovery enlistments held by the RM (breaking the `rm <-> en`
 /// reference cycle without logging `Record::Forget`).
-pub unsafe extern "C" fn rm_closed(
+pub(crate) unsafe extern "C" fn rm_closed(
     _process: *mut c_void,
     body: *mut c_void,
     _process_handle_count: usize,
@@ -932,7 +932,7 @@ pub unsafe extern "C" fn rm_closed(
 
 /// # Safety
 /// Called by the object manager when the last reference to a `ResourceManager` drops.
-pub unsafe extern "C" fn rm_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn rm_deleted(body: *mut c_void) {
     let rm = body.cast::<ResourceManager>();
     // SAFETY: `rm` is a live `ResourceManager` being torn down.
     let key = unsafe { guid_key(&(*rm).guid) };
@@ -964,7 +964,7 @@ pub unsafe extern "C" fn rm_deleted(body: *mut c_void) {
 
 /// # Safety
 /// Called by the object manager when the last reference to a `Transaction` drops.
-pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn tx_deleted(body: *mut c_void) {
     let tx = body.cast::<Transaction>();
     // SAFETY: `tx` is a live `Transaction` being torn down.
     let key = unsafe { guid_key(&(*tx).guid) };
@@ -990,7 +990,7 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
 /// When the last handle closes (`system_handle_count == 1`) while the
 /// transaction is still `Phase::Active` (uncommitted), initiates automatic
 /// rollback so enlisted Resource Managers never deadlock waiting forever.
-pub unsafe extern "C" fn tx_closed(
+pub(crate) unsafe extern "C" fn tx_closed(
     _process: *mut c_void,
     body: *mut c_void,
     _process_handle_count: usize,
@@ -1017,7 +1017,7 @@ pub unsafe extern "C" fn tx_closed(
 
 /// # Safety
 /// Called by the object manager when the last reference to an `Enlistment` drops.
-pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn en_deleted(body: *mut c_void) {
     let en = body.cast::<Enlistment>();
     // SAFETY: `en` is a live `Enlistment` being torn down.
     let (key, id) = unsafe { (guid_key(&(*en).guid), (*en).id.load(Ordering::Acquire)) };
@@ -1521,7 +1521,10 @@ unsafe fn forget_unnotified_enlistments(tx: *mut Transaction, outcome: Outcome) 
 ///
 /// # Safety
 /// `tx` is a live `Transaction` object (caller holds a reference).
-pub unsafe fn dispatch_actions(tx: *mut Transaction, actions: Vec<NotifyAction>) -> NTSTATUS {
+pub(crate) unsafe fn dispatch_actions(
+    tx: *mut Transaction,
+    actions: Vec<NotifyAction>,
+) -> NTSTATUS {
     // SAFETY: per caller contract.
     unsafe { dispatch_actions_inner(tx, actions, true) }
 }
@@ -2006,7 +2009,7 @@ fn create_enlistment_inner(
 /// `enlistment_handle` is writable; `resource_manager` and `transaction` are
 /// live `RM_TYPE` and `TX_TYPE` objects.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn TmCreateEnlistment(
+pub(crate) unsafe extern "C" fn TmCreateEnlistment(
     enlistment_handle: *mut *mut c_void,
     access_mode: i8,
     desired_access: u32,
@@ -2088,7 +2091,7 @@ pub unsafe extern "C" fn TmCreateEnlistment(
 ///
 /// # Safety
 /// `resource_manager` is a live `RM_TYPE` object.
-pub unsafe extern "C" fn TmEnableCallbacks(
+pub(crate) unsafe extern "C" fn TmEnableCallbacks(
     resource_manager: *mut ResourceManager,
     callback_routine: Option<TmRmNotification>,
     rm_key: *mut c_void,
@@ -2108,7 +2111,7 @@ pub unsafe extern "C" fn TmEnableCallbacks(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmPrePrepareComplete(
+pub(crate) unsafe extern "C" fn TmPrePrepareComplete(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2124,7 +2127,7 @@ pub unsafe extern "C" fn TmPrePrepareComplete(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmPrepareComplete(
+pub(crate) unsafe extern "C" fn TmPrepareComplete(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2136,7 +2139,7 @@ pub unsafe extern "C" fn TmPrepareComplete(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmCommitComplete(
+pub(crate) unsafe extern "C" fn TmCommitComplete(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2154,7 +2157,7 @@ pub unsafe extern "C" fn TmCommitComplete(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmRollbackComplete(
+pub(crate) unsafe extern "C" fn TmRollbackComplete(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2175,7 +2178,7 @@ pub unsafe extern "C" fn TmRollbackComplete(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmRollbackEnlistment(
+pub(crate) unsafe extern "C" fn TmRollbackEnlistment(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2198,7 +2201,7 @@ pub unsafe extern "C" fn TmRollbackEnlistment(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmReadOnlyEnlistment(
+pub(crate) unsafe extern "C" fn TmReadOnlyEnlistment(
     enlistment: *mut Enlistment,
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2218,7 +2221,7 @@ pub unsafe extern "C" fn TmReadOnlyEnlistment(
 ///
 /// # Safety
 /// `resource_manager` is a live `RM_TYPE` object.
-pub unsafe extern "C" fn TmRecoverResourceManager(
+pub(crate) unsafe extern "C" fn TmRecoverResourceManager(
     resource_manager: *mut ResourceManager,
 ) -> NTSTATUS {
     if resource_manager.is_null() {
@@ -2503,7 +2506,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `key` is writable.
-pub unsafe extern "C" fn TmReferenceEnlistmentKey(
+pub(crate) unsafe extern "C" fn TmReferenceEnlistmentKey(
     enlistment: *mut Enlistment,
     key: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -2524,7 +2527,7 @@ pub unsafe extern "C" fn TmReferenceEnlistmentKey(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `last_reference` is null or writable.
-pub unsafe extern "C" fn TmDereferenceEnlistmentKey(
+pub(crate) unsafe extern "C" fn TmDereferenceEnlistmentKey(
     enlistment: *mut Enlistment,
     last_reference: *mut u8,
 ) -> NTSTATUS {
@@ -2553,7 +2556,7 @@ pub unsafe extern "C" fn TmDereferenceEnlistmentKey(
 ///
 /// # Safety
 /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
+pub(crate) unsafe extern "C" fn TmRequestOutcomeEnlistment(
     enlistment: *mut Enlistment,
     _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
@@ -2592,7 +2595,7 @@ pub unsafe extern "C" fn TmRequestOutcomeEnlistment(
 ///
 /// # Safety
 /// `transaction` is a live `TX_TYPE` object; `transaction_id` is writable.
-pub unsafe extern "C" fn TmGetTransactionId(
+pub(crate) unsafe extern "C" fn TmGetTransactionId(
     transaction: *mut Transaction,
     transaction_id: *mut GUID,
 ) {
@@ -2608,7 +2611,7 @@ pub unsafe extern "C" fn TmGetTransactionId(
 ///
 /// # Safety
 /// `transaction` is a live `TX_TYPE` object.
-pub unsafe extern "C" fn TmIsTransactionActive(transaction: *mut Transaction) -> u8 {
+pub(crate) unsafe extern "C" fn TmIsTransactionActive(transaction: *mut Transaction) -> u8 {
     if transaction.is_null() {
         return 0;
     }
@@ -2619,12 +2622,12 @@ pub unsafe extern "C" fn TmIsTransactionActive(transaction: *mut Transaction) ->
 
 /// [`TmIsKTMCommitCoordinator`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmisktmcommitcoordinator):
 /// NK's KTM is always the commit coordinator for local transactions.
-pub extern "C" fn TmIsKTMCommitCoordinator(transaction: *mut Transaction) -> u8 {
+pub(crate) extern "C" fn TmIsKTMCommitCoordinator(transaction: *mut Transaction) -> u8 {
     u8::from(!transaction.is_null())
 }
 
 /// [`TmCurrentTransaction`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcurrenttransaction):
 /// return the current thread's active transaction object, or null if none.
-pub extern "C" fn TmCurrentTransaction() -> *mut Transaction {
+pub(crate) extern "C" fn TmCurrentTransaction() -> *mut Transaction {
     core::ptr::null_mut()
 }

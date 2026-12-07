@@ -13,7 +13,7 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::STATUS_SUCCESS;
 use nk_ntabi::sysinfo::{SYSTEM_BOOT_GRAPHICS_INFORMATION, SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "display.gop",
         "display.stack",
@@ -24,7 +24,7 @@ pub static GROUP: Group = Group {
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 fn run(r: &mut Report, info: &BootInfo) {
     // 1. Verify UEFI GOP framebuffer handoff and SystemBootGraphicsInformation (class 126).

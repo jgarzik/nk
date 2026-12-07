@@ -36,7 +36,7 @@ const CURRENT_PROCESS: u64 = -1i64 as u64;
 const ALL_ACCESS: u32 = 0x001F_FFFF;
 
 /// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
-pub use nk_ntabi::ob::OBJ_KERNEL_HANDLE;
+pub(crate) use nk_ntabi::ob::OBJ_KERNEL_HANDLE;
 /// Handle attributes as `OBJECT_ATTRIBUTES` and
 /// `OBJECT_HANDLE_INFORMATION` spell them.
 use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
@@ -59,11 +59,11 @@ struct TableInner {
 
 /// One process's handle table (`EPROCESS.ObjectTable`), guarded by a passive
 /// push lock.
-pub struct HandleTable(PushLock<TableInner>);
+pub(crate) struct HandleTable(PushLock<TableInner>);
 
 impl HandleTable {
     /// An empty handle table.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(PushLock::ranked(
             crate::ex::pushlock::PassiveRank::HandleTable,
             TableInner {
@@ -74,13 +74,13 @@ impl HandleTable {
     }
 
     /// Number of open handles in this table.
-    pub fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.0.read().handles.count()
     }
 
     /// Pool bytes occupied by the table's slot array.
     #[cfg(feature = "selftest")]
-    pub fn storage(&self) -> usize {
+    pub(crate) fn storage(&self) -> usize {
         self.0.read().handles.storage()
     }
 }
@@ -90,7 +90,7 @@ static TABLE: HandleTable = HandleTable::new();
 
 /// Pointer to the kernel / System process handle table (stored in the System
 /// process's `EPROCESS.ObjectTable`).
-pub fn kernel_table() -> *mut HandleTable {
+pub(crate) fn kernel_table() -> *mut HandleTable {
     (&raw const TABLE).cast_mut()
 }
 
@@ -98,7 +98,7 @@ pub fn kernel_table() -> *mut HandleTable {
 const TAG_HANDLE_TABLE: u32 = u32::from_le_bytes(*b"ObHt");
 
 /// Allocate an empty per-process handle table in the pool.
-pub fn create_table() -> Option<*mut HandleTable> {
+pub(crate) fn create_table() -> Option<*mut HandleTable> {
     let raw = pool::alloc(size_of::<HandleTable>(), TAG_HANDLE_TABLE).cast::<HandleTable>();
     if raw.is_null() {
         return None;
@@ -114,7 +114,10 @@ pub fn create_table() -> Option<*mut HandleTable> {
 /// # Safety
 /// `process` is the owning `EPROCESS`; `table` was returned by [`create_table`]
 /// and is no longer reachable from any live thread.
-pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *mut HandleTable) {
+pub(crate) unsafe fn destroy_table(
+    process: *mut crate::ps::process::Process,
+    table: *mut HandleTable,
+) {
     if table.is_null() || core::ptr::eq(table, &raw const TABLE) {
         return;
     }
@@ -221,7 +224,7 @@ unsafe fn close_drained_entries(
 /// Close every open handle in `process`'s handle table immediately (e.g. on
 /// process termination), leaving the empty `HandleTable` in place until
 /// `destroy_table` frees it in `PROCESS_TYPE`'s delete procedure.
-pub fn close_all_handles(process: &crate::ps::process::Process) {
+pub(crate) fn close_all_handles(process: &crate::ps::process::Process) {
     if process.is_system() {
         return;
     }
@@ -240,7 +243,7 @@ pub fn close_all_handles(process: &crate::ps::process::Process) {
 /// Duplicate every `OBJ_INHERIT` handle from `parent`'s handle table into
 /// `child`'s handle table, preserving each handle's exact slot index (and thus
 /// exact numeric handle value) as Windows `ObInitProcess` does.
-pub fn inherit_handles(
+pub(crate) fn inherit_handles(
     parent: &crate::ps::process::Process,
     child: &crate::ps::process::Process,
 ) -> Result<(), NTSTATUS> {
@@ -283,7 +286,7 @@ pub fn inherit_handles(
 /// index if it is a valid user-table handle in `parent` and not already open
 /// in `child`. Used by `NtCreateUserProcess` for `ConsoleHandle`, standard I/O
 /// handles, and `PS_ATTRIBUTE_HANDLE_LIST`.
-pub fn duplicate_into_child_same_slot(
+pub(crate) fn duplicate_into_child_same_slot(
     parent: &crate::ps::process::Process,
     child: &crate::ps::process::Process,
     raw_handle: u64,
@@ -378,13 +381,13 @@ mod selftest_api {
     /// The pool memory the kernel handle table itself occupies, as `(blocks, bytes)`. It
     /// grows with the most handles ever open at once and is kept, so a leak
     /// check must not count it as lost.
-    pub fn storage() -> (usize, usize) {
+    pub(crate) fn storage() -> (usize, usize) {
         let bytes = TABLE.storage();
         (usize::from(bytes != 0), bytes)
     }
 
     /// Handles that are open in the kernel/System handle table.
-    pub fn count() -> usize {
+    pub(crate) fn count() -> usize {
         TABLE.count()
     }
 
@@ -395,20 +398,23 @@ mod selftest_api {
     /// # Safety
     /// `body` is an object from `object::create` that the caller holds a
     /// reference to.
-    pub unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NTSTATUS> {
+    pub(crate) unsafe fn open(body: *mut u8, access: u32) -> Result<u64, NTSTATUS> {
         // SAFETY: per the contract.
         unsafe { open_with(body, access, Attributes::default(), true) }
     }
 
     /// Safe selftest wrapper around [`open`] taking a live [`ObRef`].
-    pub fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
+    pub(crate) fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
         obj.open_handle_with_reason(access, Attributes::default(), true, 1)
     }
 
     /// The object a handle names, with a new reference for the caller, if
     /// it is of type `ty` (or of any type, given none). For kernel mode:
     /// the handle's access is not looked at.
-    pub fn reference(handle: u64, ty: Option<&'static ObjectType>) -> Result<ObRef, NTSTATUS> {
+    pub(crate) fn reference(
+        handle: u64,
+        ty: Option<&'static ObjectType>,
+    ) -> Result<ObRef, NTSTATUS> {
         // SAFETY: selftest-only kernel handle lookup.
         let rq = unsafe { Requestor::kernel() };
         reference_for(handle, ty, 0, &rq).map(|(body, _)| body)
@@ -416,7 +422,7 @@ mod selftest_api {
 
     /// Close a handle on the kernel's own behalf: what `ZwClose` returns.
     /// See [`close_for`].
-    pub fn close(handle: u64) -> NTSTATUS {
+    pub(crate) fn close(handle: u64) -> NTSTATUS {
         // SAFETY: selftest-only kernel handle close.
         let rq = unsafe { Requestor::kernel() };
         close_for(handle, &rq)
@@ -424,10 +430,10 @@ mod selftest_api {
 }
 
 #[cfg(feature = "selftest")]
-pub use selftest_api::*;
+pub(crate) use selftest_api::*;
 
 /// Number of open handles in `process`'s handle table.
-pub fn process_handle_count(process: &crate::ps::process::Process) -> u32 {
+pub(crate) fn process_handle_count(process: &crate::ps::process::Process) -> u32 {
     if process.is_system() {
         return TABLE.count() as u32;
     }
@@ -464,7 +470,7 @@ pub(super) fn is_kernel_handle_open_raw(is_kernel: bool, attributes: u32) -> boo
 ///   the `System` process; process handle when executing in a user process
 ///   (e.g. `win32k*.sys` calling `ZwCreateEvent` inside `csrss.exe` without
 ///   `OBJ_KERNEL_HANDLE` and then passing the handle to `ObReferenceObjectByHandle(..., UserMode)`).
-pub fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool {
+pub(crate) fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool {
     is_kernel_handle_open_raw(rq.is_kernel(), attributes)
 }
 
@@ -475,7 +481,7 @@ pub fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool {
 /// # Safety
 /// `body` is an object from `object::create` that the caller holds a
 /// reference to.
-pub unsafe fn open_with(
+pub(crate) unsafe fn open_with(
     body: *mut u8,
     access: u32,
     attributes: Attributes,
@@ -491,7 +497,7 @@ pub unsafe fn open_with(
 ///
 /// # Safety
 /// As [`open_with`].
-pub unsafe fn open_with_reason(
+pub(crate) unsafe fn open_with_reason(
     body: *mut u8,
     access: u32,
     attributes: Attributes,
@@ -668,7 +674,7 @@ fn claim_handle_open(
 /// [`Drop`] frees the reserved slot and undoes the handle claim without ever
 /// touching a live handle.
 #[must_use = "publish a PendingHandle or drop it explicitly to cancel"]
-pub struct PendingHandle {
+pub(crate) struct PendingHandle {
     /// Target process keeping its `HandleTable` alive (`None` => global kernel `&TABLE`).
     target: Option<ObRef<crate::ps::process::Process>>,
     index: usize,
@@ -770,7 +776,7 @@ impl PendingHandle {
 
     /// Reserve a handle slot for a typed [`ObRef<T>`] in the current process
     /// (or the kernel table when `kernel` is true).
-    pub fn reserve_typed<T: object::TypedBody>(
+    pub(crate) fn reserve_typed<T: object::TypedBody>(
         obj: &ObRef<T>,
         access: u32,
         attributes: Attributes,
@@ -781,7 +787,7 @@ impl PendingHandle {
 
     /// Reserve a handle slot for an untyped [`ObRef`] in the current process
     /// (or the kernel table when `kernel` is true).
-    pub fn reserve_untyped(
+    pub(crate) fn reserve_untyped(
         obj: &ObRef,
         access: u32,
         attributes: Attributes,
@@ -793,7 +799,7 @@ impl PendingHandle {
     /// Reserve a handle slot for `obj` in `target`'s process table (or the
     /// kernel table when `kernel` is true or `target` is `None`), supplying
     /// `open_reason` (`OB_OPEN_REASON`) to `OpenProcedure`.
-    pub fn reserve_in_process(
+    pub(crate) fn reserve_in_process(
         target: Option<&ObRef<crate::ps::process::Process>>,
         obj: &ObRef,
         access: u32,
@@ -813,7 +819,7 @@ impl PendingHandle {
 
     /// Reserve a handle for `obj` after running `SeAccessCheck` (matching
     /// `ObOpenObjectByPointer`, `open_reason = ObOpenHandle`).
-    pub fn reserve_by_ref<T: object::TypedBody>(
+    pub(crate) fn reserve_by_ref<T: object::TypedBody>(
         obj: &ObRef<T>,
         handle_attributes: u32,
         desired_access: u32,
@@ -840,7 +846,7 @@ impl PendingHandle {
 
     /// The numeric handle value that will become live once [`Self::publish`] runs.
     #[inline]
-    pub fn handle(&self) -> nk_ntabi::ob::Handle {
+    pub(crate) fn handle(&self) -> nk_ntabi::ob::Handle {
         nk_ntabi::ob::Handle::from_u64(if self.kernel {
             kernel_handle(self.index)
         } else {
@@ -851,7 +857,7 @@ impl PendingHandle {
     /// Atomically publish the reserved slot so it becomes visible in the handle
     /// table, invoking `before_commit` under the handle-table lock right before
     /// the slot transitions to live (and only if the table has not closed).
-    pub fn publish_after<F: FnOnce()>(
+    pub(crate) fn publish_after<F: FnOnce()>(
         mut self,
         before_commit: F,
     ) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
@@ -885,14 +891,14 @@ impl PendingHandle {
     /// Atomically publish the reserved slot so it becomes visible in the handle
     /// table. Returns `Err(STATUS_PROCESS_IS_TERMINATING)` if the owning process
     /// closed its handle table concurrently (in which case `Drop` cleans up).
-    pub fn publish(self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    pub(crate) fn publish(self) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
         self.publish_after(|| {})
     }
 
     /// Copy the reserved handle value out to `out` FIRST, and only publish the
     /// handle into the table after copy-out succeeds. If `out.write` fails,
     /// `self` drops and cancels the reservation without ever publishing a handle.
-    pub fn publish_to(
+    pub(crate) fn publish_to(
         self,
         out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     ) -> Result<(), NTSTATUS> {
@@ -901,7 +907,7 @@ impl PendingHandle {
     }
 
     /// As [`Self::publish_to`], allowing a null optional `out` pointer.
-    pub fn publish_to_opt(
+    pub(crate) fn publish_to_opt(
         self,
         out: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     ) -> Result<(), NTSTATUS> {
@@ -913,7 +919,7 @@ impl PendingHandle {
     /// Atomically publish a pair of reserved handles belonging to the current
     /// process and/or the kernel table so either both become live or neither
     /// does (dropping both cancels any unpublished slots cleanly).
-    pub fn publish_pair(
+    pub(crate) fn publish_pair(
         mut first: Self,
         mut second: Self,
     ) -> Result<(nk_ntabi::ob::Handle, nk_ntabi::ob::Handle), NTSTATUS> {
@@ -995,7 +1001,7 @@ impl Drop for PendingHandle {
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
-pub unsafe fn open_in_reason(
+pub(crate) unsafe fn open_in_reason(
     process: *mut crate::ps::process::Process,
     body: *mut u8,
     access: u32,
@@ -1085,7 +1091,7 @@ pub(in crate::ob) unsafe fn open_in_at(
 /// What a handle is, besides its object: the access it was granted and
 /// its attributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Information {
+pub(crate) struct Information {
     pub granted: u32,
     pub attributes: Attributes,
 }
@@ -1094,7 +1100,7 @@ pub struct Information {
 /// only if the handle was granted every right in `desired`, and a kernel
 /// handle is rejected with `STATUS_INVALID_HANDLE`. Also returns the handle's
 /// granted access and attributes.
-pub fn reference_for(
+pub(crate) fn reference_for(
     handle: u64,
     ty: Option<&'static ObjectType>,
     desired: u32,
@@ -1113,7 +1119,7 @@ pub fn reference_for(
 }
 
 mod sealed {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Sealed access-right capability marker for an object type `T`.
@@ -1122,7 +1128,7 @@ mod sealed {
 /// [`define_right!`](crate::define_right) beside each `TypedBody` impl)
 /// implement `Right<T>`, so external modules cannot forge custom `Right`
 /// implementations.
-pub trait Right<T: object::TypedBody>: Capability<T> {
+pub(crate) trait Right<T: object::TypedBody>: Capability<T> {
     /// Required access-right bitmask (`ACCESS_MASK`).
     const MASK: u32;
 }
@@ -1132,7 +1138,7 @@ pub trait Right<T: object::TypedBody>: Capability<T> {
 /// Callers needing info-class-dependent rights look up `Granted<T, NoAccess>`
 /// and upgrade it via [`Granted::check`] or [`Granted::check_any`] once the
 /// information class is matched.
-pub struct NoAccess;
+pub(crate) struct NoAccess;
 
 impl sealed::Sealed for NoAccess {}
 
@@ -1141,7 +1147,7 @@ impl<T: object::TypedBody> Right<T> for NoAccess {
 }
 
 /// Sealed zero-sized access-right token for object type `T` and bitmask `BITS`.
-pub struct AccessRight<T: object::TypedBody, const BITS: u32>(core::marker::PhantomData<T>);
+pub(crate) struct AccessRight<T: object::TypedBody, const BITS: u32>(core::marker::PhantomData<T>);
 
 impl<T: object::TypedBody, const BITS: u32> sealed::Sealed for AccessRight<T, BITS> {}
 
@@ -1165,7 +1171,7 @@ macro_rules! define_right {
 /// exact [`Right<T>`] ([`NoAccess`] or [`AccessRight<T, BITS>`], meaning every
 /// bit of `R::MASK` was granted) or [`AnyOf<R>`] (at least one bit of `R::MASK`
 /// was granted).
-pub trait Capability<T: object::TypedBody>: sealed::Sealed {}
+pub(crate) trait Capability<T: object::TypedBody>: sealed::Sealed {}
 
 impl<T: object::TypedBody> Capability<T> for NoAccess {}
 
@@ -1176,7 +1182,7 @@ impl<T: object::TypedBody, const BITS: u32> Capability<T> for AccessRight<T, BIT
 ///
 /// Deliberately does **not** implement [`Right<T>`], so an "any-of" check can
 /// never satisfy an API requiring a full-mask `Granted<T, R>`.
-pub struct AnyOf<R>(core::marker::PhantomData<R>);
+pub(crate) struct AnyOf<R>(core::marker::PhantomData<R>);
 
 impl<R> sealed::Sealed for AnyOf<R> {}
 
@@ -1184,7 +1190,7 @@ impl<T: object::TypedBody, R: Right<T>> Capability<T> for AnyOf<R> {}
 
 /// A referenced kernel object `ObRef<T>` paired with compile-time proof that
 /// the caller's handle satisfied capability `C`.
-pub struct Granted<T: object::TypedBody, C: Capability<T>> {
+pub(crate) struct Granted<T: object::TypedBody, C: Capability<T>> {
     obj: ObRef<T>,
     info: Information,
     _cap: core::marker::PhantomData<C>,
@@ -1193,13 +1199,13 @@ pub struct Granted<T: object::TypedBody, C: Capability<T>> {
 impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     /// Consume `self` and return the underlying [`ObRef<T>`].
     #[inline]
-    pub fn into_inner(self) -> ObRef<T> {
+    pub(crate) fn into_inner(self) -> ObRef<T> {
         self.obj
     }
 
     /// The handle's full granted access mask.
     #[inline]
-    pub fn granted_access(&self) -> u32 {
+    pub(crate) fn granted_access(&self) -> u32 {
         self.info.granted
     }
 
@@ -1209,7 +1215,7 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     /// Windows); in `PreviousMode::User`, returns `STATUS_ACCESS_DENIED` unless
     /// `(self.granted_access() & R2::MASK) == R2::MASK`.
     #[inline]
-    pub fn check<R2: Right<T>>(
+    pub(crate) fn check<R2: Right<T>>(
         self,
         rq: &crate::svc::capture::Requestor<'_>,
     ) -> Result<Granted<T, R2>, NTSTATUS> {
@@ -1227,7 +1233,7 @@ impl<T: object::TypedBody, C: Capability<T>> Granted<T, C> {
     /// (for NT operations accepting e.g. `PROCESS_QUERY_INFORMATION |
     /// PROCESS_QUERY_LIMITED_INFORMATION`).
     #[inline]
-    pub fn check_any<R2: Right<T>>(
+    pub(crate) fn check_any<R2: Right<T>>(
         self,
         rq: &crate::svc::capture::Requestor<'_>,
     ) -> Result<Granted<T, AnyOf<R2>>, NTSTATUS> {
@@ -1253,7 +1259,7 @@ impl<T: object::TypedBody, C: Capability<T>> core::ops::Deref for Granted<T, C> 
 
 /// Look up `handle` in the current process (or kernel table when `rq.is_kernel()`)
 /// verifying object type `T` and ALL access bits in `R::MASK`.
-pub fn lookup<T: object::TypedBody, R: Right<T>>(
+pub(crate) fn lookup<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Granted<T, R>, NTSTATUS> {
@@ -1270,7 +1276,7 @@ pub fn lookup<T: object::TypedBody, R: Right<T>>(
 
 /// Look up `handle` verifying object type `T` and that ANY bit of `R::MASK` is
 /// granted in `PreviousMode::User`, returning [`Granted<T, AnyOf<R>>`].
-pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
+pub(crate) fn lookup_any<T: object::TypedBody, R: Right<T>>(
     handle: nk_ntabi::ob::Handle,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<Granted<T, AnyOf<R>>, NTSTATUS> {
@@ -1283,7 +1289,7 @@ pub fn lookup_any<T: object::TypedBody, R: Right<T>>(
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn reference_in(
+pub(crate) unsafe fn reference_in(
     process: *mut crate::ps::process::Process,
     handle: u64,
     ty: Option<*const ObjectType>,
@@ -1394,7 +1400,7 @@ pub unsafe fn reference_in(
 
 /// Update the `Inherit` / `ProtectFromClose` handle attributes of `handle`
 /// (`NtSetInformationObject` with `ObjectHandleFlagInformation`).
-pub fn set_attributes(handle: u64, attrs: Attributes, rq: &Requestor<'_>) -> NTSTATUS {
+pub(crate) fn set_attributes(handle: u64, attrs: Attributes, rq: &Requestor<'_>) -> NTSTATUS {
     let Some(index) = handle_index(handle, rq.is_kernel()) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -1413,7 +1419,10 @@ pub fn set_attributes(handle: u64, attrs: Attributes, rq: &Requestor<'_>) -> NTS
 /// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
 /// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
 #[allow(non_snake_case)]
-pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8) -> NTSTATUS {
+pub(crate) extern "C" fn ObCloseHandle(
+    handle: nk_ntabi::ob::Handle,
+    previous_mode: i8,
+) -> NTSTATUS {
     // SAFETY: `ObCloseHandle` is a kernel DDI whose `previous_mode` specifies
     // the caller's access mode.
     let rq =
@@ -1431,7 +1440,7 @@ pub extern "C" fn ObCloseHandle(handle: nk_ntabi::ob::Handle, previous_mode: i8)
 /// kernel handle has a bug, and the system stops as Windows does:
 /// [`INVALID_KERNEL_HANDLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x93--invalid-kernel-handle),
 /// whose parameters are the handle, then zeros.
-pub fn close_for(handle: u64, rq: &Requestor<'_>) -> NTSTATUS {
+pub(crate) fn close_for(handle: u64, rq: &Requestor<'_>) -> NTSTATUS {
     // SAFETY: current process is live for the duration of the call.
     unsafe { close_in(current_process(), handle, rq) }
 }
@@ -1441,7 +1450,7 @@ pub fn close_for(handle: u64, rq: &Requestor<'_>) -> NTSTATUS {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn close_in(
+pub(crate) unsafe fn close_in(
     process: *mut crate::ps::process::Process,
     handle: u64,
     rq: &Requestor<'_>,
@@ -1566,7 +1575,7 @@ pub unsafe fn close_in(
 /// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
 /// whether `handle` is a kernel handle (has `KERNEL_HANDLE` bits set and is
 /// not one of the negative pseudo-handles such as `NtCurrentProcess`).
-pub extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
+pub(crate) extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
     let h = handle.as_u64();
     let is_pseudo = (h as i64) >= -6 && (h as i64) < 0;
     u8::from(
@@ -1584,7 +1593,7 @@ pub extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
 /// # Safety
 /// `object` points to room for a pointer; `handle_information` is null
 /// or points to room for an `OBJECT_HANDLE_INFORMATION`.
-pub unsafe extern "C" fn ObReferenceObjectByHandle(
+pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
     handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
@@ -1640,7 +1649,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
 ///
 /// # Safety
 /// As [`ObReferenceObjectByHandle`].
-pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
+pub(crate) unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
     handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type: *const ObjectType,
@@ -1670,7 +1679,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
 /// # Safety
 /// `object` is an object-manager object the caller holds a reference
 /// to; `handle` points to room for a handle.
-pub unsafe extern "C" fn ObOpenObjectByPointer(
+pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
     object: *mut c_void,
     handle_attributes: u32,
     access_state: *mut c_void,
@@ -1758,7 +1767,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObFindHandleForObject(
+pub(crate) unsafe extern "C" fn ObFindHandleForObject(
     process: *mut crate::ps::process::Process,
     object: *mut c_void,
     object_type: *const object::ObjectType,
@@ -1810,7 +1819,7 @@ pub unsafe extern "C" fn ObFindHandleForObject(
 /// # Safety
 /// `generate_on_close` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
+pub(crate) unsafe extern "C" fn ObQueryObjectAuditingByHandle(
     handle: nk_ntabi::ob::Handle,
     generate_on_close: *mut u8,
 ) -> NTSTATUS {
@@ -1854,7 +1863,7 @@ mod embedded_tests {
 
     /// An object lives exactly as long as it is referenced. Returns the
     /// references taken and dropped.
-    pub fn reference_test() -> Result<u32, &'static str> {
+    pub(crate) fn reference_test() -> Result<u32, &'static str> {
         let before = blocks();
         let body = new_event()?;
         // SAFETY: `body` is a live object this test holds references to,
@@ -1905,7 +1914,7 @@ mod embedded_tests {
     /// Threads on every processor take and drop references to one object
     /// at once, as drivers do; none is lost and none invented. Returns the
     /// references taken.
-    pub fn shared_reference_test() -> Result<u32, &'static str> {
+    pub(crate) fn shared_reference_test() -> Result<u32, &'static str> {
         const ROUNDS: u32 = 5000;
         fn body(_: usize) {
             let shared = SHARED.load(Ordering::Acquire);
@@ -1949,7 +1958,7 @@ mod embedded_tests {
 
     /// A handle names its object until closed, keeps it alive, and is
     /// checked against the type asked for. Returns the look-ups made.
-    pub fn handle_test() -> Result<u32, &'static str> {
+    pub(crate) fn handle_test() -> Result<u32, &'static str> {
         let by_handle = |handle: u64, ty: *const ObjectType| {
             let mut out = core::ptr::dangling_mut::<c_void>();
             let mut information = [u32::MAX; 2];
@@ -2036,7 +2045,7 @@ mod embedded_tests {
     /// A thread is an object: it can be waited for, it stays valid after it
     /// ends for as long as it is referenced, and a handle can keep it.
     /// Returns the waits made.
-    pub fn thread_test() -> Result<u32, &'static str> {
+    pub(crate) fn thread_test() -> Result<u32, &'static str> {
         fn body(ms: usize) {
             let interval = -(ms as i64) * 10_000;
             // SAFETY: the interval is a local.
@@ -2094,7 +2103,7 @@ mod embedded_tests {
     /// attributes; user mode gets the object only for access the handle
     /// has, kernel mode always; and a kernel handle is no handle for user
     /// mode. Returns the look-ups made.
-    pub fn access_test() -> Result<u32, &'static str> {
+    pub(crate) fn access_test() -> Result<u32, &'static str> {
         use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
         // `EVENT_QUERY_STATE`, `EVENT_MODIFY_STATE`, `SYNCHRONIZE`.
         const QUERY: u32 = 0x1;
@@ -2364,7 +2373,7 @@ mod embedded_tests {
     /// stays good; then kernel mode closes it, which must stop the system.
     /// `armed` is called just before that. Returns only if something went
     /// wrong, saying what.
-    pub fn protected_close_test(armed: impl FnOnce()) -> &'static str {
+    pub(crate) fn protected_close_test(armed: impl FnOnce()) -> &'static str {
         let Ok(body) = new_event() else {
             return "no memory";
         };
@@ -2402,4 +2411,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

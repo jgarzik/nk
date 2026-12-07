@@ -119,14 +119,14 @@ unsafe fn init_gate_unwind(context: *mut core::ffi::c_void) {
 static SYSTEM: Registry = Registry::new();
 
 /// One processor's timing state.
-pub struct Timing {
+pub(crate) struct Timing {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-CPU tri-state entropy DPC gate callable at any IRQL
     gate: AtomicU8,
     state: crate::ob::object::Opaque<KENTROPY_TIMING_STATE>,
 }
 
 impl Timing {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             gate: AtomicU8::new(GATE_IDLE),
             state: crate::ob::object::Opaque::zeroed(),
@@ -189,7 +189,7 @@ impl Timing {
 
 /// Record this interrupt's time on this processor. Called as a device
 /// interrupt's service routines are called, at its IRQL.
-pub fn record() {
+pub(crate) fn record() {
     arch::percpu()
         .entropy()
         .record_sample(&SYSTEM.routine, true);
@@ -255,7 +255,7 @@ unsafe extern "C" fn deliver(
 /// # Safety
 /// `routine` and `initialize` are the driver's functions of those
 /// forms, callable from now on.
-pub unsafe fn register(routine: usize, initialize: usize, context: usize) -> NTSTATUS {
+pub(crate) unsafe fn register(routine: usize, initialize: usize, context: usize) -> NTSTATUS {
     let timings =
         (0..super::smp::online_count()).filter_map(|n| Some(arch::percpu_of(n)?.entropy()));
     // SAFETY: per the contract.
@@ -271,7 +271,7 @@ mod embedded_tests {
     /// Concurrent callers racing `register` elect a single winner before any
     /// per-CPU DPC or timing state is touched, and initialisation is
     /// synchronised against concurrent `record` calls on each processor.
-    pub fn self_test() -> Result<(), &'static str> {
+    pub(crate) fn self_test() -> Result<(), &'static str> {
         use super::super::thread;
         use alloc::boxed::Box;
         use core::sync::atomic::AtomicU32;
@@ -423,4 +423,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

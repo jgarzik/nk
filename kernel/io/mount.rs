@@ -21,7 +21,7 @@ use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
 #[cfg(feature = "selftest")]
-pub use crate::testhooks::mount_count;
+pub(crate) use crate::testhooks::mount_count;
 
 /// The lock Windows keeps for every block (`IopVpbSpinLock`): each
 /// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
@@ -41,7 +41,7 @@ const DIRECT_ACCESS: u32 =
 /// Whether an open is a direct device open, which mounts nothing: the
 /// device itself (no name after it, no related file) for nothing but
 /// [`DIRECT_ACCESS`].
-pub fn direct_open(itself: bool, access: u32) -> bool {
+pub(crate) fn direct_open(itself: bool, access: u32) -> bool {
     itself && access & !DIRECT_ACCESS == 0
 }
 
@@ -52,7 +52,10 @@ pub fn direct_open(itself: bool, access: u32) -> bool {
 /// # Safety
 /// `device` is a live device with a volume parameter block, counted.
 /// Called at `PASSIVE_LEVEL`.
-pub unsafe fn mounted(device: *mut DEVICE_OBJECT, itself: bool) -> Result<*mut VPB, NTSTATUS> {
+pub(crate) unsafe fn mounted(
+    device: *mut DEVICE_OBJECT,
+    itself: bool,
+) -> Result<*mut VPB, NTSTATUS> {
     // SAFETY: per the contract; the block is the device's for its life,
     // and its fields change under the lock.
     unsafe {
@@ -81,7 +84,7 @@ pub unsafe fn mounted(device: *mut DEVICE_OBJECT, itself: bool) -> Result<*mut V
 ///
 /// # Safety
 /// `vpb` is a live block.
-pub unsafe fn flags(vpb: *mut VPB) -> u16 {
+pub(crate) unsafe fn flags(vpb: *mut VPB) -> u16 {
     let _lock = VPB_LOCK.lock();
     // SAFETY: per the contract.
     unsafe { (*vpb).Flags }
@@ -97,7 +100,7 @@ pub unsafe fn flags(vpb: *mut VPB) -> u16 {
 /// # Safety
 /// `real` and `target` are live; the file system has put its volume
 /// device in the block.
-pub unsafe fn mounted_by(
+pub(crate) unsafe fn mounted_by(
     real: *mut DEVICE_OBJECT,
     target: *mut DEVICE_OBJECT,
     raw: bool,
@@ -137,7 +140,7 @@ pub unsafe fn mounted_by(
 ///
 /// # Safety
 /// `irql` is writable.
-pub unsafe extern "C" fn IoAcquireVpbSpinLock(irql: *mut u8) {
+pub(crate) unsafe extern "C" fn IoAcquireVpbSpinLock(irql: *mut u8) {
     let old = VPB_LOCK.acquire_split();
     // SAFETY: per the contract.
     unsafe { irql.write(old) };
@@ -148,7 +151,7 @@ pub unsafe extern "C" fn IoAcquireVpbSpinLock(irql: *mut u8) {
 /// # Safety
 /// The caller holds the lock from `IoAcquireVpbSpinLock`, which gave
 /// `irql`.
-pub unsafe extern "C" fn IoReleaseVpbSpinLock(irql: u8) {
+pub(crate) unsafe extern "C" fn IoReleaseVpbSpinLock(irql: u8) {
     // SAFETY: per the contract.
     unsafe { VPB_LOCK.release_split(irql) };
 }
@@ -160,7 +163,7 @@ pub unsafe extern "C" fn IoReleaseVpbSpinLock(irql: u8) {
 /// # Safety
 /// The caller holds a reference from [`mounted`]. Called at
 /// `PASSIVE_LEVEL`.
-pub unsafe fn release(vpb: *mut VPB) {
+pub(crate) unsafe fn release(vpb: *mut VPB) {
     // SAFETY: per the contract.
     let (volume, free_vpb) = unsafe {
         let _lock = VPB_LOCK.lock();
@@ -183,7 +186,7 @@ pub unsafe fn release(vpb: *mut VPB) {
 ///
 /// # Safety
 /// `device` is a live `DEVICE_OBJECT`.
-pub unsafe fn reference_of_device(device: *mut DEVICE_OBJECT) -> *mut VPB {
+pub(crate) unsafe fn reference_of_device(device: *mut DEVICE_OBJECT) -> *mut VPB {
     let _lock = VPB_LOCK.lock();
     // SAFETY: per the contract; `VPB_LOCK` prevents concurrent `dismount_raw`
     // from swapping and freeing `(*device).Vpb` before `ReferenceCount` is bumped.
@@ -201,7 +204,7 @@ pub unsafe fn reference_of_device(device: *mut DEVICE_OBJECT) -> *mut VPB {
 /// # Safety
 /// `device` is a live device with a volume parameter block. Called at
 /// `PASSIVE_LEVEL`, with no lock held.
-pub unsafe fn device_deleted(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn device_deleted(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract; read `(*device).Vpb` INSIDE `VPB_LOCK` so a
     // concurrent `dismount_raw` cannot free it before `VPB_LOCK` is acquired.
     let (volume, free_vpb) = unsafe {
@@ -257,7 +260,7 @@ unsafe fn take_if_free(vpb: *mut VPB) -> (*mut DEVICE_OBJECT, bool) {
 ///
 /// # Safety
 /// `vpb` is null or a live `VPB`.
-pub unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
+pub(crate) unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
     if vpb.is_null() {
         return;
     }
@@ -280,7 +283,7 @@ pub unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
 ///
 /// # Safety
 /// `vpb` is a live `VPB` belonging to a RAW volume.
-pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
+pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
     let fresh =
         crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb ")).cast::<VPB>();
     if fresh.is_null() {
@@ -337,7 +340,7 @@ unsafe fn dismount(volume: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `device` is a live storage device object with a `VPB`. Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoVerifyVolume(
+pub(crate) unsafe extern "C" fn IoVerifyVolume(
     device: *mut DEVICE_OBJECT,
     allow_raw_mount: u8,
 ) -> NTSTATUS {

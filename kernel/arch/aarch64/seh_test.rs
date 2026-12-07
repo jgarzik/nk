@@ -390,27 +390,27 @@ nk_seh_no_unwind:
 
 /// What `nk_seh_try` returns when its `__except` block was entered with
 /// a call-preserved register changed.
-pub const REGISTERS_LOST: u32 = 0xBAD0_BAD0;
+pub(crate) const REGISTERS_LOST: u32 = 0xBAD0_BAD0;
 
 /// Where `nk_seh_try` keeps its seed, from the frame its filter is
 /// given: the frame pointer, as compiled code reaches a function's
 /// variables from a filter.
-pub const SEED_SLOT: u64 = 112;
+pub(crate) const SEED_SLOT: u64 = 112;
 
 /// The body the test routines call.
-pub type Body = unsafe extern "C" fn(usize);
+pub(crate) type Body = unsafe extern "C" fn(usize);
 
 unsafe extern "C" {
-    pub fn nk_seh_try(body: Body, argument: usize, seed: usize) -> u64;
-    pub fn nk_seh_finally(body: Body, argument: usize);
-    pub fn nk_seh_local();
-    pub fn nk_seh_edge(body: Body, argument: usize);
-    pub fn nk_seh_clobber(body: Body, argument: usize);
-    pub fn nk_seh_no_unwind(body: Body, argument: usize);
-    pub fn nk_seh_read(address: usize);
-    pub fn nk_seh_write(address: usize);
-    pub fn nk_seh_call(address: usize);
-    pub fn nk_seh_resume(address: usize, value: *mut u64) -> u64;
+    pub(crate) fn nk_seh_try(body: Body, argument: usize, seed: usize) -> u64;
+    pub(crate) fn nk_seh_finally(body: Body, argument: usize);
+    pub(crate) fn nk_seh_local();
+    pub(crate) fn nk_seh_edge(body: Body, argument: usize);
+    pub(crate) fn nk_seh_clobber(body: Body, argument: usize);
+    pub(crate) fn nk_seh_no_unwind(body: Body, argument: usize);
+    pub(crate) fn nk_seh_read(address: usize);
+    pub(crate) fn nk_seh_write(address: usize);
+    pub(crate) fn nk_seh_call(address: usize);
+    pub(crate) fn nk_seh_resume(address: usize, value: *mut u64) -> u64;
     fn nk_seh_divide(unused: usize);
     fn nk_seh_illegal(unused: usize);
     fn nk_seh_break(unused: usize);
@@ -419,7 +419,7 @@ unsafe extern "C" {
 /// A fault that is neither a read, a write nor a call: the body that
 /// takes it, the body's argument, and the exception it must arrive as,
 /// with its parameters.
-pub struct Fault {
+pub(crate) struct Fault {
     pub what: &'static str,
     pub body: Body,
     pub argument: usize,
@@ -428,7 +428,7 @@ pub struct Fault {
 }
 
 /// The faults of that kind this architecture has.
-pub const FAULTS: &[Fault] = &[
+pub(crate) const FAULTS: &[Fault] = &[
     Fault {
         what: "a division by zero",
         body: nk_seh_divide,

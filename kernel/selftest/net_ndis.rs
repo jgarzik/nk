@@ -27,13 +27,13 @@ use nk_ntabi::io::{MDL, UNICODE_STRING};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{NTSTATUS, STATUS_PENDING, STATUS_SUCCESS};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["net.ndis.boot", "net.ndis.txrx"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const ADAPTER_DEVICE: &str = "\\Device\\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}";
 

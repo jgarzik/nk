@@ -27,14 +27,14 @@ use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_FULL, CONTEXT_SEGMENTS, DISPATCHER_CON
 use nk_ntabi::seh::{EXCEPTION_RECORD, M128A};
 use nk_unwind::x64::Regs;
 
-pub type Context = CONTEXT;
-pub type DispatcherContext = DISPATCHER_CONTEXT;
+pub(crate) type Context = CONTEXT;
+pub(crate) type DispatcherContext = DISPATCHER_CONTEXT;
 /// What a dispatcher context points to besides the context record:
 /// nothing on x86-64.
-pub struct Nonvolatile;
+pub(crate) struct Nonvolatile;
 
 /// A language handler.
-pub type Handler =
+pub(crate) type Handler =
     unsafe extern "C" fn(*mut EXCEPTION_RECORD, u64, *mut Context, *mut DispatcherContext) -> u32;
 
 /// Bytes from a frame's base (`rsp` after the prologue) to the slot
@@ -400,7 +400,7 @@ macro_rules! caller_context_exports {
         )*
         unsafe extern "C" {
             $(
-                pub fn $entry($($arg: $ty),*) -> $ret;
+                pub(crate) fn $entry($($arg: $ty),*) -> $ret;
             )*
         }
     };
@@ -411,7 +411,7 @@ crate::arch::for_each_caller_context_export!(caller_context_exports);
 /// The fourth argument of a routine entered through
 /// `nk_with_caller_context`, which passes only the first three: the
 /// register it arrived in, as the context records it.
-pub fn fourth_argument(context: &Context) -> u64 {
+pub(crate) fn fourth_argument(context: &Context) -> u64 {
     context.R9
 }
 
@@ -422,7 +422,7 @@ pub fn fourth_argument(context: &Context) -> u64 {
 /// # Safety
 /// The routine was called with more than `n` arguments, and `context`
 /// is the one `nk_with_caller_context` made for it.
-pub unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
+pub(crate) unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
     debug_assert!(n >= 4);
     // SAFETY: per the contract, the caller's argument area holds it.
     unsafe { ((context.Rsp + 8 * n as u64) as *const u64).read() }
@@ -434,7 +434,7 @@ pub unsafe fn stack_argument(context: &Context, n: usize) -> u64 {
 /// `routine` is the address of an `extern "C"` function that may be
 /// called with these arguments; `guard` is null or stays valid until
 /// the call returns or is unwound.
-pub unsafe fn guarded_call(
+pub(crate) unsafe fn guarded_call(
     routine: usize,
     args: [usize; 4],
     guard: *const c_void,
@@ -449,7 +449,7 @@ pub unsafe fn guarded_call(
 ///
 /// # Safety
 /// `frame` is the establisher frame a walk gave for `nk_guarded_call`.
-pub unsafe fn guard_of(frame: u64) -> *const c_void {
+pub(crate) unsafe fn guard_of(frame: u64) -> *const c_void {
     // SAFETY: per the contract, the slot the routine stored it in.
     unsafe { ((frame + FRAME_SLOT) as *const *const c_void).read() }
 }
@@ -459,7 +459,7 @@ pub unsafe fn guard_of(frame: u64) -> *const c_void {
 /// # Safety
 /// `frame` is the establisher frame a walk gave for one of the
 /// handler-call routines.
-pub unsafe fn dispatcher_of(frame: u64) -> *mut DispatcherContext {
+pub(crate) unsafe fn dispatcher_of(frame: u64) -> *mut DispatcherContext {
     // SAFETY: per the contract, the slot the routine stored it in.
     unsafe { ((frame + FRAME_SLOT) as *const *mut DispatcherContext).read() }
 }
@@ -471,7 +471,7 @@ pub unsafe fn dispatcher_of(frame: u64) -> *mut DispatcherContext {
 /// `handler` is a language handler and the pointers are what it is
 /// entitled to: a record, a context and a dispatcher context that stay
 /// valid for the call.
-pub unsafe fn call_handler_search(
+pub(crate) unsafe fn call_handler_search(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,
@@ -488,7 +488,7 @@ pub unsafe fn call_handler_search(
 ///
 /// # Safety
 /// As [`call_handler_search`].
-pub unsafe fn call_handler_unwind(
+pub(crate) unsafe fn call_handler_unwind(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,
@@ -507,7 +507,7 @@ pub unsafe fn call_handler_unwind(
 /// # Safety
 /// `context` describes a live frame of this stack, at a place its code
 /// can be resumed; everything above that frame is abandoned.
-pub unsafe fn restore_context(context: &Context) -> ! {
+pub(crate) unsafe fn restore_context(context: &Context) -> ! {
     // SAFETY: per the contract.
     unsafe { nk_restore_context(context) }
 }
@@ -520,7 +520,11 @@ pub unsafe fn restore_context(context: &Context) -> ! {
 /// # Safety
 /// Whatever of the two ranges is mapped may be read and written by the
 /// caller.
-pub unsafe fn fault_copy(to: *mut u8, from: *const u8, len: usize) -> Result<(), (u64, u64)> {
+pub(crate) unsafe fn fault_copy(
+    to: *mut u8,
+    from: *const u8,
+    len: usize,
+) -> Result<(), (u64, u64)> {
     let mut fault = [0; 2];
     // SAFETY: per the contract; a fault is turned into the result.
     match unsafe { nk_fault_copy(to, from, len, &raw mut fault) } {
@@ -531,7 +535,7 @@ pub unsafe fn fault_copy(to: *mut u8, from: *const u8, len: usize) -> Result<(),
 
 /// Where the code at `pc` is to resume after a memory fault, if it is
 /// the access of [`fault_copy`].
-pub fn fixup(pc: u64) -> Option<u64> {
+pub(crate) fn fixup(pc: u64) -> Option<u64> {
     let (start, end) = (
         &raw const nk_fault_copy_access as u64,
         &raw const nk_fault_copy_access_end as u64,
@@ -552,19 +556,19 @@ pub(super) fn load_nonvolatile_vectors(context: &Context) {
 #[cfg(feature = "selftest")]
 /// Make `context`'s first argument register hold `value`, and move its
 /// stack pointer down by `drop` bytes.
-pub fn repair(c: &mut Context, value: u64, drop: u64) {
+pub(crate) fn repair(c: &mut Context, value: u64, drop: u64) {
     c.Rcx = value;
     c.Rsp -= drop;
 }
 
 /// A context with every field zero.
-pub fn empty_context() -> Context {
+pub(crate) fn empty_context() -> Context {
     nk_pod::zeroed()
 }
 
 /// The context of the frame `regs` describes: its registers, and the
 /// rest zero.
-pub fn context_of(regs: &Regs) -> Context {
+pub(crate) fn context_of(regs: &Regs) -> Context {
     let mut context = empty_context();
     context.ContextFlags = CONTEXT_FULL;
     set_regs(&mut context, regs, false);
@@ -572,7 +576,7 @@ pub fn context_of(regs: &Regs) -> Context {
 }
 
 /// The registers of `context` an unwind works on.
-pub fn regs(c: &Context) -> Regs {
+pub(crate) fn regs(c: &Context) -> Regs {
     let mut xmm = [0u128; 10];
     for (out, x) in xmm.iter_mut().zip(&c.FltSave.XmmRegisters[6..]) {
         *out = u128::from(x.High as u64) << 64 | u128::from(x.Low);
@@ -590,7 +594,7 @@ pub fn regs(c: &Context) -> Regs {
 /// Put the registers an unwind produced into `context`. The last
 /// argument says whether its program counter is a return address, which
 /// only arm64 records.
-pub fn set_regs(c: &mut Context, r: &Regs, _unwound_to_call: bool) {
+pub(crate) fn set_regs(c: &mut Context, r: &Regs, _unwound_to_call: bool) {
     [
         c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12,
         c.R13, c.R14, c.R15,
@@ -604,16 +608,16 @@ pub fn set_regs(c: &mut Context, r: &Regs, _unwound_to_call: bool) {
     }
 }
 
-pub fn pc(c: &Context) -> u64 {
+pub(crate) fn pc(c: &Context) -> u64 {
     c.Rip
 }
 
-pub fn sp(c: &Context) -> u64 {
+pub(crate) fn sp(c: &Context) -> u64 {
     c.Rsp
 }
 
 /// Make `context` resume at `pc` with `value` as a call's return value.
-pub fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
+pub(crate) fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
     const FLAG_AC: u32 = 1 << 18;
     c.Rip = pc;
     c.Rax = value;
@@ -625,13 +629,13 @@ pub fn set_resume(c: &mut Context, pc: u64, value: u64, allow_uaccess: bool) {
 }
 
 /// What a dispatcher context points to besides the context record.
-pub fn nonvolatile(_: &Context) -> Nonvolatile {
+pub(crate) fn nonvolatile(_: &Context) -> Nonvolatile {
     Nonvolatile
 }
 
 /// A dispatcher context for the handler of one frame.
 #[expect(clippy::too_many_arguments, reason = "one per field")]
-pub fn dispatcher_context(
+pub(crate) fn dispatcher_context(
     control_pc: u64,
     image_base: u64,
     function_entry: u64,
@@ -665,7 +669,7 @@ pub fn dispatcher_context(
 ///
 /// # Safety
 /// Both point to dispatcher contexts of the dispatcher's.
-pub unsafe fn take_over(mine: *mut DispatcherContext, theirs: *const DispatcherContext) {
+pub(crate) unsafe fn take_over(mine: *mut DispatcherContext, theirs: *const DispatcherContext) {
     // SAFETY: per the contract.
     unsafe {
         let target = (*mine).TargetIp;
@@ -675,14 +679,14 @@ pub unsafe fn take_over(mine: *mut DispatcherContext, theirs: *const DispatcherC
 }
 
 /// Where an unwind is to resume, as the dispatcher context says.
-pub fn target(dispatcher: &DispatcherContext) -> u64 {
+pub(crate) fn target(dispatcher: &DispatcherContext) -> u64 {
     dispatcher.TargetIp
 }
 
 /// Whether the frame's program counter is a return address: on x86-64,
 /// frames taken over from a collided unwind are call frames (never
 /// interrupted), so returning `true` prevents heuristic leaf fallback.
-pub fn unwound_to_call(_: &DispatcherContext) -> bool {
+pub(crate) fn unwound_to_call(_: &DispatcherContext) -> bool {
     true
 }
 
@@ -691,18 +695,18 @@ pub fn unwound_to_call(_: &DispatcherContext) -> bool {
 ///
 /// # Safety
 /// `dispatcher` is the context a language handler was called with.
-pub unsafe fn block_frame(_: &DispatcherContext, frame: u64) -> u64 {
+pub(crate) unsafe fn block_frame(_: &DispatcherContext, frame: u64) -> u64 {
     frame
 }
 
 /// The program counter a handler looks its scopes up by: on x86-64 the
 /// frame's own, return address or not.
-pub fn scope_pc(dispatcher: &DispatcherContext) -> u64 {
+pub(crate) fn scope_pc(dispatcher: &DispatcherContext) -> u64 {
     dispatcher.ControlPc
 }
 
 /// Formatter for general-purpose registers in a fatal exception bugcheck.
-pub struct Registers<'a>(pub &'a Context);
+pub(crate) struct Registers<'a>(pub &'a Context);
 
 impl core::fmt::Display for Registers<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

@@ -17,7 +17,7 @@ use nk_ntabi::po::*;
 use nk_ntabi::status::*;
 use nk_po::fx::{FLAG_ASYNC_ONLY, FLAG_BLOCKING};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["po.fx-register", "po.fx-active-idle", "po.fx-no-extension"],
     run,
     manual: false,
@@ -34,7 +34,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// The context the test's device registers with.
 const CONTEXT: usize = 0x00C0_FFEE;

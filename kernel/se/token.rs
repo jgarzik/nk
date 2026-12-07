@@ -33,7 +33,7 @@ use nk_se::token::{
 };
 
 /// Register `TOKEN_TYPE`'s delete procedure with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent token creation.
     unsafe {
         object::Kind::<TokenBody>::new().register(object::TypeProcedures {
@@ -95,7 +95,7 @@ struct TokenDefaults {
 
 /// Body of a kernel `TOKEN_TYPE` object.
 #[repr(C)]
-pub struct TokenBody {
+pub(crate) struct TokenBody {
     magic: u64,
     /// Mutable integrity-level RID (`S-1-16-<rid>`), or `u32::MAX` if no
     /// mandatory label is present (`TokenIntegrityLevel`).
@@ -129,7 +129,7 @@ struct AccessInfoToken {
 /// export to classify the pointer through [`resolve`] rather than assuming an
 /// `OBJECT_HEADER` precedes it.
 #[repr(C)]
-pub struct DriverToken {
+pub(crate) struct DriverToken {
     _magic: u64,
 }
 
@@ -150,15 +150,15 @@ unsafe impl object::TypedBody for TokenBody {
 }
 
 crate::define_right!(TokenBody =>
-    pub struct TokenAssignPrimary = 0x0001;
-    pub struct TokenDuplicate = 0x0002;
-    pub struct TokenImpersonate = 0x0004;
-    pub struct TokenQuery = 0x0008;
-    pub struct TokenQuerySource = 0x0010;
-    pub struct TokenAdjustPrivileges = 0x0020;
-    pub struct TokenAdjustGroups = 0x0040;
-    pub struct TokenAdjustDefault = 0x0080;
-    pub struct TokenAdjustSessionId = 0x0100;
+    pub(crate) struct TokenAssignPrimary = 0x0001;
+    pub(crate) struct TokenDuplicate = 0x0002;
+    pub(crate) struct TokenImpersonate = 0x0004;
+    pub(crate) struct TokenQuery = 0x0008;
+    pub(crate) struct TokenQuerySource = 0x0010;
+    pub(crate) struct TokenAdjustPrivileges = 0x0020;
+    pub(crate) struct TokenAdjustGroups = 0x0040;
+    pub(crate) struct TokenAdjustDefault = 0x0080;
+    pub(crate) struct TokenAdjustSessionId = 0x0100;
 );
 
 // SAFETY: `TokenBody` is `Sync` and never mutated without interior synchronization:
@@ -169,7 +169,7 @@ unsafe impl object::SafeBody for TokenBody {}
 
 /// Result of classifying a driver-facing `PACCESS_TOKEN` pointer via
 /// [`DriverToken::classify`].
-pub enum TokenKind<'a> {
+pub(crate) enum TokenKind<'a> {
     /// A real kernel `TOKEN_TYPE` object body (`MAGIC_REAL`).
     Real(&'a TokenBody),
     /// A caller-owned pseudo-token buffer from [`SeTokenFromAccessInformation`]
@@ -185,7 +185,7 @@ impl DriverToken {
     /// # Safety
     /// `ptr` is null, a live `TOKEN_TYPE` body, or a buffer initialized by
     /// [`SeTokenFromAccessInformation`].
-    pub unsafe fn classify<'a>(ptr: *mut Self) -> Option<TokenKind<'a>> {
+    pub(crate) unsafe fn classify<'a>(ptr: *mut Self) -> Option<TokenKind<'a>> {
         if ptr.is_null() {
             return None;
         }
@@ -215,13 +215,13 @@ static NEXT_LUID: AtomicU64 = AtomicU64::new(1000);
 
 /// A number no other call returns until the machine stops: what names
 /// a token, a change to one, or an open in progress.
-pub fn allocate_luid() -> u64 {
+pub(crate) fn allocate_luid() -> u64 {
     NEXT_LUID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A token object holding `token`, with one reference: the caller's.
 /// The token is given its own id and modification id.
-pub fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
+pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
@@ -355,7 +355,7 @@ pub(super) fn filter_token_core(
 /// `existing_token` is a live referenced token object (or pseudo-token, which is
 /// rejected with `STATUS_INVALID_PARAMETER`); `new_token` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeFilterToken(
+pub(crate) unsafe extern "C" fn SeFilterToken(
     existing_token: *mut DriverToken,
     flags: u32,
     sids_to_disable: *const c_void,
@@ -393,61 +393,61 @@ pub unsafe extern "C" fn SeFilterToken(
 impl TokenBody {
     /// Immutable base [`Token`] of this `TOKEN_TYPE` object.
     #[inline]
-    pub fn token(&self) -> &Token {
+    pub(crate) fn token(&self) -> &Token {
         &self.token
     }
 
     /// Read this token's session ID.
     #[inline]
-    pub fn session_id(&self) -> u32 {
+    pub(crate) fn session_id(&self) -> u32 {
         self.defaults.lock().session_id
     }
 
     /// Update this token's session ID (`TokenSessionId`).
     #[inline]
-    pub fn set_session_id(&self, session_id: u32) {
+    pub(crate) fn set_session_id(&self, session_id: u32) {
         self.defaults.lock().session_id = session_id;
     }
 
     /// Update this token's mandatory policy (`TokenMandatoryPolicy`).
     #[inline]
-    pub fn set_mandatory_policy(&self, policy: u32) {
+    pub(crate) fn set_mandatory_policy(&self, policy: u32) {
         self.defaults.lock().mandatory_policy = policy;
     }
 
     /// Update this token's UIAccess flag (`TokenUIAccess`).
     #[inline]
-    pub fn set_ui_access(&self, ui_access: u32) {
+    pub(crate) fn set_ui_access(&self, ui_access: u32) {
         self.defaults.lock().ui_access = ui_access;
     }
 
     /// Update this token's virtualization flag (`TokenVirtualizationEnabled`).
     #[inline]
-    pub fn set_virtualization_enabled(&self, enabled: u32) {
+    pub(crate) fn set_virtualization_enabled(&self, enabled: u32) {
         self.defaults.lock().virtualization_enabled = enabled;
     }
 
     /// Update this token's `TokenVirtualizationAllowed` flag.
     #[inline]
-    pub fn set_virtualization_allowed(&self, val: u32) {
+    pub(crate) fn set_virtualization_allowed(&self, val: u32) {
         self.defaults.lock().virtualization_allowed = val;
     }
 
     /// Update this token's originating logon session (`TokenOrigin`).
     #[inline]
-    pub fn set_origin(&self, origin: u64) {
+    pub(crate) fn set_origin(&self, origin: u64) {
         self.defaults.lock().origin = origin;
     }
 
     /// Read this token's originating logon session (`TokenOrigin`).
     #[inline]
-    pub fn origin(&self) -> u64 {
+    pub(crate) fn origin(&self) -> u64 {
         self.defaults.lock().origin
     }
 
     /// Record the parent `TokenId` and inherited `TokenOrigin` for a derived
     /// token (duplicated, filtered, or LowBox).
-    pub fn set_parent(&self, parent_token_id: u64, origin: u64) {
+    pub(crate) fn set_parent(&self, parent_token_id: u64, origin: u64) {
         let mut d = self.defaults.lock();
         d.parent_token_id = parent_token_id;
         if origin != 0 {
@@ -460,7 +460,7 @@ impl TokenBody {
     /// requiring `SeAssignPrimaryTokenPrivilege` (same logon session,
     /// originating logon session equals caller's logon session, or derived
     /// directly from `self`).
-    pub fn is_child_or_sibling(&self, target: &TokenBody) -> bool {
+    pub(crate) fn is_child_or_sibling(&self, target: &TokenBody) -> bool {
         let caller_auth = self.token.authentication_id;
         if target.token.authentication_id == caller_auth {
             return true;
@@ -474,13 +474,13 @@ impl TokenBody {
 
     /// Read the authentication LUID (`AuthenticationId`) of this token.
     #[inline]
-    pub fn authentication_id(&self) -> u64 {
+    pub(crate) fn authentication_id(&self) -> u64 {
         self.token.authentication_id
     }
 
     /// Atomically check whether `luid` is currently enabled in this token
     /// (reflecting live `NtAdjustPrivilegesToken` updates).
-    pub fn privilege_enabled(&self, luid: u64) -> bool {
+    pub(crate) fn privilege_enabled(&self, luid: u64) -> bool {
         if luid < 64 {
             (self.enabled_privileges.load(Ordering::Acquire) & (1u64 << luid)) != 0
         } else {
@@ -491,7 +491,7 @@ impl TokenBody {
     /// Atomically lower (or keep equal) the token's mandatory integrity RID via
     /// CAS when `allow_raise` is false; if `allow_raise` is true, unconditionally
     /// stores `new_rid`. Returns `false` if `!allow_raise && new_rid > cur_rid`.
-    pub fn try_set_integrity_rid(&self, new_rid: u32, allow_raise: bool) -> bool {
+    pub(crate) fn try_set_integrity_rid(&self, new_rid: u32, allow_raise: bool) -> bool {
         let atom = &self.integrity_rid;
         if allow_raise {
             atom.store(new_rid, Ordering::Release);
@@ -514,7 +514,7 @@ impl TokenBody {
     /// (its user or a live group with `SE_GROUP_OWNER` and not deny-only, or
     /// any SID when `allow_arbitrary` is true) and update `TokenOwner` under
     /// `self.defaults.lock()`, dropping any replaced `Arc` outside the lock.
-    pub fn try_set_owner(&self, sid: nk_se::Sid, allow_arbitrary: bool) -> bool {
+    pub(crate) fn try_set_owner(&self, sid: nk_se::Sid, allow_arbitrary: bool) -> bool {
         const SE_GROUP_OWNER: u32 = nk_se::token::SE_GROUP_OWNER;
         let next = alloc::sync::Arc::new(sid);
         let old = {
@@ -542,7 +542,7 @@ impl TokenBody {
     }
 
     /// Apply a decoded [`nk_se::information::TokenSet`] mutation to this token.
-    pub fn apply_set(
+    pub(crate) fn apply_set(
         &self,
         op: nk_se::information::TokenSet,
         allow_raise_integrity: bool,
@@ -577,7 +577,7 @@ impl TokenBody {
 
     /// Update the token's default primary group SID (`TokenPrimaryGroup`),
     /// dropping any replaced value outside the spinlock.
-    pub fn set_primary_group(&self, sid: nk_se::Sid) {
+    pub(crate) fn set_primary_group(&self, sid: nk_se::Sid) {
         let next = alloc::sync::Arc::new(sid);
         let old = self.defaults.lock().primary_group.replace(next);
         drop(old);
@@ -585,26 +585,26 @@ impl TokenBody {
 
     /// Update the token's default DACL (`TokenDefaultDacl`), dropping any
     /// replaced value outside the spinlock.
-    pub fn set_default_dacl(&self, dacl: Option<nk_se::Acl>) {
+    pub(crate) fn set_default_dacl(&self, dacl: Option<nk_se::Acl>) {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
         drop(old);
     }
 
     /// This token's unique `TokenId` LUID.
-    pub fn token_id(&self) -> u64 {
+    pub(crate) fn token_id(&self) -> u64 {
         self.token.token_id
     }
 
     /// Update the token's UAC linked token (`TokenLinkedToken`) by weak
     /// `TokenId` LUID so mutual UAC pairs never form strong reference cycles.
-    pub fn set_linked_token(&self, linked_id: Option<u64>) {
+    pub(crate) fn set_linked_token(&self, linked_id: Option<u64>) {
         self.defaults.lock().linked_token_id = linked_id;
     }
 
     /// Upgrade and return a counted reference to this token's linked token, if
     /// it is still live.
-    pub fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
+    pub(crate) fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
         let id = self.defaults.lock().linked_token_id?;
         let untyped = {
             let reg = TOKEN_REGISTRY.lock();
@@ -620,7 +620,7 @@ impl TokenBody {
 
     /// Update the token's per-token audit policy blob (`TokenAuditPolicy`),
     /// dropping any replaced buffer outside the spinlock.
-    pub fn set_audit_policy(&self, policy: Option<alloc::vec::Vec<u8>>) {
+    pub(crate) fn set_audit_policy(&self, policy: Option<alloc::vec::Vec<u8>>) {
         let next = policy.map(alloc::sync::Arc::new);
         let old = core::mem::replace(&mut self.defaults.lock().audit_policy, next);
         drop(old);
@@ -629,7 +629,7 @@ impl TokenBody {
     /// Build a cloned `Token` snapshot reflecting live mutable defaults,
     /// `enabled_privileges`, `group_attrs`, `integrity_rid`, and default SD
     /// overrides.
-    pub fn snapshot(&self) -> Token {
+    pub(crate) fn snapshot(&self) -> Token {
         let mut tok = self.token.clone();
         let mask = self.enabled_privileges.load(Ordering::Acquire);
         for p in &mut tok.privileges {
@@ -691,7 +691,7 @@ impl TokenBody {
 
     /// Create a restricted copy of `self` using already-captured SID and
     /// privilege lists, propagating parent/origin metadata.
-    pub fn filter(
+    pub(crate) fn filter(
         &self,
         flags: u32,
         sids_to_disable: &[nk_se::Sid],
@@ -769,7 +769,7 @@ impl TokenBody {
     /// Adjust group enablement on this token (`NtAdjustGroupsToken`).
     /// Validates mandatory-group constraints and optional `prev_buf_cap` before
     /// mutating any group slot.
-    pub fn adjust_groups(
+    pub(crate) fn adjust_groups(
         &self,
         reset_to_default: bool,
         reqs: &[(nk_se::Sid, u32)],
@@ -886,7 +886,7 @@ impl TokenBody {
     /// buffer is large enough BEFORE atomically committing the new privilege
     /// mask; on [`AdjustPrivilegesOutcome::BufferTooSmall`], no privileges are
     /// modified.
-    pub fn adjust_privileges(
+    pub(crate) fn adjust_privileges(
         &self,
         disable_all: bool,
         reqs: &[(u64, u32)],
@@ -955,7 +955,7 @@ impl TokenBody {
     /// Create a new token object that is a copy of `self`, of type `new_type`
     /// at `level` (`Token::duplicate`), with one reference owned by the
     /// returned [`object::ObRef`]. `None` without memory.
-    pub fn duplicate(
+    pub(crate) fn duplicate(
         &self,
         new_type: TokenType,
         level: u32,
@@ -973,7 +973,7 @@ impl TokenBody {
 /// Snapshot the current thread's effective token (client impersonation token if
 /// impersonating, else current process's primary token). Returns `None` only
 /// during early boot before `PsInitialSystemProcess` exists.
-pub fn snapshot_current_effective() -> Option<Token> {
+pub(crate) fn snapshot_current_effective() -> Option<Token> {
     if let Some(cur) = crate::ke::thread::CurrentThread::get() {
         let (tok, imp_level) = cur.effective_token()?;
         let mut snap = tok.snapshot();
@@ -998,10 +998,10 @@ pub fn snapshot_current_effective() -> Option<Token> {
 }
 
 /// Return value of [`TokenBody::adjust_groups`]: `(changed_previous_states, all_assigned)`.
-pub type AdjustedGroups = (alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)>, bool);
+pub(crate) type AdjustedGroups = (alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)>, bool);
 
 /// Outcome of [`TokenBody::adjust_groups`].
-pub enum AdjustGroupsOutcome {
+pub(crate) enum AdjustGroupsOutcome {
     /// Mutation succeeded; contains `(changed_previous_states, all_assigned, needed_bytes)`.
     Applied(AdjustedGroups, u32),
     /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
@@ -1012,10 +1012,10 @@ pub enum AdjustGroupsOutcome {
 }
 
 /// Changed privilege list plus whether every requested privilege was held.
-pub type AdjustedPrivileges = (alloc::vec::Vec<(u64, u32)>, bool);
+pub(crate) type AdjustedPrivileges = (alloc::vec::Vec<(u64, u32)>, bool);
 
 /// Outcome of [`TokenBody::adjust_privileges`].
-pub enum AdjustPrivilegesOutcome {
+pub(crate) enum AdjustPrivilegesOutcome {
     /// Mutation succeeded; contains `(changed_previous_states, all_assigned)` and `needed_bytes`.
     Applied(AdjustedPrivileges, u32),
     /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
@@ -1093,7 +1093,7 @@ unsafe fn parse_sid_hash(
 /// `info` points to a readable `TOKEN_ACCESS_INFORMATION` whose non-null
 /// sub-pointers (`SidHash`, `RestrictedSidHash`, `Privileges`) are valid for
 /// the counts they state.
-pub unsafe fn from_access_info(
+pub(crate) unsafe fn from_access_info(
     info: *const TOKEN_ACCESS_INFORMATION,
 ) -> Option<(Token, Option<Token>)> {
     if info.is_null() {
@@ -1176,7 +1176,7 @@ pub unsafe fn from_access_info(
 /// # Safety
 /// `ptr` is a live `TOKEN_TYPE` body or a buffer initialized by
 /// `SeTokenFromAccessInformation`.
-pub unsafe fn resolve(ptr: *mut DriverToken) -> Option<(Token, Option<Token>)> {
+pub(crate) unsafe fn resolve(ptr: *mut DriverToken) -> Option<(Token, Option<Token>)> {
     // SAFETY: per the contract.
     match unsafe { DriverToken::classify(ptr) }? {
         TokenKind::Real(tb) => Some((tb.snapshot(), None)),
@@ -1192,7 +1192,7 @@ pub unsafe fn resolve(ptr: *mut DriverToken) -> Option<(Token, Option<Token>)> {
 /// is null or writable for `token_buf_size` bytes; `required_size` is null or
 /// writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeTokenFromAccessInformation(
+pub(crate) unsafe extern "C" fn SeTokenFromAccessInformation(
     access_info: *const TOKEN_ACCESS_INFORMATION,
     token_buf: *mut DriverToken,
     token_buf_size: u32,
@@ -1226,21 +1226,21 @@ pub unsafe extern "C" fn SeTokenFromAccessInformation(
 static ANONYMOUS: nk_ke::BootOnce<object::ObRef<TokenBody>> = nk_ke::BootOnce::new();
 
 /// Make the anonymous logon's token. Called once, before any driver.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let token = create(Token::anonymous()).ok_or("no memory for the anonymous token")?;
     ANONYMOUS.init(token);
     Ok(())
 }
 
 /// The anonymous logon's token: an object that is never freed.
-pub fn anonymous() -> *mut TokenBody {
+pub(crate) fn anonymous() -> *mut TokenBody {
     ANONYMOUS
         .try_get()
         .map_or(core::ptr::null_mut(), |r| r.as_ptr())
 }
 
 /// Counted [`object::ObRef`] to the immortal anonymous logon token.
-pub fn anonymous_ref() -> Option<object::ObRef<TokenBody>> {
+pub(crate) fn anonymous_ref() -> Option<object::ObRef<TokenBody>> {
     ANONYMOUS.try_get().cloned()
 }
 
@@ -1248,7 +1248,7 @@ pub fn anonymous_ref() -> Option<object::ObRef<TokenBody>> {
 /// [`object::ObRef`] references to the process's primary token and any active
 /// client impersonation token and releasing both automatically on drop.
 #[must_use]
-pub struct SubjectContext {
+pub(crate) struct SubjectContext {
     primary: Option<object::ObRef<TokenBody>>,
     client: Option<(object::ObRef<TokenBody>, u32)>,
 }
@@ -1256,7 +1256,7 @@ pub struct SubjectContext {
 impl SubjectContext {
     /// Capture the calling thread's subject context (primary token plus active
     /// impersonation token and level, if any).
-    pub fn capture() -> Self {
+    pub(crate) fn capture() -> Self {
         let cur_thread = crate::ke::thread::current();
         let cur_proc = process::current_ptr();
         let primary = if cur_proc.is_null() {
@@ -1276,7 +1276,7 @@ impl SubjectContext {
 
     /// Effective token the subject acts with: client impersonation token when
     /// impersonating, else the process primary token.
-    pub fn effective(&self) -> Option<&object::ObRef<TokenBody>> {
+    pub(crate) fn effective(&self) -> Option<&object::ObRef<TokenBody>> {
         self.client
             .as_ref()
             .map(|(tok, _)| tok)
@@ -1284,12 +1284,12 @@ impl SubjectContext {
     }
 
     /// Active impersonation level when impersonating (`None` for primary token).
-    pub fn impersonation_level(&self) -> Option<u32> {
+    pub(crate) fn impersonation_level(&self) -> Option<u32> {
         self.client.as_ref().map(|(_, level)| *level)
     }
 
     /// Snapshot the effective token for `nk_se` access and privilege checks.
-    pub fn effective_snapshot(&self) -> Option<Token> {
+    pub(crate) fn effective_snapshot(&self) -> Option<Token> {
         self.effective().map(|t| t.snapshot())
     }
 }
@@ -1316,7 +1316,7 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken,
 /// # Safety
 /// `context` is a captured subject context, not released: its tokens are
 /// referenced for as long as the returned borrow is used.
-pub unsafe fn effective_body<'a>(
+pub(crate) unsafe fn effective_body<'a>(
     context: *const SECURITY_SUBJECT_CONTEXT,
 ) -> Option<&'a TokenBody> {
     // SAFETY: per the contract.
@@ -1337,7 +1337,7 @@ pub unsafe fn effective_body<'a>(
 /// `thread` is null or a live `ETHREAD`; `process` is null or a live `EPROCESS`;
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeCaptureSubjectContextEx(
+pub(crate) unsafe extern "C" fn SeCaptureSubjectContextEx(
     thread: *mut crate::ke::thread::Thread,
     process: *mut process::Process,
     context: *mut SECURITY_SUBJECT_CONTEXT,
@@ -1386,7 +1386,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
 ///
 /// # Safety
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
-pub unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
+pub(crate) unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     // SAFETY: current thread and process are live.
     unsafe {
         SeCaptureSubjectContextEx(
@@ -1403,7 +1403,7 @@ pub unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_
 /// # Safety
 /// `context` was filled in by [`SeCaptureSubjectContext`] and not
 /// released since.
-pub unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
+pub(crate) unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     // SAFETY: per the contract: the tokens are the ones referenced
     // there.
     unsafe {
@@ -1428,7 +1428,7 @@ pub unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_
 ///
 /// # Safety
 /// `context` is a captured subject context.
-pub unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
+pub(crate) unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     enter_critical_region();
     // SAFETY: per the contract.
     if !unsafe { tokens(context) }.0.is_null() {
@@ -1441,7 +1441,7 @@ pub unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CON
 ///
 /// # Safety
 /// `context` is a captured subject context the calling thread locked.
-pub unsafe extern "C" fn SeUnlockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
+pub(crate) unsafe extern "C" fn SeUnlockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     leave_critical_region();
     // SAFETY: per the contract.
     if !unsafe { tokens(context) }.0.is_null() {
@@ -1462,7 +1462,7 @@ pub unsafe extern "C" fn SeUnlockSubjectContext(context: *mut SECURITY_SUBJECT_C
 /// # Safety
 /// `state` is writable for an `ACCESS_STATE` and `aux` for an
 /// `AUX_ACCESS_DATA`; `mapping` is null or points to a mapping.
-pub unsafe extern "C" fn SeCreateAccessState(
+pub(crate) unsafe extern "C" fn SeCreateAccessState(
     state: *mut ACCESS_STATE,
     aux: *mut AUX_ACCESS_DATA,
     desired: u32,
@@ -1518,7 +1518,7 @@ pub unsafe extern "C" fn SeCreateAccessState(
 /// # Safety
 /// `state` was set up by `SeCreateAccessState` and not deleted since;
 /// what it points to is as the routines that fill it left it.
-pub unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
+pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
     // SAFETY: per the contract: each pointer is null or a pool block
     // the state owns.
     unsafe {
@@ -1557,7 +1557,7 @@ const TAG_INFORMATION: u32 = u32::from_le_bytes(*b"Se  ");
 ///
 /// # Safety
 /// `token` is a token object the caller holds a reference to.
-pub unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
+pub(crate) unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
     if token.is_null() {
         return TokenType::Primary as u32;
     }
@@ -1577,7 +1577,7 @@ pub unsafe extern "C" fn SeTokenType(token: *mut DriverToken) -> u32 {
 /// # Safety
 /// `token` is a token object the caller holds a reference to;
 /// `information` is writable for a pointer.
-pub unsafe extern "C" fn SeQueryInformationToken(
+pub(crate) unsafe extern "C" fn SeQueryInformationToken(
     token: *mut DriverToken,
     class: u32,
     information: *mut *mut c_void,
@@ -1629,7 +1629,7 @@ pub unsafe extern "C" fn SeQueryInformationToken(
 /// # Safety
 /// `token` is a live token object; `session_id` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeQuerySessionIdToken(
+pub(crate) unsafe extern "C" fn SeQuerySessionIdToken(
     token: *mut DriverToken,
     session_id: *mut u32,
 ) -> NTSTATUS {
@@ -1654,7 +1654,7 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
 /// # Safety
 /// `token` is null or a live token object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
+pub(crate) unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
     token: *mut DriverToken,
     session_id: u32,
 ) -> NTSTATUS {
@@ -1672,7 +1672,7 @@ pub unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
 /// # Safety
 /// `token` is a live token object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
+pub(crate) unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
     if token.is_null() {
         return 0;
     }
@@ -1694,7 +1694,7 @@ pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
 /// # Safety
 /// `token` is a live token object.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut DriverToken) -> u32 {
+pub(crate) unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut DriverToken) -> u32 {
     if token.is_null() {
         return 0;
     }
@@ -1712,7 +1712,7 @@ pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut DriverToken) -> u
 /// # Safety
 /// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlIsSandboxedToken(
+pub(crate) unsafe extern "C" fn RtlIsSandboxedToken(
     subject_context: *const SECURITY_SUBJECT_CONTEXT,
     access_mode: i8,
 ) -> u8 {
@@ -1734,7 +1734,7 @@ pub unsafe extern "C" fn RtlIsSandboxedToken(
 /// # Safety
 /// `process` is a live `EPROCESS`; `image_file_name` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeLocateProcessImageName(
+pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
     process: *mut process::Process,
     image_file_name: *mut *mut UNICODE_STRING,
 ) -> NTSTATUS {
@@ -1784,7 +1784,7 @@ mod embedded_tests {
     ///
     /// # Safety
     /// `body` is an object the caller holds a reference to.
-    pub unsafe fn references(body: *mut u8) -> i64 {
+    pub(crate) unsafe fn references(body: *mut u8) -> i64 {
         // SAFETY: per the contract.
         unsafe {
             let count = object::reference(body) - 1;
@@ -1794,7 +1794,7 @@ mod embedded_tests {
     }
 
     /// The System process's token, found the way a binary finds it.
-    pub fn token_test() -> Result<(), &'static str> {
+    pub(crate) fn token_test() -> Result<(), &'static str> {
         use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
         // SAFETY: the System process lives for ever, and holds its token.
         unsafe {
@@ -1874,4 +1874,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

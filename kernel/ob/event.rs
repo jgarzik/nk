@@ -1079,7 +1079,7 @@ fn create_io_event(
 /// `event_name` is null (unnamed event) or points to a readable `UNICODE_STRING`;
 /// `event_handle` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateNotificationEvent(
+pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
     event_name: *const nk_ntabi::io::UNICODE_STRING,
     event_handle: *mut Handle,
 ) -> *mut nk_ntabi::ke::KEVENT {
@@ -1113,7 +1113,7 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
 /// # Safety
 /// `event_name` is null or a readable `UNICODE_STRING`; `event_handle` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateSynchronizationEvent(
+pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
     event_name: *const nk_ntabi::io::UNICODE_STRING,
     event_handle: *mut Handle,
 ) -> *mut nk_ntabi::ke::KEVENT {
@@ -1150,7 +1150,7 @@ mod embedded_tests {
     /// Events made and waited on through handles, as a driver does it, and
     /// the other things a handle can be waited on for. Returns the waits
     /// made.
-    pub fn self_test() -> Result<u32, &'static str> {
+    pub(crate) fn self_test() -> Result<u32, &'static str> {
         use crate::ke::{thread, time};
         const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
         let attributes = |flags: u32| OBJECT_ATTRIBUTES {
@@ -1364,4 +1364,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;
