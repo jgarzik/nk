@@ -65,7 +65,7 @@ where the host can unit-test it.
   from `make dist` (no Windows binaries in them).
 
 - Locks: `doc/LOCKING.md` states the rank bands and cross-subsystem rules
-  (`kernel/ke/spinlock.rs` is the authoritative rank list); update
+  (`kernel/kcore/spinlock.rs` is the authoritative rank list); update
   `doc/LOCKING.md` whenever rank bands or cross-subsystem ordering rules change.
 
 Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`. Tests: `doc/TESTING.md`.

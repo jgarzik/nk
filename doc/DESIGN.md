@@ -55,9 +55,9 @@ flowchart TB
     end
 
     subgraph NK["nkkrnl.exe (ntoskrnl.exe + hal.dll)"]
-        SVC["kernel/svc — SSDT (471) & Shadow SSDT (1,316), PreviousMode, capture"]
+        SVC["kernel/syscall — SSDT (471) & Shadow SSDT (1,316), PreviousMode, capture"]
         EXP["kernel/export — PE export table, API sets, named traps"]
-        SUB["kernel/* — ke · ex · mm · ob · io · cc · fsrtl · pnp · po · ps · se · cm · alpc · tm · rtl · hal · ldr · kd"]
+        SUB["kernel/* — kcore · executive · memory · object · io · cache · fsrtl · pnp · power · process · security · registry · alpc · transaction · rtl · hal · loader · debug"]
         LIB["lib/* — pure no_std state machines, parsers & lib/ntabi layouts (host-tested)"]
         ARCH["kernel/arch/{x86_64,aarch64} — traps, paging, APIC/GIC, context switch, SEH, SMP"]
     end
@@ -75,7 +75,7 @@ flowchart TB
 - `boot/` — `nkload`, the UEFI loader ([BOOT.md](BOOT.md)).
 - `kernel/main.rs` — boot sequence and handoff to the System thread.
 - `kernel/arch/{x86_64,aarch64}/` — all CPU-specific code (the only place `#[cfg(target_arch)]` belongs).
-- `kernel/<part>/` — one directory per NT subsystem (`ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `pnp`, `po`, `ps`, `se`, `cm`, `alpc`, `tm`, `rtl`, `etw`, `whea`, `svc`, `hal`, `ldr`, `kd`) plus `kernel/export/`, `kernel/rt.rs`, and `kernel/selftest/`.
+- `kernel/<part>/` — one directory per NT subsystem (`kcore`, `executive`, `memory`, `object`, `io`, `cache`, `fsrtl`, `pnp`, `power`, `process`, `security`, `registry`, `alpc`, `transaction`, `rtl`, `tracing`, `hwerror`, `syscall`, `hal`, `loader`, `debug`) plus `kernel/export/`, `kernel/rt.rs`, and `kernel/selftest/`.
 - `lib/` — pure `no_std` crates mirroring `kernel/<part>/` plus `ntabi`, `pe`, `pdb`, `unwind`, `apiset`, `nls`, `acpi`, `bootinfo`, `oracle`, `disk`, and `selftest`. Anything that does not touch hardware lives here and runs under host `cargo test`.
 - `user/` — `no_std` Rust user-mode test harnesses (`nkt`, `nkwin`, `nkws`, `nkgui`, `nkcon`) run identically on NK and reference Windows 10.
 - `tools/`, `fixtures/`, `ledger/`, `oracle/` — gates, QEMU harness, disk verifiers, fixture/corpus fetchers, compatibility ledger, and Windows VM oracle.
@@ -102,12 +102,12 @@ Early initialization (`kernel/main.rs`) runs on processor 0 with interrupts mask
 
 | Range | Contents |
 | --- | --- |
-| `0x0000_0000_0001_0000` .. `0x0000_7FFF_FFFF_0000` | Per-process user half (`mm::space::AddressSpace`): VAD tree (private, COW, `PAGE_GUARD`, mapped/image views) and read-only `KUSER_SHARED_DATA` at `0x7FFE_0000`. In the System process only, UEFI runtime regions remain identity-mapped for firmware calls (`NK` never calls `SetVirtualAddressMap`). Page zero is always unmapped. |
+| `0x0000_0000_0001_0000` .. `0x0000_7FFF_FFFF_0000` | Per-process user half (`memory::space::AddressSpace`): VAD tree (private, COW, `PAGE_GUARD`, mapped/image views) and read-only `KUSER_SHARED_DATA` at `0x7FFE_0000`. In the System process only, UEFI runtime regions remain identity-mapped for firmware calls (`NK` never calls `SetVirtualAddressMap`). Page zero is always unmapped. |
 | `0xFFFF_8000_0000_0000` + phys | Direct physical map: 2 MiB non-executable blocks (device memory outside RAM). |
 | `0xFFFF_F780_0000_0000` | `KUSER_SHARED_DATA` (one page, Windows' fixed kernel VA). |
 | `0xFFFF_F800_0000_0000` | `nkkrnl.exe` image: 4 KiB pages with per-section protections. |
-| `0xFFFF_F880_0000_0000` .. `0xFFFF_F900_0000_0000` | Dynamic kernel mappings (`mm::map`): driver images, read-only image views, guarded kernel stacks, MDL system mappings, system-cache views. |
-| `0xFFFF_F900_0000_0000` .. `0xFFFF_F980_0000_0000` | Per-session space on x86-64 (PML4 slot 498, `mm::session`): session-mapped views, Win32k session heaps, and session driver images (`win32k*.sys`, `cdd.dll` at `0xFFFF_F940_0000_0000..`). |
+| `0xFFFF_F880_0000_0000` .. `0xFFFF_F900_0000_0000` | Dynamic kernel mappings (`memory::map`): driver images, read-only image views, guarded kernel stacks, MDL system mappings, system-cache views. |
+| `0xFFFF_F900_0000_0000` .. `0xFFFF_F980_0000_0000` | Per-session space on x86-64 (PML4 slot 498, `memory::session`): session-mapped views, Win32k session heaps, and session driver images (`win32k*.sys`, `cdd.dll` at `0xFFFF_F940_0000_0000..`). |
 
 Every non-System process owns its own low-half page-table root (`CR3` sharing high-half PML4 slots `256..512` from `SYSTEM_CR3` on x86-64; `TTBR0_EL1` on arm64), handle table, and VAD tree.
 
@@ -118,35 +118,35 @@ Every non-System process owns its own low-half page-table root (`CR3` sharing hi
 Each document under `doc/design/` follows a uniform structure: **Purpose & Boundary**, **Architecture & Flows**, **Key Design Decisions & Invariants**, **Departures from Windows & Limits**, and **Pointers**.
 
 ### Execution, Memory & Core Executive
-- [Memory (`mm`)](design/memory.md) — Frames, PFN database, kernel pool, VADs, page faults, working-set trimming, mapped-page writer, disk paging files, and `SEC_IMAGE`.
-- [Processors, Interrupts & Time (`ke`, `arch`)](design/processors.md) — Per-CPU PCR, AP bring-up, IPIs, clocks, entropy folding, and extended FPU/XSTATE context.
-- [Threads, Scheduling & Queues (`ke`)](design/threads.md) — Preemptive SMP scheduler, waits, mutexes, `KQUEUE`, APCs, DPCs, timers, stack expansion, and work items.
-- [Processes, Jobs & User-Mode Bootstrap (`ps`)](design/processes.md) — `NtCreateUserProcess`, PEB/TEB, `ntdll` bootstrap, API-Set Schema v6, Ring 3 trap/APC/exception return, jobs, and silos.
-- [System Calls (`svc`)](design/syscalls.md) — `SYSCALL`/`SYSRETQ` flow, 471-entry SSDT, 1,316-entry Win32k shadow SSDT, `Nt*`/`Zw*` `PreviousMode` thunking, and user pointer capture.
-- [Exceptions & Unwinding (`ke::seh`, `unwind`)](design/exceptions.md) — PE `.pdata` unwinding, `ke::seh::call` guard taxonomy, and Ring 3 VEH/SEH dispatch.
-- [Executive Primitives (`ex`)](design/executive.md) — Push locks, `ERESOURCE`, `EX_TIMER`, lookaside & sequenced lists, rundown protection, and callbacks.
+- [Memory (`memory`)](design/memory.md) — Frames, PFN database, kernel pool, VADs, page faults, working-set trimming, mapped-page writer, disk paging files, and `SEC_IMAGE`.
+- [Processors, Interrupts & Time (`kcore`, `arch`)](design/processors.md) — Per-CPU PCR, AP bring-up, IPIs, clocks, entropy folding, and extended FPU/XSTATE context.
+- [Threads, Scheduling & Queues (`kcore`)](design/threads.md) — Preemptive SMP scheduler, waits, mutexes, `KQUEUE`, APCs, DPCs, timers, stack expansion, and work items.
+- [Processes, Jobs & User-Mode Bootstrap (`process`)](design/processes.md) — `NtCreateUserProcess`, PEB/TEB, `ntdll` bootstrap, API-Set Schema v6, Ring 3 trap/APC/exception return, jobs, and silos.
+- [System Calls (`syscall`)](design/syscalls.md) — `SYSCALL`/`SYSRETQ` flow, 471-entry SSDT, 1,316-entry Win32k shadow SSDT, `Nt*`/`Zw*` `PreviousMode` thunking, and user pointer capture.
+- [Exceptions & Unwinding (`kcore::seh`, `unwind`)](design/exceptions.md) — PE `.pdata` unwinding, `kcore::seh::call` guard taxonomy, and Ring 3 VEH/SEH dispatch.
+- [Executive Primitives (`executive`)](design/executive.md) — Push locks, `ERESOURCE`, `EX_TIMER`, lookaside & sequenced lists, rundown protection, and callbacks.
 - [Runtime Library (`rtl`)](design/rtl.md) — Strings, stack-only wildcard matching, balanced trees, bitmaps, range lists, and LZNT1/XPRESS compression.
 
 ### I/O, Storage, Filesystems & Transactions
 - [I/O Manager (`io`)](design/io.md) — Device stacks, VPB mounting, IRP lifecycle (sync/async/APC/IOCP/cancel), fast I/O, direct MDLs, scatter/gather, and RAW filesystem.
-- [Cache Manager (`cc`)](design/cc.md) — FS/Cc/Mm 3-way flow, shared cache maps, 256 KiB VACBs, multi-view `Obcb` pins, LSN log flushing, read-ahead, and lazy writer.
+- [Cache Manager (`cache`)](design/cache.md) — FS/Cc/Mm 3-way flow, shared cache maps, 256 KiB VACBs, multi-view `Obcb` pins, LSN log flushing, read-ahead, and lazy writer.
 - [File System Runtime Library (`fsrtl`)](design/fsrtl.md) — Cc/Mm lock acquisition protocol, oplocks, byte-range locks, directory change notify, MCBs, tunnel caches, ECPs, and overflow threads.
-- [Kernel Transaction Manager (`tm`)](design/tm.md) — TM/RM/Transaction/Enlistment hierarchy, 2PC state machine, freeze/thaw gating, and in-memory vs persistent-log boundary.
+- [Kernel Transaction Manager (`transaction`)](design/transactions.md) — TM/RM/Transaction/Enlistment hierarchy, 2PC state machine, freeze/thaw gating, and in-memory vs persistent-log boundary.
 
 ### Hardware, Platform, PnP & Power
 - [HAL & Platform Mediation (`hal`)](design/hal.md) — `HalDispatchTable`/`HalPrivateDispatchTable`, ACPI table/PM-register/AML mediation, UEFI runtime calls, and firmware variables.
 - [Devices, PCI, Interrupts & DMA (`io`, `hal`)](design/devices.md) — PCI config space, MMIO & write-combining, 3-layer interrupt routing, and `DMA_OPERATIONS`.
 - [Plug and Play (`pnp`)](design/pnp.md) — `DevNode` state machine, `ENGINE` serialization, resource assignment, surprise removal, and serialized notifications.
-- [Power Management (`po`)](design/power.md) — S0/D0 policy, `PoRequestPowerIrp`, PoFx transitions, and graceful shutdown sequencing.
+- [Power Management (`power`)](design/power.md) — S0/D0 policy, `PoRequestPowerIrp`, PoFx transitions, and graceful shutdown sequencing.
 
 ### Namespace, Security, Registry, IPC, Images & Win32
-- [Objects, References & Handles (`ob`)](design/objects.md) — Header/cookie layout, `ObRef`, parse procedures, namespace tree, handle tables, and `deletes_at_passive`.
-- [Security (`se`)](design/security.md) — Deduplicated security descriptor store, SDDL, tokens & impersonation, `SeAccessCheck`, and privileges.
-- [Registry (`cm`)](design/registry.md) — Hive + overlay layering, REGF v1.5 + `HvLE` atomic commit, key watches, and `RtlQueryRegistryValues`.
+- [Objects, References & Handles (`object`)](design/objects.md) — Header/cookie layout, `ObRef`, parse procedures, namespace tree, handle tables, and `deletes_at_passive`.
+- [Security (`security`)](design/security.md) — Deduplicated security descriptor store, SDDL, tokens & impersonation, `SeAccessCheck`, and privileges.
+- [Registry (`registry`)](design/registry.md) — Hive + overlay layering, REGF v1.5 + `HvLE` atomic commit, key watches, and `RtlQueryRegistryValues`.
 - [ALPC (`alpc`)](design/alpc.md) — Connection/communication ports, message & section-view passing, synchronous reply vs IOCP delivery, and CSR/SMSS/MSRPC integration.
-- [Kernel Image & Exports (`ldr`, `export`)](design/image.md) — PE kernel on UEFI targets, `.pdata` image views, export/API-set/ordinal resolution.
-- [Loading & Starting Drivers (`ldr`, `io::service`)](design/drivers.md) — Driver and export-library load/start/unload lifecycle, stack cookies, and boot service ordering.
+- [Kernel Image & Exports (`loader`, `export`)](design/image.md) — PE kernel on UEFI targets, `.pdata` image views, export/API-set/ordinal resolution.
+- [Loading & Starting Drivers (`loader`, `io::service`)](design/drivers.md) — Driver and export-library load/start/unload lifecycle, stack cookies, and boot service ordering.
 - [Window System, Sessions & Console (`win32k`, `condrv`)](design/win32.md) — Session PML4[498] space, shadow SSDT, `KeUserModeCallback`, GOP/`dxgkrnl` display, and interactive `condrv` + `conhost` + USB HID pipeline.
-- [Tracing & WMI (`etw`, `io::wmi`)](design/tracing.md) — Lockless ETW provider handles and kernel-internal WMI query dispatch.
-- [System Info, WHEA & Diagnostics (`ex::sysinfo`, `whea`, `kd`)](design/system.md) — `NtQuery/SetSystemInformation` policy, WHEA error sources, bugchecks, and debug output.
+- [Tracing & WMI (`tracing`, `io::wmi`)](design/tracing.md) — Lockless ETW provider handles and kernel-internal WMI query dispatch.
+- [System Info, WHEA & Diagnostics (`executive::sysinfo`, `hwerror`, `debug`)](design/system.md) — `NtQuery/SetSystemInformation` policy, WHEA error sources, bugchecks, and debug output.
 - [What Is Absent](design/absent.md) — Stubbed/absent NT services, exact contract answers, and named traps policy.

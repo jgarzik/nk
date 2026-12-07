@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph NK["NK Kernel & HAL (nkkrnl.exe, stable Rust, no_std)"]
         ABI["PE Export Table · SSDT (471) & Shadow SSDT (1,316) · SEH/Unwind"]
-        CORE["kernel/* — Ke · Ex · Mm · Ob · Io · Cc · FsRtl · PnP · Po · Ps · Se · Cm · Alpc · Tm · Hal"]
+        CORE["kernel/* — kcore · executive · memory · object · io · cache · fsrtl · pnp · power · process · security · registry · alpc · transaction · hal"]
         LIB["lib/* — Pure no_std State Machines & ABI Layouts (host unit-tested)"]
         ARCH["kernel/arch/{x86_64,aarch64} — Traps · Paging · APIC/GIC · Context Switch · SMP"]
     end

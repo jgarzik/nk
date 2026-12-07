@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Verify `kernel/svc/services.tsv` against the pinned `ntdll.dll`.
+"""Verify `kernel/syscall/services.tsv` against the pinned `ntdll.dll`.
 
-Reads the committed 471-entry NT system-service table (`kernel/svc/services.tsv`),
+Reads the committed 471-entry NT system-service table (`kernel/syscall/services.tsv`),
 validates its structure, and — when `target/fixtures/ntdll.dll` (or an explicit
 PE path) is present — parses every exported `Nt*`/`Zw*` syscall stub
 (`4c 8b d1 b8 <imm32>`) and checks that every stub's number and name match the

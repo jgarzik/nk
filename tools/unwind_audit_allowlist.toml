@@ -1,5 +1,5 @@
 # Exact-equality allowlist for `tools/unwind_audit.py` (`make unwind-audit`).
-# Every non-wrapper direct caller of `ke::seh::call` / `nk_guarded_call`
+# Every non-wrapper direct caller of `kcore::seh::call` / `nk_guarded_call`
 # that holds a real Rust destructor across the call must be listed here.
 # New entries fail the audit; fixed entries must be removed so this list
 # only shrinks.

@@ -6,18 +6,18 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 `ex` provides driver-facing synchronization, memory-list, timer, rundown, callback, UUID, and kernel extension-host primitives built on top of `ke` and `mm`.
 
-- **Pure logic (`lib/ex/`):** push-lock bit transitions (`pushlock.rs`), `ERESOURCE` owner/waiter hand-over rules (`resource.rs`), `EX_SPIN_LOCK` bits (`spinlock.rs`), rundown word transitions (`rundown.rs`), lookaside argument checks (`lookaside.rs`), `EX_TIMER` parameter validation (`timer.rs`).
-- **Kernel glue (`kernel/ex/`):** `pushlock.rs`, `resource.rs`, `timer.rs`, `rundown.rs`, `spinlock.rs`, `lookaside.rs`, `slist.rs`, `uuid.rs`, `callback.rs`, `extension.rs`, `pcw.rs`, `timezone.rs`.
+- **Pure logic (`lib/executive/`):** push-lock bit transitions (`pushlock.rs`), `ERESOURCE` owner/waiter hand-over rules (`resource.rs`), `EX_SPIN_LOCK` bits (`spinlock.rs`), rundown word transitions (`rundown.rs`), lookaside argument checks (`lookaside.rs`), `EX_TIMER` parameter validation (`timer.rs`).
+- **Kernel glue (`kernel/executive/`):** `pushlock.rs`, `resource.rs`, `timer.rs`, `rundown.rs`, `spinlock.rs`, `lookaside.rs`, `slist.rs`, `uuid.rs`, `callback.rs`, `extension.rs`, `pcw.rs`, `timezone.rs`.
 
 ---
 
 ## Key Design Decisions & Invariants
 
-- **Push locks (`EX_PUSH_LOCK`, `kernel/ex/pushlock.rs`):** Driver owns the 64-bit lock word with Windows' exact bit encoding; NK mutates it only via atomic CAS. **Divergence from Windows:** instead of chaining stack waiter blocks through the driver's lock word, NK keeps waiter queues in its own ranked tables (`Rank::PushLock`, `Rank::PushLockAddr`), avoiding foreign-pointer chasing while preserving exact shared/exclusive fairness and wake semantics. Callers must enter a critical region themselves (matching Windows).
-- **Executive resources (`ERESOURCE`, `kernel/ex/resource.rs`):** State lives in the driver's `ERESOURCE` guarded by its internal `KSPIN_LOCK`. Waiter blocks live on waiting threads' stacks (no lazy event/semaphore pool allocations); owner tables grow/free *outside* the resource's spinlock. Supports shared/exclusive recursion, `ExConvertExclusiveToSharedLite`, owner pointers (`ExSetResourceOwnerPointer` with low two bits set for async I/O completion on another thread), and `ExEnterCriticalRegionAndAcquireResource{Exclusive,Shared}`. Releasing an unowned resource bugchecks (`RESOURCE_NOT_OWNED`).
-- **Executive timers (`EX_TIMER`, `kernel/ex/timer.rs`):** Drivers may only wait on an `EX_TIMER`'s address, so NK lays out `KTIMER` at offset 0 followed by NK's private DPC and retirement state.
+- **Push locks (`EX_PUSH_LOCK`, `kernel/executive/pushlock.rs`):** Driver owns the 64-bit lock word with Windows' exact bit encoding; NK mutates it only via atomic CAS. **Divergence from Windows:** instead of chaining stack waiter blocks through the driver's lock word, NK keeps waiter queues in its own ranked tables (`Rank::PushLock`, `Rank::PushLockAddr`), avoiding foreign-pointer chasing while preserving exact shared/exclusive fairness and wake semantics. Callers must enter a critical region themselves (matching Windows).
+- **Executive resources (`ERESOURCE`, `kernel/executive/resource.rs`):** State lives in the driver's `ERESOURCE` guarded by its internal `KSPIN_LOCK`. Waiter blocks live on waiting threads' stacks (no lazy event/semaphore pool allocations); owner tables grow/free *outside* the resource's spinlock. Supports shared/exclusive recursion, `ExConvertExclusiveToSharedLite`, owner pointers (`ExSetResourceOwnerPointer` with low two bits set for async I/O completion on another thread), and `ExEnterCriticalRegionAndAcquireResource{Exclusive,Shared}`. Releasing an unowned resource bugchecks (`RESOURCE_NOT_OWNED`).
+- **Executive timers (`EX_TIMER`, `kernel/executive/timer.rs`):** Drivers may only wait on an `EX_TIMER`'s address, so NK lays out `KTIMER` at offset 0 followed by NK's private DPC and retirement state.
   - **Safe retirement across CPUs (why 3× `dpc::flush`):** `ExDeleteTimer` can race a concurrent expiry on another CPU or run from inside the timer's own callback. `retire()` runs: `KeCancelTimer` -> `dpc::flush()` (drains any expiry/callback already in flight before the delete mark) -> `KeCancelTimer` (cancels any re-arming done by that callback) -> `dpc::flush()` -> `dpc::flush()` (drains any DPC queued during that second window) -> `pool::free` -> delete callback. Synchronous delete runs this inline; async delete offloads to a worker thread.
-- **Run-down protection (`kernel/ex/rundown.rs`):** Lock-free acquire/release at any IRQL using Windows' word encoding (holder count -> pointer to deleter's stack event block on rundown). Cache-aware variant stripes per-CPU counts on 64-byte cache lines; individual lines may go negative and only their sum is meaningful at rundown.
+- **Run-down protection (`kernel/executive/rundown.rs`):** Lock-free acquire/release at any IRQL using Windows' word encoding (holder count -> pointer to deleter's stack event block on rundown). Cache-aware variant stripes per-CPU counts on 64-byte cache lines; individual lines may go negative and only their sum is meaningful at rundown.
 - **Sequenced & lookaside lists (`slist.rs`, `lookaside.rs`):** `SLIST_HEADER` push/pop/flush execute as a single 16-byte CAS (`arch::swap_pair`) directly on driver memory. Lookaside lists (`ExInitializeNPagedLookasideList`, `ExInitializeLookasideListEx`) wrap `SLIST_HEADER` with caller-supplied or default pool alloc/free routines.
 - **Extension hosts & PCW (`extension.rs`, `pcw.rs`):** `ExRegisterExtension` binds a driver's function table under rundown protection into known Windows hosts: `pcw.sys` (host 1), `ksecdd.sys` (host 2), and `cng.sys` (host 3). `Pcw*` exports forward directly into host 1's table when registered, or return Windows' documented unregistered status otherwise. Unknown defined Windows hosts bugcheck by name; nonexistent hosts return `STATUS_NOT_FOUND`.
 - **Minor executive services:**
@@ -44,5 +44,5 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Pointers
 
-- Pure logic: `lib/ex/` (`pushlock.rs`, `resource.rs`, `rundown.rs`, `spinlock.rs`, `lookaside.rs`, `timer.rs`)
-- Kernel implementation: `kernel/ex/`
+- Pure logic: `lib/executive/` (`pushlock.rs`, `resource.rs`, `rundown.rs`, `spinlock.rs`, `lookaside.rs`, `timer.rs`)
+- Kernel implementation: `kernel/executive/`

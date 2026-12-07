@@ -12,7 +12,7 @@ Verifies:
      funclet (emitted by Rust 2024 for `extern "C"` nounwind barriers) is a
      verified abort-only pad calling exclusively `panic_cannot_unwind` /
      `panic_nounwind` (no arbitrary catch handlers).
-  2. Every non-wrapper direct caller of `nk_guarded_call` / `ke::seh::call` /
+  2. Every non-wrapper direct caller of `nk_guarded_call` / `kcore::seh::call` /
      `DriverCall::call` that holds a real Rust destructor (excluding verified
      abort-only `panic_cannot_unwind` / `panic_nounwind` pads) across the call
      is listed in `tools/unwind_audit_allowlist.toml`, with no stale entries.
@@ -40,7 +40,7 @@ FH3_MAGIC = 0x19930522
 MAX_ABORT_PAD_BYTES = 0x28
 
 WRAPPER_RE = re.compile(
-    r"^ke::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
+    r"^kcore::seh::(?:drop_on_unwind|with_undo|system_service)(?!::(?:run|undo)(?:$|::|<))(?:$|::|<)"
 )
 LEGACY_HASH_RE = re.compile(r"::h[0-9a-f]{16}$")
 DISAMBIGUATOR_RE = re.compile(r"(?<=[A-Za-z0-9_])\[[0-9a-f]{1,16}\]")
@@ -298,7 +298,7 @@ def load_allowlist(path: pathlib.Path) -> set[str]:
 def write_allowlist(path: pathlib.Path, entries: list[str]) -> None:
     lines = [
         "# Exact-equality allowlist for `tools/unwind_audit.py` (`make unwind-audit`).",
-        "# Every non-wrapper direct caller of `ke::seh::call` / `nk_guarded_call`",
+        "# Every non-wrapper direct caller of `kcore::seh::call` / `nk_guarded_call`",
         "# that holds a real Rust destructor across the call must be listed here.",
         "# New entries fail the audit; fixed entries must be removed so this list",
         "# only shrinks.",
@@ -531,12 +531,12 @@ def main(argv: list[str] | None = None) -> int:
     unexpected, stale = judge_allowlist(found, allowed)
     for sym in unexpected:
         print(
-            f"ERROR: new direct caller of ke::seh::call owns a real destructor across the call: {sym}",
+            f"ERROR: new direct caller of kcore::seh::call owns a real destructor across the call: {sym}",
             file=sys.stderr,
         )
     for sym in stale:
         print(
-            f"ERROR: stale entry in {args.allowlist} (no longer owns a destructor across ke::seh::call): {sym}",
+            f"ERROR: stale entry in {args.allowlist} (no longer owns a destructor across kcore::seh::call): {sym}",
             file=sys.stderr,
         )
     if unexpected or stale:

@@ -43,12 +43,12 @@ points to the design document that holds the mechanism.
      ceilings under `selftest`.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
      ordinary safe Rust. Interior code calls interior functions, never
-     `svc::nt::*` / `svc::zw::*` or separated export shims.
+     `syscall::nt::*` / `syscall::zw::*` or separated export shims.
    - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
      private `kernel/export/shims.rs`, `#![deny(deprecated)]` on separated
      export shims with `#[allow(deprecated)]` restricted to generated thunks,
      non-lowering APIs), single-source `SyscallArg` service table with exact
-     `argc` verification against `kernel/svc/services.tsv`,
+     `argc` verification against `kernel/syscall/services.tsv`,
      `tools/unsafe_audit_gate.py` (`mode_lowering` at 0,
      `ignored_user_params` at 0), linear `#[must_use]` `User*` / `Unsupported`
      handles, `doc/design/image.md`, and `doc/design/syscalls.md`.
@@ -68,7 +68,7 @@ points to the design document that holds the mechanism.
    `ForeignSliceMut<'a, T>` in `kernel/foreign.rs`, passing `nk_pod::{ByteSource,
    ByteSink}` into pure `lib/` code), assembly byte leaves (`arch::bytes::{copy,
    move_, fill, compare, scan8, scan16}` for kernel-foreign bulk ops;
-   `arch::seh::fault_copy` / `mm::user` for fault-protected Ring 3 access), or
+   `arch::seh::fault_copy` / `memory::user` for fault-protected Ring 3 access), or
    typed raw / `NonNull` intrusive pointers (`&raw const` / `&raw mut` /
    `Opaque<T>`). Single shared words follow the shared-word access policy
    (atomic vs lock-guarded, never mixed); the sole permitted Rust reference
@@ -88,9 +88,9 @@ points to the design document that holds the mechanism.
      `tools/unsafe_audit_gate.py`, RAII MDL owners (`PagingMdl<N>`,
      `IoLockedMdl`), and `doc/LOCKING.md`.
 
-6. **Driver code is entered through `ke::seh::call` only.** Direct calls to
+6. **Driver code is entered through `kcore::seh::call` only.** Direct calls to
    driver function pointers and raw `transmute`s into `extern "C" fn` are
-   forbidden outside `kernel/ke/seh.rs`.
+   forbidden outside `kernel/kcore/seh.rs`.
    - *Enforcer:* non-callable `DriverFn` callback handles and statement-scoped
      transmute check in `tools/unsafe_audit_gate.py`; `doc/design/exceptions.md`.
 
@@ -103,11 +103,11 @@ points to the design document that holds the mechanism.
    and the kernel binary is prohibited by `[link.unwinding.prohibited]`. Every
    frame an exception can cross therefore owns no uncovered `Drop` resource
    across a driver call; live guards and owners must be covered by
-   `ke::seh::drop_on_unwind`, `Guard::Undo`, or a non-unwinding
-   `ke::seh::call_base` (`Guard::Base`). Non-local transfers (`NtCallbackReturn`,
+   `kcore::seh::drop_on_unwind`, `Guard::Undo`, or a non-unwinding
+   `kcore::seh::call_base` (`Guard::Base`). Non-local transfers (`NtCallbackReturn`,
    thread termination) defer until Rust service frames return.
-   - *Enforcer:* runtime guard-counter assertions in `kernel/ke/seh.rs` (`call`,
-     `drop_on_unwind`, `raise`, `fault`) and `kernel/ke/thread.rs` (`exit`),
+   - *Enforcer:* runtime guard-counter assertions in `kernel/kcore/seh.rs` (`call`,
+     `drop_on_unwind`, `raise`, `fault`) and `kernel/kcore/thread.rs` (`exit`),
      compiler-derived FuncInfo audit (`make unwind-audit`, zero entries in
      `tools/unwind_audit_allowlist.toml`, wired into `make gate-full`), plus
      `doc/design/exceptions.md`.
@@ -115,18 +115,18 @@ points to the design document that holds the mechanism.
 8. **Paired operations are scoped.** Prefer locks that own their data (such as
    `hal::interrupt::STATE` owning `arch::LineController` and `hal::pci::CONFIG`
    owning `arch::PciPorts`/ECAM `Mmio`), `#[must_use]` `Drop` guards (`!Send`
-   when CPU- or thread-affine, such as `arch::InterruptsOff` and `ke::irql::Raised`),
-   closure scopes (`arch::firmware_call`, `ps::process::with_attached_process`
+   when CPU- or thread-affine, such as `arch::InterruptsOff` and `kcore::irql::Raised`),
+   closure scopes (`arch::firmware_call`, `process::process::with_attached_process`
    yielding `!Send + !Sync` `Attached<'a>`), non-`Copy` witnesses (`arch::IrqMask`,
-   `ke::thread::CurrentThread`, `ps::process::CurrentProcess` refusing DPC/ISR),
+   `kcore::thread::CurrentThread`, `process::process::CurrentProcess` refusing DPC/ISR),
    capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
-   `mm::stack::KernelStack`, aligned `arch::XSaveArea`, `mm::io::IoMapping`,
-   `mm::map::KernelMapping`, `mm::TlbBatch`, non-`Copy` `mm::cache::CacheSlot`,
-   `#[must_use]` `mm::space::DetachedView`, `#[must_use]` `ldr::Image`,
-   `mm::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
-   `se::impersonate::{Worn, SuspendedImpersonation}`, `se::token::SubjectContext`,
-   `ob::security::SdRef`, `ob::ParseContext`,
-   `svc::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
+   `memory::stack::KernelStack`, aligned `arch::XSaveArea`, `memory::io::IoMapping`,
+   `memory::map::KernelMapping`, `memory::TlbBatch`, non-`Copy` `memory::cache::CacheSlot`,
+   `#[must_use]` `memory::space::DetachedView`, `#[must_use]` `loader::Image`,
+   `memory::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
+   `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
+   `object::security::SdRef`, `object::ParseContext`,
+   `syscall::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
      compiler `must_use` diagnostics, `arch::set_irql`
@@ -136,14 +136,14 @@ points to the design document that holds the mechanism.
 9. **User-reachable code does not panic and does not allocate infallibly.** A
    kernel panic is a bugcheck; Ring 3 must not hold a DoS lever via unchecked
    arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation
-   (use `mm::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
+   (use `memory::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
    constructors on user-reachable paths).
    - *Enforcer:* workspace-root `clippy.toml` `disallowed-methods` forbidding
      infallible `Vec`/`VecDeque`/`String::with_capacity` across every crate in
      the workspace, compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
-     denied on untrusted-input parsers (`lib/pe`, `lib/cm/regf.rs`,
-     `lib/mm/{probe,vad,reloc}.rs`, `kernel/svc/capture.rs`), deterministic
+     denied on untrusted-input parsers (`lib/pe`, `lib/registry/regf.rs`,
+     `lib/memory/{probe,vad,reloc}.rs`, `kernel/syscall/capture.rs`), deterministic
      host corruption sweeps in `make test`, hostile Ring 3 syscall storm in
      `make gate-full`, and boundary mutants in `tools/mutants/`;
      `doc/TESTING.md`.
@@ -166,11 +166,11 @@ points to the design document that holds the mechanism.
       `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
-    MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`
+    MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/memory/io.rs`
     through bounded `Mmio` / `IoMapping` capabilities using volatile raw
     operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
     `kernel/selftest/`; raw `arch::set_irql` is confined to `kernel/arch/`,
-    `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`). Pure `lib/` crates
+    `kernel/kcore/`, and fatal bugcheck (`kernel/debug/mod.rs`). Pure `lib/` crates
     use `#![forbid(unsafe_code)]`; where a `lib/` crate requires `unsafe`
     (such as intrusive queues or the arena heap), confine it to the minimum
     required modules with `#[deny(unsafe_code)]` on the rest of the crate.

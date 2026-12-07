@@ -1,4 +1,4 @@
-# Exceptions & Unwinding (`ke::seh`, `unwind`)
+# Exceptions & Unwinding (`kcore::seh`, `unwind`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
@@ -7,13 +7,13 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 Implements Windows Structured Exception Handling (SEH) for kernel drivers (on x86-64 and arm64) and user-mode Ring 3 exception delivery (on x86-64 and arm64), using native PE `.pdata`/`.xdata` unwind metadata without running Rust destructors across foreign unwinds.
 
 - **Pure logic (`lib/unwind/`):** x64 and arm64 `.pdata`/`.xdata` parsers, virtual unwind stepping, scope-table evaluation, and memory-fault disposition (`nk_unwind::dispatch::memory_fault`).
-- **Kernel glue (`kernel/ke/seh.rs`, `kernel/arch/{x86_64,aarch64}/{seh,user}.rs`):** context capture, two-pass dispatch/unwind, `ke::seh::call` guard frames, and Ring 3 `KiUserExceptionDispatcher` handoff.
+- **Kernel glue (`kernel/kcore/seh.rs`, `kernel/arch/{x86_64,aarch64}/{seh,user}.rs`):** context capture, two-pass dispatch/unwind, `kcore::seh::call` guard frames, and Ring 3 `KiUserExceptionDispatcher` handoff.
 
 ---
 
 ## Architecture & Flows
 
-### Two-Pass Kernel SEH & `ke::seh::call` Guard Boundary
+### Two-Pass Kernel SEH & `kcore::seh::call` Guard Boundary
 
 ```mermaid
 flowchart TD
@@ -33,19 +33,19 @@ flowchart TD
 ## Key Design Decisions & Invariants
 
 - **Zero-frame gap on raised exceptions:** `ExRaiseStatus`, `ExRaiseAccessViolation`, `ExRaiseDatatypeMisalignment`, `RtlRaiseException`, `ProbeForRead`, `ProbeForWrite`, and `MmProbeAndLockPages` enter through an assembly stub (`for_each_caller_context_export!`) that captures the *caller's* `CONTEXT` as it will look on return, so the exception starts directly in the driver's frame with no NK frame in between (raising non-continuable status/alignment exceptions and continuable access-violation faults, matching Windows 10). Processor faults capture a full continuable `CONTEXT`.
-- **Fast-path kernel copies (`mm::user::copy`):** NK's own reads/writes of untrusted user buffers use a single assembly fixup routine; faults jump directly to its error exit without touching SEH or unwinding.
-- **No Rust destructors across driver unwinds (`ke::seh::call`):** Rust *can* emit `"C-unwind"` cleanup tables on `x86_64-unknown-uefi` / `aarch64-unknown-uefi` (targeting `__CxxFrameHandler3`), but linking an unwinding crate against abort-built `core`, `alloc`, `compiler_builtins`, and the kernel binary violates Rust Reference `[link.unwinding.prohibited]`. NK therefore ships as `panic = "abort"`, where SEH unwinding discards intermediate NK Rust frames without running `Drop` — sound under `[undefined.runtime]` only when every crossed frame owns no uncovered destructor. Three strict invariants enforce this:
-  1. Every call from NK into a driver wraps the callback in `DriverFn` (with `DriverSig` bounded by `Reg`/`Ret` and strict-provenance pointer marshaling) and enters through `ke::seh::call` — an assembly frame carrying NK's own language handler and a caller-supplied `Guard`.
-  2. Every `#[must_use]` kernel guard increments the per-thread `live_guards` counter (or per-CPU `spin_guard_depth`) on acquisition and decrements it on drop; `seh::call` (`Guard::Nothing` and `Guard::Undo`), `seh::raise`, and kernel-PC `seh::fault` assert `live_guards == unwind_covered` and `spin_guard_depth == spin_guard_covered`. `Guard::Undo` never blesses outer uncovered guards, records `ScopeIndex = 1` before running `undo` so collided unwinds never double-execute cleanup, and `ke::seh::drop_on_unwind` passes `&G` (requiring interior-mutable `Cell`/`RefCell` for guards updated before `seh::call`, preventing LLVM `noalias` store-sinking) while verifying on both normal return and unwind that its owned `guards` value dropped every guard that became covered on entry. Non-unwinding `Guard::Base` barriers enter through `ke::seh::call_base` / `DriverCall::call_base`. Any `Drop` value (`ObRef`, `Vec`, lock guard, stack `KEVENT`, `OpenPacketGuard`) that must stay live across an unwind-capable driver call is wrapped in `ke::seh::drop_on_unwind` (or `for_each_drop_on_unwind`) so an SEH unwind runs its real `Drop`, verified to zero allowlist entries by `make unwind-audit`.
+- **Fast-path kernel copies (`memory::user::copy`):** NK's own reads/writes of untrusted user buffers use a single assembly fixup routine; faults jump directly to its error exit without touching SEH or unwinding.
+- **No Rust destructors across driver unwinds (`kcore::seh::call`):** Rust *can* emit `"C-unwind"` cleanup tables on `x86_64-unknown-uefi` / `aarch64-unknown-uefi` (targeting `__CxxFrameHandler3`), but linking an unwinding crate against abort-built `core`, `alloc`, `compiler_builtins`, and the kernel binary violates Rust Reference `[link.unwinding.prohibited]`. NK therefore ships as `panic = "abort"`, where SEH unwinding discards intermediate NK Rust frames without running `Drop` — sound under `[undefined.runtime]` only when every crossed frame owns no uncovered destructor. Three strict invariants enforce this:
+  1. Every call from NK into a driver wraps the callback in `DriverFn` (with `DriverSig` bounded by `Reg`/`Ret` and strict-provenance pointer marshaling) and enters through `kcore::seh::call` — an assembly frame carrying NK's own language handler and a caller-supplied `Guard`.
+  2. Every `#[must_use]` kernel guard increments the per-thread `live_guards` counter (or per-CPU `spin_guard_depth`) on acquisition and decrements it on drop; `seh::call` (`Guard::Nothing` and `Guard::Undo`), `seh::raise`, and kernel-PC `seh::fault` assert `live_guards == unwind_covered` and `spin_guard_depth == spin_guard_covered`. `Guard::Undo` never blesses outer uncovered guards, records `ScopeIndex = 1` before running `undo` so collided unwinds never double-execute cleanup, and `kcore::seh::drop_on_unwind` passes `&G` (requiring interior-mutable `Cell`/`RefCell` for guards updated before `seh::call`, preventing LLVM `noalias` store-sinking) while verifying on both normal return and unwind that its owned `guards` value dropped every guard that became covered on entry. Non-unwinding `Guard::Base` barriers enter through `kcore::seh::call_base` / `DriverCall::call_base`. Any `Drop` value (`ObRef`, `Vec`, lock guard, stack `KEVENT`, `OpenPacketGuard`) that must stay live across an unwind-capable driver call is wrapped in `kcore::seh::drop_on_unwind` (or `for_each_drop_on_unwind`) so an SEH unwind runs its real `Drop`, verified to zero allowlist entries by `make unwind-audit`.
   3. Unwind coverage (`make unwind-check` / `unwind-check-arm`) guarantees every non-leaf kernel symbol has a valid `.pdata` entry so walks never guess.
 - **Deferred non-local transfers:** `NtCallbackReturn` records `pending_cb_return` and returns through Rust to the assembly boundary (`nk_syscall_entry` / `nk_trap_common` disposition 2); `NtTerminateProcess` / `NtTerminateThread` defer via `request_terminate` and exit at `syscall_dispatch` / `finish_user_trap_exit`. `thread::exit` bugchecks `0x139` (`KERNEL_SECURITY_CHECK_FAILURE`) if any live guards, spin guards, passive ranks, APC IRQL guards, or callback frames remain held.
 
-### `ke::seh::call` Guard Taxonomy
+### `kcore::seh::call` Guard Taxonomy
 
 | Guard Kind | Unwind Behavior | When Used |
 | --- | --- | --- |
 | `Guard::Base` | Stops Pass 1 as unhandled -> Windows bugcheck (`0x3B` syscall, `0x7E` system thread, `0x1E` DPC/ISR), and rejects Pass-2 unwind attempts crossing it (`STATUS_INVALID_UNWIND_TARGET`). | Top of a system thread (`DriverEntry`, work item, worker), DPC, ISR, bugcheck callback, or user-mode syscall boundary — no driver frame can lie beneath it. |
-| `Guard::Undo` | Invokes one cleanup callback once as unwind passes the frame. | Kernel-to-driver calls that temporarily hold an IRQL raise (`IoStartPacket`, `IoAllocateController`/`run_control`, DMA execution, `KeSynchronizeExecution`, `ke::apc::deliver`), critical region (NK-sent IRPs), mutex (`ps::silo::MONITORS`), reference (`IoWorkItem`), or busy counter (`ExNotifyCallback`, `RtlRunOnceExecuteOnce`, `RtlQueryRegistryValues`, `WHEA`). |
+| `Guard::Undo` | Invokes one cleanup callback once as unwind passes the frame. | Kernel-to-driver calls that temporarily hold an IRQL raise (`IoStartPacket`, `IoAllocateController`/`run_control`, DMA execution, `KeSynchronizeExecution`, `kcore::apc::deliver`), critical region (NK-sent IRPs), mutex (`process::silo::MONITORS`), reference (`IoWorkItem`), or busy counter (`ExNotifyCallback`, `RtlRunOnceExecuteOnce`, `RtlQueryRegistryValues`, `WHEA`). |
 | `Guard::Nothing` | Lets unwind pass through with no cleanup. | Driver-to-driver paths (`IoCallDriver`, completion/cancel routines, CSQ callbacks) where leaving an in-flight IRP or driver-owned lock untouched matches Windows (the driver that raised may still own the IRP). |
 
 - **Nested & collided unwinds:** Exceptions raised inside a filter/handler set `EXCEPTION_NESTED_CALL`; an unwind begun inside a `__finally` takes over the in-progress unwind target so no `__finally` runs twice.
@@ -66,4 +66,4 @@ flowchart TD
 ## Pointers
 
 - Pure logic: `lib/unwind/` (`x64.rs`, `arm64.rs`, `scope.rs`, `dispatch.rs`)
-- Kernel implementation: `kernel/ke/seh.rs`, `kernel/arch/{x86_64,aarch64}/{seh,user}.rs`
+- Kernel implementation: `kernel/kcore/seh.rs`, `kernel/arch/{x86_64,aarch64}/{seh,user}.rs`

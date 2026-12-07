@@ -84,21 +84,21 @@ class UnwindAuditTests(unittest.TestCase):
             self.assertEqual(ua.load_allowlist(path), {"a::first", "z::last"})
 
     def test_wrapper_regex_excludes_outer_wrapper_but_not_run_or_undo(self):
-        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind"))
-        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::<Foo, Bar>"))
-        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::with_undo::<Foo>"))
-        self.assertIsNotNone(ua.WRAPPER_RE.search("ke::seh::system_service::<Foo>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind::<Foo, Bar>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::with_undo::<Foo>"))
+        self.assertIsNotNone(ua.WRAPPER_RE.search("kcore::seh::system_service::<Foo>"))
         self.assertIsNone(
             ua.WRAPPER_RE.search(
-                "ke::seh::drop_on_unwind::run::<Foo, fsrtl::oplock::check_or_break_impl::{closure#0}>"
+                "kcore::seh::drop_on_unwind::run::<Foo, fsrtl::oplock::check_or_break_impl::{closure#0}>"
             )
         )
         self.assertIsNone(
-            ua.WRAPPER_RE.search("ke::seh::drop_on_unwind::undo::<ob::handle::DrainedEntries>")
+            ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind::undo::<object::handle::DrainedEntries>")
         )
-        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::with_undo::run::<io::driver>"))
-        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::system_service::run::<svc>"))
-        self.assertIsNone(ua.WRAPPER_RE.search("ke::seh::drop_on_unwind_helper"))
+        self.assertIsNone(ua.WRAPPER_RE.search("kcore::seh::with_undo::run::<io::driver>"))
+        self.assertIsNone(ua.WRAPPER_RE.search("kcore::seh::system_service::run::<syscall>"))
+        self.assertIsNone(ua.WRAPPER_RE.search("kcore::seh::drop_on_unwind_helper"))
 
     def test_funcinfo_and_abort_pad_validation(self):
         pcu = {0x1000, 0x1020}

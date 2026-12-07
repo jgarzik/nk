@@ -6,8 +6,8 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 Covers the hardware-facing resource layer beneath [Plug and Play](pnp.md): PCI configuration space, MMIO / physical memory mapping, three-layer device interrupt routing (controller -> translation -> `KINTERRUPT`), and bus-master DMA (`DMA_OPERATIONS`). Platform ACPI/HAL dispatch tables and UEFI runtime calls live in [hal.md](hal.md).
 
-- **Pure logic (`lib/hal/`):** PCI aligned access splitting (`pci.rs`), DMA bounce/scatter-gather arithmetic (`dma.rs`), physical address bounds (`lib/mm/frames.rs`).
-- **Kernel glue:** `kernel/hal/{pci,interrupt,dma}.rs`, `kernel/mm/{io,contig}.rs`, `kernel/io/{interrupt,mdl}.rs`, `kernel/ke/kinterrupt.rs`.
+- **Pure logic (`lib/hal/`):** PCI aligned access splitting (`pci.rs`), DMA bounce/scatter-gather arithmetic (`dma.rs`), physical address bounds (`lib/memory/frames.rs`).
+- **Kernel glue:** `kernel/hal/{pci,interrupt,dma}.rs`, `kernel/memory/{io,contig}.rs`, `kernel/io/{interrupt,mdl}.rs`, `kernel/kcore/kinterrupt.rs`.
 
 ---
 
@@ -28,8 +28,8 @@ flowchart LR
 ## Key Design Decisions & Invariants
 
 - **PCI configuration space (`kernel/hal/pci.rs`):** Uses ACPI MCFG memory-mapped ECAM (4 KiB/function, mapped once at boot as 2 MiB device blocks) when available, falling back on x86-64 to `0xCF8`/`0xCFC` ports (256 B, segment 0). Requests split into aligned register accesses (`nk_hal::pci::pieces`) under one `HIGH_LEVEL` lock so config space is safe at any IRQL. `HalGet/SetBusDataByOffset` serve `PCIConfiguration` only and pack `(segment << 8) | bus` in `BusNumber`.
-- **MMIO, caching & write-combining (`kernel/mm/io.rs`, `map.rs`, `contig.rs`):**
-  - `MmMapIoSpaceEx` maps 4 KiB pages in the dynamic region; non-RAM addresses default to strict uncached/device memory, while explicit **`MmWriteCombined`** uses real hardware Write-Combining — `IA32_PAT` PAT1 (`PWT=1, PCD=0`, programmed in `kernel/arch/x86_64/cpu.rs`) on x86-64 and firmware's `MAIR_EL1` write-combining attribute index (`MAIR_WC`) on arm64 (used by UEFI GOP / `dxgkrnl` framebuffers). Non-write-back RAM mappings split direct-map huge pages on demand, update the direct-map PTEs to the same cache type under refcounted `IO_RANGES` tracking (rejecting conflicting UC vs WC overrides), flush TLBs + caches across all CPUs, and restore write-back on final unmap. Kernel MMIO callers hold bounded `mm::io::Mmio` / RAII `IoMapping` capabilities.
+- **MMIO, caching & write-combining (`kernel/memory/io.rs`, `map.rs`, `contig.rs`):**
+  - `MmMapIoSpaceEx` maps 4 KiB pages in the dynamic region; non-RAM addresses default to strict uncached/device memory, while explicit **`MmWriteCombined`** uses real hardware Write-Combining — `IA32_PAT` PAT1 (`PWT=1, PCD=0`, programmed in `kernel/arch/x86_64/cpu.rs`) on x86-64 and firmware's `MAIR_EL1` write-combining attribute index (`MAIR_WC`) on arm64 (used by UEFI GOP / `dxgkrnl` framebuffers). Non-write-back RAM mappings split direct-map huge pages on demand, update the direct-map PTEs to the same cache type under refcounted `IO_RANGES` tracking (rejecting conflicting UC vs WC overrides), flush TLBs + caches across all CPUs, and restore write-back on final unmap. Kernel MMIO callers hold bounded `memory::io::Mmio` / RAII `IoMapping` capabilities.
   - Unmapping verifies the range lies wholly inside a recorded dynamic allocation before touching PTEs (stopping with `SYSTEM_PTE_MISUSE` 0xDA on mismatch, matching `MiReleasePtes`).
   - `MmGetPhysicalAddress` is lock-free (safe at any IRQL) via direct-map arithmetic or atomic page-table walks.
   - Contiguous allocations (`mm/contig.rs`) allocate zeroed, non-executable, physically contiguous pages within caller bounds (`Within`) accounted as pool.
@@ -58,4 +58,4 @@ flowchart LR
 ## Pointers
 
 - Pure logic: `lib/hal/` (`pci.rs`, `dma.rs`), `lib/ntabi/{dma,interrupt}.rs`
-- Kernel implementation: `kernel/hal/{pci,interrupt,dma}.rs`, `kernel/mm/{io,contig}.rs`, `kernel/io/interrupt.rs`, `kernel/ke/kinterrupt.rs`
+- Kernel implementation: `kernel/hal/{pci,interrupt,dma}.rs`, `kernel/memory/{io,contig}.rs`, `kernel/io/interrupt.rs`, `kernel/kcore/kinterrupt.rs`

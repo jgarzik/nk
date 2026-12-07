@@ -247,7 +247,7 @@ value SystemSetupInProgress dword 1
 value SetupType dword 2
 value CmdLine sz "C:\\Windows\\System32\\nkgui.exe --session1"
 
-# SOFTWARE keys (anchored at \Registry via kernel/cm/mod.rs apply_overlay).
+# SOFTWARE keys (anchored at \Registry via kernel/registry/mod.rs apply_overlay).
 key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
 value AppInit_DLLs sz ""
 value LoadAppInit_DLLs dword 0

@@ -1,4 +1,4 @@
-"""Host unit tests for `tools/svctable.py` and `kernel/svc/services.tsv`."""
+"""Host unit tests for `tools/svctable.py` and `kernel/syscall/services.tsv`."""
 
 from __future__ import annotations
 
