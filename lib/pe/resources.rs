@@ -61,17 +61,19 @@ pub struct Languages {
 impl Languages {
     /// The languages, first to last.
     pub fn tried(&self) -> &[u16] {
-        &self.tried[..self.count]
+        self.tried.get(..self.count).unwrap_or(&self.tried)
     }
 
     /// Add a language, unless it is the one before it.
     fn push(&mut self, language: u16) {
-        if self.count != 0 && self.tried[self.count - 1] == language {
+        if let Some(prev) = self.count.checked_sub(1).and_then(|i| self.tried.get(i))
+            && *prev == language
+        {
             return;
         }
-        if self.count < self.tried.len() {
-            self.tried[self.count] = language;
-            self.count += 1;
+        if let Some(slot) = self.tried.get_mut(self.count) {
+            *slot = language;
+            self.count = self.count.saturating_add(1);
         }
     }
 }
@@ -128,13 +130,13 @@ pub fn languages(
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    let b = bytes.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([b[0], b[1]]))
+    let b = bytes.get(at..)?.first_chunk::<2>()?;
+    Some(u16::from_le_bytes(*b))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let b = bytes.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let b = bytes.get(at..)?.first_chunk::<4>()?;
+    Some(u32::from_le_bytes(*b))
 }
 
 /// The high bit of a directory entry's second word: it leads to
@@ -310,13 +312,13 @@ pub fn find_message(table: &[u8], id: u32) -> Option<usize> {
     let blocks = u32_at(table, 0)? as usize;
     for block in 0..blocks {
         let at = 4usize.checked_add(block.checked_mul(12)?)?;
-        let (low, high) = (u32_at(table, at)?, u32_at(table, at + 4)?);
+        let (low, high) = (u32_at(table, at)?, u32_at(table, at.checked_add(4)?)?);
         if id < low || id > high {
             continue;
         }
         // The block's entries follow one another, each as long as it
         // says.
-        let mut entry = u32_at(table, at + 8)? as usize;
+        let mut entry = u32_at(table, at.checked_add(8)?)? as usize;
         for _ in low..id {
             entry = entry.checked_add(usize::from(u16_at(table, entry)?))?;
         }

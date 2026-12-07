@@ -7,6 +7,17 @@
 //! `0xFF9..=0xFFF`) read the original un-relocated 8 bytes via a caller-supplied
 //! reader and patch the slice lying inside the target page.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 use crate::PAGE_SIZE;
 use alloc::vec::Vec;
 
@@ -59,19 +70,27 @@ impl RelocIndex {
         let mut blocks = Vec::new();
         let mut off = 0usize;
         let mut malformed = false;
-        while off + 8 <= relocs.len() {
+        while off.checked_add(8).is_some_and(|e| e <= relocs.len()) {
             let Some(block_rva) = u32_le(relocs, off) else {
                 malformed = true;
                 break;
             };
-            let Some(block_size) = u32_le(relocs, off + 4).map(|s| s as usize) else {
+            let Some(block_size) = off
+                .checked_add(4)
+                .and_then(|p| u32_le(relocs, p))
+                .map(|s| s as usize)
+            else {
                 malformed = true;
                 break;
             };
             if block_size == 0 {
                 break;
             }
-            if block_size < 8 || off.checked_add(block_size).is_none_or(|e| e > relocs.len()) {
+            let Some(next_off) = off.checked_add(block_size) else {
+                malformed = true;
+                break;
+            };
+            if block_size < 8 || next_off > relocs.len() {
                 malformed = true;
                 break;
             }
@@ -81,7 +100,7 @@ impl RelocIndex {
             };
             blocks.try_reserve(1).ok()?;
             blocks.push((block_rva, off_u32));
-            off += block_size;
+            off = next_off;
         }
         // Sort by `(page_rva, byte_offset)` without allocating extra scratch.
         blocks.sort_unstable();
@@ -90,13 +109,19 @@ impl RelocIndex {
 }
 
 fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    let s = buf.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
+    let s = buf.get(off..)?.first_chunk::<2>()?;
+    Some(u16::from_le_bytes(*s))
 }
 
 fn u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    let s = buf.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let s = buf.get(off..)?.first_chunk::<4>()?;
+    Some(u32::from_le_bytes(*s))
+}
+
+#[derive(Clone, Copy)]
+enum FixupKind {
+    HighLow,
+    Dir64,
 }
 
 fn apply_block<F>(
@@ -110,64 +135,100 @@ fn apply_block<F>(
 where
     F: FnMut(u32, &mut [u8]) -> bool,
 {
-    let page_end = page_start + PAGE_SIZE;
+    let page_end = page_start
+        .checked_add(PAGE_SIZE)
+        .ok_or(RelocError::MalformedBlock)?;
     let mut pos = 8usize;
-    while pos + 2 <= block.len() {
+    while pos.checked_add(2).is_some_and(|e| e <= block.len()) {
         let entry = u16_le(block, pos).ok_or(RelocError::MalformedBlock)?;
-        pos += 2;
-        let kind = entry >> 12;
-        let elem_off = u64::from(entry & 0x0FFF);
-        let fix_rva = u64::from(block_rva) + elem_off;
-        let width: u64 = match kind {
+        pos = pos.checked_add(2).ok_or(RelocError::MalformedBlock)?;
+        let kind = match entry >> 12 {
             REL_ABSOLUTE => continue,
-            REL_HIGHLOW => 4,
-            REL_DIR64 => 8,
+            REL_HIGHLOW => FixupKind::HighLow,
+            REL_DIR64 => FixupKind::Dir64,
             other => return Err(RelocError::UnsupportedType(other)),
         };
-        let fix_end = fix_rva + width;
+        let width: u64 = match kind {
+            FixupKind::HighLow => 4,
+            FixupKind::Dir64 => 8,
+        };
+        let elem_off = u64::from(entry & 0x0FFF);
+        let fix_rva = u64::from(block_rva)
+            .checked_add(elem_off)
+            .ok_or(RelocError::MalformedBlock)?;
+        let fix_end = fix_rva
+            .checked_add(width)
+            .ok_or(RelocError::MalformedBlock)?;
         if fix_end <= page_start || fix_rva >= page_end {
             continue;
         }
         if fix_rva >= page_start && fix_end <= page_end {
             // Entirely inside this page: fast in-place update.
-            let i = (fix_rva - page_start) as usize;
+            let i = fix_rva
+                .checked_sub(page_start)
+                .ok_or(RelocError::MalformedBlock)? as usize;
             match kind {
-                REL_DIR64 => {
-                    let val = u64::from_le_bytes(page[i..i + 8].try_into().unwrap_or([0; 8]));
-                    page[i..i + 8].copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
+                FixupKind::Dir64 => {
+                    let end = i.checked_add(8).ok_or(RelocError::MalformedBlock)?;
+                    let slot = page.get_mut(i..end).ok_or(RelocError::MalformedBlock)?;
+                    let bytes: [u8; 8] =
+                        (*slot).try_into().map_err(|_| RelocError::MalformedBlock)?;
+                    let val = u64::from_le_bytes(bytes);
+                    slot.copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
                 }
-                REL_HIGHLOW => {
-                    let val = u32::from_le_bytes(page[i..i + 4].try_into().unwrap_or([0; 4]));
-                    page[i..i + 4].copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
+                FixupKind::HighLow => {
+                    let end = i.checked_add(4).ok_or(RelocError::MalformedBlock)?;
+                    let slot = page.get_mut(i..end).ok_or(RelocError::MalformedBlock)?;
+                    let bytes: [u8; 4] =
+                        (*slot).try_into().map_err(|_| RelocError::MalformedBlock)?;
+                    let val = u32::from_le_bytes(bytes);
+                    slot.copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
                 }
-                _ => unreachable!(),
             }
         } else {
             // Cross-page fixup: read the full original value and write
             // the subslice overlapping `[page_start, page_end)`.
             let mut raw = [0u8; 8];
             let w = width as usize;
-            if !read_orig(fix_rva as u32, &mut raw[..w]) {
+            let raw_slice = raw.get_mut(..w).ok_or(RelocError::MalformedBlock)?;
+            if !read_orig(fix_rva as u32, raw_slice) {
                 return Err(RelocError::ReadFailed);
             }
             let mut patched = [0u8; 8];
             match kind {
-                REL_DIR64 => {
+                FixupKind::Dir64 => {
                     let val = u64::from_le_bytes(raw);
                     patched.copy_from_slice(&val.wrapping_add(delta).to_le_bytes());
                 }
-                REL_HIGHLOW => {
-                    let val = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                    patched[..4].copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
+                FixupKind::HighLow => {
+                    let head = raw.first_chunk::<4>().ok_or(RelocError::MalformedBlock)?;
+                    let val = u32::from_le_bytes(*head);
+                    patched
+                        .get_mut(..4)
+                        .ok_or(RelocError::MalformedBlock)?
+                        .copy_from_slice(&val.wrapping_add(delta as u32).to_le_bytes());
                 }
-                _ => unreachable!(),
             }
             let ov_start = fix_rva.max(page_start);
             let ov_end = fix_end.min(page_end);
-            let src_off = (ov_start - fix_rva) as usize;
-            let dst_off = (ov_start - page_start) as usize;
-            let len = (ov_end - ov_start) as usize;
-            page[dst_off..dst_off + len].copy_from_slice(&patched[src_off..src_off + len]);
+            let src_off = ov_start
+                .checked_sub(fix_rva)
+                .ok_or(RelocError::MalformedBlock)? as usize;
+            let dst_off = ov_start
+                .checked_sub(page_start)
+                .ok_or(RelocError::MalformedBlock)? as usize;
+            let len = ov_end
+                .checked_sub(ov_start)
+                .ok_or(RelocError::MalformedBlock)? as usize;
+            let src_end = src_off.checked_add(len).ok_or(RelocError::MalformedBlock)?;
+            let dst_end = dst_off.checked_add(len).ok_or(RelocError::MalformedBlock)?;
+            let src = patched
+                .get(src_off..src_end)
+                .ok_or(RelocError::MalformedBlock)?;
+            let dst = page
+                .get_mut(dst_off..dst_end)
+                .ok_or(RelocError::MalformedBlock)?;
+            dst.copy_from_slice(src);
         }
     }
     Ok(())
@@ -197,26 +258,28 @@ where
     let prev_page_rva = page_rva.checked_sub(PAGE_SIZE as u32);
 
     let mut off = 0usize;
-    while off + 8 <= relocs.len() {
+    while off.checked_add(8).is_some_and(|e| e <= relocs.len()) {
         let block_rva = u32_le(relocs, off).ok_or(RelocError::MalformedBlock)?;
-        let block_size = u32_le(relocs, off + 4).ok_or(RelocError::MalformedBlock)? as usize;
+        let block_size = off
+            .checked_add(4)
+            .and_then(|p| u32_le(relocs, p))
+            .ok_or(RelocError::MalformedBlock)? as usize;
         if block_size == 0 {
             break;
         }
-        if block_size < 8 || off + block_size > relocs.len() {
+        let next_off = off
+            .checked_add(block_size)
+            .ok_or(RelocError::MalformedBlock)?;
+        if block_size < 8 || next_off > relocs.len() {
             return Err(RelocError::MalformedBlock);
         }
         if block_rva == page_rva || Some(block_rva) == prev_page_rva {
-            apply_block(
-                &relocs[off..off + block_size],
-                block_rva,
-                page_start,
-                delta,
-                page,
-                &mut read_orig,
-            )?;
+            let block = relocs
+                .get(off..next_off)
+                .ok_or(RelocError::MalformedBlock)?;
+            apply_block(block, block_rva, page_start, delta, page, &mut read_orig)?;
         }
-        off += block_size;
+        off = next_off;
     }
     Ok(())
 }
@@ -249,7 +312,10 @@ where
                 break;
             }
             let off = off_u32 as usize;
-            let block_size = u32_le(relocs, off + 4).ok_or(RelocError::MalformedBlock)? as usize;
+            let block_size = off
+                .checked_add(4)
+                .and_then(|p| u32_le(relocs, p))
+                .ok_or(RelocError::MalformedBlock)? as usize;
             let block = relocs
                 .get(
                     off..off
@@ -258,7 +324,7 @@ where
                 )
                 .ok_or(RelocError::MalformedBlock)?;
             apply_block(block, block_rva, page_start, delta, page, &mut read_orig)?;
-            idx += 1;
+            idx = idx.saturating_add(1);
         }
     }
     Ok(())

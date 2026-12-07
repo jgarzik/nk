@@ -45,7 +45,7 @@ impl Module {
             return None;
         }
         let mut copy = [0; NAME_MAX];
-        copy[..name.len()].copy_from_slice(name);
+        copy.get_mut(..name.len())?.copy_from_slice(name);
         Some(Self {
             name: copy,
             name_len: name.len() as u8,
@@ -68,18 +68,20 @@ impl Module {
     pub fn stem(&self) -> &[u8] {
         let name = self.name();
         match name.iter().rposition(|&b| b == b'.') {
-            Some(dot) => &name[..dot],
+            Some(dot) => name.get(..dot).unwrap_or(name),
             None => name,
         }
     }
 
     /// The image's file name.
     pub fn name(&self) -> &[u8] {
-        &self.name[..usize::from(self.name_len)]
+        let len = usize::from(self.name_len);
+        self.name.get(..len).unwrap_or(&self.name)
     }
 
     pub fn contains(&self, address: u64) -> bool {
-        (self.base..self.base + self.size).contains(&address)
+        let end = self.base.saturating_add(self.size);
+        (self.base..end).contains(&address)
     }
 }
 
@@ -109,12 +111,12 @@ impl<const N: usize> Modules<N> {
     }
 
     pub fn insert(&mut self, mut module: Module) -> Result<(), InsertError> {
-        let end = module.base + module.size;
+        let end = module.base.saturating_add(module.size);
         if self
             .slots
             .iter()
             .flatten()
-            .any(|m| module.base < m.base + m.size && m.base < end)
+            .any(|m| module.base < m.base.saturating_add(m.size) && m.base < end)
         {
             return Err(InsertError::Overlaps);
         }
@@ -123,7 +125,7 @@ impl<const N: usize> Modules<N> {
             .iter_mut()
             .find(|s| s.is_none())
             .ok_or(InsertError::Full)?;
-        self.entered += 1;
+        self.entered = self.entered.saturating_add(1);
         module.order = self.entered;
         *slot = Some(module);
         Ok(())
@@ -194,7 +196,7 @@ impl<const N: usize> Modules<N> {
     /// takes them (it says so by returning `true`), and return how many
     /// there are. Nothing is allocated here.
     pub fn in_load_order(&self, mut take: impl FnMut(Module) -> bool) -> usize {
-        let mut count = 0;
+        let mut count = 0usize;
         let mut after = 0;
         let mut taking = true;
         // Each pass finds the oldest image not yet handed over.
@@ -207,7 +209,7 @@ impl<const N: usize> Modules<N> {
         {
             taking = taking && take(*next);
             after = next.order;
-            count += 1;
+            count = count.saturating_add(1);
         }
         count
     }

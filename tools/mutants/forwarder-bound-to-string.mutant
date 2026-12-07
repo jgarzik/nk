@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: ldr.lib.forwarder
 file: lib/pe/exports.rs
-replace:         if (self.dir.rva..self.dir.rva + self.dir.size).contains(&rva) {
+replace:         if (self.dir.rva..dir_end).contains(&rva) {
 with:         if false {

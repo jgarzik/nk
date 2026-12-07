@@ -47,15 +47,16 @@ impl<'a> Exports<'a> {
         {
             return Err(PeError::OutOfBounds);
         }
+        let add = |delta: usize| at.checked_add(delta).ok_or(PeError::OutOfBounds);
         let exports = Self {
             image,
             dir,
-            base: u32_at(image, at + 16)?,
-            functions: u32_at(image, at + 20)?,
-            names: u32_at(image, at + 24)?,
-            address_table: u32_at(image, at + 28)?,
-            name_table: u32_at(image, at + 32)?,
-            ordinal_table: u32_at(image, at + 36)?,
+            base: u32_at(image, add(16)?)?,
+            functions: u32_at(image, add(20)?)?,
+            names: u32_at(image, add(24)?)?,
+            address_table: u32_at(image, add(28)?)?,
+            name_table: u32_at(image, add(32)?)?,
+            ordinal_table: u32_at(image, add(36)?)?,
         };
         // Each table lies in the image, whole.
         for (table, entries, size) in [
@@ -63,7 +64,12 @@ impl<'a> Exports<'a> {
             (exports.name_table, exports.names, 4),
             (exports.ordinal_table, exports.names, 2),
         ] {
-            let end = u64::from(table) + u64::from(entries) * size;
+            let span = u64::from(entries)
+                .checked_mul(size)
+                .ok_or(PeError::OutOfBounds)?;
+            let end = u64::from(table)
+                .checked_add(span)
+                .ok_or(PeError::OutOfBounds)?;
             if entries != 0 && (table == 0 || end > image.len() as u64) {
                 return Err(PeError::OutOfBounds);
             }
@@ -88,11 +94,16 @@ impl<'a> Exports<'a> {
             return Err(PeError::OutOfBounds);
         }
         let i = index as usize;
-        let name = cstr_at(
-            self.image,
-            u32_at(self.image, self.name_table as usize + 4 * i)?,
-        )?;
-        let slot = u16_at(self.image, self.ordinal_table as usize + 2 * i)?;
+        let name_off = i
+            .checked_mul(4)
+            .and_then(|o| (self.name_table as usize).checked_add(o))
+            .ok_or(PeError::OutOfBounds)?;
+        let name = cstr_at(self.image, u32_at(self.image, name_off)?)?;
+        let ord_off = i
+            .checked_mul(2)
+            .and_then(|o| (self.ordinal_table as usize).checked_add(o))
+            .ok_or(PeError::OutOfBounds)?;
+        let slot = u16_at(self.image, ord_off)?;
         Ok((name, self.base.wrapping_add(u32::from(slot))))
     }
 
@@ -102,11 +113,11 @@ impl<'a> Exports<'a> {
     pub fn by_name(&self, name: &[u8]) -> Result<Option<Export<'a>>, PeError> {
         let (mut low, mut high) = (0, self.names);
         while low < high {
-            let middle = low + (high - low) / 2;
+            let middle = low.saturating_add(high.saturating_sub(low) >> 1);
             let (candidate, ordinal) = self.name(middle)?;
             match candidate.cmp(name) {
                 core::cmp::Ordering::Equal => return self.by_ordinal(ordinal),
-                core::cmp::Ordering::Less => low = middle + 1,
+                core::cmp::Ordering::Less => low = middle.saturating_add(1),
                 core::cmp::Ordering::Greater => high = middle,
             }
         }
@@ -119,14 +130,19 @@ impl<'a> Exports<'a> {
         if slot >= self.functions {
             return Ok(None);
         }
-        let rva = u32_at(self.image, self.address_table as usize + 4 * slot as usize)?;
+        let addr_off = (slot as usize)
+            .checked_mul(4)
+            .and_then(|o| (self.address_table as usize).checked_add(o))
+            .ok_or(PeError::OutOfBounds)?;
+        let rva = u32_at(self.image, addr_off)?;
         if rva == 0 {
             // A gap in the ordinals.
             return Ok(None);
         }
         // An address inside the export directory itself is not code:
         // it is the name of another image's export.
-        if (self.dir.rva..self.dir.rva + self.dir.size).contains(&rva) {
+        let dir_end = self.dir.rva.saturating_add(self.dir.size);
+        if (self.dir.rva..dir_end).contains(&rva) {
             return Ok(Some(Export::Forward(cstr_at(self.image, rva)?)));
         }
         Ok(Some(Export::Rva(rva)))
@@ -139,7 +155,8 @@ impl<'a> Exports<'a> {
 pub fn forward_target(forward: &[u8]) -> Option<(&[u8], &[u8])> {
     // The module may hold dots of its own; the symbol cannot.
     let dot = forward.iter().rposition(|&b| b == b'.')?;
-    let (module, symbol) = (&forward[..dot], &forward[dot + 1..]);
+    let module = forward.get(..dot)?;
+    let symbol = forward.get(dot.checked_add(1)?..)?;
     (!module.is_empty() && !symbol.is_empty()).then_some((module, symbol))
 }
 

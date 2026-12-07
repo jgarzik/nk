@@ -140,9 +140,13 @@ points to the design document that holds the mechanism.
    constructors on user-reachable paths).
    - *Enforcer:* workspace-root `clippy.toml` `disallowed-methods` forbidding
      infallible `Vec`/`VecDeque`/`String::with_capacity` across every crate in
-     the workspace, deterministic host corruption sweeps in `make test`, hostile
-     Ring 3 syscall storm in `make gate-full`, and boundary mutants in
-     `tools/mutants/`; `doc/TESTING.md`.
+     the workspace, compiler totality lints (`clippy::unwrap_used`,
+     `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
+     denied on untrusted-input parsers (`lib/pe`, `lib/cm/regf.rs`,
+     `lib/mm/{probe,vad,reloc}.rs`, `kernel/svc/capture.rs`), deterministic
+     host corruption sweeps in `make test`, hostile Ring 3 syscall storm in
+     `make gate-full`, and boundary mutants in `tools/mutants/`;
+     `doc/TESTING.md`.
 
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
