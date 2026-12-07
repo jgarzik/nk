@@ -23,17 +23,18 @@ fn expect_refusal(
         return r.skip(name, format_args!("module {module_name} not provided"));
     };
     let before = resources();
-    let result = ldr::load(module_name, file);
-    let verdict = match &result {
-        Err(e) if expected(e) => Ok(()),
-        Err(e) => {
+    let verdict = match ldr::load(module_name, file) {
+        Err(ref e) if expected(e) => Ok(()),
+        Err(ref e) => {
             kprintln!("ldr: {module_name}: {e:?}");
             Err("rejected for the wrong reason")
         }
-        Ok(_) => Err("the image was loaded"),
+        Ok(img) => {
+            // SAFETY: image was unexpectedly loaded and never executed.
+            unsafe { ldr::unload(img) };
+            Err("the image was loaded")
+        }
     };
-    // The error owns strings from the pool: release it before counting.
-    drop(result);
     match verdict {
         Ok(()) if resources() != before => {
             r.fail(name, format_args!("rejected, but leaked memory"))

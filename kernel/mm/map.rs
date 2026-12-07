@@ -154,6 +154,82 @@ pub(crate) fn alloc_va(pages: usize) -> Option<u64> {
     alloc_va_aligned(pages, PAGE_SIZE as u64)
 }
 
+/// Uniquely owned dynamic kernel virtual-address reservation and any pages
+/// mapped inside it.
+///
+/// Automatically unmaps all mapped pages (with TLB shootdown) and returns the
+/// VA range to [`free_va`] on [`Drop`] unless ownership is explicitly
+/// transferred to a C-ABI owner via [`Self::into_raw`].
+#[must_use = "dropping a KernelMapping immediately unmaps and frees its VA range"]
+pub(crate) struct KernelMapping {
+    va: u64,
+    pages: usize,
+    mapped_pages: usize,
+}
+
+impl KernelMapping {
+    /// Reserve `pages` unmapped pages of dynamic kernel virtual address space.
+    pub(crate) fn reserve(pages: usize) -> Option<Self> {
+        let va = alloc_va(pages)?;
+        Some(Self {
+            va,
+            pages,
+            mapped_pages: 0,
+        })
+    }
+
+    /// Reserve `pages` pages and map them contiguously to `pa..pa + pages * PAGE_SIZE`
+    /// with protection `prot`. Automatically frees the VA reservation on mapping failure.
+    pub(crate) fn map_contiguous(pa: u64, pages: usize, prot: Prot) -> Option<Self> {
+        let mut mapping = Self::reserve(pages)?;
+        mapping.map_all(pa, prot).ok()?;
+        Some(mapping)
+    }
+
+    /// Base virtual address of this reservation.
+    #[inline]
+    pub(crate) const fn va(&self) -> u64 {
+        self.va
+    }
+
+    /// Map all `self.pages` contiguously to `pa` with protection `prot`.
+    pub(crate) fn map_all(&mut self, pa: u64, prot: Prot) -> Result<(), MapError> {
+        map(self.va, pa, self.pages, prot)?;
+        self.mapped_pages = self.pages;
+        Ok(())
+    }
+
+    /// Map single page `index` (`index < self.pages`) to physical frame `pa`
+    /// with protection `prot`.
+    pub(crate) fn map_page(&mut self, index: usize, pa: u64, prot: Prot) -> Result<(), MapError> {
+        debug_assert!(index < self.pages);
+        map(self.va + (index * PAGE_SIZE) as u64, pa, 1, prot)?;
+        self.mapped_pages = self.mapped_pages.max(index + 1);
+        Ok(())
+    }
+
+    /// Disarm the RAII guard and return the base virtual address to a caller
+    /// taking explicit ownership (e.g. a C-ABI handle or pool-managed object).
+    #[inline]
+    pub(crate) fn into_raw(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.va
+    }
+}
+
+impl Drop for KernelMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this dynamic kernel VA reservation and
+        // no live references remain once `self` is dropped.
+        unsafe {
+            if self.mapped_pages > 0 {
+                unmap(self.va, self.mapped_pages);
+            }
+            free_va(self.va, self.pages);
+        }
+    }
+}
+
 /// As `alloc_va`, at an address that is a multiple of `align` bytes (a
 /// power of two, at least a page).
 pub(crate) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {

@@ -129,19 +129,13 @@ pub(crate) extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *m
     let Some(frames) = super::OwnedFrames::alloc(pages) else {
         return core::ptr::null_mut();
     };
-    let Some(va) = super::map::alloc_va(pages) else {
+    let Some(mapping) =
+        super::map::KernelMapping::map_contiguous(frames.pa(), pages, nk_mm::pt::Prot::DEVICE)
+    else {
         return core::ptr::null_mut();
     };
-    if super::map::map(va, frames.pa(), pages, nk_mm::pt::Prot::DEVICE).is_err() {
-        // SAFETY: freshly reserved VA that failed mapping.
-        unsafe {
-            super::map::unmap(va, pages);
-            super::map::free_va(va, pages);
-        }
-        return core::ptr::null_mut();
-    }
     frames.into_pa();
-    va as *mut c_void
+    mapping.into_raw() as *mut c_void
 }
 
 /// [`MmFreeNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreenoncachedmemory):

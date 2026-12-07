@@ -88,8 +88,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     }
     let mut trimmed = 0usize;
     let mut dirtied_any = false;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    let mut tlb = super::TlbBatch::new();
     let mut batch = [EvictEntry {
         ca: None,
         page_idx: 0,
@@ -100,15 +99,9 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
 
     let flush_batch = |batch: &[EvictEntry<'_>],
                        batch_len: &mut usize,
-                       flush_lo: &mut u64,
-                       flush_hi: &mut u64,
+                       tlb: &mut super::TlbBatch,
                        dirtied_any: &mut bool| {
-        if *flush_hi > *flush_lo {
-            let pages = ((*flush_hi - *flush_lo) / PAGE_SIZE as u64) as usize;
-            arch::flush_tlb_range(*flush_lo, pages);
-            *flush_lo = u64::MAX;
-            *flush_hi = 0;
-        }
+        tlb.flush();
         // TLB entries are now shot down across all CPUs; safe to move frames
         // to Standby/Modified/ModifiedNoWrite without risking stale-TLB writes.
         for entry in &batch[..*batch_len] {
@@ -152,8 +145,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
             }
             if !force_hot && try_age_pte(&inner, va, pte) {
                 // Two-hand clock aging: atomically cleared Accessed bit.
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
                 return true;
             }
             let pa = arch_pt.addr(pte);
@@ -179,8 +171,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                 let old = slot.swap(proto, Ordering::AcqRel);
                 let dirty = track_dirty && arch_pt.dirty(old);
                 let old_pa = arch_pt.addr(old);
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
                 batch[batch_len] = EvictEntry {
                     ca: Some(ca),
                     page_idx: (offset + (va - vad_copy.start)) / PAGE_SIZE as u64,
@@ -190,25 +181,14 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                 batch_len += 1;
                 trimmed += 1;
                 if batch_len == batch.len() {
-                    flush_batch(
-                        &batch,
-                        &mut batch_len,
-                        &mut flush_lo,
-                        &mut flush_hi,
-                        &mut dirtied_any,
-                    );
+                    flush_batch(&batch, &mut batch_len, &mut tlb, &mut dirtied_any);
                 }
             }
             trimmed < target_pages
         });
     }
-    flush_batch(
-        &batch,
-        &mut batch_len,
-        &mut flush_lo,
-        &mut flush_hi,
-        &mut dirtied_any,
-    );
+    flush_batch(&batch, &mut batch_len, &mut tlb, &mut dirtied_any);
+    drop(tlb);
     drop(inner);
 
     if trimmed > 0 {
@@ -260,8 +240,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 if inner.torn_down {
                     break;
                 }
-                let mut flush_lo = u64::MAX;
-                let mut flush_hi = 0u64;
+                let mut tlb = super::TlbBatch::new();
                 let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
                 let mut n_dirty_ww = 0usize;
 
@@ -284,8 +263,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                         let pte = slot.load(Ordering::Relaxed);
                         if arch_pt.present(pte) && !inner.is_page_locked(va) {
                             if !force_hot && try_age_pte(&inner, va, pte) {
-                                flush_lo = flush_lo.min(va);
-                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                tlb.note_page(va);
                             } else {
                                 let pa = arch_pt.addr(pte);
                                 let pfn = pa / PAGE_SIZE as u64;
@@ -303,8 +281,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                                         dirty_ww[n_dirty_ww] = (vad_start, va);
                                         n_dirty_ww += 1;
                                     }
-                                    flush_lo = flush_lo.min(va);
-                                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                    tlb.note_page(va);
                                     cands[ncands] = Some(SwapCandidate {
                                         va,
                                         pin,
@@ -325,12 +302,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {
                     inner.record_write_watch(vad_start, va);
                 }
-                if flush_hi > flush_lo {
-                    arch::flush_tlb_range(
-                        flush_lo,
-                        ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                    );
-                }
+                drop(tlb);
             }
 
             if ncands == 0 {

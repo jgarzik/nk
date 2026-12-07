@@ -1015,16 +1015,10 @@ fn decommit_private_range(
     let mut already_decommitted = 0u64;
     let mut batch = [0u64; 64];
     let mut batch_len = 0usize;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    let mut tlb = super::TlbBatch::new();
 
-    let flush_and_free = |batch: &[u64], batch_len: &mut usize, lo: &mut u64, hi: &mut u64| {
-        if *hi > *lo {
-            let pages = ((*hi - *lo) / PAGE_SIZE as u64) as usize;
-            arch::flush_tlb_range(*lo, pages);
-            *lo = u64::MAX;
-            *hi = 0;
-        }
+    let flush_and_free = |batch: &[u64], batch_len: &mut usize, tlb: &mut super::TlbBatch| {
+        tlb.flush();
         for &pa in &batch[..*batch_len] {
             // SAFETY: physical frames are unmapped and no longer referenced.
             unsafe { free_frames(pa, 1) };
@@ -1035,8 +1029,7 @@ fn decommit_private_range(
     inner.clear_range(start, end, |va, old| {
         let pa_to_free = if arch_pt.present(old) {
             non_default_decommitted += 1;
-            flush_lo = flush_lo.min(va);
-            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+            tlb.note_page(va);
             Some(arch_pt.addr(old))
         } else {
             match UserSwPte::decode(old) {
@@ -1068,11 +1061,11 @@ fn decommit_private_range(
             batch[batch_len] = pa;
             batch_len += 1;
             if batch_len == batch.len() {
-                flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                flush_and_free(&batch, &mut batch_len, &mut tlb);
             }
         }
     });
-    flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+    flush_and_free(&batch, &mut batch_len, &mut tlb);
 
     if mark_decommitted {
         let marker = UserSwPte::Decommitted.encode();
@@ -1967,8 +1960,7 @@ pub(crate) fn get_write_watch(
         }
         // Harvest dirty pages and, when resetting, re-arm write-watch tracking
         // across `[start, end)` using the subtree-skipping range walker (`M-02`, `M-12`).
-        let mut flush_lo = u64::MAX;
-        let mut flush_hi = 0u64;
+        let mut tlb = super::TlbBatch::new();
         let vad_start = vad.start;
         inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
             let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
@@ -1979,8 +1971,7 @@ pub(crate) fn get_write_watch(
                         b.mark(va);
                     }
                     if need_flush {
-                        flush_lo = flush_lo.min(va);
-                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        tlb.note_page(va);
                     }
                 } else if arch_pt.dirty(pte)
                     && let Some(b) = bm
@@ -1990,12 +1981,7 @@ pub(crate) fn get_write_watch(
             }
             true
         });
-        if flush_hi > flush_lo {
-            arch::flush_tlb_range(
-                flush_lo,
-                ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-            );
-        }
+        drop(tlb);
         if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
             bm.collect(start, end, capacity, reset)?
         } else {
@@ -2043,25 +2029,18 @@ pub(crate) fn reset_write_watch(
     if end > vad.end || !vad.write_watch {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    let mut tlb = super::TlbBatch::new();
     inner.walk_ptes(start, end, |va, slot| {
         let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
         if arch_pt.present(pte) {
             let (_, need_flush) = arm_write_watch_slot(slot, va, pte);
             if need_flush {
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
             }
         }
         true
     });
-    if flush_hi > flush_lo {
-        arch::flush_tlb_range(
-            flush_lo,
-            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-        );
-    }
+    drop(tlb);
     if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
         bm.clear_range(start, end);
     }

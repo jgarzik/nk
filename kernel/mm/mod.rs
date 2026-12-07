@@ -369,6 +369,65 @@ impl Drop for OwnedFrames {
     }
 }
 
+/// RAII TLB shootdown accumulator over a contiguous bounding range `[lo, hi)`.
+///
+/// Tracks modified page virtual addresses via [`Self::note_page`] and flushes
+/// the bounding range across processors automatically on [`Drop`] (when
+/// enabled), so early-return paths cannot forget a required shootdown. Call
+/// [`Self::flush`] explicitly mid-loop before freeing unmapped physical frames
+/// in fixed-size batches.
+pub(crate) struct TlbBatch {
+    lo: u64,
+    hi: u64,
+    enabled: bool,
+}
+
+impl TlbBatch {
+    /// Create an enabled TLB shootdown batch.
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self::conditional(true)
+    }
+
+    /// Create a TLB shootdown batch that only flushes when `enabled` is true
+    /// (for address-space teardown paths where no processor is active in the
+    /// space).
+    #[inline]
+    pub(crate) const fn conditional(enabled: bool) -> Self {
+        Self {
+            lo: u64::MAX,
+            hi: 0,
+            enabled,
+        }
+    }
+
+    /// Expand the pending shootdown bounding range to include the 4 KiB page at `va`.
+    #[inline]
+    pub(crate) fn note_page(&mut self, va: u64) {
+        self.lo = self.lo.min(va);
+        self.hi = self.hi.max(va + PAGE_SIZE as u64);
+    }
+
+    /// Issue a cross-processor TLB shootdown for all noted pages (if enabled)
+    /// and reset the accumulator to empty.
+    #[inline]
+    pub(crate) fn flush(&mut self) {
+        if self.enabled && self.hi > self.lo {
+            let pages = ((self.hi - self.lo) / PAGE_SIZE as u64) as usize;
+            crate::arch::flush_tlb_range(self.lo, pages);
+        }
+        self.lo = u64::MAX;
+        self.hi = 0;
+    }
+}
+
+impl Drop for TlbBatch {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// The memory NK uses as RAM, in frames: how many there are, and the
 /// numbers of the lowest and the highest.
 pub(crate) fn physical_memory() -> (u64, u64, u64) {
@@ -502,8 +561,9 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
             };
             b
         };
-        let Ok((image, already_in_session)) = crate::ldr::load_session(&reg_name, &bytes) else {
-            return STATUS_UNSUCCESSFUL;
+        let (image, already_in_session) = match crate::ldr::load_session(&reg_name, &bytes) {
+            Ok(res) => res,
+            Err(e) => return e.status(),
         };
         let base = image.base as usize;
         if !image_base_address.is_null() {
@@ -523,6 +583,8 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
             let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
             // SAFETY: per the contract.
             unsafe { section_object.write_unaligned(boxed) };
+        } else {
+            image.keep_resident();
         }
         return STATUS_SUCCESS;
     }
@@ -544,8 +606,9 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
     let Some(bytes) = crate::ldr::read_system_image_bytes(&path) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    let Ok(image) = crate::ldr::load(&reg_name, &bytes) else {
-        return STATUS_UNSUCCESSFUL;
+    let image = match crate::ldr::load(&reg_name, &bytes) {
+        Ok(img) => img,
+        Err(e) => return e.status(),
     };
     let base = image.base as usize;
     if !image_base_address.is_null() {
@@ -558,6 +621,8 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
         let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
         // SAFETY: per the contract.
         unsafe { section_object.write_unaligned(boxed) };
+    } else {
+        image.keep_resident();
     }
     STATUS_SUCCESS
 }

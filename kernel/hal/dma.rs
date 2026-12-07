@@ -84,22 +84,25 @@ struct ChannelState {
 /// `CacheEnabled == FALSE` requires a non-cached mapping. Automatically unmaps
 /// the alias and frees both its VA reservation and backing contiguous buffer
 /// on [`Drop`].
-struct UncachedCommon {
-    va: u64,
-    pool_va: usize,
-    pages: usize,
+/// RAII owner of a contiguous allocation from `mm::contig`.
+struct ContigBuffer(usize);
+
+impl Drop for ContigBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this contiguous buffer; when embedded in
+        // `UncachedCommon`, `mapping` is declared first so its uncached alias
+        // is unmapped and freed before this physical buffer is released.
+        unsafe { contig::free(core::ptr::with_exposed_provenance_mut(self.0)) };
+    }
 }
 
-impl Drop for UncachedCommon {
-    fn drop(&mut self) {
-        // SAFETY: `self` uniquely owns this uncached alias and its backing
-        // contiguous buffer until dropped by `FreeCommonBuffer` or adapter teardown.
-        unsafe {
-            mm::map::unmap(self.va, self.pages);
-            mm::map::free_va(self.va, self.pages);
-            contig::free(core::ptr::with_exposed_provenance_mut(self.pool_va));
-        }
-    }
+/// Owned non-cached common buffer alias allocated on architectures where
+/// `CacheEnabled == FALSE` requires a non-cached mapping. Rust drops fields in
+/// declaration order, so `mapping` unmaps and frees the VA alias BEFORE
+/// `_backing` frees the physical contiguous buffer.
+struct UncachedCommon {
+    mapping: mm::map::KernelMapping,
+    _backing: ContigBuffer,
 }
 
 /// NK's state of an adapter.
@@ -301,32 +304,28 @@ unsafe fn common_buffer(
             // On aarch64, `Cache::WriteCombine` maps to MAIR Normal Non-Cacheable (0x44).
             cache: nk_mm::pt::Cache::WriteCombine,
         };
-        if let Some(va) = mm::map::alloc_va(pages) {
-            if mm::map::map(va, pa, pages, prot).is_ok() {
-                let alias = UncachedCommon {
-                    va,
-                    pool_va: buffer.addr(),
-                    pages,
-                };
-                let pushed = {
-                    let mut list = adapter_own.uncached_common.lock();
-                    if list.try_reserve(1).is_ok() {
-                        list.try_push(alias).ok();
-                        Ok(())
-                    } else {
-                        Err(alias)
-                    }
-                };
-                if pushed.is_ok() {
-                    // SAFETY: per the contract.
-                    unsafe { logical_address.write(pa as i64) };
-                    return core::ptr::with_exposed_provenance_mut(va as usize);
+        if let Some(mapping) = mm::map::KernelMapping::map_contiguous(pa, pages, prot) {
+            let va = mapping.va();
+            let alias = UncachedCommon {
+                mapping,
+                _backing: ContigBuffer(buffer.addr()),
+            };
+            let pushed = {
+                let mut list = adapter_own.uncached_common.lock();
+                if list.try_reserve(1).is_ok() {
+                    list.try_push(alias).ok();
+                    Ok(())
+                } else {
+                    Err(alias)
                 }
-                // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
-                return core::ptr::null_mut();
+            };
+            if pushed.is_ok() {
+                // SAFETY: per the contract.
+                unsafe { logical_address.write(pa as i64) };
+                return core::ptr::with_exposed_provenance_mut(va as usize);
             }
-            // SAFETY: unmapped private reservation.
-            unsafe { mm::map::free_va(va, pages) };
+            // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
+            return core::ptr::null_mut();
         }
         // SAFETY: contiguous allocation is no longer referenced or used by DMA.
         unsafe { contig::free(buffer) };
@@ -453,7 +452,7 @@ unsafe extern "C" fn FreeCommonBuffer(
             // SAFETY: per the contract, `adapter` is a live `DMA_ADAPTER`.
             let mut list = unsafe { own(adapter) }.uncached_common.lock();
             list.iter()
-                .position(|entry| entry.va == addr)
+                .position(|entry| entry.mapping.va() == addr)
                 .map(|pos| list.swap_remove(pos))
         };
         if let Some(alias) = uncached {

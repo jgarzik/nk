@@ -206,7 +206,7 @@ fn pin_multi_view(
     let page = PAGE_SIZE as u64;
     let first_page_off = offset & !(page - 1);
     let total_pages = (end.div_ceil(page) - first_page_off / page) as usize;
-    let Some(va_base_u64) = map::alloc_va(total_pages) else {
+    let Some(mut mapping) = map::KernelMapping::reserve(total_pages) else {
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res) };
@@ -223,8 +223,7 @@ fn pin_multi_view(
                 ok = false;
                 break;
             };
-            let dst = va_base_u64 + (mapped * PAGE_SIZE) as u64;
-            if map::map(dst, pa, 1, Prot::RW).is_err() {
+            if mapping.map_page(mapped, pa, Prot::RW).is_err() {
                 ok = false;
                 break;
             }
@@ -236,18 +235,14 @@ fn pin_multi_view(
         }
     }
     if !ok || mapped != total_pages {
-        if mapped > 0 {
-            // SAFETY: temporary VA range owned exclusively by us.
-            unsafe { map::unmap(va_base_u64, mapped) };
-        }
-        // SAFETY: as above.
-        unsafe { map::free_va(va_base_u64, total_pages) };
+        drop(mapping);
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let va_base_u64 = mapping.va();
     let holds_resource = slices.iter().any(|&(_, _, _, took_res)| took_res);
     let bcbs: Vec<(*mut Bcb, AtomicBool)> = slices
         .into_iter()
@@ -267,17 +262,14 @@ fn pin_multi_view(
         TAG_BCB,
     );
     if obcb.is_null() {
-        // SAFETY: temporary VA range owned exclusively by us.
-        unsafe {
-            map::unmap(va_base_u64, total_pages);
-            map::free_va(va_base_u64, total_pages);
-        }
+        drop(mapping);
         for (b, took_res) in bcbs {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res.into_inner()) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let _ = mapping.into_raw();
     // SAFETY: `obcb` was just allocated exclusively for us and is not yet published.
     unsafe { (*obcb).bcbs = bcbs };
     let buf_va = va_base_u64 as usize + (offset as usize & (PAGE_SIZE - 1));

@@ -402,8 +402,9 @@ fn gather(
 ) -> Gathered {
     let mut frames = [0u64; WRITE_CLUSTER];
     let mut nframes = 0usize;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    // Declared before `pfn::lock()` so LIFO drop always releases `pfn::lock()`
+    // before issuing the cross-CPU TLB shootdown on every exit path.
+    let mut tlb = super::TlbBatch::new();
     let a = arch::pt_arch();
     let mut g = pfn::lock();
     let ss = ss_hold.as_ref();
@@ -419,8 +420,7 @@ fn gather(
                     let e = entry.load(Ordering::Acquire);
                     if a.present(e) && a.dirty(e) {
                         entry.store(a.clean(e), Ordering::Release);
-                        flush_lo = flush_lo.min(va);
-                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        tlb.note_page(va);
                         pfn::frames(&mut g).db.mark_modified(frame);
                     }
                 }
@@ -448,13 +448,6 @@ fn gather(
                         );
                     }
                     FLUSH_WAITERS.set(&mut g, core::ptr::from_mut(waiter));
-                    drop(g);
-                    if flush_lo < flush_hi {
-                        arch::flush_tlb_range(
-                            flush_lo,
-                            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                        );
-                    }
                     return Gathered::Busy(j);
                 }
                 break;
@@ -476,12 +469,7 @@ fn gather(
         j += 1;
     }
     drop(g);
-    if flush_lo < flush_hi {
-        arch::flush_tlb_range(
-            flush_lo,
-            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-        );
-    }
+    drop(tlb);
     if nframes == 0 {
         Gathered::Clean
     } else {

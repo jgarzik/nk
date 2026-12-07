@@ -1768,20 +1768,12 @@ pub(super) fn unmap_vad_ptes(
     let do_flush = flush_tlb && inner.root() != 0;
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
-        let mut flush_lo = u64::MAX;
-        let mut flush_hi = 0u64;
+        let mut tlb = super::TlbBatch::conditional(do_flush);
         inner.clear_range(vad.start, vad.end, |va, old| {
             if arch_pt.present(old) {
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
             }
         });
-        if do_flush && flush_hi > flush_lo {
-            arch::flush_tlb_range(
-                flush_lo,
-                ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-            );
-        }
         return;
     }
 
@@ -1794,16 +1786,11 @@ pub(super) fn unmap_vad_ptes(
 
     let mut batch = [(0u64, 0u64, false); 64];
     let mut batch_len = 0usize;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    let mut tlb = super::TlbBatch::conditional(do_flush);
 
     let flush_and_release =
-        |batch: &[(u64, u64, bool)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-            if do_flush && *hi > *lo {
-                arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
-                *lo = u64::MAX;
-                *hi = 0;
-            }
+        |batch: &[(u64, u64, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
+            tlb.flush();
             for &(page_idx, pa, dirty) in &batch[..*len] {
                 // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
                 // alive, and the PTE was cleared + TLB flushed above.
@@ -1814,8 +1801,7 @@ pub(super) fn unmap_vad_ptes(
 
     inner.clear_range(vad.start, vad.end, |va, old| {
         let entry = if arch_pt.present(old) {
-            flush_lo = flush_lo.min(va);
-            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+            tlb.note_page(va);
             Some((
                 (offset + (va - vad.start)) / PAGE_SIZE as u64,
                 arch_pt.addr(old),
@@ -1834,11 +1820,11 @@ pub(super) fn unmap_vad_ptes(
             batch[batch_len] = item;
             batch_len += 1;
             if batch_len == batch.len() {
-                flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                flush_and_release(&batch, &mut batch_len, &mut tlb);
             }
         }
     });
-    flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+    flush_and_release(&batch, &mut batch_len, &mut tlb);
 }
 
 /// Complete teardown of a detached `VadKind::Mapped` VAD after `space.lock()`
@@ -3134,8 +3120,7 @@ pub(crate) fn flush_virtual_memory(
                 // Transfer hardware dirty bits to PFN database and atomically clear
                 // the hardware dirty bit without racing against Accessed updates.
                 let arch_pt = arch::pt_arch();
-                let mut flush_lo = u64::MAX;
-                let mut flush_hi = 0u64;
+                let mut tlb = super::TlbBatch::new();
                 inner.walk_ptes(start, end, |va, slot| {
                     let pte = slot.load(Ordering::Relaxed);
                     if arch_pt.present(pte) && arch_pt.dirty(pte) {
@@ -3149,18 +3134,12 @@ pub(crate) fn flush_virtual_memory(
                             let frame = arch_pt.addr(observed) / PAGE_SIZE as u64;
                             let mut g = pfn::lock();
                             pfn::frames(&mut g).db.mark_modified(frame);
-                            flush_lo = flush_lo.min(va);
-                            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                            tlb.note_page(va);
                         }
                     }
                     true
                 });
-                if flush_hi > flush_lo {
-                    arch::flush_tlb_range(
-                        flush_lo,
-                        ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                    );
-                }
+                drop(tlb);
                 // `sec_ref` holds a counted `ObRef<Section>` across the flush so a
                 // concurrent `NtUnmapViewOfSection` cannot tear down `ca`/`sop`
                 // while `flush_section` runs outside `space.lock()`.

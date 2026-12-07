@@ -55,37 +55,39 @@ fn section_tests(r: &mut Report, _: &BootInfo) {
     }
 }
 
-/// The slots the tests map views in, reserved once.
-fn slots() -> Result<[CacheSlot; 2], &'static str> {
-    static SLOTS: spin_once::Once = spin_once::Once::new();
-    let first = SLOTS.get_or_init(|| cache::reserve_cache_slots(2).map(|s| s[0].0).unwrap_or(0));
-    if first == 0 {
-        return Err("no system-cache slots");
+/// RAII lease of the two reserved system-cache slots used by the MM selftest,
+/// returned to `SLOTS` on drop so `CacheSlot` remains strictly non-`Copy`.
+struct SlotLease(Option<[CacheSlot; 2]>);
+
+impl SlotLease {
+    fn acquire() -> Result<Self, &'static str> {
+        let mut g = SLOTS.lock();
+        if let Some(pair) = g.take() {
+            return Ok(Self(Some(pair)));
+        }
+        drop(g);
+        let mut reserved = cache::reserve_cache_slots(2).map_err(|_| "no system-cache slots")?;
+        let s1 = reserved.pop().ok_or("no system-cache slots")?;
+        let s0 = reserved.pop().ok_or("no system-cache slots")?;
+        Ok(Self(Some([s0, s1])))
     }
-    Ok([CacheSlot(first), CacheSlot(first + VIEW)])
+
+    fn pair_mut(&mut self) -> (&mut CacheSlot, &mut CacheSlot) {
+        let [a, b] = self.0.as_mut().expect("SlotLease holds slots");
+        (a, b)
+    }
 }
 
-/// A once-set word, for the slots.
-mod spin_once {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    pub(super) struct Once(AtomicUsize);
-    impl Once {
-        pub(super) const fn new() -> Self {
-            Self(AtomicUsize::new(0))
-        }
-        /// The tests run on one thread: no race to settle.
-        pub(super) fn get_or_init(&self, f: impl FnOnce() -> usize) -> usize {
-            match self.0.load(Ordering::Acquire) {
-                0 => {
-                    let v = f();
-                    self.0.store(v, Ordering::Release);
-                    v
-                }
-                v => v,
-            }
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        if let Some(pair) = self.0.take() {
+            *SLOTS.lock() = Some(pair);
         }
     }
 }
+
+static SLOTS: crate::ke::SpinLock<Option<[CacheSlot; 2]>> =
+    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, None);
 
 fn data_section(sop: section::Sop) -> *mut core::ffi::c_void {
     // SAFETY: nkfs's file's block, live while the volume is.
@@ -119,7 +121,8 @@ fn one_read(log: &[Record], offset: u64, pages: u32) -> Result<(), &'static str>
 }
 
 fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(), &'static str> {
-    let [slot, slot2] = slots()?;
+    let mut lease = SlotLease::acquire()?;
+    let (slot, slot2) = lease.pair_mut();
     let lists_before = pfn::counts()[1..].to_vec();
     let volume = Volume::new()?;
     let sop = volume.sop();
@@ -153,7 +156,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
 
     // A view maps without reading.
     cache::map_cache_view(&s, slot, 0, VIEW as u32).map_err(|_| "the view did not map")?;
-    let v = slot.0;
+    let v = slot.va();
     verdicts.push((
         "mm.section-view",
         if !nkfs::take_log().is_empty() {
@@ -281,12 +284,13 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     nkfs::fail_read_at(Some(VIEW as u64));
     cache::map_cache_view(&s, slot2, VIEW as u64, VIEW as u32)
         .map_err(|_| "the second view did not map")?;
-    let failed = cache::make_resident(slot2.0, 1, Resident::FaultIn);
+    let v2 = slot2.va();
+    let failed = cache::make_resident(v2, 1, Resident::FaultIn);
     nkfs::fail_read_at(None);
     let reads = nkfs::take_log().len();
     // No IRP for the read: the fault fails, and waits for nothing.
     crate::io::paging::fail_next_allocation();
-    let no_irp = cache::make_resident(slot2.0, 1, Resident::FaultIn);
+    let no_irp = cache::make_resident(v2, 1, Resident::FaultIn);
     verdicts.push((
         "mm.section-inpage-error",
         if failed != Err(STATUS_DEVICE_DATA_ERROR) {
@@ -295,7 +299,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
             Err("a failed read was not one paging read")
         } else if no_irp != Err(STATUS_INSUFFICIENT_RESOURCES) || !nkfs::take_log().is_empty() {
             Err("a read with no IRP is not the fault's failure for want of resources")
-        } else if cache::hard_fault_bytes(slot2.0, VIEW) != VIEW {
+        } else if cache::hard_fault_bytes(v2, VIEW) != VIEW {
             Err("a page whose read failed is not in the file only")
         } else {
             Ok(())
@@ -306,7 +310,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     // touch's fault; a locked page stays and refuses a purge.
     let touched = (|| {
         let mut bytes = [0u8; 8];
-        let at = slot2.0 + 0x5000;
+        let at = v2 + 0x5000;
         // SAFETY: `at` is a mapped cache view page; touching it faults it in
         // via `mm::fault::page_fault`.
         unsafe { core::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), 8) };
@@ -317,7 +321,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
         nkfs::fail_read_at(Some((VIEW + 0x30000) as u64));
         let failed = super::except::raises(
             crate::arch::seh_test::nk_seh_read,
-            slot2.0 + 0x30000,
+            v2 + 0x30000,
             crate::ke::seh::STATUS_IN_PAGE_ERROR,
         );
         nkfs::fail_read_at(None);
@@ -445,7 +449,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     let mdl_evict_purge = (|| -> Result<(), &'static str> {
         cache::map_cache_view(&s, slot, 0, VIEW as u32)
             .map_err(|_| "could not remap view for mdl-evict-purge")?;
-        let frame = cache::lock_page(slot.0 as u64).map_err(|_| "could not lock page")?;
+        let frame = cache::lock_page(slot.va() as u64).map_err(|_| "could not lock page")?;
         cache::unmap_cache_view(&s, slot, false);
         if flush::purge_section(sop, Some((0, PAGE_SIZE as u32)), false) {
             // SAFETY: `frame` was locked by `cache::lock_page` above.

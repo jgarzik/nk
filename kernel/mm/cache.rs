@@ -37,10 +37,21 @@ const MAX_SLOTS: usize = 16384;
 /// Slots per table of 4 KiB entries (2 MiB).
 const SLOTS_PER_TABLE: usize = 8;
 
-/// One slot of reserved system-cache address space, 256 KiB aligned
-/// and sized: its address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CacheSlot(pub usize);
+/// One uniquely owned slot of reserved system-cache address space, 256 KiB
+/// aligned and sized. Non-`Copy` with a private address so slots cannot be
+/// forged or concurrently mapped/unmapped by two owners.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CacheSlot {
+    va: usize,
+}
+
+impl CacheSlot {
+    /// Base virtual address of this reserved system-cache slot.
+    #[inline]
+    pub(crate) const fn va(&self) -> usize {
+        self.va
+    }
+}
 
 /// `MmCheckCachedPageStates`' modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +134,9 @@ pub(crate) fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTAT
             let pa = map::leaf_table(va).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
             table.store(pa, Ordering::Release);
         }
-        slots.push(CacheSlot(BASE as usize + slot * VIEW_BYTES));
+        slots.push(CacheSlot {
+            va: BASE as usize + slot * VIEW_BYTES,
+        });
     }
     NEXT_SLOT.store(first + count, Ordering::Release);
     Ok(slots)
@@ -134,11 +147,11 @@ pub(crate) fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTAT
 /// in `slot`. The entries point at the prototype PTEs; nothing is read.
 pub(crate) fn map_cache_view(
     s: &SectionRef,
-    slot: CacheSlot,
+    slot: &mut CacheSlot,
     offset: u64,
     size: u32,
 ) -> Result<(), NTSTATUS> {
-    let va = slot.0 as u64;
+    let va = slot.va as u64;
     if !is_cache_va(va) || va % VIEW_BYTES as u64 != 0 {
         crate::kd::bugcheck(format_args!("mm: {va:#x} is no system-cache slot"));
     }
@@ -202,8 +215,8 @@ fn map_entries(g: &mut Guard, ss: &Subsection, va: u64, pages: usize) {
 /// Each valid entry's dirty bit goes to its page's PFN entry; a page
 /// nothing else holds goes onto standby (at the head with
 /// `front_of_list`, to be reused first) or modified.
-pub(crate) fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
-    let va = slot.0 as u64;
+pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_list: bool) {
+    let va = slot.va as u64;
     let a = arch::pt_arch();
     let mut old = [0u64; SUBSECTION_PAGES];
     let mut dirty = 0usize;

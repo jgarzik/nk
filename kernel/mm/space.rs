@@ -1025,19 +1025,11 @@ impl AddressSpace {
                     VadKind::Private => {
                         let mut batch = [0u64; 64];
                         let mut batch_len = 0usize;
-                        let mut flush_lo = u64::MAX;
-                        let mut flush_hi = 0u64;
+                        let mut tlb = super::TlbBatch::conditional(flush_tlb);
 
                         let flush_and_free =
-                            |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-                                if flush_tlb && *hi > *lo {
-                                    arch::flush_tlb_range(
-                                        *lo,
-                                        ((*hi - *lo) / PAGE_SIZE as u64) as usize,
-                                    );
-                                    *lo = u64::MAX;
-                                    *hi = 0;
-                                }
+                            |batch: &[u64], len: &mut usize, tlb: &mut super::TlbBatch| {
+                                tlb.flush();
                                 for &pa in &batch[..*len] {
                                     // SAFETY: physical frames are unmapped and no longer referenced.
                                     unsafe { free_frames(pa, 1) };
@@ -1047,8 +1039,7 @@ impl AddressSpace {
 
                         inner.clear_range(vad.start, vad.end, |va, old| {
                             let pa_opt = if arch_pt.present(old) {
-                                flush_lo = flush_lo.min(va);
-                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                tlb.note_page(va);
                                 Some(arch_pt.addr(old))
                             } else {
                                 match UserSwPte::decode(old) {
@@ -1070,16 +1061,11 @@ impl AddressSpace {
                                 batch[batch_len] = pa;
                                 batch_len += 1;
                                 if batch_len == batch.len() {
-                                    flush_and_free(
-                                        &batch,
-                                        &mut batch_len,
-                                        &mut flush_lo,
-                                        &mut flush_hi,
-                                    );
+                                    flush_and_free(&batch, &mut batch_len, &mut tlb);
                                 }
                             }
                         });
-                        flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                        flush_and_free(&batch, &mut batch_len, &mut tlb);
                     }
                     VadKind::Mapped { .. } => {
                         if let Some(sec) = sections.remove(&vad.start) {

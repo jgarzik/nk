@@ -789,18 +789,14 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             user: false,
             cache,
         };
-        let mapped = map::alloc_va(count).and_then(|va| {
+        let mapped = map::KernelMapping::reserve(count).and_then(|mut mapping| {
             for i in 0..count {
                 let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
-                if map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_err() {
-                    map::unmap(va, i);
-                    map::free_va(va, count);
-                    return None;
-                }
+                mapping.map_page(i, pa, prot).ok()?;
             }
-            Some(va)
+            Some(mapping)
         });
-        let Some(va) = mapped else {
+        let Some(mapping) = mapped else {
             if bug_check_on_failure != 0 {
                 kd::bugcheck(format_args!(
                     "MmMapLockedPagesSpecifyCache: out of system address space"
@@ -808,6 +804,7 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             }
             return core::ptr::null_mut();
         };
+        let va = mapping.va();
         let winner = {
             let _guard = MDL_MAP_LOCK.lock();
             if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
@@ -823,10 +820,10 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             }
         };
         if let Some(existing) = winner {
-            map::unmap(va, count);
-            map::free_va(va, count);
+            drop(mapping);
             return existing;
         }
+        let _ = mapping.into_raw();
         (*mdl).MappedSystemVa
     }
 }
@@ -1447,41 +1444,20 @@ pub(crate) unsafe extern "C" fn MmMapMdl(
         user: false,
         cache,
     };
-    let Some(va) = map::alloc_va(count) else {
+    let Some(mut mapping) = map::KernelMapping::reserve(count) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..count {
-        // SAFETY: `mdl` has `count` locked PFNs; `va + i*PAGE_SIZE` is freshly allocated.
-        let ok = unsafe {
-            let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
-            map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_ok()
-        };
-        if !ok {
-            // SAFETY: unmap the `i` pages mapped above and release `va`.
-            unsafe {
-                map::unmap(va, i);
-                map::free_va(va, count);
-            }
+        // SAFETY: `mdl` has `count` locked PFNs.
+        let pa = unsafe { pfns(mdl).add(i).read() * PAGE_SIZE as u64 };
+        if mapping.map_page(i, pa, prot).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    let mapped_va = (va + u64::from(byte_offset)) as *mut c_void;
-    struct TempMapGuard {
-        va: u64,
-        count: usize,
-    }
-    impl Drop for TempMapGuard {
-        fn drop(&mut self) {
-            // SAFETY: `va` and `count` were allocated and mapped by `MmMapMdl` above.
-            unsafe {
-                map::unmap(self.va, self.count);
-                map::free_va(self.va, self.count);
-            }
-        }
-    }
-    crate::ke::seh::drop_on_unwind(TempMapGuard { va, count }, |_| {
+    let mapped_va = (mapping.va() + u64::from(byte_offset)) as *mut c_void;
+    crate::ke::seh::drop_on_unwind(mapping, |_| {
         use crate::ke::seh::{DriverCall, Guard};
-        // SAFETY: `mapped_va` stays mapped until `TempMapGuard::drop`.
+        // SAFETY: `mapped_va` stays mapped until `mapping` drops.
         let _ = unsafe { callback.call((context, mapped_va), &Guard::Nothing) };
     });
     STATUS_SUCCESS

@@ -166,7 +166,8 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
         user: false,
         cache,
     };
-    let va = map::alloc_va(pages)?;
+    let mut mapping = map::KernelMapping::reserve(pages)?;
+    let va = mapping.va();
     let ram_override = (ram && cache != Cache::Cached).then_some(cache);
     let first_pfn = first / PAGE_SIZE as u64;
     let direct_va = if ram_override.is_some() {
@@ -208,7 +209,7 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
         };
         if !acquired {
             (false, table.cache_overrides.take_empty())
-        } else if map::map(va, first, pages, prot).is_ok()
+        } else if mapping.map_all(first, prot).is_ok()
             && table.insert(IoRangeEntry {
                 va,
                 pa_start: first,
@@ -233,14 +234,11 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
     };
     drop(freed_overrides);
     if !ok {
-        // SAFETY: the range was just reserved/mapped and has not been exposed.
-        unsafe {
-            map::unmap(va, pages);
-            map::free_va(va, pages);
-        }
+        // `mapping` drops here, unmapping any mapped pages and freeing `va`.
         return None;
     }
-    Some((va + (pa - first)) as *mut u8)
+    let base = mapping.into_raw();
+    Some((base + (pa - first)) as *mut u8)
 }
 
 /// Undo [`map_physical`] for the `bytes` bytes mapped at `va`. Pages a

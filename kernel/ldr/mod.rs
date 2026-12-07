@@ -54,7 +54,7 @@ static ZERO_FRAME: BootOnce<u64> = BootOnce::new();
 /// sound whatever the image's own code is doing. `flags` gives the
 /// section characteristics of the page at an RVA.
 fn map_view(phys: u64, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Option<u64> {
-    let view = map::alloc_va(pages)?;
+    let mut mapping = map::KernelMapping::reserve(pages)?;
     for page in 0..pages {
         let rva = (page * PAGE_SIZE) as u32;
         let constant = flags(rva).is_some_and(|f| f & nk_pe::SCN_MEM_WRITE == 0);
@@ -63,12 +63,9 @@ fn map_view(phys: u64, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Opti
         } else {
             *ZERO_FRAME.get()
         };
-        if map::map(view + u64::from(rva), frame, 1, Prot::RO).is_err() {
-            unmap_view(view, pages);
-            return None;
-        }
+        mapping.map_page(page, frame, Prot::RO).ok()?;
     }
-    Some(view)
+    Some(mapping.into_raw())
 }
 
 fn unmap_view(view: u64, pages: usize) {
@@ -223,6 +220,14 @@ pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
 const SUBSYSTEM_NATIVE: u16 = 1;
 
 /// A driver image in memory, as its loader holds it.
+///
+/// Non-shared images own their mapped virtual range, physical frames,
+/// `MODULES` registration, and library importer references; they MUST be
+/// disposed of via [`unload`] or explicitly kept for the lifetime of the
+/// kernel via [`Image::keep_resident`]. Dropping a live non-shared `Image`
+/// without doing so bugchecks so image frames and VA ranges can never silently
+/// leak.
+#[must_use = "Image must be unloaded via ldr::unload or marked permanent via Image::keep_resident"]
 pub(crate) struct Image {
     pub base: u64,
     pub size: usize,
@@ -235,6 +240,29 @@ pub(crate) struct Image {
     /// A library's image, which a driver was started from: the library
     /// keeps it, and unloading the driver leaves it loaded.
     pub shared: bool,
+    /// Cleared while this non-shared `Image` still owns live mappings/frames;
+    /// set by [`release`] or [`Self::keep_resident`].
+    disarmed: bool,
+}
+
+impl Image {
+    /// Explicitly keep this loaded image resident for the lifetime of the
+    /// kernel (e.g. `MmLoadSystemImage` called with a null `SectionObject`
+    /// handle) so dropping `self` does not trigger the leaked-image bugcheck.
+    pub(crate) fn keep_resident(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if !self.shared && !self.disarmed {
+            crate::kd::bugcheck(format_args!(
+                "0x0000001A MEMORY_MANAGEMENT: Image dropped without unload or keep_resident ({:#x}, {} pages)",
+                self.base, self.pages
+            ));
+        }
+    }
 }
 
 /// A library: an image loaded because another imports from it.
@@ -704,8 +732,9 @@ fn rollback_pending(pending: Vec<PendingInit>) {
         drain_remove_module(entry.image.base);
     }
     for entry in pending {
-        release(&entry.image, false);
-        unmap_view(entry.module.view, entry.image.pages);
+        let pages = entry.image.pages;
+        release(entry.image, false);
+        unmap_view(entry.module.view, pages);
     }
     with_libraries(Vec::shrink_to_fit);
 }
@@ -738,19 +767,23 @@ fn rollback_transaction(
         if rem_list.try_reserve(1).is_ok() {
             rem_list.push(entry);
         } else {
-            release(&entry.image, false);
-            unmap_view(entry.module.view, entry.image.pages);
+            let pages = entry.image.pages;
+            release(entry.image, false);
+            unmap_view(entry.module.view, pages);
         }
     }
     for (entry, _) in initialized {
-        release(&entry.image, false);
-        unmap_view(entry.module.view, entry.image.pages);
+        let pages = entry.image.pages;
+        release(entry.image, false);
+        unmap_view(entry.module.view, pages);
     }
-    release(&failed.image, false);
-    unmap_view(failed.module.view, failed.image.pages);
+    let failed_pages = failed.image.pages;
+    release(failed.image, false);
+    unmap_view(failed.module.view, failed_pages);
     for entry in rem_list {
-        release(&entry.image, false);
-        unmap_view(entry.module.view, entry.image.pages);
+        let pages = entry.image.pages;
+        release(entry.image, false);
+        unmap_view(entry.module.view, pages);
     }
     with_libraries(Vec::shrink_to_fit);
 }
@@ -907,6 +940,7 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
                     pages: 0,
                     libraries: Vec::new(),
                     shared: true,
+                    disarmed: true,
                 });
             }
         }
@@ -1040,6 +1074,7 @@ fn load_image(
         pages,
         libraries: Vec::new(),
         shared: false,
+        disarmed: false,
     };
 
     // Build, relocate, and seed `__security_cookie` through the direct map
@@ -1058,7 +1093,7 @@ fn load_image(
             .map_into(mem)
             .and_then(|()| nk_pe::relocate(mem, &h, base))
         {
-            release(&image, false);
+            release(image, false);
             return Err(LoadError::Pe(e));
         }
         if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
@@ -1066,7 +1101,7 @@ fn load_image(
         }
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
-        release(&image, false);
+        release(image, false);
         return Err(LoadError::NoMemory);
     };
     let entered = Module::new(
@@ -1083,7 +1118,7 @@ fn load_image(
     });
     if !entered {
         unmap_view(view, pages);
-        release(&image, false);
+        release(image, false);
         return Err(LoadError::TooMany);
     }
 
@@ -1203,7 +1238,7 @@ fn load_image(
     })();
     if let Err(e) = built {
         drain_remove_module(base);
-        release(&image, false);
+        release(image, false);
         unmap_view(view, pages);
         return Err(e);
     }
@@ -1351,6 +1386,7 @@ fn load_session_inner(
                 pages: 0,
                 libraries: Vec::new(),
                 shared: true,
+                disarmed: true,
             };
             if rec.mapped_sessions.iter().any(|m| m.session_id == sess_id) {
                 return Ok((img, true));
@@ -1659,6 +1695,7 @@ fn load_session_inner(
             pages: 0,
             libraries: Vec::new(),
             shared: true,
+            disarmed: true,
         },
         false,
     ))
@@ -1667,8 +1704,9 @@ fn load_session_inner(
 /// Give back an image's memory and addresses, and its place among the
 /// importers of the libraries it had bound to. When `quarantine_va` is true
 /// (real unload of a driver that ran), the VA range is held unmapped in the
-/// quarantine ring before being returned to `mm::map` for reuse.
-fn release(image: &Image, quarantine_va: bool) {
+/// quarantine ring before being returned to `mm::map` for reuse. Consumes
+/// `image` and disarms its drop guard.
+fn release(mut image: Image, quarantine_va: bool) {
     // SAFETY: the image is unloaded or never ran: nothing runs in it or
     // refers to it any more.
     unsafe { map::unmap(image.base, image.pages) };
@@ -1687,6 +1725,7 @@ fn release(image: &Image, quarantine_va: bool) {
     for &library in &image.libraries {
         drop_importer(library);
     }
+    image.disarmed = true;
 }
 
 /// Atomically claim unload of the image at `base` under the loader's mutex:
@@ -1725,12 +1764,13 @@ pub(crate) unsafe fn unload(image: Image) {
 
 /// As [`unload`], for the holder of the loader's mutex.
 fn unload_image(image: Image) {
+    let pages = image.pages;
     let module = drain_remove_module(image.base);
     // The image's addresses go back first, so that the next image of
     // this size is given them again and its view the view's.
-    release(&image, true);
+    release(image, true);
     if let Some(module) = module {
-        unmap_view(module.view, image.pages);
+        unmap_view(module.view, pages);
     }
 }
 

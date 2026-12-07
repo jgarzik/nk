@@ -93,14 +93,9 @@ pub(crate) fn flush_session_image_range(base: u64, pages: usize) {
 fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
     let mut batch = [(0u64, 0u64); 64];
     let mut len = 0usize;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
-    let flush_batch = |batch: &[(u64, u64)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-        if *hi > *lo {
-            arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
-            *lo = u64::MAX;
-            *hi = 0;
-        }
+    let mut tlb = super::TlbBatch::new();
+    let flush_batch = |batch: &[(u64, u64)], len: &mut usize, tlb: &mut super::TlbBatch| {
+        tlb.flush();
         for &(sec_page, pa) in &batch[..*len] {
             // SAFETY: `entry.section` pins the section object; TLBs were shot down above.
             unsafe { view::section_unshare_frame(entry.section.as_ptr(), sec_page, pa) };
@@ -110,16 +105,15 @@ fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
     for i in 0..entry.pages {
         let va = entry.base + (i * PAGE_SIZE) as u64;
         if let Some(pa) = unmap_session_page(pdpt, va) {
-            flush_lo = flush_lo.min(va);
-            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+            tlb.note_page(va);
             batch[len] = (entry.first_page + i as u64, pa);
             len += 1;
             if len == batch.len() {
-                flush_batch(&batch, &mut len, &mut flush_lo, &mut flush_hi);
+                flush_batch(&batch, &mut len, &mut tlb);
             }
         }
     }
-    flush_batch(&batch, &mut len, &mut flush_lo, &mut flush_hi);
+    flush_batch(&batch, &mut len, &mut tlb);
 }
 
 /// Tear down any remaining session-space mapped views on session exit,

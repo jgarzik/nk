@@ -32,7 +32,9 @@ struct Waiter {
 
 /// One view.
 pub(crate) struct Vacb {
-    slot: CacheSlot,
+    /// Exclusively owned system-cache slot, checked out (`None`) while this
+    /// VACB is mid-transition (`!ready`) outside `VACBS`.
+    slot: Option<CacheSlot>,
     /// The map whose view it is, or null.
     scm: *const Scm,
     view: usize,
@@ -134,7 +136,7 @@ pub(crate) fn init(count: usize) -> Result<(), &'static str> {
         .try_reserve_exact(count)
         .map_err(|_| "no memory for the views")?;
     vacbs.extend(slots.into_iter().map(|slot| Vacb {
-        slot,
+        slot: Some(slot),
         scm: core::ptr::null(),
         view: 0,
         active: 0,
@@ -192,8 +194,9 @@ impl Vacbs {
 fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> MappedView {
     let base = v.view as u64 * VIEW_BYTES;
     let end = (base + VIEW_BYTES).min(section_size);
+    let slot_va = v.slot.as_ref().expect("ready VACB owns its CacheSlot").va();
     MappedView {
-        va: v.slot.0 + (offset - base) as usize,
+        va: slot_va + (offset - base) as usize,
         left: (end - offset) as u32,
         vacb: i,
     }
@@ -223,7 +226,7 @@ pub(crate) fn get_va_wait(
     }
     let view = (offset / VIEW_BYTES) as usize;
     let mut leaf = None;
-    let (i, slot) = loop {
+    let (i, mut slot) = loop {
         let mut g = VACBS.lock();
         let v = g.as_mut().expect("the cache manager has started");
         // SAFETY: the index is guarded by this lock.
@@ -287,12 +290,15 @@ pub(crate) fn get_va_wait(
             // instead of double-mapping the subsection. `unmap_views(...,
             // Busy::Wait)` also waits on `!ready`, keeping `previous` alive.
             let old = e.section.take();
-            let old_slot = e.slot;
+            let mut old_slot = e
+                .slot
+                .take()
+                .expect("ready victim VACB must own its CacheSlot");
             e.active = 1;
             e.ready = false;
             drop(g);
             if let Some(old) = old {
-                cache::unmap_cache_view(&old, old_slot, false);
+                cache::unmap_cache_view(&old, &mut old_slot, false);
             }
             let waiters = {
                 let mut g = VACBS.lock();
@@ -307,6 +313,7 @@ pub(crate) fn get_va_wait(
                         .expect("a mapped map has an index")
                         .set(e.view, None);
                 }
+                e.slot = Some(old_slot);
                 e.scm = core::ptr::null();
                 e.view = 0;
                 e.active = 0;
@@ -325,22 +332,27 @@ pub(crate) fn get_va_wait(
         e.used = tick;
         e.ready = false;
         index.set(view, Some(i as u32));
-        break (i, e.slot);
+        let slot = e
+            .slot
+            .take()
+            .expect("ready free VACB must own its CacheSlot");
+        break (i, slot);
     };
     drop(leaf);
     let section = scm.section().clone();
     let base = view as u64 * VIEW_BYTES;
     let size = VIEW_BYTES.min(section_size - base) as u32;
-    let mapped = cache::map_cache_view(&section, slot, base, size);
+    let mapped = cache::map_cache_view(&section, &mut slot, base, size);
     super::trace(format_args!(
         "view {:#x} of {:p} at {base:#x}: {mapped:x?}",
-        slot.0,
+        slot.va(),
         core::ptr::from_ref(scm)
     ));
     let (result, waiters, drop_section) = {
         let mut g = VACBS.lock();
         let v = g.as_mut().expect("started");
         let e = &mut v.vacbs[i];
+        e.slot = Some(slot);
         match mapped {
             Ok(()) => {
                 e.section = Some(section);
@@ -467,11 +479,17 @@ pub(crate) fn trim_inactive(max_views: usize) -> usize {
             let e = &mut v.vacbs[i];
             e.active = 1;
             e.ready = false;
-            (i, e.slot, e.section.take())
+            (
+                i,
+                e.slot
+                    .take()
+                    .expect("ready trim victim VACB must own its CacheSlot"),
+                e.section.take(),
+            )
         };
-        let (i, slot, section) = picked;
+        let (i, mut slot, section) = picked;
         if let Some(section) = section {
-            cache::unmap_cache_view(&section, slot, false);
+            cache::unmap_cache_view(&section, &mut slot, false);
         }
         let waiters = {
             let mut g = VACBS.lock();
@@ -483,6 +501,7 @@ pub(crate) fn trim_inactive(max_views: usize) -> usize {
                     index.set(e.view, None);
                 }
             }
+            e.slot = Some(slot);
             e.scm = core::ptr::null();
             e.view = 0;
             e.active = 0;
@@ -549,22 +568,27 @@ pub(crate) fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
             let e = &mut v.vacbs[i as usize];
             e.active = 1;
             e.ready = false;
-            taken.push((i as usize, view, e.slot, e.section.take()));
+            let slot = e
+                .slot
+                .take()
+                .expect("ready VACB in unmap_views must own its CacheSlot");
+            taken.push((i as usize, view, slot, e.section.take()));
         }
         break;
     }
-    for (i, view, slot, section) in &mut taken {
-        if let Some(section) = section.take() {
-            cache::unmap_cache_view(&section, *slot, false);
+    for (i, view, mut slot, section) in taken {
+        if let Some(section) = section {
+            cache::unmap_cache_view(&section, &mut slot, false);
         }
         let waiters = {
             let mut g = VACBS.lock();
             let v = g.as_mut().expect("started");
             // SAFETY: guarded by `VACBS`.
             if let Some(index) = (unsafe { &mut *scm.index.get() }).as_mut() {
-                index.set(*view, None);
+                index.set(view, None);
             }
-            let e = &mut v.vacbs[*i];
+            let e = &mut v.vacbs[i];
+            e.slot = Some(slot);
             e.scm = core::ptr::null();
             e.view = 0;
             e.active = 0;
