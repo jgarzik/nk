@@ -23,9 +23,10 @@ points to the design document that holds the mechanism.
    and derive, encodes the lifetime or ownership the invariant depends on, and
    exposes no safe conversion that lowers the type back to the raw value it
    replaced.
-   - *Enforcer:* module privacy, `tools/unsafe_audit_gate.py`
-     (`missing_invariants` and `dot_body` both locked at `0`, `ObRef::body`
-     removed), and `doc/design/objects.md`.
+   - *Enforcer:* module privacy, workspace-wide `unreachable_pub = "deny"`
+     (`Cargo.toml`), `tools/unsafe_audit_gate.py` (`missing_invariants` and
+     `dot_body` both locked at `0`, `ObRef::body` removed), and
+     `doc/design/objects.md`.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
@@ -75,7 +76,9 @@ points to the design document that holds the mechanism.
    `KSPIN_LOCK`, `EX_PUSH_LOCK`, `EX_RUNDOWN_REF`, or `RTL_RUN_ONCE`), scoped
    at most to the enclosing export call and never stored. Export frames
    release locks and owned heap allocations before touching caller memory.
-   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
+   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink` (including
+     zero-staging streaming compression in `lib/rtl/compress.rs` and
+     `kernel/rtl/compress.rs`), `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
      PDB), `kernel/clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
      `core::mem::zeroed`, preferring `nk_pod::zeroed()` / `Opaque::zeroed()`),
@@ -118,6 +121,8 @@ points to the design document that holds the mechanism.
    `ke::thread::CurrentThread`, `ps::process::CurrentProcess` refusing DPC/ISR),
    capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
    `mm::stack::KernelStack`, aligned `arch::XSaveArea`, `mm::io::IoMapping`,
+   `mm::map::KernelMapping`, `mm::TlbBatch`, non-`Copy` `mm::cache::CacheSlot`,
+   `#[must_use]` `mm::space::DetachedView`, `#[must_use]` `ldr::Image`,
    `mm::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
    `se::impersonate::{Worn, SuspendedImpersonation}`, `se::token::SubjectContext`,
    `ob::security::SdRef`, `ob::ParseContext`,
@@ -133,9 +138,12 @@ points to the design document that holds the mechanism.
    arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation
    (use `mm::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
    constructors on user-reachable paths).
-   - *Enforcer:* deterministic host corruption sweeps in `make test`, hostile
-     Ring 3 syscall storm in `make gate-full`, and boundary mutants in
-     `tools/mutants/`; `doc/TESTING.md`.
+   - *Enforcer:* `clippy.toml` `disallowed-methods` forbidding infallible
+     `Vec`/`VecDeque`/`String::with_capacity` across clean `lib/` crates
+     (`alpc`, `cc`, `cm`, `disk`, `etw`, `ex`, `hal`, `io`, `ke`, `mm`, `ob`,
+     `pe`, `pnp`, `po`, `rtl`), deterministic host corruption sweeps in
+     `make test`, hostile Ring 3 syscall storm in `make gate-full`, and
+     boundary mutants in `tools/mutants/`; `doc/TESTING.md`.
 
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
@@ -149,8 +157,9 @@ points to the design document that holds the mechanism.
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`) and `tools/unsafe_audit_gate.py`
-      (`per_the_contract_safe` locked at `0`).
+      with `check-private-items`, plus `#[deny(clippy::multiple_unsafe_ops_per_block)]`
+      on TCB modules `export`, `foreign`, `svc`, `ob`, `se`) and
+      `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
     MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`
