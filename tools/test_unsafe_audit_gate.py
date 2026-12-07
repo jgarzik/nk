@@ -376,7 +376,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "#[cfg(feature = \"selftest\")]\n"
                         "pub use crate::syscall::zw::ZwClose;\n"
                     ),
-                    "kernel/export/list/ps.rs": (
+                    "kernel/export/shims.rs": (
                         "const E: *const () = crate::syscall::zw_export::ZwClose;\n"
                     ),
                     "kernel/selftest/t.rs": (

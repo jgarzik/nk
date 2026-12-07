@@ -21,15 +21,15 @@ ADDR_TABLE_ALLOWLIST: dict[tuple[str, str], tuple[str, str, str]] = {
     (
         "kernel/memory/map.rs",
         "LIVE",
-    ): ("mm", "permanent", "global dynamic kernel VA -> mapping table"),
+    ): ("memory", "permanent", "global dynamic kernel VA -> mapping table"),
     (
         "kernel/memory/map.rs",
         "RESERVED",
-    ): ("mm", "permanent", "global dynamic kernel VA -> reserved range table"),
+    ): ("memory", "permanent", "global dynamic kernel VA -> reserved range table"),
     (
         "kernel/process/silo.rs",
         "PROPERTIES",
-    ): ("ps", "Phase 14", "silo/job/thread property side table pending own_front migration"),
+    ): ("process", "Phase 14", "silo/job/thread property side table pending own_front migration"),
 }
 
 # Shrinking ceilings for §9.5 (Implemented exports with `_`-prefixed parameters
@@ -244,10 +244,18 @@ class ArchitectureFitnessTests(unittest.TestCase):
     def test_implemented_exports_ignored_params_non_growing(self) -> None:
         """`Implemented` exports with undocumented `_`-prefixed parameters must not grow (§9.5)."""
         impl_exports: set[str] = set()
-        for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
-            text = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
-            for m in re.finditer(r"export!\s*\(\s*Implemented\s*,\s*([^)]+)\)", text):
-                impl_exports.add(m.group(1).strip().split("::")[-1])
+        for path in sorted((ROOT / "kernel/export/defs").glob("*.exp")):
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line.startswith("impl ") or "=>" not in line:
+                    continue
+                target = line.rsplit("=>", 1)[1].strip()
+                impl_exports.add(target.split("::")[-1])
+        self.assertGreater(
+            len(impl_exports),
+            1500,
+            "unexpectedly few Implemented exports parsed from kernel/export/defs/*.exp",
+        )
         fn_pat = re.compile(
             r'pub(?:\([^)]*\))?\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)',
             re.S,
