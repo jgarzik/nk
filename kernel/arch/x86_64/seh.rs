@@ -126,46 +126,6 @@ nk_with_caller_context:
     ret
     .seh_endproc
 
-// An exported routine entered with its caller's context: no frame of
-// its own, so the caller of the common path is the driver.
-    .macro nk_caller_context entry, target
-    .globl \entry
-\entry:
-    .seh_proc \entry
-    .seh_endprologue
-    lea rax, [rip + \target]
-    jmp nk_with_caller_context
-    .seh_endproc
-    .endm
-
-    nk_caller_context nk_entry_ExRaiseStatus, nk_raise_status
-    nk_caller_context nk_entry_ExRaiseAccessViolation, nk_raise_access_violation
-    nk_caller_context nk_entry_ExRaiseDatatypeMisalignment, nk_raise_datatype_misalignment
-    nk_caller_context nk_entry_ProbeForRead, nk_probe_for_read
-    nk_caller_context nk_entry_ProbeForWrite, nk_probe_for_write
-    nk_caller_context nk_entry_MmProbeAndLockPages, nk_probe_and_lock_pages
-    nk_caller_context nk_entry_FsRtlInitializeLargeMcb, nk_fsrtl_initialize_large_mcb
-    nk_caller_context nk_entry_FsRtlAddLargeMcbEntry, nk_fsrtl_add_large_mcb_entry
-    nk_caller_context nk_entry_FsRtlRemoveLargeMcbEntry, nk_fsrtl_remove_large_mcb_entry
-    nk_caller_context nk_entry_FsRtlTruncateLargeMcb, nk_fsrtl_truncate_large_mcb
-    nk_caller_context nk_entry_CcInitializeCacheMap, nk_cc_initialize_cache_map
-    nk_caller_context nk_entry_CcMapData, nk_cc_map_data
-    nk_caller_context nk_entry_CcPinRead, nk_cc_pin_read
-    nk_caller_context nk_entry_CcPinMappedData, nk_cc_pin_mapped_data
-    nk_caller_context nk_entry_CcPreparePinWrite, nk_cc_prepare_pin_write
-    nk_caller_context nk_entry_CcCopyRead, nk_cc_copy_read_ex
-    nk_caller_context nk_entry_CcCopyReadEx, nk_cc_copy_read_ex
-    nk_caller_context nk_entry_CcCopyWrite, nk_cc_copy_write_ex
-    nk_caller_context nk_entry_CcCopyWriteEx, nk_cc_copy_write_ex
-    nk_caller_context nk_entry_CcFastCopyRead, nk_cc_fast_copy_read
-    nk_caller_context nk_entry_CcFastCopyWrite, nk_cc_fast_copy_write
-    nk_caller_context nk_entry_CcSetFileSizes, nk_cc_set_file_sizes
-    nk_caller_context nk_entry_CcZeroData, nk_cc_zero_data
-    nk_caller_context nk_entry_CcMdlRead, nk_cc_mdl_read
-    nk_caller_context nk_entry_CcPrepareMdlWrite, nk_cc_prepare_mdl_write
-    nk_caller_context nk_entry_CcMdlWriteComplete, nk_cc_mdl_write_complete
-    nk_caller_context nk_entry_FsRtlMdlWriteCompleteDev, nk_fsrtl_mdl_write_complete_dev
-
     .globl nk_guarded_call
 // rcx: a routine. rdx, r8, r9 and the fifth argument: its arguments.
 // The sixth argument: the caller's guard record, kept in the frame for
@@ -422,134 +382,31 @@ unsafe extern "C" {
     static nk_fault_copy_access: u8;
     static nk_fault_copy_access_end: u8;
     static nk_fault_copy_fixup: u8;
-    pub fn nk_entry_ExRaiseStatus(status: i32);
-    pub fn nk_entry_ExRaiseAccessViolation();
-    pub fn nk_entry_ExRaiseDatatypeMisalignment();
-    pub fn nk_entry_ProbeForRead(address: *const c_void, length: usize, alignment: u32);
-    pub fn nk_entry_ProbeForWrite(address: *mut c_void, length: usize, alignment: u32);
-    pub fn nk_entry_MmProbeAndLockPages(mdl: *mut c_void, access_mode: i8, operation: u32);
-    pub fn nk_entry_FsRtlInitializeLargeMcb(mcb: *mut c_void, pool_type: u32);
-    pub fn nk_entry_FsRtlAddLargeMcbEntry(mcb: *mut c_void, vbn: i64, lbn: i64, count: i64) -> u8;
-    pub fn nk_entry_FsRtlRemoveLargeMcbEntry(mcb: *mut c_void, vbn: i64, count: i64);
-    pub fn nk_entry_FsRtlTruncateLargeMcb(mcb: *mut c_void, vbn: i64);
-    pub fn nk_entry_CcInitializeCacheMap(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        sizes: *const c_void,
-        pin_access: u8,
-        callbacks: *const c_void,
-        context: *mut c_void,
-    );
-    pub fn nk_entry_CcMapData(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        flags: u32,
-        bcb: *mut *mut c_void,
-        buffer: *mut *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcPinRead(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        flags: u32,
-        bcb: *mut *mut c_void,
-        buffer: *mut *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcPinMappedData(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        flags: u32,
-        bcb: *mut *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcPreparePinWrite(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        zero: u8,
-        flags: u32,
-        bcb: *mut *mut c_void,
-        buffer: *mut *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcCopyRead(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        wait: u8,
-        buffer: *mut c_void,
-        iosb: *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcCopyReadEx(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        wait: u8,
-        buffer: *mut c_void,
-        iosb: *mut c_void,
-        thread: *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcCopyWrite(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        wait: u8,
-        buffer: *const c_void,
-    ) -> u8;
-    pub fn nk_entry_CcCopyWriteEx(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        wait: u8,
-        buffer: *const c_void,
-        thread: *mut c_void,
-    ) -> u8;
-    pub fn nk_entry_CcFastCopyRead(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: u32,
-        length: u32,
-        page_count: u32,
-        buffer: *mut c_void,
-        iosb: *mut c_void,
-    );
-    pub fn nk_entry_CcFastCopyWrite(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: u32,
-        length: u32,
-        buffer: *const c_void,
-    );
-    pub fn nk_entry_CcSetFileSizes(file: *mut nk_ntabi::io::FILE_OBJECT, sizes: *const c_void);
-    pub fn nk_entry_CcZeroData(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        start: *const i64,
-        end: *const i64,
-        wait: u8,
-    ) -> u8;
-    pub fn nk_entry_CcMdlRead(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        chain: *mut *mut c_void,
-        iosb: *mut c_void,
-    );
-    pub fn nk_entry_CcPrepareMdlWrite(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        length: u32,
-        chain: *mut *mut c_void,
-        iosb: *mut c_void,
-    );
-    pub fn nk_entry_FsRtlMdlWriteCompleteDev(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        chain: *mut c_void,
-        device: *mut nk_ntabi::io::DEVICE_OBJECT,
-    ) -> u8;
-    pub fn nk_entry_CcMdlWriteComplete(
-        file: *mut nk_ntabi::io::FILE_OBJECT,
-        offset: *const i64,
-        chain: *mut c_void,
-    );
 }
+
+macro_rules! caller_context_exports {
+    ($(($entry:ident, $target:ident, ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty)),* $(,)?) => {
+        $(
+            global_asm!(concat!(
+                ".text\n",
+                ".globl ", stringify!($entry), "\n",
+                stringify!($entry), ":\n",
+                "    .seh_proc ", stringify!($entry), "\n",
+                "    .seh_endprologue\n",
+                "    lea rax, [rip + ", stringify!($target), "]\n",
+                "    jmp nk_with_caller_context\n",
+                "    .seh_endproc\n",
+            ));
+        )*
+        unsafe extern "C" {
+            $(
+                pub fn $entry($($arg: $ty),*) -> $ret;
+            )*
+        }
+    };
+}
+
+crate::arch::for_each_caller_context_export!(caller_context_exports);
 
 /// The fourth argument of a routine entered through
 /// `nk_with_caller_context`, which passes only the first three: the

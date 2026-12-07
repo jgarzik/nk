@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: cpu.fp-preserved
 file: kernel/arch/x86_64/trap.rs
-replace:     mov dword ptr [rsp + 104], 0x1F80
-with:     mov dword ptr [rsp + 104], 0x7F80
+replace:     mov dword ptr [rsp + {scratch_off}], 0x1F80
+with:     mov dword ptr [rsp + {scratch_off}], 0x7F80

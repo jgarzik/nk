@@ -8,8 +8,35 @@
 
 use core::arch::global_asm;
 
-/// Bytes the switch keeps on a stack.
-const FRAME: u64 = 176;
+/// Stack frame saved by `nk_context_switch` and synthesized by [`new_context`],
+/// lowest address first.
+#[repr(C)]
+struct SwitchFrame {
+    x19: u64,
+    x20: u64,
+    x21: u64,
+    x22: u64,
+    x23: u64,
+    x24: u64,
+    x25: u64,
+    x26: u64,
+    x27: u64,
+    x28: u64,
+    x29: u64,
+    x30: u64,
+    d8_d15: [u64; 8],
+    fpcr: u64,
+    pan_clear: u64,
+}
+
+const _: () = {
+    assert!(size_of::<SwitchFrame>() == 176);
+    assert!(core::mem::offset_of!(SwitchFrame, x29) == 80);
+    assert!(core::mem::offset_of!(SwitchFrame, x30) == 88);
+    assert!(core::mem::offset_of!(SwitchFrame, d8_d15) == 96);
+    assert!(core::mem::offset_of!(SwitchFrame, fpcr) == 160);
+    assert!(core::mem::offset_of!(SwitchFrame, pan_clear) == 168);
+};
 
 global_asm!(
     r#"
@@ -19,32 +46,32 @@ global_asm!(
 // continue on.
 nk_context_switch:
     .seh_proc nk_context_switch
-    sub sp, sp, #176
-    .seh_stackalloc 176
-    stp x19, x20, [sp, #0]
-    .seh_save_regp x19, 0
-    stp x21, x22, [sp, #16]
-    .seh_save_regp x21, 16
-    stp x23, x24, [sp, #32]
-    .seh_save_regp x23, 32
-    stp x25, x26, [sp, #48]
-    .seh_save_regp x25, 48
-    stp x27, x28, [sp, #64]
-    .seh_save_regp x27, 64
-    stp x29, x30, [sp, #80]
-    .seh_save_fplr 80
-    stp d8, d9, [sp, #96]
-    .seh_save_fregp d8, 96
-    stp d10, d11, [sp, #112]
-    .seh_save_fregp d10, 112
-    stp d12, d13, [sp, #128]
-    .seh_save_fregp d12, 128
-    stp d14, d15, [sp, #144]
-    .seh_save_fregp d14, 144
+    sub sp, sp, #{frame_size}
+    .seh_stackalloc {frame_size}
+    stp x19, x20, [sp, #{x19}]
+    .seh_save_regp x19, {x19}
+    stp x21, x22, [sp, #{x21}]
+    .seh_save_regp x21, {x21}
+    stp x23, x24, [sp, #{x23}]
+    .seh_save_regp x23, {x23}
+    stp x25, x26, [sp, #{x25}]
+    .seh_save_regp x25, {x25}
+    stp x27, x28, [sp, #{x27}]
+    .seh_save_regp x27, {x27}
+    stp x29, x30, [sp, #{x29}]
+    .seh_save_fplr {x29}
+    stp d8, d9, [sp, #{d8}]
+    .seh_save_fregp d8, {d8}
+    stp d10, d11, [sp, #{d10}]
+    .seh_save_fregp d10, {d10}
+    stp d12, d13, [sp, #{d12}]
+    .seh_save_fregp d12, {d12}
+    stp d14, d15, [sp, #{d14}]
+    .seh_save_fregp d14, {d14}
     .seh_endprologue
     mrs x9, fpcr
-    str x9, [sp, #160]
-    // Store `1` in [sp, #168] iff PAN is enabled in hardware and currently clear
+    str x9, [sp, #{fpcr}]
+    // Store `1` in [sp, #{pan}] iff PAN is enabled in hardware and currently clear
     // (driver-role call); `0` (including on fresh threads) restores `PAN = 1`.
     mov x10, #0
     adrp x11, NK_PAN_ENABLED
@@ -54,14 +81,14 @@ nk_context_switch:
     tbnz x9, #22, 1f
     mov x10, #1
 1:
-    str x10, [sp, #168]
+    str x10, [sp, #{pan}]
     mov x9, sp
     str x9, [x0]
     mov sp, x1
-    ldr x9, [sp, #160]
+    ldr x9, [sp, #{fpcr}]
     msr fpcr, x9
     cbz w11, 3f
-    ldr x10, [sp, #168]
+    ldr x10, [sp, #{pan}]
     cbnz x10, 2f
     .inst 0xd500419f
     b 3f
@@ -69,28 +96,28 @@ nk_context_switch:
     .inst 0xd500409f
 3:
     .seh_startepilogue
-    ldp x19, x20, [sp, #0]
-    .seh_save_regp x19, 0
-    ldp x21, x22, [sp, #16]
-    .seh_save_regp x21, 16
-    ldp x23, x24, [sp, #32]
-    .seh_save_regp x23, 32
-    ldp x25, x26, [sp, #48]
-    .seh_save_regp x25, 48
-    ldp x27, x28, [sp, #64]
-    .seh_save_regp x27, 64
-    ldp x29, x30, [sp, #80]
-    .seh_save_fplr 80
-    ldp d8, d9, [sp, #96]
-    .seh_save_fregp d8, 96
-    ldp d10, d11, [sp, #112]
-    .seh_save_fregp d10, 112
-    ldp d12, d13, [sp, #128]
-    .seh_save_fregp d12, 128
-    ldp d14, d15, [sp, #144]
-    .seh_save_fregp d14, 144
-    add sp, sp, #176
-    .seh_stackalloc 176
+    ldp x19, x20, [sp, #{x19}]
+    .seh_save_regp x19, {x19}
+    ldp x21, x22, [sp, #{x21}]
+    .seh_save_regp x21, {x21}
+    ldp x23, x24, [sp, #{x23}]
+    .seh_save_regp x23, {x23}
+    ldp x25, x26, [sp, #{x25}]
+    .seh_save_regp x25, {x25}
+    ldp x27, x28, [sp, #{x27}]
+    .seh_save_regp x27, {x27}
+    ldp x29, x30, [sp, #{x29}]
+    .seh_save_fplr {x29}
+    ldp d8, d9, [sp, #{d8}]
+    .seh_save_fregp d8, {d8}
+    ldp d10, d11, [sp, #{d10}]
+    .seh_save_fregp d10, {d10}
+    ldp d12, d13, [sp, #{d12}]
+    .seh_save_fregp d12, {d12}
+    ldp d14, d15, [sp, #{d14}]
+    .seh_save_fregp d14, {d14}
+    add sp, sp, #{frame_size}
+    .seh_stackalloc {frame_size}
     .seh_endepilogue
     ret
     .seh_endproc
@@ -771,7 +798,20 @@ nk_all_registers_check:
     .seh_endepilogue
     ret
     .seh_endproc
-"#
+"#,
+    frame_size = const size_of::<SwitchFrame>(),
+    x19 = const core::mem::offset_of!(SwitchFrame, x19),
+    x21 = const core::mem::offset_of!(SwitchFrame, x21),
+    x23 = const core::mem::offset_of!(SwitchFrame, x23),
+    x25 = const core::mem::offset_of!(SwitchFrame, x25),
+    x27 = const core::mem::offset_of!(SwitchFrame, x27),
+    x29 = const core::mem::offset_of!(SwitchFrame, x29),
+    d8 = const core::mem::offset_of!(SwitchFrame, d8_d15),
+    d10 = const core::mem::offset_of!(SwitchFrame, d8_d15) + 16,
+    d12 = const core::mem::offset_of!(SwitchFrame, d8_d15) + 32,
+    d14 = const core::mem::offset_of!(SwitchFrame, d8_d15) + 48,
+    fpcr = const core::mem::offset_of!(SwitchFrame, fpcr),
+    pan = const core::mem::offset_of!(SwitchFrame, pan_clear),
 );
 
 unsafe extern "C" {
@@ -802,15 +842,31 @@ pub unsafe fn context_switch(save: *mut u64, load: u64) {
 pub fn new_context(stack: &mut crate::mm::stack::KernelStack, entry: extern "C" fn() -> !) -> u64 {
     // Above the switch's frame, the zero frame record that ends a walk of
     // this stack (see `nk_thread_start`).
-    let sp = stack.top() - 16 - FRAME;
+    let sentinel = stack.top() - 16;
+    let sp = sentinel - size_of::<SwitchFrame>() as u64;
+    // The switch "returns" through x30 to `nk_thread_start`, which calls `x19`.
+    let frame = SwitchFrame {
+        x19: entry as *const () as usize as u64,
+        x20: 0,
+        x21: 0,
+        x22: 0,
+        x23: 0,
+        x24: 0,
+        x25: 0,
+        x26: 0,
+        x27: 0,
+        x28: 0,
+        x29: 0,
+        x30: nk_thread_start as *const () as usize as u64,
+        d8_d15: [0; 8],
+        fpcr: 0,
+        pan_clear: 0,
+    };
     // SAFETY: `stack` is uniquely borrowed (`&mut KernelStack`) and mapped for
     // at least `KERNEL_STACK_SIZE` bytes; `[sp, stack.top())` lies inside it.
-    // The switch "returns" through x30, to the start stub, which finds
-    // the entry point in x19, the first register of the frame.
     unsafe {
-        core::ptr::write_bytes(sp as *mut u8, 0, FRAME as usize + 16);
-        (sp as *mut u64).write(entry as *const () as usize as u64);
-        ((sp + 88) as *mut u64).write(nk_thread_start as *const () as usize as u64);
+        (sp as *mut SwitchFrame).write(frame);
+        (sentinel as *mut [u64; 2]).write([0, 0]);
     }
     sp
 }

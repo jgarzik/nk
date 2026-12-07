@@ -105,7 +105,7 @@ global_asm!(
     .globl nk_vectors
 nk_vectors:
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -118,7 +118,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -131,7 +131,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -144,7 +144,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -157,7 +157,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -170,7 +170,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -183,7 +183,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -196,7 +196,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -209,7 +209,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -222,7 +222,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -235,7 +235,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -248,7 +248,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -261,7 +261,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -274,7 +274,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -287,7 +287,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -300,7 +300,7 @@ nk_vectors:
     sub sp, sp, x0
     b nk_stack_overflow
     .balign 0x80
-    sub sp, sp, #816
+    sub sp, sp, #{frame_size}
     add sp, sp, x0
     sub x0, sp, x0
     tbz x0, #{stack_shift}, 1f
@@ -326,7 +326,7 @@ nk_stack_overflow:
     ldr x0, [x0, #{overflow_top}]
     mov x1, sp
     mov sp, x0
-    add x0, x1, #816
+    add x0, x1, #{frame_size}
     mrs x1, elr_el1
     mrs x2, far_el1
     mov x29, xzr
@@ -345,7 +345,7 @@ nk_trap_common:
     mov x1, x0
     .seh_pushframe
     stp x2, x3, [sp, #16]
-    .seh_stackalloc 768
+    .seh_stackalloc {sp_off}
     stp x4, x5, [sp, #32]
     .seh_nop
     stp x6, x7, [sp, #48]
@@ -376,13 +376,13 @@ nk_trap_common:
     .seh_nop
     stp x30, x10, [sp, #240]
     .seh_save_fplr 232
-    add x11, sp, #768
+    add x11, sp, #{sp_off}
     .seh_nop
     tst x10, #0xf
     .seh_nop
     mrs x9, sp_el0
     .seh_nop
-    add x12, sp, #816
+    add x12, sp, #{frame_size}
     .seh_nop
     csel x9, x9, x12, eq
     .seh_nop
@@ -394,9 +394,9 @@ nk_trap_common:
     .seh_nop
     mrs x10, far_el1
     .seh_nop
-    stp x9, x10, [x11, #16]
+    stp x9, x10, [x11, #{esr_rel}]
     .seh_nop
-    stp q0, q1, [sp, #256]
+    stp q0, q1, [sp, #{q_off}]
     .seh_nop
     stp q2, q3, [sp, #288]
     .seh_nop
@@ -432,7 +432,7 @@ nk_trap_common:
     .seh_nop
     mrs x10, fpsr
     .seh_nop
-    stp x9, x10, [x11, #32]
+    stp x9, x10, [x11, #{fpcr_rel}]
     .seh_nop
     .seh_endprologue
     mrs x18, tpidr_el1
@@ -448,11 +448,11 @@ nk_trap_common:
     ldp x0, x1, [sp, #0]
     b nk_callback_return
 3:
-    add x11, sp, #768
-    ldp x9, x10, [x11, #32]
+    add x11, sp, #{sp_off}
+    ldp x9, x10, [x11, #{fpcr_rel}]
     msr fpcr, x9
     msr fpsr, x10
-    ldp q0, q1, [sp, #256]
+    ldp q0, q1, [sp, #{q_off}]
     ldp q2, q3, [sp, #288]
     ldp q4, q5, [sp, #320]
     ldp q6, q7, [sp, #352]
@@ -468,8 +468,8 @@ nk_trap_common:
     ldp q26, q27, [sp, #672]
     ldp q28, q29, [sp, #704]
     ldp q30, q31, [sp, #736]
-    ldr x9, [x11, #8]
-    ldr x10, [sp, #248]
+    ldr x9, [x11, #{elr_rel}]
+    ldr x10, [sp, #{spsr_off}]
     msr elr_el1, x9
     msr spsr_el1, x10
     ldr x30, [sp, #240]
@@ -498,7 +498,7 @@ nk_trap_common:
     // register is free, so x28 and x29 make the trip through the two
     // words below where it will point: the frame's last, already used,
     // unless it was changed.
-    ldr x29, [sp, #768]
+    ldr x29, [sp, #{sp_off}]
     ldr x28, [sp, #224]
     str x28, [x29, #-16]
     ldr x28, [sp, #232]
@@ -509,7 +509,7 @@ nk_trap_common:
 2:
     // Returning to EL0: restore SP_EL0 from frame.sp, user x18 (TEB) from
     // frame.x[18], and pop the 816-byte trap frame off SP_EL1.
-    ldr x9, [sp, #768]
+    ldr x9, [sp, #{sp_off}]
     msr sp_el0, x9
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
@@ -526,7 +526,7 @@ nk_trap_common:
     ldp x24, x25, [sp, #192]
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
-    add sp, sp, #816
+    add sp, sp, #{frame_size}
     eret
     .seh_endproc
 
@@ -651,6 +651,13 @@ nk_fp_clobber:
     overflow = sym stack_overflow,
     overflow_top = const super::cpu::OVERFLOW_TOP,
     stack_shift = const nk_bootinfo::KERNEL_STACK_SHIFT,
+    frame_size = const size_of::<Frame>(),
+    spsr_off = const core::mem::offset_of!(Frame, spsr),
+    q_off = const core::mem::offset_of!(Frame, q),
+    sp_off = const core::mem::offset_of!(Frame, sp),
+    elr_rel = const core::mem::offset_of!(Frame, elr) - core::mem::offset_of!(Frame, sp),
+    esr_rel = const core::mem::offset_of!(Frame, esr) - core::mem::offset_of!(Frame, sp),
+    fpcr_rel = const core::mem::offset_of!(Frame, fpcr) - core::mem::offset_of!(Frame, sp),
 );
 
 /// The kernel stack overflowed. Runs on the overflow stack; the registers

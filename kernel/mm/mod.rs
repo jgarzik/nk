@@ -295,6 +295,11 @@ impl OwnedFrame {
         alloc_frames(1).map(|pa| Self { pa })
     }
 
+    /// Allocate one zeroed physical frame within `within`.
+    pub fn alloc_within(within: &Within) -> Option<Self> {
+        alloc_frames_within(1, within).map(|pa| Self { pa })
+    }
+
     /// Page-aligned physical address of the owned frame.
     #[inline]
     pub const fn pa(&self) -> u64 {

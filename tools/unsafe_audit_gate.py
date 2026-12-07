@@ -102,6 +102,8 @@ CFG_TARGET_ARCH_RE = re.compile(
     r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
     re.DOTALL,
 )
+ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
+ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/kd/mod.rs"})
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsvc::(?:zw|nt|zw_export|nt_export)\b"
     r"|\bsvc::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
@@ -1084,6 +1086,32 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`)."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] in ("arch", "ke"):
+            continue
+        if rel_str in ARCH_SET_IRQL_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in ARCH_SET_IRQL_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"set-irql-confinement: `{rel_str}:{lineno}` calls `set_irql(...)` "
+                "outside `kernel/ke/` (use `ke::irql::raise_to` or `ke::irql::at` instead)"
+            )
+    return errors
+
+
 def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
     """Find statement-scoped `transmute` calls outside `ke/seh.rs` and selftest."""
     found: set[str] = set()
@@ -1544,6 +1572,7 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))

@@ -141,38 +141,39 @@ impl Timing {
     /// registration is currently initialising this state rather than
     /// spinning with interrupts masked.
     fn record_sample(&self, routine: &AtomicUsize, queue_dpc: bool) {
-        let saved = arch::interrupts_off();
-        let full = if self
-            .gate
-            .compare_exchange(
-                GATE_IDLE,
-                GATE_RECORDING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            let state = self.get();
-            let time = arch::counter() as u32;
-            // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
-            // with interrupts masked on this processor.
-            let count = unsafe { (*state).EntropyCount.load(Ordering::Relaxed) };
-            let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
-            let next = count.wrapping_add(1);
-            // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
-            // with interrupts masked on this processor.
-            unsafe {
-                let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
-                slot.write(slot.read().rotate_right(5) ^ time);
-                (*state).EntropyCount.store(next, Ordering::Release);
+        let full = {
+            let _irq = arch::InterruptsOff::new();
+            if self
+                .gate
+                .compare_exchange(
+                    GATE_IDLE,
+                    GATE_RECORDING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let state = self.get();
+                let time = arch::counter() as u32;
+                // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
+                // with interrupts masked on this processor.
+                let count = unsafe { (*state).EntropyCount.load(Ordering::Relaxed) };
+                let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
+                let next = count.wrapping_add(1);
+                // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
+                // with interrupts masked on this processor.
+                unsafe {
+                    let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
+                    slot.write(slot.read().rotate_right(5) ^ time);
+                    (*state).EntropyCount.store(next, Ordering::Release);
+                }
+                let full = next % (1 << HALF_SHIFT) == 0;
+                self.gate.store(GATE_IDLE, Ordering::Release);
+                full
+            } else {
+                false
             }
-            let full = next % (1 << HALF_SHIFT) == 0;
-            self.gate.store(GATE_IDLE, Ordering::Release);
-            full
-        } else {
-            false
         };
-        arch::interrupts_restore(saved);
         if queue_dpc && full && routine.load(Ordering::Acquire) != 0 {
             // SAFETY: the DPC was set up before `routine` was published.
             unsafe {
@@ -211,22 +212,23 @@ unsafe extern "C" fn deliver(
     // completed half into a local buffer so a burst of ISRs on this processor
     // cannot race or wrap into the half while the driver's callback reads it.
     let mut snapshot = [0u8; HALF_BYTES];
-    let saved = arch::interrupts_off();
-    // SAFETY: `state` is the static `SYSTEM` entropy timing state; interrupts
-    // are masked so no ISR on this CPU updates the buffer concurrently.
-    let (half, last) = unsafe {
-        let count = (*state).EntropyCount.load(Ordering::Acquire);
-        let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
-        let last = (&raw const (*state).LastDeliveredBuffer).read();
-        if half != last {
-            let src = (&raw const (*state).Buffer)
-                .cast::<u8>()
-                .add(half as usize * HALF_BYTES);
-            core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES);
+    let (half, last) = {
+        let _irq = arch::InterruptsOff::new();
+        // SAFETY: `state` is the static `SYSTEM` entropy timing state; interrupts
+        // are masked so no ISR on this CPU updates the buffer concurrently.
+        unsafe {
+            let count = (*state).EntropyCount.load(Ordering::Acquire);
+            let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
+            let last = (&raw const (*state).LastDeliveredBuffer).read();
+            if half != last {
+                let src = (&raw const (*state).Buffer)
+                    .cast::<u8>()
+                    .add(half as usize * HALF_BYTES);
+                core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES);
+            }
+            (half, last)
         }
-        (half, last)
     };
-    arch::interrupts_restore(saved);
     if half == last {
         return;
     }

@@ -1319,12 +1319,11 @@ mod embedded_tests {
         KeEnterGuardedRegion();
         let guarded = KeAreAllApcsDisabled();
         KeLeaveGuardedRegion();
-        let old = irql::raise(APC_LEVEL);
-        let raised = KeAreAllApcsDisabled();
-        irql::lower(old);
-        let saved = arch::interrupts_off();
-        let off = KeAreAllApcsDisabled();
-        arch::interrupts_restore(saved);
+        let raised = irql::at(APC_LEVEL, || KeAreAllApcsDisabled());
+        let off = {
+            let _irq = arch::InterruptsOff::new();
+            KeAreAllApcsDisabled()
+        };
         if (free, critical, guarded, raised, off) != (0, 0, 1, 1, 1) {
             return Err("KeAreAllApcsDisabled's answers are wrong");
         }
