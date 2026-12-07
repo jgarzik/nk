@@ -1280,11 +1280,13 @@ impl Transaction {
             }
             out
         };
-        for en_ref in candidates {
-            if (en_ref.notification_mask & needed) == 0 && en_ref.state.lock().persisted {
-                let _ = en_ref.forget();
+        ke::seh::drop_on_unwind(candidates, |candidates| {
+            for en_ref in candidates {
+                if (en_ref.notification_mask & needed) == 0 && en_ref.state.lock().persisted {
+                    let _ = en_ref.forget();
+                }
             }
-        }
+        });
     }
 
     /// Dispatch a wave of 2PC notifications for `self` outside all locks, persisting
@@ -1327,59 +1329,62 @@ impl Transaction {
             }
             out
         };
-        // Read TM virtual clock once for this wave.
-        let vclock = match self.tm.as_deref() {
-            None => 0,
-            Some(tm) => tm.virtual_clock.fetch_add(1, Ordering::AcqRel) + 1,
-        };
-        // Write durable WAL record for prepare/commit/rollback waves BEFORE
-        // notifying resource managers so a crash mid-delivery still recovers and a
-        // failed WAL write never delivers a non-durable commit.
-        let wave_mask = targets.iter().fold(0u32, |acc, (_, m)| acc | *m);
-        if persist_wave {
-            let persist_res = if let Some(tm) = self.tm.as_deref() {
-                let tx_guid = guid_key(&self.guid);
-                if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
-                    tm.persist_record(&Record::Commit {
-                        tx_guid,
-                        virtual_clock: vclock,
-                    })
-                } else if wave_mask & TRANSACTION_NOTIFY_ROLLBACK != 0 {
-                    tm.persist_record(&Record::Rollback {
-                        tx_guid,
-                        virtual_clock: vclock,
-                    })
-                } else if wave_mask & TRANSACTION_NOTIFY_PREPARE != 0 {
-                    tm.persist_record(&Record::Prepare {
-                        tx_guid,
-                        virtual_clock: vclock,
-                    })
+        // Cover `targets` across both WAL filesystem I/O (`persist_record`,
+        // `forget_unnotified_enlistments`) and RM callback delivery so an SEH
+        // unwind never leaks `ObRef<Enlistment>` entries.
+        ke::seh::drop_on_unwind(targets, |targets| {
+            // Read TM virtual clock once for this wave.
+            let vclock = match self.tm.as_deref() {
+                None => 0,
+                Some(tm) => tm.virtual_clock.fetch_add(1, Ordering::AcqRel) + 1,
+            };
+            // Write durable WAL record for prepare/commit/rollback waves BEFORE
+            // notifying resource managers so a crash mid-delivery still recovers and a
+            // failed WAL write never delivers a non-durable commit.
+            let wave_mask = targets.iter().fold(0u32, |acc, (_, m)| acc | *m);
+            if persist_wave {
+                let persist_res = if let Some(tm) = self.tm.as_deref() {
+                    let tx_guid = guid_key(&self.guid);
+                    if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
+                        tm.persist_record(&Record::Commit {
+                            tx_guid,
+                            virtual_clock: vclock,
+                        })
+                    } else if wave_mask & TRANSACTION_NOTIFY_ROLLBACK != 0 {
+                        tm.persist_record(&Record::Rollback {
+                            tx_guid,
+                            virtual_clock: vclock,
+                        })
+                    } else if wave_mask & TRANSACTION_NOTIFY_PREPARE != 0 {
+                        tm.persist_record(&Record::Prepare {
+                            tx_guid,
+                            virtual_clock: vclock,
+                        })
+                    } else {
+                        Ok(())
+                    }
                 } else {
                     Ok(())
-                }
-            } else {
-                Ok(())
-            };
-            if let Err(st) = persist_res {
-                let notify_rollback = wave_mask & TRANSACTION_NOTIFY_COMMIT != 0;
-                if wave_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_PREPARE) != 0 {
-                    // Transition prepared RMs subscribed to rollback into
-                    // `RollingBack` so their subsequent `TmRollbackComplete`
-                    // calls succeed, and signal `done_event` if no rollback
-                    // acks are needed.
-                    let finished = {
-                        let mut st_tx = self.state.lock();
-                        st_tx.machine.fail_durability(notify_rollback);
-                        st_tx.machine.is_finished()
-                    };
-                    if finished {
-                        self.signal_done();
+                };
+                if let Err(st) = persist_res {
+                    let notify_rollback = wave_mask & TRANSACTION_NOTIFY_COMMIT != 0;
+                    if wave_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_PREPARE) != 0 {
+                        // Transition prepared RMs subscribed to rollback into
+                        // `RollingBack` so their subsequent `TmRollbackComplete`
+                        // calls succeed, and signal `done_event` if no rollback
+                        // acks are needed.
+                        let finished = {
+                            let mut st_tx = self.state.lock();
+                            st_tx.machine.fail_durability(notify_rollback);
+                            st_tx.machine.is_finished()
+                        };
+                        if finished {
+                            self.signal_done();
+                        }
                     }
-                }
-                // If WAL `Commit` failed after RMs were already prepared, deliver
-                // `TRANSACTION_NOTIFY_ROLLBACK` to every prepared RM subscribed to
-                // rollback so they release locks and roll back local state.
-                ke::seh::drop_on_unwind(targets, |targets| {
+                    // If WAL `Commit` failed after RMs were already prepared, deliver
+                    // `TRANSACTION_NOTIFY_ROLLBACK` to every prepared RM subscribed to
+                    // rollback so they release locks and roll back local state.
                     for (en, _) in targets {
                         if notify_rollback
                             && (en.notification_mask & TRANSACTION_NOTIFY_ROLLBACK) != 0
@@ -1387,31 +1392,29 @@ impl Transaction {
                             en.deliver_notification(TRANSACTION_NOTIFY_ROLLBACK, vclock);
                         }
                     }
-                });
-                return st;
+                    return st;
+                }
+                if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
+                    self.forget_unnotified_enlistments(Outcome::Committed);
+                } else if wave_mask & TRANSACTION_NOTIFY_ROLLBACK != 0 {
+                    self.forget_unnotified_enlistments(Outcome::Aborted);
+                }
             }
-            if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
-                self.forget_unnotified_enlistments(Outcome::Committed);
-            } else if wave_mask & TRANSACTION_NOTIFY_ROLLBACK != 0 {
-                self.forget_unnotified_enlistments(Outcome::Aborted);
+            // Signal `done_event` if the transaction already reached a terminal state.
+            let (finished, already_aborted) = {
+                let st_tx = self.state.lock();
+                (
+                    st_tx.machine.is_finished(),
+                    st_tx.machine.outcome() == Outcome::Aborted
+                        || matches!(
+                            st_tx.machine.phase(),
+                            nk_tm::state::Phase::RollingBack | nk_tm::state::Phase::RolledBack
+                        ),
+                )
+            };
+            if finished {
+                self.signal_done();
             }
-        }
-        // Signal `done_event` if the transaction already reached a terminal state.
-        let (finished, already_aborted) = {
-            let st_tx = self.state.lock();
-            (
-                st_tx.machine.is_finished(),
-                st_tx.machine.outcome() == Outcome::Aborted
-                    || matches!(
-                        st_tx.machine.phase(),
-                        nk_tm::state::Phase::RollingBack | nk_tm::state::Phase::RolledBack
-                    ),
-            )
-        };
-        if finished {
-            self.signal_done();
-        }
-        ke::seh::drop_on_unwind(targets, |targets| {
             for (en, mask) in targets {
                 // Skip delivering stale PrePrepare/Prepare notifications if a
                 // concurrent rollback already transitioned `self` to RollingBack/Aborted.
@@ -1424,8 +1427,8 @@ impl Transaction {
                     en.deliver_notification(*mask, vclock);
                 }
             }
-        });
-        STATUS_SUCCESS
+            STATUS_SUCCESS
+        })
     }
 }
 
@@ -2008,96 +2011,109 @@ fn create_enlistment_inner(
     })) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    if let Some(ref sd_bytes) = created_sd
-        && !crate::ob::security::set_typed(&en_ref, sd_bytes)
-    {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    struct PersistedPinGuard<'a> {
+        pins: Option<&'a AtomicUsize>,
+        armed: core::cell::Cell<bool>,
+    }
+    impl Drop for PersistedPinGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed.get()
+                && let Some(pins) = self.pins
+            {
+                pins.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .ok();
+            }
+        }
     }
     let tracks_outcome =
         (notification_mask & (TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK)) != 0;
-    let persist_st = if tracks_outcome
-        && let Some(tm) = tx.tm.as_deref()
-        && !tm.volatile
-        && !tm.log_file_name.is_empty()
-    {
-        tm.persisted_pins.fetch_add(1, Ordering::AcqRel);
-        match tm.persist_record(&Record::Enlist {
-            rm_guid: guid_key(&rm.guid),
-            tx_guid: guid_key(&tx.guid),
-            en_guid: guid_key(&guid),
-            notification_mask,
-            recovery_info: Vec::new(),
-        }) {
-            Ok(()) => {
-                en_ref.state.lock().persisted = true;
-                STATUS_SUCCESS
-            }
-            Err(st) => {
-                tm.persisted_pins
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                        Some(c.saturating_sub(1))
-                    })
-                    .ok();
-                st
-            }
-        }
-    } else {
-        STATUS_SUCCESS
+    let persist_tm = tracks_outcome
+        .then(|| tx.tm.as_deref())
+        .flatten()
+        .filter(|tm| !tm.volatile && !tm.log_file_name.is_empty());
+    let pin_guard = PersistedPinGuard {
+        pins: persist_tm.map(|tm| &tm.persisted_pins),
+        armed: core::cell::Cell::new(false),
     };
-    if !nt_success(persist_st) {
-        return Err(persist_st);
-    }
-    let enroll_res = {
-        let mut st = tx.state.lock();
-        let (inner, witness) = st.split_mut();
-        match inner.machine.enlist(notification_mask) {
-            Ok(en_id) => {
-                en_ref.id.store(en_id, Ordering::Release);
-                inner
-                    .enlistments
-                    .push((en_id, object::Weak::new(&en_ref, witness)));
-                Ok(())
+    // Cover `en_ref`, `created_sd`, and `pin_guard` across WAL filesystem I/O so an
+    // SEH unwind rolls back `persisted_pins` and drops owned objects cleanly.
+    ke::seh::drop_on_unwind(
+        (en_ref, created_sd, pin_guard),
+        |(en_ref, created_sd, pin_guard)| {
+            if let Some(sd_bytes) = created_sd
+                && !crate::ob::security::set_typed(en_ref, sd_bytes)
+            {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            Err(e) => Err(e),
-        }
-    };
-    if let Err(e) = enroll_res {
-        let _ = en_ref.forget();
-        return Err(tx_err_status(e));
-    }
-    let open_res = (|| -> Result<handle::PendingHandle, NTSTATUS> {
-        use alloc::collections::btree_map::Entry;
-        {
-            let parent_rm = guid_key(&rm.guid);
-            let mut reg = TM_REGISTRY.lock();
-            let (inner, witness) = reg.split_mut();
-            match inner.ens.entry(guid_key(&guid)) {
-                Entry::Vacant(v) => {
-                    v.insert((object::Weak::new(&en_ref, witness), parent_rm));
+            if let Some(tm) = persist_tm {
+                tm.persisted_pins.fetch_add(1, Ordering::AcqRel);
+                pin_guard.armed.set(true);
+                match tm.persist_record(&Record::Enlist {
+                    rm_guid: guid_key(&rm.guid),
+                    tx_guid: guid_key(&tx.guid),
+                    en_guid: guid_key(&guid),
+                    notification_mask,
+                    recovery_info: Vec::new(),
+                }) {
+                    Ok(()) => {
+                        en_ref.state.lock().persisted = true;
+                        // Ownership of the pin now belongs to `en_ref` (`en_deleted`/`forget`).
+                        pin_guard.armed.set(false);
+                    }
+                    Err(st) => return Err(st),
                 }
-                Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             }
-        }
-        let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-        let h_attrs = nk_ob::handles::Attributes {
-            inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        };
-        let access = object::EN_TYPE.resolve_access(desired_access);
-        handle::PendingHandle::reserve_typed(&en_ref, access, h_attrs, kernel_handle)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
-    })();
-    match open_res {
-        Ok(h) => {
-            drop(en_ref);
-            Ok(h)
-        }
-        Err(st) => {
-            let _ = en_ref.forget();
-            drop(en_ref);
-            Err(st)
-        }
-    }
+            let enroll_res = {
+                let mut st = tx.state.lock();
+                let (inner, witness) = st.split_mut();
+                match inner.machine.enlist(notification_mask) {
+                    Ok(en_id) => {
+                        en_ref.id.store(en_id, Ordering::Release);
+                        inner
+                            .enlistments
+                            .push((en_id, object::Weak::new(en_ref, witness)));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = enroll_res {
+                let _ = en_ref.forget();
+                return Err(tx_err_status(e));
+            }
+            let open_res = (|| -> Result<handle::PendingHandle, NTSTATUS> {
+                use alloc::collections::btree_map::Entry;
+                {
+                    let parent_rm = guid_key(&rm.guid);
+                    let mut reg = TM_REGISTRY.lock();
+                    let (inner, witness) = reg.split_mut();
+                    match inner.ens.entry(guid_key(&guid)) {
+                        Entry::Vacant(v) => {
+                            v.insert((object::Weak::new(en_ref, witness), parent_rm));
+                        }
+                        Entry::Occupied(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
+                    }
+                }
+                let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+                let h_attrs = nk_ob::handles::Attributes {
+                    inherit: (attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
+                    protect_from_close: false,
+                };
+                let access = object::EN_TYPE.resolve_access(desired_access);
+                handle::PendingHandle::reserve_typed(en_ref, access, h_attrs, kernel_handle)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+            })();
+            match open_res {
+                Ok(h) => Ok(h),
+                Err(st) => {
+                    let _ = en_ref.forget();
+                    Err(st)
+                }
+            }
+        },
+    )
 }
 
 /// [`TmCreateEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcreateenlistment):
@@ -2149,19 +2165,21 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
     let tx_ref = unsafe { object::ObRef::new_typed(transaction) };
     // SAFETY: `mode` is the caller-supplied `KPROCESSOR_MODE`.
     let rq = unsafe { crate::svc::capture::Requestor::from_mode(mode) };
-    match create_enlistment_inner(
-        &rm_ref,
-        &tx_ref,
-        &rq,
-        desired_access,
-        attrs,
-        created_sd,
-        create_options,
-        notification_mask,
-        enlistment_key.expose_provenance(),
-    )
-    .and_then(handle::PendingHandle::publish)
-    {
+    let res = ke::seh::drop_on_unwind((rm_ref, tx_ref), |(rm_ref, tx_ref)| {
+        create_enlistment_inner(
+            rm_ref,
+            tx_ref,
+            &rq,
+            desired_access,
+            attrs,
+            created_sd,
+            create_options,
+            notification_mask,
+            enlistment_key.expose_provenance(),
+        )
+        .and_then(handle::PendingHandle::publish)
+    });
+    match res {
         Ok(h) => {
             // SAFETY: `enlistment_handle` is writable per caller contract.
             unsafe { enlistment_handle.write_unaligned(h.as_raw()) };

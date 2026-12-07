@@ -342,20 +342,17 @@ pub(crate) fn insert(mut node: Node) -> Option<usize> {
         }
         if let Some(at) = above {
             let up_ptr = tree[at].visible as *mut DEVICE_NODE;
-            let prev_last = {
+            // SAFETY: `up_ptr` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
+            let prev_last = unsafe { (*up_ptr).LastChild };
+            if prev_last.is_null() {
                 // SAFETY: `up_ptr` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
-                let up = unsafe { &mut *up_ptr };
-                let prev = up.LastChild;
-                if prev.is_null() {
-                    up.Child = visible;
-                }
-                up.LastChild = visible;
-                prev
-            };
-            if !prev_last.is_null() {
+                unsafe { (*up_ptr).Child = visible };
+            } else {
                 // SAFETY: `prev_last` is a sibling `DEVICE_NODE` owned by `TREE` under its lock.
                 unsafe { (*prev_last).Sibling = visible };
             }
+            // SAFETY: `up_ptr` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
+            unsafe { (*up_ptr).LastChild = visible };
         }
         if let Some(at) = above {
             tree[at].children.push(pdo_addr);

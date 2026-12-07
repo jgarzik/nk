@@ -23,22 +23,30 @@ use nk_po::request::{Kind, kind};
 /// Pool tag of the record of a request.
 const TAG_REQUEST: u32 = u32::from_le_bytes(*b"PoIr");
 
-/// The power manager's record of a request it made for a driver.
-struct Request {
-    irp: *mut IRP,
-    /// The device the driver named, which its completion function is
-    /// told.
+/// Immutable completion dispatch metadata copied out of [`Request`] without
+/// forming a shared borrow over the whole struct while `system_wake` may be
+/// mutated under [`POWER`].
+#[derive(Clone, Copy)]
+struct DispatchInfo {
+    /// The device the driver named, which its completion function is told.
     device: *mut DEVICE_OBJECT,
-    /// The bottom and the top of the stack that device is in, each
-    /// held by an owned OB reference until the request has completed.
-    base: ObRef<DEVICE_OBJECT>,
-    top: ObRef<DEVICE_OBJECT>,
     minor: u8,
     state: u32,
     completion: usize,
     context: usize,
+}
+
+/// The power manager's record of a request it made for a driver.
+struct Request {
+    irp: *mut IRP,
+    /// Immutable dispatch and completion fields (written once at allocation).
+    info: DispatchInfo,
+    /// The bottom and the top of the stack that device is in, each
+    /// held by an owned OB reference until the request has completed.
+    base: ObRef<DEVICE_OBJECT>,
+    top: ObRef<DEVICE_OBJECT>,
     /// Whether a driver has marked the request, a wait-wake, as having
-    /// woken the system (`PoSetSystemWake`).
+    /// woken the system (`PoSetSystemWake`). Accessed exclusively under [`POWER`].
     system_wake: bool,
 }
 
@@ -99,13 +107,15 @@ pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
         TAG_REQUEST,
         Request {
             irp: request_ptr,
-            device,
+            info: DispatchInfo {
+                device,
+                minor,
+                state,
+                completion: completion.addr(),
+                context: context.addr(),
+            },
             base: base_ref,
             top: top_ref,
-            minor,
-            state,
-            completion: completion.addr(),
-            context: context.addr(),
             system_wake: false,
         },
     ) else {
@@ -188,27 +198,33 @@ pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
 
 /// RAII teardown for a completing power request: even if the driver's
 /// `REQUEST_POWER_COMPLETE` callback unwinds via SEH, `Drop` unlinks the
-/// record from `POWER.requests`, advances the device's `turns` queue, frees
-/// the IRP and `PoolBox<Request>` (releasing `base`/`top` OB refs outside
-/// `POWER`), and dispatches the next queued power IRP.
+/// record from `POWER.requests`, advances the device's `turns` queue, reclaims
+/// and frees the IRP and `PoolBox<Request>` (releasing `base`/`top` OB refs
+/// outside `POWER`), and dispatches the next queued power IRP.
 struct FinishPowerRequest {
-    record: Option<PoolBox<Request>>,
+    record: *mut Request,
+    minor: u8,
     request: *mut IRP,
 }
 
 impl Drop for FinishPowerRequest {
     fn drop(&mut self) {
-        let Some(record) = self.record.take() else {
-            return;
-        };
-        let record_addr = record.as_ptr().addr();
-        let minor = record.minor;
+        let record_ptr = self.record;
+        let record_addr = record_ptr.addr();
         let next = {
             let mut power = POWER.lock();
             power.requests.retain(|&live| live != record_addr);
-            let next = match kind(minor) {
+            // `record_ptr` is now unlinked from `POWER.requests`; no concurrent
+            // `with_wait_wake` can reach it, so borrowing `base` under `POWER` is sound.
+            let base_slot = record_ptr
+                .cast::<u8>()
+                .wrapping_add(core::mem::offset_of!(Request, base))
+                .cast::<ObRef<DEVICE_OBJECT>>();
+            // SAFETY: `record_ptr` is uniquely owned after unlink above.
+            let base_ref = unsafe { &*base_slot };
+            let next = match kind(self.minor) {
                 Some(Kind::InTurn) => {
-                    let block = dope(&mut power, &device::DevPtr::from_ref(&record.base));
+                    let block = dope(&mut power, &device::DevPtr::from_ref(base_ref));
                     if block.is_null() {
                         None
                     } else {
@@ -236,9 +252,11 @@ impl Drop for FinishPowerRequest {
             }
             next
         };
-        // Free this IRP and drop `record` (releasing its OB refs outside `POWER`)
-        // before calling into the next driver so an unwind from the next driver
-        // cannot leak this completed request.
+        // Reclaim `PoolBox<Request>` only after unlinking from `POWER.requests`,
+        // then free the IRP and drop `record` (releasing OB refs outside `POWER`)
+        // before calling into the next driver so an unwind cannot leak it.
+        // SAFETY: `record_ptr` came from `PoolBox::<Request>::into_raw` and is now unlinked.
+        let record = unsafe { PoolBox::<Request>::from_raw(record_ptr) };
         // SAFETY: `self.request` is the completed power IRP owned exclusively here.
         unsafe { irp::free(self.request) };
         drop(record);
@@ -265,32 +283,37 @@ unsafe extern "C" fn completed(
     request: *mut IRP,
     context: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: `context` came from `PoolBox::<Request>::into_raw` in `PoRequestPowerIrp`
-    // and is reclaimed exactly once when the IRP completes back to this slot.
-    let record = unsafe { PoolBox::<Request>::from_raw(context.cast::<Request>()) };
+    let record_ptr = context.cast::<Request>();
+    let info_ptr = record_ptr
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(Request, info))
+        .cast::<DispatchInfo>();
+    // SAFETY: `info` is written once before publication and never mutated;
+    // reading only the `info` field avoids aliasing `system_wake` while the
+    // record is still listed in `POWER.requests`.
+    let info = unsafe { info_ptr.read() };
     let guard = FinishPowerRequest {
-        record: Some(record),
+        record: record_ptr,
+        minor: info.minor,
         request,
     };
-    seh::drop_on_unwind(guard, |g| {
-        if let Some(rec) = g.record.as_deref()
-            && rec.completion != 0
-        {
+    seh::drop_on_unwind(guard, |_| {
+        if info.completion != 0 {
             let iosb_addr = request
                 .cast::<u8>()
                 .wrapping_add(core::mem::offset_of!(IRP, IoStatus))
                 .addr();
-            // SAFETY: `rec.completion` is the driver's `REQUEST_POWER_COMPLETE`
+            // SAFETY: `info.completion` is the driver's `REQUEST_POWER_COMPLETE`
             // callback. No lock is held; if it unwinds, `drop_on_unwind` runs
             // `FinishPowerRequest::drop` to advance `turns` and free resources.
             unsafe {
                 seh::call(
-                    rec.completion,
+                    info.completion,
                     [
-                        rec.device.addr(),
-                        usize::from(rec.minor),
-                        rec.state as usize,
-                        rec.context,
+                        info.device.addr(),
+                        usize::from(info.minor),
+                        info.state as usize,
+                        info.context,
                         iosb_addr,
                     ],
                     &Guard::Nothing,
@@ -307,10 +330,28 @@ unsafe extern "C" fn completed(
 fn with_wait_wake<R>(request_addr: usize, f: impl FnOnce(&mut bool) -> R) -> Option<R> {
     let power = POWER.lock();
     for &live in &power.requests {
-        // SAFETY: every record in `power.requests` is live while `POWER` is held.
-        let req = unsafe { &mut *(live as *mut Request) };
-        if req.irp.addr() == request_addr && req.minor == IRP_MN_WAIT_WAKE {
-            return Some(f(&mut req.system_wake));
+        let base = live as *mut u8;
+        // Read `irp` and `info.minor` via raw field pointers rather than forming
+        // `&mut Request`, since `completed()` may concurrently read `info` locklessly.
+        let irp_ptr = base
+            .wrapping_add(core::mem::offset_of!(Request, irp))
+            .cast::<*mut IRP>();
+        // SAFETY: `live` is present in `power.requests` under `POWER`.
+        if unsafe { irp_ptr.read() }.addr() != request_addr {
+            continue;
+        }
+        let minor_ptr = base
+            .wrapping_add(
+                core::mem::offset_of!(Request, info) + core::mem::offset_of!(DispatchInfo, minor),
+            )
+            .cast::<u8>();
+        // SAFETY: `live` is present in `power.requests` under `POWER`.
+        if unsafe { minor_ptr.read() } == IRP_MN_WAIT_WAKE {
+            let wake_ptr = base
+                .wrapping_add(core::mem::offset_of!(Request, system_wake))
+                .cast::<bool>();
+            // SAFETY: `system_wake` is accessed exclusively under `POWER`.
+            return Some(f(unsafe { &mut *wake_ptr }));
         }
     }
     None

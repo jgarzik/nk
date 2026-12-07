@@ -544,19 +544,46 @@ unsafe fn report(
     callback: usize,
     context: usize,
 ) -> Result<*mut u8, NTSTATUS> {
-    // SAFETY: `notification` is readable for at least its header (may be unaligned).
-    let hdr = unsafe { notification.read_unaligned() };
-    let (event, size, name) = (hdr.Event, usize::from(hdr.Size), hdr.NameBufferOffset);
+    // Read only the fixed header fields (`0..TARGET_DEVICE_CUSTOM_HEADER`, 36 bytes)
+    // rather than `size_of::<TARGET_DEVICE_CUSTOM_NOTIFICATION>()` (40 bytes), so
+    // valid header-only notifications (`Size == 0x24`) never over-read past the buffer.
+    let size_ptr = notification
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            TARGET_DEVICE_CUSTOM_NOTIFICATION,
+            Size
+        ))
+        .cast::<u16>();
+    // SAFETY: `notification` is readable for at least its `Version`/`Size` prefix.
+    let size = usize::from(unsafe { size_ptr.read_unaligned() });
+    if size < TARGET_DEVICE_CUSTOM_HEADER {
+        return Err(STATUS_INVALID_DEVICE_REQUEST);
+    }
+    let event_ptr = notification
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            TARGET_DEVICE_CUSTOM_NOTIFICATION,
+            Event
+        ))
+        .cast::<[u8; 16]>();
+    // SAFETY: `size >= TARGET_DEVICE_CUSTOM_HEADER`, so `Event` lies within `notification`.
+    let event = unsafe { event_ptr.read_unaligned() };
+    let name_ptr = notification
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            TARGET_DEVICE_CUSTOM_NOTIFICATION,
+            NameBufferOffset
+        ))
+        .cast::<i32>();
+    // SAFETY: `size >= TARGET_DEVICE_CUSTOM_HEADER`, so `NameBufferOffset` lies within `notification`.
+    let name = unsafe { name_ptr.read_unaligned() };
     let predefined = [
         GUID_TARGET_DEVICE_QUERY_REMOVE,
         GUID_TARGET_DEVICE_REMOVE_CANCELLED,
         GUID_TARGET_DEVICE_REMOVE_COMPLETE,
     ];
     let data = size.wrapping_sub(TARGET_DEVICE_CUSTOM_HEADER);
-    if predefined.contains(&event)
-        || size < TARGET_DEVICE_CUSTOM_HEADER
-        || (name != -1 && name as isize > data as isize)
-    {
+    if predefined.contains(&event) || (name != -1 && name as isize > data as isize) {
         return Err(STATUS_INVALID_DEVICE_REQUEST);
     }
     let block = pool::alloc(size_of::<Report>() + size, super::TAG);

@@ -271,9 +271,14 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
             if !is_root && found.as_ref().is_some_and(|node| !node.reported) {
                 let caps = parameters[0] as *mut DEVICE_CAPABILITIES;
                 if !caps.is_null() {
-                    // SAFETY: `caps` is a live `DEVICE_CAPABILITIES` buffer carried by the IRP.
-                    let caps_ref = unsafe { &mut *caps };
-                    caps_ref.Flags |= DEVICE_CAPABILITY_UNIQUE_ID;
+                    let flags_ptr = caps
+                        .cast::<u8>()
+                        .wrapping_add(core::mem::offset_of!(DEVICE_CAPABILITIES, Flags))
+                        .cast::<u32>();
+                    // SAFETY: `caps` is a driver-supplied `DEVICE_CAPABILITIES` buffer carried by the IRP.
+                    let cur = unsafe { flags_ptr.read_unaligned() };
+                    // SAFETY: `caps` is writable for `Flags` during `IRP_MN_QUERY_CAPABILITIES`.
+                    unsafe { flags_ptr.write_unaligned(cur | DEVICE_CAPABILITY_UNIQUE_ID) };
                 }
             }
             Some((STATUS_SUCCESS, irp.information()))

@@ -591,6 +591,7 @@ pub(crate) unsafe fn prepare_device(pdo: *mut DEVICE_OBJECT) {
 unsafe fn unlink_locked(
     power: &mut super::Power,
     fx_ptr: FxPtr,
+    fx: &mut Fx,
     quiet: *mut KEVENT,
 ) -> (bool, Vec<FxPtr>, Vec<FxPtr>) {
     power.fx.retain(|&live| live != fx_ptr);
@@ -604,8 +605,6 @@ unsafe fn unlink_locked(
     } else {
         (Vec::new(), Vec::new())
     };
-    // SAFETY: `fx_ptr` was present in `power.fx`, so it points to a live `Fx`.
-    let fx = unsafe { &mut *fx_ptr.as_ptr() };
     let block = existing_dope(power, &device::DevPtr::from_ref(&fx.base));
     if !block.is_null() {
         // SAFETY: `block` is owned by `fx.base`'s DOPE under `POWER`.
@@ -666,9 +665,11 @@ pub(crate) unsafe fn abandon_device(pdo: *mut DEVICE_OBJECT) {
                 .then(|| power.fx.iter().copied().find(|p| p.addr() == left))
                 .flatten()
             {
+                // SAFETY: `fx_ptr` was found in `power.fx` under `POWER`, so no other `&mut Fx` exists.
+                let fx = unsafe { &mut *fx_ptr.as_ptr() };
                 // SAFETY: `POWER` is held, `fx_ptr` is live in `power.fx`, and `quiet` outlives `finish_unregister`.
                 let (wait, old_fx, old_work) =
-                    unsafe { unlink_locked(&mut power, fx_ptr, quiet.as_kevent_ptr()) };
+                    unsafe { unlink_locked(&mut power, fx_ptr, fx, quiet.as_kevent_ptr()) };
                 (Some((fx_ptr, wait)), old_fx, old_work)
             } else {
                 (None, Vec::new(), Vec::new())
@@ -769,7 +770,6 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
     ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let fx_ptr = FxPtr(NonNull::from(&mut *fx_box));
     let reg_status = {
         let mut power = POWER.lock();
         let block = dope(&mut power, &device::DevPtr::from_ref(&fx_box.base));
@@ -791,6 +791,8 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
                 let room =
                     power.fx.try_reserve(1).is_ok() && power.fx_work.try_reserve(devices).is_ok();
                 if room {
+                    let fx_ptr =
+                        FxPtr(NonNull::new(fx_box.as_mut_ptr()).expect("PoolBox is non-null"));
                     power.fx.push(fx_ptr);
                     dope_ref.fx = fx_ptr.addr();
                     STATUS_SUCCESS
@@ -822,10 +824,10 @@ unsafe fn unregister(handle: *mut c_void) {
     let (fx_ptr, wait, old_fx, old_work) = with(
         "PoFxUnregisterDevice",
         handle.addr(),
-        |power, fx_ptr, _fx| {
+        |power, fx_ptr, fx| {
             // SAFETY: `with` holds `POWER` and verified `fx_ptr` is live in `power.fx`.
             let (wait, old_fx, old_work) =
-                unsafe { unlink_locked(power, fx_ptr, quiet.as_kevent_ptr()) };
+                unsafe { unlink_locked(power, fx_ptr, fx, quiet.as_kevent_ptr()) };
             (fx_ptr, wait, old_fx, old_work)
         },
     );
