@@ -172,9 +172,9 @@ pub fn smp_finish() {}
 /// here: exception entry recognises an overflow from the stack pointer.
 ///
 /// # Safety
-/// Mirrors x86-64's `set_kernel_stack` contract (`[base, top)` is a live
+/// Mirrors x86-64's `set_kernel_stack` contract (`bounds` describes a live
 /// exclusively owned kernel stack).
-pub unsafe fn set_kernel_stack(_base: u64, _top: u64) {}
+pub unsafe fn set_kernel_stack(_bounds: crate::mm::stack::StackBounds) {}
 
 /// Set the user-mode thread-local base (`TPIDR_EL0` / x86 `KERNEL_GS_BASE`).
 pub fn set_user_gs_base(base: u64) {
@@ -260,18 +260,27 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Physical address of the System process's low-half (`TTBR0_EL1`) root table,
-/// or `0` before [`low_half_init`].
-pub fn kernel_address_space() -> u64 {
-    LOW_ROOT.try_get().copied().unwrap_or(0)
+/// Root page-table capability of the System process's low-half (`TTBR0_EL1`),
+/// or `None` before [`low_half_init`].
+pub fn kernel_address_space() -> Option<super::PageTableRoot> {
+    LOW_ROOT
+        .try_get()
+        .copied()
+        .map(super::PageTableRoot::from_arch_phys)
 }
 
-/// Physical address of the active low-half (`TTBR0_EL1`) root page table.
-pub fn current_address_space() -> u64 {
+/// Physical address of the System process's low-half (`TTBR0_EL1`) root table,
+/// or `0` before [`low_half_init`].
+pub fn kernel_address_space_pa() -> u64 {
+    kernel_address_space().map_or(0, super::PageTableRoot::pa)
+}
+
+/// Root page-table capability of the active low-half (`TTBR0_EL1`) root page table.
+pub fn current_address_space() -> super::PageTableRoot {
     let ttbr: u64;
     // SAFETY: reading TTBR0_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nomem, nostack)) };
-    ttbr & 0x0000_FFFF_FFFF_F000
+    super::PageTableRoot::from_arch_phys(ttbr & 0x0000_FFFF_FFFF_F000)
 }
 
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
@@ -280,9 +289,10 @@ pub fn current_address_space() -> u64 {
 /// populate conflicting TLB entries across address spaces.
 ///
 /// # Safety
-/// `root` must be the physical address of a live L0 page-table frame in NK's format.
-pub unsafe fn switch_address_space(root: u64) {
-    if current_address_space() != root {
+/// `root` must name a live L0 page-table frame in NK's format.
+pub unsafe fn switch_address_space(root: super::PageTableRoot) {
+    let pa = root.pa();
+    if current_address_space().pa() != pa {
         let _irq = super::InterruptsOff::new();
         // SAFETY: per caller contract; the kernel runs in TTBR1 and interrupts
         // are masked while `TCR_EL1.EPD0` (bit 7) is set.
@@ -299,7 +309,7 @@ pub unsafe fn switch_address_space(root: u64) {
                 "isb",
                 "msr tcr_el1, {tcr}",
                 "isb",
-                root = in(reg) root,
+                root = in(reg) pa,
                 tcr = out(reg) _,
                 tcr_off = out(reg) _,
                 options(nostack),
@@ -313,7 +323,7 @@ pub unsafe fn switch_address_space(root: u64) {
 ///
 /// # Safety
 /// Mirrors x86-64's `copy_kernel_half` contract.
-pub unsafe fn copy_kernel_half(_dst_root: u64) {}
+pub unsafe fn copy_kernel_half(_dst_root: super::PageTableRoot) {}
 
 /// Make NK's low half this processor's. The caller runs in the upper
 /// half with interrupts masked, so nothing uses the lower one while the
@@ -344,7 +354,7 @@ pub fn adopt_low_half() {
 /// each half of the address space has its own.
 pub fn pt_root_of(va: u64) -> u64 {
     if va >> 63 == 0 {
-        current_address_space()
+        current_address_space().pa()
     } else {
         pt_root()
     }
@@ -394,13 +404,14 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
         );
     }
     let saved = current_address_space();
-    let system = kernel_address_space();
-    if system != 0 && saved != system {
+    if let Some(system) = kernel_address_space()
+        && saved != system
+    {
         // SAFETY: `system` is `LOW_ROOT`.
         unsafe { switch_address_space(system) };
     }
     let result = call();
-    if saved != 0 && current_address_space() != saved {
+    if saved.pa() != 0 && current_address_space() != saved {
         // SAFETY: `saved` was the live L0 root active on entry to `firmware_call`.
         unsafe { switch_address_space(saved) };
     }
@@ -444,7 +455,7 @@ pub const fn session_space_supported() -> bool {
 ///
 /// # Safety
 /// Mirrors x86-64's `set_session_pdpt` contract.
-pub unsafe fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+pub unsafe fn set_session_pdpt(_root: super::PageTableRoot, _pdpt: u64) {}
 
 /// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
 pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0xAA64, 12, 0);
@@ -735,6 +746,23 @@ pub fn sync_icache(start: *const u8, len: usize) {
     flush_icache_all();
 }
 
+/// Extended processor state save buffer (no-op on arm64; `context_switch`
+/// preserves NEON state directly).
+pub struct XSaveArea;
+
+impl XSaveArea {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self
+    }
+
+    #[inline]
+    pub fn save_mask(&mut self, _mask: u64) {}
+
+    #[inline]
+    pub fn restore_mask(&self, _mask: u64) {}
+}
+
 /// Size of the per-thread extended-state inline buffer (unused on arm64).
 pub const XSTATE_BUF_SIZE: usize = 64;
 
@@ -761,14 +789,6 @@ pub unsafe fn xstate_save(_area: *mut u8) {}
 /// # Safety
 /// No-op on arm64.
 pub unsafe fn xstate_restore(_area: *mut u8) {}
-
-/// # Safety
-/// No-op on arm64.
-pub unsafe fn xstate_save_mask(_area: *mut u8, _mask: u64) {}
-
-/// # Safety
-/// No-op on arm64.
-pub unsafe fn xstate_restore_mask(_area: *mut u8, _mask: u64) {}
 
 /// # Safety
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.

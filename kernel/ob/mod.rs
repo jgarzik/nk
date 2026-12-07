@@ -793,14 +793,7 @@ fn lookup_with_access(
     };
     for dir_ref in &visited_dirs {
         // SAFETY: `dir_ref` keeps the intermediate directory alive outside `NAMESPACE`.
-        unsafe {
-            check_access(
-                dir_ref.body(),
-                DIRECTORY_TRAVERSE,
-                mode.as_i8(),
-                force_access_check,
-            )
-        }?;
+        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, force_access_check) }?;
     }
     lookup_res
 }
@@ -841,7 +834,7 @@ pub fn resolve_namespace_root(
 pub unsafe fn check_access(
     body: *mut u8,
     desired: u32,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
@@ -856,14 +849,7 @@ pub fn check_access_typed<T: object::TypedBody>(
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
-    unsafe {
-        check_access(
-            obj.as_ptr().cast(),
-            desired,
-            rq.mode().as_i8(),
-            force_access_check,
-        )
-    }
+    unsafe { check_access(obj.as_ptr().cast(), desired, rq.mode(), force_access_check) }
 }
 
 /// Like [`check_access`], carrying `previously_granted` rights forward from a
@@ -875,7 +861,7 @@ pub unsafe fn check_access_with_prev(
     body: *mut u8,
     desired: u32,
     previously_granted: u32,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
@@ -883,7 +869,7 @@ pub unsafe fn check_access_with_prev(
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let mapping = ty.generic_mapping();
-    if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
+    if mode.is_kernel() && !force_access_check {
         return Ok(ty.resolve_access(desired) | previously_granted);
     }
     // SAFETY: per the contract.
@@ -930,7 +916,7 @@ pub unsafe fn open_by_name(
             attributes,
             expected_type,
             desired_access,
-            rq.mode().as_i8(),
+            rq.mode(),
             core::ptr::null_mut(),
             parse_context,
         )
@@ -983,14 +969,13 @@ pub unsafe fn open_by_name_with_state(
     attributes: u32,
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
-    mode: i8,
+    prev_mode: crate::svc::capture::PreviousMode,
     access_state: *mut core::ffi::c_void,
     parse_context: *mut core::ffi::c_void,
 ) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
 
-    let prev_mode = crate::svc::capture::PreviousMode::from_raw(mode);
     let (found, rest) = if root.is_null() {
         match lookup_with_access(None, path, open_link, prev_mode, force_access_check) {
             Ok(v) => v,
@@ -1115,7 +1100,7 @@ pub unsafe fn open_by_name_with_state(
                                 found.body().cast(),
                                 expected_ptr,
                                 state_ptr,
-                                mode,
+                                prev_mode.as_i8(),
                                 attributes,
                                 &raw mut complete_us,
                                 &raw mut remaining_us,
@@ -1172,7 +1157,7 @@ pub unsafe fn open_by_name_with_state(
                     parsed.body(),
                     eff_desired,
                     parsed_prev,
-                    mode,
+                    prev_mode,
                     force_access_check,
                 )
             }?
@@ -1198,7 +1183,13 @@ pub unsafe fn open_by_name_with_state(
     };
     // SAFETY: `found` is live.
     let granted = unsafe {
-        check_access_with_prev(found.body(), desired_access, prev, mode, force_access_check)
+        check_access_with_prev(
+            found.body(),
+            desired_access,
+            prev,
+            prev_mode,
+            force_access_check,
+        )
     }?;
     Ok((found, granted, STATUS_SUCCESS, false))
 }
@@ -2007,7 +1998,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             oa_attrs,
             expected,
             eff_desired,
-            access_mode,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
             access_state,
             parse_context,
         )

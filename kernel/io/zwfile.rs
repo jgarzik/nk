@@ -43,7 +43,7 @@ fn create_file_inner(
     ecp_list: usize,
     device_object_hint: usize,
     txn_parameters: usize,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -51,11 +51,11 @@ fn create_file_inner(
     const MAX_EA_LENGTH: u32 = 64 * 1024;
     let ea_data = if !ea_buffer.is_null() && ea_length != 0 {
         if ea_length > MAX_EA_LENGTH {
-            return Err(STATUS_EA_TOO_LARGE);
+            return Err(nk_ntabi::nt_err!(STATUS_EA_TOO_LARGE));
         }
         let raw = ea_buffer.capture_bytes(ea_length as usize)?;
         if let Err((status, _)) = file::validate_ea_buffer(raw.as_slice()) {
-            return Err(status);
+            return Err(status.into());
         }
         Some(raw)
     } else {
@@ -104,14 +104,14 @@ fn create_file_inner(
                 .write(pending.handle())
                 .and_then(|()| io_status_block.write_iosb(iosb))?;
             pending.publish()?;
-            Ok(result.status)
+            NtSuccess::from_status(result.status)
         }
         Err(status) => {
             if crate::kd::trace_miss() {
                 let s = alloc::string::String::from_utf16_lossy(&name);
                 kprintln!("file-miss: NtCreateFile({s:?}) -> {status:#x}");
             }
-            Err(status)
+            Err(status.into())
         }
     }
 }
@@ -149,7 +149,7 @@ pub fn create_file(
     create_options: u32,
     ea_buffer: UserInBuf<'_>,
     ea_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     create_file_inner(
         rq,
         file_handle,
@@ -183,7 +183,7 @@ pub fn open_file(
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     share_access: u32,
     open_options: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     create_file(
         rq,
         file_handle,
@@ -289,7 +289,7 @@ fn nt_transfer_file(
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buf: file::Buffer,
     byte_offset: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     let mode = rq.mode();
@@ -297,7 +297,7 @@ fn nt_transfer_file(
     let off = match byte_offset.read_opt()? {
         None | Some(FILE_USE_FILE_POINTER_POSITION) => None,
         Some(FILE_WRITE_TO_END_OF_FILE) if major == IRP_MJ_WRITE => Some(FILE_WRITE_TO_END_OF_FILE),
-        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER),
+        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         Some(v) => Some(v),
     };
     let (file_ref, granted) =
@@ -307,6 +307,8 @@ fn nt_transfer_file(
     let is_sync =
         unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
         return unsafe {
@@ -321,7 +323,7 @@ fn nt_transfer_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
                     apc_context: apc_context.addr(),
-                    iosb: io_status_block.as_raw_iosb(),
+                    iosb: io_status_block.into_deferred_iosb(&cp),
                 },
             )
         };
@@ -352,7 +354,7 @@ fn nt_transfer_file(
             // SAFETY: `ev` holds a live reference to `KEVENT`.
             unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
         }
-        Ok(r.status)
+        NtSuccess::from_status(r.status)
     })
 }
 
@@ -371,7 +373,7 @@ pub fn read_file(
     _length: u32,
     byte_offset: UserIn<'_, i64>,
     _key: UserIn<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let buf = file::Buffer::from_user_out(buffer)?;
     nt_transfer_file(
         rq,
@@ -392,7 +394,7 @@ pub fn query_attributes_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     mut file_information: UserOutBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     let oa = object_attributes
@@ -433,9 +435,9 @@ pub fn query_attributes_file(
     let r = q.map_err(|e| e.status())?;
     if nt_success(r.status) {
         file_information.copy_from_slice(&basic)?;
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Ok(r.status)
+        NtSuccess::from_status(r.status)
     }
 }
 
@@ -454,7 +456,7 @@ pub fn write_file(
     _length: u32,
     byte_offset: UserIn<'_, i64>,
     _key: UserIn<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let buf = file::Buffer::from_user_in(buffer)?;
     nt_transfer_file(
         rq,
@@ -477,7 +479,7 @@ pub fn query_volume_information_file(
     fs_information: UserOutBuf<'_>,
     _length: u32,
     fs_information_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let r = file::query_volume_information_as(
         file_handle.as_u64(),
@@ -490,7 +492,7 @@ pub fn query_volume_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetvolumeinformationfile):
@@ -502,7 +504,7 @@ pub fn set_volume_information_file(
     fs_information: UserInBuf<'_>,
     _length: u32,
     fs_information_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let r =
         file::set_volume_information_as(file_handle.as_u64(), fs_information_class, fs_information)
@@ -512,7 +514,7 @@ pub fn set_volume_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// Internal `Options` flag: skip parameter probing and treat pointers as
@@ -759,7 +761,8 @@ unsafe fn io_create_file_impl(
         device_object_hint,
         txn_parameters,
     ) {
-        Ok(st) | Err(st) => st,
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
     }
 }
 
@@ -855,7 +858,8 @@ pub unsafe extern "C" fn IoQueryInformationByName(
             FILE_SHARE_VALID_FLAGS,
             0,
         ) {
-            Ok(s) | Err(s) => s,
+            Ok(s) => s.as_raw(),
+            Err(e) => e.as_raw(),
         };
         if !nt_success(open_st) {
             if !caller_iosb.is_null() {
@@ -871,7 +875,8 @@ pub unsafe extern "C" fn IoQueryInformationByName(
             length,
             file_information_class,
         ) {
-            Ok(s) | Err(s) => s,
+            Ok(s) => s.as_raw(),
+            Err(e) => e.as_raw(),
         };
         let _ = crate::ob::handle::close_for(handle.as_u64(), rq);
         query_st
@@ -913,7 +918,7 @@ fn nt_control_file(
     input_buffer_length: u32,
     output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mode = rq.mode();
     io_status_block.probe_write(1)?;
     let h = file_handle.as_u64();
@@ -959,7 +964,7 @@ fn nt_control_file(
                     r.status
                 );
             }
-            return Ok(r.status);
+            return NtSuccess::from_status(r.status);
         }
     }
     let fo = file_ref.as_ptr();
@@ -1008,6 +1013,8 @@ fn nt_control_file(
         st
     };
     if !is_sync {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
         return match unsafe {
@@ -1023,12 +1030,12 @@ fn nt_control_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
                     apc_context: apc_context.addr(),
-                    iosb: io_status_block.as_raw_iosb(),
+                    iosb: io_status_block.into_deferred_iosb(&cp),
                 },
             )
         } {
-            Ok(st) => Ok(log_ioctl_miss(st)),
-            Err(st) => Err(log_ioctl_miss(st)),
+            Ok(st) => NtSuccess::from_status(log_ioctl_miss(st.as_raw())),
+            Err(st) => Err(log_ioctl_miss(st.as_raw()).into()),
         };
     }
     // Serialize synchronous control I/O on `FileObject->Lock` BEFORE resetting
@@ -1062,9 +1069,9 @@ fn nt_control_file(
                     // SAFETY: `ev` holds a live reference to `KEVENT`.
                     unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
                 }
-                Ok(log_ioctl_miss(r.status))
+                NtSuccess::from_status(log_ioctl_miss(r.status))
             }
-            Err(e) => Err(log_ioctl_miss(e.status())),
+            Err(e) => Err(log_ioctl_miss(e.status()).into()),
         }
     })
 }
@@ -1083,7 +1090,7 @@ pub fn device_io_control_file(
     input_buffer_length: u32,
     output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     nt_control_file(
         rq,
         false,
@@ -1114,7 +1121,7 @@ pub fn fs_control_file(
     input_buffer_length: u32,
     output_buffer: UserOutBuf<'_>,
     output_buffer_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     nt_control_file(
         rq,
         true,
@@ -1139,7 +1146,7 @@ pub fn query_information_file(
     mut file_information: UserOutBuf<'_>,
     length: u32,
     file_information_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const FILE_ACCESS_INFORMATION: u32 = 8;
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
@@ -1211,7 +1218,7 @@ pub fn query_information_file(
             _ => unreachable!(),
         };
         if len < needed {
-            return Err(STATUS_INFO_LENGTH_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
         file_information.copy_from_slice(&small[..needed])?;
         let iosb = IO_STATUS_BLOCK {
@@ -1219,7 +1226,7 @@ pub fn query_information_file(
             Information: needed,
         };
         io_status_block.write_iosb(iosb)?;
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
 
     io_status_block.probe_write(1)?;
@@ -1235,7 +1242,7 @@ pub fn query_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtSetInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationfile).
@@ -1246,7 +1253,7 @@ pub fn set_information_file(
     file_information: UserInBuf<'_>,
     length: u32,
     file_information_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
     const FILE_COMPLETION_INFORMATION_CLASS: u32 = 30;
@@ -1272,21 +1279,21 @@ pub fn set_information_file(
         let fo = held.as_ptr();
         if file_information_class == FILE_COMPLETION_INFORMATION_CLASS {
             if len < size_of::<FILE_COMPLETION_INFORMATION>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let comp = file_information.read::<FILE_COMPLETION_INFORMATION>()?;
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             let st = unsafe { file::set_completion_context(rq, fo, comp.Port as u64, comp.Key) };
             if st != STATUS_SUCCESS {
-                return Err(st);
+                return Err(st.into());
             }
         } else if file_information_class == FILE_IO_COMPLETION_NOTIFICATION_CLASS {
             if len < size_of::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let notif = file_information.read::<FILE_IO_COMPLETION_NOTIFICATION_INFORMATION>()?;
             if (notif.Flags & !0x7) != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mut set_flags = 0u32;
             if (notif.Flags & 0x1) != 0 {
@@ -1308,19 +1315,19 @@ pub fn set_information_file(
             }
         } else if file_information_class == FILE_POSITION_INFORMATION {
             if len < 8 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut raw = [0u8; 8];
             file_information.copy_to_slice(&mut raw)?;
             let pos = i64::from_le_bytes(raw);
             if pos < 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             unsafe { (*fo).CurrentByteOffset = pos };
         } else {
             if len < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut raw = [0u8; 4];
             file_information.copy_to_slice(&mut raw)?;
@@ -1328,10 +1335,10 @@ pub fn set_information_file(
             // Valid `FileModeInformation` bits: write-through (0x2), sequential (0x4),
             // no-intermediate-buffering (0x8), sync-alert (0x10), sync-nonalert (0x20).
             if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if (fmode & 0x30) != 0 && rq.is_user() && (held.granted_access() & SYNCHRONIZE) == 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mode_mask = FO_WRITE_THROUGH
                 | FO_SEQUENTIAL_ONLY
@@ -1364,7 +1371,7 @@ pub fn set_information_file(
             Information: 0,
         };
         io_status_block.write_iosb(iosb)?;
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     let input = file::Buffer::from_user_in(file_information)?;
     // SAFETY: `input` satisfies `rq`; `set_information_as` validates handle + access first,
@@ -1378,7 +1385,7 @@ pub fn set_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtQueryDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
@@ -1396,7 +1403,7 @@ pub fn query_directory_file(
     return_single_entry: u8,
     file_name: UserIn<'_, UNICODE_STRING>,
     restart_scan: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mut flags = 0u8;
     if restart_scan != 0 {
         flags |= nk_ntabi::io::SL_RESTART_SCAN;
@@ -1431,7 +1438,7 @@ pub fn query_directory_file_ex(
     file_information_class: u32,
     query_flags: u32,
     file_name: UserIn<'_, UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // `NtQueryDirectoryFileEx` `QueryFlags` match the `SL_*` IRP stack flags
     // directly: `SL_RESTART_SCAN (0x01)`, `SL_RETURN_SINGLE_ENTRY (0x02)`,
     // `SL_INDEX_SPECIFIED (0x04)`.
@@ -1470,7 +1477,7 @@ fn nt_query_directory_common(
     file_information_class: u32,
     flags: u8,
     file_name: UserIn<'_, UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let ev_ref = prepare_io_event(rq, event)?;
     let pattern = file_name.capture_unicode_string_opt()?;
@@ -1498,7 +1505,7 @@ fn nt_query_directory_common(
         // SAFETY: `ev` holds a live reference to `KEVENT`.
         unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtNotifyChangeDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfile).
@@ -1514,7 +1521,7 @@ pub fn notify_change_directory_file(
     length: u32,
     completion_filter: u32,
     watch_tree: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     nt_notify_directory_common(
         rq,
         file_handle,
@@ -1544,7 +1551,7 @@ pub fn notify_change_directory_file_ex(
     completion_filter: u32,
     watch_tree: u8,
     directory_notify_information_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     nt_notify_directory_common(
         rq,
         file_handle,
@@ -1574,7 +1581,7 @@ fn nt_notify_directory_common(
     completion_filter: u32,
     watch_tree: u8,
     info_class: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let out = file::Buffer::from_user_out(buffer)?;
     let h = file_handle.as_u64();
@@ -1589,6 +1596,8 @@ fn nt_notify_directory_common(
         }
     });
     if is_async {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `out` satisfy `rq`; async path probes user pointers.
         return unsafe {
@@ -1597,7 +1606,7 @@ fn nt_notify_directory_common(
                 ev_opt,
                 apc_routine.addr(),
                 apc_context.addr(),
-                io_status_block.as_raw_iosb(),
+                io_status_block.into_deferred_iosb(&cp),
                 out,
                 completion_filter,
                 watch_tree != 0,
@@ -1621,7 +1630,7 @@ fn nt_notify_directory_common(
         // SAFETY: `ev` holds a live reference to `KEVENT`.
         unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtFlushBuffersFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushbuffersfile).
@@ -1629,7 +1638,7 @@ pub fn flush_buffers_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let r = file::flush_as(file_handle.as_u64(), rq).map_err(io_error_to_status)?;
     let iosb = IO_STATUS_BLOCK {
@@ -1637,7 +1646,7 @@ pub fn flush_buffers_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtFlushBuffersFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex).
@@ -1648,7 +1657,7 @@ pub fn flush_buffers_file_ex(
     _parameters: UserInBuf<'_>,
     _parameters_size: u32,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     flush_buffers_file(rq, file_handle, io_status_block)
 }
 
@@ -1658,7 +1667,7 @@ pub fn query_full_attributes_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     mut file_information: UserOutBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
@@ -1702,9 +1711,9 @@ pub fn query_full_attributes_file(
     let r = q.map_err(io_error_to_status)?;
     if nt_success(r.status) {
         file_information.copy_from_slice(&net_info)?;
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Ok(r.status)
+        NtSuccess::from_status(r.status)
     }
 }
 
@@ -1712,7 +1721,7 @@ pub fn query_full_attributes_file(
 pub fn delete_file(
     rq: &Requestor<'_>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
@@ -1749,7 +1758,7 @@ pub fn delete_file(
     // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle.
     let (ob, _, _) = file::open_object_as(&req, &name, &extra, rq)?;
     drop(ob);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtCancelIoFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofile):
@@ -1759,7 +1768,7 @@ pub fn cancel_io_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
         file_handle,
         rq,
@@ -1772,7 +1781,7 @@ pub fn cancel_io_file(
         Information: 0,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtCancelIoFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcanceliofileex):
@@ -1783,7 +1792,7 @@ pub fn cancel_io_file_ex(
     file_handle: Handle,
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = crate::ob::handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::ob::handle::NoAccess>(
         file_handle,
         rq,
@@ -1801,7 +1810,7 @@ pub fn cancel_io_file_ex(
         Information: 0,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
@@ -1812,7 +1821,7 @@ pub fn cancel_synchronous_io_file(
     thread_handle: Handle,
     io_request_to_cancel: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let thread_ref = crate::ob::handle::lookup::<
         crate::ke::thread::Thread,
         crate::ke::thread::ThreadTerminate,
@@ -1832,7 +1841,7 @@ pub fn cancel_synchronous_io_file(
         Information: 0,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// [`NtCreateNamedPipeFile`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreatenamedpipefile):
@@ -1854,7 +1863,7 @@ pub fn create_named_pipe_file(
     inbound_quota: u32,
     outbound_quota: u32,
     default_timeout: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1914,7 +1923,7 @@ pub fn create_named_pipe_file(
         .write(pending.handle())
         .and_then(|()| io_status_block.write_iosb(iosb))?;
     pending.publish()?;
-    Ok(result.status)
+    NtSuccess::from_status(result.status)
 }
 
 /// [`NtLockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntlockfile):
@@ -1932,7 +1941,7 @@ pub fn lock_file(
     key: u32,
     fail_immediately: u8,
     exclusive_lock: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1955,7 +1964,7 @@ pub fn lock_file(
         // SAFETY: `ev` holds a live reference to `KEVENT`.
         unsafe { crate::ke::wait::set_event_raw(ev.as_ptr(), 0) };
     }
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtUnlockFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntunlockfile):
@@ -1967,7 +1976,7 @@ pub fn unlock_file(
     byte_offset: UserIn<'_, i64>,
     length: UserIn<'_, i64>,
     key: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -1986,7 +1995,7 @@ pub fn unlock_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtQueryEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryeafile):
@@ -2003,11 +2012,11 @@ pub fn query_ea_file(
     ea_list_length: u32,
     ea_index: UserIn<'_, u32>,
     restart_scan: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let captured_list = if !ea_list.is_null() && ea_list_length != 0 {
         if ea_list_length > 64 * 1024 {
-            return Err(STATUS_EA_TOO_LARGE);
+            return Err(nk_ntabi::nt_err!(STATUS_EA_TOO_LARGE));
         }
         Some(ea_list.capture_bytes(ea_list_length as usize)?)
     } else {
@@ -2028,7 +2037,7 @@ pub fn query_ea_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtSetEaFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntseteafile):
@@ -2039,13 +2048,13 @@ pub fn set_ea_file(
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserInBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if length > 64 * 1024 {
-        return Err(STATUS_EA_TOO_LARGE);
+        return Err(nk_ntabi::nt_err!(STATUS_EA_TOO_LARGE));
     }
     let captured = buffer.capture_bytes(length as usize)?;
     if let Err((status, err_off)) = file::validate_ea_buffer(captured.as_slice()) {
@@ -2054,7 +2063,7 @@ pub fn set_ea_file(
             Information: err_off,
         };
         let _ = io_status_block.write_iosb(iosb);
-        return Err(status);
+        return Err(status.into());
     }
     let r =
         file::set_ea_captured(file_handle.as_u64(), &captured, rq).map_err(io_error_to_status)?;
@@ -2063,7 +2072,7 @@ pub fn set_ea_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtQueryQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryquotainformationfile):
@@ -2080,11 +2089,11 @@ pub fn query_quota_information_file(
     sid_list_length: u32,
     start_sid: UserSelfDelimited<'_>,
     restart_scan: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     let captured_sids = if !sid_list.is_null() && sid_list_length != 0 {
         if sid_list_length > 64 * 1024 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         Some(sid_list.capture_bytes(sid_list_length as usize)?)
     } else {
@@ -2109,7 +2118,7 @@ pub fn query_quota_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// [`NtSetQuotaInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetquotainformationfile):
@@ -2120,13 +2129,13 @@ pub fn set_quota_information_file(
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     buffer: UserInBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status_block.probe_write(1)?;
     if buffer.is_null() || length == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if length > 64 * 1024 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let aligned8 = (buffer.addr() & 7) == 0;
     let captured = buffer.capture_bytes(length as usize)?;
@@ -2136,7 +2145,7 @@ pub fn set_quota_information_file(
             Information: off,
         };
         let _ = io_status_block.write_iosb(iosb);
-        return Err(status);
+        return Err(status.into());
     }
     let r = file::set_quota_captured(file_handle.as_u64(), &captured, rq)
         .map_err(io_error_to_status)?;
@@ -2145,7 +2154,7 @@ pub fn set_quota_information_file(
         Information: r.information,
     };
     io_status_block.write_iosb(iosb)?;
-    Ok(r.status)
+    NtSuccess::from_status(r.status)
 }
 
 /// Shared scatter-read / gather-write implementation for `read_file_scatter`
@@ -2164,45 +2173,47 @@ fn scatter_gather_io(
     segment_array: UserInBuf<'_>,
     length: u32,
     byte_offset: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const PAGE: usize = crate::mm::PAGE_SIZE;
     io_status_block.probe_write(1)?;
     if segment_array.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let total_len = length as usize;
     let base_off = match byte_offset.read_opt()? {
         None => None,
-        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER),
+        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         Some(v) => {
             if v.checked_add(i64::from(length)).is_none() {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             Some(v)
         }
     };
     let n_segs = total_len.div_ceil(PAGE);
     if n_segs > 4096 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let array_bytes = n_segs
         .checked_mul(size_of::<u64>())
         .ok_or(STATUS_INVALID_PARAMETER)?;
     if segment_array.addr().checked_add(array_bytes).is_none() {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     segment_array.probe_read(array_bytes, align_of::<u64>())?;
     let raw = segment_array.capture_bytes(array_bytes)?;
     let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     for &chunk in raw.as_chunks::<8>().0 {
         let seg = u64::from_le_bytes(chunk) as usize;
         if seg == 0 || (seg & (PAGE - 1)) != 0 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         segs.push(seg);
     }
+    let cp = crate::ps::process::CurrentProcess::get()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let h = file_handle.as_u64();
     let ev_opt = (!event.is_null()).then_some(event.as_u64());
     // SAFETY: handle access, full-range offset overflow, and segment probes
@@ -2214,7 +2225,7 @@ fn scatter_gather_io(
             ev_opt,
             apc_routine.addr(),
             apc_context.addr(),
-            io_status_block.as_raw_iosb(),
+            io_status_block.into_deferred_iosb(&cp),
             &segs,
             total_len,
             base_off,
@@ -2236,7 +2247,7 @@ pub fn read_file_scatter(
     length: u32,
     byte_offset: UserIn<'_, i64>,
     _key: UserIn<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     scatter_gather_io(
         rq,
         IRP_MJ_READ,
@@ -2264,7 +2275,7 @@ pub fn write_file_gather(
     length: u32,
     byte_offset: UserIn<'_, i64>,
     _key: UserIn<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     scatter_gather_io(
         rq,
         IRP_MJ_WRITE,

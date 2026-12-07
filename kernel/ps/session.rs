@@ -296,7 +296,7 @@ unsafe fn release_session_for_process(sess: *mut Session) {
 /// belongs to no session (e.g. the System process). Wait-free and safe at any
 /// IRQL.
 pub fn current_session_id() -> Option<u32> {
-    super::process::CurrentProcess::get()?.with(super::process::Process::session_id_opt)
+    super::process::with_active_address_space(super::process::Process::session_id_opt)?
 }
 
 #[cfg(feature = "selftest")]
@@ -350,12 +350,10 @@ pub fn session_ref(session_id: u32) -> Option<SessionRef> {
 /// (which acquires `SESSIONS.lock()` exclusively before dropping the session's
 /// last reference) can never free the session beneath this lookup.
 pub fn current_session_ref() -> Option<SessionRef> {
-    let cp = super::process::CurrentProcess::get()?;
     let _guard = SESSIONS.read();
     // `SESSIONS.read()` prevents any concurrent `release_session_for_process`
     // from freeing `raw` before we bump `reference_count`.
-    let raw = cp
-        .with(super::process::Process::load_session_ptr)
+    let raw = super::process::with_active_address_space(super::process::Process::load_session_ptr)?
         .cast::<Session>();
     if raw.is_null() {
         return None;
@@ -418,7 +416,7 @@ pub fn set_process_session(proc: &super::process::Process, session_id: u32) -> N
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
         proc.set_session_id_opt(Some(session_id));
         // SAFETY: `sess` was just acquired with a live `process_refs` pin.
-        unsafe { arch::set_session_pdpt(space.root(), (*sess).pdpt) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), (*sess).pdpt) };
         prev
     } else {
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
@@ -455,7 +453,7 @@ pub fn detach_process_session(proc: &super::process::Process) {
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         proc.set_session_id_opt(None);
         // SAFETY: `space.lock()` serializes PML4[498] updates.
-        unsafe { arch::set_session_pdpt(space.root(), 0) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), 0) };
         prev
     } else {
         let prev = proc
@@ -539,7 +537,7 @@ pub(crate) fn open_session(
     session_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
     object_attributes: crate::svc::capture::UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     use nk_ntabi::ob::OBJ_INHERIT;
 
     let oa = object_attributes
@@ -565,7 +563,7 @@ pub(crate) fn open_session(
                     rq,
                 )
             {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
             let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
@@ -574,7 +572,7 @@ pub(crate) fn open_session(
                     .get(..prefix.len())
                     .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
             if !under_kernel_objects {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::ob::resolve_namespace_root(root, false, rq)?;
@@ -597,7 +595,7 @@ pub(crate) fn open_session(
             )?;
             (held, granted)
         }
-        Err(st) => return Err(st),
+        Err(st) => return Err(st.into()),
     };
 
     let kernel_handle = crate::ob::handle::is_kernel_handle_open(rq, oa_attrs);
@@ -611,7 +609,7 @@ pub(crate) fn open_session(
         kernel_handle,
     )?;
     pending.publish_to(session_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtNotifyChangeSession`: validate `LSM` (`lsm.dll`) session lifecycle
@@ -628,16 +626,16 @@ pub(crate) fn notify_change_session(
     _previous_state: u32,
     payload: crate::svc::capture::UserInBuf<'_>,
     payload_size: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
 
     if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq) {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let _ = change_time_stamp.read_opt()?;
     if payload_size > 0 {
         if payload.is_null() || payload_size > 65536 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         if rq.is_user() {
             payload.probe_read(payload_size as usize, 1)?;
@@ -648,5 +646,5 @@ pub(crate) fn notify_change_session(
     if event == IO_SESSION_EVENT_CONNECTED && held.session_id != 0 {
         set_active_console_id(held.session_id);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

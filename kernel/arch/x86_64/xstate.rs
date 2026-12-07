@@ -55,6 +55,14 @@ fn caps() -> &'static XStateCaps {
     XSTATE_CAPS.try_get().unwrap_or(&DEFAULT_CAPS)
 }
 
+/// Hardware-supported `MXCSR_MASK` probed from `FXSAVE` on the BSP (defaults to
+/// `0xFFBF` if the CPU reports 0 per Intel SDM Vol. 1 §11.6.6). Preserves DAZ
+/// (bit 6) on CPUs that support it while rejecting reserved bits.
+#[inline]
+pub fn mxcsr_mask() -> u32 {
+    caps().mxcsr_mask
+}
+
 /// Packed CPU feature flags: bit 0 (`FEAT_SMAP`) is tested directly from
 /// assembly entry stubs and user-copy leaves before executing `stac`/`clac`
 /// so CPUs without SMAP never `#UD`.
@@ -274,6 +282,55 @@ pub fn use_xsave() -> bool {
     (NK_SMAP_ENABLED.load(Ordering::Acquire) & FEAT_XSAVE) != 0
 }
 
+/// 64-byte-aligned, [`MAX_AREA_SIZE`]-byte XSAVE/FXSAVE state buffer.
+///
+/// Guarantees both the 64-byte alignment required by `xsave64`/`xrstor64` (and
+/// 16-byte alignment required by `fxsave64`/`fxrstor64`) and sufficient
+/// capacity (`MAX_AREA_SIZE >= area_size()`). Because `bytes` is private and
+/// only written via [`Self::init`], [`Self::save`], and [`Self::save_mask`],
+/// every initialized `XSaveArea` holds a hardware-valid image that
+/// [`Self::restore`] and [`Self::restore_mask`] can safely load.
+#[repr(C, align(64))]
+pub struct XSaveArea {
+    bytes: [u8; MAX_AREA_SIZE],
+}
+
+impl XSaveArea {
+    /// Zeroed save area ready for [`Self::save`] or [`Self::save_mask`].
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            bytes: [0u8; MAX_AREA_SIZE],
+        }
+    }
+
+    /// Save all enabled extended processor state into `self`.
+    #[inline]
+    pub fn save(&mut self) {
+        self.save_mask(enabled_mask());
+    }
+
+    /// Save the components in `mask` (clamped to [`enabled_mask()`]) into `self`.
+    #[inline]
+    pub fn save_mask(&mut self, mask: u64) {
+        // SAFETY: `self` is 64-byte aligned and `MAX_AREA_SIZE >= area_size()`.
+        unsafe { save_mask_raw(self.bytes.as_mut_ptr(), mask) };
+    }
+
+    /// Restore all enabled extended processor state from `self`.
+    #[inline]
+    pub fn restore(&self) {
+        self.restore_mask(enabled_mask());
+    }
+
+    /// Restore the components in `mask` (clamped to [`enabled_mask()`]) from `self`.
+    #[inline]
+    pub fn restore_mask(&self, mask: u64) {
+        // SAFETY: `self` is 64-byte aligned and was populated by `save`/`save_mask`.
+        unsafe { restore_mask_raw(self.bytes.as_ptr().cast_mut(), mask) };
+    }
+}
+
 /// Align a buffer pointer of length [`AREA_BUF_SIZE`] up to a 64-byte boundary.
 pub fn align_area(buf: *mut u8) -> *mut u8 {
     let addr = buf.addr();
@@ -305,7 +362,7 @@ pub unsafe fn init_area(area: *mut u8) {
 /// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
 pub unsafe fn save(area: *mut u8) {
     // SAFETY: per the contract.
-    unsafe { save_mask(area, enabled_mask()) };
+    unsafe { save_mask_raw(area, enabled_mask()) };
 }
 
 /// Restore all enabled extended processor state from `area`.
@@ -314,14 +371,14 @@ pub unsafe fn save(area: *mut u8) {
 /// `area` is 64-byte aligned and holds a valid save image for [`enabled_mask()`].
 pub unsafe fn restore(area: *mut u8) {
     // SAFETY: per the contract.
-    unsafe { restore_mask(area, enabled_mask()) };
+    unsafe { restore_mask_raw(area, enabled_mask()) };
 }
 
 /// Save the components in `mask` (clamped to [`enabled_mask()`]) into `area`.
 ///
 /// # Safety
 /// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
-pub unsafe fn save_mask(area: *mut u8, mask: u64) {
+unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
     // SAFETY: per the contract; `USE_XSAVE` is only true when `CR4.OSXSAVE` is set.
     unsafe {
@@ -347,7 +404,7 @@ pub unsafe fn save_mask(area: *mut u8, mask: u64) {
 ///
 /// # Safety
 /// `area` is 64-byte aligned and holds a valid save image for `mask & enabled_mask()`.
-pub unsafe fn restore_mask(area: *mut u8, mask: u64) {
+unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
     // SAFETY: per the contract; `USE_XSAVE` is only true when `CR4.OSXSAVE` is set.
     unsafe {

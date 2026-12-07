@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES,
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
     STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_WMI_INSTANCE_NOT_FOUND,
 };
 
@@ -105,23 +105,18 @@ unsafe impl object::TypedBody for EtwConsumerObject {
 // `delete_etw_consumer` only after the last reference is gone.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
-#[allow(dead_code)]
 struct RealtimeConsumer {
     consumer_id: u64,
     pid: u64,
     logger_id: u16,
-    process: ObRef<crate::ps::process::Process>,
     /// Per-consumer delivery gate (`false` = connected, `true` = disconnected).
     /// Held only during buffer delivery to *this* consumer so a stalling user
     /// fault in one consumer never blocks unrelated deliveries or disconnects.
     delivery: Arc<PushLock<bool>>,
-    reserve_ptr: u64,
-    reserve_size: u32,
-    bitmap_ptr: u64,
-    buffer_list_head_ptr: u64,
-    buffer_count_ptr: u64,
-    events_lost_ptr: u64,
-    buffers_lost_ptr: u64,
+    reserve: crate::svc::capture::DeferredUserRange,
+    bitmap: crate::svc::capture::DeferredUserRange,
+    buffer_list_head: Option<crate::svc::capture::DeferredUserRange>,
+    buffer_count: Option<crate::svc::capture::DeferredUserRange>,
     disconnect_event: Option<ObRef<KEVENT>>,
     data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
@@ -504,9 +499,9 @@ fn handle_logger_control<'s>(
     mut out_buf: UserOutBuf<'s>,
     out_len: u32,
     return_length: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let in_base_addr = in_buf.addr();
     let cap_in = (in_len as usize).min(16 * 1024);
@@ -533,7 +528,7 @@ fn handle_logger_control<'s>(
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_admin = caller_can_control_etw(rq);
     if operation == ETW_START_LOGGER && !is_admin {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let mut to_signal = Vec::new();
     let mut dropped_consumers = Vec::new();
@@ -688,10 +683,10 @@ fn handle_logger_control<'s>(
             let mut g = TRACE_STATE.lock();
             g.sessions.retain(|s| s.logger_id != id);
         }
-        return Err(st);
+        return Err(st.into());
     }
     let _ = return_length.write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX));
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeConnectCode = 11)`.
@@ -702,48 +697,52 @@ fn handle_realtime_connect(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     let mut ctx = in_buf.capture_bytes(REALTIME_CONNECT_SIZE)?;
     let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
     let reserve_size = read_u32_le(&ctx, 0x04);
-    let reserve_ptr = read_u64_le(&ctx, 0x08);
-    let bitmap_ptr = read_u64_le(&ctx, 0x10);
+    let reserve_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x08));
+    let bitmap_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x10));
     let disc_h = read_u64_le(&ctx, 0x18);
     let data_h = read_u64_le(&ctx, 0x20);
-    let list_head_ptr = read_u64_le(&ctx, 0x28);
-    let buf_cnt_ptr = read_u64_le(&ctx, 0x30);
-    let ev_lost_ptr = read_u64_le(&ctx, 0x38);
-    let buf_lost_ptr = read_u64_le(&ctx, 0x40);
-    let user_limit = crate::mm::user::USER_PROBE_ADDRESS;
-    let is_user = rq.is_user();
-    let valid_user_range = |ptr: u64, len: u64, align: u64| -> bool {
-        ptr != 0
-            && (ptr & (align - 1)) == 0
-            && ptr
-                .checked_add(len)
-                .is_some_and(|end| !is_user || end <= user_limit)
-    };
-    if reserve_size < 4096
-        || (reserve_size & 0xFFF) != 0
-        || reserve_size > MAX_RESERVE_SIZE
-        || !valid_user_range(reserve_ptr, u64::from(reserve_size), 4096)
-    {
-        return Err(STATUS_INVALID_PARAMETER);
+    let list_head_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x28));
+    let buf_cnt_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x30));
+    if reserve_size < 4096 || (reserve_size & 0xFFF) != 0 || reserve_size > MAX_RESERVE_SIZE {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let total_pages = u64::from(reserve_size) / 4096;
+    let cp = crate::ps::process::CurrentProcess::get()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let reserve =
+        crate::svc::capture::DeferredUserRange::new(reserve_ptr, reserve_size as usize, 4096, &cp)?;
+    let total_pages = (reserve_size as usize) / 4096;
     let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
-    if !valid_user_range(bitmap_ptr, bm_bytes, 4)
-        || (list_head_ptr != 0 && !valid_user_range(list_head_ptr, 8, 8))
-        || (buf_cnt_ptr != 0 && !valid_user_range(buf_cnt_ptr, 4, 4))
-    {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
+    let bitmap = crate::svc::capture::DeferredUserRange::new(bitmap_ptr, bm_bytes, 4, &cp)?;
+    let buffer_list_head = if list_head_ptr.is_null() {
+        None
+    } else {
+        Some(crate::svc::capture::DeferredUserRange::new(
+            list_head_ptr,
+            8,
+            8,
+            &cp,
+        )?)
+    };
+    let buffer_count = if buf_cnt_ptr.is_null() {
+        None
+    } else {
+        Some(crate::svc::capture::DeferredUserRange::new(
+            buf_cnt_ptr,
+            4,
+            4,
+            &cp,
+        )?)
+    };
 
     let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
@@ -768,17 +767,17 @@ fn handle_realtime_connect(
         let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
         };
         if !is_admin && sess.owner_pid != pid {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         if g.consumers.len() >= MAX_CONSUMERS {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
 
@@ -793,7 +792,7 @@ fn handle_realtime_connect(
         delivery: Arc::clone(&delivery),
     })) else {
         drop((disconnect_event, data_available_event));
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
@@ -809,7 +808,7 @@ fn handle_realtime_connect(
         Ok(p) => p,
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
-            return Err(st);
+            return Err(st.into());
         }
     };
     let connect_handle = pending.handle().as_u64();
@@ -825,26 +824,29 @@ fn handle_realtime_connect(
     // neither a live handle nor a consumer entry.
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
         drop((pending, obj_ref, disconnect_event, data_available_event));
-        return Err(st);
+        return Err(st.into());
     }
 
-    let proc_ptr = crate::ps::process::current_ptr();
-    // SAFETY: current process is live; take a counted `ObRef<Process>`.
-    let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
             if !is_admin && sess.owner_pid != pid {
                 Err((
                     STATUS_ACCESS_DENIED,
-                    proc_ref,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                 ))
             } else if g.consumers.len() >= MAX_CONSUMERS || g.consumers.try_reserve(1).is_err() {
                 Err((
                     STATUS_INSUFFICIENT_RESOURCES,
-                    proc_ref,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                 ))
@@ -853,15 +855,11 @@ fn handle_realtime_connect(
                     consumer_id,
                     pid,
                     logger_id,
-                    process: proc_ref,
                     delivery,
-                    reserve_ptr,
-                    reserve_size,
-                    bitmap_ptr,
-                    buffer_list_head_ptr: list_head_ptr,
-                    buffer_count_ptr: buf_cnt_ptr,
-                    events_lost_ptr: ev_lost_ptr,
-                    buffers_lost_ptr: buf_lost_ptr,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                     seq: 0,
@@ -871,15 +869,18 @@ fn handle_realtime_connect(
         } else {
             Err((
                 STATUS_WMI_INSTANCE_NOT_FOUND,
-                proc_ref,
+                reserve,
+                bitmap,
+                buffer_list_head,
+                buffer_count,
                 disconnect_event,
                 data_available_event,
             ))
         }
     };
-    if let Err((st, p, d, a)) = insert_res {
-        drop((pending, obj_ref, p, d, a));
-        return Err(st);
+    if let Err((st, r, b, l, c, d, a)) = insert_res {
+        drop((pending, obj_ref, r, b, l, c, d, a));
+        return Err(st.into());
     }
     if let Err(st) = pending.publish() {
         let removed = {
@@ -890,11 +891,11 @@ fn handle_realtime_connect(
                 .map(|i| g.consumers.swap_remove(i))
         };
         drop((removed, obj_ref));
-        return Err(st);
+        return Err(st.into());
     }
     drop(obj_ref);
     let _ = return_length.write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX));
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeDisconnectConsumerByHandle = 14)`.
@@ -903,9 +904,9 @@ fn handle_realtime_disconnect(
     in_buf: UserInBuf<'_>,
     in_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || in_len < 8 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ch = in_buf.read::<u64>()?;
     let obj = handle::lookup::<EtwConsumerObject, handle::NoAccess>(
@@ -960,7 +961,7 @@ fn handle_realtime_disconnect(
         signal_events(to_signal);
     }
     let _ = return_length.write_opt(0u32);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 27)`: bind the calling process's ETW
@@ -970,9 +971,9 @@ fn handle_register_proc_event(
     in_buf: UserInBuf<'_>,
     in_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || in_len < 4 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ev_h = if in_len >= 8 {
         in_buf.read::<u64>()?
@@ -1004,14 +1005,14 @@ fn handle_register_proc_event(
         Ok(w) => w,
         Err((st, ev)) => {
             drop(ev);
-            return Err(st);
+            return Err(st.into());
         }
     };
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
     let _ = return_length.write_opt(0u32);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 15)`: register a user-mode ETW provider GUID.
@@ -1022,13 +1023,13 @@ fn handle_register_um_guid(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null()
         || out_buf.is_null()
         || (in_len as usize) < 24
         || (out_len as usize) < REGISTER_GUID_SIZE
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
     let in_bytes = in_buf.capture_bytes(copy_in)?;
@@ -1039,7 +1040,7 @@ fn handle_register_um_guid(
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
 
     let Some(obj_ref) = object::create_in_place(object::InitValue(EtwRegObject { reg_id })) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
@@ -1057,7 +1058,7 @@ fn handle_register_um_guid(
     let existing_enable = {
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         g.enables
             .iter()
@@ -1097,7 +1098,7 @@ fn handle_register_um_guid(
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         g.regs.push(UserRegEntry {
             reg_id,
@@ -1163,13 +1164,13 @@ fn handle_register_um_guid(
         if let Some(i) = g.regs.iter().position(|r| r.reg_id == reg_id) {
             g.regs.swap_remove(i);
         }
-        return Err(st);
+        return Err(st.into());
     }
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
     let _ = return_length.write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX));
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 16)`: dequeue the next pending ETW notification
@@ -1178,7 +1179,7 @@ fn handle_receive_notification(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     enum Dequeue {
         Empty,
@@ -1213,11 +1214,11 @@ fn handle_receive_notification(
     let (pkt, more) = match res {
         Dequeue::Empty => {
             let _ = return_length.write_opt(0u32);
-            return Err(STATUS_NO_MORE_ENTRIES);
+            return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
         Dequeue::TooSmall(need) => {
             let _ = return_length.write_opt(need);
-            return Err(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         Dequeue::Packet(p, m) => (p, m),
     };
@@ -1234,13 +1235,13 @@ fn handle_receive_notification(
         if let Some(ev) = wake {
             signal_events(alloc::vec![ev]);
         }
-        return Err(st);
+        return Err(st.into());
     }
     let _ = return_length.write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX));
     Ok(if more {
-        STATUS_MORE_ENTRIES
+        NtSuccess::MORE_ENTRIES
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -1253,9 +1254,9 @@ fn handle_send_notification(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < NOTIFICATION_HEADER_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let cap_in = (in_len as usize).min(16 * 1024);
     let in_bytes = in_buf.capture_bytes(cap_in)?;
@@ -1288,12 +1289,12 @@ fn handle_send_notification(
             let is_admin = caller_can_control_etw(rq);
             let mut g = TRACE_STATE.lock();
             let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
-                return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
             };
             // Modifying session provider enables / injecting ETW notifications
             // requires ETW control privileges or session ownership.
             if !is_admin && sess.owner_pid != pid_caller {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             if is_enabled == 0 {
                 g.enables
@@ -1310,7 +1311,7 @@ fn handle_send_notification(
                 slot.match_all = match_all;
             } else {
                 if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 g.enables.push(EnableEntry {
                     guid: dest_guid,
@@ -1403,7 +1404,7 @@ fn handle_send_notification(
         0u32
     };
     let _ = return_length.write_opt(copy_out);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Snapshot of a real-time consumer target for per-consumer locked delivery.
@@ -1412,12 +1413,10 @@ struct DeliveryTarget {
     buf_size_bytes: u32,
     seq: u64,
     delivery: Arc<PushLock<bool>>,
-    proc_ref: ObRef<crate::ps::process::Process>,
-    reserve_ptr: u64,
-    reserve_size: u32,
-    bitmap_ptr: u64,
-    list_head_ptr: u64,
-    buf_cnt_ptr: u64,
+    reserve: crate::svc::capture::DeferredUserRange,
+    bitmap: crate::svc::capture::DeferredUserRange,
+    list_head: Option<crate::svc::capture::DeferredUserRange>,
+    buf_cnt: Option<crate::svc::capture::DeferredUserRange>,
     data_ev: Option<ObRef<KEVENT>>,
 }
 
@@ -1433,7 +1432,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     }
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
     let n_pages = filled.div_ceil(4096);
-    let total_pages = (t.reserve_size as usize) / 4096;
+    let total_pages = t.reserve.len() / 4096;
     if n_pages == 0 || n_pages > total_pages || total_pages == 0 {
         return;
     }
@@ -1441,7 +1440,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(mut bm) = crate::rt::try_zeroed_bytes(bm_bytes_len) else {
         return;
     };
-    if crate::mm::vm::read_process_bytes(&t.proc_ref, t.bitmap_ptr, &mut bm).is_err() {
+    if t.bitmap.read_bytes(0, &mut bm).is_err() {
         return;
     }
     // Find `n_pages` contiguous free bits in `bm`.
@@ -1462,14 +1461,17 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Some(p0) = start_page else {
         return;
     };
-    let Some(slot_va) = t.reserve_ptr.checked_add((p0 as u64).saturating_mul(4096)) else {
+    let Some(slot_off) = p0.checked_mul(4096) else {
         return;
     };
-    let Some(entry_va) = slot_va.checked_add(0x20) else {
+    let Some(entry_va) = slot_off
+        .checked_add(0x20)
+        .and_then(|off| t.reserve.va_at(off))
+    else {
         return;
     };
-    let slot_len = (n_pages as u64) * 4096;
-    if crate::mm::vm::commit_process_range(&t.proc_ref, slot_va, slot_len).is_err() {
+    let slot_len = n_pages * 4096;
+    if t.reserve.commit(slot_off, slot_len).is_err() {
         return;
     }
 
@@ -1505,8 +1507,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             for p in lo..hi {
                 mask |= 1u32 << (p - w * 32);
             }
-            if let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) {
-                let _ = crate::mm::vm::atomic_and_u32(&t.proc_ref, word_va, !mask);
+            if let Some(word_off) = w.checked_mul(4) {
+                let _ = t.bitmap.atomic_and_u32(word_off, !mask);
             }
         }
     };
@@ -1517,22 +1519,22 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         for p in lo..hi {
             mask |= 1u32 << (p - w * 32);
         }
-        let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) else {
+        let Some(word_off) = w.checked_mul(4) else {
             rollback_bitmap(w);
             return;
         };
-        if crate::mm::vm::atomic_or_u32(&t.proc_ref, word_va, mask).is_err() {
+        if t.bitmap.atomic_or_u32(word_off, mask).is_err() {
             rollback_bitmap(w);
             return;
         }
     }
 
-    if crate::mm::vm::write_process_bytes(&t.proc_ref, slot_va, &buf).is_err() {
+    if t.reserve.write_bytes(slot_off, &buf).is_err() {
         rollback_bitmap(last_word + 1);
         return;
     }
-    let should_signal = if t.list_head_ptr != 0 {
-        match crate::mm::vm::atomic_push_slist_u64(&t.proc_ref, t.list_head_ptr, entry_va) {
+    let should_signal = if let Some(ref list_head) = t.list_head {
+        match list_head.atomic_push_slist_u64(0, entry_va) {
             // Match Windows `EtwpRealtimeInjectEtwBuffer`: signal the
             // auto-reset `DataAvailableEvent` ONLY when the consumer's
             // `BufferListHead` transitions from `0` (idle) to non-zero.
@@ -1549,8 +1551,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     } else {
         true
     };
-    if t.buf_cnt_ptr != 0 {
-        let _ = crate::mm::vm::atomic_inc_u32(&t.proc_ref, t.buf_cnt_ptr);
+    if let Some(ref buf_cnt) = t.buf_cnt {
+        let _ = buf_cnt.atomic_inc_u32(0);
     }
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
@@ -1607,7 +1609,7 @@ pub(crate) fn trace_control<'s>(
     mut out_buf: UserOutBuf<'s>,
     out_len: u32,
     return_length: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     match operation {
         ETW_START_LOGGER | ETW_STOP_LOGGER | ETW_QUERY_LOGGER | ETW_UPDATE_LOGGER
         | ETW_FLUSH_LOGGER => handle_logger_control(
@@ -1631,7 +1633,7 @@ pub(crate) fn trace_control<'s>(
         ETW_RECEIVE_NOTIFICATION => handle_receive_notification(out_buf, out_len, return_length),
         ETW_SEND_NOTIFICATION => {
             if !caller_can_control_etw(rq) {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             handle_send_notification(rq, in_buf, in_len, out_buf, out_len, return_length)
         }
@@ -1639,15 +1641,15 @@ pub(crate) fn trace_control<'s>(
         ETW_GET_MAX_LOGGERS => {
             if out_buf.is_null() || out_len < 4 {
                 let _ = return_length.write_opt(4u32);
-                return Err(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
             out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
             let _ = return_length.write_opt(4u32);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         _ => {
             let _ = return_length.write_opt(0u32);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
     }
 }
@@ -1660,9 +1662,9 @@ pub(crate) fn trace_event<'s>(
     flags: u32,
     field_size: u32,
     fields: UserInBuf<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if fields.is_null() || field_size == 0 || field_size > 65536 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let raw = fields.capture_all()?;
 
@@ -1688,7 +1690,7 @@ pub(crate) fn trace_event<'s>(
     // followed by the concatenated user payload.
     let (provider_guid, event_record) = if (flags & 0x300) == 0x300 && raw.len() >= 0x60 {
         let Some(guid) = guid_from_reg else {
-            return Ok(STATUS_SUCCESS);
+            return Ok(NtSuccess::SUCCESS);
         };
         let ud_count = read_u32_le(&raw, 0x54) as usize;
         let ud_ptr = usize::try_from(read_u64_le(&raw, 0x58)).unwrap_or(0);
@@ -1743,7 +1745,7 @@ pub(crate) fn trace_event<'s>(
         rec[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
         (guid, rec)
     } else {
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
 
     // SAFETY: null frequency pointer is permitted.
@@ -1757,7 +1759,7 @@ pub(crate) fn trace_event<'s>(
             .map(|e| e.logger_id)
             .collect();
         if enabled_loggers.is_empty() {
-            return Ok(STATUS_SUCCESS);
+            return Ok(NtSuccess::SUCCESS);
         }
         let mut out = Vec::new();
         for lid in enabled_loggers {
@@ -1774,12 +1776,10 @@ pub(crate) fn trace_event<'s>(
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
                         delivery: Arc::clone(&c.delivery),
-                        proc_ref: c.process.clone_ref(),
-                        reserve_ptr: c.reserve_ptr,
-                        reserve_size: c.reserve_size,
-                        bitmap_ptr: c.bitmap_ptr,
-                        list_head_ptr: c.buffer_list_head_ptr,
-                        buf_cnt_ptr: c.buffer_count_ptr,
+                        reserve: c.reserve.clone(),
+                        bitmap: c.bitmap.clone(),
+                        list_head: c.buffer_list_head.clone(),
+                        buf_cnt: c.buffer_count.clone(),
                         data_ev: c.data_available_event.as_ref().map(ObRef::clone_ref),
                     });
                 }
@@ -1794,7 +1794,7 @@ pub(crate) fn trace_event<'s>(
     for t in &targets {
         deliver_to_consumer(t, &event_record, qpc);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 #[allow(dead_code)]
@@ -1819,12 +1819,18 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         let _state = TRACE_STATE.read();
         *g1 = true;
     }
-    let Ok(proc_ref) = handle::lookup::<crate::ps::process::Process, handle::NoAccess>(
-        nk_ntabi::ob::Handle::CURRENT_PROCESS,
-        &Requestor::user(),
-    )
-    .map(handle::Granted::into_inner) else {
-        return Err("failed to reference current process");
+    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
+        return Err("failed to obtain CurrentProcess");
+    };
+    let Ok(reserve) =
+        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x10000), 4096, 4096, &cp)
+    else {
+        return Err("failed to construct reserve DeferredUserRange");
+    };
+    let Ok(bitmap) =
+        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x20000), 4, 4, &cp)
+    else {
+        return Err("failed to construct bitmap DeferredUserRange");
     };
     // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail
     // before touching any user VA.
@@ -1833,12 +1839,10 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         buf_size_bytes: 4096,
         seq: 1,
         delivery: d1,
-        proc_ref,
-        reserve_ptr: 0x10000,
-        reserve_size: 4096,
-        bitmap_ptr: 0x20000,
-        list_head_ptr: 0,
-        buf_cnt_ptr: 0,
+        reserve,
+        bitmap,
+        list_head: None,
+        buf_cnt: None,
         data_ev: None,
     };
     deliver_to_consumer(&target, &[0u8; 16], 0);

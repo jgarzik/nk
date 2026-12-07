@@ -34,6 +34,7 @@
 use super::seh::{DriverCall, DriverFn, Guard, Unhandled};
 use super::{irql, thread};
 use crate::arch;
+use crate::svc::capture::PreviousMode;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI16, AtomicU8, AtomicU32, Ordering, fence};
 use nk_ke::apc::{self as rules, Disables, Place, Signal, Step};
@@ -70,21 +71,21 @@ fn apc_state(thread: *mut thread::Thread, index: u8) -> *mut KAPC_STATE {
 }
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
-fn queue(state: *mut KAPC_STATE, mode: i8) -> *mut LIST_ENTRY {
+fn queue(state: *mut KAPC_STATE, mode: PreviousMode) -> *mut LIST_ENTRY {
     state
         .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
         .cast::<LIST_ENTRY>()
-        .wrapping_add(mode as usize & 1)
+        .wrapping_add(mode.as_i8() as usize & 1)
 }
 
 /// The current state's queue of kernel APCs.
 fn kernel_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
-    queue(apc_state(thread, 0), KERNEL_MODE)
+    queue(apc_state(thread, 0), PreviousMode::Kernel)
 }
 
 /// The current state's queue of user-mode APCs.
 fn user_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
-    queue(apc_state(thread, 0), USER_MODE)
+    queue(apc_state(thread, 0), PreviousMode::User)
 }
 
 /// # Safety
@@ -339,7 +340,7 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
     // SAFETY: per the contract.
     unsafe {
         for index in 0..2 {
-            for mode in 0..2 {
+            for mode in [PreviousMode::Kernel, PreviousMode::User] {
                 let head = queue(apc_state(thread, index), mode);
                 head.write(LIST_ENTRY {
                     Flink: head,
@@ -411,7 +412,10 @@ unsafe fn insert(apc: *mut KAPC) {
             (*apc).ApcStateIndex = current;
             0
         };
-        let head = queue(apc_state(target, index), (*apc).ApcMode);
+        let head = queue(
+            apc_state(target, index),
+            PreviousMode::from_raw((*apc).ApcMode),
+        );
         let entry = &raw mut (*apc).ApcListEntry;
         if (*apc).NormalRoutine.is_some() {
             link_after((*head).Blink, entry);
@@ -562,9 +566,9 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
         let entry = &raw mut (*apc).ApcListEntry;
         unlink(entry);
         // The last kernel APC gone: none are pending.
-        let mode = (*apc).ApcMode;
+        let mode = PreviousMode::from_raw((*apc).ApcMode);
         let head = queue(apc_state(target, 0), mode);
-        if mode == KERNEL_MODE && empty(head) {
+        if mode.is_kernel() && empty(head) {
             pending(target).store(0, Ordering::Relaxed);
         }
         1
@@ -758,7 +762,7 @@ pub fn rundown() {
             irql::lower(irql::PASSIVE_LEVEL);
         }
         for index in 0..2 {
-            let head = queue(apc_state(me, index), 1);
+            let head = queue(apc_state(me, index), PreviousMode::User);
             loop {
                 let apc = {
                     let _lock = (&*me).apc_lock().lock();
@@ -779,7 +783,7 @@ pub fn rundown() {
                 }
             }
         }
-        if !empty(kernel_queue(me)) || !empty(queue(apc_state(me, 1), KERNEL_MODE)) {
+        if !empty(kernel_queue(me)) || !empty(queue(apc_state(me, 1), PreviousMode::Kernel)) {
             let disables = kernel_disable(me).load(Ordering::Relaxed);
             crate::kd::bugcheck(format_args!(
                 "0x00000020 KERNEL_APC_PENDING_DURING_EXIT: a thread ended with kernel APCs \
@@ -816,7 +820,7 @@ unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
 /// `NtTestAlert`: check whether the calling thread is alerted in its
 /// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
 /// if the caller is in `UserMode` and has queued user APCs.
-pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
     let mode_idx = usize::from(rq.is_user());
     let me = thread::current();
     // SAFETY: `me` is the running thread; lock its header for `Alerted`.
@@ -831,9 +835,9 @@ pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTST
         set_user_pending();
     }
     Ok(if was_alerted {
-        STATUS_ALERTED
+        NtSuccess::ALERTED
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -845,7 +849,7 @@ pub(crate) fn queue_apc_thread(
     apc_arg1: crate::svc::capture::UserVa,
     apc_arg2: crate::svc::capture::UserVa,
     apc_arg3: crate::svc::capture::UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     queue_apc_thread_ex(
         rq,
         thread_handle,
@@ -959,14 +963,14 @@ pub(crate) fn queue_apc_thread_ex(
     apc_arg1: crate::svc::capture::UserVa,
     apc_arg2: crate::svc::capture::UserVa,
     apc_arg3: crate::svc::capture::UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     use crate::ob::handle;
     if apc_routine.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let target = handle::lookup::<thread::Thread, thread::ThreadSetContext>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    Ok(unsafe {
+    NtSuccess::from_status(unsafe {
         queue_user_apc_to_thread(
             target.as_ptr(),
             core::ptr::with_exposed_provenance_mut(apc_routine.addr()),
@@ -1315,12 +1319,11 @@ mod embedded_tests {
         KeEnterGuardedRegion();
         let guarded = KeAreAllApcsDisabled();
         KeLeaveGuardedRegion();
-        let old = irql::raise(APC_LEVEL);
-        let raised = KeAreAllApcsDisabled();
-        irql::lower(old);
-        let saved = arch::interrupts_off();
-        let off = KeAreAllApcsDisabled();
-        arch::interrupts_restore(saved);
+        let raised = irql::at(APC_LEVEL, || KeAreAllApcsDisabled());
+        let off = {
+            let _irq = arch::InterruptsOff::new();
+            KeAreAllApcsDisabled()
+        };
         if (free, critical, guarded, raised, off) != (0, 0, 1, 1, 1) {
             return Err("KeAreAllApcsDisabled's answers are wrong");
         }

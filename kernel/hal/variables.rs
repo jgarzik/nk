@@ -188,7 +188,7 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
     value_length: *mut u32,
     attributes: *mut u32,
 ) -> NTSTATUS {
-    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
+    if !crate::ke::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
@@ -243,21 +243,21 @@ pub(crate) fn query_system_environment_value_ex(
     mut value: capture::UserOutBuf<'_>,
     value_length: capture::UserOut<'_, u32>,
     attributes: capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if rq.is_user()
         && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
     {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     if variable_name.is_null() || vendor_guid.is_null() || value_length.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if !has_firmware() {
-        return Err(STATUS_NOT_IMPLEMENTED);
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     }
     let name_units = variable_name.capture_unicode_string()?;
     if name_units.is_empty() || name_units.len() >= NAME_UNITS {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mut name = [0u16; NAME_UNITS];
     name[..name_units.len()].copy_from_slice(&name_units);
@@ -265,7 +265,7 @@ pub(crate) fn query_system_environment_value_ex(
     // Single-fetch initial length already captured by the thunk.
     let req_len = value.len_checked()?;
     if req_len > 65536 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mut kbuf = crate::rt::try_zeroed_bytes(req_len)?;
     let dst = if value.is_null() || req_len == 0 {
@@ -276,7 +276,7 @@ pub(crate) fn query_system_environment_value_ex(
     // SAFETY: `kbuf` is writable for `req_len` bytes in kernel memory.
     let (efi_status, size, found_attrs) = unsafe { get(&name, &guid, dst, req_len) };
     if efi_status == u64::MAX {
-        return Err(STATUS_NOT_IMPLEMENTED);
+        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     }
     let nt = rules::nt_status(efi_status);
     value_length.write(size as u32)?;
@@ -287,7 +287,7 @@ pub(crate) fn query_system_environment_value_ex(
         let to_copy = size.min(req_len);
         value.copy_from_slice(&kbuf[..to_copy])?;
     }
-    Ok(nt)
+    NtSuccess::from_status(nt)
 }
 
 /// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
@@ -297,13 +297,13 @@ pub(crate) fn set_system_environment_value(
     rq: &capture::Requestor<'_>,
     _variable_name: capture::Unsupported,
     _variable_value: capture::Unsupported,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if rq.is_user()
         && !crate::se::access::has_privilege_id(nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, rq)
     {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
-    Err(STATUS_NOT_SUPPORTED)
+    Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 
 /// `NtQueryEnvironmentVariableInfoEx`: how much room the firmware has
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     remaining_storage: *mut u64,
     maximum_variable_size: *mut u64,
 ) -> NTSTATUS {
-    if crate::ke::thread::previous_mode() != nk_ntabi::io::KERNEL_MODE {
+    if !crate::ke::thread::previous_mode().is_kernel() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {

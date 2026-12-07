@@ -28,8 +28,8 @@ use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_CLEANUP,
-    STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING,
+    NTSTATUS, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING,
 };
 
 /// Heap-allocated synchronous watch state shared between `WATCHES` and the
@@ -237,11 +237,11 @@ pub(crate) fn notify_change_key(
     _buffer: UserOutBuf<'_>,
     _buffer_size: u32,
     asynchronous: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // Held to the end of the call: longer than any lock.
     let held = key_of::<super::KeyNotify>(rq, key_handle)?;
     if !notify::filter_is_legal(filter) {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let event = if event.is_null() {
         None
@@ -272,7 +272,7 @@ pub(crate) fn notify_change_key(
         let added = WATCHES.lock().add(watch);
         if added.is_err() {
             drop(added);
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
         let final_status = sync.status.load(Ordering::Acquire);
@@ -288,7 +288,7 @@ pub(crate) fn notify_change_key(
             };
             status_block.write_iosb(iosb)?;
         }
-        return Ok(final_status);
+        return NtSuccess::from_status(final_status);
     }
     // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
     // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
@@ -297,10 +297,7 @@ pub(crate) fn notify_change_key(
     // Conversely, user-mode async callers pass an APC routine rather than a
     // kernel `WORK_QUEUE_ITEM`.
     let async_status_block = if rq.is_user() && !status_block.is_null() {
-        let p = crate::ps::process::current_ptr();
-        // SAFETY: `p` is the live calling `EPROCESS`.
-        let proc_ref = unsafe { object::ObRef::new_typed(p) };
-        status_block.defer(proc_ref)
+        crate::ps::process::CurrentProcess::get().and_then(|cp| status_block.defer(&cp))
     } else {
         None
     };
@@ -326,10 +323,10 @@ pub(crate) fn notify_change_key(
     // at `DISPATCH_LEVEL` under `Rank::TableLeaf`.
     let added = WATCHES.lock().add(watch);
     match added {
-        Ok(()) => Ok(STATUS_PENDING),
+        Ok(()) => Ok(NtSuccess::PENDING),
         Err(rejected) => {
             drop(rejected);
-            Err(STATUS_INSUFFICIENT_RESOURCES)
+            Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
         }
     }
 }

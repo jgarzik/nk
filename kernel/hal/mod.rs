@@ -157,9 +157,9 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
         && !cur_thread.is_null()
         && let Some(system) = crate::ps::process::system_opt()
-        && !crate::ps::process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(system))
+        && !crate::ps::process::in_address_space(system)
     {
-        crate::ps::process::with_attached_process(system, || arch::firmware_call(call))
+        crate::ps::process::with_attached_process(system, |_| arch::firmware_call(call))
     } else {
         arch::firmware_call(call)
     }

@@ -73,13 +73,21 @@ class SvcTableTests(unittest.TestCase):
     def test_committed_table_is_valid(self) -> None:
         rows = svctable.load_tsv(svctable.DEFAULT_TSV)
         svctable.validate_rows(rows)
-        by_name = {name: (num, sargs, has_stub) for num, name, sargs, has_stub in rows}
-        self.assertEqual(by_name["NtAccessCheck"], (0x0, 4, True))
-        self.assertEqual(by_name["NtClose"], (0xF, 0, True))
-        self.assertEqual(by_name["NtCreateFile"], (0x55, 7, True))
-        self.assertEqual(by_name["NtQuerySystemTime"], (0x5A, 0, False))
-        self.assertEqual(by_name["NtContinueEx"], (0xA1, 0, True))
-        self.assertEqual(by_name["NtLoadKey3"], (0x1D6, 4, True))
+        by_name = {name: (num, sargs, has_stub, argc) for num, name, sargs, has_stub, argc in rows}
+        self.assertEqual(by_name["NtAccessCheck"], (0x0, 4, True, 8))
+        self.assertEqual(by_name["NtClose"], (0xF, 0, True, 1))
+        self.assertEqual(by_name["NtCreateFile"], (0x55, 7, True, 11))
+        self.assertEqual(by_name["NtQuerySystemTime"], (0x5A, 0, False, 1))
+        self.assertEqual(by_name["NtContinueEx"], (0xA1, 0, True, 2))
+        self.assertEqual(by_name["NtLoadKey3"], (0x1D6, 4, True, 8))
+
+    def test_validate_rows_rejects_argc_mismatch(self) -> None:
+        rows = svctable.load_tsv(svctable.DEFAULT_TSV)
+        num, name, sargs, has_stub, _argc = rows[0]
+        bad = list(rows)
+        bad[0] = (num, name, sargs, has_stub, 3)  # stack_args=4 requires argc=8
+        with self.assertRaises(ValueError):
+            svctable.validate_rows(bad)
 
     def test_parse_ntdll_stubs(self) -> None:
         stub_f = svctable.STUB_PREFIX + struct.pack("<I", 0xF) + b"\x0f\x05\xc3"
@@ -119,7 +127,7 @@ class SvcTableTests(unittest.TestCase):
             self.assertTrue(svctable.verify_against_ntdll(rows, cached))
 
     def test_committed_w32_table_is_valid(self) -> None:
-        rows = svctable.load_tsv(svctable.DEFAULT_W32_TSV)
+        rows = svctable.load_w32_tsv(svctable.DEFAULT_W32_TSV)
         svctable.validate_w32_rows(rows)
         by_name = {name: (num, sargs, has_stub) for num, name, sargs, has_stub in rows}
         self.assertEqual(by_name["NtUserGetThreadState"], (0x1000, 0, True))

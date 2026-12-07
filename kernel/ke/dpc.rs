@@ -29,7 +29,7 @@ use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
 use crate::hal::platform::MAX_CPUS;
-use crate::mm::stack::{self, Stack};
+use crate::mm::stack::{self, StackBounds};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -58,9 +58,9 @@ impl Queue {
     }
 
     /// The stack this processor's DPC routines run on.
-    pub fn stack(&self) -> Stack {
+    pub fn stack(&self) -> StackBounds {
         let base = self.stack.try_get().copied().unwrap_or(0);
-        Stack {
+        StackBounds {
             base,
             top: base + nk_bootinfo::KERNEL_STACK_SIZE,
         }
@@ -73,7 +73,9 @@ pub fn prepare_cpu(number: usize) -> Result<(), &'static str> {
     let queue = arch::percpu_of(number)
         .ok_or("a processor without state cannot have a DPC stack")?
         .dpcs();
-    let stack = stack::alloc().ok_or("no memory for a processor's DPC stack")?;
+    let stack = stack::alloc()
+        .ok_or("no memory for a processor's DPC stack")?
+        .leak();
     queue.stack.init(stack.base);
     Ok(())
 }
@@ -1220,7 +1222,7 @@ mod embedded_tests {
     /// runs before the interrupted one goes on. Returns the other processor
     /// used.
     pub fn stack_test() -> Result<u32, &'static str> {
-        fn holds(stack: Stack, address: u64) -> bool {
+        fn holds(stack: StackBounds, address: u64) -> bool {
             (stack.base..stack.top).contains(&address)
         }
         fn dpc_stack_holds(processor: u32, address: u64) -> bool {

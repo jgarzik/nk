@@ -12,7 +12,7 @@
 
 use crate::svc::capture::{Requestor, UserIn, UserOut, UserOutBuf};
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND};
+use nk_ntabi::status::{NtResult, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND};
 
 /// `ZwQueryLicenseValue` (undocumented; `NtQueryLicenseValue` of
 /// `ntdll`): the type and data of the licence value `name`. There is
@@ -24,16 +24,16 @@ pub(crate) fn query_license_value(
     _data: UserOutBuf<'_>,
     _data_size: u32,
     _result_size: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let name = name.capture_unicode_string()?;
     if name.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     kprintln!(
         "ex: licence value {} asked for: NK has no product policy",
         alloc::string::String::from_utf16_lossy(&name)
     );
-    Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
 }
 
 /// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is

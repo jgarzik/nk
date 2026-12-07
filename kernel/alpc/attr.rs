@@ -88,7 +88,11 @@ pub(super) fn capture_send_attrs<'s>(
         } else if !s.QoS.is_null() {
             // SAFETY: `s.QoS` came from the single-fetched `ALPC_SECURITY_ATTR`
             // snapshot; `UserIn::read` probes and fault-copies for `UserMode`.
-            if let Ok(qos) = unsafe { UserIn::new(s.QoS.cast_const(), rq) }.read() {
+            if let Ok(qos) = unsafe {
+                UserIn::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>::new(s.QoS.as_ptr(), rq)
+            }
+            .read()
+            {
                 sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
             }
         }
@@ -99,7 +103,7 @@ pub(super) fn capture_send_attrs<'s>(
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_VIEW_ATTRIBUTE)
     {
         let v = read_pod_at::<ALPC_DATA_VIEW_ATTR>(&bytes, off)?;
-        let sec_id = v.SectionHandle as u64;
+        let sec_id = v.SectionHandle.as_u64();
         let authorized = {
             let st = STATE.read();
             st.engine.ports_meta().any(|(owner_pid, meta)| {
@@ -152,7 +156,8 @@ pub(super) fn capture_send_attrs<'s>(
                 // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
                 // single-fetched `ALPC_HANDLE_ATTR` snapshot `h`.
                 let arr_bytes =
-                    unsafe { rq.nested_in_buf(h.Handle.cast(), count * STRIDE) }.capture_all()?;
+                    unsafe { rq.nested_in_buf(h.Handle.as_raw().cast(), count * STRIDE) }
+                        .capture_all()?;
                 for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
                     let Some(entry) = ALPC_HANDLE_ATTR32::read_from(chunk) else {
                         continue;
@@ -177,7 +182,7 @@ pub(super) fn capture_send_attrs<'s>(
             }
         } else if !h.Handle.is_null() {
             handle_tx = Some(capture_one_handle(
-                h.Handle as u64,
+                h.Handle.as_u64(),
                 h.Flags,
                 h.DesiredAccess,
             )?);
@@ -228,8 +233,8 @@ pub(super) fn write_recv_attrs(
 
         if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_CONTEXT_ATTRIBUTE) {
             let ctx = ALPC_CONTEXT_ATTR {
-                PortContext: core::ptr::with_exposed_provenance_mut(msg.port_context),
-                MessageContext: core::ptr::with_exposed_provenance_mut(msg.message_context),
+                PortContext: UserVa::from_usize(msg.port_context),
+                MessageContext: UserVa::from_usize(msg.message_context),
                 Sequence: msg.sequence,
                 MessageId: msg.id.0,
                 CallbackId: u32::try_from(msg.callback_id).unwrap_or(u32::MAX),
@@ -247,8 +252,8 @@ pub(super) fn write_recv_attrs(
             let dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
-                SectionHandle: v.section_id as *mut c_void,
-                ViewBase: pending_view.view_ptr(),
+                SectionHandle: Handle::from_u64(v.section_id),
+                ViewBase: pending_view.view_va(),
                 ViewSize: pending_view.size(),
             };
             mapped_view = Some(pending_view);
@@ -278,7 +283,7 @@ pub(super) fn write_recv_attrs(
                     let ha = ALPC_HANDLE_ATTR {
                         Flags: ALPC_HANDLEFLG_DUPLICATE_INDIRECT,
                         _pad: 0,
-                        Handle: core::ptr::null_mut(),
+                        Handle: Handle::NULL,
                         ObjectType: u32::try_from(pending_delivered.len()).unwrap_or(u32::MAX),
                         DesiredAccess: 0,
                     };
@@ -320,10 +325,10 @@ pub(super) fn write_recv_attrs(
     res
 }
 
-/// Convert a [`view::PendingProcessView`]'s base address into a user-space
-/// pointer for ALPC/LPC view attribute copy-out.
-pub(super) fn pending_view_ptr(v: &view::PendingProcessView) -> *mut c_void {
-    core::ptr::with_exposed_provenance_mut(v.base_usize())
+/// Convert a [`view::PendingProcessView`]'s base address into a [`UserVa`]
+/// for ALPC/LPC view attribute copy-out.
+pub(super) fn pending_view_va(v: &view::PendingProcessView) -> UserVa {
+    UserVa::from_usize(v.base_usize())
 }
 
 /// A pending ALPC port-section view whose `AlpcSection.remote_view_base`
@@ -337,8 +342,8 @@ pub(super) struct AlpcPendingView {
 
 impl AlpcPendingView {
     #[inline]
-    pub(super) fn view_ptr(&self) -> *mut c_void {
-        pending_view_ptr(&self.view)
+    pub(super) fn view_va(&self) -> UserVa {
+        pending_view_va(&self.view)
     }
 
     #[inline]
@@ -448,15 +453,15 @@ pub(crate) fn alpc_create_port_section(
     _flags: u32,
     section_handle: Handle,
     section_size: usize,
-    alpc_section_handle: UserOut<'_, *mut c_void>,
+    alpc_section_handle: UserOut<'_, UserVa>,
     actual_section_size: UserOut<'_, usize>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if section_size == 0 || section_size > MAX_ALPC_SECTION_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let Some(size) = section_size.checked_next_multiple_of(4096) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
         let r = handle::lookup::<crate::mm::section::Section, crate::mm::section::SectionMapRead>(
@@ -501,19 +506,19 @@ pub(crate) fn alpc_create_port_section(
         Ok(id) => id,
         Err((status, unused_ref)) => {
             drop(unused_ref);
-            return Err(status);
+            return Err(status.into());
         }
     };
 
-    if let Err(st) = alpc_section_handle.write(sec_id as *mut c_void) {
+    if let Err(st) = alpc_section_handle.write(UserVa::from_u64(sec_id)) {
         let _ = remove_port_section(port_id, sec_id);
-        return Err(st);
+        return Err(st.into());
     }
     if let Err(st) = actual_section_size.write_opt(size) {
         let _ = remove_port_section(port_id, sec_id);
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeletePortSection`: destroy an ALPC port section created by
@@ -523,12 +528,12 @@ pub(crate) fn alpc_delete_port_section(
     port_handle: Handle,
     _flags: u32,
     section_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if remove_port_section(port_id, section_handle.as_u64()) {
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Err(STATUS_NOT_FOUND)
+        Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
     }
 }
 
@@ -539,21 +544,21 @@ pub(crate) fn alpc_create_section_view(
     port_handle: Handle,
     _flags: u32,
     view_attributes: UserInOut<'_, ALPC_DATA_VIEW_ATTR>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
-        return Err(STATUS_INVALID_PORT_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
     if view_attributes.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (mut attr, attr_out) = view_attributes.read_for_write()?;
     let pending_view =
-        map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize, false)?;
-    attr.ViewBase = pending_view.view_ptr();
+        map_alpc_section_into_current(port_id, attr.SectionHandle.as_u64(), attr.ViewSize, false)?;
+    attr.ViewBase = pending_view.view_va();
     attr.ViewSize = pending_view.size();
     attr_out.write(attr)?;
     let _ = pending_view.commit();
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteSectionView`: unmap a view previously created by
@@ -563,12 +568,12 @@ pub(crate) fn alpc_delete_section_view(
     port_handle: Handle,
     _flags: u32,
     view_base: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if ref_port(rq, port_handle).is_err() {
-        return Err(STATUS_INVALID_PORT_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     }
     if view_base.is_null() {
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     crate::mm::view::unmap_view_of_section(rq, nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
 }
@@ -579,30 +584,30 @@ pub(crate) fn alpc_create_resource_reserve(
     port_handle: Handle,
     _flags: u32,
     message_size: usize,
-    resource_id: UserOut<'_, *mut c_void>,
-) -> Result<NTSTATUS, NTSTATUS> {
+    resource_id: UserOut<'_, UserVa>,
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let id = {
         let mut st = STATE.lock();
         let next_id = st.next_reserve_id;
         let Some(meta) = st.engine.port_meta_mut(port_id) else {
-            return Err(STATUS_INVALID_PORT_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
         };
         if meta.reserves.len() >= MAX_ALPC_RESERVES || meta.reserves.try_reserve(1).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         meta.reserves.push((next_id, message_size));
         st.next_reserve_id = next_id.wrapping_add(1).max(1);
         next_id
     };
-    if let Err(st) = resource_id.write_opt(id as *mut c_void) {
+    if let Err(st) = resource_id.write_opt(UserVa::from_usize(id)) {
         let mut lock = STATE.lock();
         if let Some(meta) = lock.engine.port_meta_mut(port_id) {
             meta.reserves.retain(|&(rid, _)| rid != id);
         }
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteResourceReserve`: release a resource reserve created by
@@ -612,14 +617,14 @@ pub(crate) fn alpc_delete_resource_reserve(
     port_handle: Handle,
     _flags: u32,
     resource_id: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let rid = resource_id.addr();
     let mut st = STATE.lock();
     if let Some(meta) = st.engine.port_meta_mut(port_id) {
         meta.reserves.retain(|&(id, _)| id != rid);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcCreateSecurityContext`: capture the caller's token as an ALPC
@@ -630,10 +635,10 @@ pub(crate) fn alpc_create_security_context<'s>(
     port_handle: Handle,
     _flags: u32,
     security_attribute: UserInOut<'s, ALPC_SECURITY_ATTR>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if security_attribute.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (attr_cap, attr_out) = security_attribute.capture_for_write()?;
     let req_imp = if attr_cap.QoS.is_null() {
@@ -677,7 +682,7 @@ pub(crate) fn alpc_create_security_context<'s>(
         Ok(id) => id,
         Err((status, unused_tok)) => {
             drop(unused_tok);
-            return Err(status);
+            return Err(status.into());
         }
     };
     attr.ContextHandle = ctx_id;
@@ -692,9 +697,9 @@ pub(crate) fn alpc_create_security_context<'s>(
             })
         };
         drop(removed);
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteSecurityContext`: delete an ALPC security context, dropping its
@@ -704,7 +709,7 @@ pub(crate) fn alpc_delete_security_context(
     port_handle: Handle,
     _flags: u32,
     context_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let cid = context_handle.addr();
     let removed = {
@@ -717,7 +722,7 @@ pub(crate) fn alpc_delete_security_context(
         })
     };
     drop(removed);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcRevokeSecurityContext`: revoke an ALPC security context.
@@ -726,7 +731,7 @@ pub(crate) fn alpc_revoke_security_context(
     port_handle: Handle,
     flags: u32,
     context_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     alpc_delete_security_context(rq, port_handle, flags, context_handle)
 }
 

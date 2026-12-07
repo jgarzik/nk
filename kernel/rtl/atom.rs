@@ -402,7 +402,7 @@ pub(crate) fn add_atom_ex(
     length: u32,
     atom: crate::svc::capture::UserOut<'_, u16>,
     flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let wide = capture_atom_name(atom_name, length)?;
     let mut out_atom = 0u16;
     let name_ptr = if wide.is_empty() {
@@ -416,7 +416,7 @@ pub(crate) fn add_atom_ex(
     if st == STATUS_SUCCESS {
         atom.write_opt(out_atom)?;
     }
-    Ok(st)
+    NtSuccess::from_status(st)
 }
 
 /// `NtFindAtom`: look up a string or integer atom in the global atom table.
@@ -425,7 +425,7 @@ pub(crate) fn find_atom(
     atom_name: crate::svc::capture::UserInBuf<'_>,
     length: u32,
     atom: crate::svc::capture::UserOut<'_, u16>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let wide = capture_atom_name(atom_name, length)?;
     let mut out_atom = 0u16;
     let name_ptr = if wide.is_empty() {
@@ -438,16 +438,13 @@ pub(crate) fn find_atom(
     if st == STATUS_SUCCESS {
         atom.write_opt(out_atom)?;
     }
-    Ok(st)
+    NtSuccess::from_status(st)
 }
 
 /// `NtDeleteAtom`: decrement the reference count of an atom in the global table.
-pub(crate) fn delete_atom(
-    _rq: &crate::svc::capture::Requestor<'_>,
-    atom: u16,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn delete_atom(_rq: &crate::svc::capture::Requestor<'_>, atom: u16) -> NtResult {
     // SAFETY: `global_atom_table()` is a valid `AtomTable`.
-    Ok(unsafe { RtlDeleteAtomFromAtomTable(global_atom_table(), atom) })
+    NtSuccess::from_status(unsafe { RtlDeleteAtomFromAtomTable(global_atom_table(), atom) })
 }
 
 /// `NtQueryInformationAtom`: query `AtomBasicInformation` (class 0).
@@ -458,9 +455,9 @@ pub(crate) fn query_information_atom(
     mut info: crate::svc::capture::UserOutBuf<'_>,
     info_len: u32,
     return_len: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if info_class != 0 {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let mut usage = 0u32;
     let mut flags = 0u32;
@@ -478,13 +475,13 @@ pub(crate) fn query_information_atom(
         )
     };
     if st != STATUS_SUCCESS {
-        return Err(st);
+        return Err(st.into());
     }
     // `ATOM_BASIC_INFORMATION`: UsageCount(u16), Flags(u16), NameLength(u16), Name[1](u16)
     let needed = 6 + name_bytes + 2;
     return_len.write_opt(needed)?;
     if info.is_null() || info_len < needed {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let mut out = crate::rt::try_vec_with_capacity::<u8>(needed as usize)?;
     out.extend_from_slice(&(usage as u16).to_le_bytes());
@@ -496,5 +493,5 @@ pub(crate) fn query_information_atom(
     }
     out.extend_from_slice(&[0u8, 0u8]);
     info.copy_from_slice(&out)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

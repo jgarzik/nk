@@ -31,7 +31,7 @@
 
 use super::irql;
 use crate::arch::unwind::{self, Regs};
-use crate::mm::stack::Stack;
+use crate::mm::stack::StackBounds;
 use crate::{arch, ldr};
 use core::fmt;
 use nk_pe::modules::Module;
@@ -97,7 +97,7 @@ impl fmt::Display for WalkError {
 /// The stacks code on this processor can be running on right now: the
 /// thread's own, the segments it holds (`ke::expand`), and at
 /// `DISPATCH_LEVEL` the processor's DPC stack.
-pub(super) type Stacks = [Option<Stack>; 2 * super::thread::MAX_SEGMENTS + 3];
+pub(super) type Stacks = [Option<StackBounds>; 2 * super::thread::MAX_SEGMENTS + 3];
 
 pub(super) fn stacks() -> Stacks {
     let mut stacks: Stacks = [None; 2 * super::thread::MAX_SEGMENTS + 3];
@@ -115,7 +115,7 @@ pub(super) fn stacks() -> Stacks {
 
 /// The stack `address` is on, if code on this processor can be
 /// running on it right now.
-pub fn stack_holding(address: u64) -> Option<Stack> {
+pub fn stack_holding(address: u64) -> Option<StackBounds> {
     stacks()
         .into_iter()
         .flatten()
@@ -128,7 +128,7 @@ pub fn stack_holding(address: u64) -> Option<Stack> {
 /// Every stack range in `stacks` must be a live mapped kernel stack of the
 /// running thread or processor that remains mapped for this call.
 pub(super) unsafe fn read_slot(stacks: &Stacks, address: u64) -> Option<u64> {
-    let on = |stack: &Stack| {
+    let on = |stack: &StackBounds| {
         address
             .checked_add(8)
             .is_some_and(|end| stack.base <= address && end <= stack.top)

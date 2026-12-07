@@ -1070,8 +1070,9 @@ pub const ORIGINAL_APC_ENVIRONMENT: i8 = 0;
 pub const ATTACHED_APC_ENVIRONMENT: i8 = 1;
 
 /// `KPROCESSOR_MODE`
-pub const KERNEL_MODE: i8 = 0;
-pub const USER_MODE: i8 = 1;
+pub type KPROCESSOR_MODE = i8;
+pub const KERNEL_MODE: KPROCESSOR_MODE = 0;
+pub const USER_MODE: KPROCESSOR_MODE = 1;
 
 #[repr(C)]
 pub struct IRP {

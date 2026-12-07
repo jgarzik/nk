@@ -1428,9 +1428,7 @@ pub fn map_view_in_current_pending(
     req_view_size: u64,
     win32_protect: u32,
 ) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ref = crate::ps::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_HANDLE)?
-        .reference();
+    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_HANDLE)?;
     let Some(space) = proc_ref.space() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -2537,9 +2535,9 @@ pub(crate) fn create_section(
     section_page_protection: u32,
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let max_size_opt = match maximum_size.read_opt()? {
-        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_4),
+        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4)),
         Some(v) => Some(v as u64),
         None => None,
     };
@@ -2561,7 +2559,7 @@ pub(crate) fn create_section(
         | SEC_64K_PAGES
         | MEM_LARGE_PAGES;
     if (allocation_attributes & !valid_alloc) != 0 {
-        return Err(STATUS_INVALID_PARAMETER_6);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6));
     }
     let is_image = (allocation_attributes & SEC_IMAGE) != 0
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
@@ -2605,15 +2603,15 @@ pub(crate) fn create_section(
                         kernel_handle,
                     )?;
                     pending.publish_to(section_handle)?;
-                    return Ok(STATUS_OBJECT_NAME_EXISTS);
+                    return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err);
+                    return Err(sd_err.into());
                 }
-                Err(st) => return Err(st),
+                Err(st) => return Err(st.into()),
             }
         }
-        Err(st) => return Err(st),
+        Err(st) => return Err(st.into()),
     };
 
     // Resolve optional namespace root directory before allocating the section.
@@ -2626,10 +2624,10 @@ pub(crate) fn create_section(
     let leaf_name = (!name.is_empty()).then(|| ob::leaf(&name));
     let sec_ref: object::ObRef<section::Section> = if file_handle.is_null() || is_partition_owner {
         if is_image {
-            return Err(STATUS_INVALID_FILE_FOR_SECTION);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_FILE_FOR_SECTION));
         }
         let Some(sz) = max_size_opt.filter(|&s| s > 0) else {
-            return Err(STATUS_INVALID_PARAMETER_4);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4));
         };
         let committed = (allocation_attributes & SEC_RESERVE) == 0;
         create_pagefile_section_named(sz, section_page_protection, committed, leaf_name)?
@@ -2689,7 +2687,7 @@ pub(crate) fn create_section(
     if let Some(ref bytes) = assigned_sd
         && !ob::security::set_typed(&sec_ref, bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     // Enter into OB namespace if named.
@@ -2721,9 +2719,9 @@ pub(crate) fn create_section(
     )?;
     pending.publish_to(section_handle)?;
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -2733,15 +2731,15 @@ pub(crate) fn open_section(
     section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let Some(oa) = object_attributes.capture_oa()? else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = ob::open_by_name_typed::<section::Section>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -2761,7 +2759,7 @@ pub(crate) fn open_section(
         kernel_handle,
     )?;
     pending.publish_to(section_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtQuerySection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerysection).
@@ -2772,10 +2770,10 @@ pub(crate) fn query_section(
     mut section_information: UserOutBuf<'_>,
     section_information_length: usize,
     return_length: UserOut<'_, usize>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let sec_ob = handle::lookup::<section::Section, section::SectionQuery>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
 
     match section_information_class {
@@ -2783,7 +2781,7 @@ pub(crate) fn query_section(
             let needed = size_of::<SECTION_BASIC_INFORMATION>();
             if section_information_length < needed {
                 let _ = return_length.write_opt(needed);
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let size = sec_ob.size();
             let info = SECTION_BASIC_INFORMATION {
@@ -2797,28 +2795,28 @@ pub(crate) fn query_section(
             };
             section_information.write::<SECTION_BASIC_INFORMATION>(info)?;
             return_length.write_opt(needed)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         SECTION_IMAGE_INFORMATION_CLASS => {
             let UserSection::Image(img, _) = user_sec else {
-                return Err(STATUS_SECTION_NOT_IMAGE);
+                return Err(nk_ntabi::nt_err!(STATUS_SECTION_NOT_IMAGE));
             };
             let needed = size_of::<SECTION_IMAGE_INFORMATION>();
             if section_information_length < needed {
                 let _ = return_length.write_opt(needed);
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             section_information.write::<SECTION_IMAGE_INFORMATION>(img.info)?;
             return_length.write_opt(needed)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
 /// Caller I/O parameters for [`map_view_objects`].
 struct MapViewIo<'s> {
-    base_address: UserInOut<'s, *mut c_void>,
+    base_address: UserInOut<'s, UserVa>,
     section_offset: UserInOut<'s, i64>,
     view_size: UserInOut<'s, usize>,
 }
@@ -2837,9 +2835,9 @@ fn map_view_objects(
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
-        return Err(STATUS_INVALID_PARAMETER_8);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_8));
     }
     let (req_base_ptr, base_out) = io.base_address.read_for_write()?;
     let req_base = req_base_ptr.addr() as u64;
@@ -2848,7 +2846,7 @@ fn map_view_objects(
     let (req_offset_opt, offset_out) = io.section_offset.read_opt_for_write()?;
     let req_offset = match req_offset_opt {
         None => 0u64,
-        Some(v) if v < 0 => return Err(STATUS_INVALID_PARAMETER_6),
+        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6)),
         Some(v) => v as u64,
     };
     let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
@@ -2866,7 +2864,7 @@ fn map_view_objects(
     )?;
     let out_base = pending.base();
     let out_size = pending.size();
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    base_out.write(UserVa::from_u64(out_base))?;
     size_out.write(out_size as usize)?;
     if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
@@ -2884,7 +2882,7 @@ fn map_view_objects(
             system_mode: false,
         });
     }
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// [`NtMapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmapviewofsection):
@@ -2894,7 +2892,7 @@ pub(crate) fn map_view_of_section(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     zero_bits: usize,
     commit_size: usize,
     section_offset: UserInOut<'_, i64>,
@@ -2902,9 +2900,9 @@ pub(crate) fn map_view_of_section(
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
-        return Err(STATUS_INVALID_PARAMETER_8);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_8));
     }
     let sec_base = handle::lookup::<section::Section, section::SectionMapRead>(section_handle, rq)?;
     let sec_ob = match win32_protect & 0xFF {
@@ -2998,7 +2996,7 @@ pub(crate) fn unmap_view_of_section(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     base_address: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     unmap_view_of_section_ex(rq, process_handle, base_address, 0)
 }
 
@@ -3008,12 +3006,12 @@ pub(crate) fn unmap_view_of_section_ex(
     process_handle: nk_ntabi::ob::Handle,
     base_address: UserVa,
     _flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let target =
         resolve_target_process::<crate::ps::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let st = unmap_view_in_space(space, base_address.addr() as u64);
-    if nt_error(st) { Err(st) } else { Ok(st) }
+    NtSuccess::from_status(st)
 }
 
 /// [`NtAreMappedFilesTheSame`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -3025,28 +3023,26 @@ pub(crate) fn are_mapped_files_the_same(
     _rq: &Requestor<'_>,
     file1_mapped_as_an_image: UserVa,
     file2_mapped_as_file: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let va1 = (file1_mapped_as_an_image.addr() as u64) & !PAGE_MASK;
     let va2 = (file2_mapped_as_file.addr() as u64) & !PAGE_MASK;
     if !(MIN_USER_VA..USER_PROBE_VA).contains(&va1) || !(MIN_USER_VA..USER_PROBE_VA).contains(&va2)
     {
-        return Err(STATUS_INVALID_ADDRESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
-    let proc_ref = crate::ps::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_ADDRESS)?
-        .reference();
+    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_ADDRESS)?;
     let Some(space) = proc_ref.space() else {
-        return Err(STATUS_INVALID_ADDRESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
     let inner = space.read();
     let (Some(v1), Some(v2)) = (
         inner.vads.find_containing(va1),
         inner.vads.find_containing(va2),
     ) else {
-        return Err(STATUS_INVALID_ADDRESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
     let (Some(b1), Some(b2)) = (inner.section_of(v1.start), inner.section_of(v2.start)) else {
-        return Err(STATUS_INVALID_ADDRESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
 
     // Extract `(sop_addr, Option<&[u16]>)` for each file-backed section.
@@ -3075,18 +3071,18 @@ pub(crate) fn are_mapped_files_the_same(
     }
 
     let (Some((sop1, name1)), Some((sop2, name2))) = (file_identity(b1), file_identity(b2)) else {
-        return Err(STATUS_INVALID_ADDRESS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };
     if sop1 != 0 && sop2 != 0 {
         if sop1 == sop2 {
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         } else {
-            Err(STATUS_NOT_SAME_DEVICE)
+            Err(nk_ntabi::nt_err!(STATUS_NOT_SAME_DEVICE))
         }
     } else if core::ptr::eq(b1, b2) || (name1.is_some() && name1 == name2) {
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Err(STATUS_NOT_SAME_DEVICE)
+        Err(nk_ntabi::nt_err!(STATUS_NOT_SAME_DEVICE))
     }
 }
 
@@ -3096,10 +3092,10 @@ pub(crate) fn are_mapped_files_the_same(
 pub(crate) fn flush_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     io_status: UserOut<'_, IO_STATUS_BLOCK>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (req_base_ptr, base_out) = base_address.read_for_write()?;
     let req_base = req_base_ptr.addr() as u64;
     let (req_size, size_out) = region_size.read_for_write()?;
@@ -3111,10 +3107,10 @@ pub(crate) fn flush_virtual_memory(
     let (flush_start, flush_len, ca_and_off) = {
         let inner = space.lock();
         if inner.torn_down {
-            return Err(STATUS_PROCESS_IS_TERMINATING);
+            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
         }
         let Some(vad) = inner.vads.find_containing(start).copied() else {
-            return Err(STATUS_NOT_MAPPED_VIEW);
+            return Err(nk_ntabi::nt_err!(STATUS_NOT_MAPPED_VIEW));
         };
         let end = if req_size == 0 {
             vad.end
@@ -3210,15 +3206,15 @@ pub(crate) fn flush_virtual_memory(
         }
     };
 
-    let _ = base_out.write(core::ptr::with_exposed_provenance_mut(flush_start as usize));
+    let _ = base_out.write(UserVa::from_u64(flush_start));
     let _ = size_out.write(flush_len as usize);
     if !io_status.is_null() {
         let _ = io_status.write_iosb(iosb);
     }
     if nt_error(iosb.Status) {
-        Err(iosb.Status)
+        Err(iosb.Status.into())
     } else {
-        Ok(iosb.Status)
+        NtSuccess::from_status(iosb.Status)
     }
 }
 
@@ -3227,24 +3223,24 @@ pub(crate) fn extend_section(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     new_section_size: UserInOut<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (req_raw, size_out) = new_section_size.read_for_write()?;
     if req_raw < 0 {
-        return Err(STATUS_INVALID_PARAMETER_2);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
     }
     let req = req_raw as u64;
     let sec_ob =
         handle::lookup::<section::Section, section::SectionExtendSize>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
-        return Err(STATUS_INVALID_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
     };
     let final_size = match user_sec {
         UserSection::Pagefile(pf) => {
             let Some(new_aligned) = req.checked_next_multiple_of(PAGE_SIZE as u64) else {
-                return Err(STATUS_SECTION_TOO_BIG);
+                return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
             };
             if new_aligned > USER_PROBE_VA {
-                return Err(STATUS_SECTION_TOO_BIG);
+                return Err(nk_ntabi::nt_err!(STATUS_SECTION_TOO_BIG));
             }
             let grown = {
                 let mut g = pfn::lock();
@@ -3255,7 +3251,7 @@ pub(crate) fn extend_section(
                     let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
                         let dp = (new_aligned - cur) / PAGE_SIZE as u64;
                         if !super::try_charge_commit(dp) {
-                            return Err(STATUS_COMMITMENT_LIMIT);
+                            return Err(nk_ntabi::nt_err!(STATUS_COMMITMENT_LIMIT));
                         }
                         dp
                     } else {
@@ -3279,7 +3275,7 @@ pub(crate) fn extend_section(
         UserSection::DataFile(df) => {
             // Only writable data-file sections may extend the backing file EOF.
             if !matches!(df.protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             if let Some(ca) = sec_ob.ca() {
                 if let Some(file_ref) = ca.as_ref().file_ref() {
@@ -3293,7 +3289,7 @@ pub(crate) fn extend_section(
                         let r = unsafe { file::set_information_object(fobj, 20, &eof_bytes) }
                             .map_err(io_err_status)?;
                         if nt_error(r.status) {
-                            return Err(r.status);
+                            return Err(r.status.into());
                         }
                     }
                 }
@@ -3304,11 +3300,11 @@ pub(crate) fn extend_section(
             }
         }
         UserSection::Image(..) | UserSection::PhysicalMemory => {
-            return Err(STATUS_SECTION_NOT_EXTENDED);
+            return Err(nk_ntabi::nt_err!(STATUS_SECTION_NOT_EXTENDED));
         }
     };
     size_out.write(final_size as i64)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Create the permanent `\Device\PhysicalMemory` section object (opened by
@@ -3565,7 +3561,8 @@ pub unsafe extern "C" fn MmCreateSection(
                 )
             })
         } {
-            Ok(s) | Err(s) => s,
+            Ok(s) => s.as_raw(),
+            Err(e) => e.as_raw(),
         };
         if !nt_success(st) {
             if crate::kd::trace_miss() {
@@ -3647,7 +3644,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
     let (base_io, off_io, size_io) = unsafe {
         (
-            UserInOut::new(base_address, &rq),
+            UserInOut::new(base_address.cast::<UserVa>(), &rq),
             UserInOut::new(section_offset, &rq),
             UserInOut::new(view_size, &rq),
         )
@@ -3667,7 +3664,8 @@ pub unsafe extern "C" fn MmMapViewOfSection(
         allocation_type,
         win32_protect,
     ) {
-        Ok(s) | Err(s) => s,
+        Ok(s) => s.as_raw(),
+        Err(e) => e.as_raw(),
     };
     if !nt_success(st) && crate::kd::trace_miss() {
         let is_sys = proc.is_system();
@@ -3715,7 +3713,7 @@ pub(crate) fn create_section_ex(
     file_handle: nk_ntabi::ob::Handle,
     _extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     create_section(
         rq,
         section_handle,
@@ -3734,14 +3732,14 @@ pub(crate) fn map_view_of_section_ex(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     section_offset: UserInOut<'_, i64>,
     view_size: UserInOut<'_, usize>,
     allocation_type: u32,
     page_protection: u32,
     _extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     map_view_of_section(
         rq,
         section_handle,

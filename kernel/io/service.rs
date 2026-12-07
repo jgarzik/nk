@@ -432,15 +432,15 @@ fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
 pub fn load_driver(
     rq: &Requestor<'_>,
     driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     require_load_driver_privilege(rq)?;
     let name = parse_service_key(rq, "ZwLoadDriver", driver_service_name)?;
     match start(&name) {
         Ok(_) => {
             driver::reinitialize_drivers();
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        Err(error) => Err(error.status()),
+        Err(error) => Err(error.status().into()),
     }
 }
 
@@ -450,12 +450,12 @@ pub fn load_driver(
 pub fn unload_driver(
     rq: &Requestor<'_>,
     driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     require_load_driver_privilege(rq)?;
     let name = parse_service_key(rq, "ZwUnloadDriver", driver_service_name)?;
     match stop(&name) {
-        Ok(()) => Ok(STATUS_SUCCESS),
-        Err("the service is not running") => Err(STATUS_OBJECT_NAME_NOT_FOUND),
-        Err(_) => Err(STATUS_INVALID_DEVICE_REQUEST),
+        Ok(()) => Ok(NtSuccess::SUCCESS),
+        Err("the service is not running") => Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND)),
+        Err(_) => Err(nk_ntabi::nt_err!(STATUS_INVALID_DEVICE_REQUEST)),
     }
 }

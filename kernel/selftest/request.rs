@@ -692,8 +692,12 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             if source.is_null() || part.is_null() {
                 return Err("no memory for an MDL");
             }
-            mdl::probe_and_lock(source, KERNEL_MODE, IO_WRITE_ACCESS)
-                .map_err(|_| "a pool buffer could not be locked")?;
+            mdl::probe_and_lock(
+                source,
+                crate::svc::capture::PreviousMode::Kernel,
+                IO_WRITE_ACCESS,
+            )
+            .map_err(|_| "a pool buffer could not be locked")?;
             // A part in the middle, mapped on its own.
             let at = va.add(0x1010);
             mdl::IoBuildPartialMdl(source, part, at.cast(), 0x900);
@@ -789,8 +793,12 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
                 return Err("no memory for an MDL");
             }
             let empty = (|| {
-                mdl::probe_and_lock(short, KERNEL_MODE, IO_WRITE_ACCESS)
-                    .map_err(|_| "a pool buffer could not be locked")?;
+                mdl::probe_and_lock(
+                    short,
+                    crate::svc::capture::PreviousMode::Kernel,
+                    IO_WRITE_ACCESS,
+                )
+                .map_err(|_| "a pool buffer could not be locked")?;
                 mdl::IoBuildPartialMdl(
                     short,
                     part,

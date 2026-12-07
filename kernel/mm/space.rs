@@ -517,10 +517,10 @@ impl AddressSpaceInner {
 
 /// One non-System process's page-table hierarchy and VAD tree.
 pub struct AddressSpace {
-    /// Physical address of the root page table (CR3 / TTBR0_EL1), or 0 once
+    /// Typed root page-table capability (CR3 / TTBR0_EL1), or `None` once
     /// destroyed. Immutable while live so context switch and attach can read
     /// it lock-free at `DISPATCH_LEVEL`.
-    root: u64,
+    root: Option<arch::PageTableRoot>,
     /// Serialises VAD and page-table edits within this address space at
     /// `PASSIVE_LEVEL` / `APC_LEVEL` (in a critical region).
     lock: PushLock<AddressSpaceInner>,
@@ -637,11 +637,13 @@ impl AddressSpace {
     /// kernel half, and a read-only user mapping of `KUSER_SHARED_DATA` at
     /// `0x7FFE_0000`.
     pub fn new() -> Option<Self> {
-        let root = alloc_frames(1)?;
-        // SAFETY: `root` is a freshly allocated, zeroed page-table frame.
-        unsafe { arch::copy_kernel_half(root) };
+        let frame = super::OwnedFrame::alloc()?;
+        let root_cap = arch::PageTableRoot::from_owned_frame(&frame);
+        let root = frame.into_pa();
+        // SAFETY: `root_cap` is a freshly allocated, zeroed page-table frame.
+        unsafe { arch::copy_kernel_half(root_cap) };
         let space = Self {
-            root,
+            root: Some(root_cap),
             lock: PushLock::ranked(
                 PassiveRank::AddressSpace,
                 AddressSpaceInner {
@@ -713,7 +715,7 @@ impl AddressSpace {
         }
         let kernel_root = arch::kernel_address_space();
         let mut inner = AddressSpaceInner {
-            root: kernel_root,
+            root: kernel_root.map_or(0, arch::PageTableRoot::pa),
             vads: VadTree::new(),
             mapped_sections: BTreeMap::new(),
             committed_pages: 0,
@@ -739,15 +741,20 @@ impl AddressSpace {
             let _ = inner.add_secure(start, end, PAGE_NOACCESS);
         }
         Self {
-            root: arch::kernel_address_space(),
+            root: kernel_root,
             lock: PushLock::ranked(PassiveRank::AddressSpace, inner),
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         }
     }
 
-    /// Physical address of this address space's root page table.
+    /// Typed root page-table capability of this live address space.
+    pub fn root_cap(&self) -> arch::PageTableRoot {
+        self.root.expect("AddressSpace::root_cap after destroy")
+    }
+
+    /// Physical address of this address space's root page table (`0` once destroyed).
     pub fn root(&self) -> u64 {
-        self.root
+        self.root.map_or(0, arch::PageTableRoot::pa)
     }
 
     /// Acquire the address-space lock exclusively for VAD + PTE updates.
@@ -774,7 +781,7 @@ impl AddressSpace {
         );
         let _guard = self.lock.lock();
         let arch_pt = arch::pt_arch();
-        pt::map(&mut UserTables, &arch_pt, self.root, va, pa, 0, prot)?;
+        pt::map(&mut UserTables, &arch_pt, self.root(), va, pa, 0, prot)?;
         arch::mapping_sync();
         Ok(())
     }
@@ -789,7 +796,7 @@ impl AddressSpace {
         );
         let _guard = self.lock.lock();
         let arch_pt = arch::pt_arch();
-        let pa = pt::unmap(&mut UserTables, &arch_pt, self.root, va)?;
+        let pa = pt::unmap(&mut UserTables, &arch_pt, self.root(), va)?;
         arch::flush_tlb_page(va);
         Some(pa)
     }
@@ -799,7 +806,7 @@ impl AddressSpace {
     pub fn translate(&self, va: u64) -> Option<u64> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();
-        pt::translate(&UserTables, &arch_pt, self.root, va)
+        pt::translate(&UserTables, &arch_pt, self.root(), va)
     }
 
     /// Mark the address space terminating without freeing live user mappings
@@ -820,7 +827,7 @@ impl AddressSpace {
     }
 
     fn clean_user_mappings_inner(&self, flush_tlb: bool) {
-        let root = self.root;
+        let root = self.root();
         if root == 0 {
             return;
         }
@@ -924,26 +931,25 @@ impl AddressSpace {
     /// intermediate page-table frames, and the root table. No processor may be
     /// executing in this address space.
     pub fn destroy(&mut self) {
-        let root = self.root;
-        if root == 0 {
+        let Some(root_cap) = self.root else {
             return;
-        }
+        };
         assert_ne!(
-            root,
+            Some(root_cap),
             arch::kernel_address_space(),
             "cannot destroy the System address space"
         );
         assert_ne!(
-            root,
+            root_cap,
             arch::current_address_space(),
             "cannot destroy the currently active address space"
         );
         self.clean_user_mappings_inner(false);
         let arch_pt = arch::pt_arch();
-        self.root = 0;
-        free_subtables(&arch_pt, root, 3, USER_ROOT_SLOTS);
+        self.root = None;
+        free_subtables(&arch_pt, root_cap.pa(), 3, USER_ROOT_SLOTS);
         // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { free_frames(root, 1) };
+        unsafe { free_frames(root_cap.pa(), 1) };
     }
 }
 

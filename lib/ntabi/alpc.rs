@@ -5,8 +5,9 @@
 //! `_ALPC_MESSAGE_ATTRIBUTES`, `_REMOTE_PORT_VIEW`) and `ntdll.x64.dll`
 //! (`AlpcGetHeaderSize`).
 
+use crate::ob::Handle;
 use crate::se::SECURITY_QUALITY_OF_SERVICE;
-use crate::user::CLIENT_ID;
+use crate::user::{CLIENT_ID, UserVa};
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
@@ -116,7 +117,7 @@ pub const ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE: u32 = 0x0200_0000;
 pub struct ALPC_SECURITY_ATTR {
     pub Flags: u32,
     pub _pad: u32,
-    pub QoS: *mut SECURITY_QUALITY_OF_SERVICE,
+    pub QoS: UserVa,
     pub ContextHandle: usize,
 }
 
@@ -126,8 +127,8 @@ pub struct ALPC_SECURITY_ATTR {
 pub struct ALPC_DATA_VIEW_ATTR {
     pub Flags: u32,
     pub _pad: u32,
-    pub SectionHandle: *mut c_void,
-    pub ViewBase: *mut c_void,
+    pub SectionHandle: Handle,
+    pub ViewBase: UserVa,
     pub ViewSize: usize,
 }
 
@@ -135,8 +136,8 @@ pub struct ALPC_DATA_VIEW_ATTR {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ALPC_CONTEXT_ATTR {
-    pub PortContext: *mut c_void,
-    pub MessageContext: *mut c_void,
+    pub PortContext: UserVa,
+    pub MessageContext: UserVa,
     pub Sequence: u32,
     pub MessageId: u32,
     pub CallbackId: u32,
@@ -149,7 +150,7 @@ pub struct ALPC_CONTEXT_ATTR {
 pub struct ALPC_HANDLE_ATTR {
     pub Flags: u32,
     pub _pad: u32,
-    pub Handle: *mut c_void,
+    pub Handle: Handle,
     pub ObjectType: u32,
     pub DesiredAccess: u32,
 }
@@ -214,7 +215,7 @@ pub struct ALPC_REGISTER_CALLBACK {
 pub struct ALPC_BASIC_INFORMATION {
     pub Flags: u32,
     pub SequenceNo: u32,
-    pub PortContext: *mut c_void,
+    pub PortContext: UserVa,
 }
 
 /// `_REMOTE_PORT_VIEW` (24 bytes on 64-bit).
@@ -224,7 +225,7 @@ pub struct REMOTE_PORT_VIEW {
     pub Length: u32,
     pub _pad: u32,
     pub ViewSize: usize,
-    pub ViewBase: *mut c_void,
+    pub ViewBase: UserVa,
 }
 
 /// `PORT_VIEW` (48 bytes on 64-bit).
@@ -233,12 +234,12 @@ pub struct REMOTE_PORT_VIEW {
 pub struct PORT_VIEW {
     pub Length: u32,
     pub _pad: u32,
-    pub SectionHandle: *mut c_void,
+    pub SectionHandle: Handle,
     pub SectionOffset: u32,
     pub _pad2: u32,
     pub ViewSize: usize,
-    pub ViewBase: *mut c_void,
-    pub ViewRemoteBase: *mut c_void,
+    pub ViewBase: UserVa,
+    pub ViewRemoteBase: UserVa,
 }
 
 const _: () = {

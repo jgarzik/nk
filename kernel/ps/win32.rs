@@ -300,7 +300,7 @@ pub fn on_process_exit(process: &super::process::Process) {
     }
     // `with_attached_process` switches to `process`'s session space when needed
     // and guarantees detach even if `win32k` raises SEH.
-    super::process::with_attached_process(process, || {
+    super::process::with_attached_process(process, |_| {
         if !current_callout_ptr().is_null() {
             let mut pparams = Win32ProcessCalloutParams {
                 process: core::ptr::from_ref(process).cast_mut().cast(),
@@ -338,7 +338,7 @@ struct Win32OkayToCloseParams {
     process: *mut c_void,
     object: *mut c_void,
     handle: *mut c_void,
-    previous_mode: i8,
+    previous_mode: crate::svc::capture::PreviousMode,
     _pad: [u8; 7],
 }
 
@@ -347,7 +347,7 @@ struct Win32ParseParams {
     parse_object: *mut c_void,
     object_type: *mut c_void,
     access_state: *mut c_void,
-    access_mode: i8,
+    access_mode: crate::svc::capture::PreviousMode,
     _pad: [u8; 3],
     attributes: u32,
     complete_name: *mut nk_ntabi::io::UNICODE_STRING,
@@ -425,7 +425,7 @@ unsafe fn win32_okay_to_close_common(
     process: *mut c_void,
     object: *mut c_void,
     handle: *mut c_void,
-    previous_mode: i8,
+    previous_mode: crate::svc::capture::PreviousMode,
 ) -> u8 {
     let mut params = Win32OkayToCloseParams {
         process,
@@ -499,7 +499,15 @@ macro_rules! win32_ob_procs {
                 previous_mode: i8,
             ) -> u8 {
                 // SAFETY: forwarded from OB.
-                unsafe { win32_okay_to_close_common($okay, process, object, handle, previous_mode) }
+                unsafe {
+                    win32_okay_to_close_common(
+                        $okay,
+                        process,
+                        object,
+                        handle,
+                        crate::svc::capture::PreviousMode::from_raw(previous_mode),
+                    )
+                }
             }
         }
     };
@@ -533,7 +541,7 @@ pub unsafe extern "C" fn winsta_parse(
         parse_object,
         object_type,
         access_state,
-        access_mode,
+        access_mode: crate::svc::capture::PreviousMode::from_raw(access_mode),
         _pad: [0; 3],
         attributes,
         complete_name,

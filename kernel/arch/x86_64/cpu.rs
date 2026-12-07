@@ -364,22 +364,22 @@ fn private() -> &'static Private {
     unsafe { &*pcr().add(offset_of!(CpuArea, private)).cast::<Private>() }
 }
 
-/// Record the kernel stack this processor now runs on: `base` for the
-/// overflow check, and `top` in `TSS.RSP0` and `Private.kernel_rsp0` so
+/// Record the kernel stack this processor now runs on: `bounds.base` for the
+/// overflow check, and `bounds.top` in `TSS.RSP0` and `Private.kernel_rsp0` so
 /// Ring 3 interrupts, exceptions, and `syscall` land on this thread's stack.
 ///
 /// # Safety
-/// `[base, top)` must be a mapped, 16-byte-aligned kernel stack exclusively
+/// `bounds` must describe a mapped, 16-byte-aligned kernel stack exclusively
 /// owned by the running thread on this processor.
-pub unsafe fn set_kernel_stack(base: u64, top: u64) {
+pub unsafe fn set_kernel_stack(bounds: crate::mm::stack::StackBounds) {
     let priv_ = private();
-    priv_.stack_base.store(base, Ordering::Relaxed);
-    priv_.kernel_rsp0.store(top, Ordering::Relaxed);
+    priv_.stack_base.store(bounds.base, Ordering::Relaxed);
+    priv_.kernel_rsp0.store(bounds.top, Ordering::Relaxed);
     let area = pcr().cast::<CpuArea>();
     // SAFETY: `pcr()` is the first field of this CPU's `CpuArea`, which lives
     // forever; only this processor writes its own `TSS.RSP0`.
     unsafe {
-        (&raw mut (*area).tss.rsp[0]).write_unaligned(top);
+        (&raw mut (*area).tss.rsp[0]).write_unaligned(bounds.top);
     }
 }
 

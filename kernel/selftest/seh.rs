@@ -9,7 +9,7 @@ use crate::arch;
 use crate::ke::dpc::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::ke::unwind::{Frame, WalkError, walk};
 use crate::ke::{interrupt, irql, thread};
-use crate::mm::stack::Stack;
+use crate::mm::stack::StackBounds;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::hint::black_box;
@@ -34,7 +34,7 @@ struct Trace {
     end: Result<usize, WalkError>,
     /// The DPC stack of the processor the walk ran on, if it ran at
     /// `DISPATCH_LEVEL` or above.
-    dpc_stack: Option<Stack>,
+    dpc_stack: Option<StackBounds>,
 }
 
 impl Trace {
@@ -214,7 +214,7 @@ fn dpc_walk() -> Result<usize, &'static str> {
     if trace.frames()[0].function != Some(routine as u64) {
         return Err("the first frame is not the DPC routine");
     }
-    let on = |stack: Stack, frame: &Frame| (stack.base..stack.top).contains(&frame.sp);
+    let on = |stack: StackBounds, frame: &Frame| (stack.base..stack.top).contains(&frame.sp);
     if !trace.dpc_stack.is_some_and(|s| on(s, &trace.frames()[0])) {
         return Err("the DPC routine's frame is not on the DPC stack");
     }

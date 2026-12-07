@@ -23,10 +23,10 @@ pub mod xstate;
 #[cfg(feature = "selftest")]
 pub use xstate::self_test as xstate_self_test;
 pub use xstate::{
-    AREA_BUF_SIZE as XSTATE_BUF_SIZE, align_area as xstate_align_area,
+    AREA_BUF_SIZE as XSTATE_BUF_SIZE, XSaveArea, align_area as xstate_align_area,
     area_size as xstate_area_size, enabled_mask as xstate_enabled_mask,
-    init_area as xstate_init_area, restore as xstate_restore, restore_mask as xstate_restore_mask,
-    save as xstate_save, save_mask as xstate_save_mask, write_kusd_features, write_kusd_xstate,
+    init_area as xstate_init_area, restore as xstate_restore, save as xstate_save,
+    write_kusd_features, write_kusd_xstate,
 };
 
 pub use atomic::swap_pair;
@@ -317,46 +317,57 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Physical address of the System process's root page table, or `0` before
+/// Root page-table capability of the System process, or `None` before
 /// [`low_half_init`].
-pub fn kernel_address_space() -> u64 {
-    SYSTEM_CR3.try_get().copied().unwrap_or(0)
+pub fn kernel_address_space() -> Option<super::PageTableRoot> {
+    SYSTEM_CR3
+        .try_get()
+        .copied()
+        .map(super::PageTableRoot::from_arch_phys)
 }
 
-/// Physical address of the active address space's root page table (`CR3`).
-pub fn current_address_space() -> u64 {
-    pt_root()
+/// Physical address of the System process's root page table, or `0` before
+/// [`low_half_init`] (for raw ABI fields such as `KPROCESS.DirectoryTableBase`).
+pub fn kernel_address_space_pa() -> u64 {
+    kernel_address_space().map_or(0, super::PageTableRoot::pa)
 }
 
-/// Switch this CPU to the address space rooted at physical address `root`.
+/// Root page-table capability of the active address space (`CR3`).
+pub fn current_address_space() -> super::PageTableRoot {
+    super::PageTableRoot::from_arch_phys(pt_root())
+}
+
+/// Switch this CPU to the address space rooted at `root`.
 /// A switch to the current root is a no-op; kernel global mappings survive
 /// via `CR4.PGE`.
 ///
 /// # Safety
-/// `root` must be the physical address of a live PML4 frame whose high half
-/// (`256..512`) matches `SYSTEM_CR3`.
-pub unsafe fn switch_address_space(root: u64) {
-    if pt_root() != root {
+/// `root` must name a live PML4 whose high half (`256..512`) matches `SYSTEM_CR3`.
+pub unsafe fn switch_address_space(root: super::PageTableRoot) {
+    let pa = root.pa();
+    if pt_root() != pa {
         // SAFETY: per caller contract.
-        unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) pa, options(nostack)) };
     }
 }
 
 /// Copy the shared kernel half (`256..512`) from `SYSTEM_CR3` into a fresh,
-/// zeroed process PML4 at physical address `dst_root`.
+/// zeroed process PML4 at `dst_root`.
 ///
 /// # Safety
-/// `dst_root` must be the physical address of an exclusively owned, zeroed,
-/// 4 KiB-aligned page-table frame.
-pub unsafe fn copy_kernel_half(dst_root: u64) {
-    let src_root = kernel_address_space();
-    assert!(src_root != 0, "copy_kernel_half before low_half_init");
+/// `dst_root` must name an exclusively owned, zeroed page-table frame.
+pub unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
+    let src_root = kernel_address_space().expect("copy_kernel_half before low_half_init");
     // SAFETY: both `src_root` and `dst_root` are live page-table frames
     // reachable through the direct map; entries 256..512 of `src_root` are
     // immutable once `low_half_init` has populated them.
     unsafe {
-        let src = crate::mm::phys_to_virt(src_root).cast::<u64>().add(256);
-        let dst = crate::mm::phys_to_virt(dst_root).cast::<u64>().add(256);
+        let src = crate::mm::phys_to_virt(src_root.pa())
+            .cast::<u64>()
+            .add(256);
+        let dst = crate::mm::phys_to_virt(dst_root.pa())
+            .cast::<u64>()
+            .add(256);
         core::ptr::copy_nonoverlapping(src, dst, 256);
     }
 }
@@ -377,22 +388,23 @@ pub const SESSION_PML4_SLOT: usize = 498;
 /// paging-structure or TLB entries.
 ///
 /// # Safety
-/// `root` must be a live process PML4 physical address, and `pdpt` must be `0`
-/// or a live PDPT physical address that remains valid until detached.
-pub unsafe fn set_session_pdpt(root: u64, pdpt: u64) {
+/// `root` must name a live process PML4, and `pdpt` must be `0` or a live PDPT
+/// physical address that remains valid until detached.
+pub unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
     use nk_mm::pt::Arch;
-    assert!(root != 0, "set_session_pdpt with null root");
+    let pa = root.pa();
+    assert!(pa != 0, "set_session_pdpt with null root");
     let entry = if pdpt == 0 { 0 } else { pt_arch().table(pdpt) };
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
     // slot 498 is reserved exclusively for per-session mappings.
     unsafe {
-        let slot = crate::mm::phys_to_virt(root)
+        let slot = crate::mm::phys_to_virt(pa)
             .cast::<u64>()
             .add(SESSION_PML4_SLOT);
         core::sync::atomic::AtomicU64::from_ptr(slot)
             .store(entry, core::sync::atomic::Ordering::Release);
     }
-    crate::ke::ipi::call_all(flush_if_cr3_local, root as usize);
+    crate::ke::ipi::call_all(flush_if_cr3_local, pa as usize);
 }
 
 fn flush_if_cr3_local(target_root: usize) {
@@ -465,24 +477,21 @@ pub fn pt_root_of(_va: u64) -> u64 {
 /// freely uses XMM/YMM) and temporarily switching CR3 to the system address
 /// space where firmware regions are identity-mapped.
 pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
-    #[repr(C, align(64))]
-    struct XSaveArea([u8; xstate::MAX_AREA_SIZE]);
-    let mut fp = XSaveArea([0u8; xstate::MAX_AREA_SIZE]);
-    // SAFETY: `fp` is 64-byte aligned and `MAX_AREA_SIZE >= xstate::area_size()`.
-    unsafe { xstate::save(fp.0.as_mut_ptr()) };
+    let mut fp = xstate::XSaveArea::zeroed();
+    fp.save();
     let saved = current_address_space();
-    let system = kernel_address_space();
-    if system != 0 && saved != system {
+    if let Some(system) = kernel_address_space()
+        && saved != system
+    {
         // SAFETY: `system` is `SYSTEM_CR3`.
         unsafe { switch_address_space(system) };
     }
     let result = call();
-    if saved != 0 && current_address_space() != saved {
+    if saved.pa() != 0 && current_address_space() != saved {
         // SAFETY: `saved` was the live PML4 active on entry to `firmware_call`.
         unsafe { switch_address_space(saved) };
     }
-    // SAFETY: `fp` holds the exact image saved above on the same CPU.
-    unsafe { xstate::restore(fp.0.as_mut_ptr()) };
+    fp.restore();
     result
 }
 

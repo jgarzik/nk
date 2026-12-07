@@ -681,12 +681,9 @@ pub fn load_drivers_hive() {
 /// (`\SystemRoot\System32\Config\SYSTEM`), import crash-recovered `HvLE` state
 /// if replayed, load extra on-disk machine/default hives if present, and
 /// populate `Control\hivelist`.
-pub(crate) fn initialize_registry(
-    _rq: &Requestor<'_>,
-    _boot_condition: u16,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn initialize_registry(_rq: &Requestor<'_>, _boot_condition: u16) -> NtResult {
     if REGISTRY_INITIALIZED.try_init(()).is_err() {
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
 
     // Bind `\Registry\Machine\SYSTEM` to `\SystemRoot\System32\Config\SYSTEM`
@@ -795,25 +792,21 @@ pub(crate) fn initialize_registry(
         load_drivers_hive();
     }
 
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtFlushKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwflushkey):
 /// atomically flush the disk-backed hive containing `key_handle` (writing
 /// `.LOG1`/`.LOG2` `HvLE` first, then updating primary bins and sequence numbers).
-pub(crate) fn flush_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn flush_key(rq: &Requestor<'_>, key_handle: Handle) -> NtResult {
     let held = key_of::<handle::NoAccess>(rq, key_handle)?;
     flush_mount_by_key(held.key())?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSaveKey`: serialize the subtree rooted at `key_handle` as a clean REGF
 /// v1.5 file and write it to `file_handle`.
-pub(crate) fn save_key(
-    rq: &Requestor<'_>,
-    key_handle: Handle,
-    file_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn save_key(rq: &Requestor<'_>, key_handle: Handle, file_handle: Handle) -> NtResult {
     save_key_ex(rq, key_handle, file_handle, 0)
 }
 
@@ -824,7 +817,7 @@ pub(crate) fn save_key_ex(
     key_handle: Handle,
     file_handle: Handle,
     _format: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     require_privilege(SE_BACKUP_PRIVILEGE, rq)?;
     let held = key_of::<super::KeyRead>(rq, key_handle)?;
     let file_granted = handle::lookup::<nk_ntabi::io::FILE_OBJECT, crate::io::file::FileWriteData>(
@@ -841,7 +834,7 @@ pub(crate) fn save_key_ex(
     // kernel `bytes` buffer while honoring `rq`'s granted access rights.
     let kf = KernelFile::from_granted(&file_granted, rq)?;
     write_chunks(&kf, 0, &bytes).and_then(|()| flush_checked(&kf))?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtLoadKey`: load a REGF hive from `source_file` onto `target_key`.
@@ -849,7 +842,7 @@ pub(crate) fn load_key(
     rq: &Requestor<'_>,
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     load_key2(rq, target_key, source_file, 0)
 }
 
@@ -859,12 +852,12 @@ pub(crate) fn load_key2(
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     _flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let file_path = resolve_oa_path(rq, source_file)?;
     load_hive_internal(&reg_path, &file_path, rq)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtLoadKeyEx`: load a REGF hive and optionally return a root handle.
@@ -879,7 +872,7 @@ pub(crate) fn load_key_ex(
     desired_access: u32,
     root_handle: UserOut<'_, Handle>,
     io_status: Unsupported,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     io_status.reject_if_present()?;
     require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     // Capture `target_key` once and reuse the snapshot for both mount resolution
@@ -891,7 +884,7 @@ pub(crate) fn load_key_ex(
     if !root_handle.is_null() {
         return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtLoadKey3`: extended `NtLoadKeyEx`.
@@ -906,7 +899,7 @@ pub(crate) fn load_key3(
     desired_access: u32,
     root_handle: UserOut<'_, Handle>,
     _reserved: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if load_parameter_count != 0 {
         load_parameters.reject_if_present()?;
     }
@@ -927,7 +920,7 @@ pub(crate) fn load_key3(
 pub(crate) fn unload_key(
     rq: &Requestor<'_>,
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     unload_key2(rq, target_key, 0)
 }
 
@@ -937,7 +930,7 @@ pub(crate) fn unload_key2(
     rq: &Requestor<'_>,
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     require_privilege(SE_RESTORE_PRIVILEGE, rq)?;
     let reg_path = resolve_oa_path(rq, target_key)?;
     let rel = strip_registry_root(&reg_path)?;
@@ -952,7 +945,7 @@ pub(crate) fn unload_key2(
         // Only an exact mounted hive root may be unloaded (never arbitrary keys).
         let is_mounted_root = MOUNTS.read().iter().any(|m| m.root == key);
         if !is_mounted_root {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
 
         // Flush before unloading; abort if flushing fails so dirty state is not
@@ -974,7 +967,7 @@ pub(crate) fn unload_key2(
             break;
         }
         if !removed {
-            return Err(STATUS_CANNOT_DELETE);
+            return Err(nk_ntabi::nt_err!(STATUS_CANNOT_DELETE));
         }
 
         let removed_reg = {
@@ -985,7 +978,7 @@ pub(crate) fn unload_key2(
         if let Some(reg) = removed_reg {
             update_hivelist(&reg, None);
         }
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     })
 }
 
@@ -994,10 +987,9 @@ pub(crate) fn unload_key_ex(
     rq: &Requestor<'_>,
     target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     event: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let st = unload_key2(rq, target_key, 0)?;
-    if nt_success(st)
-        && !event.is_null()
+    if !event.is_null()
         && let Ok(ev) = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event, rq)
     {
         // SAFETY: `ev` is a live `EVENT_TYPE` object (`KEVENT`).

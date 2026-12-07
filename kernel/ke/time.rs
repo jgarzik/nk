@@ -35,8 +35,8 @@ use nk_ntabi::ke::{
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
-    STATUS_SUCCESS,
+    NTSTATUS, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
 };
 
 /// Immutable boot-calibrated clock and `KUSER_SHARED_DATA` configuration,
@@ -393,12 +393,12 @@ pub(crate) fn query_timer_resolution(
     maximum_time: crate::svc::capture::UserOut<'_, u32>,
     minimum_time: crate::svc::capture::UserOut<'_, u32>,
     current_time: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let res = TIME_INCREMENT as u32;
     for out in [maximum_time, minimum_time, current_time] {
         out.write(res)?;
     }
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetTimerResolution`: request a timer resolution and report the active
@@ -408,9 +408,9 @@ pub(crate) fn set_timer_resolution(
     _desired_time: u32,
     _set_resolution: u8,
     current_time: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     current_time.write(TIME_INCREMENT as u32)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
@@ -481,21 +481,21 @@ pub(crate) fn query_performance_counter(
     _rq: &crate::svc::capture::Requestor<'_>,
     counter: crate::svc::capture::UserOut<'_, i64>,
     frequency_out: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64;
     counter.write(count)?;
     frequency_out.write_opt(frequency() as i64)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
 pub(crate) fn query_system_time(
     _rq: &crate::svc::capture::Requestor<'_>,
     current_time: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let now = system_time() as i64;
     current_time.write(now)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
@@ -505,10 +505,10 @@ pub(crate) fn set_system_time(
     _rq: &crate::svc::capture::Requestor<'_>,
     new_time: crate::svc::capture::UserIn<'_, i64>,
     previous_time: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
     if requested < 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let old = system_time() as i64;
     previous_time.write_opt(old)?;
@@ -529,7 +529,7 @@ pub(crate) fn set_system_time(
         },
         core::ptr::from_ref(&target).addr(),
     );
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):
@@ -613,22 +613,16 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
         return STATUS_NOT_SUPPORTED;
     }
     let area_size = arch::xstate_area_size();
-    let (raw, area) = if area_size > 0 {
-        let raw = mm::pool::alloc(area_size + 64, u32::from_le_bytes(*b"XSta"));
-        if raw.is_null() {
+    let ptr = if area_size > 0 {
+        let Ok(mut area) =
+            mm::pool::PoolBox::try_new(u32::from_le_bytes(*b"XSta"), arch::XSaveArea::zeroed())
+        else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let area = arch::xstate_align_area(raw);
-        // SAFETY: `raw` is a fresh pool block of `area_size + 64` bytes, so
-        // `area` is 64-byte aligned with `area_size` writable bytes. Zero the
-        // buffer so `XSAVE_AREA_HEADER` starts clean before `xsave64`.
-        unsafe {
-            core::ptr::write_bytes(area, 0, area_size);
-            arch::xstate_save_mask(area, mask);
-        }
-        (raw, area)
+        };
+        area.save_mask(mask);
+        area.into_raw()
     } else {
-        (core::ptr::null_mut(), core::ptr::null_mut())
+        core::ptr::null_mut()
     };
     // SAFETY: per the contract, `xstate_save` is a valid writable `XSTATE_SAVE`.
     unsafe {
@@ -641,8 +635,8 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
                 Mask: mask,
                 Length: area_size as u32,
                 Reserved1: 0,
-                Area: area.cast(),
-                Buffer: raw.cast(),
+                Area: ptr.cast(),
+                Buffer: ptr.cast(),
             },
         });
     }
@@ -661,20 +655,19 @@ pub unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTAT
     if xstate_save.is_null() {
         return;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; read driver-owned fields via raw pointers
+    // without forming references into driver-writable memory.
     unsafe {
-        let ctx = &(*xstate_save).XStateContext;
-        let area = ctx.Area.cast::<u8>();
-        let raw = ctx.Buffer.cast::<u8>();
-        let mask = ctx.Mask;
-        if !area.is_null() {
-            arch::xstate_restore_mask(area, mask);
-        }
+        let raw = (&raw const (*xstate_save).XStateContext.Buffer)
+            .read()
+            .cast::<arch::XSaveArea>();
+        let mask = (&raw const (*xstate_save).XStateContext.Mask).read();
+        (&raw mut (*xstate_save).XStateContext.Area).write(core::ptr::null_mut());
+        (&raw mut (*xstate_save).XStateContext.Buffer).write(core::ptr::null_mut());
         if !raw.is_null() {
-            let _ = mm::pool::free(raw);
+            let area = mm::pool::PoolBox::from_raw(raw);
+            area.restore_mask(mask);
         }
-        (*xstate_save).XStateContext.Area = core::ptr::null_mut();
-        (*xstate_save).XStateContext.Buffer = core::ptr::null_mut();
     }
 }
 

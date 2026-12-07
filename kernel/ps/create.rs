@@ -52,8 +52,8 @@ pub struct PsCreateInfo {
     pub _pad0: u32,
     pub output_flags: u32,
     pub additional_file_access: u32,
-    pub file_handle: *mut c_void,
-    pub section_handle: *mut c_void,
+    pub file_handle: nk_ntabi::ob::Handle,
+    pub section_handle: nk_ntabi::ob::Handle,
     pub user_process_parameters_native: u64,
     pub user_process_parameters_wow64: u32,
     pub current_parameter_flags: u32,
@@ -86,8 +86,8 @@ crate::impl_pod_struct!(PsCreateInfo {
     _pad0: u32,
     output_flags: u32,
     additional_file_access: u32,
-    file_handle: *mut c_void,
-    section_handle: *mut c_void,
+    file_handle: nk_ntabi::ob::Handle,
+    section_handle: nk_ntabi::ob::Handle,
     user_process_parameters_native: u64,
     user_process_parameters_wow64: u32,
     current_parameter_flags: u32,
@@ -99,7 +99,7 @@ crate::impl_pod_struct!(PsCreateInfo {
     _pad2: u32,
 });
 
-crate::impl_pod_struct!(PsAttribute {
+crate::impl_from_bytes_struct!(PsAttribute {
     attribute: usize,
     size: usize,
     value: usize,
@@ -451,7 +451,7 @@ pub fn create_user_process<'s>(
     process_parameters: capture::UserCounted<'s, capture::ProcessParamsSpec>,
     create_info: capture::UserOut<'s, PsCreateInfo>,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let proc_oa = process_object_attributes.capture_oa()?;
     let thr_oa = thread_object_attributes.capture_oa()?;
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
@@ -489,7 +489,7 @@ pub fn create_user_process<'s>(
         capture::UserOut<'s, usize>,
     )> = None;
     let mut out_teb_addr: Option<(
-        capture::UserOut<'s, *mut c_void>,
+        capture::UserOut<'s, nk_ntabi::UserVa>,
         usize,
         capture::UserOut<'s, usize>,
     )> = None;
@@ -589,9 +589,9 @@ pub fn create_user_process<'s>(
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut *mut c_void`.
+                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<*mut c_void>(
+                        attr.nested_user_out_union::<nk_ntabi::UserVa>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
                         )
                     };
@@ -627,7 +627,7 @@ pub fn create_user_process<'s>(
                     .unwrap_or(p.image_path.len());
                 String::from_utf16_lossy(&p.image_path[..len])
             }
-            None => return Err(STATUS_INVALID_PARAMETER),
+            None => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         },
     };
 
@@ -662,7 +662,7 @@ pub fn create_user_process<'s>(
             )?
             .into_inner();
         if r.token().token_type != nk_se::token::TokenType::Primary {
-            return Err(STATUS_BAD_TOKEN_TYPE);
+            return Err(nk_ntabi::nt_err!(STATUS_BAD_TOKEN_TYPE));
         }
         let priv_ok =
             crate::se::access::has_privilege_id(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, rq);
@@ -682,7 +682,7 @@ pub fn create_user_process<'s>(
                     ok
                 });
             if !assignable {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
         }
         Some(r)
@@ -703,7 +703,7 @@ pub fn create_user_process<'s>(
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
         if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
         {
-            return Err(STATUS_PRIVILEGE_NOT_HELD);
+            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
         }
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
@@ -819,18 +819,18 @@ pub fn create_user_process<'s>(
             && size >= size_of::<CLIENT_ID>()
         {
             let cid = CLIENT_ID {
-                UniqueProcess: child_pid,
-                UniqueThread: child_tid,
+                UniqueProcess: nk_ntabi::ob::Handle::from_raw(child_pid),
+                UniqueThread: nk_ntabi::ob::Handle::from_raw(child_tid),
             };
             dst.write(cid)?;
             ret_len.write_opt(size_of::<CLIENT_ID>())?;
         }
         if let Some((dst, size, ret_len)) = out_teb_addr
             && !dst.is_null()
-            && size >= size_of::<*mut c_void>()
+            && size >= size_of::<nk_ntabi::UserVa>()
         {
-            dst.write(teb_va)?;
-            ret_len.write_opt(size_of::<*mut c_void>())?;
+            dst.write(nk_ntabi::UserVa::from_usize(teb_va.addr()))?;
+            ret_len.write_opt(size_of::<nk_ntabi::UserVa>())?;
         }
         if let Some((dst, size, ret_len)) = out_image_info
             && !dst.is_null()
@@ -847,8 +847,8 @@ pub fn create_user_process<'s>(
                 _pad0: 0,
                 output_flags: 0,
                 additional_file_access: 0,
-                file_handle: core::ptr::null_mut(),
-                section_handle: core::ptr::null_mut(),
+                file_handle: nk_ntabi::ob::Handle::NULL,
+                section_handle: nk_ntabi::ob::Handle::NULL,
                 user_process_parameters_native: params_va,
                 user_process_parameters_wow64: 0,
                 current_parameter_flags: 0,
@@ -904,12 +904,12 @@ pub fn create_user_process<'s>(
         Ok(t) => t,
         Err(st) => {
             user::mark_process_terminated(&proc_ref, STATUS_CANCELLED);
-            return Err(st);
+            return Err(st.into());
         }
     };
 
     if !caller_suspended {
         let _ = th_ref.resume();
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

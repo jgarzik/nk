@@ -657,6 +657,8 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                             file::close(ah);
                             "reference_file_for_io failed"
                         })?;
+                let cp = crate::ps::process::CurrentProcess::get()
+                    .ok_or("no CurrentProcess in tamper check")?;
                 // SAFETY: caller buffers/IOSB are mapped user pages or empty/null.
                 let r = unsafe {
                     file::control_referenced_async(
@@ -671,12 +673,13 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                             event_handle: None,
                             apc_routine: 0,
                             apc_context: 0,
-                            iosb,
+                            iosb: crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp),
                         },
                     )
                 };
                 file::close(ah);
-                r.map_err(|_| "control_referenced_async failed")
+                r.map(nk_ntabi::status::NtSuccess::as_raw)
+                    .map_err(|_| "control_referenced_async failed")
             };
         file::close(h);
         let r_async = run_async(

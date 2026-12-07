@@ -5,8 +5,68 @@
 
 use crate::io::UNICODE_STRING;
 use crate::ke::LIST_ENTRY;
+use crate::ob::Handle;
 use crate::status::NTSTATUS;
 use core::ffi::c_void;
+
+/// Opaque user virtual address, key, or context token (`PVOID` in Windows
+/// user-mode headers where the value is an address or opaque cookie carried
+/// across the Ring 3 boundary rather than a kernel pointer).
+///
+/// Represented as a `#[repr(transparent)]` `usize` so it is ABI-identical to
+/// `*mut c_void` on both x86-64 and aarch64, carries no pointer provenance,
+/// and distinguishes user addresses from raw kernel pointers in `IntoBytes`
+/// boundary structs.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct UserVa(usize);
+
+impl UserVa {
+    /// Null (`0`) address.
+    pub const NULL: Self = Self(0);
+
+    /// Construct from a raw address integer.
+    #[inline(always)]
+    pub const fn from_usize(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    /// Construct from an unsigned 64-bit address value.
+    #[inline(always)]
+    pub const fn from_u64(addr: u64) -> Self {
+        Self(addr as usize)
+    }
+
+    /// Raw address value as `usize`.
+    #[inline(always)]
+    pub const fn addr(self) -> usize {
+        self.0
+    }
+
+    /// Raw address value as `u64`.
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Whether the address is zero (`NULL`).
+    #[inline(always)]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Convert to a provenance-free `*const T` (for passing to boundary readers).
+    #[inline(always)]
+    pub const fn as_ptr<T>(self) -> *const T {
+        core::ptr::without_provenance(self.0)
+    }
+
+    /// Convert to a provenance-free `*mut T` (for passing to boundary writers).
+    #[inline(always)]
+    pub const fn as_mut_ptr<T>(self) -> *mut T {
+        core::ptr::without_provenance_mut(self.0)
+    }
+}
 
 /// `_NT_TIB` (56 bytes): Thread Information Block at offset 0 of `TEB`.
 #[repr(C)]
@@ -25,8 +85,8 @@ pub struct NT_TIB {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CLIENT_ID {
-    pub UniqueProcess: *mut c_void,
-    pub UniqueThread: *mut c_void,
+    pub UniqueProcess: Handle,
+    pub UniqueThread: Handle,
 }
 
 /// `_CURDIR` (24 bytes): current working directory in `RTL_USER_PROCESS_PARAMETERS`.
@@ -266,7 +326,7 @@ pub struct PS_SYSTEM_DLL_INIT_BLOCK {
 pub struct PROCESS_BASIC_INFORMATION {
     pub ExitStatus: NTSTATUS,
     pub _pad0: u32,
-    pub PebBaseAddress: *mut PEB,
+    pub PebBaseAddress: UserVa,
     pub AffinityMask: usize,
     pub BasePriority: i32,
     pub _pad1: u32,
@@ -280,7 +340,7 @@ pub struct PROCESS_BASIC_INFORMATION {
 pub struct THREAD_BASIC_INFORMATION {
     pub ExitStatus: NTSTATUS,
     pub _pad0: u32,
-    pub TebBaseAddress: *mut TEB,
+    pub TebBaseAddress: UserVa,
     pub ClientId: CLIENT_ID,
     pub AffinityMask: usize,
     pub Priority: i32,
@@ -393,7 +453,9 @@ pub const KCONTINUE_APC: u32 = 1;
 pub const KCONTINUE_FLAG_TEST_ALERT: u32 = 0x1;
 
 const _: () = {
-    use core::mem::{offset_of, size_of};
+    use core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<UserVa>() == size_of::<*mut c_void>());
+    assert!(align_of::<UserVa>() == align_of::<*mut c_void>());
     assert!(size_of::<NT_TIB>() == 56);
     assert!(size_of::<CLIENT_ID>() == 16);
     assert!(size_of::<CURDIR>() == 24);

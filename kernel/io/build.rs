@@ -74,7 +74,13 @@ unsafe fn direct(request: &DrvIrp<'_>, buffer: *mut c_void, len: u32, operation:
     // SAFETY: per the contract; the MDL is the request's from here.
     unsafe {
         let described = mdl::IoAllocateMdl(buffer, len, 0, 0, request.as_ptr());
-        !described.is_null() && mdl::probe_and_lock(described, KERNEL_MODE, operation).is_ok()
+        !described.is_null()
+            && mdl::probe_and_lock(
+                described,
+                crate::svc::capture::PreviousMode::Kernel,
+                operation,
+            )
+            .is_ok()
     }
 }
 

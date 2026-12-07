@@ -1549,7 +1549,7 @@ pub fn query_security_object(
     mut security_descriptor: crate::svc::capture::UserOutBuf<'_>,
     length: u32,
     length_needed: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     use crate::ob::{handle as ob_handle, security as ob_sec};
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
@@ -1603,17 +1603,17 @@ pub fn query_security_object(
         };
         b.ok_or(STATUS_INSUFFICIENT_RESOURCES)?
     } else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let needed = filtered.len() as u32;
     length_needed.write_opt(needed)?;
     if length < needed {
-        return Ok(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     if !filtered.is_empty() {
         security_descriptor.copy_from_slice(&filtered)?;
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `ZwSetSecurityObject` (`ntifs.h`): replace the parts of an object's
@@ -1812,7 +1812,7 @@ pub fn set_security_object(
     handle: nk_ntabi::ob::Handle,
     information: u32,
     descriptor: crate::svc::capture::UserSelfDelimited<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     use crate::ob::handle;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
@@ -1843,7 +1843,7 @@ pub fn set_security_object(
     {
         let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
         if !valid {
-            return Err(STATUS_INVALID_OWNER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
         }
     }
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
@@ -1852,7 +1852,7 @@ pub fn set_security_object(
     let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     let _ = unsafe { pool::free(kblock) };
-    Ok(st)
+    NtSuccess::from_status(st)
 }
 
 /// Capture a kernel-mode security descriptor update and apply `generic_mapping`
@@ -2056,7 +2056,7 @@ pub unsafe fn assign_created_sd(
     explicit: *const c_void,
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     // SAFETY: per the contract.
     unsafe { assign_created_sd_with_parent(None, explicit, is_directory, mapping, mode) }
@@ -2074,20 +2074,13 @@ pub unsafe fn assign_created_sd_with_parent(
     explicit: *const c_void,
     is_directory: bool,
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
-    mode: i8,
+    mode: crate::svc::capture::PreviousMode,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let captured = if explicit.is_null() {
         None
     } else {
         // SAFETY: per the contract; fault-protected for `UserMode`.
-        Some(unsafe {
-            capture_sd(
-                explicit,
-                &crate::svc::capture::Requestor::from_mode(
-                    crate::svc::capture::PreviousMode::from_raw(mode),
-                ),
-            )
-        }?)
+        Some(unsafe { capture_sd(explicit, &crate::svc::capture::Requestor::from_mode(mode)) }?)
     };
     // SAFETY: per the contract, `mapping` points to a valid `GENERIC_MAPPING`.
     let mapping_ref = unsafe { &*mapping };
@@ -2098,7 +2091,7 @@ pub unsafe fn assign_created_sd_with_parent(
         captured.as_ref(),
         is_directory,
         mapping_ref,
-        mode == nk_ntabi::io::KERNEL_MODE,
+        mode.is_kernel(),
     )
 }
 
@@ -2152,7 +2145,7 @@ pub unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
             core::ptr::null(),
             is_directory,
             ty.generic_mapping(),
-            nk_ntabi::io::KERNEL_MODE,
+            crate::svc::capture::PreviousMode::Kernel,
         )
     } {
         Ok(Some(bytes)) => {

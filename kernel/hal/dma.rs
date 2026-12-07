@@ -66,10 +66,10 @@ struct ChannelWaiter {
     context: usize,
 }
 
-/// Monotonic counter incremented whenever [`free_registers`] returns bounce
+/// Monotonic counter incremented whenever [`Registers`] drops and returns bounce
 /// frames/map registers to the allocator, so a queued channel waiter whose
-/// `registers()` call failed concurrently with a release on any adapter retries
-/// instead of parking on an idle channel.
+/// [`MapRegisters::alloc`] call failed concurrently with a release on any
+/// adapter retries instead of parking on an idle channel.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): monotonic release epoch preventing lost map-register retries
 static REGISTER_RELEASE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -77,11 +77,30 @@ static REGISTER_RELEASE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// `CHANNEL_BUSY` sentinel ABA race and queues concurrent callers per WDM).
 struct ChannelState {
     queue: ChannelQueue<ChannelWaiter>,
-    kept: *mut Registers,
+    kept: Option<MapRegisters>,
 }
 
-// SAFETY: `kept` is owned by the adapter under `Own::channel`.
-unsafe impl Send for ChannelState {}
+/// Owned non-cached common buffer alias allocated on architectures where
+/// `CacheEnabled == FALSE` requires a non-cached mapping. Automatically unmaps
+/// the alias and frees both its VA reservation and backing contiguous buffer
+/// on [`Drop`].
+struct UncachedCommon {
+    va: u64,
+    pool_va: usize,
+    pages: usize,
+}
+
+impl Drop for UncachedCommon {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this uncached alias and its backing
+        // contiguous buffer until dropped by `FreeCommonBuffer` or adapter teardown.
+        unsafe {
+            mm::map::unmap(self.va, self.pages);
+            mm::map::free_va(self.va, self.pages);
+            contig::free(core::ptr::with_exposed_provenance_mut(self.pool_va));
+        }
+    }
+}
 
 /// NK's state of an adapter.
 struct Own {
@@ -89,10 +108,9 @@ struct Own {
     limits: Limits,
     /// Synchronized adapter channel state and pending waiter queue.
     channel: SpinLock<ChannelState>,
-    /// Non-cached common buffer aliases (`(mapped_va, pool_va, pages)`) owned
-    /// by this adapter on architectures where `CacheEnabled == FALSE` requires
-    /// a non-cached alias.
-    uncached_common: SpinLock<alloc::vec::Vec<(usize, usize, usize)>>,
+    /// Non-cached common buffer aliases owned by this adapter on architectures
+    /// where `CacheEnabled == FALSE` requires a non-cached alias.
+    uncached_common: SpinLock<pool::PoolVec<UncachedCommon>>,
 }
 
 /// Architecture cache maintenance for DMA transfers (delegated to `kernel/arch`).
@@ -167,10 +185,10 @@ pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)>
                     Rank::TableLeaf,
                     ChannelState {
                         queue: ChannelQueue::new(),
-                        kept: core::ptr::null_mut(),
+                        kept: None,
                     },
                 ),
-                uncached_common: SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new()),
+                uncached_common: SpinLock::new(Rank::TableLeaf, pool::PoolVec::new()),
             },
             adapter: DMA_ADAPTER {
                 Version: description.version as u16,
@@ -237,11 +255,9 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
         let kept = {
             let mut st = own(adapter).channel.lock();
             st.queue.reset();
-            core::mem::replace(&mut st.kept, core::ptr::null_mut())
+            st.kept.take()
         };
-        if !kept.is_null() {
-            free_registers(kept);
-        }
+        drop(kept);
         let block = adapter.byte_sub(core::mem::offset_of!(Block, adapter));
         (*block.cast::<Own>()).magic = 0;
         core::ptr::drop_in_place(block.cast::<Block>());
@@ -287,21 +303,27 @@ unsafe fn common_buffer(
         };
         if let Some(va) = mm::map::alloc_va(pages) {
             if mm::map::map(va, pa, pages, prot).is_ok() {
-                let recorded = {
-                    let mut list = adapter_own.uncached_common.lock();
-                    let ok = list.try_reserve(1).is_ok();
-                    if ok {
-                        list.push((va as usize, buffer.addr(), pages));
-                    }
-                    ok
+                let alias = UncachedCommon {
+                    va,
+                    pool_va: buffer.addr(),
+                    pages,
                 };
-                if recorded {
+                let pushed = {
+                    let mut list = adapter_own.uncached_common.lock();
+                    if list.try_reserve(1).is_ok() {
+                        let _ = list.try_push(alias);
+                        Ok(())
+                    } else {
+                        Err(alias)
+                    }
+                };
+                if pushed.is_ok() {
                     // SAFETY: per the contract.
                     unsafe { logical_address.write(pa as i64) };
                     return core::ptr::with_exposed_provenance_mut(va as usize);
                 }
-                // SAFETY: mapping was never exposed to any caller.
-                unsafe { mm::map::unmap(va, pages) };
+                // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
+                return core::ptr::null_mut();
             }
             // SAFETY: unmapped private reservation.
             unsafe { mm::map::free_va(va, pages) };
@@ -352,9 +374,14 @@ unsafe extern "C" fn AllocateCommonBufferEx(
     cache_enabled: u8,
     _preferred_node: u32,
 ) -> *mut c_void {
-    // SAFETY: as the driver's call; the bound is optional.
+    // SAFETY: as the driver's call; the bound is optional and read by value
+    // without forming a shared reference into driver-writable memory.
     unsafe {
-        let highest = maximum_address.as_ref().map_or(u64::MAX, |m| *m as u64);
+        let highest = if maximum_address.is_null() {
+            u64::MAX
+        } else {
+            maximum_address.read_unaligned() as u64
+        };
         common_buffer(
             adapter,
             0,
@@ -382,12 +409,21 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
     _preferred_node: u32,
     logical_address: *mut i64,
 ) -> *mut c_void {
-    // SAFETY: as the driver's call; the bounds and cache_type are optional.
+    // SAFETY: as the driver's call; the bounds and cache_type are optional and
+    // read by value without forming shared references into driver-writable memory.
     unsafe {
-        let lowest = minimum_address.as_ref().map_or(0, |m| *m as u64);
-        let highest = maximum_address.as_ref().map_or(u64::MAX, |m| *m as u64);
-        // `MmNonCached == 0` disables caching; `None` or `MmCached == 1` caches.
-        let cache_enabled = cache_type.as_ref().is_none_or(|&ct| ct != 0);
+        let lowest = if minimum_address.is_null() {
+            0
+        } else {
+            minimum_address.read_unaligned() as u64
+        };
+        let highest = if maximum_address.is_null() {
+            u64::MAX
+        } else {
+            maximum_address.read_unaligned() as u64
+        };
+        // `MmNonCached == 0` disables caching; null or `MmCached == 1` caches.
+        let cache_enabled = cache_type.is_null() || cache_type.read_unaligned() != 0;
         common_buffer(
             adapter,
             lowest,
@@ -412,22 +448,16 @@ unsafe extern "C" fn FreeCommonBuffer(
     _cache_enabled: u8,
 ) {
     if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !adapter.is_null() {
-        let addr = virtual_address.addr();
+        let addr = virtual_address.addr() as u64;
         let uncached = {
             // SAFETY: per the contract, `adapter` is a live `DMA_ADAPTER`.
             let mut list = unsafe { own(adapter) }.uncached_common.lock();
             list.iter()
-                .position(|&(va, _, _)| va == addr)
+                .position(|entry| entry.va == addr)
                 .map(|pos| list.swap_remove(pos))
         };
-        if let Some((va, pool_va, pages)) = uncached {
-            // SAFETY: caller is freeing its exclusively owned uncached alias.
-            unsafe {
-                mm::map::unmap(va as u64, pages);
-                mm::map::free_va(va as u64, pages);
-            }
-            // SAFETY: contiguous allocation is no longer referenced or used by DMA.
-            unsafe { contig::free(core::ptr::with_exposed_provenance_mut(pool_va)) };
+        if let Some(alias) = uncached {
+            drop(alias);
             return;
         }
     }
@@ -1142,90 +1172,103 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
 
 // ---- map registers ---------------------------------------------------------
 
-/// One map register slot: its pre-allocated bounce frame physical address and
-/// the page-aligned original physical address currently bounced in it (for
+/// One map register slot: its pre-allocated bounce frame (owned RAII frame)
+/// and the page-aligned original physical address currently bounced in it (for
 /// transfer-relative `MapTransfer`/`FlushAdapterBuffers` on offset or chained
 /// MDLs).
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct RegSlot {
-    bounce: u64,
+    bounce: mm::OwnedFrame,
     mapped_pa: u64,
 }
 
 /// The map registers of one adapter-channel allocation: a bounce frame
 /// for each page of a transfer, where the device cannot reach all of
-/// memory, else none. The [`RegSlot`] array follows the header (8-byte aligned).
-#[repr(C, align(8))]
+/// memory, else none.
 struct Registers {
     magic: u32,
-    count: u32,
-    /// Whether the frames were allocated.
     bounce: bool,
+    slots: pool::PoolVec<RegSlot>,
 }
 
-/// Allocate `count` map registers for an adapter.
-///
-/// # Safety
-/// As [`own`].
-unsafe fn registers(adapter: *mut DMA_ADAPTER, count: u32) -> *mut Registers {
-    // SAFETY: per the contract.
-    let limits = unsafe { own(adapter) }.limits;
-    let bounce = may_bounce(&limits);
-    let bytes = size_of::<Registers>() + count as usize * size_of::<RegSlot>();
-    let block = pool::alloc_zeroed(bytes, TAG_REGISTERS).cast::<Registers>();
-    if block.is_null() {
-        return block;
+impl Drop for Registers {
+    fn drop(&mut self) {
+        self.magic = 0;
+        self.slots.clear();
+        REGISTER_RELEASE_EPOCH.fetch_add(1, Ordering::Release);
     }
-    // SAFETY: a fresh block of that size.
-    unsafe {
-        block.write(Registers {
-            magic: REGISTERS_MAGIC,
-            count,
-            bounce,
-        });
+}
+
+/// Uniquely owned DMA map-register set backed by [`pool::PoolBox`].
+///
+/// Automatically frees all bounce [`mm::OwnedFrame`]s and increments
+/// [`REGISTER_RELEASE_EPOCH`] on [`Drop`], or explicitly transfers ownership
+/// to a driver opaque `MapRegisterBase` handle via [`Self::into_raw`].
+///
+/// # Invariants
+/// - The inner `PoolBox<Registers>` is uniquely owned with `magic == REGISTERS_MAGIC`
+///   until dropped or transferred via [`Self::into_raw`].
+/// - Every `RegSlot::bounce` holds a live `OwnedFrame` within the owning
+///   adapter's DMA address limits.
+struct MapRegisters(pool::PoolBox<Registers>);
+
+impl MapRegisters {
+    /// Fallibly allocate `count` map registers for an adapter with `limits`.
+    fn alloc(limits: &Limits, count: u32) -> Option<Self> {
+        let bounce = may_bounce(limits);
+        let mut slots = if bounce {
+            pool::PoolVec::try_with_capacity(count as usize).ok()?
+        } else {
+            pool::PoolVec::new()
+        };
         if bounce {
-            let slots = block.add(1).cast::<RegSlot>();
-            let within = reach(&limits);
-            for i in 0..count as usize {
-                match mm::alloc_frames_within(1, &within) {
-                    Some(frame) => slots.add(i).write(RegSlot {
+            let within = reach(limits);
+            for _ in 0..count as usize {
+                let frame = mm::OwnedFrame::alloc_within(&within)?;
+                slots
+                    .try_push(RegSlot {
                         bounce: frame,
                         mapped_pa: 0,
-                    }),
-                    None => {
-                        (*block).count = i as u32;
-                        free_registers(block);
-                        return core::ptr::null_mut();
-                    }
-                }
+                    })
+                    .ok()?;
             }
         }
+        let boxed = pool::PoolBox::try_new(
+            TAG_REGISTERS,
+            Registers {
+                magic: REGISTERS_MAGIC,
+                bounce,
+                slots,
+            },
+        )
+        .ok()?;
+        Some(Self(boxed))
     }
-    block
-}
 
-/// Free map registers and their bounce frames.
-///
-/// # Safety
-/// `block` came from [`registers`].
-unsafe fn free_registers(block: *mut Registers) {
-    // SAFETY: per the contract.
-    unsafe {
-        if (*block).magic != REGISTERS_MAGIC {
-            crate::kd::bugcheck(format_args!("{block:p} is not a map register base"));
+    /// Opaque `MapRegisterBase` pointer for driver callbacks while NK retains ownership.
+    #[inline]
+    fn as_raw(&self) -> *mut c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+
+    /// Transfer ownership to the driver opaque `MapRegisterBase` pointer (reclaimed
+    /// later by [`Self::from_raw`] in `FreeMapRegisters`).
+    #[inline]
+    fn into_raw(self) -> *mut c_void {
+        self.0.into_raw().cast()
+    }
+
+    /// Reclaim ownership of a `MapRegisterBase` pointer handed out via [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `base` must be an unfreed pointer returned by [`Self::into_raw`].
+    unsafe fn from_raw(base: *mut c_void) -> Self {
+        let block = base.cast::<Registers>();
+        // SAFETY: per caller contract, `base` is a live `Registers` allocation.
+        if block.is_null() || unsafe { (*block).magic } != REGISTERS_MAGIC {
+            crate::kd::bugcheck(format_args!("{base:p} is not a map register base"));
         }
-        if (*block).bounce {
-            let slots = block.add(1).cast::<RegSlot>();
-            for i in 0..(*block).count as usize {
-                mm::free_frames((*slots.add(i)).bounce, 1);
-            }
-        }
-        (*block).magic = 0;
-        if pool::free(block.cast()).is_err() {
-            crate::kd::bugcheck(format_args!("{block:p} is not a map register base"));
-        }
-        REGISTER_RELEASE_EPOCH.fetch_add(1, Ordering::Release);
+        // SAFETY: verified live `PoolBox<Registers>` returned by `into_raw`.
+        Self(unsafe { pool::PoolBox::from_raw(block) })
     }
 }
 
@@ -1233,18 +1276,23 @@ unsafe fn free_registers(block: *mut Registers) {
 /// `FlushAdapterBuffersEx` which already index transfers 0..pages).
 ///
 /// # Safety
-/// `base` came from [`registers`].
+/// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn register(base: *mut c_void, page: usize) -> u64 {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract.
+    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block.
     unsafe {
-        if (*block).magic != REGISTERS_MAGIC || !(*block).bounce || page >= (*block).count as usize
-        {
+        if block.is_null() {
             crate::kd::bugcheck(format_args!(
                 "a transfer needs map register {page}, which {base:p} does not have"
             ));
         }
-        (*block.add(1).cast::<RegSlot>().add(page)).bounce
+        let regs = &*block;
+        if regs.magic != REGISTERS_MAGIC || !regs.bounce || page >= regs.slots.len() {
+            crate::kd::bugcheck(format_args!(
+                "a transfer needs map register {page}, which {base:p} does not have"
+            ));
+        }
+        regs.slots[page].bounce.pa()
     }
 }
 
@@ -1252,35 +1300,40 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
 /// (`MapTransfer` on offset or chained MDLs).
 ///
 /// # Safety
-/// `base` came from [`registers`].
+/// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract.
+    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block
+    // exclusively owned by the current transfer.
     unsafe {
-        if (*block).magic != REGISTERS_MAGIC || !(*block).bounce {
+        if block.is_null() {
             crate::kd::bugcheck(format_args!(
                 "MapTransfer: {base:p} has no bounce map registers"
             ));
         }
-        let count = (*block).count as usize;
-        let slots = block.add(1).cast::<RegSlot>();
+        let regs = &mut *block;
+        if regs.magic != REGISTERS_MAGIC || !regs.bounce {
+            crate::kd::bugcheck(format_args!(
+                "MapTransfer: {base:p} has no bounce map registers"
+            ));
+        }
         let mut free_idx: Option<usize> = None;
-        for i in 0..count {
-            let slot = &*slots.add(i);
+        for (i, slot) in regs.slots.iter().enumerate() {
             if slot.mapped_pa == pa_page {
-                return slot.bounce;
+                return slot.bounce.pa();
             }
             if slot.mapped_pa == 0 && free_idx.is_none() {
                 free_idx = Some(i);
             }
         }
         let Some(i) = free_idx else {
+            let count = regs.slots.len();
             crate::kd::bugcheck(format_args!(
                 "MapTransfer: exhausted {count} map registers in {base:p}"
             ));
         };
-        (*slots.add(i)).mapped_pa = pa_page;
-        (*slots.add(i)).bounce
+        regs.slots[i].mapped_pa = pa_page;
+        regs.slots[i].bounce.pa()
     }
 }
 
@@ -1288,20 +1341,22 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
 /// (`FlushAdapterBuffers`).
 ///
 /// # Safety
-/// `base` came from [`registers`].
+/// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract.
+    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block
+    // exclusively owned by the current transfer.
     unsafe {
-        if (*block).magic != REGISTERS_MAGIC || !(*block).bounce {
+        if block.is_null() {
             return None;
         }
-        let count = (*block).count as usize;
-        let slots = block.add(1).cast::<RegSlot>();
-        for i in 0..count {
-            let slot = &mut *slots.add(i);
+        let regs = &mut *block;
+        if regs.magic != REGISTERS_MAGIC || !regs.bounce {
+            return None;
+        }
+        for slot in regs.slots.iter_mut() {
             if slot.mapped_pa == pa_page {
-                let bounce = slot.bounce;
+                let bounce = slot.bounce.pa();
                 slot.mapped_pa = 0;
                 return Some(bounce);
             }
@@ -1315,7 +1370,9 @@ fn release_channel_lease(own: &Own, lease: ChannelLease) -> Option<(ChannelWaite
     let mut st = own.channel.lock();
     let next = st.queue.release_lease(lease.id);
     if next.is_none() && !st.queue.is_busy() {
-        st.kept = core::ptr::null_mut();
+        let stale = st.kept.take();
+        drop(st);
+        drop(stale);
     }
     next
 }
@@ -1325,26 +1382,25 @@ fn release_channel_lease(own: &Own, lease: ChannelLease) -> Option<(ChannelWaite
 ///
 /// # Safety
 /// `adapter` is live and `own(adapter).channel` has `busy == true` owned by
-/// `lease`. If `preallocated` is `Some(base)`, `base` is a live `Registers`
-/// block allocated for `current`.
+/// `lease`.
 unsafe fn run_channel_waiter(
     adapter: *mut DMA_ADAPTER,
     mut current: ChannelWaiter,
     mut lease: ChannelLease,
-    mut preallocated: Option<*mut Registers>,
+    mut preallocated: Option<MapRegisters>,
 ) {
     // SAFETY: per the contract.
     unsafe {
         let own = own(adapter);
         loop {
             let global_epoch = REGISTER_RELEASE_EPOCH.load(Ordering::Acquire);
-            let base = match preallocated.take() {
-                Some(b) => b,
-                None => registers(adapter, current.map_registers),
+            let regs = match preallocated.take() {
+                Some(r) => Some(r),
+                None => MapRegisters::alloc(&own.limits, current.map_registers),
             };
-            if base.is_null() {
+            let Some(regs) = regs else {
                 // Queued waiter hit transient map-register exhaustion: if any
-                // release raced with `registers()`, retry immediately; else
+                // release raced with `MapRegisters::alloc`, retry immediately; else
                 // park at the head of an idle channel so the next
                 // `FreeAdapterChannel` / `FreeMapRegisters` wakes it.
                 let mut st = own.channel.lock();
@@ -1357,13 +1413,14 @@ unsafe fn run_channel_waiter(
                         continue;
                     }
                     AllocFailDisposition::Parked => {
-                        if !st.queue.is_busy() {
-                            st.kept = core::ptr::null_mut();
-                        }
+                        let stale = (!st.queue.is_busy()).then(|| st.kept.take()).flatten();
+                        drop(st);
+                        drop(stale);
                         return;
                     }
                 }
-            }
+            };
+            let base = regs.as_raw();
             let action = execute(
                 current.routine as *const () as usize,
                 [current.device, current.irp, base as usize, current.context],
@@ -1371,21 +1428,24 @@ unsafe fn run_channel_waiter(
             let release_channel = match action {
                 KEEP_OBJECT => {
                     let mut st = own.channel.lock();
-                    if st.queue.is_busy() && st.queue.lease_id() == lease.id && st.kept.is_null() {
-                        st.kept = base;
+                    if st.queue.is_busy() && st.queue.lease_id() == lease.id && st.kept.is_none() {
+                        st.kept = Some(regs);
                         false
                     } else {
                         // Callback already released the channel via
                         // `FreeAdapterChannel` (and another waiter may now
                         // hold a newer lease).
                         drop(st);
-                        free_registers(base);
+                        drop(regs);
                         false
                     }
                 }
-                DEALLOCATE_OBJECT_KEEP_REGISTERS => true,
+                DEALLOCATE_OBJECT_KEEP_REGISTERS => {
+                    let _ = regs.into_raw();
+                    true
+                }
                 _ => {
-                    free_registers(base);
+                    drop(regs);
                     true
                 }
             };
@@ -1453,14 +1513,13 @@ unsafe extern "C" fn AllocateAdapterChannel(
                 return STATUS_SUCCESS;
             }
         };
-        let base = registers(adapter, number_of_map_registers);
-        if base.is_null() {
+        let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
             if let Some((w, next_lease)) = release_channel_lease(own, lease) {
                 run_channel_waiter(adapter, w, next_lease, None);
             }
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        run_channel_waiter(adapter, waiter, lease, Some(base));
+        };
+        run_channel_waiter(adapter, waiter, lease, Some(regs));
     }
     STATUS_SUCCESS
 }
@@ -1476,17 +1535,16 @@ unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
     unsafe {
         let (kept, next) = {
             let mut st = own(adapter).channel.lock();
-            let kept = core::mem::replace(&mut st.kept, core::ptr::null_mut());
+            let kept = st.kept.take();
             let next = st.queue.free_channel();
             (kept, next)
         };
-        if !kept.is_null() {
-            free_registers(kept);
-        }
+        let had_kept = kept.is_some();
+        drop(kept);
         if let Some((waiter, lease)) = next {
             run_channel_waiter(adapter, waiter, lease, None);
-        } else if !kept.is_null() {
-            // If a waiter arrived and parked while `free_registers(kept)` was
+        } else if had_kept {
+            // If a waiter arrived and parked while dropping `kept` was
             // releasing bounce frames, wake it now.
             let retry = own(adapter).channel.lock().queue.on_resources_released();
             if let Some((waiter, lease)) = retry {
@@ -1509,7 +1567,7 @@ unsafe extern "C" fn FreeMapRegisters(
 ) {
     // SAFETY: as the driver's call.
     unsafe {
-        free_registers(base.cast());
+        drop(MapRegisters::from_raw(base));
         if !adapter.is_null() {
             let next = own(adapter).channel.lock().queue.on_resources_released();
             if let Some((waiter, lease)) = next {
@@ -1723,18 +1781,18 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
             }
             st.queue.claim_lease()
         };
-        let base = registers(adapter, number_of_map_registers);
-        if base.is_null() {
+        let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
             if let Some((w, next_lease)) = release_channel_lease(own, lease) {
                 run_channel_waiter(adapter, w, next_lease, None);
             }
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let raw = regs.as_raw();
         {
             let mut st = own.channel.lock();
-            st.kept = base;
+            st.kept = Some(regs);
         }
-        map_register_base.write(base.cast());
+        map_register_base.write(raw);
     }
     STATUS_SUCCESS
 }
@@ -2033,7 +2091,9 @@ unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_act
             DEALLOCATE_OBJECT_KEEP_REGISTERS => {
                 let next = {
                     let mut st = own(adapter).channel.lock();
-                    st.kept = core::ptr::null_mut();
+                    if let Some(regs) = st.kept.take() {
+                        let _ = regs.into_raw();
+                    }
                     st.queue.free_channel()
                 };
                 if let Some((waiter, lease)) = next {

@@ -363,11 +363,7 @@ unsafe fn table_for<'a>(
 
 #[inline]
 const fn to_mode(rq: &Requestor<'_>) -> Mode {
-    if rq.is_kernel() {
-        Mode::Kernel
-    } else {
-        Mode::User
-    }
+    Mode::from_kernel(rq.is_kernel())
 }
 
 #[cfg(feature = "selftest")]
@@ -762,7 +758,7 @@ impl PendingHandle {
                 obj.as_ptr().cast(),
                 desired_access,
                 0,
-                rq.mode().as_i8(),
+                rq.mode(),
                 force_access_check,
             )
         }?;
@@ -1289,7 +1285,7 @@ pub unsafe fn reference_in(
             },
         ));
     }
-    let index = handle_index(handle, mode == Mode::Kernel).ok_or(STATUS_INVALID_HANDLE)?;
+    let index = handle_index(handle, rq.is_kernel()).ok_or(STATUS_INVALID_HANDLE)?;
     // SAFETY: per the contract.
     let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
         return Err(STATUS_INVALID_HANDLE);
@@ -1372,8 +1368,7 @@ pub unsafe fn close_in(
     handle: u64,
     rq: &Requestor<'_>,
 ) -> NTSTATUS {
-    let mode = to_mode(rq);
-    let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
+    let Some(index) = handle_index(handle, rq.is_kernel()) else {
         return STATUS_INVALID_HANDLE;
     };
     // SAFETY: per the contract.
@@ -1402,10 +1397,7 @@ pub unsafe fn close_in(
         }
     };
     let expected_body = if let Some((held, ty, okay_to_close)) = veto_check {
-        let prev = match mode {
-            Mode::Kernel => nk_ntabi::io::KERNEL_MODE,
-            Mode::User => nk_ntabi::io::USER_MODE,
-        };
+        let prev = rq.mode().as_i8();
         let (allowed, body_ptr) = crate::ke::seh::drop_on_unwind(held, |held| {
             let body_ptr = held.body();
             // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`
@@ -1441,7 +1433,7 @@ pub unsafe fn close_in(
     let is_kernel_handle = handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE;
     let body = match closed {
         Ok(Entry(body)) => body,
-        Err(HandleError::Protected) if mode == Mode::Kernel && is_kernel_handle => {
+        Err(HandleError::Protected) if rq.is_kernel() && is_kernel_handle => {
             crate::kd::bugcheck(format_args!(
                 "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
                  from close (parameters {handle:#x}, 0, 0, 0)"
@@ -1618,7 +1610,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             object.cast(),
             eff_desired,
             prev_granted,
-            access_mode,
+            crate::svc::capture::PreviousMode::from_raw(access_mode),
             force_access_check,
         ) {
             Ok(g) => {

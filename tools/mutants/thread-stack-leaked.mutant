@@ -2,4 +2,5 @@
 scenario: aarch64
 fails: thread.lifecycle
 file: kernel/ke/thread.rs
-remove:             mm::stack::free((*previous).stack);
+replace:             if let Some(stack) = (*(*previous).stack.get()).take() {
+with:             if let Some(stack) = None::<KernelStack> {

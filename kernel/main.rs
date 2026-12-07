@@ -119,7 +119,7 @@ mod tm;
 mod whea;
 
 use nk_bootinfo::BootInfo;
-pub(crate) use nk_pod::impl_pod_struct;
+pub(crate) use nk_pod::{impl_from_bytes_struct, impl_pod_struct};
 
 /// True when the kernel is running in OS boot mode (`--no-default-features` or
 /// `boot=os` on the kernel command line), rather than the boot self-test runner.
@@ -174,12 +174,12 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     let Some(stack) = mm::stack::alloc() else {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
-    ke::smp::set_stack(0, stack);
-    // SAFETY: `stack` is a freshly allocated exclusive boot stack; no destructors
+    let bounds = ke::smp::set_stack(0, stack);
+    // SAFETY: `bounds` is a freshly allocated exclusive boot stack; no destructors
     // live on the loader stack being abandoned.
     unsafe {
-        arch::set_kernel_stack(stack.base, stack.top);
-        arch::switch_stack(stack.top, on_kernel_stack, info)
+        arch::set_kernel_stack(bounds);
+        arch::switch_stack(bounds.top, on_kernel_stack, info)
     }
 }
 
@@ -209,7 +209,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
         test::abort("ps.process", format_args!("{why}"));
     }
     // What this processor is running becomes its idle thread.
-    if let Err(why) = ke::thread::init_cpu(ke::smp::stack_of(0)) {
+    if let Err(why) = ke::thread::init_cpu(ke::smp::take_stack(0)) {
         test::abort("ke.thread", format_args!("{why}"));
     }
     // From here on interrupts are held back by the IRQL alone.

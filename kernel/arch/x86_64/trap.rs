@@ -164,8 +164,8 @@ nk_trap_common:
     .seh_pushreg r14
     push r15
     .seh_pushreg r15
-    sub rsp, 112
-    .seh_stackalloc 112
+    sub rsp, {fp_area}
+    .seh_stackalloc {fp_area}
     mov rbp, rsp
     .seh_setframe rbp, 0
     movups xmmword ptr [rsp], xmm0
@@ -180,9 +180,9 @@ nk_trap_common:
     .seh_savexmm xmm4, 64
     movups xmmword ptr [rsp + 80], xmm5
     .seh_savexmm xmm5, 80
-    stmxcsr dword ptr [rsp + 96]
-    mov dword ptr [rsp + 104], 0x1F80
-    ldmxcsr dword ptr [rsp + 104]
+    stmxcsr dword ptr [rsp + {mxcsr_off}]
+    mov dword ptr [rsp + {scratch_off}], 0x1F80
+    ldmxcsr dword ptr [rsp + {scratch_off}]
     .seh_endprologue
     // Callee-saved `r12d` remembers whether this entry executed `swapgs` so a
     // Ring 0 return (e.g. NMI on `nk_syscall_entry` or a user-return `iretq`)
@@ -262,14 +262,14 @@ nk_trap_common:
     jz 3f
     swapgs
 3:
-    ldmxcsr dword ptr [rsp + 96]
+    ldmxcsr dword ptr [rsp + {mxcsr_off}]
     movups xmm0, xmmword ptr [rsp]
     movups xmm1, xmmword ptr [rsp + 16]
     movups xmm2, xmmword ptr [rsp + 32]
     movups xmm3, xmmword ptr [rsp + 48]
     movups xmm4, xmmword ptr [rsp + 64]
     movups xmm5, xmmword ptr [rsp + 80]
-    add rsp, 112
+    add rsp, {fp_area}
     pop r15
     pop r14
     pop r13
@@ -356,6 +356,9 @@ nk_fp_clobber:
     .seh_endproc
 "#,
     handler = sym trap_handler,
+    fp_area = const core::mem::offset_of!(Frame, r15),
+    mxcsr_off = const core::mem::offset_of!(Frame, mxcsr),
+    scratch_off = const core::mem::offset_of!(Frame, scratch),
     cs_off = const core::mem::offset_of!(Frame, cs),
     rip_off = const core::mem::offset_of!(Frame, rip),
     stub_off = const core::mem::offset_of!(Frame, stub),

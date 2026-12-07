@@ -9,10 +9,32 @@
 
 use core::arch::global_asm;
 
-/// Bytes the switch keeps on a stack below the return address: eight
-/// registers, ten vector registers, and MXCSR with padding.
-const FRAME: u64 = 8 * 8 + SSE;
-const SSE: u64 = 0xA8;
+/// Stack frame saved by `nk_context_switch` and synthesized by [`new_context`],
+/// lowest address first (from `rsp` up through the return address pushed by
+/// `call nk_context_switch`).
+#[repr(C)]
+struct SwitchFrame {
+    xmm: [[u64; 2]; 10],
+    mxcsr: u32,
+    rflags_ac: u32,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rsi: u64,
+    rdi: u64,
+    rbx: u64,
+    rbp: u64,
+    return_address: u64,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(SwitchFrame, mxcsr) == 0xA0);
+    assert!(core::mem::offset_of!(SwitchFrame, rflags_ac) == 0xA4);
+    assert!(core::mem::offset_of!(SwitchFrame, r15) == 0xA8);
+    assert!(core::mem::offset_of!(SwitchFrame, return_address) == 0xE8);
+};
+
 /// MXCSR as a fresh thread gets it: every exception masked, round to
 /// nearest.
 const MXCSR_DEFAULT: u32 = 0x1F80;
@@ -41,8 +63,8 @@ nk_context_switch:
     .seh_pushreg r14
     push r15
     .seh_pushreg r15
-    sub rsp, 0xA8
-    .seh_stackalloc 0xA8
+    sub rsp, {sse}
+    .seh_stackalloc {sse}
     movaps [rsp + 0x00], xmm6
     .seh_savexmm xmm6, 0x00
     movaps [rsp + 0x10], xmm7
@@ -64,17 +86,17 @@ nk_context_switch:
     movaps [rsp + 0x90], xmm15
     .seh_savexmm xmm15, 0x90
     .seh_endprologue
-    stmxcsr [rsp + 0xA0]
+    stmxcsr [rsp + {mxcsr}]
     pushfq
     pop rax
     and eax, 0x40000
-    mov [rsp + 0xA4], eax
+    mov [rsp + {ac}], eax
     mov [rcx], rsp
     mov rsp, rdx
-    ldmxcsr [rsp + 0xA0]
+    ldmxcsr [rsp + {mxcsr}]
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 1f
-    test dword ptr [rsp + 0xA4], 0x40000
+    test dword ptr [rsp + {ac}], 0x40000
     jz 2f
     stac
     jmp 1f
@@ -91,7 +113,7 @@ nk_context_switch:
     movaps xmm13, [rsp + 0x70]
     movaps xmm14, [rsp + 0x80]
     movaps xmm15, [rsp + 0x90]
-    add rsp, 0xA8
+    add rsp, {sse}
     pop r15
     pop r14
     pop r13
@@ -587,7 +609,10 @@ nk_all_registers_check:
     pop rbp
     ret
     .seh_endproc
-"#
+"#,
+    sse = const core::mem::offset_of!(SwitchFrame, r15),
+    mxcsr = const core::mem::offset_of!(SwitchFrame, mxcsr),
+    ac = const core::mem::offset_of!(SwitchFrame, rflags_ac),
 );
 
 unsafe extern "C" {
@@ -613,25 +638,32 @@ pub unsafe fn context_switch(save: *mut u64, load: u64) {
     unsafe { nk_context_switch(save, load) }
 }
 
-/// Prepare the stack ending at `stack_top` so that switching to the
+/// Prepare the freshly allocated kernel `stack` so that switching to the
 /// returned stack pointer calls `entry` on it.
-///
-/// # Safety
-/// `stack_top` is the 16-byte-aligned top of a mapped stack nothing else
-/// uses.
-pub unsafe fn new_context(stack_top: u64, entry: extern "C" fn() -> !) -> u64 {
+pub fn new_context(stack: &mut crate::mm::stack::KernelStack, entry: extern "C" fn() -> !) -> u64 {
     // The return address goes where a `call` would have put it: 8 below
     // a 16-byte boundary. Above it is room the first frame may use.
-    let return_slot = stack_top - 0x38;
-    let sp = return_slot - FRAME;
-    // SAFETY: per the contract; everything written is inside the stack.
+    let return_slot = stack.top() - 0x38;
+    let sp = return_slot - core::mem::offset_of!(SwitchFrame, return_address) as u64;
+    let frame = SwitchFrame {
+        xmm: [[0; 2]; 10],
+        mxcsr: MXCSR_DEFAULT,
+        rflags_ac: 0,
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        rsi: 0,
+        rdi: 0,
+        // `rbx`, restored by the switch, carries the entry point to `nk_thread_start`.
+        rbx: entry as *const () as usize as u64,
+        rbp: 0,
+        return_address: nk_thread_start as *const () as usize as u64,
+    };
+    // SAFETY: `stack` is uniquely borrowed (`&mut KernelStack`) and mapped for
+    // at least `KERNEL_STACK_SIZE` bytes; `[sp, stack.top())` lies inside it.
     unsafe {
-        core::ptr::write_bytes(sp as *mut u8, 0, FRAME as usize);
-        ((sp + 0xA0) as *mut u32).write(MXCSR_DEFAULT);
-        // rbx, restored by the switch, carries the entry point to the
-        // start stub. It is the seventh of the eight pushed registers.
-        ((sp + SSE + 6 * 8) as *mut u64).write(entry as *const () as usize as u64);
-        (return_slot as *mut u64).write(nk_thread_start as *const () as usize as u64);
+        (sp as *mut SwitchFrame).write(frame);
         // Where the start stub's own return address would be: zero, which
         // ends a walk of this stack.
         ((return_slot + 8) as *mut u64).write(0);

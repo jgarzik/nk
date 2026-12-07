@@ -28,9 +28,11 @@ points to the design document that holds the mechanism.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
-     entry; carried inward as `Requestor<'s>`, scoped `User*<'s>` handles,
-     owned captures, and `Granted<T, R>`. Mode is a `Requestor`, never an
-     integer.
+     entry; carried inward as `Requestor<'s>` (bound to entry address space),
+     scoped `User*<'s>` handles, owned captures, `Granted<T, R>`, and typed
+     `NtResult` (`Result<NtSuccess, NtError>`). Mode is a `Requestor` or
+     `PreviousMode`, never a raw integer (`mode_lowering == 0` across every
+     production subsystem).
    - **Drivers (`ASSUMED`):** discharged at the `extern "C"` export by naming
      the WDK contract clause; carried inward as typed raw handles or `ObRef<T>`,
      never `&T` over driver-writable memory. Generated export thunks arm
@@ -43,15 +45,19 @@ points to the design document that holds the mechanism.
    - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
      private `kernel/export/shims.rs`, `#![deny(deprecated)]` on separated
      export shims with `#[allow(deprecated)]` restricted to generated thunks,
-     non-lowering APIs), `tools/unsafe_audit_gate.py` (`mode_lowering` /
-     `ignored_user_params` ratchets), `doc/design/image.md`, and
+     non-lowering APIs), single-source `SyscallArg` service table with exact
+     `argc` verification against `kernel/svc/services.tsv`,
+     `tools/unsafe_audit_gate.py` (`mode_lowering` at 0,
+     `ignored_user_params` ratchet), `doc/design/image.md`, and
      `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
-   valid, zero uninitialised padding, no kernel addresses leaked).
-   - *Enforcer:* compile-time layout and exact-type assertions in the POD
-     defining macros; `doc/design/syscalls.md`.
+   valid, zero uninitialised padding, no raw pointers or kernel addresses
+   leaked — `IntoBytes` is deliberately not implemented for `*const T`/`*mut T`,
+   requiring `UserVa` or `Handle` for user-visible pointers/handles).
+   - *Enforcer:* compile-time layout and exact-type assertions in the `nk-pod`
+     defining macros (plus host `compile_fail` doctests); `doc/design/syscalls.md`.
 
 5. **Foreign memory has no references.** Memory a driver, Ring 3, another
    process, or firmware can mutate concurrently is never accessed through `&T`,
@@ -97,12 +103,18 @@ points to the design document that holds the mechanism.
 8. **Paired operations are scoped.** Prefer locks that own their data (such as
    `hal::interrupt::STATE` owning `arch::LineController` and `hal::pci::CONFIG`
    owning `arch::PciPorts`/ECAM `Mmio`), `#[must_use]` `Drop` guards (`!Send`
-   when CPU- or thread-affine), closure scopes (`arch::firmware_call`),
-   non-`Copy` witnesses (`arch::IrqMask`), explicit-commit owners
-   (`mm::io::IoMapping`, `mm::pool::{PoolBox, PoolArc, PoolVec}`), or typestates
-   (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
-   - *Enforcer:* compiler/clippy `must_use` diagnostics and lock/IRQL rank
-     checks; `doc/LOCKING.md`.
+   when CPU- or thread-affine, such as `arch::InterruptsOff` and `ke::irql::Raised`),
+   closure scopes (`arch::firmware_call`, `ps::process::with_attached_process`
+   yielding `!Send + !Sync` `Attached<'a>`), non-`Copy` witnesses (`arch::IrqMask`,
+   `ke::thread::CurrentThread`, `ps::process::CurrentProcess` refusing DPC/ISR),
+   capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
+   `mm::stack::KernelStack`, aligned `arch::XSaveArea`, `mm::io::IoMapping`,
+   `mm::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
+   `svc::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
+   typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
+   - *Enforcer:* compiler/clippy `must_use` diagnostics, `arch::set_irql`
+     confinement in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
+     `doc/LOCKING.md`.
 
 9. **User-reachable code does not panic and does not allocate infallibly.** A
    kernel panic is a bugcheck; Ring 3 must not hold a DoS lever via unchecked
@@ -131,13 +143,14 @@ points to the design document that holds the mechanism.
     MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`
     through bounded `Mmio` / `IoMapping` capabilities using volatile raw
     operations; `#[cfg(target_arch)]` is confined to `kernel/arch/` and
-    `kernel/selftest/`. Pure `lib/` crates use `#![forbid(unsafe_code)]`; where
-    a `lib/` crate requires `unsafe` (such as intrusive queues or the arena
-    heap), confine it to the minimum required modules with `#[deny(unsafe_code)]`
-    on the rest of the crate. Every zero-unsafe leaf file carries
-    `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]`; every production file
-    containing `unsafe` is listed in the shrinking manifest
-    `tools/unsafe_tcb.txt`.
+    `kernel/selftest/`; raw `arch::set_irql` is confined to `kernel/arch/`,
+    `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`). Pure `lib/` crates
+    use `#![forbid(unsafe_code)]`; where a `lib/` crate requires `unsafe`
+    (such as intrusive queues or the arena heap), confine it to the minimum
+    required modules with `#[deny(unsafe_code)]` on the rest of the crate.
+    Every zero-unsafe leaf file carries `#![deny(unsafe_code)]` or
+    `#![forbid(unsafe_code)]`; every production file containing `unsafe` is
+    listed in the shrinking manifest `tools/unsafe_tcb.txt`.
     - *Enforcer:* rustc `static_mut_refs` / `unsafe_code` lints and
       `tools/unsafe_audit_gate.py` (`make unsafe-check`).
 

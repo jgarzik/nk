@@ -443,7 +443,7 @@ fn no_notification_states() -> Result<(), &'static str> {
             if crate::svc::zw::ZwQueryWnfStateData(
                 &raw const name,
                 core::ptr::null(),
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 &raw mut stamp,
                 data.as_mut_ptr().cast(),
                 &raw mut size,

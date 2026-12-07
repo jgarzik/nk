@@ -15,6 +15,14 @@ pub enum Mode {
     User,
 }
 
+impl Mode {
+    /// Convert a boolean `is_kernel` flag into the corresponding handle-table mode.
+    #[inline(always)]
+    pub const fn from_kernel(is_kernel: bool) -> Self {
+        if is_kernel { Self::Kernel } else { Self::User }
+    }
+}
+
 /// What a handle is, besides its access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {

@@ -21,7 +21,6 @@ use crate::svc::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::MessageId;
 use nk_ntabi::alpc::*;
@@ -43,7 +42,7 @@ pub(crate) fn connect_port(
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     connect_port_inner(
         rq,
         port_handle,
@@ -70,7 +69,7 @@ fn connect_port_inner(
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let qos_imp = match security_qos.read_opt()? {
         Some(q) if q.Length >= 8 => q.ImpersonationLevel,
         _ => nk_alpc::SECURITY_IMPERSONATION,
@@ -98,7 +97,7 @@ fn connect_port_inner(
         let sec_ref = handle::lookup::<
             crate::mm::section::Section,
             crate::mm::section::SectionMapReadWrite,
-        >(nk_ntabi::ob::Handle::from_raw(pv.SectionHandle), rq)?
+        >(pv.SectionHandle, rq)?
         .into_inner();
         let sec_offset = u64::from(pv.SectionOffset);
         let pending_view = view::map_view_in_current_pending(
@@ -107,7 +106,7 @@ fn connect_port_inner(
             pv.ViewSize as u64,
             PAGE_READWRITE,
         )?;
-        pv.ViewBase = super::attr::pending_view_ptr(&pending_view);
+        pv.ViewBase = super::attr::pending_view_va(&pending_view);
         pv.ViewSize = pending_view.size();
         let csize_usize = pending_view.size();
         mapped_view = Some((pv, pending_view));
@@ -148,7 +147,7 @@ fn connect_port_inner(
                     .and_then(|meta| meta.sections.iter().find(|s| s.id == sec_id))
                     .map_or(0u64, |s| s.remote_view_base);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
-                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_usize);
+                pv.ViewRemoteBase = UserVa::from_usize(remote_usize);
                 let _ = client_view_out.write(*pv);
             }
             if let Some(ref mut out) = conn_info_out {
@@ -173,11 +172,13 @@ fn connect_port_inner(
             if let Some((_, pending_view)) = mapped_view {
                 let _ = pending_view.commit();
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        Some(KernelReplyOutcome::Refused { .. }) => Err(STATUS_PORT_CONNECTION_REFUSED),
-        Some(KernelReplyOutcome::Canceled) => Err(STATUS_CANCELLED),
-        _ => Err(STATUS_PORT_DISCONNECTED),
+        Some(KernelReplyOutcome::Refused { .. }) => {
+            Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
+        }
+        Some(KernelReplyOutcome::Canceled) => Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
+        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED)),
     }
 }
 
@@ -190,7 +191,7 @@ pub(crate) fn create_port(
     max_connection_info_length: u32,
     max_message_length: u32,
     _max_pool_usage: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let max_len = (usize::try_from(max_message_length).unwrap_or(256))
         .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
@@ -204,7 +205,7 @@ pub(crate) fn request_wait_reply_port<'s>(
     port_handle: Handle,
     request_message: UserIn<'s, PORT_MESSAGE>,
     reply_message: UserMsgOut<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     send_wait_receive_core(
         rq,
@@ -224,10 +225,10 @@ pub(crate) fn request_wait_reply_port<'s>(
 pub(crate) fn reply_wait_receive_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: UserOut<'s, *mut c_void>,
+    port_context: UserOut<'s, UserVa>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
     receive_message: UserMsgOut<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     reply_wait_receive_port_ex(
         rq,
         port_handle,
@@ -243,11 +244,11 @@ pub(crate) fn reply_wait_receive_port<'s>(
 pub(crate) fn reply_wait_receive_port_ex<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: UserOut<'s, *mut c_void>,
+    port_context: UserOut<'s, UserVa>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
     receive_message: UserMsgOut<'s>,
     timeout: UserIn<'s, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     let flags = if reply_message.is_null() {
         ALPC_MSGFLG_LPC_MODE
@@ -275,9 +276,9 @@ pub(crate) fn listen_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
     connection_request: UserMsgOut<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if connection_request.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     loop {
@@ -301,7 +302,7 @@ pub(crate) fn listen_port<'s>(
                 msg.expects_reply,
                 msg.sender.take(),
             );
-            return Ok(STATUS_SUCCESS);
+            return Ok(NtSuccess::SUCCESS);
         }
     }
 }
@@ -317,14 +318,14 @@ pub(crate) fn accept_connect_port(
     accept_connection: u8,
     _server_view: UserInOut<'_, PORT_VIEW>,
     _client_view: UserOut<'_, REMOTE_PORT_VIEW>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if connection_request.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (hdr, reply_payload) = capture_port_message(connection_request)?;
     let (caller_pid, _) = current_ids();
     let Some(conn_port) = lookup_delivered_connect_port(hdr.MessageId, caller_pid) else {
-        return Err(STATUS_REPLY_MESSAGE_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_REPLY_MESSAGE_MISMATCH));
     };
     let accept_res = {
         let mut st = STATE.lock();
@@ -347,19 +348,16 @@ pub(crate) fn accept_connect_port(
             remove_delivered_sender(hdr.MessageId);
             pair
         }
-        Err(e) => return Err(alpc_err(e)),
+        Err(e) => return Err(alpc_err(e).into()),
     };
     finish_accept_server_port(rq, srv_opt, port_handle, 0, ready_wake)
 }
 
 /// `NtCompleteConnectPort` (1 arg): legacy LPC completion (no-op once
 /// `NtAcceptConnectPort` has woken the client).
-pub(crate) fn complete_connect_port(
-    rq: &Requestor<'_>,
-    port_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn complete_connect_port(rq: &Requestor<'_>, port_handle: Handle) -> NtResult {
     ref_port(rq, port_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSecureConnectPort` (9 args): legacy LPC connect with optional server SID
@@ -376,7 +374,7 @@ pub(crate) fn secure_connect_port(
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let req_sid = if required_server_sid.is_null() {
         None
     } else {
@@ -433,7 +431,8 @@ pub unsafe extern "C" fn LpcRequestPort(
         UserIn::null(&rq),
         UserOut::null(&rq),
     ) {
-        Ok(st) | Err(st) => st,
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
     }
 }
 
@@ -485,7 +484,8 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
         to,
         UserOut::null(&rq),
     ) {
-        Ok(st) | Err(st) => st,
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
     }
 }
 
@@ -498,7 +498,7 @@ pub(crate) fn create_waitable_port(
     max_connection_info_length: u32,
     max_message_length: u32,
     max_pool_usage: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     create_port(
         rq,
         port_handle,
@@ -515,7 +515,7 @@ pub(crate) fn reply_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
     reply_message: UserIn<'s, PORT_MESSAGE>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     send_wait_receive_core(
         rq,

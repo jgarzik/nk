@@ -11,7 +11,7 @@ use nk_ntabi::io::{KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::se::{
     ACCESS_STATE, AUX_ACCESS_DATA, SE_ADT_PARAMETER_ARRAY, SE_MAX_AUDIT_PARAMETERS,
 };
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// [`SeOpenObjectAuditAlarm`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seopenobjectauditalarm):
 /// audit the opening of an object, if that is to be audited. It is
@@ -441,9 +441,9 @@ pub fn close_object_audit_alarm(
     _subsystem_name: crate::svc::capture::Unsupported,
     _handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     check_audit_privilege(rq)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
@@ -454,9 +454,9 @@ pub fn delete_object_audit_alarm(
     _subsystem_name: crate::svc::capture::Unsupported,
     _handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     check_audit_privilege(rq)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
@@ -469,9 +469,9 @@ pub fn privilege_object_audit_alarm(
     _desired_access: u32,
     _privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     check_audit_privilege(rq)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
@@ -483,7 +483,7 @@ pub fn privileged_service_audit_alarm(
     _client_token: nk_ntabi::ob::Handle,
     _privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     check_audit_privilege(rq)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

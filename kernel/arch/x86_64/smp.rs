@@ -268,7 +268,7 @@ pub fn start(number: usize, apic_id: u64, stack_top: u64) {
         patch(
             trampoline,
             &raw const nk_ap_cr3,
-            super::kernel_address_space(),
+            super::kernel_address_space_pa(),
         );
         patch(trampoline, &raw const nk_ap_stack, stack_top);
         patch(

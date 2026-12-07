@@ -53,8 +53,8 @@ impl RmMessage {
                 Type: 0,
                 DataInfoOffset: 0,
                 ClientId: nk_ntabi::user::CLIENT_ID {
-                    UniqueProcess: core::ptr::null_mut(),
-                    UniqueThread: core::ptr::null_mut(),
+                    UniqueProcess: nk_ntabi::ob::Handle::NULL,
+                    UniqueThread: nk_ntabi::ob::Handle::NULL,
                 },
                 MessageId: 0,
                 _pad: 0,
@@ -431,7 +431,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
 
         let msg_type = recv_hdr.Type & 0xFF;
         let data_len = recv_payload.len().min(RM_BUF_PAYLOAD);
-        let client_pid = recv_hdr.ClientId.UniqueProcess.addr();
+        let client_pid = recv_hdr.ClientId.UniqueProcess.as_usize();
 
         match msg_type {
             nk_ntabi::alpc::LPC_CONNECTION_REQUEST => {
@@ -439,7 +439,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                     kprintln!(
                         "se-rm: connect pid={} tid={} len={} data={:02x?}",
                         client_pid,
-                        recv_hdr.ClientId.UniqueThread.addr(),
+                        recv_hdr.ClientId.UniqueThread.as_usize(),
                         data_len,
                         &recv_payload[..data_len.min(32)]
                     );
@@ -448,7 +448,8 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 match alpc::accept_kernel_connect(&rq, None, &recv_hdr, recv_payload, accept) {
                     Ok(Some(comm_h)) if accept => {
                         let comp = match alpc::complete_connect_port(&rq, comm_h) {
-                            Ok(s) | Err(s) => s,
+                            Ok(s) => s.as_raw(),
+                            Err(e) => e.as_raw(),
                         };
                         if crate::kd::trace_miss() {
                             kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");

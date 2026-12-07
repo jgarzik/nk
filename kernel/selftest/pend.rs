@@ -430,7 +430,8 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 file::Buffer::NONE,
                 &crate::svc::capture::Requestor::kernel(),
             ) {
-                Ok(s) | Err(s) => s,
+                Ok(s) => s.as_raw(),
+                Err(e) => e.as_raw(),
             };
             (*ctx).dispatch_status.store(st, Ordering::Release);
             (*ctx).worker_exiting.store(true, Ordering::Release);
@@ -509,7 +510,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
             let st = crate::svc::nt::NtDeviceIoControlFile(
                 nk_ntabi::ob::Handle::from_u64((*ctx).handle),
                 nk_ntabi::ob::Handle::NULL,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 &raw mut (*ctx).iosb,
                 code(HOLD),
@@ -566,7 +567,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
     let cancel_st = unsafe {
         crate::svc::nt::NtCancelSynchronousIoFile(
             nk_ntabi::ob::Handle::from_raw(th_handle as *mut c_void),
-            &raw mut ctx.iosb,
+            (&raw mut ctx.iosb).cast(),
             &raw mut cancel_iosb,
         )
     };

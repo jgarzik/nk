@@ -484,7 +484,7 @@ pub fn create_process_with_params_as(
     let peb_bit_field = if parent.is_system() { 0x42 } else { 0 };
 
     // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_ref`.
-    let (peb_va, params_va) = super::process::with_attached_process(&proc_ref, || {
+    let (peb_va, params_va) = super::process::with_attached_process(&proc_ref, |_| {
         // SAFETY: attached to `proc_ref`'s live address space.
         unsafe {
             create_peb_in_attached(
@@ -556,8 +556,8 @@ pub fn create_process_with_params_as(
         _pad0: 0,
         ParentProcessId: core::ptr::without_provenance_mut(parent_pid as usize),
         CreatingThreadId: CLIENT_ID {
-            UniqueProcess: super::process::PsGetCurrentProcessId(),
-            UniqueThread: super::process::PsGetCurrentThreadId(),
+            UniqueProcess: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentProcessId()),
+            UniqueThread: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentThreadId()),
         },
         FileObject: core::ptr::null_mut(),
         ImageFileName: &raw mut img_us,
@@ -714,7 +714,7 @@ pub fn create_thread(
 
         // Attach to `process` to allocate user stack + guard + TEB + initial CONTEXT.
         let setup: Result<(u64, u64, u64), NTSTATUS> =
-            super::process::with_attached_process(process, || {
+            super::process::with_attached_process(process, |_| {
                 let mut stack_alloc_va: Option<u64> = None;
                 let mut teb_alloc_va: Option<u64> = None;
                 let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
@@ -758,8 +758,8 @@ pub fn create_thread(
                         core::ptr::with_exposed_provenance_mut(commit_lo as usize);
                     teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
                     let cid = CLIENT_ID {
-                        UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
-                        UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
+                        UniqueProcess: nk_ntabi::ob::Handle::from_u64(pid),
+                        UniqueThread: nk_ntabi::ob::Handle::from_u64(tid),
                     };
                     teb.ClientId = cid;
                     teb.RealClientId = cid;
@@ -1162,7 +1162,7 @@ pub fn update_peb_session_id(proc: &super::process::Process, session_id: u32) {
     if peb_va == 0 {
         return;
     }
-    super::process::with_attached_process(proc, || {
+    super::process::with_attached_process(proc, |_| {
         let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
         let bytes = session_id.to_le_bytes();
         if let Some(dst) = crate::mm::user::UserRange::from_allocation(field_va, bytes.len()) {

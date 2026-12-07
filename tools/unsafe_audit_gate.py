@@ -102,6 +102,8 @@ CFG_TARGET_ARCH_RE = re.compile(
     r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
     re.DOTALL,
 )
+ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
+ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/kd/mod.rs"})
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsvc::(?:zw|nt|zw_export|nt_export)\b"
     r"|\bsvc::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
@@ -516,6 +518,29 @@ def count_unsafe_stmts(code: str) -> int:
     return total
 
 
+EXTERN_BLOCK_RE = re.compile(r"\b(?:unsafe\s+)?extern\s+\"[^\"]+\"\s*\{")
+
+
+def mask_extern_abi_signatures(code: str, fn_defs: list) -> str:
+    """Mask `extern \"C\"` fn signatures (not bodies) and `extern \"C\" { ... }` blocks.
+
+    Used for `mode_lowering` so Windows DDI exports (which must accept raw
+    `KPROCESSOR_MODE: i8` on the C ABI) are excluded while interior functions,
+    struct fields, `Mode::Kernel`, and `.raw_mode()`/`.handle_mode()` inside
+    any body remain counted.
+    """
+    spans: list[tuple[int, int]] = []
+    for m, _args, brace, _body_end in fn_defs:
+        if m.group("extern"):
+            spans.append((m.start(), brace))
+    for m in EXTERN_BLOCK_RE.finditer(code):
+        brace = m.end() - 1
+        end = match_delim(code, brace, "{", "}")
+        if end != -1:
+            spans.append((m.start(), end + 1))
+    return mask_spans(code, spans)
+
+
 def iter_fn_defs(code: str):
     """Yield `(match, args_str, body_start, body_end)` for every fn definition in `code`."""
     for m in FN_HEAD_RE.finditer(code):
@@ -667,10 +692,13 @@ def measure_metrics(
         prod_raw = mask_spans(raw, spans)
 
         c = prod_counts[sub]
+        fn_defs = list(iter_fn_defs(code))
         c["unsafe_stmts"] += count_unsafe_stmts(code)
         c["unsafe_impl_send_sync"] += len(UNSAFE_SEND_SYNC_RE.findall(code))
         c["missing_invariants"] += count_missing_invariants(prod_raw, code)
-        c["mode_lowering"] += len(MODE_LOWERING_RE.findall(code))
+        c["mode_lowering"] += len(
+            MODE_LOWERING_RE.findall(mask_extern_abi_signatures(code, fn_defs))
+        )
         c["dot_body"] += len(re.findall(r"\.body\(\)", code))
         c["provenance"] += len(PROVENANCE_RE.findall(code))
         c["ignored_user_params"] += len(IGNORED_USER_PARAM_RE.findall(code))
@@ -678,7 +706,6 @@ def measure_metrics(
         c["atomics"] += len(atomic_matches)
         c["seq_cst"] += len(SEQCST_RE.findall(_mask_use_stmts(code)))
 
-        fn_defs = list(iter_fn_defs(code))
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
             is_extern = bool(m.group("extern"))
@@ -1055,6 +1082,32 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
             errors.append(
                 f"arch-cfg: `{rel.as_posix()}:{lineno}` uses `cfg(target_arch)` "
                 "outside `kernel/arch/`"
+            )
+    return errors
+
+
+def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`)."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] in ("arch", "ke"):
+            continue
+        if rel_str in ARCH_SET_IRQL_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in ARCH_SET_IRQL_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"set-irql-confinement: `{rel_str}:{lineno}` calls `set_irql(...)` "
+                "outside `kernel/ke/` (use `ke::irql::raise_to` or `ke::irql::at` instead)"
             )
     return errors
 
@@ -1519,6 +1572,7 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))

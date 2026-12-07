@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
+use nk_ntabi::status::{NtResult, NtSuccess};
 
 static CONSOLE: SpinLock<console::ConsoleHub> =
     SpinLock::new(Rank::Console, console::ConsoleHub::new());
@@ -570,7 +571,7 @@ pub fn halt() -> ! {
 pub(crate) fn display_string(
     _rq: &crate::svc::capture::Requestor<'_>,
     string: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let wide = string.capture_unicode_string()?;
     let text: alloc::string::String = char::decode_utf16(wide.iter().copied())
         .map(|r| r.unwrap_or('?'))
@@ -579,14 +580,14 @@ pub(crate) fn display_string(
     if !text.is_empty() {
         print(format_args!("{text}"));
     }
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtDrawText`: draw native boot-time text (routed to the diagnostic console via `display_string`).
 pub(crate) fn draw_text(
     rq: &crate::svc::capture::Requestor<'_>,
     text: crate::svc::capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     display_string(rq, text)
 }
 
@@ -596,11 +597,11 @@ pub(crate) fn query_debug_filter_state(
     rq: &crate::svc::capture::Requestor<'_>,
     component_id: u32,
     level: u32,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     if dbgprint_user() && rq.is_user() {
-        return Ok(1);
+        return Ok(nk_ntabi::nt_ok!(1));
     }
-    Ok(i32::from(crate::rtl::print::debug_filter_passes(
+    NtSuccess::from_status(i32::from(crate::rtl::print::debug_filter_passes(
         component_id,
         level,
     )))
@@ -613,11 +614,11 @@ pub(crate) fn set_debug_filter_state(
     component_id: u32,
     level: u32,
     state: u8,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq) {
-        return Err(nk_ntabi::status::STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED));
     }
-    Ok(crate::rtl::print::DbgSetDebugFilterState(
+    NtSuccess::from_status(crate::rtl::print::DbgSetDebugFilterState(
         component_id,
         level,
         state,
@@ -634,6 +635,8 @@ pub(crate) fn system_debug_control(
     _output_buffer: crate::svc::capture::Unsupported,
     _output_buffer_length: u32,
     _return_length: crate::svc::capture::Unsupported,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
-    Err(nk_ntabi::status::STATUS_DEBUGGER_INACTIVE)
+) -> NtResult {
+    Err(nk_ntabi::nt_err!(
+        nk_ntabi::status::STATUS_DEBUGGER_INACTIVE
+    ))
 }

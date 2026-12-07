@@ -10,16 +10,15 @@ use crate::svc::{self, MAX_SYSCALL_ARGS, capture};
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use nk_ntabi::io::USER_MODE;
-use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::x64::{
     CONTEXT, CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER,
     CONTEXT_SEGMENTS, KEXCEPTION_FRAME, KTRAP_FRAME,
 };
+use nk_ntabi::seh::{EXCEPTION_RECORD, USER_EXCEPTION_RECORD};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE,
-    STATUS_NO_CALLBACK_ACTIVE, STATUS_PRIVILEGED_INSTRUCTION, STATUS_STACK_OVERFLOW,
-    STATUS_SUCCESS,
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER,
+    STATUS_INVALID_SYSTEM_SERVICE, STATUS_NO_CALLBACK_ACTIVE, STATUS_PRIVILEGED_INSTRUCTION,
+    STATUS_STACK_OVERFLOW,
 };
 use nk_ntabi::thread as thread_layout;
 
@@ -570,10 +569,6 @@ fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
 /// excludes IOPL, NT, VM, VIF, VIP and reserved bits).
 const USER_EFLAGS_MASK: u32 = 0x0025_0DD5;
 
-/// Safe `MXCSR` mask: exception flags, masks, rounding control, FTZ (excludes
-/// reserved upper 16 bits and DAZ bit 6 so `ldmxcsr` can never `#GP`).
-const SAFE_MXCSR_MASK: u32 = 0xFFBF;
-
 /// `STATUS_STACK_BUFFER_OVERRUN`: Windows `__fastfail` (`int 0x29`) code.
 const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 
@@ -689,7 +684,7 @@ impl<'a> UserFrame<'a> {
             ef.R15 = c.R15;
         }
         if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
-            tf.MxCsr = c.MxCsr & SAFE_MXCSR_MASK;
+            tf.MxCsr = c.MxCsr & super::xstate::mxcsr_mask();
             tf.Xmm0 = c.FltSave.XmmRegisters[0];
             tf.Xmm1 = c.FltSave.XmmRegisters[1];
             tf.Xmm2 = c.FltSave.XmmRegisters[2];
@@ -727,10 +722,10 @@ fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
     Some(writer.new_sp())
 }
 
-/// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `EXCEPTION_RECORD`)
+/// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `USER_EXCEPTION_RECORD`)
 /// onto the user stack below `sp`, returning the new aligned `RSP`.
-fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<EXCEPTION_RECORD>();
+fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &USER_EXCEPTION_RECORD) -> Option<u64> {
+    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<USER_EXCEPTION_RECORD>();
     let writer = crate::mm::user::UserStackWriter::reserve(sp, frame_bytes)?;
     writer.write_pod(0, ctx).ok()?;
     writer
@@ -772,17 +767,13 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
     true
 }
 
-fn continue_with_context(
-    rq: &capture::Requestor<'_>,
-    ctx: &CONTEXT,
-    test_alert: bool,
-) -> Result<NTSTATUS, NTSTATUS> {
+fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert: bool) -> NtResult {
     // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
     // frame so Ring 0 `iretq` can never `#GP` with user GS active.
     if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
         && (!is_valid_user_va(ctx.Rip) || !is_valid_user_va(ctx.Rsp))
     {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -793,7 +784,7 @@ fn continue_with_context(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
@@ -805,7 +796,7 @@ fn continue_with_context(
         let _ = crate::ke::apc::test_alert(rq);
     }
     thread::set_force_iret(true);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
@@ -814,9 +805,9 @@ pub fn continue_thread(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     test_alert: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
     continue_with_context(rq, &ctx, test_alert != 0)
@@ -827,21 +818,13 @@ pub fn continue_thread(
 pub fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
-    continue_argument: capture::UserInBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+    continue_argument: capture::UserContinueArg<'_>,
+) -> NtResult {
     if context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
-    let test_alert = match continue_argument.addr() {
-        0 => false,
-        1 => true,
-        _ => {
-            let arg = continue_argument.read::<KCONTINUE_ARGUMENT>()?;
-            (arg.ContinueFlags & KCONTINUE_FLAG_TEST_ALERT) != 0
-                || arg.ContinueType == KCONTINUE_APC
-        }
-    };
+    let test_alert = continue_argument.test_alert()?;
     continue_with_context(rq, &ctx, test_alert)
 }
 
@@ -852,9 +835,9 @@ pub fn raise_exception(
     exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
     context_record: capture::UserIn<'_, CONTEXT>,
     first_chance: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if exception_record.is_null() || context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let exc = exception_record.read()?;
     if crate::kd::trace_miss() {
@@ -875,11 +858,11 @@ pub fn raise_exception(
             exc.ExceptionAddress.addr()
         );
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     let Some(sysdll) = current_sysdll() else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -890,11 +873,20 @@ pub fn raise_exception(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &exc) else {
+    let user_exc = USER_EXCEPTION_RECORD {
+        ExceptionCode: exc.ExceptionCode,
+        ExceptionFlags: exc.ExceptionFlags,
+        ExceptionRecord: capture::UserVa::from_usize(exc.ExceptionRecord.addr()),
+        ExceptionAddress: capture::UserVa::from_usize(exc.ExceptionAddress.addr()),
+        NumberParameters: exc.NumberParameters,
+        __unusedAlignment: 0,
+        ExceptionInformation: exc.ExceptionInformation,
+    };
+    let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &user_exc) else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
@@ -905,7 +897,7 @@ pub fn raise_exception(
         frame.redirect_to(sysdll.ki_user_exception_dispatcher, new_rsp);
     }
     thread::set_force_iret(true);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10's `cmp al, 0x1f; ja`).
@@ -924,7 +916,7 @@ struct CallbackFrame {
     /// Saved `active_ef` of the syscall that invoked `KeUserModeCallback`.
     saved_ef: u64,
     /// Saved `PreviousMode` at the time of `KeUserModeCallback`.
-    saved_prev_mode: i8,
+    saved_prev_mode: capture::PreviousMode,
     _pad: [u8; 7],
     /// Output buffer pointer returned by `NtCallbackReturn`.
     out_buffer: *mut c_void,
@@ -1077,7 +1069,7 @@ pub unsafe extern "C" fn KeUserModeCallback(
         prev: thread::callback_frame().cast::<CallbackFrame>(),
         saved_tf: tf_ptr,
         saved_ef: ef_ptr,
-        saved_prev_mode: thread::ExGetPreviousMode(),
+        saved_prev_mode: thread::previous_mode(),
         _pad: [0; 7],
         out_buffer: core::ptr::null_mut(),
         out_length: 0,
@@ -1256,7 +1248,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
         let old_ef = thread::swap_active_ef(ef.addr() as u64);
         thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER).write(nr);
         thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(arg0);
-        let old_mode = thread::set_previous_mode(USER_MODE);
+        let old_mode = thread::set_previous_mode(capture::PreviousMode::User);
         (old_tf, old_ef, old_mode)
     };
 
@@ -1510,11 +1502,11 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         return terminate_user_trap(frame, code as NTSTATUS);
     };
     let ctx = trap::context_of(frame);
-    let mut exc = EXCEPTION_RECORD {
+    let mut exc = USER_EXCEPTION_RECORD {
         ExceptionCode: code,
         ExceptionFlags: 0,
-        ExceptionRecord: core::ptr::null_mut(),
-        ExceptionAddress: core::ptr::with_exposed_provenance_mut(frame.rip as usize),
+        ExceptionRecord: capture::UserVa::NULL,
+        ExceptionAddress: capture::UserVa::from_u64(frame.rip),
         NumberParameters: parameters.len().min(15) as u32,
         __unusedAlignment: 0,
         ExceptionInformation: [0; 15],

@@ -162,7 +162,7 @@ crate::impl_pod_struct!(JobExtendedLimits {
     peak_job_memory_used: usize,
 });
 
-crate::impl_pod_struct!(JobAssociateCompletionPort {
+crate::impl_from_bytes_struct!(JobAssociateCompletionPort {
     completion_key: *mut c_void,
     completion_port: *mut c_void,
 });
@@ -524,7 +524,7 @@ pub(crate) fn create_job_object(
     job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => (
@@ -547,7 +547,7 @@ pub(crate) fn create_job_object(
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
@@ -585,9 +585,9 @@ pub(crate) fn create_job_object(
     )?;
     pending.publish_to(job_handle)?;
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -597,7 +597,7 @@ pub(crate) fn open_job_object(
     job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -605,7 +605,7 @@ pub(crate) fn open_job_object(
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = ob::open_by_name_typed::<Job>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -625,7 +625,7 @@ pub(crate) fn open_job_object(
         kernel_handle,
     )?;
     pending.publish_to(job_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAssignProcessToJobObject`: assign `process_handle` to `job_handle`.
@@ -633,13 +633,13 @@ pub(crate) fn assign_process_to_job_object(
     rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let job_ref = handle::lookup::<Job, JobAssignProcess>(job_handle, rq)?;
     let proc_ref = handle::lookup::<super::process::Process, super::process::ProcessAssignJob>(
         process_handle,
         rq,
     )?;
-    Ok(assign_process(&job_ref, &proc_ref))
+    NtSuccess::from_status(assign_process(&job_ref, &proc_ref))
 }
 
 /// `NtQueryInformationJobObject` (5 args, 1 stack).
@@ -650,7 +650,7 @@ pub(crate) fn query_information_job_object(
     mut info: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let job_ref = if job_handle.is_null() {
         super::process::CurrentProcess::get()
             .and_then(|cp| cp.with(super::process::Process::reference_job))
@@ -664,14 +664,14 @@ pub(crate) fn query_information_job_object(
         length: u32,
         mut info: UserOutBuf<'_>,
         return_length: UserOut<'_, u32>,
-    ) -> Result<NTSTATUS, NTSTATUS> {
+    ) -> NtResult {
         let needed = size_of::<T>() as u32;
         let _ = return_length.write_opt(needed);
         if length < needed {
-            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+            return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
         info.write(value)?;
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     }
 
     match info_class {
@@ -720,7 +720,7 @@ pub(crate) fn query_information_job_object(
                 let count = inner.member_pids.len();
                 let needed = (8 + count * size_of::<usize>()) as u32;
                 let out_res = if length < 8 {
-                    Err(STATUS_INFO_LENGTH_MISMATCH)
+                    Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))
                 } else {
                     let max_fit = ((length as usize) - 8) / size_of::<usize>();
                     let fit = count.min(max_fit);
@@ -733,7 +733,7 @@ pub(crate) fn query_information_job_object(
                             }
                             Ok((out, fit))
                         }
-                        Err(_) => Err(STATUS_INSUFFICIENT_RESOURCES),
+                        Err(_) => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
                     }
                 };
                 (count, needed, out_res)
@@ -742,16 +742,16 @@ pub(crate) fn query_information_job_object(
             let (out, fit) = out_res?;
             info.copy_from_slice(&out)?;
             Ok(if fit < count {
-                STATUS_MORE_ENTRIES
+                NtSuccess::MORE_ENTRIES
             } else {
-                STATUS_SUCCESS
+                NtSuccess::SUCCESS
             })
         }
         JOB_OBJECT_GROUP_INFORMATION => write_pod(0u16, length, info, return_length),
         JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => {
             write_pod([0u8; 16], length, info, return_length)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -762,36 +762,36 @@ pub(crate) fn set_information_job_object(
     info_class: u32,
     info: UserInBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let job_ref = handle::lookup::<Job, JobSetAttributes>(job_handle, rq)?;
     match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobBasicLimits>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let lim = info.read::<JobBasicLimits>()?;
             job_ref.inner.lock().extended_limits.basic = lim;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobExtendedLimits>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let lim = info.read::<JobExtendedLimits>()?;
             job_ref.inner.lock().extended_limits = lim;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = info.read::<u32>()?;
             job_ref.inner.lock().ui_restrictions = val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if length as usize != size_of::<JobAssociateCompletionPort>() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let assoc = info.read::<JobAssociateCompletionPort>()?;
             let binding = if assoc.completion_port.is_null() {
@@ -811,12 +811,12 @@ pub(crate) fn set_information_job_object(
             };
             let old = core::mem::replace(&mut job_ref.inner.lock().iocp, binding);
             drop(old);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         JOB_OBJECT_END_OF_JOB_TIME_INFORMATION
         | JOB_OBJECT_SECURITY_LIMIT_INFORMATION
-        | JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(STATUS_SUCCESS),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        | JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(NtSuccess::SUCCESS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -833,10 +833,10 @@ pub(crate) fn terminate_job_object(
     rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let job_ref = handle::lookup::<Job, JobTerminate>(job_handle, rq)?;
     job_ref.terminate_members(exit_status);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
@@ -845,7 +845,7 @@ pub(crate) fn is_process_in_job(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     job_handle: nk_ntabi::ob::Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let proc_ref = handle::lookup_any::<super::process::Process, super::process::ProcessQueryAny>(
         process_handle,
         rq,
@@ -858,11 +858,13 @@ pub(crate) fn is_process_in_job(
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
     let Some(assigned) = proc_ref.reference_job() else {
-        return Ok(STATUS_PROCESS_NOT_IN_JOB_CODE);
+        return Ok(nk_ntabi::nt_ok!(STATUS_PROCESS_NOT_IN_JOB_CODE));
     };
     Ok(match job_ref {
-        None => STATUS_PROCESS_IN_JOB_CODE,
-        Some(job_ref) if assigned.as_ptr() == job_ref.as_ptr() => STATUS_PROCESS_IN_JOB_CODE,
-        Some(_) => STATUS_PROCESS_NOT_IN_JOB_CODE,
+        None => nk_ntabi::nt_ok!(STATUS_PROCESS_IN_JOB_CODE),
+        Some(job_ref) if assigned.as_ptr() == job_ref.as_ptr() => {
+            nk_ntabi::nt_ok!(STATUS_PROCESS_IN_JOB_CODE)
+        }
+        Some(_) => nk_ntabi::nt_ok!(STATUS_PROCESS_NOT_IN_JOB_CODE),
     })
 }

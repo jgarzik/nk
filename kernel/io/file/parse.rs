@@ -313,12 +313,7 @@ pub unsafe extern "C" fn parse_device(
     if itself || secure_open {
         // SAFETY: `device` is a live counted device object.
         if let Err(status) = unsafe {
-            ob::check_access(
-                device.cast(),
-                request.desired_access,
-                req_mode.as_i8(),
-                force_check,
-            )
+            ob::check_access(device.cast(), request.desired_access, req_mode, force_check)
         } {
             // SAFETY: the count taken above.
             unsafe { device::dereference(device) };
@@ -1053,7 +1048,7 @@ pub fn open_object_as(
                     ob_attrs,
                     Some(&object::FILE_TYPE),
                     request.desired_access,
-                    rq.mode().as_i8(),
+                    rq.mode(),
                     core::ptr::null_mut(),
                     pkt_ptr.cast(),
                 )

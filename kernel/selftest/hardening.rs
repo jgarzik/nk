@@ -147,7 +147,7 @@ mod x64 {
             .map_err(|_| "failed to create test process")?;
         let proc = proc_ref.as_ptr();
         let mut slot = (Some(f), None);
-        process::with_attached_process(&proc_ref, || {
+        process::with_attached_process(&proc_ref, |_| {
             // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
             unsafe {
                 crate::ke::seh::call(
@@ -328,8 +328,8 @@ mod x64 {
             // SAFETY: valid user slots.
             unsafe {
                 cid_ptr.write(CLIENT_ID {
-                    UniqueProcess: process::PsGetCurrentProcessId(),
-                    UniqueThread: process::PsGetCurrentThreadId(),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentProcessId()),
+                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentThreadId()),
                 });
                 oa_ptr.write(OBJECT_ATTRIBUTES {
                     Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -984,7 +984,9 @@ mod x64 {
                         size_of::<nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS>() as u32;
                     kparams.Length = kparams.MaximumLength;
                     let mut out_u: *mut c_void = core::ptr::null_mut();
-                    let prev = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let prev = crate::ke::thread::set_previous_mode(
+                        crate::svc::capture::PreviousMode::User,
+                    );
                     let st_u = crate::ps::create::PsCaptureUserProcessParameters(
                         &raw mut out_u,
                         (&raw const kparams).cast(),
@@ -1034,7 +1036,9 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let prev2 = crate::ke::thread::set_previous_mode(USER_MODE);
+                    let prev2 = crate::ke::thread::set_previous_mode(
+                        crate::svc::capture::PreviousMode::User,
+                    );
                     let st_ioc_u = crate::io::zwfile::IoCreateFile(
                         &raw mut h_u,
                         0x0010_0000, // SYNCHRONIZE
@@ -1390,7 +1394,7 @@ mod x64 {
                     let got_rb = if s4 == STATUS_SUCCESS {
                         let st_n = crate::svc::nt::NtGetNotificationResourceManager(
                             rm_h,
-                            notif_buf.as_mut_ptr(),
+                            notif_buf.as_mut_ptr().cast(),
                             notif_buf.len() as u32,
                             &raw const timeout_0,
                             &raw mut notif_len,
@@ -1681,7 +1685,7 @@ mod x64 {
                     crate::svc::nt::NtQueryInformationProcess(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         PROCESS_MITIGATION_POLICY_CLASS,
-                        user_page,
+                        user_page.cast(),
                         u32::MAX,
                         core::ptr::null_mut(),
                     )
@@ -2222,7 +2226,11 @@ nk_harden_ss_end:
                 return Err("IoAllocateMdl failed");
             }
             // SAFETY: `m` is a newly allocated unlocked MDL.
-            if unsafe { mdl::probe_and_lock(m, USER_MODE, IO_READ_ACCESS) }.is_err() {
+            if unsafe {
+                mdl::probe_and_lock(m, crate::svc::capture::PreviousMode::User, IO_READ_ACCESS)
+            }
+            .is_err()
+            {
                 // SAFETY: `m` is unlocked.
                 unsafe { mdl::IoFreeMdl(m) };
                 return Err("probe_and_lock(user page) failed");
@@ -2691,7 +2699,7 @@ nk_harden_ss_end:
             let st_q = unsafe {
                 zw::ZwQueryVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
-                    core::ptr::with_exposed_provenance(next_guard as usize),
+                    core::ptr::with_exposed_provenance_mut(next_guard as usize),
                     nk_ntabi::mm::MEMORY_BASIC_INFORMATION_CLASS,
                     mbi.as_mut_ptr().cast(),
                     size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
@@ -2788,7 +2796,7 @@ nk_harden_ss_end:
             // Non-alertable infinite wait via `NtWaitForAlertByThreadId`.
             // SAFETY: null timeout = infinite wait.
             let _ = unsafe {
-                crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null(), core::ptr::null())
+                crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null_mut(), core::ptr::null())
             };
             // If woken for termination, record exit and exit cleanly.
             let st = thread::CurrentThread::current().exit_status();
@@ -2960,7 +2968,7 @@ nk_harden_ss_end:
             crate::svc::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_HIDE_FROM_DEBUGGER_CLASS,
-                &raw mut hide_out,
+                (&raw mut hide_out).cast(),
                 1,
                 core::ptr::null_mut(),
             )
@@ -3016,7 +3024,7 @@ nk_harden_ss_end:
             crate::svc::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_NAME_INFORMATION_CLASS,
-                name_buf.as_mut_ptr(),
+                name_buf.as_mut_ptr().cast(),
                 name_buf.len() as u32,
                 &raw mut ret_len,
             )
@@ -3125,8 +3133,8 @@ nk_harden_ss_end:
             let mut dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
-                SectionHandle: sec_h,
-                ViewBase: core::ptr::null_mut(),
+                SectionHandle: nk_ntabi::ob::Handle::from_raw(sec_h),
+                ViewBase: nk_ntabi::UserVa::NULL,
                 ViewSize: 4096,
             };
             // SAFETY: valid kernel pointer.
@@ -3144,8 +3152,8 @@ nk_harden_ss_end:
             )
             .ok_or("zero PORT_MESSAGE")?;
             forged.MessageId = 0xDEAD_BEEF;
-            forged.ClientId.UniqueProcess = core::ptr::with_exposed_provenance_mut(4);
-            forged.ClientId.UniqueThread = core::ptr::with_exposed_provenance_mut(8);
+            forged.ClientId.UniqueProcess = nk_ntabi::ob::Handle::from_usize(4);
+            forged.ClientId.UniqueThread = nk_ntabi::ob::Handle::from_usize(8);
             // SAFETY: valid kernel pointer.
             if unsafe {
                 crate::svc::nt::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0)
@@ -3723,7 +3731,13 @@ nk_harden_ss_end:
                 let st_q = as_user_mode(|| {
                     // SAFETY: mapped user buffers.
                     unsafe {
-                        crate::svc::nt::NtQueryInformationTransaction(tx_h, 0, tx_info, 24, tx_ret)
+                        crate::svc::nt::NtQueryInformationTransaction(
+                            tx_h,
+                            0,
+                            tx_info.cast(),
+                            24,
+                            tx_ret,
+                        )
                     }
                 });
                 let st_commit = as_user_mode(|| crate::svc::nt::NtCommitTransaction(tx_h, 0));
@@ -3946,7 +3960,7 @@ nk_harden_ss_end:
                     crate::svc::nt::NtQueryInformationJobObject(
                         job_q_h,
                         1,
-                        acct_buf,
+                        acct_buf.cast(),
                         48,
                         core::ptr::null_mut(),
                     )
@@ -3965,7 +3979,7 @@ nk_harden_ss_end:
             });
             let st_set_deny = as_user_mode(|| {
                 // SAFETY: `acct_buf` is mapped user memory.
-                unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf, 4) }
+                unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf.cast(), 4) }
             });
             let st_term_deny = as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_q_h, 0));
             if st_assign_deny != STATUS_ACCESS_DENIED
@@ -4467,8 +4481,12 @@ nk_harden_ss_end:
                 unsafe {
                     info_ptr.write(nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
                         ClientId: nk_ntabi::user::CLIENT_ID {
-                            UniqueProcess: crate::ps::process::PsGetCurrentProcessId(),
-                            UniqueThread: crate::ps::process::PsGetCurrentThreadId(),
+                            UniqueProcess: nk_ntabi::ob::Handle::from_raw(
+                                crate::ps::process::PsGetCurrentProcessId(),
+                            ),
+                            UniqueThread: nk_ntabi::ob::Handle::from_raw(
+                                crate::ps::process::PsGetCurrentThreadId(),
+                            ),
                         },
                         Priority: bad_prio,
                         _pad: 0,
@@ -4634,7 +4652,7 @@ nk_harden_ss_end:
             }
             let st_pc1 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_before = unsafe { res_ptr.read() };
@@ -4663,7 +4681,7 @@ nk_harden_ss_end:
             let small_needed = unsafe { ret_len_ptr.read() };
             let st_pc_after_small = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after_small = unsafe { res_ptr.read() };
@@ -4691,7 +4709,7 @@ nk_harden_ss_end:
             });
             let st_pc2 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after = unsafe { res_ptr.read() };
@@ -5423,7 +5441,7 @@ nk_harden_ss_end:
                     crate::testhooks::watch(1);
                     let st_atom_oom = as_user_mode(|| {
                         // SAFETY: mapped user pointers.
-                        unsafe { crate::svc::nt::NtAddAtomEx(atom_name, 4, atom_out, 0) }
+                        unsafe { crate::svc::nt::NtAddAtomEx(atom_name.cast(), 4, atom_out, 0) }
                     });
                     let _ = crate::testhooks::unwatch();
                     if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
@@ -5442,7 +5460,7 @@ nk_harden_ss_end:
                         unsafe {
                             crate::svc::nt::NtWaitForMultipleObjects(
                                 1,
-                                wait_arr,
+                                wait_arr.cast(),
                                 1,
                                 0,
                                 core::ptr::null(),
@@ -5532,7 +5550,7 @@ nk_harden_ss_end:
                                 .then_some("NtSetValueKey for QMVK OOM test failed");
                             for i in 0..2usize {
                                 entries_ptr.add(i).write(nk_ntabi::cm::KEY_VALUE_ENTRY {
-                                    ValueName: v_us.cast(),
+                                    ValueName: nk_ntabi::UserVa::from_usize(v_us.addr()),
                                     DataLength: 0,
                                     DataOffset: 0,
                                     Type: 0,
@@ -6314,7 +6332,7 @@ nk_harden_ss_end:
                             (*sc).s_ha = nk_ntabi::alpc::ALPC_HANDLE_ATTR {
                                 Flags: nk_ntabi::alpc::ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS,
                                 _pad: 0,
-                                Handle: (*sc).ev_h.as_raw(),
+                                Handle: (*sc).ev_h,
                                 ObjectType: 0x0040, // forged Mutant code for Event
                                 DesiredAccess: 0,
                             };
@@ -6496,7 +6514,12 @@ nk_harden_ss_end:
             } else {
                 // SAFETY: `mdl` describes the live mapped page at `view_base`.
                 let ok = unsafe {
-                    crate::io::mdl::probe_and_lock(mdl, nk_ntabi::io::KERNEL_MODE, 0).is_ok()
+                    crate::io::mdl::probe_and_lock(
+                        mdl,
+                        crate::svc::capture::PreviousMode::Kernel,
+                        0,
+                    )
+                    .is_ok()
                 };
                 if ok {
                     // SAFETY: `mdl` was just locked above.
@@ -6792,7 +6815,7 @@ nk_harden_ss_end:
                         let st = zw::ZwQueryInformationWorkerFactory(
                             h,
                             7, // WorkerFactoryBasicInformation
-                            buf.as_mut_ptr(),
+                            buf.as_mut_ptr().cast(),
                             buf.len() as u32,
                             &raw mut rlen,
                         );
@@ -6817,7 +6840,7 @@ nk_harden_ss_end:
                     let mut ret_cnt = 0u32;
                     let st_w1 = zw::ZwWaitForWorkViaWorkerFactory(
                         wf_h,
-                        pkt.as_mut_ptr(),
+                        pkt.as_mut_ptr().cast(),
                         1,
                         &raw mut ret_cnt,
                         core::ptr::null(),
@@ -6827,7 +6850,7 @@ nk_harden_ss_end:
                     }
                     let st_w2 = zw::ZwWaitForWorkViaWorkerFactory(
                         wf_h,
-                        pkt.as_mut_ptr(),
+                        pkt.as_mut_ptr().cast(),
                         1,
                         &raw mut ret_cnt,
                         core::ptr::null(),
@@ -6891,7 +6914,7 @@ nk_harden_ss_end:
                                 let denied = crate::ob::check_access(
                                     th.cast(),
                                     0x1,
-                                    nk_ntabi::io::USER_MODE,
+                                    crate::svc::capture::PreviousMode::User,
                                     true,
                                 ) == Err(STATUS_ACCESS_DENIED);
                                 crate::ob::object::dereference(th.cast());
