@@ -180,3 +180,22 @@ pub fn try_clone_slice<T: Clone>(
     v.extend_from_slice(src);
     Ok(v)
 }
+
+/// Fallibly decode UTF-16 `units` into a `String` (replacing unpaired
+/// surrogates with U+FFFD), returning `STATUS_INSUFFICIENT_RESOURCES` on pool
+/// exhaustion instead of aborting.
+pub fn try_utf16_lossy(units: &[u16]) -> Result<alloc::string::String, nk_ntabi::status::NTSTATUS> {
+    let mut out = alloc::string::String::new();
+    out.try_reserve(units.len())
+        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    let mut buf = [0u8; 4];
+    for ch in core::char::decode_utf16(units.iter().copied()) {
+        let s = ch
+            .unwrap_or(core::char::REPLACEMENT_CHARACTER)
+            .encode_utf8(&mut buf);
+        out.try_reserve(s.len())
+            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        out.push_str(s);
+    }
+    Ok(out)
+}

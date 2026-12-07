@@ -211,9 +211,9 @@ pub(crate) fn raise_hard_error<'s>(
         unsafe { UserIn::<UNICODE_STRING>::new(core::ptr::with_exposed_provenance(ps[0]), rq) }
             .capture_unicode_string()
             .ok()
-            .map(|u| {
+            .and_then(|u| {
                 let capped = &u[..u.len().min(256)];
-                String::from_utf16_lossy(capped)
+                crate::rt::try_utf16_lossy(capped).ok()
             })
     } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
         // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.

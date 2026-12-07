@@ -12,8 +12,7 @@
 
 use crate::ex::pushlock::PushLock;
 use crate::ke::seh::{DriverCall, DriverFn, Guard};
-use crate::mm::pool;
-use alloc::boxed::Box;
+use crate::mm::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, nt_success};
@@ -88,9 +87,9 @@ pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
     let entries = core::mem::take(&mut *heaps.lock());
     for (_, meta_addr) in entries {
         let meta = core::ptr::with_exposed_provenance_mut::<KernelHeap>(meta_addr);
-        // SAFETY: `meta` was allocated via `Box::into_raw` in `RtlCreateHeap`
+        // SAFETY: `meta` was allocated via `PoolBox::into_raw` in `RtlCreateHeap`
         // and this session has zero remaining member processes or references.
-        let heap = unsafe { Box::from_raw(meta) };
+        let heap = unsafe { PoolBox::from_raw(meta) };
         drop(heap);
     }
 }
@@ -213,11 +212,16 @@ pub unsafe extern "C" fn RtlCreateHeap(
         })
     };
 
-    let heap = Box::new(KernelHeap {
-        flags,
-        backing: PushLock::ranked(crate::ex::pushlock::PassiveRank::HeapBacking, backing),
-    });
-    let raw = Box::into_raw(heap);
+    let Ok(heap) = PoolBox::try_new(
+        HEAP_TAG,
+        KernelHeap {
+            flags,
+            backing: PushLock::ranked(crate::ex::pushlock::PassiveRank::HeapBacking, backing),
+        },
+    ) else {
+        return core::ptr::null_mut();
+    };
+    let raw = heap.into_raw();
     if !heap_base.is_null() {
         let base_addr = heap_base.addr();
         let meta_addr = raw.expose_provenance();
@@ -241,8 +245,8 @@ pub unsafe extern "C" fn RtlCreateHeap(
             }
         };
         if !registered {
-            // SAFETY: `raw` was just allocated by `Box::into_raw` and never published.
-            unsafe { drop(Box::from_raw(raw)) };
+            // SAFETY: `raw` was just allocated by `PoolBox::into_raw` and never published.
+            unsafe { drop(PoolBox::from_raw(raw)) };
             return core::ptr::null_mut();
         }
         return heap_base;
@@ -490,8 +494,8 @@ pub unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void
             }
         })
     };
-    // SAFETY: allocated via `Box::into_raw` in `RtlCreateHeap`.
-    let heap = unsafe { Box::from_raw(meta) };
+    // SAFETY: allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
+    let heap = unsafe { PoolBox::from_raw(meta) };
     let ptrs = {
         let mut guard = heap.backing.lock();
         if let HeapBacking::Pool(ref mut v) = *guard {

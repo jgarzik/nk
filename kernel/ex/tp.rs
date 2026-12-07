@@ -591,11 +591,11 @@ pub(crate) fn create_timer(
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
                 return Err(STATUS_NOT_IMPLEMENTED);
             }
-            (
-                oa.root(),
-                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
-                oa.attributes(),
-            )
+            let cloned_name = match oa.name() {
+                Some(n) => crate::rt::try_clone_slice(n)?,
+                None => alloc::vec::Vec::new(),
+            };
+            (oa.root(), cloned_name, oa.attributes())
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };

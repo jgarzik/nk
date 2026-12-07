@@ -139,7 +139,7 @@ static WNF_TABLE: PushLock<WnfTable> =
 // ATOMIC(stat): monotonic WNF change stamp and subscription ID generator
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn signal_events(events: Vec<ObRef<KEVENT>>) {
+fn signal_events(events: &[ObRef<KEVENT>]) {
     for ev in events {
         // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
         unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
@@ -164,17 +164,20 @@ pub fn get_or_create_power_setting_state(key: [u8; 16], is_user: bool) -> Result
     // Version=1, lifetime=2 (volatile), data_scope=0 (system), XORed with WNF key.
     let raw = 1u64 | (2u64 << 4) | (seq << 12);
     let encoded = raw ^ 0x41C6_4E6D_A3BC_0074;
-    g.states.push(DynWnfState {
-        name: encoded,
-        owner_pid: 4,
-        data_scope: 0,
-        lifetime: 2,
-        max_size: MAX_WNF_DATA_SIZE,
-        change_stamp: 0,
-        type_id: [0; 16],
-        data: Vec::new(),
-        key: Some(key),
-    });
+    crate::rt::try_push(
+        &mut g.states,
+        DynWnfState {
+            name: encoded,
+            owner_pid: 4,
+            data_scope: 0,
+            lifetime: 2,
+            max_size: MAX_WNF_DATA_SIZE,
+            change_stamp: 0,
+            type_id: [0; 16],
+            data: Vec::new(),
+            key: Some(key),
+        },
+    )?;
     Ok(encoded)
 }
 
@@ -595,17 +598,20 @@ pub(crate) fn create_wnf_state_name(
         if g.states.len() >= MAX_DYN_WNF_STATES {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        g.states.push(DynWnfState {
-            name: encoded,
-            owner_pid,
-            data_scope,
-            lifetime,
-            max_size,
-            change_stamp: 0,
-            type_id: tid,
-            data: Vec::new(),
-            key: None,
-        });
+        crate::rt::try_push(
+            &mut g.states,
+            DynWnfState {
+                name: encoded,
+                owner_pid,
+                data_scope,
+                lifetime,
+                max_size,
+                change_stamp: 0,
+                type_id: tid,
+                data: Vec::new(),
+                key: None,
+            },
+        )?;
     }
     if let Err(st) = state_name.write(encoded) {
         let mut g = WNF_TABLE.lock();
@@ -642,20 +648,20 @@ pub(crate) fn delete_wnf_state_name(
             if sub.state_name == name && (sub.event_mask & WNF_EVENT_DESTROYED) != 0 {
                 sub.pending_mask |= WNF_EVENT_DESTROYED;
                 if !notify_pids.contains(&sub.pid) {
-                    notify_pids.push(sub.pid);
+                    let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
                 }
             }
         }
         let mut wakes = Vec::new();
         for npid in notify_pids {
             if let Some(ev) = g.event_for(npid) {
-                wakes.push(ev);
+                let _ = crate::rt::try_push(&mut wakes, ev);
             }
         }
         g.shrink_if_empty();
         wakes
     };
-    signal_events(wakes);
+    signal_events(&wakes);
     Ok(STATUS_SUCCESS)
 }
 
@@ -708,17 +714,20 @@ pub(crate) fn update_wnf_state_data(
             if g.states.len() >= MAX_DYN_WNF_STATES {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            g.states.push(DynWnfState {
-                name,
-                owner_pid: 0,
-                data_scope: 0,
-                lifetime: 0,
-                max_size: MAX_WNF_DATA_SIZE,
-                change_stamp: 0,
-                type_id: tid.unwrap_or([0; 16]),
-                data: Vec::new(),
-                key: None,
-            });
+            crate::rt::try_push(
+                &mut g.states,
+                DynWnfState {
+                    name,
+                    owner_pid: 0,
+                    data_scope: 0,
+                    lifetime: 0,
+                    max_size: MAX_WNF_DATA_SIZE,
+                    change_stamp: 0,
+                    type_id: tid.unwrap_or([0; 16]),
+                    data: Vec::new(),
+                    key: None,
+                },
+            )?;
             Some(g.states.len() - 1)
         } else {
             None
@@ -743,19 +752,19 @@ pub(crate) fn update_wnf_state_data(
             if sub.state_name == name && (sub.event_mask & WNF_EVENT_DATA_CHANGED) != 0 {
                 sub.pending_mask |= WNF_EVENT_DATA_CHANGED;
                 if !notify_pids.contains(&sub.pid) {
-                    notify_pids.push(sub.pid);
+                    let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
                 }
             }
         }
         let mut wakes = Vec::new();
         for npid in notify_pids {
             if let Some(ev) = g.event_for(npid) {
-                wakes.push(ev);
+                let _ = crate::rt::try_push(&mut wakes, ev);
             }
         }
         wakes
     };
-    signal_events(wakes);
+    signal_events(&wakes);
     Ok(STATUS_SUCCESS)
 }
 
@@ -790,14 +799,14 @@ pub(crate) fn delete_wnf_state_data(
                 if sub.state_name == name && (sub.event_mask & WNF_EVENT_DATA_CHANGED) != 0 {
                     sub.pending_mask |= WNF_EVENT_DATA_CHANGED;
                     if !notify_pids.contains(&sub.pid) {
-                        notify_pids.push(sub.pid);
+                        let _ = crate::rt::try_push(&mut notify_pids, sub.pid);
                     }
                 }
             }
             let mut wakes = Vec::new();
             for npid in notify_pids {
                 if let Some(ev) = g.event_for(npid) {
-                    wakes.push(ev);
+                    let _ = crate::rt::try_push(&mut wakes, ev);
                 }
             }
             wakes
@@ -810,7 +819,7 @@ pub(crate) fn delete_wnf_state_data(
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
     };
-    signal_events(wakes);
+    signal_events(&wakes);
     Ok(STATUS_SUCCESS)
 }
 
@@ -870,21 +879,24 @@ pub(crate) fn subscribe_wnf_state_change(
             drop(g);
             subscription_id.write_opt(existing_id)?;
             if let Some(ev) = wake {
-                signal_events(alloc::vec![ev]);
+                signal_events(&[ev]);
             }
             return Ok(STATUS_SUCCESS);
         }
         if g.subs.len() >= MAX_USER_WNF_SUBS {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        g.subs.push(UserWnfSub {
-            pid,
-            state_name: name,
-            subscription_id: sub_id,
-            event_mask: eff_mask,
-            last_delivered_stamp: change_stamp,
-            pending_mask: initial_pending,
-        });
+        crate::rt::try_push(
+            &mut g.subs,
+            UserWnfSub {
+                pid,
+                state_name: name,
+                subscription_id: sub_id,
+                event_mask: eff_mask,
+                last_delivered_stamp: change_stamp,
+                pending_mask: initial_pending,
+            },
+        )?;
         if initial_pending != 0 {
             g.event_for(pid)
         } else {
@@ -899,7 +911,7 @@ pub(crate) fn subscribe_wnf_state_change(
         return Err(st);
     }
     if let Some(ev) = wake {
-        signal_events(alloc::vec![ev]);
+        signal_events(&[ev]);
     }
     Ok(STATUS_SUCCESS)
 }
@@ -1051,14 +1063,14 @@ pub(crate) fn set_wnf_process_notification_event(
         let old = if let Some(slot) = g.proc_events.iter_mut().find(|p| p.pid == pid) {
             Some(core::mem::replace(&mut slot.event, ev_ref))
         } else {
-            g.proc_events.push(ProcWnfEvent { pid, event: ev_ref });
+            crate::rt::try_push(&mut g.proc_events, ProcWnfEvent { pid, event: ev_ref })?;
             None
         };
         (old, wake)
     };
     drop(old);
     if let Some(ev) = wake {
-        signal_events(alloc::vec![ev]);
+        signal_events(&[ev]);
     }
     Ok(STATUS_SUCCESS)
 }

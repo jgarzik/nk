@@ -3339,12 +3339,9 @@ pub fn init_physical_memory_section() {
     }
 }
 
-/// Return `(max_size, initially_committed)` for a live `Section` object body.
-///
-/// # Safety
-/// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_info(section_body: *const section::Section) -> Option<(u64, bool)> {
-    // SAFETY: per the contract.
+/// Return `(max_size, initial_commit)` for a live `Section` object.
+pub(super) fn section_info(section_body: &section::Section) -> Option<(u64, bool)> {
+    // SAFETY: `section_body` is a live `Section` reference.
     let user_sec = unsafe { section::user_section(section_body) }?;
     match user_sec {
         UserSection::Pagefile(pf) => Some((
@@ -3352,8 +3349,7 @@ pub(super) unsafe fn section_info(section_body: *const section::Section) -> Opti
             (pf.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::DataFile(df) => Some((
-            // SAFETY: per caller contract, `section_body` is a live `Section`.
-            section::section_size(unsafe { &*section_body }),
+            section::section_size(section_body),
             (df.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::Image(im, _) => Some((im.image_size, true)),

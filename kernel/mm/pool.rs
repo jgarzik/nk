@@ -744,10 +744,11 @@ impl<T> Drop for PoolBox<T> {
     }
 }
 
+#[repr(C)]
 struct PoolArcInner<T> {
+    value: T,
     // ATOMIC(lock): PoolArc strong reference count
     count: AtomicUsize,
-    value: T,
 }
 
 /// Fallibly allocated, tagged, atomically reference-counted smart pointer
@@ -791,6 +792,28 @@ impl<T> PoolArc<T> {
     #[allow(dead_code)]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.inner == b.inner
+    }
+
+    /// Consume one strong reference and return a raw pointer to `T`.
+    #[inline]
+    pub fn into_raw(this: Self) -> *const T {
+        let this = ManuallyDrop::new(this);
+        this.inner.as_ptr().cast::<T>()
+    }
+
+    /// Reclaim one strong reference previously converted via [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must have come from [`PoolArc::<T>::into_raw`] and the strong
+    /// reference it represents must not have been reclaimed already.
+    #[inline]
+    pub unsafe fn from_raw(ptr: *const T) -> Self {
+        let inner = NonNull::new(ptr.cast_mut().cast::<PoolArcInner<T>>())
+            .expect("PoolArc::from_raw called with null pointer");
+        Self {
+            inner,
+            _marker: PhantomData,
+        }
     }
 }
 

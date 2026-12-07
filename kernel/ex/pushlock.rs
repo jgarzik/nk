@@ -1343,18 +1343,26 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
         return STATUS_INVALID_PARAMETER;
     }
 
-    let slot = alloc::sync::Arc::new(AddrWaitSlot {
-        lock_addr: lock.addr(),
-        event: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
-        next: UnsafeCell::new(core::ptr::null()),
-    });
+    let Ok(event) = crate::ke::Event::try_boxed(crate::ke::EventKind::Notification, false) else {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(slot) = crate::mm::pool::PoolArc::try_new(
+        u32::from_le_bytes(*b"ExAw"),
+        AddrWaitSlot {
+            lock_addr: lock.addr(),
+            event,
+            next: UnsafeCell::new(core::ptr::null()),
+        },
+    ) else {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    };
     // Snapshot `*compare_address` at caller's IRQL (`<= APC_LEVEL`) before
     // taking any `DISPATCH_LEVEL` spinlock so paged-pool operands never fault
     // under `ADDR_WAITERS`.
     // SAFETY: checked non-null and valid `address_size` above.
     let expected = unsafe { read_addr_value(compare_address, address_size) };
 
-    let list_ref = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&slot));
+    let list_ref = crate::mm::pool::PoolArc::into_raw(slot.clone());
 
     {
         let mut list = ADDR_WAITERS.lock();
@@ -1411,8 +1419,8 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
         found
     };
     if unlinked {
-        // SAFETY: we reclaimed the list's `Arc` ref; drop outside the lock.
-        drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
+        // SAFETY: we reclaimed the list's `PoolArc` ref; drop outside the lock.
+        drop(unsafe { crate::mm::pool::PoolArc::from_raw(list_ref) });
     } else if actual != expected {
         // An unblocker popped our bailing-out slot before we could unlink it.
         // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
@@ -1491,8 +1499,8 @@ pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, f
         // SAFETY: `cur` is exclusively owned by this chain via its `Arc` ref.
         let (next, ev) = unsafe { ((*cur).next.get().read(), (*cur).event.as_ref()) };
         ev.set();
-        // SAFETY: balances `Arc::into_raw` from `ExBlockOnAddressPushLock`.
-        drop(unsafe { alloc::sync::Arc::from_raw(cur) });
+        // SAFETY: balances `PoolArc::into_raw` from `ExBlockOnAddressPushLock`.
+        drop(unsafe { crate::mm::pool::PoolArc::from_raw(cur) });
         cur = next;
     }
 }

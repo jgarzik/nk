@@ -111,21 +111,40 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
         let session_id = p.session_id_opt().unwrap_or(0);
         let is_sys = p.is_system();
         let name: Vec<u16> = if is_sys {
-            "System".encode_utf16().collect()
+            let Ok(v) = crate::rt::try_clone_slice(&[
+                u16::from(b'S'),
+                u16::from(b'y'),
+                u16::from(b's'),
+                u16::from(b't'),
+                u16::from(b'e'),
+                u16::from(b'm'),
+            ]) else {
+                return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            };
+            v
         } else if let Some(st) = p.user_state() {
             let slice = st.image_path.as_slice();
             let start = slice
                 .iter()
                 .rposition(|&c| c == u16::from(b'\\'))
                 .map_or(0, |i| i + 1);
-            slice[start..].to_vec()
+            let Ok(v) = crate::rt::try_clone_slice(&slice[start..]) else {
+                return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            };
+            v
         } else {
             let name_raw = p.image_file_name();
             let end = name_raw
                 .iter()
                 .position(|&b| b == 0)
                 .unwrap_or(name_raw.len());
-            name_raw[..end].iter().map(|&b| u16::from(b)).collect()
+            let Ok(mut v) = crate::rt::try_vec_with_capacity::<u16>(end) else {
+                return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            };
+            for &b in &name_raw[..end] {
+                v.push(u16::from(b));
+            }
+            v
         };
         entries.push(ProcSnap {
             pid,
@@ -146,8 +165,10 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig_addr: usize, length: u32) ->
                 .cast::<[u64; 2]>()
                 .read_unaligned()
         };
-        if let Ok(idx) = entries.binary_search_by_key(&cid[0], |e| e.pid) {
-            entries[idx].threads.push(cid[1]);
+        if let Ok(idx) = entries.binary_search_by_key(&cid[0], |e| e.pid)
+            && crate::rt::try_push(&mut entries[idx].threads, cid[1]).is_err()
+        {
+            return (STATUS_INSUFFICIENT_RESOURCES, 0);
         }
     }
     drop(threads);
@@ -1261,7 +1282,7 @@ pub(crate) fn set_system_information(
         if wide.is_empty() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let path = alloc::string::String::from_utf16_lossy(&wide);
+        let path = crate::rt::try_utf16_lossy(&wide)?;
         return Ok(crate::io::driver::load_or_reinit_extended_service(&path));
     }
     // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
@@ -1335,7 +1356,7 @@ pub(crate) fn set_system_information(
         if crate::kd::trace_miss() {
             // SAFETY: `driver_name_ptr` is a valid kernel `UNICODE_STRING`.
             let units = unsafe { crate::rtl::copy_unicode(driver_name_ptr) };
-            let name = alloc::string::String::from_utf16_lossy(&units);
+            let name = crate::rt::try_utf16_lossy(&units).unwrap_or_default();
             // SAFETY: `info_ptr` is readable.
             let img_addr = unsafe { (&raw const (*info_ptr).ImageAddress).read_unaligned() };
             crate::kd::print(format_args!(

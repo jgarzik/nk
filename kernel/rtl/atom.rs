@@ -10,9 +10,11 @@
 #![allow(non_snake_case)]
 
 use crate::ex::pushlock::PushLock;
-use alloc::boxed::Box;
+use crate::mm::pool::PoolBox;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+
+const TAG_ATOM: u32 = u32::from_le_bytes(*b"RtAt");
 use nk_ntabi::status::*;
 use nk_rtl::atom::{
     ATOM_FLAG_PINNED, AddError, AtomTable as CoreAtomTable, DeleteResult, MAX_ATOM_CHARS,
@@ -35,7 +37,9 @@ fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
         if ch == 0 {
             return Some(out);
         }
-        out.push(ch);
+        if crate::rt::try_push(&mut out, ch).is_err() {
+            return None;
+        }
     }
     None
 }
@@ -81,7 +85,7 @@ pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16
 /// `atom_table_handle` is readable and writable.
 pub unsafe extern "C" fn RtlCreateAtomTableEx(
     _number_of_buckets: u32,
-    _tag: u32,
+    tag: u32,
     atom_table_handle: *mut *mut c_void,
 ) -> NTSTATUS {
     if atom_table_handle.is_null() {
@@ -91,13 +95,18 @@ pub unsafe extern "C" fn RtlCreateAtomTableEx(
     if !unsafe { atom_table_handle.read_unaligned() }.is_null() {
         return STATUS_SUCCESS;
     }
-    let table = Box::new(AtomTable {
-        inner: PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::AtomTable,
-            CoreAtomTable::new(),
-        ),
-    });
-    let ptr = Box::into_raw(table).cast::<c_void>();
+    let Ok(table) = PoolBox::try_new(
+        if tag != 0 { tag } else { TAG_ATOM },
+        AtomTable {
+            inner: PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::AtomTable,
+                CoreAtomTable::new(),
+            ),
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let ptr = table.into_raw().cast::<c_void>();
     // SAFETY: per the contract.
     unsafe { atom_table_handle.write_unaligned(ptr) };
     STATUS_SUCCESS
@@ -124,8 +133,8 @@ pub unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> 
     if atom_table_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: allocated with `Box::into_raw` in `RtlCreateAtomTableEx`.
-    drop(unsafe { Box::from_raw(atom_table_handle.cast::<AtomTable>()) });
+    // SAFETY: allocated with `PoolBox::into_raw` in `RtlCreateAtomTableEx`.
+    drop(unsafe { PoolBox::from_raw(atom_table_handle.cast::<AtomTable>()) });
     STATUS_SUCCESS
 }
 

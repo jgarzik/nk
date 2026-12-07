@@ -400,7 +400,8 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         return STATUS_NOT_MAPPED_VIEW;
     };
     // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let offset = if section_offset.is_null() {
@@ -744,7 +745,8 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
