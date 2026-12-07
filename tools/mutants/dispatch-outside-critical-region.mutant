@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: oracle.nkc-mutex
 file: kernel/io/file/request.rs
-replace:             ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
-with:             ke::seh::drop_on_unwind((), |_| {
+replace:         critical_region: true,
+with:         critical_region: false,

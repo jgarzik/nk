@@ -471,112 +471,106 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             return STATUS_NO_SUCH_DEVICE;
         }
         real_dev.clear_flags(DO_VERIFY_VOLUME);
-        let target = device::IoGetAttachedDeviceReference(real);
-        if target.is_null() {
-            return STATUS_NO_SUCH_DEVICE;
-        }
-        ke::seh::drop_on_unwind(
-            ObRef::<DEVICE_OBJECT>::adopt_typed(target),
-            |target_guard| {
-                let target = target_guard.as_ptr();
-                let queue = index(rules::mount_queue(real_dev.device_type()));
-                let raw_block = flags & VPB_RAW_MOUNT != 0;
-                let mut status = STATUS_UNSUCCESSFUL;
-                let mut at = 0;
-                enum Pick {
-                    Stop,
-                    Skip,
-                    Ask(*mut DEVICE_OBJECT, usize, u32),
-                }
-                enum Step {
-                    Mounted,
-                    Continue(usize),
-                    Break,
-                }
-                loop {
-                    let pick = {
-                        let database = DATABASE.lock();
-                        let list = &database.queues[queue];
-                        match list.get(at) {
-                            None => Pick::Stop,
-                            Some(&addr) => {
-                                let len = list.len();
-                                match rules::offer(at, len, allow_raw, raw_block) {
-                                    Offer::Stop => Pick::Stop,
-                                    Offer::Skip => Pick::Skip,
-                                    Offer::Ask => {
-                                        let cdo = core::ptr::with_exposed_provenance_mut::<
-                                            DEVICE_OBJECT,
-                                        >(addr);
-                                        // Take the device reference while `DATABASE`
-                                        // still holds the registration entry, so an
-                                        // unregister + delete on another CPU cannot
-                                        // free `cdo` before we count it (rank 12 -> 25).
-                                        if device::reference_unless_deleted(cdo) {
-                                            Pick::Ask(cdo, len, database.changes)
-                                        } else {
-                                            Pick::Skip
-                                        }
+        let target_ref = device::attached_device_ref(&real_dev);
+        ke::seh::drop_on_unwind(target_ref, |target_guard| {
+            let target = target_guard.as_ptr();
+            let queue = index(rules::mount_queue(real_dev.device_type()));
+            let raw_block = flags & VPB_RAW_MOUNT != 0;
+            let mut status = STATUS_UNSUCCESSFUL;
+            let mut at = 0;
+            enum Pick {
+                Stop,
+                Skip,
+                Ask(*mut DEVICE_OBJECT, usize, u32),
+            }
+            enum Step {
+                Mounted,
+                Continue(usize),
+                Break,
+            }
+            loop {
+                let pick = {
+                    let database = DATABASE.lock();
+                    let list = &database.queues[queue];
+                    match list.get(at) {
+                        None => Pick::Stop,
+                        Some(&addr) => {
+                            let len = list.len();
+                            match rules::offer(at, len, allow_raw, raw_block) {
+                                Offer::Stop => Pick::Stop,
+                                Offer::Skip => Pick::Skip,
+                                Offer::Ask => {
+                                    let cdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
+                                        addr,
+                                    );
+                                    // Take the device reference while `DATABASE`
+                                    // still holds the registration entry, so an
+                                    // unregister + delete on another CPU cannot
+                                    // free `cdo` before we count it (rank 12 -> 25).
+                                    if device::reference_unless_deleted(cdo) {
+                                        Pick::Ask(cdo, len, database.changes)
+                                    } else {
+                                        Pick::Skip
                                     }
                                 }
                             }
                         }
-                    };
-                    let (cdo, len, changes) = match pick {
-                        Pick::Stop => break,
-                        Pick::Skip => {
-                            at += 1;
-                            continue;
-                        }
-                        Pick::Ask(cdo, len, changes) => (cdo, len, changes),
-                    };
-                    let last = at + 1 == len;
-                    // A file system that declined the mount (such as `fastfat.sys`) may
-                    // replace `real->Vpb` with a fresh block and free the previous one,
-                    // so reload `real_dev.vpb()` on every iteration rather than reusing the
-                    // block pointer captured before the walk.
-                    let vpb = real_dev.vpb();
-                    let step = ke::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
-                        let cdo = cdo_guard.0;
-                        let (answer, information) = ask(cdo, target, vpb, allow_raw);
-                        status = answer;
-                        trace(format_args!(
-                            "{real:p}: file system {cdo:p} answered {:#x}",
-                            answer as u32
-                        ));
-                        let changed = DATABASE.lock().changes != changes;
-                        match rules::next(answer as u32, information, changed, allow_raw, last) {
-                            Next::Mounted => Step::Mounted,
-                            Next::LoadFileSystem => {
-                                let load_status = load_file_system(cdo);
-                                trace(format_args!(
-                                    "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
-                                    load_status as u32
-                                ));
-                                if nt_success(load_status) || DATABASE.lock().changes != changes {
-                                    Step::Continue(0)
-                                } else {
-                                    Step::Continue(at + 1)
-                                }
-                            }
-                            Next::Next => Step::Continue(at + 1),
-                            Next::Restart => Step::Continue(0),
-                            Next::Raw => Step::Continue(len - 1),
-                            Next::Stop => Step::Break,
-                        }
-                    });
-                    match step {
-                        Step::Mounted => {
-                            super::mount::mounted_by(real, target, raw_block, last);
-                            break;
-                        }
-                        Step::Continue(next_at) => at = next_at,
-                        Step::Break => break,
                     }
+                };
+                let (cdo, len, changes) = match pick {
+                    Pick::Stop => break,
+                    Pick::Skip => {
+                        at += 1;
+                        continue;
+                    }
+                    Pick::Ask(cdo, len, changes) => (cdo, len, changes),
+                };
+                let last = at + 1 == len;
+                // A file system that declined the mount (such as `fastfat.sys`) may
+                // replace `real->Vpb` with a fresh block and free the previous one,
+                // so reload `real_dev.vpb()` on every iteration rather than reusing the
+                // block pointer captured before the walk.
+                let vpb = real_dev.vpb();
+                let step = ke::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
+                    let cdo = cdo_guard.0;
+                    let (answer, information) = ask(cdo, target, vpb, allow_raw);
+                    status = answer;
+                    trace(format_args!(
+                        "{real:p}: file system {cdo:p} answered {:#x}",
+                        answer as u32
+                    ));
+                    let changed = DATABASE.lock().changes != changes;
+                    match rules::next(answer as u32, information, changed, allow_raw, last) {
+                        Next::Mounted => Step::Mounted,
+                        Next::LoadFileSystem => {
+                            let load_status = load_file_system(cdo);
+                            trace(format_args!(
+                                "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
+                                load_status as u32
+                            ));
+                            if nt_success(load_status) || DATABASE.lock().changes != changes {
+                                Step::Continue(0)
+                            } else {
+                                Step::Continue(at + 1)
+                            }
+                        }
+                        Next::Next => Step::Continue(at + 1),
+                        Next::Restart => Step::Continue(0),
+                        Next::Raw => Step::Continue(len - 1),
+                        Next::Stop => Step::Break,
+                    }
+                });
+                match step {
+                    Step::Mounted => {
+                        super::mount::mounted_by(real, target, raw_block, last);
+                        break;
+                    }
+                    Step::Continue(next_at) => at = next_at,
+                    Step::Break => break,
                 }
-                status
-            },
-        )
+            }
+            status
+        })
     }
 }
 
@@ -594,52 +588,45 @@ unsafe fn ask(
     vpb: *mut VPB,
     allow_raw: bool,
 ) -> (NTSTATUS, usize) {
-    // SAFETY: per the contract; the event and the status block live on
-    // this stack until the request has completed, which is waited for.
-    unsafe {
-        let top = device::IoGetAttachedDeviceReference(cdo);
-        if top.is_null() {
-            return (STATUS_NO_SUCH_DEVICE, 0);
-        }
-        ke::seh::drop_on_unwind(ObRef::<DEVICE_OBJECT>::adopt_typed(top), |top_guard| {
-            let top_dev = device::DevPtr::from_ref(top_guard);
-            let target_dev = device::DevPtr::from_raw(target);
-            let top = top_dev.as_ptr();
-            let mut event = core::mem::zeroed::<KEVENT>();
-            ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
-            let mut iosb = IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            };
-            let stack_size = target_dev
-                .stack_size()
-                .checked_add(top_dev.stack_size())
-                .filter(|&n| n < i8::MAX)
-                .unwrap_or(i8::MAX - 1);
-            let Some(req) = irp::DrvIrp::try_from_driver(irp::alloc(stack_size)) else {
-                return (STATUS_INSUFFICIENT_RESOURCES, 0);
-            };
-            req.set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
-            req.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
-            req.set_user_event(&raw mut event);
-            req.set_user_iosb(&raw mut iosb);
-            req.bind_current_thread();
-            let location = req
-                .next_location()
-                .expect("fresh mount IRP has a stack location");
-            location.set_major_function(IRP_MJ_FILE_SYSTEM_CONTROL);
-            location.set_minor_function(IRP_MN_MOUNT_VOLUME);
-            location.set_flags(if allow_raw { SL_ALLOW_RAW_MOUNT } else { 0 });
-            location.set_parameters([vpb.addr() as u64, target.addr() as u64, 0, 0]);
-            let mut status = irp::IofCallDriver(top, req.as_ptr());
-            let mut information = 0;
-            if status == STATUS_PENDING {
-                ke::wait::wait(Some((&raw mut event).cast()), None);
-                status = iosb.Status;
-                information = iosb.Information;
-            }
-            (status, information)
-        })
+    // SAFETY: per the contract; `cdo` and `target` are live devices.
+    let (cdo_dev, target_dev) = unsafe {
+        (
+            device::DevPtr::from_raw(cdo),
+            device::DevPtr::from_raw(target),
+        )
+    };
+    let top_ref = device::attached_device_ref(&cdo_dev);
+    let top_ptr = top_ref.as_ptr();
+    // SAFETY: `top_ref` keeps `top_ptr` live until `SyncWait` completes.
+    let top_dev = unsafe { device::DevPtr::from_raw(top_ptr) };
+    let stack_size = target_dev
+        .stack_size()
+        .checked_add(top_dev.stack_size())
+        .filter(|&n| n < i8::MAX)
+        .unwrap_or(i8::MAX - 1);
+    let Some(req) = irp::FreshIrp::try_new(stack_size) else {
+        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    };
+    req.as_view()
+        .set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
+    let location = req
+        .next_location()
+        .expect("fresh mount IRP has a stack location");
+    location.set_major_function(IRP_MJ_FILE_SYSTEM_CONTROL);
+    location.set_minor_function(IRP_MN_MOUNT_VOLUME);
+    location.set_flags(if allow_raw { SL_ALLOW_RAW_MOUNT } else { 0 });
+    location.set_parameters([vpb.addr() as u64, target.addr() as u64, 0, 0]);
+    // SAFETY: `vpb` and `target` stay live across the mount walk; `top_ref` is
+    // held inside `SyncWait` until completion.
+    let wait = match unsafe { req.send_sync(&top_dev, irp::SyncSendOpts::kernel(Some(top_ref))) } {
+        Ok(w) => w,
+        Err(st) => return (st, 0),
+    };
+    let outcome = wait.wait_outcome();
+    if outcome.dispatch_status == STATUS_PENDING {
+        (outcome.iosb_status, outcome.information)
+    } else {
+        (outcome.dispatch_status, 0)
     }
 }
 
@@ -650,42 +637,32 @@ unsafe fn ask(
 /// # Safety
 /// `cdo` is counted and live. Called at `PASSIVE_LEVEL`.
 unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
-    // SAFETY: per the contract; event and status block outlive the wait.
-    unsafe {
-        let top = device::IoGetAttachedDeviceReference(cdo);
-        if top.is_null() {
-            return STATUS_NO_SUCH_DEVICE;
-        }
-        ke::seh::drop_on_unwind(ObRef::<DEVICE_OBJECT>::adopt_typed(top), |top_guard| {
-            let top_dev = device::DevPtr::from_ref(top_guard);
-            let top = top_dev.as_ptr();
-            let mut event = core::mem::zeroed::<KEVENT>();
-            ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
-            let mut iosb = IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            };
-            let Some(req) = irp::DrvIrp::try_from_driver(irp::alloc(top_dev.stack_size().max(1)))
-            else {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            };
-            req.set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
-            req.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
-            req.set_user_event(&raw mut event);
-            req.set_user_iosb(&raw mut iosb);
-            req.bind_current_thread();
-            let location = req
-                .next_location()
-                .expect("fresh load-fs IRP has a stack location");
-            location.set_major_function(IRP_MJ_FILE_SYSTEM_CONTROL);
-            location.set_minor_function(IRP_MN_LOAD_FILE_SYSTEM);
-            let mut status = irp::IofCallDriver(top, req.as_ptr());
-            if status == STATUS_PENDING {
-                ke::wait::wait(Some((&raw mut event).cast()), None);
-                status = iosb.Status;
-            }
-            status
-        })
+    // SAFETY: per the contract; `cdo` is live.
+    let cdo_dev = unsafe { device::DevPtr::from_raw(cdo) };
+    let top_ref = device::attached_device_ref(&cdo_dev);
+    let top_ptr = top_ref.as_ptr();
+    // SAFETY: `top_ref` keeps `top_ptr` live until `SyncWait` completes.
+    let top_dev = unsafe { device::DevPtr::from_raw(top_ptr) };
+    let Some(req) = irp::FreshIrp::try_new(top_dev.stack_size().max(1)) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    req.as_view()
+        .set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
+    let location = req
+        .next_location()
+        .expect("fresh load-fs IRP has a stack location");
+    location.set_major_function(IRP_MJ_FILE_SYSTEM_CONTROL);
+    location.set_minor_function(IRP_MN_LOAD_FILE_SYSTEM);
+    // SAFETY: `top_ref` is held inside `SyncWait` until completion.
+    let wait = match unsafe { req.send_sync(&top_dev, irp::SyncSendOpts::kernel(Some(top_ref))) } {
+        Ok(w) => w,
+        Err(st) => return st,
+    };
+    let outcome = wait.wait_outcome();
+    if outcome.dispatch_status == STATUS_PENDING {
+        outcome.iosb_status
+    } else {
+        outcome.dispatch_status
     }
 }
 

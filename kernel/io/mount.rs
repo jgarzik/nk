@@ -349,12 +349,11 @@ pub unsafe extern "C" fn IoVerifyVolume(
         return STATUS_INVALID_PARAMETER;
     }
 
-    /// Holds the critical region, `device->DeviceLock`, and optional `vpb` /
-    /// `target` references across `IofCallDriver`, releasing them in exact
-    /// reverse acquisition order (`target` -> `vpb` -> `DeviceLock` ->
+    /// Holds the critical region, `device->DeviceLock`, and optional `vpb`
+    /// reference across `IRP_MN_VERIFY_VOLUME`, releasing them in exact
+    /// reverse acquisition order (`vpb` -> `DeviceLock` ->
     /// `CriticalRegionGuard`) on both normal return and SEH unwind.
     struct VerifyGuard {
-        target: Option<*mut DEVICE_OBJECT>,
         vpb: Option<*mut VPB>,
         device: *mut DEVICE_OBJECT,
         _crit: ke::mutex::CriticalRegionGuard,
@@ -362,10 +361,6 @@ pub unsafe extern "C" fn IoVerifyVolume(
 
     impl Drop for VerifyGuard {
         fn drop(&mut self) {
-            if let Some(target) = self.target.take() {
-                // SAFETY: `target` holds an OB reference from `IoGetAttachedDeviceReference`.
-                unsafe { object::dereference(target.cast()) };
-            }
             if let Some(vpb) = self.vpb.take() {
                 // SAFETY: `vpb` holds a `ReferenceCount` increment taken under `VPB_LOCK`.
                 unsafe { release(vpb) };
@@ -384,7 +379,6 @@ pub unsafe extern "C" fn IoVerifyVolume(
     // SAFETY: `DeviceLock` stays live in `device` for the duration of the wait.
     unsafe { ke::wait::wait(Some(dev.device_lock_ptr().cast()), None) };
     let guard = VerifyGuard {
-        target: None,
         vpb: None,
         device,
         _crit: crit,
@@ -420,28 +414,16 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 return (STATUS_SUCCESS, true);
             }
             g.vpb = Some(vpb);
-            let target = iodev::IoGetAttachedDeviceReference(fs_dev);
+            let fs_dev_view = iodev::DevPtr::from_raw(fs_dev);
+            let target_ref = iodev::attached_device_ref(&fs_dev_view);
             object::dereference(fs_dev.cast());
-            if target.is_null() {
-                return (STATUS_SUCCESS, true);
-            }
-            g.target = Some(target);
-            let target_dev = iodev::DevPtr::from_raw(target);
-            let mut event = core::mem::zeroed::<KEVENT>();
-            ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
-            let mut iosb = IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            };
-            let Some(req) = irp::DrvIrp::try_from_driver(irp::alloc(target_dev.stack_size()))
-            else {
+            let target_ptr = target_ref.as_ptr();
+            let target_dev = iodev::DevPtr::from_raw(target_ptr);
+            let Some(req) = irp::FreshIrp::try_new(target_dev.stack_size()) else {
                 return (STATUS_INSUFFICIENT_RESOURCES, false);
             };
-            req.set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
-            req.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
-            req.set_user_event(&raw mut event);
-            req.set_user_iosb(&raw mut iosb);
-            req.bind_current_thread();
+            req.as_view()
+                .set_flags(IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO);
             let next = req
                 .next_location()
                 .expect("fresh verify-volume IRP has a stack location");
@@ -454,14 +436,17 @@ pub unsafe extern "C" fn IoVerifyVolume(
             });
             // `Parameters.VerifyVolume.{Vpb, DeviceObject}`.
             next.set_parameters([vpb.addr() as u64, device.addr() as u64, 0, 0]);
-            let mut st = irp::IofCallDriver(target, req.as_ptr());
-            if st == STATUS_PENDING {
-                ke::wait::wait(Some((&raw mut event).cast()), None);
-                st = iosb.Status;
-            }
-            if let Some(t) = g.target.take() {
-                object::dereference(t.cast());
-            }
+            let wait = match req.send_sync(&target_dev, irp::SyncSendOpts::kernel(Some(target_ref)))
+            {
+                Ok(w) => w,
+                Err(st) => return (st, false),
+            };
+            let outcome = wait.wait_outcome();
+            let st = if outcome.dispatch_status == STATUS_PENDING {
+                outcome.iosb_status
+            } else {
+                outcome.dispatch_status
+            };
             if nt_success(st) {
                 if let Some(v) = g.vpb.take() {
                     release(v);

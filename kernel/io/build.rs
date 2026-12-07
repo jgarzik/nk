@@ -21,38 +21,26 @@
 #![allow(non_snake_case)]
 
 use super::device::{DevPtr, IoMethod};
-use super::irp::DrvIrp;
+use super::irp::{DrvIrp, FreshIrp};
 use super::{TAG_IO_BUFFER, irp, mdl};
 use crate::ke::{self, seh::Guard};
-use crate::mm::pool;
+use crate::mm::pool::{self, PoolBox};
+use crate::ob::object::Opaque;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
+const TAG_SYNC_CALL: u32 = u32::from_le_bytes(*b"IoSc");
+
 /// A new IRP for `device`'s stack, in the name of the calling thread,
 /// with the priority hint the pinned kernel gives a built request.
-fn new_request<'a>(device: &DevPtr<'_>) -> Option<DrvIrp<'a>> {
-    let raw = irp::alloc(device.stack_size());
-    // SAFETY: `raw` is null or a freshly allocated `IRP`.
-    let req = unsafe { DrvIrp::try_from_driver(raw) }?;
-    req.bind_current_thread();
-    req.set_flags(IRP_PRIORITY_HINT_NORMAL);
+fn new_request(device: &DevPtr<'_>) -> Option<FreshIrp> {
+    let req = FreshIrp::try_new(device.stack_size())?;
+    let view = req.as_view();
+    view.bind_current_thread();
+    view.set_flags(IRP_PRIORITY_HINT_NORMAL);
     Some(req)
-}
-
-/// Free a request that could not be built.
-fn discard(request: DrvIrp<'_>) -> *mut IRP {
-    let system = request.system_buffer();
-    mdl::release_chain(&request);
-    // SAFETY: `request` is a fresh unsent IRP owned exclusively here.
-    unsafe {
-        if !system.is_null() {
-            let _ = pool::free(system.cast());
-        }
-        irp::free(request.as_ptr());
-    }
-    core::ptr::null_mut()
 }
 
 /// Give `request` a system buffer of `len` bytes holding the first
@@ -118,7 +106,8 @@ unsafe fn fsd_request(
     let Some(request) = new_request(&dev) else {
         return core::ptr::null_mut();
     };
-    let location = request
+    let view = request.as_view();
+    let location = view
         .next_location()
         .expect("fresh FSD IRP has a stack location");
     location.set_major_function(major as u8);
@@ -127,18 +116,16 @@ unsafe fn fsd_request(
         let built = match dev.io_method() {
             IoMethod::Buffered => {
                 let copy = if write { length as usize } else { 0 };
-                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
                 if !write {
                     // Results are copied back to the caller's buffer.
-                    request.or_flags(IRP_INPUT_OPERATION);
+                    view.or_flags(IRP_INPUT_OPERATION);
                     // SAFETY: caller guarantees `buffer` stays live until completion.
-                    unsafe {
-                        request.set_user_buffer(buffer);
-                        irp::set_requestor_room(request.as_ptr(), length as usize);
-                    }
+                    unsafe { view.set_user_buffer(buffer) };
+                    request.set_requestor_room(length as usize);
                 }
                 // SAFETY: caller guarantees `buffer` is valid for `copy` bytes when `copy > 0`.
-                length == 0 || unsafe { buffered(&request, length as usize, buffer.cast(), copy) }
+                length == 0 || unsafe { buffered(&view, length as usize, buffer.cast(), copy) }
             }
             IoMethod::Direct => {
                 // A read writes the pages; anything else reads them.
@@ -148,16 +135,16 @@ unsafe fn fsd_request(
                     IO_READ_ACCESS
                 };
                 // SAFETY: caller guarantees `buffer` is kernel memory for `length` bytes.
-                unsafe { direct(&request, buffer, length, operation) }
+                unsafe { direct(&view, buffer, length, operation) }
             }
             IoMethod::Neither => {
                 // SAFETY: caller guarantees `buffer` stays live until completion.
-                unsafe { request.set_user_buffer(buffer) };
+                unsafe { view.set_user_buffer(buffer) };
                 true
             }
         };
         if !built {
-            return discard(request);
+            return core::ptr::null_mut();
         }
         // `Parameters.Read` and `Parameters.Write` are laid out alike.
         let offset = if starting_offset.is_null() {
@@ -169,8 +156,8 @@ unsafe fn fsd_request(
         location.set_parameters(rw_parameters(length, offset));
     }
     // SAFETY: caller guarantees `status_block` stays live until completion.
-    unsafe { request.set_user_iosb(status_block) };
-    request.as_ptr()
+    unsafe { view.set_user_iosb(status_block) };
+    request.into_raw()
 }
 
 /// [`IoBuildSynchronousFsdRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest):
@@ -245,7 +232,8 @@ pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
     let Some(request) = new_request(&dev) else {
         return core::ptr::null_mut();
     };
-    let location = request
+    let view = request.as_view();
+    let location = view
         .next_location()
         .expect("fresh IOCTL IRP has a stack location");
     location.set_major_function(if internal != 0 {
@@ -265,17 +253,16 @@ pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
                 true
             } else {
                 // One system buffer serves both directions.
-                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
                 // SAFETY: per the contract; `output` stays live until completion.
-                unsafe { request.set_user_buffer(output) };
+                unsafe { view.set_user_buffer(output) };
                 if !output.is_null() {
-                    request.or_flags(IRP_INPUT_OPERATION);
-                    // SAFETY: `request` is a fresh NK-allocated IRP.
-                    unsafe { irp::set_requestor_room(request.as_ptr(), output_len as usize) };
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    request.set_requestor_room(output_len as usize);
                 }
                 let len = input_len.max(output_len) as usize;
                 // SAFETY: per the contract.
-                unsafe { buffered(&request, len, input.cast(), copied) }
+                unsafe { buffered(&view, len, input.cast(), copied) }
             }
         }
         method @ (METHOD_IN_DIRECT | METHOD_OUT_DIRECT) => {
@@ -285,31 +272,31 @@ pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
                 IO_WRITE_ACCESS
             };
             let input_ready = input.is_null() || {
-                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
                 // SAFETY: per the contract.
-                input_len == 0 || unsafe { buffered(&request, copied, input.cast(), copied) }
+                input_len == 0 || unsafe { buffered(&view, copied, input.cast(), copied) }
             };
             // SAFETY: per the contract.
             input_ready
-                && (output.is_null() || unsafe { direct(&request, output, output_len, operation) })
+                && (output.is_null() || unsafe { direct(&view, output, output_len, operation) })
         }
         _ => {
             // METHOD_NEITHER: both addresses as they are.
             // SAFETY: per the contract.
-            unsafe { request.set_user_buffer(output) };
+            unsafe { view.set_user_buffer(output) };
             location.set_param(3, input.addr() as u64);
             true
         }
     };
     if !built {
-        return discard(request);
+        return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `status_block` and `event` stay live until completion.
     unsafe {
-        request.set_user_iosb(status_block);
-        request.set_user_event(event);
+        view.set_user_iosb(status_block);
+        view.set_user_event(event);
     }
-    request.as_ptr()
+    request.into_raw()
 }
 
 /// The completion routine of [`IoSynchronousCallDriver`]: tell the
@@ -322,6 +309,49 @@ unsafe extern "C" fn sent(_: *mut DEVICE_OBJECT, _: *mut IRP, event: *mut c_void
     // it lets go of it.
     unsafe { ke::wait::set_event_raw(event.cast(), 0) };
     STATUS_MORE_PROCESSING_REQUIRED
+}
+
+/// Typed interior entry point for [`IoSynchronousCallDriver`] and
+/// [`irp::IoForwardIrpSynchronously`]: sends `req` to `device` using a
+/// pool-backed `PoolBox<Opaque<KEVENT>>` completion event so SEH unwind through
+/// the lower driver never leaves a dangling stack event in the in-flight IRP.
+pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATUS {
+    let location = req
+        .next_location()
+        .expect("IoSynchronousCallDriver IRP has a next stack location");
+    // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
+    let zero_ev: KEVENT = unsafe { core::mem::zeroed() };
+    let Ok(ev_box) = PoolBox::try_new(TAG_SYNC_CALL, Opaque::new(zero_ev)) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let done = Opaque::as_ptr(&*ev_box);
+    let ev_raw = ev_box.into_raw();
+    // SAFETY: `done` stays pinned at a fixed pool address until completion is
+    // observed (or remains leaked if `call_driver` unwinds via SEH).
+    let status = unsafe {
+        ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
+        location.set_completion_routine(
+            crate::ke::seh::DriverFn::some(sent),
+            done.cast(),
+            SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
+        );
+        irp::call_driver(device.as_ptr(), req.as_ptr(), &Guard::Nothing)
+    };
+    // Wait until `sent` has signalled `done` even if a buggy lower driver
+    // returned non-pending before completing, so `ev_box` is never freed while
+    // `sent` may still fire.
+    // SAFETY: `done` stays live in pool until this wait finishes.
+    unsafe {
+        if status == STATUS_PENDING || ke::wait::read_state_event_raw(done) == 0 {
+            ke::wait::wait(Some(done.cast()), None);
+        }
+        drop(PoolBox::from_raw(ev_raw));
+    }
+    if status == STATUS_PENDING {
+        req.status()
+    } else {
+        status
+    }
 }
 
 /// [`IoSynchronousCallDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosynchronouscalldriver):
@@ -339,31 +369,9 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; `request` is a live IRP.
-    let req = unsafe { DrvIrp::from_driver(request) };
-    let location = req
-        .next_location()
-        .expect("IoSynchronousCallDriver IRP has a next stack location");
-    // SAFETY: per the contract; `done` is initialized and waited on before returning.
-    unsafe {
-        let mut done: KEVENT = core::mem::zeroed();
-        let done = &raw mut done;
-        ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
-        location.set_completion_routine(
-            crate::ke::seh::DriverFn::some(sent),
-            done.cast(),
-            SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
-        );
-        // An exception out of the dispatch routine passes through to
-        // the caller's handlers: the request, and the event it points
-        // to in this frame, are then the driver's that raised.
-        let status = irp::call_driver(device, request, &Guard::Nothing);
-        if status != STATUS_PENDING {
-            return status;
-        }
-        ke::wait::wait(Some(done.cast()), None);
-    }
-    req.status()
+    // SAFETY: per the contract; `device` and `request` are live.
+    let (dev, req) = unsafe { (DevPtr::from_raw(device), DrvIrp::from_driver(request)) };
+    synchronous_call(&dev, &req)
 }
 
 /// [`IoSetMasterIrpStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iosetmasterirpstatus):

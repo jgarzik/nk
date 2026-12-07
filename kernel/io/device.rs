@@ -1073,6 +1073,18 @@ pub unsafe extern "C" fn IoEnumerateDeviceObjectList(
     STATUS_SUCCESS
 }
 
+/// Return an owned reference to the highest-level device attached to `device`.
+pub fn attached_device_ref(device: &DevPtr<'_>) -> ob::object::ObRef<DEVICE_OBJECT> {
+    let raw = device.as_ptr();
+    // SAFETY: `device` is a valid `DevPtr`; `top_locked` walks `AttachedDevice`
+    // under `DATABASE` and references the top before releasing the lock.
+    unsafe {
+        let database = DATABASE.lock();
+        let top = top_locked(raw, &database);
+        ob::object::ObRef::<DEVICE_OBJECT>::new_typed(top)
+    }
+}
+
 /// [`IoGetAttachedDeviceReference`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetattacheddevicereference):
 /// the top of the stack `device` is in, with a pointer reference the
 /// caller gives up with `ObDereferenceObject`.
@@ -1082,15 +1094,11 @@ pub unsafe extern "C" fn IoEnumerateDeviceObjectList(
 pub unsafe extern "C" fn IoGetAttachedDeviceReference(
     device: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract; the top is live while the lock that
-    // owns the chain is held, and referenced before it is dropped.
-    unsafe {
-        check(device, "IoGetAttachedDeviceReference");
-        let database = DATABASE.lock();
-        let top = top_locked(device, &database);
-        ob::object::reference(top.cast());
-        top
-    }
+    // SAFETY: per the contract.
+    unsafe { check(device, "IoGetAttachedDeviceReference") };
+    // SAFETY: `device` was validated above as a live `DEVICE_OBJECT`.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    attached_device_ref(&dev).into_typed_raw()
 }
 
 /// [`IoGetAttachedDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetattacheddevice):

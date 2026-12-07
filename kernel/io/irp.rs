@@ -671,6 +671,456 @@ impl CompletingIrp {
     }
 }
 
+const TAG_SYNC_WAIT: u32 = u32::from_le_bytes(*b"IoSw");
+
+/// Pool-backed completion state for [`SyncWait`].
+///
+/// Held inside `PoolBox<Opaque<SyncState>>` so an in-flight driver writing
+/// `UserIosb`/`UserEvent` (or signalling the completion event) never aliases a
+/// Rust `&mut` or dangles across SEH unwind.
+#[repr(C)]
+struct SyncState {
+    iosb: IO_STATUS_BLOCK,
+    done: KEVENT,
+}
+
+impl SyncState {
+    fn try_new() -> Option<pool::PoolBox<crate::ob::object::Opaque<Self>>> {
+        // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
+        let done: KEVENT = unsafe { core::mem::zeroed() };
+        let bx = pool::PoolBox::try_new(
+            TAG_SYNC_WAIT,
+            crate::ob::object::Opaque::new(Self {
+                iosb: IO_STATUS_BLOCK {
+                    Status: STATUS_PENDING,
+                    Information: 0,
+                },
+                done,
+            }),
+        )
+        .ok()?;
+        let ptr = crate::ob::object::Opaque::as_ptr(&*bx);
+        // SAFETY: `bx` is exclusively owned and not yet exposed to any driver.
+        unsafe {
+            ke::wait::init_event_raw(
+                &raw mut (*ptr).done,
+                crate::ke::EventKind::Notification,
+                false,
+            );
+        }
+        Some(bx)
+    }
+}
+
+/// Completion routine for [`FreshIrp::send_sync_completion`]: signals the
+/// pool-backed `SyncState.done` event and returns
+/// `STATUS_MORE_PROCESSING_REQUIRED` so [`SyncWait`] retains the IRP.
+///
+/// # Safety
+/// Invoked by `IofCompleteRequest` with `context` pointing to a live `KEVENT`
+/// inside `PoolBox<Opaque<SyncState>>`.
+unsafe extern "C" fn sync_completion_signal(
+    _device: *mut DEVICE_OBJECT,
+    _irp: *mut IRP,
+    context: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if !context.is_null() {
+        // SAFETY: `context` points to `SyncState.done`, which stays live in
+        // pool until `SyncWait` observes it signalled (or forever on unwind).
+        unsafe { ke::wait::set_event_raw(context.cast(), 0) };
+    }
+    STATUS_MORE_PROCESSING_REQUIRED
+}
+
+/// Dispatch options for [`FreshIrp::send_sync`].
+pub struct SyncSendOpts {
+    pub mode: crate::svc::capture::PreviousMode,
+    /// Optional referenced device object kept alive until [`SyncWait`] completes.
+    pub held_device: Option<crate::ob::object::ObRef<DEVICE_OBJECT>>,
+    /// Optional referenced file object kept alive until [`SyncWait`] completes.
+    pub held_file: Option<crate::ob::object::ObRef<FILE_OBJECT>>,
+    /// When `Some(caller_iosb)`, enrolls the IRP on the current thread's
+    /// synchronous IRP list and captures private user-mode completion targets.
+    pub enroll_sync_iosb: Option<usize>,
+    /// When `true`, enters a critical region across `call_driver` (required
+    /// for synchronous file I/O requests).
+    pub critical_region: bool,
+}
+
+impl SyncSendOpts {
+    /// Kernel-mode synchronous send with no critical region or thread enrollment.
+    pub fn kernel(held_device: Option<crate::ob::object::ObRef<DEVICE_OBJECT>>) -> Self {
+        Self {
+            mode: crate::svc::capture::PreviousMode::Kernel,
+            held_device,
+            held_file: None,
+            enroll_sync_iosb: None,
+            critical_region: false,
+        }
+    }
+}
+
+/// Result returned by [`SyncWait::wait_outcome`] once completion has fired and
+/// both the IRP and pool-backed `SyncState` have been freed.
+pub struct SyncOutcome {
+    pub dispatch_status: NTSTATUS,
+    /// Status left in `IRP.IoStatus.Status` by the completing driver (before
+    /// final user-buffer copy-out, which may fault).
+    pub completed_status: NTSTATUS,
+    /// Final status written to `UserIosb` (or `completed_status` when completed
+    /// via a `STATUS_MORE_PROCESSING_REQUIRED` completion routine).
+    pub iosb_status: NTSTATUS,
+    pub information: usize,
+    pub returned_before_complete: bool,
+}
+
+/// Exclusive owner of a freshly allocated, unsent NK `IRP`.
+///
+/// Dropping a `FreshIrp` without sending it automatically discards the request:
+/// frees any charged `SystemBuffer` when `IRP_DEALLOCATE_BUFFER` is set,
+/// releases any attached MDLs (including NK's `IoLockedMdl`), and frees the IRP.
+///
+/// # Invariants
+/// `raw` points to a live, unsent `IRP` allocated by [`alloc`] that no driver
+/// has seen yet.
+pub struct FreshIrp {
+    raw: NonNull<IRP>,
+}
+
+impl FreshIrp {
+    /// Allocate a fresh unsent IRP with `stack_size` stack locations.
+    pub fn try_new(stack_size: i8) -> Option<Self> {
+        NonNull::new(alloc(stack_size)).map(|raw| Self { raw })
+    }
+
+    /// Borrow a role-typed [`DrvIrp`] view of this unsent IRP.
+    pub fn as_view(&self) -> DrvIrp<'_> {
+        DrvIrp {
+            raw: self.raw,
+            _scope: PhantomData,
+        }
+    }
+
+    /// The next stack location to populate before sending.
+    pub fn next_location(&self) -> Option<StackLoc<'_>> {
+        let view = self.as_view();
+        let loc = view.next_location()?;
+        Some(StackLoc {
+            raw: loc.raw,
+            _scope: PhantomData,
+        })
+    }
+
+    /// Reserve and allocate a RAM-budgeted `TAG_IO_BUFFER` pool block charged
+    /// to this unsent IRP. Returns null if budget or pool is exhausted.
+    pub fn alloc_system_buffer(&self, len: usize) -> *mut u8 {
+        // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
+        unsafe { alloc_system_buffer(self.raw.as_ptr(), len) }
+    }
+
+    /// Record the caller's output buffer room on this unsent IRP.
+    pub fn set_requestor_room(&self, room: usize) {
+        // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
+        unsafe { set_requestor_room(self.raw.as_ptr(), room) }
+    }
+
+    /// Attach an NK-owned [`super::mdl::IoLockedMdl`] to this unsent IRP.
+    pub fn attach_locked_mdl(&self, locked: super::mdl::IoLockedMdl) {
+        attach_locked_mdl(&self.as_view(), locked);
+    }
+
+    /// Disarm automatic discard and transfer raw `*mut IRP` ownership to an
+    /// asynchronous completion path or driver-facing builder export.
+    pub fn into_raw(self) -> *mut IRP {
+        let ptr = self.raw.as_ptr();
+        let _ = ManuallyDrop::new(self);
+        ptr
+    }
+
+    /// Send this IRP synchronously to `target`, wiring pool-backed `UserEvent`
+    /// and `UserIosb` storage and keeping the IRP for [`SyncWait`] to free.
+    ///
+    /// On pool allocation failure before dispatch, drops `self` (discarding the
+    /// IRP and any attached buffers/MDLs) and returns `Err(STATUS_INSUFFICIENT_RESOURCES)`.
+    /// If `call_driver` unwinds via SEH, the IRP, `SyncState`, and any held
+    /// device/file references remain leaked in pool rather than dangling.
+    ///
+    /// # Safety
+    /// Any buffers or pointers written into the IRP's stack location or header
+    /// must remain valid until the returned [`SyncWait`] is waited to completion.
+    pub unsafe fn send_sync(
+        self,
+        target: &super::device::DevPtr<'_>,
+        opts: SyncSendOpts,
+    ) -> Result<SyncWait, NTSTATUS> {
+        let Some(state) = SyncState::try_new() else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        let state_ptr = crate::ob::object::Opaque::as_ptr(&*state);
+        let irp_raw = self.into_raw();
+        let state_raw = state.into_raw();
+        let dev_raw = opts
+            .held_device
+            .map(crate::ob::object::ObRef::into_typed_raw);
+        let file_raw = opts.held_file.map(crate::ob::object::ObRef::into_typed_raw);
+        let view = DrvIrp {
+            // SAFETY: `irp_raw` came from `FreshIrp::into_raw` and is non-null.
+            raw: unsafe { NonNull::new_unchecked(irp_raw) },
+            _scope: PhantomData,
+        };
+        view.set_requestor_mode(opts.mode);
+        view.bind_current_thread();
+        // SAFETY: `irp_raw` is a fresh unsent NK-allocated IRP; `state_ptr` is
+        // pool-backed and stays alive until `SyncWait` finishes (or forever on unwind).
+        let dispatch_status = unsafe {
+            view.set_user_iosb(&raw mut (*state_ptr).iosb);
+            view.set_user_event(&raw mut (*state_ptr).done);
+            requestor_keeps(irp_raw);
+            if let Some(caller_iosb) = opts.enroll_sync_iosb {
+                enroll_sync_irp(irp_raw, caller_iosb, opts.mode.is_user());
+            }
+            if opts.critical_region {
+                seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+                    call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
+                })
+            } else {
+                call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
+            }
+        };
+        // SAFETY: `call_driver` returned normally; reclaim ownership of the
+        // non-null `irp_raw`, pool-backed `SyncState`, and any held references.
+        Ok(unsafe {
+            SyncWait {
+                irp: NonNull::new_unchecked(irp_raw),
+                state: pool::PoolBox::from_raw(state_raw),
+                dispatch_status,
+                via_completion_routine: false,
+                held_device: dev_raw
+                    .map(|p| crate::ob::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p)),
+                held_file: file_raw
+                    .map(|p| crate::ob::object::ObRef::<FILE_OBJECT>::adopt_typed(p)),
+                user_mode: opts.mode.is_user(),
+            }
+        })
+    }
+
+    /// Send this IRP synchronously to `target`, catching completion via a
+    /// `STATUS_MORE_PROCESSING_REQUIRED` completion routine on the next stack
+    /// location that signals a pool-backed `KEVENT`.
+    ///
+    /// Used by WMI (`IRP_MJ_SYSTEM_CONTROL`) and direct close/cleanup
+    /// (`IoCancelFileOpen`) where the caller keeps its own stack location or
+    /// bypasses Stage 2 `IopCompleteRequest`.
+    ///
+    /// # Safety
+    /// Any buffers or pointers referenced by the IRP must remain valid until
+    /// the returned [`SyncWait`] is waited to completion.
+    pub unsafe fn send_sync_completion(
+        self,
+        target: &super::device::DevPtr<'_>,
+        held_device: Option<crate::ob::object::ObRef<DEVICE_OBJECT>>,
+    ) -> Result<SyncWait, NTSTATUS> {
+        let Some(state) = SyncState::try_new() else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        let state_ptr = crate::ob::object::Opaque::as_ptr(&*state);
+        let irp_raw = self.into_raw();
+        let state_raw = state.into_raw();
+        let dev_raw = held_device.map(crate::ob::object::ObRef::into_typed_raw);
+        let view = DrvIrp {
+            // SAFETY: `irp_raw` came from `FreshIrp::into_raw` and is non-null.
+            raw: unsafe { NonNull::new_unchecked(irp_raw) },
+            _scope: PhantomData,
+        };
+        let next = view
+            .next_location()
+            .expect("send_sync_completion IRP has a next stack location");
+        // SAFETY: `state_ptr` stays live in pool until `SyncWait` finishes (or
+        // forever if `call_driver` unwinds).
+        let dispatch_status = unsafe {
+            next.set_completion_routine(
+                DriverFn::some(sync_completion_signal),
+                (&raw mut (*state_ptr).done).cast(),
+                SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
+            );
+            call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
+        };
+        // SAFETY: `call_driver` returned normally; reclaim ownership of the
+        // non-null `irp_raw`, pool-backed `SyncState`, and any held device ref.
+        Ok(unsafe {
+            SyncWait {
+                irp: NonNull::new_unchecked(irp_raw),
+                state: pool::PoolBox::from_raw(state_raw),
+                dispatch_status,
+                via_completion_routine: true,
+                held_device: dev_raw
+                    .map(|p| crate::ob::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p)),
+                held_file: None,
+                user_mode: false,
+            }
+        })
+    }
+}
+
+impl Drop for FreshIrp {
+    fn drop(&mut self) {
+        let view = self.as_view();
+        let system = view.system_buffer();
+        if !system.is_null() && (view.flags() & IRP_DEALLOCATE_BUFFER) != 0 {
+            // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
+            unsafe {
+                release_system_buffer_charge(self.raw.as_ptr());
+                let _ = pool::free(system.cast());
+            }
+        }
+        super::mdl::release_chain(&view);
+        // SAFETY: `self.raw` was never handed to any driver.
+        unsafe { free(self.raw.as_ptr()) };
+    }
+}
+
+/// Owning handle for an in-flight synchronous NK-allocated `IRP` paired with
+/// its pool-backed completion state and any held device/file references.
+///
+/// Consuming methods (`wait_outcome`, `wait_with_heartbeat`,
+/// `leak_for_bugcheck`) guarantee the IRP and `SyncState` are freed exactly
+/// once after completion is observed.
+///
+/// # Invariants
+/// `irp` points to a live NK-allocated `IRP` kept for the requestor
+/// (`REQUESTOR_KEEPS` or `STATUS_MORE_PROCESSING_REQUIRED`), whose completion
+/// signals `state.done`.
+pub struct SyncWait {
+    irp: NonNull<IRP>,
+    state: pool::PoolBox<crate::ob::object::Opaque<SyncState>>,
+    dispatch_status: NTSTATUS,
+    via_completion_routine: bool,
+    held_device: Option<crate::ob::object::ObRef<DEVICE_OBJECT>>,
+    held_file: Option<crate::ob::object::ObRef<FILE_OBJECT>>,
+    user_mode: bool,
+}
+
+impl SyncWait {
+    /// Status returned synchronously by the target driver's dispatch routine.
+    pub fn dispatch_status(&self) -> NTSTATUS {
+        self.dispatch_status
+    }
+
+    /// True if the driver returned a non-`STATUS_PENDING` status before its
+    /// completion event was signalled.
+    pub fn returned_before_complete(&self) -> bool {
+        if self.dispatch_status == STATUS_PENDING {
+            return false;
+        }
+        let state_ptr = crate::ob::object::Opaque::as_ptr(&*self.state);
+        // SAFETY: `self.state` is live for `&self`.
+        unsafe { ke::wait::read_state_event_raw(&raw mut (*state_ptr).done) == 0 }
+    }
+
+    /// Request cancellation of this in-flight IRP (`IoCancelIrp`).
+    pub fn cancel(&self) -> bool {
+        // SAFETY: `self` owns this IRP until `wait_outcome` frees it.
+        unsafe { IoCancelIrp(self.irp.as_ptr()) != 0 }
+    }
+
+    /// Attach a referenced `FILE_OBJECT` to keep alive until completion finishes.
+    pub fn set_held_file(&mut self, file: crate::ob::object::ObRef<FILE_OBJECT>) {
+        self.held_file = Some(file);
+    }
+
+    /// Consume without freeing (used only before an immediate bugcheck when a
+    /// create driver returned non-pending without completing the IRP).
+    pub fn leak_for_bugcheck(self) {
+        let _ = ManuallyDrop::new(self);
+    }
+
+    /// Wait until the driver completes the IRP, free the IRP and pool state,
+    /// release any held device/file references, and return the full outcome.
+    pub fn wait_outcome(self) -> SyncOutcome {
+        self.wait_outcome_inner(None)
+    }
+
+    /// Wait as [`wait_outcome`], logging a diagnostic heartbeat every 30
+    /// seconds if the driver has not yet completed (used by `IRP_MN_START_DEVICE`).
+    pub fn wait_with_heartbeat(self, device: &super::device::DevPtr<'_>) -> SyncOutcome {
+        let top = self
+            .held_device
+            .as_ref()
+            .map_or(0usize, |d| d.as_ptr().addr());
+        self.wait_outcome_inner(Some((device.as_ptr().addr(), top)))
+    }
+
+    fn wait_outcome_inner(self, heartbeat: Option<(usize, usize)>) -> SyncOutcome {
+        let returned_before_complete = self.returned_before_complete();
+        let state_ptr = crate::ob::object::Opaque::as_ptr(&*self.state);
+        // SAFETY: `self.state` stays pinned in pool until this wait completes.
+        let done = unsafe { &raw mut (*state_ptr).done };
+        if let Some((device, top)) = heartbeat {
+            let mut waited_secs = 0u64;
+            // SAFETY: `done` stays live in `self.state` for the entire wait.
+            while unsafe { ke::wait::wait(Some(done.cast()), Some(-300_000_000)) }
+                == STATUS_TIMEOUT as u32
+            {
+                waited_secs += 30;
+                kprintln!(
+                    "pnp: START_DEVICE still waiting after {waited_secs}s for device {device:#x} (top={top:#x})"
+                );
+            }
+        } else if self.user_mode {
+            let alertable = self.held_file.as_ref().is_some_and(|f| {
+                // SAFETY: `held_file` is a live referenced `FILE_OBJECT`.
+                unsafe { (*f.as_ptr()).Flags.load(Ordering::Acquire) & FO_ALERTABLE_IO != 0 }
+            });
+            // SAFETY: `done` stays live in `self.state` until completion is observed.
+            let wst = unsafe {
+                ke::wait::wait_as(
+                    Some(done.cast()),
+                    None,
+                    crate::svc::capture::PreviousMode::User,
+                    alertable,
+                )
+            };
+            if wst != 0 {
+                let _ = self.cancel();
+                // SAFETY: wait uninterruptibly until the driver actually completes
+                // the cancelled IRP so `self.state` and `self.irp` stay valid.
+                unsafe { ke::wait::wait(Some(done.cast()), None) };
+            }
+        } else {
+            // SAFETY: `done` stays live in `self.state` for the entire wait.
+            let _ = unsafe { ke::wait::wait(Some(done.cast()), None) };
+        }
+        let view = DrvIrp {
+            raw: self.irp,
+            _scope: PhantomData,
+        };
+        let completed_status = view.status();
+        let completed_info = view.information();
+        // SAFETY: completion has signalled `done`; `self` uniquely owns the IRP.
+        unsafe { free(self.irp.as_ptr()) };
+        // SAFETY: the IRP is freed and no driver can write `iosb` after this point.
+        let iosb = unsafe { (&raw const (*state_ptr).iosb).read() };
+        drop(self.state);
+        drop(self.held_device);
+        drop(self.held_file);
+        SyncOutcome {
+            dispatch_status: self.dispatch_status,
+            completed_status,
+            iosb_status: if self.via_completion_routine {
+                completed_status
+            } else {
+                iosb.Status
+            },
+            information: if self.via_completion_routine {
+                completed_info
+            } else {
+                iosb.Information
+            },
+            returned_before_complete,
+        }
+    }
+}
+
 /// Dynamic per-request limit on unavoidable buffered I/O kernel bounce buffers
 /// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries), scaled to
 /// installed physical RAM via `nk_io::budget::system_buffer_limits`.
@@ -2442,10 +2892,16 @@ fn complete_paging(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     let iosb = view.user_iosb();
     let status = view.io_status();
     let event = view.user_event();
+    // SAFETY: `irp` is uniquely owned by final completion.
+    let keeps = unsafe { private(irp.as_ptr()).is_some_and(|p| (*p).flags & REQUESTOR_KEEPS != 0) };
     view.clear_mdl_address();
-    irp.free();
-    // SAFETY: a paging request's status block and event are the memory
-    // manager's, live until the event is signalled.
+    if keeps {
+        irp.leave_for_requestor();
+    } else {
+        irp.free();
+    }
+    // SAFETY: a paging request's status block and event are the requestor's,
+    // live until the event is signalled.
     unsafe {
         iosb.write(status);
         ke::wait::set_event_raw(event, 0);
@@ -2805,8 +3261,9 @@ pub unsafe extern "C" fn IoForwardIrpSynchronously(
         return 0;
     };
     next.copy_from(&current);
-    // SAFETY: per the contract.
-    unsafe { super::build::IoSynchronousCallDriver(device, irp) };
+    // SAFETY: per the contract; `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { super::device::DevPtr::from_raw(device) };
+    super::build::synchronous_call(&dev, &view);
     1
 }
 
@@ -2819,7 +3276,7 @@ pub unsafe extern "C" fn IoForwardIrpSynchronously(
 /// As [`IofCallDriver`].
 pub unsafe extern "C" fn PoCallDriver(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { IofCallDriver(device, irp) }
+    unsafe { call_driver(device, irp, &Guard::Nothing) }
 }
 
 /// [`PoStartNextPowerIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-postartnextpowerirp):

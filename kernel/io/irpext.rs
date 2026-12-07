@@ -830,8 +830,8 @@ mod embedded_tests {
         };
         // SAFETY: the test's IRPs, which no driver holds.
         unsafe {
-            irp::IoFreeIrp(first);
-            irp::IoFreeIrp(second);
+            irp::free(first);
+            irp::free(second);
         }
         let facts = verdict?;
         if pool::usage().blocks != before {
@@ -888,7 +888,7 @@ mod embedded_tests {
         // SAFETY: `at_first` is the thread's original activity-id pointer.
         unsafe { IoClearActivityIdThread(at_first) };
         // SAFETY: the test's IRP, which no driver holds.
-        unsafe { irp::IoFreeIrp(request) };
+        unsafe { irp::free(request) };
         verdict
     }
 }

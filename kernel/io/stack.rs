@@ -4,54 +4,13 @@
 //! [`send_synchronous`] is NK's own (Windows' counterpart is the
 //! unexported `IopSynchronousCall`): no driver calls it.
 
-use super::{build, device, irp};
-use crate::ke::seh::Guard;
-use crate::ke::{self, irql};
-use crate::mm::pool::PoolBox;
-use crate::ob::object::{ObRef, Opaque};
+use super::device::{self, DevPtr};
+use super::irp::{FreshIrp, SyncSendOpts};
+use crate::ke::irql;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-
-const TAG_STACK_WAIT: u32 = u32::from_le_bytes(*b"IoSw");
-
-/// Where a request's results go, and what is set when they are there.
-/// Pool-allocated inside `Opaque`: if the dispatch routine is unwound the
-/// request is still its driver's, and what the request points to must stay.
-#[repr(C)]
-struct Waiting {
-    status_block: IO_STATUS_BLOCK,
-    done: KEVENT,
-}
-
-impl Waiting {
-    fn try_new_raw() -> Option<*mut Opaque<Self>> {
-        // SAFETY: an all-zero `KEVENT` is initialized immediately before use.
-        let done: KEVENT = unsafe { core::mem::zeroed() };
-        let bx = PoolBox::try_new(
-            TAG_STACK_WAIT,
-            Opaque::new(Self {
-                status_block: IO_STATUS_BLOCK {
-                    Status: STATUS_PENDING,
-                    Information: 0,
-                },
-                done,
-            }),
-        )
-        .ok()?;
-        let raw = bx.into_raw();
-        // SAFETY: `raw` is a fresh `Opaque<Waiting>` block owned exclusively here.
-        unsafe {
-            ke::wait::init_event_raw(
-                &raw mut (*(*raw).as_ptr()).done,
-                crate::ke::EventKind::Notification,
-                false,
-            );
-        }
-        Some(raw)
-    }
-}
 
 /// Build a request of `major` and `minor` with `parameters` (and optional
 /// starting `(status, information)`), send it to the top of the stack `device`
@@ -68,11 +27,7 @@ impl Waiting {
 /// The request is the kernel's, in the name of the calling thread, for
 /// kernel mode, and has no file object. The top of the stack is found
 /// and referenced once: the IRP has a location for each device of the
-/// stack as it is then. A driver that returns other than
-/// `STATUS_PENDING` without completing the request may still hold it:
-/// the request, and the reference to the top of the stack, are left
-/// to it, the breach is reported (`NK-VERIFY`), and the status the
-/// driver returned is the answer.
+/// stack as it is then.
 ///
 /// # Safety
 /// `device` is a live device object, and `parameters` names nothing
@@ -86,22 +41,14 @@ pub unsafe fn send_synchronous(
     start: Option<(NTSTATUS, usize)>,
 ) -> (NTSTATUS, usize) {
     irql::expect_passive("sending a request to a device stack and waiting for it");
-    let Some(waiting_raw) = Waiting::try_new_raw() else {
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let held = device::attached_device_ref(&dev);
+    let top_dev = DevPtr::from_ref(&held);
+    let Some(req) = FreshIrp::try_new(top_dev.stack_size()) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
-    // SAFETY: per the contract.
-    let held = unsafe {
-        ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device))
-    };
-    let top_dev = device::DevPtr::from_ref(&held);
-    let top = top_dev.as_ptr();
-    let request = irp::alloc(top_dev.stack_size());
-    // SAFETY: `request` is null or a fresh IRP from `irp::alloc`.
-    let Some(req) = (unsafe { irp::DrvIrp::try_from_driver(request) }) else {
-        // SAFETY: `waiting_raw` was just created and never published.
-        drop(unsafe { PoolBox::from_raw(waiting_raw) });
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
-    };
+    let view = req.as_view();
     let init_status = if let Some((status, _)) = start {
         Some(status)
     } else if matches!(major, IRP_MJ_PNP | IRP_MJ_POWER) {
@@ -109,14 +56,11 @@ pub unsafe fn send_synchronous(
     } else {
         None
     };
-    let init_info = start.map(|(_, info)| info);
-    req.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
-    req.bind_current_thread();
     if let Some(st) = init_status {
-        req.set_status(st);
+        view.set_status(st);
     }
-    if let Some(info) = init_info {
-        req.set_information(info);
+    if let Some((_, info)) = start {
+        view.set_information(info);
     }
     let location = req
         .next_location()
@@ -124,74 +68,41 @@ pub unsafe fn send_synchronous(
     location.set_major_function(major);
     location.set_minor_function(minor);
     location.set_parameters(parameters);
-    // SAFETY: `request` is a fresh IRP; the pool-backed `Opaque<Waiting>` block
-    // stays at a fixed address until the request has been seen to complete.
-    let (waiting, returned, completed_early) = unsafe {
-        let waiting = (*waiting_raw).as_ptr();
-        req.set_user_iosb(&raw mut (*waiting).status_block);
-        req.set_user_event(&raw mut (*waiting).done);
-        irp::requestor_keeps(request);
-        // Nothing is owed if the routine is unwound: the request and
-        // what it points to are left as they are.
-        let returned = irp::call_driver(top, request, &Guard::Nothing);
-        let completed_early = returned != STATUS_PENDING
-            && ke::wait::read_state_event_raw(&raw mut (*waiting).done) == 0;
-        (waiting, returned, completed_early)
+    // `top_dev` borrows `held`; keep a copy of the raw pointer for dispatch
+    // while transferring `held` ownership into `SyncWait`.
+    let top_ptr = top_dev.as_ptr();
+    // SAFETY: `top_ptr` is kept alive by `held` inside `SyncSendOpts`; `parameters`
+    // stay valid until the wait below completes.
+    let wait = match unsafe {
+        let target = DevPtr::from_raw(top_ptr);
+        req.send_sync(&target, SyncSendOpts::kernel(Some(held)))
+    } {
+        Ok(w) => w,
+        Err(st) => return (st, 0),
     };
-    if completed_early {
-        crate::kd::verify(format_args!(
-            "a driver returned {:#010x} for a request (major {major:#x}, minor {minor:#x}) \
-             it had not completed",
-            returned as u32
-        ));
-        // The driver may still pass the request down or complete
-        // it: the stack it names stays referenced, and the block
-        // its completion writes stays where it is.
-        held.into_typed_raw();
-        return (returned, 0);
-    }
     // Wait for completion without prematurely failing slow devices (matching
     // Windows PnP semantics). For `IRP_MN_START_DEVICE`, log a diagnostic
     // heartbeat every 30 seconds while continuing to wait so hangs remain
     // visible without leaking the IRP or failing slow hardware/TCG boots.
-    if major == IRP_MJ_PNP && minor == nk_ntabi::pnp::IRP_MN_START_DEVICE {
-        let mut waited_secs = 0u64;
-        // SAFETY: `waiting` stays live until the completion event signals.
-        while unsafe { ke::wait::wait(Some((&raw mut (*waiting).done).cast()), Some(-300_000_000)) }
-            == STATUS_TIMEOUT as u32
-        {
-            waited_secs += 30;
-            kprintln!(
-                "pnp: START_DEVICE still waiting after {waited_secs}s for device {device:p} (top={top:p})"
-            );
-        }
+    let outcome = if major == IRP_MJ_PNP && minor == nk_ntabi::pnp::IRP_MN_START_DEVICE {
+        wait.wait_with_heartbeat(&dev)
     } else {
-        // SAFETY: `waiting` stays live until the completion event signals.
-        let _ = unsafe { ke::wait::wait(Some((&raw mut (*waiting).done).cast()), None) };
-    }
-    // SAFETY: the IRP has completed and `waiting_raw` is exclusively owned again.
-    let result = unsafe {
-        irp::free(request);
-        let r = (&raw const (*waiting).status_block).read();
-        drop(PoolBox::from_raw(waiting_raw));
-        r
+        wait.wait_outcome()
     };
-    (result.Status, result.Information)
+    (outcome.iosb_status, outcome.information)
 }
 
 /// Build a synchronous `METHOD_BUFFERED` `IRP_MJ_DEVICE_CONTROL` request with
 /// `code`, `input`, and a heap-owned output buffer of `output_len` bytes, send
-/// it to the top of `device`'s stack, and wait for completion.
+/// it either to the top of `device`'s stack (`use_attached = true`) or directly
+/// to `device` (`use_attached = false`), and wait for completion.
 ///
-/// The `KEVENT`, `IO_STATUS_BLOCK`, and output buffer all live on the heap via
-/// raw pointers until completion is observed: if a driver unwinds or returns a
-/// non-pending status without completing the IRP, those allocations stay alive
-/// so a late completion can never write into a discarded stack frame.
-///
-/// # Safety
-/// `device` is a live device object. Caller is at `PASSIVE_LEVEL`.
-pub unsafe fn ioctl_synchronous(
-    device: *mut DEVICE_OBJECT,
+/// The completion state and output buffer live in pool/heap until completion is
+/// observed so an SEH unwind through the target driver can never dangle a stack
+/// frame.
+pub(super) fn ioctl_to_device(
+    device: &DevPtr<'_>,
+    use_attached: bool,
     code: u32,
     input: &[u8],
     output_len: usize,
@@ -200,7 +111,7 @@ pub unsafe fn ioctl_synchronous(
     debug_assert_eq!(
         code & 3,
         METHOD_BUFFERED,
-        "ioctl_synchronous supports METHOD_BUFFERED control codes only"
+        "ioctl_to_device supports METHOD_BUFFERED control codes only"
     );
     if code & 3 != METHOD_BUFFERED {
         return (STATUS_INVALID_PARAMETER, 0, Vec::new());
@@ -213,70 +124,72 @@ pub unsafe fn ioctl_synchronous(
         return (STATUS_INSUFFICIENT_RESOURCES, 0, Vec::new());
     }
     out_vec.resize(output_len, 0);
-    let Some(waiting_raw) = Waiting::try_new_raw() else {
+    let held = use_attached.then(|| device::attached_device_ref(device));
+    let target_ptr = held.as_ref().map_or(device.as_ptr(), |r| r.as_ptr());
+    // SAFETY: `target_ptr` is either `device` or the freshly referenced top of stack.
+    let target_dev = unsafe { DevPtr::from_raw(target_ptr) };
+    let Some(req) = FreshIrp::try_new(target_dev.stack_size()) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0, Vec::new());
     };
-    let out_raw = Box::into_raw(out_vec.into_boxed_slice());
-    let out_ptr = if output_len == 0 {
-        core::ptr::null_mut()
-    } else {
-        out_raw.cast::<u8>().cast()
-    };
-    let in_ptr = if input.is_empty() {
-        core::ptr::null_mut()
-    } else {
-        input.as_ptr().cast_mut().cast()
-    };
-    // SAFETY: `device` is a live device object per caller contract; the pool
-    // `Opaque<Waiting>` and output slice stay pinned at fixed heap addresses
-    // until completion is observed (or remain leaked if the driver unwinds or
-    // fails to complete the IRP).
-    let (held, waiting, returned, completed_early) = unsafe {
-        let held =
-            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device));
-        let top = held.as_ptr();
-        let waiting = (*waiting_raw).as_ptr();
-        // `METHOD_BUFFERED` copies `input` into the IRP's system buffer before
-        // returning, so no pointer to `input` escapes into the IRP.
-        let request = build::IoBuildDeviceIoControlRequest(
-            code,
-            top,
-            in_ptr,
-            in_len,
-            out_ptr,
-            out_len,
-            0,
-            &raw mut (*waiting).done,
-            &raw mut (*waiting).status_block,
-        );
-        if request.is_null() {
-            drop(PoolBox::from_raw(waiting_raw));
-            drop(Box::from_raw(out_raw));
+    let view = req.as_view();
+    view.set_flags(IRP_PRIORITY_HINT_NORMAL);
+    let location = req
+        .next_location()
+        .expect("fresh synchronous IOCTL IRP has a stack location");
+    location.set_major_function(IRP_MJ_DEVICE_CONTROL);
+    location.set_parameters(ioctl_parameters(out_len, in_len, code, 0));
+    let buf_len = input.len().max(output_len);
+    if buf_len != 0 {
+        let system = req.alloc_system_buffer(buf_len);
+        if system.is_null() {
             return (STATUS_INSUFFICIENT_RESOURCES, 0, Vec::new());
         }
-        let returned = irp::call_driver(top, request, &Guard::Nothing);
-        let completed_early = returned != STATUS_PENDING
-            && ke::wait::read_state_event_raw(&raw mut (*waiting).done) == 0;
-        (held, waiting, returned, completed_early)
-    };
-    if completed_early {
-        crate::kd::verify(format_args!(
-            "a driver returned {:#010x} for synchronous IOCTL {code:#010x} \
-             it had not completed",
-            returned as u32
-        ));
-        // Leave `waiting_raw`, `out_raw`, and `held` allocated in case the
-        // driver completes the IRP later.
-        held.into_typed_raw();
-        return (returned, 0, Vec::new());
+        // SAFETY: `system` is freshly allocated for `buf_len >= input.len()` bytes.
+        unsafe {
+            if !input.is_empty() {
+                core::ptr::copy_nonoverlapping(input.as_ptr(), system, input.len());
+            }
+            view.set_system_buffer(system.cast());
+        }
+        view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
     }
-    // SAFETY: `waiting` stays live until completion; after `done` signals,
-    // `IoBuildDeviceIoControlRequest` has already freed the IRP.
-    let (result, output) = unsafe {
-        let _ = ke::wait::wait(Some((&raw mut (*waiting).done).cast()), None);
-        let r = (&raw const (*waiting).status_block).read();
-        drop(PoolBox::from_raw(waiting_raw));
-        (r, Box::from_raw(out_raw).into_vec())
+    let out_raw = Box::into_raw(out_vec.into_boxed_slice());
+    if output_len != 0 {
+        view.or_flags(IRP_INPUT_OPERATION);
+        // SAFETY: `out_raw` stays pinned on the heap until `wait_outcome` returns
+        // (or remains leaked if `call_driver` unwinds via SEH).
+        unsafe { view.set_user_buffer(out_raw.cast::<u8>().cast()) };
+        req.set_requestor_room(output_len);
+    }
+    // SAFETY: `target_dev` is live (pinned by `held` if attached), and `out_raw`
+    // stays pinned at a fixed heap address until `wait_outcome` returns.
+    let wait = match unsafe { req.send_sync(&target_dev, SyncSendOpts::kernel(held)) } {
+        Ok(w) => w,
+        Err(st) => {
+            // SAFETY: `req` was never sent; reclaim `out_raw`.
+            drop(unsafe { Box::from_raw(out_raw) });
+            return (st, 0, Vec::new());
+        }
     };
-    (result.Status, result.Information, output)
+    let outcome = wait.wait_outcome();
+    // SAFETY: completion has finished and the IRP is freed; reclaim `out_raw`.
+    let output = unsafe { Box::from_raw(out_raw).into_vec() };
+    (outcome.iosb_status, outcome.information, output)
+}
+
+/// Build a synchronous `METHOD_BUFFERED` `IRP_MJ_DEVICE_CONTROL` request with
+/// `code`, `input`, and a heap-owned output buffer of `output_len` bytes, send
+/// it to the top of `device`'s stack, and wait for completion.
+///
+/// # Safety
+/// `device` is a live device object. Caller is at `PASSIVE_LEVEL`.
+pub unsafe fn ioctl_synchronous(
+    device: *mut DEVICE_OBJECT,
+    code: u32,
+    input: &[u8],
+    output_len: usize,
+) -> (NTSTATUS, usize, Vec<u8>) {
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    ioctl_to_device(&dev, true, code, input, output_len)
 }

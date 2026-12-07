@@ -742,7 +742,7 @@ mod embedded_tests {
         // SAFETY: the test's IRP, which no driver holds.
         unsafe {
             DrvIrp::from_driver(request).clear_thread();
-            irp::IoFreeIrp(request);
+            irp::free(request);
         }
         verdict
     }

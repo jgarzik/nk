@@ -96,7 +96,11 @@ unsafe fn send(
         view.set_user_buffer(mdl_va);
         view.set_original_file_object(file);
         next.set_file_raw(file);
-        irp::IofCallDriver(device.as_ptr(), view.as_ptr())
+        irp::call_driver(
+            device.as_ptr(),
+            view.as_ptr(),
+            &crate::ke::seh::Guard::Nothing,
+        )
     }
 }
 

@@ -4,12 +4,11 @@
 //! `IRP_MJ_QUERY_EA`, `IRP_MJ_SET_EA`, `IRP_MJ_QUERY_QUOTA`,
 //! `IRP_MJ_SET_QUOTA`, `IRP_MJ_DIRECTORY_CONTROL`).
 
-use super::super::irp;
 use super::{
-    Buffer, Extra, IoError, IoResult, Kind, Needs, OpenRequest, Pending, discard, file_for,
-    open_object_as, probe_read, probe_write, query_file_info_access, query_volume_info_access,
-    refused, request, send, send_referenced, set_file_info_access, set_volume_info_access,
-    setup_device_buffer, submit, system_buffer_as,
+    Buffer, Extra, IoError, IoResult, Kind, Needs, OpenRequest, Pending, file_for, open_object_as,
+    probe_read, probe_write, query_file_info_access, query_volume_info_access, refused, request,
+    send, send_referenced, set_file_info_access, set_volume_info_access, setup_device_buffer,
+    submit, system_buffer_as,
 };
 use crate::ob::object::{self, ObRef};
 use crate::svc::capture::{PreviousMode, Requestor, UserInBuf, UserOutBuf};
@@ -41,10 +40,10 @@ pub unsafe fn query_information_object(
             |_, irp, _| {
                 system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel).map(|()| {
                     if out.len != 0 {
-                        let view = irp::DrvIrp::from_driver(irp);
+                        let view = irp.as_view();
                         view.or_flags(IRP_INPUT_OPERATION);
                         view.set_user_buffer(out.ptr().cast());
-                        irp::set_requestor_room(irp, out.len);
+                        irp.set_requestor_room(out.len);
                     }
                 })
             },
@@ -281,10 +280,10 @@ pub fn query_volume_information_as(
                 }
                 system_buffer_as(irp, Buffer::NONE, out_buf.len, mode).map(|()| {
                     if out_buf.len != 0 {
-                        let view = irp::DrvIrp::from_driver(irp);
+                        let view = irp.as_view();
                         view.or_flags(IRP_INPUT_OPERATION);
                         view.set_user_buffer(out_buf.ptr().cast());
-                        irp::set_requestor_room(irp, out_buf.len);
+                        irp.set_requestor_room(out_buf.len);
                     }
                 })
             },
@@ -318,16 +317,15 @@ pub unsafe extern "C" fn IoQueryFileInformation(
         )
         .and_then(|irp| {
             if len != 0 {
-                let system = irp::alloc_system_buffer(irp, len);
+                let system = irp.alloc_system_buffer(len);
                 if system.is_null() {
-                    discard(irp);
                     return Err(IoError::NoMemory);
                 }
-                let view = irp::DrvIrp::from_driver(irp);
+                let view = irp.as_view();
                 view.set_system_buffer(system.cast());
                 view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
                 view.set_user_buffer(file_information);
-                irp::set_requestor_room(irp, len);
+                irp.set_requestor_room(len);
             }
             submit(file_object, irp)
         })
@@ -373,13 +371,12 @@ pub unsafe extern "C" fn IoSetInformation(
         )
         .and_then(|irp| {
             if len != 0 {
-                let system = irp::alloc_system_buffer(irp, len);
+                let system = irp.alloc_system_buffer(len);
                 if system.is_null() {
-                    discard(irp);
                     return Err(IoError::NoMemory);
                 }
                 core::ptr::copy_nonoverlapping(file_information.cast::<u8>(), system, len);
-                let view = irp::DrvIrp::from_driver(irp);
+                let view = irp.as_view();
                 view.set_system_buffer(system.cast());
                 view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
             }
@@ -576,8 +573,7 @@ pub fn query_ea_as(
             rq,
             Needs::All(FILE_READ_EA),
             |_, irp, _| {
-                let view = irp::DrvIrp::from_driver(irp);
-                let next = view
+                let next = irp
                     .next_location()
                     .expect("query IRP has a next stack location");
                 next.set_flags(sl_flags);
@@ -604,8 +600,7 @@ pub fn set_ea_captured(handle: u64, data: &[u8], rq: &Requestor<'_>) -> Result<I
             rq,
             Needs::All(FILE_WRITE_EA),
             |_, irp, _| {
-                let view = irp::DrvIrp::from_driver(irp);
-                let next = view
+                let next = irp
                     .next_location()
                     .expect("set IRP has a next stack location");
                 let dev_flags =
@@ -656,8 +651,7 @@ pub fn query_quota_as(
             rq,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
-                let view = irp::DrvIrp::from_driver(irp);
-                let next = view
+                let next = irp
                     .next_location()
                     .expect("query IRP has a next stack location");
                 next.set_flags(sl_flags);
@@ -687,8 +681,7 @@ pub fn set_quota_captured(
             rq,
             Needs::All(FILE_WRITE_DATA),
             |_, irp, _| {
-                let view = irp::DrvIrp::from_driver(irp);
-                let next = view
+                let next = irp
                     .next_location()
                     .expect("set IRP has a next stack location");
                 let dev_flags =
@@ -753,8 +746,7 @@ pub unsafe fn query_directory_as(
             rq,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
-                let view = irp::DrvIrp::from_driver(irp);
-                let next = view
+                let next = irp
                     .next_location()
                     .expect("query-directory IRP has a next stack location");
                 next.set_minor_function(IRP_MN_QUERY_DIRECTORY);
@@ -804,10 +796,10 @@ pub unsafe fn query_information_as(
                 }
                 system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {
                     if output.len != 0 {
-                        let view = irp::DrvIrp::from_driver(irp);
+                        let view = irp.as_view();
                         view.or_flags(IRP_INPUT_OPERATION);
                         view.set_user_buffer(output.ptr().cast());
-                        irp::set_requestor_room(irp, output.len);
+                        irp.set_requestor_room(output.len);
                     }
                 })
             },

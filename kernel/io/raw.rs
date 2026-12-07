@@ -263,11 +263,15 @@ pub unsafe fn mount(
     if !nt_success(status) {
         return Err(status);
     }
-    // SAFETY: `volume` was just created and `target` is referenced for the mount's lifetime.
-    let (vol_dev, target_dev) = unsafe {
-        let target = device::IoGetAttachedDeviceReference(real);
-        (DevPtr::from_raw(volume), DevPtr::from_raw(target))
+    // SAFETY: `volume` was just created and `real` is a live storage device.
+    let (vol_dev, target_ref) = unsafe {
+        let real_dev = DevPtr::from_raw(real);
+        (
+            DevPtr::from_raw(volume),
+            device::attached_device_ref(&real_dev),
+        )
     };
+    let target_dev = DevPtr::from_ref(&target_ref);
     vol_dev.set_stack_size(target_dev.stack_size() + 1);
     vol_dev.set_alignment_requirement(target_dev.alignment_requirement());
     vol_dev.set_sector_size(target_dev.sector_size());
@@ -276,11 +280,12 @@ pub unsafe fn mount(
     let method = target_dev.flags() & (DO_DIRECT_IO | DO_BUFFERED_IO);
     vol_dev.or_flags(method);
     vol_dev.clear_flags(DO_DEVICE_INITIALIZING);
-    // SAFETY: `volume`'s extension was sized for `Vcb`.
+    // SAFETY: `volume`'s extension was sized for `Vcb`; transfer `target_ref`
+    // ownership into `Vcb` for the mount's lifetime.
     unsafe {
         vol_dev.device_extension().cast::<Vcb>().write(Vcb {
             vpb,
-            target: target_dev.as_ptr(),
+            target: target_ref.into_typed_raw(),
             state: PushLock::ranked(
                 crate::ex::pushlock::PassiveRank::RawVcb,
                 VcbState {
@@ -631,7 +636,7 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
     next.copy_from(&current);
     next.clear_completion();
     // SAFETY: `vcb` holds a live reference to `target`.
-    unsafe { irp::IofCallDriver((*vcb).target, request) }
+    unsafe { irp::call_driver((*vcb).target, request, &crate::ke::seh::Guard::Nothing) }
 }
 
 /// `IRP_MJ_SHUTDOWN`, sent to RAW's first control device the file
