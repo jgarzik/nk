@@ -459,7 +459,9 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // `force_lock()` on `CONSOLE`, `MODULES`, or `RECORDS` while another
         // CPU may still hold them; emit the stop line through the state-free
         // panic UART instead.
-        print_panic_uart(format_args!("\nBUGCHECK (peers unsettled): {why}\n"));
+        print_panic_uart(format_args!(
+            "\nBUGCHECK: {why}\n[kd: peer CPUs did not settle; skipped forced locks]\n"
+        ));
     }
     if BUGCHECK_HALT.load(Ordering::Relaxed) {
         halt()
