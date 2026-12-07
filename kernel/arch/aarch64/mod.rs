@@ -803,6 +803,14 @@ pub fn sync_dcache(start: *const u8, len: usize) {
 /// an explicit non-cached virtual mapping alias (true on non-coherent arm64).
 pub const DMA_NEEDS_UNCACHED_COMMON: bool = true;
 
+/// Minimum DMA buffer alignment in bytes (data cache line size from `CTR_EL0`
+/// on non-coherent arm64 so line-granularity maintenance never corrupts
+/// adjacent allocations).
+#[inline]
+pub fn dma_alignment() -> u32 {
+    dcache_line_size() as u32
+}
+
 /// Architecture cache maintenance for DMA transfers on ARM64: clean (`dc cvac`)
 /// before write-to-device and clean+invalidate (`dc civac`) after
 /// read-from-device, followed by `dsb sy` for non-coherent DMA masters.

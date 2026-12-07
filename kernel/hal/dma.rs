@@ -435,13 +435,14 @@ unsafe extern "C" fn FreeCommonBuffer(
     unsafe { contig::free(virtual_address.cast()) };
 }
 
-/// `GetDmaAlignment`: a bus master's buffers need none.
+/// `GetDmaAlignment`: minimum DMA buffer alignment (1 on coherent x86-64,
+/// data cache line size from `CTR_EL0` on non-coherent arm64).
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn GetDmaAlignment(_adapter: *mut DMA_ADAPTER) -> u32 {
-    1
+    crate::arch::dma_alignment()
 }
 
 /// `FlushDmaBuffer`: make memory and what the device sees of it agree.

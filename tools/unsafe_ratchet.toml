@@ -18,7 +18,7 @@ transmute_allowlist = [
 
 [production]
 interior_unsafe_fn = 1013
-unsafe_stmts = 12899
+unsafe_stmts = 12897
 safe_fn_raw_ptr = 235
 unsafe_impl_send_sync = 67
 missing_invariants = 14
@@ -32,7 +32,7 @@ atomics = 151
 seq_cst = 71
 
 [selftest]
-unsafe_stmts = 6223
+unsafe_stmts = 6218
 per_the_contract = 69
 provenance = 98
 dot_body = 0
@@ -234,7 +234,7 @@ seq_cst = 0
 
 [subsystems.mm]
 interior_unsafe_fn = 43
-unsafe_stmts = 486
+unsafe_stmts = 484
 safe_fn_raw_ptr = 21
 unsafe_impl_send_sync = 7
 missing_invariants = 0

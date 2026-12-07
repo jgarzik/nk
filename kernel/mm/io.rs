@@ -10,74 +10,98 @@
 
 #![allow(non_snake_case)]
 
-use super::{PAGE_SIZE, map};
+use super::{PAGE_SIZE, map, phys_to_virt};
+use crate::arch;
 use crate::ke::{Rank, SpinLock};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_mm::protect::{self, Protection};
-use nk_mm::pt::{Cache, Prot};
+use nk_mm::pt::{Cache, CacheOverrides, Prot};
 
 const MAX_IO_RANGES: usize = 256;
 
-/// Table of active physical I/O space mappings `(va_start, pa_start, pa_end)`
-/// (where `va_start == 0` denotes permanent `map_device_for_good` mappings).
+#[derive(Clone, Copy)]
+struct IoRangeEntry {
+    va: u64,
+    pa_start: u64,
+    pa_end: u64,
+    /// Non-`Cached` direct-map override held for a RAM mapping (`None` for
+    /// non-RAM MMIO or write-back RAM mappings).
+    ram_override: Option<Cache>,
+}
+
+impl IoRangeEntry {
+    const EMPTY: Self = Self {
+        va: 0,
+        pa_start: 0,
+        pa_end: 0,
+        ram_override: None,
+    };
+}
+
+/// Table of active physical I/O space mappings plus refcounted direct-map
+/// cache-attribute overrides for non-WB RAM mappings.
 /// Keeps up to `MAX_IO_RANGES` entries inline to avoid pool traffic in the
 /// common case, spilling into `overflow` when more than 256 mappings are live
 /// simultaneously.
 struct IoRangeTable {
-    entries: [(u64, u64, u64); MAX_IO_RANGES],
+    entries: [IoRangeEntry; MAX_IO_RANGES],
     len: usize,
-    overflow: Vec<(u64, u64, u64)>,
+    overflow: Vec<IoRangeEntry>,
+    cache_overrides: CacheOverrides,
 }
 
 impl IoRangeTable {
     const fn new() -> Self {
         Self {
-            entries: [(0, 0, 0); MAX_IO_RANGES],
+            entries: [IoRangeEntry::EMPTY; MAX_IO_RANGES],
             len: 0,
             overflow: Vec::new(),
+            cache_overrides: CacheOverrides::new(),
         }
     }
 
-    fn insert(&mut self, va: u64, pa_start: u64, pa_end: u64) -> bool {
+    fn insert(&mut self, entry: IoRangeEntry) -> bool {
         if self.len < MAX_IO_RANGES {
-            self.entries[self.len] = (va, pa_start, pa_end);
+            self.entries[self.len] = entry;
             self.len += 1;
             return true;
         }
         if self.overflow.try_reserve(1).is_err() {
             return false;
         }
-        self.overflow.push((va, pa_start, pa_end));
+        self.overflow.push(entry);
         true
     }
 
-    /// Remove `va`, returning an emptied overflow buffer (if any) to drop
-    /// outside `IO_RANGES`.
-    fn remove_va(&mut self, va: u64) -> Option<Vec<(u64, u64, u64)>> {
-        if let Some(pos) = self.entries[..self.len]
-            .iter()
-            .position(|&(v, _, _)| v == va)
-        {
+    /// Remove `va`, returning the removed entry (if found) and any emptied
+    /// overflow buffer to drop outside `IO_RANGES`.
+    fn remove_va(&mut self, va: u64) -> (Option<IoRangeEntry>, Option<Vec<IoRangeEntry>>) {
+        let removed = if let Some(pos) = self.entries[..self.len].iter().position(|e| e.va == va) {
+            let entry = self.entries[pos];
             if let Some(moved) = self.overflow.pop() {
                 self.entries[pos] = moved;
             } else {
                 self.len -= 1;
                 self.entries[pos] = self.entries[self.len];
-                self.entries[self.len] = (0, 0, 0);
+                self.entries[self.len] = IoRangeEntry::EMPTY;
             }
-        } else if let Some(pos) = self.overflow.iter().position(|&(v, _, _)| v == va) {
-            self.overflow.swap_remove(pos);
-        }
-        (self.overflow.is_empty() && self.overflow.capacity() > 0)
-            .then(|| core::mem::take(&mut self.overflow))
+            Some(entry)
+        } else if let Some(pos) = self.overflow.iter().position(|e| e.va == va) {
+            Some(self.overflow.swap_remove(pos))
+        } else {
+            None
+        };
+        let freed = (self.overflow.is_empty() && self.overflow.capacity() > 0)
+            .then(|| core::mem::take(&mut self.overflow));
+        (removed, freed)
     }
 
     fn contains_range(&self, start: u64, end: u64) -> bool {
         self.entries[..self.len]
             .iter()
             .chain(self.overflow.iter())
-            .any(|&(_, lo, hi)| start < hi && lo < end)
+            .any(|e| start < e.pa_end && e.pa_start < end)
     }
 }
 
@@ -86,7 +110,12 @@ static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::IoRanges, IoRange
 /// Record a permanent device MMIO mapping (`map_device_for_good`) so
 /// `MmIsIoSpaceActive` recognizes it.
 pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
-    let _ = IO_RANGES.lock().insert(0, pa_start, pa_end);
+    let _ = IO_RANGES.lock().insert(IoRangeEntry {
+        va: 0,
+        pa_start,
+        pa_end,
+        ram_override: None,
+    });
 }
 
 /// True if physical range `[start, end)` overlaps an active system I/O space
@@ -112,12 +141,20 @@ fn span(address: u64, bytes: usize) -> Option<(u64, usize)> {
 
 /// Map `bytes` bytes of physical memory at `pa` into system space as
 /// `protection` asks, and return the address of the first byte.
+///
+/// When mapping RAM with a non-write-back cache attribute (`Uncached` or
+/// `WriteCombine`), the direct-map entries covering those frames are split to
+/// 4 KiB on demand, updated to the same cache attribute (refcounted under
+/// `IO_RANGES`), TLB-shot-down across all CPUs, and cache-flushed so no
+/// conflicting write-back alias exists. Conflicting concurrent `Uncached` vs
+/// `WriteCombine` overrides on the same RAM frame are refused (`None`).
 pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mut u8> {
     if !protection.access {
         return None;
     }
     let (first, pages) = span(pa, bytes)?;
-    let ram = super::is_ram(first, (pages * PAGE_SIZE) as u64);
+    let byte_len = (pages * PAGE_SIZE) as u64;
+    let ram = super::is_ram(first, byte_len);
     let cache = match (ram, protection.cache) {
         (true, c) => c,
         (false, Cache::WriteCombine) => Cache::WriteCombine,
@@ -130,19 +167,73 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         cache,
     };
     let va = map::alloc_va(pages)?;
-    if map::map(va, first, pages, prot).is_err() {
-        // SAFETY: the range was just reserved and nobody has it.
-        unsafe {
-            map::unmap(va, pages);
-            map::free_va(va, pages);
+    let ram_override = (ram && cache != Cache::Cached).then_some(cache);
+    let first_pfn = first / PAGE_SIZE as u64;
+    let direct_va = if ram_override.is_some() {
+        phys_to_virt(first) as u64
+    } else {
+        0
+    };
+
+    let (ok, freed_overrides) = {
+        let mut table = IO_RANGES.lock();
+        let acquired = if let Some(override_cache) = ram_override {
+            let mut rolled_back = false;
+            match table.cache_overrides.try_acquire(
+                first_pfn,
+                pages,
+                override_cache,
+                |pfn| map::set_direct_cache_pfn(pfn, override_cache).map(|_| ()),
+                |pfn| {
+                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    rolled_back = true;
+                },
+            ) {
+                Ok(any_activated) => {
+                    if any_activated {
+                        arch::flush_tlb_range(direct_va, pages);
+                        arch::invalidate_cache_range(direct_va as usize, pages * PAGE_SIZE);
+                    }
+                    true
+                }
+                Err(_) => {
+                    if rolled_back {
+                        arch::flush_tlb_range(direct_va, pages);
+                    }
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if !acquired {
+            (false, table.cache_overrides.take_empty())
+        } else if map::map(va, first, pages, prot).is_ok()
+            && table.insert(IoRangeEntry {
+                va,
+                pa_start: first,
+                pa_end: first.saturating_add(byte_len),
+                ram_override,
+            })
+        {
+            (true, None)
+        } else {
+            if ram_override.is_some() {
+                let mut any_restored = false;
+                table.cache_overrides.release(first_pfn, pages, |pfn| {
+                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    any_restored = true;
+                });
+                if any_restored {
+                    arch::flush_tlb_range(direct_va, pages);
+                }
+            }
+            (false, table.cache_overrides.take_empty())
         }
-        return None;
-    }
-    if !IO_RANGES
-        .lock()
-        .insert(va, first, first.saturating_add((pages * PAGE_SIZE) as u64))
-    {
-        // SAFETY: the range was just mapped and has not been exposed.
+    };
+    drop(freed_overrides);
+    if !ok {
+        // SAFETY: the range was just reserved/mapped and has not been exposed.
         unsafe {
             map::unmap(va, pages);
             map::free_va(va, pages);
@@ -164,13 +255,38 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
         return;
     };
     map::check_held(first, pages);
-    let freed_overflow = IO_RANGES.lock().remove_va(first);
-    drop(freed_overflow);
+    // Unmap the dynamic alias and shoot down its TLB before restoring WB on the
+    // direct map so no CPU can access the frame through conflicting types.
     // SAFETY: the pages are a mapping's, which the caller gives up.
-    unsafe {
-        map::unmap(first, pages);
-        map::free_va(first, pages);
-    }
+    unsafe { map::unmap(first, pages) };
+    let (freed_overflow, freed_overrides) = {
+        let mut table = IO_RANGES.lock();
+        let (removed, freed_overflow) = table.remove_va(first);
+        let freed_overrides = if let Some(entry) = removed
+            && entry.ram_override.is_some()
+        {
+            let first_pfn = entry.pa_start / PAGE_SIZE as u64;
+            let entry_pages = ((entry.pa_end - entry.pa_start) / PAGE_SIZE as u64) as usize;
+            let mut any_restored = false;
+            table
+                .cache_overrides
+                .release(first_pfn, entry_pages, |pfn| {
+                    let _ = map::set_direct_cache_pfn(pfn, Cache::Cached);
+                    any_restored = true;
+                });
+            if any_restored {
+                arch::flush_tlb_range(phys_to_virt(entry.pa_start) as u64, entry_pages);
+            }
+            table.cache_overrides.take_empty()
+        } else {
+            None
+        };
+        (freed_overflow, freed_overrides)
+    };
+    drop(freed_overflow);
+    drop(freed_overrides);
+    // SAFETY: the pages were unmapped above and the caller gave them up.
+    unsafe { map::free_va(first, pages) };
 }
 
 /// [`MmMapIoSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospaceex):

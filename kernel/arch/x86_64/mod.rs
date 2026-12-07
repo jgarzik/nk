@@ -723,6 +723,12 @@ pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) 
 /// an explicit non-cached virtual mapping alias (false on cache-coherent x86-64).
 pub const DMA_NEEDS_UNCACHED_COMMON: bool = false;
 
+/// Minimum DMA buffer alignment in bytes (1 on cache-coherent x86-64).
+#[inline]
+pub fn dma_alignment() -> u32 {
+    1
+}
+
 /// Architecture cache maintenance for DMA transfers (no-op on cache-coherent x86-64).
 #[inline]
 pub fn dma_cache_sync_va(_start: *const u8, _len: usize, _write_to_device: bool) {}

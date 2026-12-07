@@ -373,6 +373,36 @@ pub fn lookup(va: u64) -> Option<(u64, bool)> {
     pt::lookup(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
 }
 
+/// The memory caching attribute of the direct-map entry covering physical
+/// address `pa`, if mapped.
+#[cfg(feature = "selftest")]
+pub fn direct_cache(pa: u64) -> Option<pt::Cache> {
+    let va = phys_to_virt(pa & !(PAGE_SIZE as u64 - 1)) as u64;
+    let _guard = NEXT_VA.lock();
+    pt::lookup_cache(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
+}
+
+/// Update the direct-map 4 KiB PTE covering physical frame `pfn` to `cache`,
+/// splitting any enclosing 1 GiB or 2 MiB direct-map block on demand.
+/// The caller is responsible for SMP TLB shootdown and cache-line flushing.
+pub(super) fn set_direct_cache_pfn(pfn: u64, cache: pt::Cache) -> Result<bool, MapError> {
+    let pa = pfn
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or(MapError::Unaligned)?;
+    let va = phys_to_virt(pa) as u64;
+    let _guard = NEXT_VA.lock();
+    let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
+    let changed = pt::set_page_cache(
+        &mut Tables,
+        &arch_pt,
+        root,
+        va,
+        cache,
+        arch::page_table_publish_barrier,
+    )?;
+    Ok(changed.is_some_and(|(old, did_split)| old != cache || did_split))
+}
+
 #[cfg(feature = "selftest")]
 /// The low half holds firmware's runtime regions, each at its physical
 /// address, and neither address zero nor ordinary memory. Returns the
