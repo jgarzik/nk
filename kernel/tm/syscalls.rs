@@ -355,7 +355,7 @@ pub(crate) fn set_information_resource_manager(
 /// `NtRecoverResourceManager` (slot 362).
 pub(crate) fn recover_resource_manager(rq: &Requestor<'_>, rm_handle: Handle) -> NtResult {
     let body = ref_handle::<ResourceManager, RmRecover>(rq, rm_handle)?;
-    NtSuccess::from_status(ke::seh::drop_on_unwind(body, |body| body.recover()))
+    NtSuccess::from_status(ResourceManager::recover(body))
 }
 
 /// `NtGetNotificationResourceManager` (slot 250).

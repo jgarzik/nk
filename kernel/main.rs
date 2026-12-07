@@ -128,6 +128,7 @@ mod test {
         crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod tm;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod whea;

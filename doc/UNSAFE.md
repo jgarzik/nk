@@ -162,7 +162,7 @@ points to the design document that holds the mechanism.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
       with `check-private-items`, plus `#[deny(clippy::multiple_unsafe_ops_per_block)]`
       on `alpc`, `cm`, `etw`, `export`, `foreign`, `kd`, `ldr`, `ob`, `pnp`,
-      `po`, `rt`, `se`, `svc`, `whea`) and
+      `po`, `rt`, `se`, `svc`, `tm`, `whea`) and
       `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
