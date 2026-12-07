@@ -204,7 +204,7 @@ unsafe extern "C" fn completed(
             // behind it.
             seh::call(
                 (*record).completion,
-                &[
+                [
                     (*record).device.addr(),
                     usize::from((*record).minor),
                     (*record).state as usize,

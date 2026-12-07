@@ -71,18 +71,32 @@ impl Entry {
     }
 
     /// Count `count` more references to a descriptor the caller already
-    /// holds one to. `false` if it had none: the caller's reference
-    /// was no reference, and nothing is to be trusted.
+    /// holds one to. `false` if it had none, if `count` is zero, or if adding
+    /// `count` would overflow `isize::MAX`: nothing is changed on failure.
     ///
     /// # Safety
     /// `entry` is an entry whose block is still allocated.
     pub unsafe fn add(entry: *mut Entry, count: usize) -> bool {
+        let Ok(delta) = isize::try_from(count) else {
+            return false;
+        };
+        if delta <= 0 {
+            return false;
+        }
         // SAFETY: per the contract; the count is atomic.
-        unsafe {
-            (*entry)
-                .references
-                .fetch_add(count as isize, Ordering::AcqRel)
-                > 0
+        let references = unsafe { &(*entry).references };
+        let mut cur = references.load(Ordering::Acquire);
+        loop {
+            if cur <= 0 {
+                return false;
+            }
+            let Some(next) = cur.checked_add(delta) else {
+                return false;
+            };
+            match references.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -151,6 +165,8 @@ impl Store {
     /// in a block that stays allocated until [`Store::release`] says
     /// otherwise; every stored entry is likewise valid.
     pub unsafe fn log(&mut self, candidate: *mut Entry, bias: usize) -> *mut Entry {
+        let delta = isize::try_from(bias).expect("descriptor log bias exceeds isize::MAX");
+        assert!(delta > 0, "descriptor log bias must be positive");
         // SAFETY: per the contract.
         unsafe {
             let (hash, bytes) = ((*candidate).hash, Entry::bytes(candidate));
@@ -158,9 +174,8 @@ impl Store {
             let mut entry = *head;
             while !entry.is_null() {
                 if (*entry).hash == hash && Entry::bytes(entry) == bytes {
-                    (*entry)
-                        .references
-                        .fetch_add(bias as isize, Ordering::AcqRel);
+                    let ok = Entry::add(entry, bias);
+                    assert!(ok, "stored descriptor refcount overflow or underflow");
                     return entry;
                 }
                 entry = (*entry).next;
@@ -176,17 +191,22 @@ impl Store {
     /// # Safety
     /// `entry` is a stored entry; every stored entry is valid.
     pub unsafe fn release(&mut self, entry: *mut Entry, count: usize) -> Released {
+        let Ok(delta) = isize::try_from(count) else {
+            return Released::TooMany;
+        };
+        if delta <= 0 {
+            return Released::TooMany;
+        }
         // SAFETY: per the contract.
         unsafe {
             let references = &(*entry).references;
             let held = references.load(Ordering::Acquire);
-            let count = count as isize;
-            if count > held {
+            if held <= 0 || delta > held {
                 return Released::TooMany;
             }
             // Raised only by holders, so it cannot rise from nothing:
             // a count that reaches zero here stays there.
-            if references.fetch_sub(count, Ordering::AcqRel) != count {
+            if references.fetch_sub(delta, Ordering::AcqRel) != delta {
                 return Released::Kept;
             }
             let mut link = &raw mut self.buckets[Self::bucket((*entry).hash)];
@@ -346,5 +366,37 @@ mod tests {
         for entry in entries {
             free(entry);
         }
+    }
+
+    #[test]
+    fn zero_and_overflow_counts_are_rejected_without_corrupting_refcount() {
+        let mut store = Store::new();
+        let entry = candidate(b"sd", 1);
+        // SAFETY: `entry` is a live block freed after release.
+        unsafe {
+            assert_eq!(store.log(entry, 1), entry);
+            // Zero count must be rejected without altering references.
+            assert!(!Entry::add(entry, 0));
+            assert_eq!(references(entry), 1);
+            assert_eq!(store.release(entry, 0), Released::TooMany);
+            assert_eq!(references(entry), 1);
+            // Counts > isize::MAX must not wrap negative and decrement/increment.
+            let huge = (isize::MAX as usize) + 1;
+            assert!(!Entry::add(entry, huge));
+            assert_eq!(references(entry), 1);
+            assert!(!Entry::add(entry, usize::MAX));
+            assert_eq!(references(entry), 1);
+            assert_eq!(store.release(entry, huge), Released::TooMany);
+            assert_eq!(references(entry), 1);
+            assert_eq!(store.release(entry, usize::MAX), Released::TooMany);
+            assert_eq!(references(entry), 1);
+            // Overflow of held + count must also be rejected.
+            assert!(!Entry::add(entry, isize::MAX as usize));
+            assert_eq!(references(entry), 1);
+
+            assert_eq!(store.release(entry, 1), Released::Last);
+            free(entry);
+        }
+        assert!(store.is_empty());
     }
 }

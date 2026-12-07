@@ -299,6 +299,16 @@ impl Hive {
         Ok(KeyId(0))
     }
 
+    /// The root key, if it has already been created and is live.
+    pub fn root_id(&self) -> Option<KeyId> {
+        (!self.keys.is_empty() && !self.keys[0].deleted).then_some(KeyId(0))
+    }
+
+    /// Whether `key` refers to a live (non-deleted) key.
+    pub fn is_live(&self, key: KeyId) -> bool {
+        self.live(key).is_ok()
+    }
+
     fn add(&mut self, name: &[u16], parent: usize) -> Result<usize, Error> {
         let key = Key {
             name: exact(name)?,

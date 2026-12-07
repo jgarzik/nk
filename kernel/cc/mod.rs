@@ -488,27 +488,35 @@ pub unsafe extern "C" fn CcGetDirtyPages(
     }
 
     seh::drop_on_unwind(
-        (matching, alloc::vec::Vec::<(i64, u32, i64, i64)>::new()),
+        (
+            matching,
+            core::cell::RefCell::new(alloc::vec::Vec::<(i64, u32, i64, i64)>::new()),
+        ),
         |(list, entries)| {
             let mut oldest_overall: i64 = 0;
             for scm_ref in list.iter() {
                 let scm = scm_ref.as_ref();
                 let fo = scm.file_object.peek_acquire();
-                entries.clear();
-                scm.with_bcbs(|bcbs, _| {
-                    for &slot in bcbs.iter() {
-                        // SAFETY: BCBs on list are live under `bcb_lock`.
-                        let b = unsafe { &*slot.as_ptr() };
-                        let d = DIRTY.lock();
-                        if b.dirty.get(&d) {
-                            let old = b.oldest_lsn.read(&d);
-                            let new = b.newest_lsn.read(&d);
-                            drop(d);
-                            entries.push((b.file_offset as i64, b.byte_length, old, new));
+                {
+                    let mut entries = entries.borrow_mut();
+                    entries.clear();
+                    scm.with_bcbs(|bcbs, _| {
+                        for &slot in bcbs.iter() {
+                            // SAFETY: BCBs on list are live under `bcb_lock`.
+                            let b = unsafe { &*slot.as_ptr() };
+                            let d = DIRTY.lock();
+                            if b.dirty.get(&d) {
+                                let old = b.oldest_lsn.read(&d);
+                                let new = b.newest_lsn.read(&d);
+                                drop(d);
+                                entries.push((b.file_offset as i64, b.byte_length, old, new));
+                            }
                         }
-                    }
-                });
-                for &(off, len, old_lsn, new_lsn) in entries.iter() {
+                    });
+                }
+                let count = entries.borrow().len();
+                for idx in 0..count {
+                    let (off, len, old_lsn, new_lsn) = entries.borrow()[idx];
                     if old_lsn != 0 && (oldest_overall == 0 || old_lsn < oldest_overall) {
                         oldest_overall = old_lsn;
                     }

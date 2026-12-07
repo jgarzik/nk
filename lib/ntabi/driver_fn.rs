@@ -11,10 +11,98 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// Register-sized argument value marshaled across the C ABI to a driver callback.
+pub trait Reg: sealed::Sealed + Copy {
+    fn to_reg(self) -> usize;
+}
+
+/// Register-sized return value unmarshaled from a driver callback.
+pub trait Ret: sealed::Sealed + Copy {
+    fn from_reg(raw: usize) -> Self;
+}
+
+impl sealed::Sealed for () {}
+impl Ret for () {
+    #[inline(always)]
+    fn from_reg(_raw: usize) {}
+}
+
+macro_rules! impl_reg_ret_unsigned {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    self as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_reg_ret_signed {
+    ($($T:ty),*) => {
+        $(
+            impl sealed::Sealed for $T {}
+            impl Reg for $T {
+                #[inline(always)]
+                fn to_reg(self) -> usize {
+                    (self as isize) as usize
+                }
+            }
+            impl Ret for $T {
+                #[inline(always)]
+                fn from_reg(raw: usize) -> Self {
+                    raw as $T
+                }
+            }
+        )*
+    };
+}
+
+impl_reg_ret_unsigned!(u8, u16, u32, u64, usize);
+impl_reg_ret_signed!(i8, i16, i32, i64, isize);
+
+impl<T> sealed::Sealed for *mut T {}
+impl<T> Reg for *mut T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.expose_provenance()
+    }
+}
+impl<T> Ret for *mut T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        core::ptr::with_exposed_provenance_mut(raw)
+    }
+}
+
+impl<T> sealed::Sealed for *const T {}
+impl<T> Reg for *const T {
+    #[inline(always)]
+    fn to_reg(self) -> usize {
+        self.expose_provenance()
+    }
+}
+impl<T> Ret for *const T {
+    #[inline(always)]
+    fn from_reg(raw: usize) -> Self {
+        core::ptr::with_exposed_provenance(raw)
+    }
+}
+
 /// Sealed trait implemented exclusively for C/system-ABI function pointers
 /// (`extern "C" fn`, `unsafe extern "C" fn`, `extern "system" fn`, and
-/// `unsafe extern "system" fn`, arities 0..=10), so [`DriverFn`] cannot be
-/// instantiated with non-function types.
+/// `unsafe extern "system" fn`, arities 0..=10) whose parameter and return
+/// types are register-marshalable ([`Reg`] / [`Ret`]), so uncallable
+/// [`DriverFn`] signatures cannot be constructed.
 pub trait DriverSig: sealed::Sealed + Copy {
     /// Convert this non-null function pointer into its raw code address.
     fn into_addr(self) -> usize;
@@ -22,29 +110,29 @@ pub trait DriverSig: sealed::Sealed + Copy {
 
 macro_rules! impl_driver_sig {
     ($($A:ident),*) => {
-        impl<R, $($A),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "C" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> sealed::Sealed for extern "C" fn($($A),*) -> R {}
+        impl<R: Ret, $($A: Reg),*> DriverSig for extern "C" fn($($A),*) -> R {
             #[inline(always)]
             fn into_addr(self) -> usize {
                 (self as *const ()).addr()
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> sealed::Sealed for unsafe extern "C" fn($($A),*) -> R {}
+        impl<R: Ret, $($A: Reg),*> DriverSig for unsafe extern "C" fn($($A),*) -> R {
             #[inline(always)]
             fn into_addr(self) -> usize {
                 (self as *const ()).addr()
             }
         }
-        impl<R, $($A),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> sealed::Sealed for extern "system" fn($($A),*) -> R {}
+        impl<R: Ret, $($A: Reg),*> DriverSig for extern "system" fn($($A),*) -> R {
             #[inline(always)]
             fn into_addr(self) -> usize {
                 (self as *const ()).addr()
             }
         }
-        impl<R, $($A),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
-        impl<R, $($A),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
+        impl<R: Ret, $($A: Reg),*> sealed::Sealed for unsafe extern "system" fn($($A),*) -> R {}
+        impl<R: Ret, $($A: Reg),*> DriverSig for unsafe extern "system" fn($($A),*) -> R {
             #[inline(always)]
             fn into_addr(self) -> usize {
                 (self as *const ()).addr()

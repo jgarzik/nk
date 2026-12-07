@@ -13,9 +13,11 @@
 
 #![allow(non_snake_case)]
 
-use super::key_of;
+use super::{HIVE, key_of};
 use crate::ex::work;
+use crate::ke::seh::{DriverCall, DriverFn, Guard};
 use crate::ke::{Rank, SpinLock, wait};
+use crate::mm::pool;
 use crate::ob::{handle, object};
 use crate::svc::capture::{DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa};
 use alloc::sync::Arc;
@@ -28,9 +30,12 @@ use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING,
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_KEY_DELETED, STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR,
+    STATUS_PENDING,
 };
+
+const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
 
 /// Heap-allocated synchronous watch state shared between `WATCHES` and the
 /// waiting thread so early termination of the waiter can never leave `WATCHES`
@@ -157,8 +162,8 @@ pub(super) fn closed(body: *mut c_void) {
 }
 
 /// `CmRegisterMachineHiveLoadedNotification`: register for notification when a
-/// machine hive (e.g. `SYSTEM`, `SOFTWARE`) is loaded. NK's in-memory registry
-/// hives are already loaded at boot, so the callback is invoked immediately.
+/// machine hive (e.g. `SYSTEM`, `SOFTWARE`) is loaded. Currently invokes the
+/// driver callback immediately through SEH (`DriverCall`).
 ///
 /// # Safety
 /// `callback` is a valid callable routine; `hive_name` is a readable
@@ -175,17 +180,45 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
     if hive_name.is_null() || handle_out.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let cookie = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(0u64));
-    // SAFETY: per the contract; driver callback runs under `seh::call` with no
-    // live NK RAII guards or `Drop` locals (`cookie` is already owned by caller).
-    unsafe {
-        handle_out.write_unaligned(cookie.cast());
-        crate::ke::seh::call(
-            callback as *const () as usize,
-            [context.addr(), 0, 0, 0],
-            &crate::ke::seh::Guard::Nothing,
-        );
+    let cookie = pool::alloc_zeroed(size_of::<u64>(), TAG_HIVE_NOTIFY);
+    if cookie.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    struct UnwindCookie {
+        cookie: core::cell::Cell<*mut u8>,
+        handle_out: *mut *mut c_void,
+    }
+    impl Drop for UnwindCookie {
+        fn drop(&mut self) {
+            let ptr = self.cookie.replace(core::ptr::null_mut());
+            if !ptr.is_null() {
+                // SAFETY: callback unwound before returning; clear output and
+                // release the pool cookie we allocated above.
+                unsafe {
+                    self.handle_out.write_unaligned(core::ptr::null_mut());
+                    let freed = pool::free(ptr);
+                    debug_assert!(freed.is_ok());
+                }
+            }
+        }
+    }
+    let cb: DriverFn<unsafe extern "C" fn(*mut c_void)> = DriverFn::some(callback);
+    // SAFETY: per the contract; `handle_out` is writable before invoking `cb`.
+    unsafe { handle_out.write_unaligned(cookie.cast()) };
+    crate::ke::seh::drop_on_unwind(
+        UnwindCookie {
+            cookie: core::cell::Cell::new(cookie),
+            handle_out,
+        },
+        |guard| {
+            // SAFETY: `cb` is a valid caller callback invoked through SEH;
+            // `guard` frees `cookie` and clears `*handle_out` on unwind.
+            unsafe {
+                let _ = cb.call((context,), &Guard::Nothing);
+            }
+            guard.cookie.set(core::ptr::null_mut());
+        },
+    );
     nk_ntabi::status::STATUS_SUCCESS
 }
 
@@ -198,7 +231,8 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
 pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: per the contract.
-        drop(unsafe { alloc::boxed::Box::from_raw(handle.cast::<u64>()) });
+        let freed = unsafe { pool::free(handle.cast()) };
+        debug_assert!(freed.is_ok());
     }
 }
 
@@ -253,8 +287,28 @@ pub(crate) fn notify_change_key(
             handle::lookup::<KEVENT, crate::ob::object::EventModifyState>(event, rq)?.into_inner();
         Some(ev)
     };
+    // Validate UserMode `IoStatusBlock` up front so invalid/null pointers fail
+    // with `STATUS_ACCESS_VIOLATION` before blocking or registering a watch.
+    enum NotifyIosb<'a> {
+        User(DeferredUserOut<IO_STATUS_BLOCK>),
+        Kernel(UserOut<'a, IO_STATUS_BLOCK>),
+    }
+    let iosb_target = if rq.is_user() {
+        if status_block.is_null() {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
+        }
+        let deferred = crate::ps::process::CurrentProcess::get()
+            .and_then(|cp| status_block.defer(&cp))
+            .ok_or(STATUS_ACCESS_VIOLATION)?;
+        NotifyIosb::User(deferred)
+    } else {
+        NotifyIosb::Kernel(status_block)
+    };
     if asynchronous == 0 {
         let sync = SyncNotify::new();
+        if let Some(ref ev) = event {
+            crate::ob::event::reset_event_ref(ev);
+        }
         let watch = Watch {
             key: held.key().index(),
             owner: held.owner_id(),
@@ -268,66 +322,111 @@ pub(crate) fn notify_change_key(
                 sync: Some(sync.clone()),
             },
         };
-        // Bind the result before dropping any rejected `Watch` (`ObRef` + `Arc`)
-        // so object dereferences never run while holding `WATCHES` at `DISPATCH_LEVEL`.
-        let added = WATCHES.lock().add(watch);
-        if added.is_err() {
-            drop(added);
-            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        // Check key liveness under `HIVE.read()` -> `WATCHES.lock()` (matching
+        // `changed()` lock order) and bind any rejected `Watch` outside `WATCHES`
+        // so `ObRef`/`Arc` never drop at `DISPATCH_LEVEL`.
+        let reg_res = {
+            let hive = HIVE.read();
+            if !hive.is_live(held.key()) {
+                Err((STATUS_KEY_DELETED, Some(watch)))
+            } else {
+                WATCHES
+                    .lock()
+                    .add(watch)
+                    .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
+            }
+        };
+        if let Err((st, rejected)) = reg_res {
+            drop(rejected);
+            return Err(st.into());
         }
         let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
         let final_status = sync.status.load(Ordering::Acquire);
-        let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
-            wait_st as NTSTATUS
+        let final_status = if final_status == STATUS_PENDING {
+            // Early wakeup (e.g. thread termination): unlink our watch so it
+            // does not leak in `WATCHES` holding `ObRef<KEVENT>`.
+            let orphaned = WATCHES
+                .lock()
+                .remove_first(|w| w.what.sync.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sync)));
+            drop(orphaned);
+            let after = sync.status.load(Ordering::Acquire);
+            if after == STATUS_PENDING && wait_st != 0 {
+                wait_st as NTSTATUS
+            } else {
+                after
+            }
         } else {
             final_status
         };
-        if !status_block.is_null() {
-            let iosb = IO_STATUS_BLOCK {
-                Status: final_status,
-                Information: 0,
-            };
-            status_block.write_iosb(iosb)?;
+        let iosb = IO_STATUS_BLOCK {
+            Status: final_status,
+            Information: 0,
+        };
+        match iosb_target {
+            NotifyIosb::User(deferred) => deferred.complete_iosb(iosb)?,
+            NotifyIosb::Kernel(sb) if !sb.is_null() => sb.write_iosb(iosb)?,
+            NotifyIosb::Kernel(_) => {}
         }
         return NtSuccess::from_status(final_status);
     }
+    let user_iosb = match iosb_target {
+        NotifyIosb::User(deferred) => Some(deferred),
+        NotifyIosb::Kernel(_) => None,
+    };
     // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
     // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
     // asynchronously writes `IoStatusBlock` — callers such as `ntfs.sys`
     // pass a stack-local `IO_STATUS_BLOCK` and return on `STATUS_PENDING`.
     // Conversely, user-mode async callers pass an APC routine rather than a
     // kernel `WORK_QUEUE_ITEM`.
-    let async_status_block = if rq.is_user() && !status_block.is_null() {
-        crate::ps::process::CurrentProcess::get().and_then(|cp| status_block.defer(&cp))
-    } else {
-        None
-    };
     let async_work_item = work_item
         .as_kernel_ptr()
         .map_or(0, |p| p.expose_provenance());
+    let queue_u32 = if async_work_item != 0 {
+        // Validate `WORK_QUEUE_TYPE` up front so an invalid queue fails cleanly
+        // here rather than bugchecking later on an unrelated mutating thread.
+        u32::try_from(queue.addr())
+            .ok()
+            .filter(|&q| nk_ntabi::ex::work_queue(q).is_some())
+            .ok_or(STATUS_INVALID_PARAMETER)?
+    } else {
+        0
+    };
+    if let Some(ref ev) = event {
+        crate::ob::event::reset_event_ref(ev);
+    }
     let watch = Watch {
         key: held.key().index(),
         owner: held.owner_id(),
         filter,
         subtree: watch_tree != 0,
         what: Telling {
-            status_block: async_status_block,
+            status_block: user_iosb,
             event,
             work_item: async_work_item,
-            // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
-            queue: queue.addr() as u32,
+            queue: queue_u32,
             sync: None,
         },
     };
-    // Drop the `WATCHES` spinlock guard before dropping any rejected `Watch`
-    // (`ObRef<KEVENT>`, `DeferredUserOut`, `Arc`) so object deletion never runs
-    // at `DISPATCH_LEVEL` under `Rank::TableLeaf`.
-    let added = WATCHES.lock().add(watch);
-    match added {
+    // Check key liveness under `HIVE.read()` -> `WATCHES.lock()` and drop any
+    // rejected `Watch` outside `WATCHES` so object deletion never runs at
+    // `DISPATCH_LEVEL` under `Rank::TableLeaf`.
+    let reg_res = {
+        let hive = HIVE.read();
+        if !hive.is_live(held.key()) {
+            Err((STATUS_KEY_DELETED, Some(watch)))
+        } else {
+            WATCHES
+                .lock()
+                .add(watch)
+                .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
+        }
+    };
+    match reg_res {
         Ok(()) => Ok(NtSuccess::PENDING),
-        Err(rejected) => {
+        Err((st, rejected)) => {
             drop(rejected);
-            Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))
+            Err(st.into())
         }
     }
 }

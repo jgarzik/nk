@@ -81,6 +81,9 @@ pub fn test_provider(signature: u32) -> Option<(usize, usize)> {
 
 /// Query a registered firmware table provider (`SystemFirmwareTableInformation`,
 /// class `0x4C`), as `ExpGetSystemFirmwareTableInformation`.
+///
+/// `buffer` must be at least 4-byte aligned because the registered C provider
+/// (`PFNFTH`) receives it as `PSYSTEM_FIRMWARE_TABLE_INFORMATION`.
 pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
     let Ok(length) = u32::try_from(buffer.len()) else {
@@ -88,6 +91,9 @@ pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     };
     if buffer.len() < HEADER {
         return (STATUS_INFO_LENGTH_MISMATCH, None);
+    }
+    if !buffer.as_ptr().addr().is_multiple_of(4) {
+        return (STATUS_DATATYPE_MISALIGNMENT, None);
     }
     let payload = length - HEADER as u32;
     buffer[0xC..0x10].copy_from_slice(&payload.to_le_bytes());
@@ -105,18 +111,21 @@ pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     let Some((handler, driver)) = found else {
         return (STATUS_NOT_IMPLEMENTED, None);
     };
-    let buf_addr = buffer.as_mut_ptr().addr();
+    use crate::ke::seh::{DriverCall, Guard, driver_fn_from_addr};
+    type FirmwareTableHandler = unsafe extern "C" fn(*mut u8) -> NTSTATUS;
     // SAFETY: `handler` is a registered `PFNFTH` (`NTSTATUS (*)(PSYSTEM_FIRMWARE_TABLE_INFORMATION)`).
-    // `buffer` is not accessed through Rust references while the callback runs.
+    // `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through
+    // Rust references while the callback runs (`Reg::to_reg` exposes provenance).
     let status = unsafe {
-        crate::ke::seh::call(
-            handler,
-            [buf_addr, 0, 0, 0],
-            &crate::ke::seh::Guard::Undo {
-                undo: query_table_unwind,
-                context: core::ptr::with_exposed_provenance_mut(driver),
-            },
-        ) as u32 as NTSTATUS
+        driver_fn_from_addr::<FirmwareTableHandler>(handler)
+            .call(
+                (buffer.as_mut_ptr(),),
+                &Guard::Undo {
+                    undo: query_table_unwind,
+                    context: core::ptr::with_exposed_provenance_mut(driver),
+                },
+            )
+            .unwrap_or(STATUS_NOT_IMPLEMENTED)
     };
     // SAFETY: releases the reference taken above.
     unsafe { object::dereference(driver as *mut u8) };

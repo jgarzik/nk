@@ -288,14 +288,12 @@ unsafe fn irp_output_view<'a>(
 /// # Safety
 /// Every IRP in `items` has been claimed and is exclusively owned by caller.
 unsafe fn complete_all(items: Vec<NotifyCompletion>) {
-    seh::drop_on_unwind(items.into_iter(), |iter| {
-        for item in iter {
-            // SAFETY: caller owns `item.irp`.
-            unsafe {
-                (*item.irp).IoStatus.Status = item.status;
-                (*item.irp).IoStatus.Information = item.information;
-                irp::IofCompleteRequest(item.irp, 1);
-            }
+    seh::for_each_drop_on_unwind(items.into_iter(), |item| {
+        // SAFETY: caller owns `item.irp`.
+        unsafe {
+            (*item.irp).IoStatus.Status = item.status;
+            (*item.irp).IoStatus.Information = item.information;
+            irp::IofCompleteRequest(item.irp, 1);
         }
     });
 }
@@ -791,10 +789,10 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     /// traverse/filter callback raises.
     struct NotifyReportGuard {
         sync: *mut c_void,
-        completions: Vec<NotifyCompletion>,
+        completions: core::cell::RefCell<Vec<NotifyCompletion>>,
         target: Vec<u16>,
         stream: Vec<u16>,
-        candidates: Vec<NotifyCandidate>,
+        candidates: core::cell::RefCell<Vec<NotifyCandidate>>,
     }
     impl Drop for NotifyReportGuard {
         fn drop(&mut self) {
@@ -814,20 +812,21 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     let completions = seh::drop_on_unwind(
         NotifyReportGuard {
             sync: notify_sync,
-            completions: Vec::new(),
+            completions: core::cell::RefCell::new(Vec::new()),
             target,
             stream,
-            candidates: Vec::new(),
+            candidates: core::cell::RefCell::new(Vec::new()),
         },
         |g| {
             // Phase 1: snapshot matching watches under `notify_sync` with no
             // driver callbacks invoked while borrowing any `NotifyChange`.
-            // SAFETY: holding `notify_sync`.
-            unsafe {
-                let mut cur = (*notify_list).Flink;
+            {
+                let mut candidates = g.candidates.borrow_mut();
+                // SAFETY: holding `notify_sync`.
+                let mut cur = unsafe { (*notify_list).Flink };
                 while !cur.is_null() && cur != notify_list {
-                    let next = (*cur).Flink;
-                    let node = &*cur.cast::<NotifyChange>();
+                    // SAFETY: `cur` is a live `NotifyChange` node on `notify_list`.
+                    let (next, node) = unsafe { ((*cur).Flink, &*cur.cast::<NotifyChange>()) };
                     if !node.cleanup_seen
                         && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
                     {
@@ -843,7 +842,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                             )
                         };
                         if let Some(rel) = rel {
-                            g.candidates.push(NotifyCandidate {
+                            candidates.push(NotifyCandidate {
                                 watch_id: node.watch_id,
                                 fs_context: node.fs_context,
                                 subject_context: node.subject_context,
@@ -859,10 +858,11 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
 
             // Phase 2: evaluate callbacks with no `&mut NotifyChange` alive,
             // then re-locate each watch by `watch_id` before mutating it.
-            let mut idx = 0usize;
-            while idx < g.candidates.len() {
+            let n_candidates = g.candidates.borrow().len();
+            for idx in 0..n_candidates {
                 let (watch_id, fs_context, subject_context, traverse_cb, filter_cb) = {
-                    let c = &g.candidates[idx];
+                    let candidates = g.candidates.borrow();
+                    let c = &candidates[idx];
                     (
                         c.watch_id,
                         c.fs_context,
@@ -897,7 +897,8 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                     }
                 }
                 if allow {
-                    let rel = core::mem::take(&mut g.candidates[idx].rel);
+                    let rel = core::mem::take(&mut g.candidates.borrow_mut()[idx].rel);
+                    let mut completions = g.completions.borrow_mut();
                     // SAFETY: still holding `notify_sync`; re-find watch by `watch_id`
                     // in case a recursive callback mutated `notify_list`.
                     unsafe {
@@ -909,26 +910,26 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                                 let node = &mut *node_ptr;
                                 if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
                                     if node.ignore_buffer {
-                                        g.completions.push(NotifyCompletion {
+                                        completions.push(NotifyCompletion {
                                             irp: irp_ptr,
                                             status: STATUS_NOTIFY_ENUM_DIR,
                                             information: 0,
                                         });
                                     } else if let Some(mut dst) = irp_output_view(irp_ptr) {
                                         match NotifyBuffer::pack_single(&mut dst, action, &rel) {
-                                            Some(n) => g.completions.push(NotifyCompletion {
+                                            Some(n) => completions.push(NotifyCompletion {
                                                 irp: irp_ptr,
                                                 status: STATUS_SUCCESS,
                                                 information: n,
                                             }),
-                                            None => g.completions.push(NotifyCompletion {
+                                            None => completions.push(NotifyCompletion {
                                                 irp: irp_ptr,
                                                 status: STATUS_NOTIFY_ENUM_DIR,
                                                 information: 0,
                                             }),
                                         }
                                     } else {
-                                        g.completions.push(NotifyCompletion {
+                                        completions.push(NotifyCompletion {
                                             irp: irp_ptr,
                                             status: STATUS_NOTIFY_ENUM_DIR,
                                             information: 0,
@@ -945,9 +946,8 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                         }
                     }
                 }
-                idx += 1;
             }
-            core::mem::take(&mut g.completions)
+            core::mem::take(&mut *g.completions.borrow_mut())
         },
     );
 

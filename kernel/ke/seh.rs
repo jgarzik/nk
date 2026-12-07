@@ -99,35 +99,42 @@ pub enum Guard {
     Builtin,
 }
 
-/// Argument list accepted by [`call`]: either `[usize; 4]` (0..=4 register
-/// arguments) or a slice `&[usize]` / `&[usize; N]` (0..=10 register arguments).
+/// Argument list accepted by [`call`]: fixed-length arrays `[usize; N]`
+/// (`N <= 10`) or an internal [`PackedArgs`] from [`DriverCall`], enforcing
+/// the 10-argument ceiling at compile time.
 pub trait CallArgs: sealed::Sealed {
     fn as_args(&self) -> &[usize];
 }
 
-impl sealed::Sealed for [usize; 4] {}
-impl CallArgs for [usize; 4] {
+/// Internal fixed-capacity argument packet produced by [`DriverCall`].
+struct PackedArgs {
+    args: [usize; 10],
+    len: usize,
+}
+
+impl sealed::Sealed for PackedArgs {}
+impl CallArgs for PackedArgs {
     #[inline(always)]
     fn as_args(&self) -> &[usize] {
-        self
+        &self.args[..self.len]
     }
 }
 
-impl sealed::Sealed for &[usize] {}
-impl CallArgs for &[usize] {
-    #[inline(always)]
-    fn as_args(&self) -> &[usize] {
-        self
-    }
+macro_rules! impl_call_args_array {
+    ($($N:literal),*) => {
+        $(
+            impl sealed::Sealed for [usize; $N] {}
+            impl CallArgs for [usize; $N] {
+                #[inline(always)]
+                fn as_args(&self) -> &[usize] {
+                    self.as_slice()
+                }
+            }
+        )*
+    };
 }
 
-impl<const N: usize> sealed::Sealed for &[usize; N] {}
-impl<const N: usize> CallArgs for &[usize; N] {
-    #[inline(always)]
-    fn as_args(&self) -> &[usize] {
-        self.as_slice()
-    }
-}
+impl_call_args_array!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
 
 /// Stack packet forwarded through `cpu::guarded_call` to [`dispatch_many`].
 #[repr(C)]
@@ -258,7 +265,7 @@ pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize 
         return unsafe {
             cpu::guarded_call(
                 (dispatch_many as *const ()).addr(),
-                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                [core::ptr::from_ref(&pkt).to_reg(), 0, 0, 0],
                 core::ptr::from_ref(guard).cast(),
                 false,
             )
@@ -269,11 +276,10 @@ pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize 
         buf[..slice.len()].copy_from_slice(slice);
         return with_guard_accounting(routine, guard, || {
             // SAFETY: per caller contract; the guard outlives the call and
-            // external driver calls disarm SMAP/PAN below `DISPATCH_LEVEL`.
+            // external driver calls disarm SMAP/PAN across the callback.
             unsafe { cpu::guarded_call(routine, buf, core::ptr::from_ref(guard).cast(), true) }
         });
     }
-    assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
     let mut padded = [0usize; 10];
     padded[..slice.len()].copy_from_slice(slice);
     let pkt = ManyArgs {
@@ -288,7 +294,7 @@ pub unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) -> usize 
         unsafe {
             cpu::guarded_call(
                 (dispatch_many as *const ()).addr(),
-                [core::ptr::from_ref(&pkt).addr(), 0, 0, 0],
+                [core::ptr::from_ref(&pkt).to_reg(), 0, 0, 0],
                 core::ptr::from_ref(guard).cast(),
                 true,
             )
@@ -392,7 +398,7 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
 /// hardware SMAP/PAN.
 fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
     let routine = (thunk as *const ()).addr();
-    let slot_addr = core::ptr::from_mut(slot).addr();
+    let slot_addr = core::ptr::from_mut(slot).to_reg();
     with_guard_accounting(routine, guard, || {
         // SAFETY: `thunk` is a safe `extern "C" fn(&mut T)` and `slot` stays
         // live on this stack frame for the duration of the call; `guard`
@@ -408,7 +414,7 @@ fn call_nk_thunk<T>(thunk: extern "C" fn(&mut T), slot: &mut T, guard: &Guard) {
     });
 }
 
-pub use nk_ntabi::{DriverFn, DriverSig};
+pub use nk_ntabi::{DriverFn, DriverSig, Reg, Ret};
 
 /// Construct a [`DriverFn<F>`] from a raw code address (for example, a loaded
 /// PE driver entry point or a Ring 3 user APC routine address).
@@ -428,93 +434,6 @@ pub unsafe fn driver_fn_from_addr<F: DriverSig>(addr: usize) -> DriverFn<F> {
 
 mod sealed {
     pub trait Sealed {}
-}
-
-/// Register-sized argument value marshaled across the C ABI to a driver callback.
-pub trait Reg: sealed::Sealed + Copy {
-    fn to_reg(self) -> usize;
-}
-
-/// Register-sized return value unmarshaled from a driver callback.
-pub trait Ret: sealed::Sealed + Copy {
-    fn from_reg(raw: usize) -> Self;
-}
-
-impl sealed::Sealed for () {}
-impl Ret for () {
-    #[inline(always)]
-    fn from_reg(_raw: usize) {}
-}
-
-macro_rules! impl_reg_ret_unsigned {
-    ($($T:ty),*) => {
-        $(
-            impl sealed::Sealed for $T {}
-            impl Reg for $T {
-                #[inline(always)]
-                fn to_reg(self) -> usize {
-                    self as usize
-                }
-            }
-            impl Ret for $T {
-                #[inline(always)]
-                fn from_reg(raw: usize) -> Self {
-                    raw as $T
-                }
-            }
-        )*
-    };
-}
-
-macro_rules! impl_reg_ret_signed {
-    ($($T:ty),*) => {
-        $(
-            impl sealed::Sealed for $T {}
-            impl Reg for $T {
-                #[inline(always)]
-                fn to_reg(self) -> usize {
-                    (self as isize) as usize
-                }
-            }
-            impl Ret for $T {
-                #[inline(always)]
-                fn from_reg(raw: usize) -> Self {
-                    raw as $T
-                }
-            }
-        )*
-    };
-}
-
-impl_reg_ret_unsigned!(u8, u16, u32, u64, usize);
-impl_reg_ret_signed!(i8, i16, i32, i64, isize);
-
-impl<T> sealed::Sealed for *mut T {}
-impl<T> Reg for *mut T {
-    #[inline(always)]
-    fn to_reg(self) -> usize {
-        self.addr()
-    }
-}
-impl<T> Ret for *mut T {
-    #[inline(always)]
-    fn from_reg(raw: usize) -> Self {
-        raw as *mut T
-    }
-}
-
-impl<T> sealed::Sealed for *const T {}
-impl<T> Reg for *const T {
-    #[inline(always)]
-    fn to_reg(self) -> usize {
-        self.addr()
-    }
-}
-impl<T> Ret for *const T {
-    #[inline(always)]
-    fn from_reg(raw: usize) -> Self {
-        raw as *const T
-    }
 }
 
 /// Sealed ABI descriptor mapping a C/system-ABI function pointer type to its
@@ -617,25 +536,34 @@ impl<F: DriverAbi> DriverCall for DriverFn<F> {
     #[cfg_attr(feature = "unwind_audit", inline(always))]
     unsafe fn call(self, args: Self::Args, guard: &Guard) -> Option<Self::Out> {
         let addr = self.addr()?;
-        let packed = F::pack(args);
+        let packed = PackedArgs {
+            args: F::pack(args),
+            len: F::ARITY,
+        };
         // SAFETY: per caller contract.
-        let raw = unsafe { call(addr, &packed[..F::ARITY], guard) };
+        let raw = unsafe { call(addr, packed, guard) };
         Some(F::Out::from_reg(raw))
     }
 }
 
-/// Run `work(&mut guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
+/// Run `work(&guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
 /// dropped in place if an SEH unwind discards this Rust stack frame (where Rust
 /// `Drop` destructors do not run).
+///
+/// Passing `&G` (rather than `&mut G`) prevents LLVM `noalias` store-sinking
+/// across `nk_guarded_call`: callers that update guard state between
+/// `seh::call` invocations wrap the mutable fields in interior-mutable
+/// [`core::cell::Cell`] / [`core::cell::RefCell`] (`!Freeze`), whose writes
+/// flush to the escaped slot before any external call.
 ///
 /// On normal return, `guards` is dropped cleanly after `work` finishes. Any NK
 /// RAII guards inside `guards` are marked SEH-covered for the duration of `work`.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
-pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
+pub fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R {
     struct Slot<G, F, R> {
-        guards: core::mem::ManuallyDrop<G>,
-        work: Option<F>,
-        result: Option<R>,
+        guards: core::cell::UnsafeCell<core::mem::ManuallyDrop<G>>,
+        work: core::cell::Cell<Option<F>>,
+        result: core::cell::Cell<Option<R>>,
         entry_live: u32,
         prev_thread_covered: u32,
         entry_spin_live: u32,
@@ -644,14 +572,17 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     /// # Safety
     /// `ctx` points to `slot` on `drop_on_unwind`'s stack frame during SEH unwind.
     unsafe fn undo<G, F, R>(ctx: *mut c_void) {
+        let slot = ctx.cast::<Slot<G, F, R>>();
         // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
-        // SEH is unwinding past it so normal-return drop will never run.
-        let slot = unsafe { &mut *ctx.cast::<Slot<G, F, R>>() };
+        // SEH is unwinding past it so normal-return drop will never run; read
+        // coverage fields without creating a `&mut Slot` overlapping `guards`.
+        let (prev_spin_covered, prev_thread_covered) =
+            unsafe { ((*slot).prev_spin_covered, (*slot).prev_thread_covered) };
         // Restore both `nk_spin_covered` (while still pinned at `>= DISPATCH_LEVEL`
         // on the entering CPU) and `Thread::unwind_covered` BEFORE dropping
         // `guards`, so a `Drop` impl invoking a driver cannot run with an
         // elevated coverage baseline covering un-dropped sibling guards.
-        if let Some((enter_cpu, prev)) = slot.prev_spin_covered
+        if let Some((enter_cpu, prev)) = prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
             let cpu = crate::arch::percpu();
@@ -661,19 +592,17 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
                 );
             }
         }
-        super::thread::swap_unwind_covered(
-            slot.prev_thread_covered.min(super::thread::live_guards()),
-        );
-        // SAFETY: `guards` is initialized and dropped at most once.
-        unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+        super::thread::swap_unwind_covered(prev_thread_covered.min(super::thread::live_guards()));
+        // SAFETY: `guards` is initialized and `guard_handler` ensures `undo`
+        // runs at most once even under collided unwinds.
+        unsafe { core::mem::ManuallyDrop::drop(&mut *(*slot).guards.get()) };
         let after_thread = super::thread::live_guards();
-        if after_thread != slot.prev_thread_covered {
+        if after_thread != prev_thread_covered {
             kd::bugcheck(format_args!(
-                "seh::drop_on_unwind unwind left uncovered thread RAII guard(s) (live={after_thread}, expected={})",
-                slot.prev_thread_covered,
+                "seh::drop_on_unwind unwind left uncovered thread RAII guard(s) (live={after_thread}, expected={prev_thread_covered})",
             ));
         }
-        if let Some((enter_cpu, prev_spin)) = slot.prev_spin_covered
+        if let Some((enter_cpu, prev_spin)) = prev_spin_covered
             && super::irql::current() >= super::irql::DISPATCH_LEVEL
         {
             let cpu = crate::arch::percpu();
@@ -687,9 +616,15 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
             }
         }
     }
-    extern "C" fn run<G, F: FnOnce(&mut G) -> R, R>(slot: &mut Slot<G, F, R>) {
+    extern "C" fn run<G, F: FnOnce(&G) -> R, R>(slot: &Slot<G, F, R>) {
+        // `Slot` contains `UnsafeCell` / `Cell` (`!Freeze`), so rustc omits
+        // LLVM `noalias` and `readonly` on `slot`, forcing interior-mutable
+        // writes in `guards` to flush before any external `seh::call`.
         if let Some(work) = slot.work.take() {
-            slot.result = Some(work(&mut slot.guards));
+            // SAFETY: `slot.guards` is initialized and stays live until
+            // `drop_on_unwind` returns or unwinds.
+            let guards_ref: &G = unsafe { &*slot.guards.get() };
+            slot.result.set(Some(work(guards_ref)));
         }
     }
     let entry_live = super::thread::live_guards();
@@ -705,9 +640,9 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     };
     let _ = super::thread::swap_unwind_covered(entry_live);
     let mut slot = Slot {
-        guards: core::mem::ManuallyDrop::new(guards),
-        work: Some(work),
-        result: None,
+        guards: core::cell::UnsafeCell::new(core::mem::ManuallyDrop::new(guards)),
+        work: core::cell::Cell::new(Some(work)),
+        result: core::cell::Cell::new(None),
         entry_live,
         prev_thread_covered,
         entry_spin_live,
@@ -720,13 +655,12 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
     };
     let routine = (run::<G, F, R> as *const ()).addr();
     // SAFETY: `run` receives `slot_ptr` (the same raw pointer stored in
-    // `guard.context`, with no intervening `&mut slot` reborrow), `slot`
-    // and `guard` outlive the call, and `allow_user = false` keeps
-    // SMAP/PAN armed.
+    // `guard.context`, with exposed provenance via `Reg::to_reg`), `slot`
+    // and `guard` outlive the call, and `allow_user = false` keeps SMAP/PAN armed.
     unsafe {
         cpu::guarded_call(
             routine,
-            [slot_ptr.addr(), 0, 0, 0],
+            [slot_ptr.to_reg(), 0, 0, 0],
             core::ptr::from_ref(&guard).cast(),
             false,
         );
@@ -751,7 +685,7 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
         }
     }
     // SAFETY: `call` returned normally so `undo` did not run.
-    unsafe { core::mem::ManuallyDrop::drop(&mut slot.guards) };
+    unsafe { core::mem::ManuallyDrop::drop(slot.guards.get_mut()) };
     let after_thread = super::thread::live_guards();
     let uncovered_thread = slot.entry_live.saturating_sub(slot.prev_thread_covered);
     let dropped_thread = before_thread.saturating_sub(after_thread);
@@ -780,10 +714,28 @@ pub fn drop_on_unwind<G, R, F: FnOnce(&mut G) -> R>(guards: G, work: F) -> R {
             }
         }
     }
-    match slot.result {
+    match slot.result.into_inner() {
         Some(result) => result,
         None => kd::bugcheck(format_args!("seh::drop_on_unwind closure did not run")),
     }
+}
+
+/// Iterate `iter` behind [`drop_on_unwind`], dropping any remaining unvisited
+/// items if an SEH unwind discards the loop frame.
+///
+/// Wrapping `iter` in [`core::cell::RefCell`] flushes the updated iterator
+/// state before `body(item)` invokes any driver callback, preventing LLVM
+/// `noalias` store-sinking across `nk_guarded_call`.
+#[inline]
+pub fn for_each_drop_on_unwind<I: Iterator>(iter: I, mut body: impl FnMut(I::Item)) {
+    drop_on_unwind(core::cell::RefCell::new(iter), |cell| {
+        loop {
+            let Some(item) = cell.borrow_mut().next() else {
+                break;
+            };
+            body(item);
+        }
+    });
 }
 
 /// Run `work` behind a [`Guard::Undo`] frame so `undo(context)` executes if
@@ -845,34 +797,47 @@ pub unsafe extern "C" fn guard_handler(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,
-    _dispatcher: *mut DispatcherContext,
+    dispatcher: *mut DispatcherContext,
 ) -> u32 {
-    // SAFETY: the frame is `nk_guarded_call`'s, and its guard a `Guard`
-    // of NK's own that the caller keeps until the call is over.
-    let guard = unsafe { cpu::guard_of(frame).cast::<Guard>().as_ref() };
-    // SAFETY: the dispatcher's record.
-    let unwinding = unsafe { (*record).ExceptionFlags } & EXCEPTION_UNWIND != 0;
+    // SAFETY: `frame` is `nk_guarded_call`'s (guard outlives the call) and
+    // `record` is the dispatcher's live exception record.
+    let (guard, unwinding) = unsafe {
+        (
+            cpu::guard_of(frame).cast::<Guard>().as_ref(),
+            (*record).ExceptionFlags & EXCEPTION_UNWIND != 0,
+        )
+    };
     match guard {
-        Some(Guard::Undo { undo, context }) if unwinding => {
-            // SAFETY: what the caller asked to have done in this case.
+        Some(Guard::Undo { undo, context } | Guard::UndoGuards { undo, context, .. })
+            if unwinding =>
+        {
+            if !dispatcher.is_null() {
+                // SAFETY: recording `ScopeIndex = 1` before invoking `undo`
+                // ensures a collided unwind taking over this frame never runs
+                // the undo callback twice.
+                if unsafe { (*dispatcher).ScopeIndex } != 0 {
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
+                unsafe { (&raw mut (*dispatcher).ScopeIndex).write(1) };
+            }
+            if let Some(Guard::UndoGuards { thread_guards, .. }) = guard {
+                let prev = super::thread::unwind_covered();
+                let expected = prev.saturating_sub(*thread_guards);
+                super::thread::swap_unwind_covered(expected.min(super::thread::live_guards()));
+            }
+            // SAFETY: what the caller asked to have done once on unwind.
             unsafe { undo(*context) };
             assert_no_uncovered_guards("seh::guard_handler(Guard::Undo)", frame);
-        }
-        Some(Guard::UndoGuards {
-            undo,
-            context,
-            thread_guards,
-        }) if unwinding => {
-            let prev = super::thread::unwind_covered();
-            let expected = prev.saturating_sub(*thread_guards);
-            super::thread::swap_unwind_covered(expected.min(super::thread::live_guards()));
-            // SAFETY: what the caller asked to have done in this case.
-            unsafe { undo(*context) };
-            assert_no_uncovered_guards("seh::guard_handler(Guard::UndoGuards)", frame);
         }
         Some(Guard::Base(how)) if !unwinding => {
             // SAFETY: the exception being dispatched.
             unsafe { unhandled(*how, record, context, format_args!("no handler")) }
+        }
+        Some(Guard::Base(_)) if unwinding => {
+            kd::bugcheck(format_args!(
+                "0xC0000029 STATUS_INVALID_UNWIND_TARGET: unwind attempted to cross Guard::Base at frame {frame:#x}"
+            ));
         }
         _ => {}
     }
@@ -892,15 +857,13 @@ pub unsafe extern "C" fn nested_handler(
     _context: *mut Context,
     dispatcher: *mut DispatcherContext,
 ) -> u32 {
-    // SAFETY: the dispatcher's record; the frame is a handler-call
-    // frame, which holds the dispatcher context of the search it
-    // belongs to; `dispatcher` is the calling search's own.
-    unsafe {
-        if (*record).ExceptionFlags & EXCEPTION_UNWIND != 0 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        (*dispatcher).EstablisherFrame = (*cpu::dispatcher_of(frame)).EstablisherFrame;
+    // SAFETY: the dispatcher's record.
+    if unsafe { (*record).ExceptionFlags } & EXCEPTION_UNWIND != 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    // SAFETY: `frame` is a handler-call frame holding the search's dispatcher
+    // context, and `dispatcher` is the calling search's own.
+    unsafe { (*dispatcher).EstablisherFrame = (*cpu::dispatcher_of(frame)).EstablisherFrame };
     EXCEPTION_NESTED_EXCEPTION
 }
 
@@ -1084,15 +1047,32 @@ fn dispatcher_for(
 /// `context` describes a frame of the stack this is called on.
 pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, interrupted: bool) {
     // SAFETY: per the contract.
-    let mut current = unsafe { *context };
+    let (mut current, mut flags) = unsafe {
+        (
+            *context,
+            (*record).ExceptionFlags & EXCEPTION_NONCONTINUABLE,
+        )
+    };
     let mut caller = current;
     let mut interrupted = interrupted;
-    // SAFETY: per the contract.
-    let mut flags = unsafe { (*record).ExceptionFlags } & EXCEPTION_NONCONTINUABLE;
     // The frame whose handler was running when this exception was
     // raised inside it: until the search has passed it, handlers are
     // told they are being asked a second time.
     let mut nested_frame = 0;
+    let step = move |cur: &Context, out: &mut Context, intr: bool| match frame_of(cur, out, intr) {
+        Ok(frame) => frame,
+        Err(error) => {
+            // SAFETY: `record` and `context` describe the exception being dispatched.
+            unsafe {
+                unhandled(
+                    Unhandled::KernelMode,
+                    record,
+                    context,
+                    format_args!("the stack cannot be searched: {error}"),
+                )
+            }
+        }
+    };
     loop {
         if cpu::pc(&current) == 0 && !interrupted {
             // The end of a stack: a thread's first frame, which returns
@@ -1109,13 +1089,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 )
             };
         }
-        let mut frame = match frame_of(&current, &mut caller, interrupted) {
-            Ok(frame) => frame,
-            Err(error) => {
-                // SAFETY: `record` and `context` describe the exception being dispatched.
-                unsafe { unsearchable(record, context, error) }
-            }
-        };
+        let mut frame = step(&current, &mut caller, interrupted);
         let mut scope_index = 0;
         // Once; again for a frame taken over from an unwind this
         // search ran into.
@@ -1148,7 +1122,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
             // SAFETY: per the contract, and the handler is the frame's
             // own; nothing of this function's needs a destructor if the
             // handler unwinds past it.
-            let disposition = unsafe {
+            let (disposition, updated_flags) = unsafe {
                 (*record).ExceptionFlags = flags;
                 let disposition = cpu::call_handler_search(
                     record,
@@ -1158,9 +1132,9 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     handler.routine,
                     allow_user,
                 );
-                flags |= (*record).ExceptionFlags & EXCEPTION_NONCONTINUABLE;
-                disposition
+                (disposition, (*record).ExceptionFlags)
             };
+            flags |= updated_flags & EXCEPTION_NONCONTINUABLE;
             if nested_frame == frame.establisher {
                 flags &= !EXCEPTION_NESTED_CALL;
                 nested_frame = 0;
@@ -1179,13 +1153,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     current = unsafe { *dispatcher.ContextRecord };
                     interrupted = !cpu::unwound_to_call(&dispatcher);
                     scope_index = dispatcher.ScopeIndex;
-                    frame = match frame_of(&current, &mut caller, interrupted) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            // SAFETY: `record` and `context` describe the exception being dispatched.
-                            unsafe { unsearchable(record, context, error) }
-                        }
-                    };
+                    frame = step(&current, &mut caller, interrupted);
                 }
                 // SAFETY: per the contract.
                 Next::Raise(status) => unsafe { raise_here(status, record) },
@@ -1320,19 +1288,34 @@ pub unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
 /// Pin the loaded image covering `address` and read the next scope-table entry
 /// starting at `address`, releasing the view pin before returning so no
 /// `ModuleView` lives across filter, `__finally`, or `RtlUnwindEx` jumps.
+/// Also returns the pinned image's byte length so callers can bounds-check
+/// target RVAs before jumping.
 fn next_scope_entry(
     address: u64,
     pc: u32,
     phase: Phase,
     index: u32,
-) -> Result<Option<(u32, Action)>, nk_unwind::UnwindError> {
+) -> Result<Option<(u32, Action, usize)>, nk_unwind::UnwindError> {
     let Some(view) = ldr::pin_module(address) else {
         kd::bugcheck(format_args!(
             "a language handler's data at {address:#x} is in no image"
         ));
     };
+    let image_len = view.bytes().len();
     let off = (address - view.module().base) as usize;
-    scope::next(&view.bytes()[off..], pc, phase, index)
+    Ok(scope::next(&view.bytes()[off..], pc, phase, index)?
+        .map(|(idx, action)| (idx, action, image_len)))
+}
+
+/// Validate that `rva` lies within `image_len` bytes of `base` before forming
+/// a code address for a `__C_specific_handler` filter, `__finally`, or target.
+fn checked_scope_addr(base: u64, rva: u32, image_len: usize, what: &str) -> u64 {
+    if (rva as usize) >= image_len {
+        kd::bugcheck(format_args!(
+            "__C_specific_handler {what} RVA {rva:#x} out of bounds for image at {base:#x} (len {image_len:#x})"
+        ));
+    }
+    base.wrapping_add(u64::from(rva))
 }
 
 /// `EXCEPTION_FILTER`: the filter expression of a `__except`.
@@ -1367,18 +1350,36 @@ pub unsafe extern "C" fn __C_specific_handler(
     };
     let base = given.ImageBase;
     let handler_data = given.HandlerData as u64;
-    let pc = (cpu::scope_pc(&given) - base) as u32;
+    let Some(pc) = cpu::scope_pc(&given)
+        .checked_sub(base)
+        .and_then(|d| u32::try_from(d).ok())
+    else {
+        kd::bugcheck(format_args!(
+            "__C_specific_handler pc {:#x} outside image base {base:#x}",
+            cpu::scope_pc(&given)
+        ))
+    };
     let phase = if flags & EXCEPTION_UNWIND == 0 {
         Phase::Search
     } else {
         Phase::Unwind {
-            target: (flags & EXCEPTION_TARGET_UNWIND != 0)
-                .then(|| (cpu::target(&given) - base) as u32),
+            target: (flags & EXCEPTION_TARGET_UNWIND != 0).then(|| {
+                let Some(t) = cpu::target(&given)
+                    .checked_sub(base)
+                    .and_then(|d| u32::try_from(d).ok())
+                else {
+                    kd::bugcheck(format_args!(
+                        "__C_specific_handler target {:#x} outside image base {base:#x}",
+                        cpu::target(&given)
+                    ));
+                };
+                t
+            }),
         }
     };
     let mut index = given.ScopeIndex;
     loop {
-        let (found, action) = match next_scope_entry(handler_data, pc, phase, index) {
+        let (found, action, image_len) = match next_scope_entry(handler_data, pc, phase, index) {
             Ok(Some(next)) => next,
             Ok(None) => return EXCEPTION_CONTINUE_SEARCH,
             Err(error) => kd::bugcheck(format_args!(
@@ -1396,11 +1397,14 @@ pub unsafe extern "C" fn __C_specific_handler(
                     ExceptionRecord: record,
                     ContextRecord: context.cast(),
                 };
-                // SAFETY: the scope's filter, by the table's format, and
-                // the dispatcher context this handler was called with.
+                let filter_addr = checked_scope_addr(base, filter, image_len, "filter");
+                // SAFETY: `filter_addr` is validated inside the pinned image's
+                // bounds and called with the dispatcher context's frame.
                 let value = unsafe {
-                    let filter: Filter = core::mem::transmute(base + u64::from(filter));
-                    filter(&raw mut pointers, cpu::block_frame(&given, frame))
+                    core::mem::transmute::<u64, Filter>(filter_addr)(
+                        &raw mut pointers,
+                        cpu::block_frame(&given, frame),
+                    )
                 };
                 match after_filter(value) {
                     FilterResult::ContinueExecution => return EXCEPTION_CONTINUE_EXECUTION,
@@ -1410,13 +1414,14 @@ pub unsafe extern "C" fn __C_specific_handler(
             }
             Action::ExecuteHandler { jump_target } => Some(jump_target),
             Action::Finally { handler } => {
-                // SAFETY: per the contract; the scope's `__finally`
-                // block, by the table's format. Its index is recorded
-                // first: an unwind that begins inside the block takes
-                // this one over and must not run the block again.
+                let finally_addr = checked_scope_addr(base, handler, image_len, "finally");
+                // SAFETY: `finally_addr` is validated inside the pinned image's
+                // bounds. Its index is recorded first: an unwind that begins
+                // inside the block takes this one over and must not run the
+                // block again.
                 unsafe {
                     (&raw mut (*dispatcher).ScopeIndex).write(index);
-                    let finally: Termination = core::mem::transmute(base + u64::from(handler));
+                    let finally: Termination = core::mem::transmute(finally_addr);
                     finally(1, cpu::block_frame(&given, frame));
                 }
                 None
@@ -1424,18 +1429,12 @@ pub unsafe extern "C" fn __C_specific_handler(
             Action::Stop => return EXCEPTION_CONTINUE_SEARCH,
         };
         if let Some(jump_target) = accepted {
+            let target_addr = checked_scope_addr(base, jump_target, image_len, "jump_target");
             // The `__except` block finds the exception's code where a
             // call would have left its result.
             // SAFETY: this frame's function is on the stack beneath,
-            // and the block is where its scope table says to continue.
-            unsafe {
-                unwind(
-                    frame,
-                    base + u64::from(jump_target),
-                    record,
-                    code as i32 as u64,
-                )
-            }
+            // and `target_addr` lies within the image's bounds.
+            unsafe { unwind(frame, target_addr, record, code as i32 as u64) }
         }
     }
 }
@@ -1443,22 +1442,39 @@ pub unsafe extern "C" fn __C_specific_handler(
 /// A record for the exception `code` raised at `address`.
 fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPTION_RECORD {
     let mut information = [0; EXCEPTION_MAXIMUM_PARAMETERS];
-    information[..parameters.len()].copy_from_slice(parameters);
+    let n = parameters.len().min(EXCEPTION_MAXIMUM_PARAMETERS);
+    information[..n].copy_from_slice(&parameters[..n]);
     EXCEPTION_RECORD {
         ExceptionCode: code,
         ExceptionFlags: flags,
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: address as *mut c_void,
-        NumberParameters: parameters.len() as u32,
+        NumberParameters: n as u32,
         __unusedAlignment: 0,
         ExceptionInformation: information,
     }
 }
 
+/// Dispatch `record` on `context`, resuming via `restore_context` if a filter
+/// returned `EXCEPTION_CONTINUE_EXECUTION` after redirecting `context`'s PC.
+///
+/// # Safety
+/// `context` is valid and describes a frame of this stack; nothing in any NK
+/// frame between needs a destructor.
+unsafe fn dispatch_or_resume(record: &mut EXCEPTION_RECORD, context: *mut Context, caller_pc: u64) {
+    // SAFETY: per the contract.
+    unsafe { dispatch(record, context, false) };
+    // SAFETY: `context` is valid; resume immediately if a filter redirected PC.
+    if cpu::pc(unsafe { &*context }) != caller_pc {
+        // SAFETY: filter requested continuation at the updated `context`.
+        unsafe { cpu::restore_context(&*context) };
+    }
+}
+
 /// Raise the exception `code` in the code `context` describes: a caller
 /// of the kernel, as `nk_with_caller_context` captured it. `flags` are
-/// the record's; an exception that may be continued and is, is raised
-/// again, as a fault repeats when its instruction is run again.
+/// the record's; if a continuable exception is continued with a modified
+/// PC in `context`, execution resumes there, otherwise it is raised again.
 ///
 /// # Safety
 /// `context` is valid and describes a frame of this stack; nothing in
@@ -1470,7 +1486,7 @@ pub unsafe fn raise(context: *mut Context, code: u32, flags: u32, parameters: &[
     loop {
         let mut record = new_record(code, flags, address, parameters);
         // SAFETY: per the contract.
-        unsafe { dispatch(&raw mut record, context, false) };
+        unsafe { dispatch_or_resume(&mut record, context, address) };
     }
 }
 
@@ -1565,7 +1581,7 @@ pub fn memory_fault(address: u64, access: u64, pc: u64) -> Option<FaultStop> {
         address,
         access,
         level,
-        in_kernel: ldr::module_containing(pc).is_some_and(|m| m.name() == b"ntoskrnl.exe"),
+        in_kernel: !ldr::is_external_address(pc),
     })
 }
 
@@ -1586,29 +1602,6 @@ unsafe fn raise_here(code: u32, chained: *mut EXCEPTION_RECORD) -> ! {
     }
 }
 
-/// Stop the system: the stack of the exception `record` cannot be
-/// searched for a handler. Never a guess: a frame that cannot be undone
-/// is named.
-///
-/// # Safety
-/// `record` and `context` must point to the live exception record and context
-/// currently being dispatched.
-unsafe fn unsearchable(
-    record: *mut EXCEPTION_RECORD,
-    context: *mut Context,
-    error: WalkError,
-) -> ! {
-    // SAFETY: caller guarantees `record` and `context` describe the exception being dispatched.
-    unsafe {
-        unhandled(
-            Unhandled::KernelMode,
-            record,
-            context,
-            format_args!("the stack cannot be searched: {error}"),
-        )
-    }
-}
-
 /// Stop the system for an exception nothing handled, with Windows'
 /// bugcheck for where it was raised. The line begins with the bugcheck's
 /// code and the exception's code, which is the low half of the
@@ -1623,7 +1616,8 @@ unsafe fn unhandled(
     why: fmt::Arguments<'_>,
 ) -> ! {
     // SAFETY: the dispatcher's own record and context.
-    let (record, pc, sp) = unsafe { (record.read(), cpu::pc(&*context), cpu::sp(&*context)) };
+    let (record, ctx_ref) = unsafe { (record.read(), &*context) };
+    let (pc, sp) = (cpu::pc(ctx_ref), cpu::sp(ctx_ref));
     let code = record.ExceptionCode;
     let extended = i64::from(code as i32) as u64;
     // Windows widens the code with its sign for two of the three.
@@ -1633,8 +1627,7 @@ unsafe fn unhandled(
         Unhandled::KernelMode => (0x1E, "KMODE_EXCEPTION_NOT_HANDLED", extended),
     };
     let address = record.ExceptionAddress as u64;
-    // SAFETY: per the contract; `context` is valid.
-    let regs = cpu::Registers(unsafe { &*context });
+    let regs = cpu::Registers(ctx_ref);
     let pid = crate::ps::process::PsGetCurrentProcessId().addr();
     let sid = crate::ps::process::PsGetCurrentProcessSessionId();
     kd::bugcheck(format_args!(
@@ -1684,6 +1677,44 @@ unsafe extern "C" fn nk_raise_access_violation(
     }
 }
 
+/// What `RtlRaiseException` is entered as: preserve the caller's full
+/// `EXCEPTION_RECORD` and dispatch from the caller's captured context.
+///
+/// # Safety
+/// Called through `nk_with_caller_context`; `record` is null or readable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_rtl_raise_exception(
+    record: *const EXCEPTION_RECORD,
+    _: usize,
+    _: usize,
+    context: *mut Context,
+) {
+    // SAFETY: `context` is the caller's; `record` is null or readable.
+    let (caller_pc, supplied) = unsafe {
+        (
+            cpu::pc(&*context),
+            (!record.is_null()).then(|| record.read_unaligned()),
+        )
+    };
+    assert_no_uncovered_guards("seh::nk_rtl_raise_exception", caller_pc);
+    let mut copy = match supplied {
+        Some(mut r) => {
+            r.ExceptionAddress = caller_pc as *mut c_void;
+            if r.NumberParameters as usize > EXCEPTION_MAXIMUM_PARAMETERS {
+                r.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS as u32;
+            }
+            r
+        }
+        None => new_record(0xC000_0001, EXCEPTION_NONCONTINUABLE, caller_pc, &[]),
+    };
+    // SAFETY: dispatch `copy` on `context`; if a continuable exception was
+    // resumed by a filter, restore `context` (which the filter may have updated).
+    unsafe {
+        dispatch(&raw mut copy, context, false);
+        cpu::restore_context(&*context);
+    }
+}
+
 /// What `ExRaiseDatatypeMisalignment` is entered as.
 ///
 /// # Safety
@@ -1710,33 +1741,21 @@ unsafe extern "C" fn nk_raise_datatype_misalignment(
 const USER_PROBE_ADDRESS: usize = crate::mm::user::USER_PROBE_ADDRESS as usize;
 
 /// The checks `ProbeForRead` and `ProbeForWrite` share. A range of no
-/// bytes passes whatever it is. Alignment is looked at first, and a
-/// misaligned address raises `STATUS_DATATYPE_MISALIGNMENT`. Returns
-/// whether the range lies in user space.
-///
-/// # Safety
-/// `context` is the caller's, from `nk_with_caller_context`.
-unsafe fn probe(
+/// bytes passes whatever it is. Alignment is looked at first, returning
+/// `Err(STATUS_DATATYPE_MISALIGNMENT)` if misaligned, `Ok(None)` if outside
+/// user space, or `Ok(Some(range))` if valid.
+fn probe(
     address: usize,
     length: usize,
     alignment: u32,
-    context: *mut Context,
-) -> Option<crate::mm::user::UserRange> {
+) -> Result<Option<crate::mm::user::UserRange>, u32> {
     if length == 0 {
-        return crate::mm::user::UserRange::new(0, 0);
+        return Ok(crate::mm::user::UserRange::new(0, 0));
     }
     if alignment > 1 && address & (alignment as usize - 1) != 0 {
-        // SAFETY: per the contract.
-        unsafe {
-            raise(
-                context,
-                STATUS_DATATYPE_MISALIGNMENT,
-                EXCEPTION_NONCONTINUABLE,
-                &[],
-            )
-        }
+        return Err(STATUS_DATATYPE_MISALIGNMENT);
     }
-    crate::mm::user::UserRange::new(address, length)
+    Ok(crate::mm::user::UserRange::new(address, length))
 }
 
 /// What [`ProbeForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforread)
@@ -1754,17 +1773,17 @@ unsafe extern "C" fn nk_probe_for_read(
     alignment: u32,
     context: *mut Context,
 ) {
+    let (code, flags, params): (u32, u32, &[u64]) = match probe(address, length, alignment) {
+        Ok(Some(_)) => return,
+        Ok(None) => (
+            STATUS_ACCESS_VIOLATION,
+            0,
+            &[ACCESS_READ, USER_PROBE_ADDRESS as u64],
+        ),
+        Err(code) => (code, EXCEPTION_NONCONTINUABLE, &[]),
+    };
     // SAFETY: per the contract, the caller's context.
-    unsafe {
-        if probe(address, length, alignment, context).is_none() {
-            raise(
-                context,
-                STATUS_ACCESS_VIOLATION,
-                0,
-                &[ACCESS_READ, USER_PROBE_ADDRESS as u64],
-            );
-        }
-    }
+    unsafe { raise(context, code, flags, params) }
 }
 
 /// What [`ProbeForWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-probeforwrite)
@@ -1782,28 +1801,30 @@ unsafe extern "C" fn nk_probe_for_write(
     alignment: u32,
     context: *mut Context,
 ) {
-    // SAFETY: per the contract, the caller's context.
-    let range = unsafe {
-        match probe(address, length, alignment, context) {
-            Some(r) => r,
-            None => raise(
-                context,
-                STATUS_ACCESS_VIOLATION,
-                EXCEPTION_NONCONTINUABLE,
-                &[],
-            ),
+    let range = match probe(address, length, alignment) {
+        Ok(Some(r)) => r,
+        other => {
+            let code = other.err().unwrap_or(STATUS_ACCESS_VIOLATION);
+            // SAFETY: per the contract, the caller's context.
+            unsafe { raise(context, code, EXCEPTION_NONCONTINUABLE, &[]) }
         }
     };
-    if let Err(fault) = crate::mm::user::probe_range(range) {
-        // SAFETY: per the contract, the caller's context.
-        unsafe {
-            raise(
-                context,
-                STATUS_ACCESS_VIOLATION,
-                0,
-                &[fault.access, fault.address],
-            );
-        }
+    // SAFETY: `context` is valid from `nk_with_caller_context`.
+    let caller_pc = cpu::pc(unsafe { &*context });
+    loop {
+        let Err(fault) = crate::mm::user::probe_range(range) else {
+            return;
+        };
+        assert_no_uncovered_guards("seh::nk_probe_for_write", caller_pc);
+        let mut record = new_record(
+            STATUS_ACCESS_VIOLATION,
+            0,
+            caller_pc,
+            &[fault.access, fault.address],
+        );
+        // SAFETY: dispatch on `context`, resuming if the filter updated PC, or
+        // re-probing in case the filter mapped the faulting user page.
+        unsafe { dispatch_or_resume(&mut record, context, caller_pc) };
     }
 }
 

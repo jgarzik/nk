@@ -327,14 +327,11 @@ impl Job {
 /// # Safety
 /// `object` is a live `Job`.
 pub unsafe extern "C" fn closing(
-    process: *mut c_void,
+    _process: *mut c_void,
     object: *mut c_void,
-    process_handle_count: usize,
+    _process_handle_count: usize,
     system_handle_count: usize,
 ) {
-    // Release namespace name for temporary named jobs when last handle closes.
-    // SAFETY: per the contract.
-    unsafe { ob::event_handle_closed(process, object, process_handle_count, system_handle_count) };
     if system_handle_count != 1 {
         return;
     }
@@ -560,7 +557,7 @@ pub(crate) fn create_job_object(
             rq,
         )?
     } else {
-        ob::Inserted::Created(held)
+        ob::Inserted::unnamed(held)
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
@@ -584,6 +581,7 @@ pub(crate) fn create_job_object(
         kernel_handle,
     )?;
     pending.publish_to(job_handle)?;
+    target_ref.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {

@@ -410,7 +410,13 @@ pub fn decode_epilog(image: &[u8], func: &RuntimeFunction, pc: u32) -> Option<Ep
         (0xFF, Some(0x25), _) => (i + 6, false),
         // `rex.w jmp r/m64`: the compiler's marker for a tail call.
         (0x48..=0x4F, Some(0xFF), Some(m)) if m & 0x38 == 0x20 => {
-            (i + 3 + modrm_tail(m, b(i + 3)?), false)
+            let need_sib = m & 7 == 4 && m >> 6 != 3;
+            let sib = if need_sib { b(i + 3)? } else { 0 };
+            let tail = modrm_tail(m, sib);
+            if tail > 0 {
+                b(i + 2 + tail)?;
+            }
+            (i + 3 + tail, false)
         }
         _ => return None,
     };
@@ -502,7 +508,7 @@ pub fn virtual_unwind(
         || info
             .codes()
             .any(|c| c.op == Op::SetFpreg && u32::from(c.offset) <= offset);
-    let establisher = if info.frame_reg != 0 && fp_set {
+    let mut establisher = if info.frame_reg != 0 && fp_set {
         r.gpr[info.frame_reg as usize].wrapping_sub(u64::from(info.frame_offset))
     } else {
         r.gpr[RSP]
@@ -556,6 +562,14 @@ pub fn virtual_unwind(
             Tail::Chained(parent) => {
                 info = UnwindInfo::parse(image, parent.unwind)?;
                 limit = None;
+                // Recompute the active frame base for the parent fragment now
+                // that the child fragment's stack adjustments have been undone.
+                establisher = if info.frame_reg != 0 {
+                    r.gpr[info.frame_reg as usize].wrapping_sub(u64::from(info.frame_offset))
+                } else {
+                    r.gpr[RSP]
+                };
+                out.establisher = establisher;
             }
             tail => {
                 if !out.machine_frame {

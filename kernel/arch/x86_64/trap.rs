@@ -14,6 +14,9 @@ use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use nk_ntabi::seh::x64::{CONTEXT_FULL, CONTEXT_SEGMENTS};
 
+#[cfg(all(target_os = "uefi", target_feature = "sse"))]
+compile_error!("kernel x86-64 SEH XMM6..XMM15 capture/restore requires soft-float on uefi");
+
 /// Registers saved by the entry stub, lowest address first.
 ///
 /// The floating-point part is what Windows saves in a trap frame: the
@@ -829,6 +832,13 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                 return 0;
             }
             if let Some(status) = in_page {
+                if matches!(
+                    status,
+                    nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
+                        | nk_ntabi::status::STATUS_STACK_OVERFLOW
+                ) {
+                    return deliver(frame, status as u32, &[access, address]);
+                }
                 return deliver(
                     frame,
                     STATUS_IN_PAGE_ERROR,

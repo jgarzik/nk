@@ -25,8 +25,8 @@ use nk_se::descriptor::{SetError, query_security, set_security};
 /// Pool tag of the descriptors handed out, Windows' own (`SeSd`).
 const TAG: u32 = u32::from_le_bytes(*b"SeSd");
 
-/// Copies of the parts of a driver's descriptor; of none, for a null
-/// pointer. `Err` without memory.
+/// Copies of the parts of a driver's descriptor; `Ok(None)` for a null
+/// pointer, or the validation/OOM `NTSTATUS` from `Copies::try_of_selected`.
 ///
 /// # Safety
 /// `sd` is null or a security descriptor whose parts are where it
@@ -36,10 +36,7 @@ unsafe fn optional(sd: *const c_void) -> Result<Option<Copies>, NTSTATUS> {
         return Ok(None);
     }
     // SAFETY: per the contract.
-    match unsafe { Copies::of(sd.cast()) } {
-        Some(copies) => Ok(Some(copies)),
-        None => Err(STATUS_INSUFFICIENT_RESOURCES),
-    }
+    unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) }.map(Some)
 }
 
 /// `bytes` in a pool block of their own; null without memory.

@@ -281,7 +281,7 @@ pub(crate) struct Copies {
 
 impl Copies {
     /// A descriptor with no parts.
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             control: 0,
             owner: None,
@@ -317,7 +317,7 @@ impl Copies {
             if i < 2 {
                 // SAFETY: `part` points to a readable SID header in `sd`.
                 let len = unsafe { sid_length(part) };
-                if len == 0 || len > nk_se::SID_MAX_SIZE {
+                if len > nk_se::SID_MAX_SIZE {
                     return Err(STATUS_INVALID_SID);
                 }
                 // SAFETY: `part` is readable for `len` bytes.
@@ -1118,8 +1118,9 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
         if parts_of(self_relative.cast()).0 & nk_se::SE_SELF_RELATIVE == 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(self_relative.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(self_relative.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let parts = copies.parts();
         let need_abs = nk_se::ABSOLUTE_SIZE as u32;
@@ -1239,8 +1240,9 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
         if control & nk_se::SE_SELF_RELATIVE == 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(sd.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let parts = copies.parts();
         let align8 = |n: usize| (n + 7) & !7;
@@ -1317,8 +1319,9 @@ pub unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
         if parts_of(absolute.cast()).0 & nk_se::SE_SELF_RELATIVE != 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
-        let Some(copies) = Copies::of(absolute.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let copies = match Copies::try_of_selected(absolute.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(st) => return st,
         };
         let needed = copies.parts().relative_length();
         if (length.read_unaligned() as usize) < needed {
@@ -1638,7 +1641,7 @@ pub fn query_security_object(
     length: u32,
     length_needed: crate::svc::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    use crate::ob::{handle as ob_handle, security as ob_sec};
+    use crate::ob::handle as ob_handle;
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
@@ -1666,19 +1669,13 @@ pub fn query_security_object(
             held.query_security_via_procedure(proc, security_information)
         })?
         .unwrap_or_default()
+    } else if let Some(sd) = held.security_descriptor() {
+        // SAFETY: `sd` holds a live reference to an immutable stored self-relative SD.
+        unsafe { Copies::of(sd.bytes().as_ptr()) }
+            .and_then(|c| encode_filtered(&c))
+            .unwrap_or_default()
     } else {
-        let sd_ptr = held.reference_security();
-        if !sd_ptr.is_null() {
-            // SAFETY: `sd_ptr` is a live referenced security descriptor.
-            let bytes = unsafe { Copies::of(sd_ptr.cast()) }
-                .and_then(|c| encode_filtered(&c))
-                .unwrap_or_default();
-            // SAFETY: balances `held.reference_security()` above.
-            unsafe { ob_sec::release(sd_ptr) };
-            bytes
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     };
     let filtered: Vec<u8> = if !filtered.is_empty() {
         filtered
@@ -2034,57 +2031,6 @@ pub(crate) unsafe fn set_default_object_security(
         }
         Ok(bytes)
     }
-}
-
-/// Default `QUERY_SECURITY_DESCRIPTOR` implementation for objects backed by
-/// `ob::security`. Writes `*length = 0` and returns `STATUS_SUCCESS` when no
-/// descriptor is attached.
-///
-/// # Safety
-/// `body` is a live referenced object; `information`, `out`, and `length`
-/// satisfy [`descriptor::SeQuerySecurityDescriptorInfo`].
-pub(crate) unsafe fn query_default_object_security(
-    body: *mut u8,
-    information: *const u32,
-    out: *mut u8,
-    length: *mut u32,
-) -> NTSTATUS {
-    if information.is_null() || length.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `body` is a live OB object per caller contract.
-    let Some(sd) = (unsafe { crate::ob::security::SdRef::get(body) }) else {
-        // SAFETY: `length` is writable per caller contract.
-        unsafe { length.write_unaligned(0) };
-        return STATUS_SUCCESS;
-    };
-    let Some(parts) = nk_se::parse_relative(sd.bytes()) else {
-        return STATUS_BAD_DESCRIPTOR_FORMAT;
-    };
-    // SAFETY: `length` and `information` are readable per caller contract.
-    let (room, info) = unsafe {
-        (
-            length.read_unaligned() as usize,
-            information.read_unaligned(),
-        )
-    };
-    let Ok(mut answer) = crate::rt::try_zeroed_bytes(room) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let (out_len, status) = match nk_se::descriptor::query_security(Some(&parts), info, &mut answer)
-    {
-        Ok(used) => {
-            if used > 0 {
-                // SAFETY: `out` has `room >= used` writable bytes per caller contract.
-                unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
-            }
-            (used as u32, STATUS_SUCCESS)
-        }
-        Err(needed) => (needed as u32, STATUS_BUFFER_TOO_SMALL),
-    };
-    // SAFETY: `length` is writable per caller contract.
-    unsafe { length.write_unaligned(out_len) };
-    status
 }
 
 /// Capture `descriptor` as self-relative bytes in a `Vec<u8>`.

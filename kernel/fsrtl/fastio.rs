@@ -342,7 +342,7 @@ unsafe fn write_path(
             struct FileSizeGuard {
                 field: *mut i64,
                 paging: *mut ERESOURCE,
-                restore: Option<i64>,
+                restore: core::cell::Cell<Option<i64>>,
             }
             impl Drop for FileSizeGuard {
                 fn drop(&mut self) {
@@ -367,7 +367,7 @@ unsafe fn write_path(
                 FileSizeGuard {
                     field: &raw mut (*h).FileSize,
                     paging,
-                    restore: grows.then_some(size),
+                    restore: core::cell::Cell::new(grows.then_some(size)),
                 },
                 |fs_guard| {
                     let r = as_fast_io(|| {
@@ -380,7 +380,7 @@ unsafe fn write_path(
                         write(start as u64, length)
                     });
                     if matches!(r, Ok(true)) {
-                        fs_guard.restore = None;
+                        fs_guard.restore.set(None);
                     }
                     r
                 },

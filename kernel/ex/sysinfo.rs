@@ -3,9 +3,11 @@
 //! list of loaded modules, the version, whether the verifier watches a
 //! driver, and whether a live dump can be taken.
 //!
-//! The length rules are `nk_ex::sysinfo`. Buffers are the driver's
-//! memory: written field by field through raw pointers, and nothing is
-//! written that Windows does not write.
+//! The length rules are `nk_ex::sysinfo`. `query_system_information`
+//! builds its answer into a kernel staging slice and copies back through
+//! `UserInOutBuf` (only `RtlQueryModuleInformation` writes directly into
+//! the caller's kernel buffer); nothing is written that Windows does not
+//! write.
 
 #![allow(non_snake_case)]
 
@@ -325,8 +327,9 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
 /// `Section` and `MappedBase` of an entry are not written, as on
 /// Windows. `Flags` is zero: NK keeps no loader flags. `None` without
 /// memory to list them.
-fn modules(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32, usize)> {
+fn modules(out: &mut [u8]) -> Option<(NTSTATUS, u32, usize)> {
     let list = listed()?;
+    let length = u32::try_from(out.len()).unwrap_or(u32::MAX);
     let plan = rules::module_list(list.len() as u32, length);
     if plan.count {
         put_u32(out, 0, list.len() as u32);
@@ -711,13 +714,15 @@ pub(crate) fn query_system_information(
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             let size = SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32;
-            if length == size {
-                (super::entropy::query(Some(&mut staged)), size)
+            if let Ok(exact) =
+                <&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>::try_from(staged.as_mut_slice())
+            {
+                (super::entropy::query(Some(exact)), size)
             } else {
                 (STATUS_INFO_LENGTH_MISMATCH, size)
             }
         }
-        SYSTEM_MODULE_INFORMATION_CLASS => match modules(&mut staged, length) {
+        SYSTEM_MODULE_INFORMATION_CLASS => match modules(&mut staged) {
             Some((status, reported, written)) => {
                 let copy_len = written.min(staged.len());
                 if copy_len > 0 {

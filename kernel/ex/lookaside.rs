@@ -243,16 +243,24 @@ pub unsafe extern "C" fn ExInitializeLookasideListEx(
 /// `list` was initialised by `ExInitializeLookasideListEx` and no thread
 /// uses it any more.
 pub unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
-    // SAFETY: per the contract. As `delete`, with the list as the
-    // routine's second argument.
-    unsafe {
-        let free = (&raw const (*list).L.Free).cast::<usize>().read();
-        let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).L.ListHead);
-        while !entry.is_null() {
-            let next = (*entry).Next.load(core::sync::atomic::Ordering::Relaxed);
-            seh::call(free, [entry.addr(), list.addr(), 0, 0], &Guard::Nothing);
-            entry = next;
-        }
+    use seh::DriverCall;
+    type FreeEx = unsafe extern "C" fn(*mut c_void, *mut LOOKASIDE_LIST_EX);
+    // SAFETY: per the contract. `LOOKASIDE_LIST_EX::L.Free` holds a 2-argument
+    // `FREE_FUNCTION_EX` (`void (*)(PVOID, PLOOKASIDE_LIST_EX)`).
+    let (free, mut entry) = unsafe {
+        (
+            seh::driver_fn_from_addr::<FreeEx>(
+                (&raw const (*list).L.Free).read().addr().unwrap_or(0),
+            ),
+            slist::ExpInterlockedFlushSList(&raw mut (*list).L.ListHead),
+        )
+    };
+    while !entry.is_null() {
+        // SAFETY: `entry` was popped exclusively from `list`'s flushed SList.
+        let next = unsafe { (*entry).Next.load(core::sync::atomic::Ordering::Relaxed) };
+        // SAFETY: `free` is the list's registered `FREE_FUNCTION_EX`.
+        let _ = unsafe { free.call((entry.cast(), list), &Guard::Nothing) };
+        entry = next;
     }
 }
 
@@ -287,23 +295,18 @@ mod embedded_tests {
             }
             let misses = &raw mut (*list).AllocateMisses;
             misses.write(misses.read() + 1);
+            use seh::DriverCall;
             let allocate = (&raw const (*list).Allocate).read();
-            match allocate.addr() {
-                Some(addr) => {
-                    let ptr = seh::call(
-                        addr,
-                        [
-                            (&raw const (*list).Type).read() as usize,
-                            (&raw const (*list).Size).read() as usize,
-                            (&raw const (*list).Tag).read() as usize,
-                            list.addr(),
-                        ],
-                        &Guard::Nothing,
-                    );
-                    core::ptr::with_exposed_provenance_mut(ptr)
-                }
-                None => core::ptr::null_mut(),
-            }
+            allocate
+                .call(
+                    (
+                        (&raw const (*list).Type).read(),
+                        (&raw const (*list).Size).read() as usize,
+                        (&raw const (*list).Tag).read(),
+                    ),
+                    &Guard::Nothing,
+                )
+                .unwrap_or(core::ptr::null_mut())
         }
     }
 
@@ -320,10 +323,9 @@ mod embedded_tests {
             if slist::ExQueryDepthSList(head) >= (&raw const (*list).Depth).read() {
                 let misses = &raw mut (*list).FreeMisses;
                 misses.write(misses.read() + 1);
+                use seh::DriverCall;
                 let free = (&raw const (*list).Free).read();
-                if let Some(addr) = free.addr() {
-                    seh::call(addr, [block.addr(), list.addr(), 0, 0], &Guard::Nothing);
-                }
+                let _ = free.call((block,), &Guard::Nothing);
             } else {
                 slist::ExpInterlockedPushEntrySList(head, block.cast());
             }

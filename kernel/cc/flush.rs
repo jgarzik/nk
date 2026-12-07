@@ -256,8 +256,8 @@ fn keep_dirty(status: NTSTATUS) -> bool {
 /// Unlinks a stack [`InFlight`] node and finishes/redirties a pinned [`super::pin::DirtyRun`]
 /// on SEH unwind if `FlushToLsn` or `flush_section` raises.
 struct PinnedRunGuard<'a> {
-    inflight: Option<InFlightHold<'a>>,
-    run: Option<super::pin::DirtyRun>,
+    inflight: core::cell::Cell<Option<InFlightHold<'a>>>,
+    run: core::cell::Cell<Option<super::pin::DirtyRun>>,
 }
 
 impl Drop for PinnedRunGuard<'_> {
@@ -273,8 +273,8 @@ impl Drop for PinnedRunGuard<'_> {
 /// if `flush_section` raises.
 struct BitmapRunGuard<'a> {
     scm: &'a Scm,
-    inflight: Option<InFlightHold<'a>>,
-    run: Option<Run>,
+    inflight: core::cell::Cell<Option<InFlightHold<'a>>>,
+    run: core::cell::Cell<Option<Run>>,
 }
 
 impl Drop for BitmapRunGuard<'_> {
@@ -332,8 +332,8 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                 from = run_offset + u64::from(run_length);
                 seh::drop_on_unwind(
                     PinnedRunGuard {
-                        inflight: hold,
-                        run: Some(run),
+                        inflight: core::cell::Cell::new(hold),
+                        run: core::cell::Cell::new(Some(run)),
                     },
                     |g| {
                         // Write-ahead logging: ensure log records up to `max_lsn` hit
@@ -405,8 +405,8 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                 seh::drop_on_unwind(
                     BitmapRunGuard {
                         scm,
-                        inflight: Some(hold),
-                        run: Some(run),
+                        inflight: core::cell::Cell::new(Some(hold)),
+                        run: core::cell::Cell::new(Some(run)),
                     },
                     |g| {
                         let written =

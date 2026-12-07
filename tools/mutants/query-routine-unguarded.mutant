@@ -5,5 +5,5 @@
 scenario: x86_64
 fails: cm.table.raise
 file: kernel/cm/table.rs
-replace:                         &guard,
-with:                         &Guard::Nothing,
+replace:                             &guard,
+with:                             &Guard::Nothing,

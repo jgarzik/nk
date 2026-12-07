@@ -509,27 +509,33 @@ unsafe fn finish_unlock_and_wake(
 ) {
     // SAFETY: per caller contract.
     let unlock_cb = unsafe { (&raw const (*lock).UnlockRoutine).read_unaligned() };
-    seh::drop_on_unwind(promoted.into_iter(), |promoted_iter| {
-        if !unlock_cb.is_null() {
-            for &r in unlocked {
-                let mut info = FileLockInfo::from_range(r);
-                // SAFETY: invoking driver's unlock notification outside spin locks through SEH.
-                unsafe {
-                    seh::call(
-                        unlock_cb.addr(),
-                        [context.addr(), (&raw mut info).addr(), 0, 0],
-                        &Guard::Nothing,
-                    );
+    seh::drop_on_unwind(
+        core::cell::RefCell::new(promoted.into_iter()),
+        |promoted_iter| {
+            if !unlock_cb.is_null() {
+                for &r in unlocked {
+                    let mut info = FileLockInfo::from_range(r);
+                    // SAFETY: invoking driver's unlock notification outside spin locks through SEH.
+                    unsafe {
+                        seh::call(
+                            unlock_cb.addr(),
+                            [context.addr(), (&raw mut info).addr(), 0, 0],
+                            &Guard::Nothing,
+                        );
+                    }
                 }
             }
-        }
-        for (w, st) in promoted_iter {
-            // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`.
-            unsafe {
-                let _ = complete_lock_irp(w.file_lock, w.context, w.irp, st);
+            loop {
+                let Some((w, st)) = promoted_iter.borrow_mut().next() else {
+                    break;
+                };
+                // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`.
+                unsafe {
+                    let _ = complete_lock_irp(w.file_lock, w.context, w.irp, st);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// [`FsRtlInitializeFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializefilelock):
@@ -588,15 +594,25 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
         }
         out
     };
-    seh::drop_on_unwind((abandoned.into_iter(), rec), |(iter, _rec)| {
-        for w in iter {
-            // SAFETY: claimed under `FILE_LOCK_SPIN`.
-            unsafe {
-                let _ =
-                    complete_lock_irp_raw(w.complete_cb, w.context, w.irp, STATUS_RANGE_NOT_LOCKED);
+    seh::drop_on_unwind(
+        (core::cell::RefCell::new(abandoned.into_iter()), rec),
+        |(iter, _rec)| {
+            loop {
+                let Some(w) = iter.borrow_mut().next() else {
+                    break;
+                };
+                // SAFETY: claimed under `FILE_LOCK_SPIN`.
+                unsafe {
+                    let _ = complete_lock_irp_raw(
+                        w.complete_cb,
+                        w.context,
+                        w.irp,
+                        STATUS_RANGE_NOT_LOCKED,
+                    );
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// [`FsRtlAllocateFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocatefilelock).

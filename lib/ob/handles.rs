@@ -1,10 +1,11 @@
 //! The slots of a handle table that remembers what each handle may do:
 //! the access granted when it was opened, and its attributes.
 //!
-//! A handle is its slot's index, the lowest free slot is used first
-//! (so indices stay small and a closed handle's number is given out
-//! again), and the table never looks inside what it holds. The kernel turns generic rights and `MAXIMUM_ALLOWED`
-//! into the type's specific rights before a mask gets here.
+//! A handle is its slot's index, closed slots are reused in FIFO order
+//! (delaying reuse so stale handles are caught quickly while keeping
+//! indices bounded), and the table never looks inside what it holds. The
+//! kernel turns generic rights and `MAXIMUM_ALLOWED` into the type's
+//! specific rights before a mask gets here.
 
 use alloc::vec::Vec;
 

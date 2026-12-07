@@ -153,7 +153,7 @@ pub unsafe extern "C" fn PcwCreateInstance(
             let routine = table.ptr().add(CREATE_INSTANCE).read_unaligned() as usize;
             seh::call(
                 routine,
-                &[
+                [
                     instance.addr(),
                     registration.addr(),
                     name.addr(),
@@ -188,7 +188,7 @@ pub unsafe extern "C" fn PcwAddInstance(
             let routine = table.ptr().add(ADD_INSTANCE).read_unaligned() as usize;
             seh::call(
                 routine,
-                &[
+                [
                     buffer.addr(),
                     name.addr(),
                     id as usize,

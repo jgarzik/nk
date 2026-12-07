@@ -2,5 +2,5 @@
 scenario: aarch64
 fails: ob.handles
 file: kernel/ob/handle.rs
-replace:         if ty.is_some_and(|ty| !core::ptr::eq(ty, object::type_of(*body))) {
-with:         if false {
+replace:     if ty.is_some_and(|want| !core::ptr::eq(want, unsafe { object::type_of(raw_body) })) {
+with:     if false {

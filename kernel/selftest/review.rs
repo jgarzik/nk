@@ -2358,7 +2358,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: probing user-mode rejection of a kernel buffer address.
         let user_res = unsafe {
             file::try_fast_device_control(
-                &fref,
+                fref.clone(),
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
                 Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
@@ -2375,7 +2375,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: kernel-mode call with valid local buffer.
         let kern_res = unsafe {
             file::try_fast_device_control(
-                &fref,
+                fref.clone(),
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
                 Buffer::from_raw(kbuf.as_mut_ptr(), kbuf.len()),
@@ -2426,13 +2426,15 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
             return Err("MmCreateSection(file_object) did not switch PreviousMode to KernelMode");
         }
 
-        if user_res != Err(STATUS_ACCESS_VIOLATION as i32) || called_on_user_err {
+        if !matches!(user_res, Err(st) if st == STATUS_ACCESS_VIOLATION as i32)
+            || called_on_user_err
+        {
             return Err(
                 "USER_MODE FastIoDeviceControl did not reject kernel buffer before dispatch",
             );
         }
         match kern_res {
-            Ok(Some(res))
+            Ok(Ok(res))
                 if called_on_kern && res.status == STATUS_SUCCESS && res.information == 42 => {}
             _ => return Err("KERNEL_MODE FastIoDeviceControl did not dispatch cleanly"),
         }

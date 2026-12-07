@@ -222,14 +222,13 @@ pub unsafe extern "C" fn CcCanIWrite(
     struct DeferredEntryGuard {
         entry: *mut Deferred,
         event: *mut KEVENT,
-        armed: bool,
+        armed: core::cell::Cell<bool>,
     }
     impl Drop for DeferredEntryGuard {
         fn drop(&mut self) {
-            if !self.armed {
+            if !self.armed.replace(false) {
                 return;
             }
-            self.armed = false;
             if !DIRTY.lock().deferred.remove(self.entry) {
                 // Another thread already popped `entry` and will signal `event`.
                 // SAFETY: stack event initialized above.
@@ -243,7 +242,7 @@ pub unsafe extern "C" fn CcCanIWrite(
         DeferredEntryGuard {
             entry: &raw mut entry,
             event: event.as_mut_ptr(),
-            armed: true,
+            armed: core::cell::Cell::new(true),
         },
         |guard| {
             schedule_scan();
@@ -251,7 +250,7 @@ pub unsafe extern "C" fn CcCanIWrite(
             // SAFETY: as above; the entry leaves the queue before the event is
             // signalled.
             unsafe { wait::wait(Some(event.as_mut_ptr().cast()), None) };
-            guard.armed = false;
+            guard.armed.set(false);
         },
     );
     1

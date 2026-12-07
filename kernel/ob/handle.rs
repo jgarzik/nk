@@ -23,7 +23,6 @@ use crate::ke::seh::{DriverCall, Guard};
 use crate::mm::pool;
 use crate::svc::capture::Requestor;
 use core::ffi::c_void;
-use core::sync::atomic::Ordering;
 use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
 use nk_ntabi::status::*;
 use nk_ob::handles::{Attributes, HandleError, Handles, Mode};
@@ -147,19 +146,45 @@ unsafe fn close_drained_entries(
     mut entries: alloc::vec::Vec<Entry>,
 ) {
     struct DrainedEntries {
-        remaining: alloc::vec::Vec<Entry>,
-        current: Option<ObRef>,
+        remaining: core::cell::RefCell<alloc::vec::Vec<Entry>>,
+        current: core::cell::Cell<Option<(ObRef, bool)>>,
     }
     impl Drop for DrainedEntries {
         fn drop(&mut self) {
-            drop(self.current.take());
-            for Entry(body) in self.remaining.drain(..) {
-                // SAFETY: each remaining drained entry held a handle count and an OB reference.
-                unsafe {
-                    object::handle_count(body).fetch_sub(1, Ordering::AcqRel);
-                    object::dereference(body);
+            if let Some((held, check_name)) = self.current.take() {
+                if check_name {
+                    held.check_deferred_name_delete();
                 }
+                drop(held);
             }
+            for Entry(body) in self.remaining.get_mut().drain(..) {
+                // SAFETY: each remaining drained entry held a handle count and an OB reference.
+                let held = unsafe { ObRef::adopt(body) };
+                let (_, check_name) = held.decrement_handle_count();
+                if check_name {
+                    held.check_deferred_name_delete();
+                }
+                drop(held);
+            }
+        }
+    }
+    #[cfg_attr(feature = "unwind_audit", inline(never))]
+    fn prepare_drained(state: &DrainedEntries) -> Option<(*mut u8, usize, &'static ObjectType)> {
+        let Entry(body) = state.remaining.borrow_mut().pop()?;
+        // SAFETY: each entry held a reference and a handle count.
+        let held = unsafe { ObRef::adopt(body) };
+        let (handles, check_name) = held.decrement_handle_count();
+        let ty = held.object_type();
+        state.current.set(Some((held, check_name)));
+        Some((body, handles, ty))
+    }
+    #[cfg_attr(feature = "unwind_audit", inline(never))]
+    fn finish_drained(state: &DrainedEntries) {
+        if let Some((held, check_name)) = state.current.take() {
+            if check_name {
+                held.check_deferred_name_delete();
+            }
+            drop(held);
         }
     }
     if entries.is_empty() {
@@ -168,33 +193,26 @@ unsafe fn close_drained_entries(
     entries.reverse();
     crate::ke::seh::drop_on_unwind(
         DrainedEntries {
-            remaining: entries,
-            current: None,
+            remaining: core::cell::RefCell::new(entries),
+            current: core::cell::Cell::new(None),
         },
         |state| {
-            while let Some(Entry(body)) = state.remaining.pop() {
-                // SAFETY: each entry held a reference and a handle count.
-                let (handles, ty, held) = unsafe {
-                    (
-                        object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
-                        object::type_of(body),
-                        ObRef::adopt(body),
-                    )
-                };
-                state.current = Some(held);
+            while let Some((body, handles, ty)) = prepare_drained(state) {
                 let closed = ty.close_procedure();
-                // SAFETY: `state.current` keeps `body` referenced through `CloseProcedure`
-                // and releases it on both normal return and SEH unwind.
-                let _ = unsafe {
-                    closed.call(
-                        (process.cast(), body.cast(), 1, handles),
-                        ty.procedure_guard(closed, &Guard::Nothing),
-                    )
-                };
+                if closed.is_some() {
+                    // SAFETY: `state.current` keeps `body` referenced through `CloseProcedure`
+                    // and releases it (plus any deferred name delete) on normal return and SEH unwind.
+                    let _ = unsafe {
+                        closed.call(
+                            (process.cast(), body.cast(), 1, handles),
+                            ty.procedure_guard(closed, &Guard::Nothing),
+                        )
+                    };
+                }
                 // Take BEFORE dropping so an SEH unwind inside `ObRef::drop`
                 // (e.g. `FILE_TYPE`'s `IRP_MJ_CLOSE`) cannot leave `state.current`
                 // populated for `DrainedEntries::drop` to double-dereference.
-                drop(state.current.take());
+                finish_drained(state);
             }
         },
     );
@@ -494,7 +512,9 @@ pub unsafe fn open_with_reason(
 }
 
 /// Undo a pre-incremented handle count (and optional `OpenProcedure`) when
-/// handle insertion fails.
+/// handle insertion fails, taking ownership of `obj` and `target` so both
+/// references and any deferred name deletion run even if `CloseProcedure`
+/// unwinds through SEH.
 ///
 /// `close_on_last` controls whether dropping `HandleCount` from `1 -> 0`
 /// invokes `CloseProcedure` when `open_called` is false: `true` for cancelling
@@ -502,79 +522,140 @@ pub unsafe fn open_with_reason(
 /// concurrently), and `false` when `OpenProcedure` itself refused the first
 /// open (`post_count == 1`).
 fn undo_handle_claim(
-    obj: &ObRef,
-    target: Option<&ObRef<crate::ps::process::Process>>,
+    obj: ObRef,
+    target: Option<ObRef<crate::ps::process::Process>>,
     ty: &object::ObjectType,
     open_called: bool,
     close_on_last: bool,
 ) {
-    let body = obj.cast::<u8>();
-    let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
-    // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
-    // `owner` alive.
-    let was = unsafe { object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize };
-    if open_called || (close_on_last && was == 1) {
-        let close_proc = ty.close_procedure();
-        // SAFETY: `obj` and `owner` stay live across `CloseProcedure`.
-        let _ = unsafe {
-            close_proc.call(
-                (owner.cast(), body.cast(), 0, was),
-                ty.procedure_guard(close_proc, &Guard::Nothing),
-            )
-        };
+    struct UndoCloseGuard {
+        obj: ObRef,
+        _target: Option<ObRef<crate::ps::process::Process>>,
+        check_name: bool,
     }
-    if was == 1 {
-        // SAFETY: `obj` keeps `body` alive.
-        unsafe { super::check_deferred_name_delete(body) };
+    impl Drop for UndoCloseGuard {
+        fn drop(&mut self) {
+            if self.check_name {
+                self.obj.check_deferred_name_delete();
+            }
+        }
+    }
+    let owner = target
+        .as_ref()
+        .map_or_else(crate::ps::process::system, ObRef::as_ptr);
+    let (was, check_name) = obj.decrement_handle_count();
+    let close_proc = ty.close_procedure();
+    if close_proc.is_some() && (open_called || (close_on_last && was == 1)) {
+        crate::ke::seh::drop_on_unwind(
+            UndoCloseGuard {
+                obj,
+                _target: target,
+                check_name,
+            },
+            |guard| {
+                // SAFETY: `guard.obj` and `guard._target` (or `system()`) stay live
+                // across `CloseProcedure` and clean up on both return and SEH unwind.
+                let _ = unsafe {
+                    close_proc.call(
+                        (owner.cast(), guard.obj.cast(), 0, was),
+                        ty.procedure_guard(close_proc, &Guard::Nothing),
+                    )
+                };
+            },
+        );
+    } else {
+        drop(UndoCloseGuard {
+            obj,
+            _target: target,
+            check_name,
+        });
     }
 }
 
 /// Increment `HandleCount` and invoke the object type's `OpenProcedure` (if
-/// any), undoing the count if `OpenProcedure` refuses the open.
+/// any), undoing the count and releasing owned references if `OpenProcedure`
+/// refuses the open or unwinds via SEH.
 fn claim_handle_open(
-    obj: &ObRef,
-    target: Option<&ObRef<crate::ps::process::Process>>,
+    obj: ObRef,
+    target: Option<ObRef<crate::ps::process::Process>>,
     ty: &object::ObjectType,
     kernel: bool,
     open_reason: u32,
     granted: &mut u32,
-) -> Result<bool, NTSTATUS> {
+) -> Result<(ObRef, Option<ObRef<crate::ps::process::Process>>, bool), NTSTATUS> {
+    struct OpenClaimGuard {
+        obj: core::cell::Cell<Option<ObRef>>,
+        target: core::cell::Cell<Option<ObRef<crate::ps::process::Process>>>,
+        armed: core::cell::Cell<bool>,
+    }
+    impl Drop for OpenClaimGuard {
+        fn drop(&mut self) {
+            if self.armed.get()
+                && let Some(obj) = self.obj.take()
+            {
+                let (_, check_name) = obj.decrement_handle_count();
+                if check_name {
+                    obj.check_deferred_name_delete();
+                }
+                drop(obj);
+            } else {
+                drop(self.obj.take());
+            }
+            drop(self.target.take());
+        }
+    }
+
     let body = obj.cast::<u8>();
-    let owner = target.map_or_else(crate::ps::process::system, ObRef::as_ptr);
-    // SAFETY: `obj` keeps `body` alive and `target` (or `system()`) keeps
-    // `owner` alive.
-    let post_count = unsafe {
-        object::handle_count(body)
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32
-    };
+    let post_count = obj.increment_handle_count();
     let open_proc = ty.open_procedure();
+    if !open_proc.is_some() {
+        return Ok((obj, target, false));
+    }
+    let owner = target
+        .as_ref()
+        .map_or_else(crate::ps::process::system, ObRef::as_ptr);
     let mode = if kernel {
         nk_ntabi::io::KERNEL_MODE
     } else {
         nk_ntabi::io::USER_MODE
     };
-    // SAFETY: `obj` and `owner` stay live across `OpenProcedure`.
-    let open_result = unsafe {
-        open_proc.call(
-            (
-                open_reason,
-                mode,
-                owner.cast(),
-                body.cast(),
-                core::ptr::from_mut(granted),
-                post_count,
-            ),
-            ty.procedure_guard(open_proc, &Guard::Nothing),
-        )
+    let granted_ptr = core::ptr::from_mut(granted);
+    let (open_result, obj, target) = crate::ke::seh::drop_on_unwind(
+        OpenClaimGuard {
+            obj: core::cell::Cell::new(Some(obj)),
+            target: core::cell::Cell::new(target),
+            armed: core::cell::Cell::new(true),
+        },
+        |guard| {
+            // SAFETY: `guard.obj` and `guard.target` (or `system()`) stay live
+            // across `OpenProcedure` and undo `HandleCount` on SEH unwind.
+            let res = unsafe {
+                open_proc.call(
+                    (
+                        open_reason,
+                        mode,
+                        owner.cast(),
+                        body.cast(),
+                        granted_ptr,
+                        post_count,
+                    ),
+                    ty.procedure_guard(open_proc, &Guard::Nothing),
+                )
+            };
+            guard.armed.set(false);
+            (res, guard.obj.take(), guard.target.take())
+        },
+    );
+    let Some(obj) = obj else {
+        return Err(STATUS_INVALID_HANDLE);
     };
     match open_result {
         Some(status) if !nt_success(status) => {
             undo_handle_claim(obj, target, ty, false, post_count > 1);
             Err(status)
         }
-        Some(_) => Ok(true),
-        None => Ok(false),
+        Some(_) => Ok((obj, target, true)),
+        None => Ok((obj, target, false)),
     }
 }
 
@@ -635,20 +716,24 @@ impl PendingHandle {
         if handle_table.0.read().closed {
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
-        let open_called =
-            claim_handle_open(&obj, target.as_ref(), ty, kernel, open_reason, &mut granted)?;
+        let (obj, target, open_called) =
+            claim_handle_open(obj, target, ty, kernel, open_reason, &mut granted)?;
+        let Some(handle_table) = Self::resolve_table(&target, kernel) else {
+            undo_handle_claim(obj, target, ty, open_called, true);
+            return Err(STATUS_INVALID_HANDLE);
+        };
         let index = {
             let mut table = handle_table.0.lock();
             if table.closed {
                 drop(table);
-                undo_handle_claim(&obj, target.as_ref(), ty, open_called, true);
+                undo_handle_claim(obj, target, ty, open_called, true);
                 return Err(STATUS_PROCESS_IS_TERMINATING);
             }
             match table.handles.reserve() {
                 Ok(idx) => idx,
                 Err(err) => {
                     drop(table);
-                    undo_handle_claim(&obj, target.as_ref(), ty, open_called, true);
+                    undo_handle_claim(obj, target, ty, open_called, true);
                     return Err(status(err));
                 }
             }
@@ -895,10 +980,11 @@ impl Drop for PendingHandle {
         let Some(obj) = self.obj.take() else {
             return;
         };
-        if let Some(handle_table) = Self::resolve_table(&self.target, self.kernel) {
+        let target = self.target.take();
+        if let Some(handle_table) = Self::resolve_table(&target, self.kernel) {
             let _ = handle_table.0.lock().handles.cancel(self.index);
             let ty = obj.object_type();
-            undo_handle_claim(&obj, self.target.as_ref(), ty, self.open_called, true);
+            undo_handle_claim(obj, target, ty, self.open_called, true);
         }
     }
 }
@@ -961,18 +1047,26 @@ pub(in crate::ob) unsafe fn open_in_at(
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
-    let open_called = claim_handle_open(
-        &owned_obj,
-        Some(&target),
+    let (owned_obj, target, open_called) = claim_handle_open(
+        owned_obj,
+        Some(target),
         ty,
         false,
         3, /* ObInheritHandle */
         &mut granted,
     )?;
+    // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
+    let Some(handle_table) = target
+        .as_ref()
+        .and_then(|t| unsafe { process_table(t.as_ptr()) })
+    else {
+        undo_handle_claim(owned_obj, target, ty, open_called, true);
+        return Err(STATUS_INVALID_HANDLE);
+    };
     let mut table = handle_table.0.lock();
     if table.closed {
         drop(table);
-        undo_handle_claim(&owned_obj, Some(&target), ty, open_called, true);
+        undo_handle_claim(owned_obj, target, ty, open_called, true);
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
     if let Err(err) =
@@ -981,7 +1075,7 @@ pub(in crate::ob) unsafe fn open_in_at(
             .insert_at(index, Entry(owned_obj.cast::<u8>()), granted, attributes)
     {
         drop(table);
-        undo_handle_claim(&owned_obj, Some(&target), ty, open_called, true);
+        undo_handle_claim(owned_obj, target, ty, open_called, true);
         return Err(status(err));
     }
     let _ = owned_obj.into_raw();
@@ -1278,26 +1372,23 @@ pub unsafe fn reference_in(
         return Err(STATUS_INVALID_HANDLE);
     };
     let guard = handle_table.0.read();
-    let table = &guard.handles;
-    let Entry(body) = table.reference(index, desired, mode).map_err(status)?;
-    // SAFETY: the table holds a reference, and its lock is held, so the
-    // object cannot go away before the new reference is taken.
-    let body = unsafe {
-        if ty.is_some_and(|ty| !core::ptr::eq(ty, object::type_of(*body))) {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
-        }
-        ObRef::new(*body)
+    let open = guard.handles.get(index).ok_or(STATUS_INVALID_HANDLE)?;
+    let Entry(raw_body) = *open.object;
+    // Check object type before granted access (matches Windows `ObReferenceObjectByHandle`).
+    // SAFETY: the table holds a reference while locked.
+    if ty.is_some_and(|want| !core::ptr::eq(want, unsafe { object::type_of(raw_body) })) {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+    }
+    if mode == Mode::User && (desired & !open.granted) != 0 {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    // SAFETY: the table holds a reference while locked, so the object cannot
+    // go away before the new reference is taken.
+    let body = unsafe { ObRef::new(raw_body) };
+    let information = Information {
+        granted: open.granted,
+        attributes: open.attributes,
     };
-    let information = table.get(index).map_or(
-        Information {
-            granted: 0,
-            attributes: Attributes::default(),
-        },
-        |open| Information {
-            granted: open.granted,
-            attributes: open.attributes,
-        },
-    );
     Ok((body, information))
 }
 
@@ -1428,30 +1519,46 @@ pub unsafe fn close_in(
         }
         Err(error) => return status(error),
     };
+    struct CloseGuard {
+        body: ObRef,
+        check_name: bool,
+    }
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            if self.check_name {
+                self.body.check_deferred_name_delete();
+            }
+        }
+    }
     // SAFETY: the entry held a reference, which this gives up, outside
     // the table's lock: the type's procedure may call a driver, and
     // freeing takes the pool's lock.
-    let (handles, ty, held_body) = unsafe {
-        (
-            object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize,
-            object::type_of(body),
-            ObRef::adopt(body),
-        )
-    };
+    let held_body = unsafe { ObRef::adopt(body) };
+    let (handles, check_name) = held_body.decrement_handle_count();
+    let ty = held_body.object_type();
     let closed = ty.close_procedure();
     if closed.is_some() {
-        crate::ke::seh::drop_on_unwind(held_body, |held_body| {
-            // SAFETY: `held_body` keeps `body` referenced through `CloseProcedure`
-            // and drops its OB reference on both normal return and SEH unwind.
-            let _ = unsafe {
-                closed.call(
-                    (owner.cast(), held_body.cast(), handles, handles),
-                    ty.procedure_guard(closed, &Guard::Nothing),
-                )
-            };
-        });
+        crate::ke::seh::drop_on_unwind(
+            CloseGuard {
+                body: held_body,
+                check_name,
+            },
+            |guard| {
+                // SAFETY: `guard.body` keeps `body` referenced through `CloseProcedure`
+                // and runs any deferred name cleanup + OB deref on normal return and SEH unwind.
+                let _ = unsafe {
+                    closed.call(
+                        (owner.cast(), guard.body.cast(), handles, handles),
+                        ty.procedure_guard(closed, &Guard::Nothing),
+                    )
+                };
+            },
+        );
     } else {
-        drop(held_body);
+        drop(CloseGuard {
+            body: held_body,
+            check_name,
+        });
     }
     STATUS_SUCCESS
 }
@@ -1485,6 +1592,9 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
     object: *mut *mut c_void,
     handle_information: *mut [u32; 2],
 ) -> NTSTATUS {
+    if object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     let wanted = (!object_type.is_null()).then_some(object_type);
     // SAFETY: current process is live for the call and `access_mode` is the
     // caller-supplied `KPROCESSOR_MODE`.
@@ -1569,6 +1679,13 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     access_mode: i8,
     handle: *mut nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
+    if object.is_null() || handle.is_null() {
+        if !handle.is_null() {
+            // SAFETY: `handle` is non-null and writable per the contract.
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
     let attributes = Attributes {
         inherit: handle_attributes & OBJ_INHERIT != 0,
         protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
@@ -1720,6 +1837,7 @@ mod embedded_tests {
 
     use crate::ke::{thread, time, wait};
     use crate::mm::pool;
+    use core::sync::atomic::Ordering;
     use nk_ntabi::ke::KEVENT;
 
     /// Pool blocks in use, the table's own storage aside.

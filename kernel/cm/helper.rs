@@ -10,8 +10,9 @@
 
 #![allow(non_snake_case)]
 
-use super::table::{by_handle, relative, terminated};
+use super::table::{by_handle, relative, terminated, wide_len, wide_list_len};
 use super::{HIVE, KeyId, create_below_id, delete_value_of, set_value, status};
+use nk_ntabi::cm::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ};
 use nk_ntabi::status::*;
 
 /// Run `with` on the key `relative_to` and `path` name, opened, or
@@ -46,7 +47,7 @@ unsafe fn on_key(
             None,
             crate::svc::capture::PreviousMode::Kernel,
         )
-        .map(|(key, _, _)| key)
+        .map(|(key, _)| key)
     } else {
         let mut hive = HIVE.lock();
         let found = hive.open(start.key(), &rest).map_err(status);
@@ -112,22 +113,42 @@ pub unsafe extern "C" fn RtlWriteRegistryValue(
     value_data: *const u8,
     value_length: u32,
 ) -> NTSTATUS {
+    let kind = value_type & 0x00FF_FFFF;
+    if value_data.is_null() && value_length > 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract. Name and data are the driver's memory:
     // the registry is given copies, made before its lock is taken.
-    let copies = unsafe {
-        (
-            terminated(value_name),
-            crate::se::copied(value_data, value_length as usize),
-        )
-    };
-    let (Some(name), Some(data)) = copies else {
+    let Some(name) = (unsafe { terminated(value_name) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let len = if value_data.is_null() {
+        0
+    } else if value_length == 0 {
+        match kind {
+            // SAFETY: per WDK contract, zero-length string values are NUL-terminated.
+            REG_SZ | REG_EXPAND_SZ => 2 * (unsafe { wide_len(value_data.cast()) } + 1),
+            // SAFETY: per WDK contract, zero-length multi-string values are double-NUL-terminated.
+            REG_MULTI_SZ => 2 * unsafe { wide_list_len(value_data.cast()) },
+            _ => 0,
+        }
+    } else {
+        value_length as usize
+    };
+    let data = if len == 0 {
+        alloc::vec::Vec::new()
+    } else {
+        // SAFETY: per the contract, `value_data` is readable for `len` bytes.
+        let Some(d) = (unsafe { crate::se::copied(value_data, len) }) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        d
     };
     // SAFETY: per the contract.
     unsafe {
         on_key(relative_to, path, true, |key| {
             // The type's high byte is not part of it, as on Windows.
-            set_value(key, &name, value_type & 0x00FF_FFFF, &data)
+            set_value(key, &name, kind, &data)
         })
     }
 }

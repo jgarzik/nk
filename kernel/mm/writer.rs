@@ -180,16 +180,17 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
         section::reap();
         return ClusterOutcome::Empty;
     };
+    let file = ca_hold
+        .as_ref()
+        .file_ref()
+        .expect("gathered cluster has a FILE_OBJECT")
+        .as_ptr();
     crate::ke::seh::drop_on_unwind(
-        (Some(ca_hold), Some(ss_hold)),
+        (
+            core::cell::Cell::new(Some(ca_hold)),
+            core::cell::Cell::new(Some(ss_hold)),
+        ),
         |(ca_hold_slot, ss_hold_slot)| {
-            let file = ca_hold_slot
-                .as_ref()
-                .expect("gathered cluster holds FlushHold")
-                .as_ref()
-                .file_ref()
-                .expect("gathered cluster has a FILE_OBJECT")
-                .as_ptr();
             let frames = &frames_buf[..nframes];
 
             let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;

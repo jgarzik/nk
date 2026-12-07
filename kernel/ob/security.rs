@@ -60,7 +60,11 @@ pub fn stored() -> usize {
 /// # Safety
 /// `descriptor` points to `length` readable bytes.
 unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut u8> {
-    let block = pool::alloc(size_of::<Entry>() + length, TAG).cast::<Entry>();
+    if length == 0 || bias == 0 || bias > isize::MAX as usize {
+        return None;
+    }
+    let total = size_of::<Entry>().checked_add(length)?;
+    let block = pool::alloc(total, TAG).cast::<Entry>();
     if block.is_null() {
         return None;
     }
@@ -141,9 +145,15 @@ pub unsafe extern "C" fn ObLogSecurityDescriptor(
     output: *mut *mut c_void,
     ref_bias: u32,
 ) -> NTSTATUS {
+    if input.is_null() || output.is_null() || ref_bias == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract.
     unsafe {
         let length = crate::se::RtlLengthSecurityDescriptor(input) as usize;
+        if length == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
         match log(input.cast(), length, ref_bias as usize) {
             Some(stored) => {
                 output.write_unaligned(stored.cast());
@@ -161,6 +171,9 @@ pub unsafe extern "C" fn ObLogSecurityDescriptor(
 /// `descriptor` is a stored descriptor the caller holds a reference
 /// to.
 pub unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
+    if descriptor.is_null() || count == 0 {
+        return;
+    }
     // SAFETY: per the contract.
     if !unsafe { Entry::add(Entry::of(descriptor.cast()), count as usize) } {
         corrupt();
@@ -174,6 +187,9 @@ pub unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, 
 /// `descriptor` is a stored descriptor and the caller owns `count` of
 /// its references.
 pub unsafe extern "C" fn ObDereferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
+    if descriptor.is_null() || count == 0 {
+        return;
+    }
     // SAFETY: per the contract.
     unsafe { release_many(descriptor.cast(), count as usize) };
 }
@@ -407,72 +423,79 @@ pub unsafe fn query_via_procedure(
             st
         });
     }
-    let len = needed as usize;
-    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    buf.resize(len, 0);
-    let (st2, cap, maybe_buf) = crate::ke::seh::drop_on_unwind(Some(buf), |buf_slot| {
-        let mut cap = needed;
-        let ptr = buf_slot
-            .as_mut()
-            .map_or(core::ptr::null_mut(), alloc::vec::Vec::as_mut_ptr);
-        // SAFETY: `buf_slot` owns `cap` writable bytes and frees them on SEH unwind.
-        let st2 = unsafe {
-            proc.call(
-                (
-                    body.cast(),
-                    QUERY_SECURITY_DESCRIPTOR,
-                    &raw mut info,
-                    ptr.cast(),
-                    &raw mut cap,
-                    &raw mut obj_sd,
-                    0,
-                    ty.generic_mapping(),
-                    nk_ntabi::io::KERNEL_MODE,
-                ),
-                guard,
-            )
-            .unwrap_or(STATUS_INVALID_PARAMETER)
+    let mut len = needed as usize;
+    for _ in 0..4 {
+        let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
-        let out = (st2 == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
-        (st2, cap, out)
-    });
-    if st2 != STATUS_SUCCESS {
-        return Err(st2);
+        buf.resize(len, 0);
+        let ptr = buf.as_mut_ptr();
+        let req_len = u32::try_from(len).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let (st2, cap, maybe_buf) =
+            crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
+                let mut cap = req_len;
+                // SAFETY: `buf_slot` owns `cap` writable bytes at `ptr` and frees them on SEH unwind.
+                let st2 = unsafe {
+                    proc.call(
+                        (
+                            body.cast(),
+                            QUERY_SECURITY_DESCRIPTOR,
+                            &raw mut info,
+                            ptr.cast(),
+                            &raw mut cap,
+                            &raw mut obj_sd,
+                            0,
+                            ty.generic_mapping(),
+                            nk_ntabi::io::KERNEL_MODE,
+                        ),
+                        guard,
+                    )
+                    .unwrap_or(STATUS_INVALID_PARAMETER)
+                };
+                let out = (st2 == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
+                (st2, cap, out)
+            });
+        if st2 == nk_ntabi::status::STATUS_BUFFER_TOO_SMALL && (cap as usize) > len {
+            len = cap as usize;
+            continue;
+        }
+        if st2 != STATUS_SUCCESS {
+            return Err(st2);
+        }
+        let mut buf = maybe_buf.unwrap_or_default();
+        buf.truncate((cap as usize).min(buf.len()));
+        return if buf.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(buf))
+        };
     }
-    let mut buf = maybe_buf.unwrap_or_default();
-    buf.truncate((cap as usize).min(buf.len()));
-    if buf.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(buf))
-    }
+    Err(nk_ntabi::status::STATUS_BUFFER_TOO_SMALL)
 }
 
 /// Invoke `f` with the immutable bytes of `body`'s self-relative security
 /// descriptor (or `None` if none), dispatching through
 /// `ObjectType::security_procedure` when registered and using the default
-/// `ob::security` store otherwise.
+/// `ob::security` store otherwise. Propagates security-procedure errors
+/// rather than silently collapsing them to `None` (fail-closed).
 ///
 /// # Safety
 /// `body` must be a live referenced kernel object.
-pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+pub unsafe fn with_object_sd<R>(
+    body: *mut u8,
+    f: impl FnOnce(Option<&[u8]>) -> R,
+) -> Result<R, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let proc = ty.security_procedure();
     if proc.is_some() {
         // SAFETY: `body` is a live referenced object of type `ty`.
-        let copy = unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) };
-        let sd = match copy {
-            Ok(Some(ref bytes)) => Some(bytes.as_slice()),
-            _ => None,
-        };
-        return f(sd);
+        let copy = unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) }?;
+        return Ok(f(copy.as_deref()));
     }
     // SAFETY: per the contract.
     let sd = unsafe { SdRef::get(body) };
-    f(sd.as_ref().map(SdRef::bytes))
+    Ok(f(sd.as_ref().map(SdRef::bytes)))
 }
 
 /// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):

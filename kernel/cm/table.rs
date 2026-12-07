@@ -13,16 +13,17 @@
 //! the frames of this file hold nothing else across it.
 
 use super::{HIVE, Held, absolute, now, status};
-use crate::ke::seh::{self, Guard};
+use crate::ke::seh::{DriverCall, DriverFn, Guard};
 use crate::mm::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_cm::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
 use nk_cm::{Error, Hive, KeyId};
 use nk_ntabi::cm::{
-    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_SZ, RTL_QUERY_REGISTRY_TABLE, RTL_REGISTRY_ABSOLUTE,
-    RTL_REGISTRY_CONTROL, RTL_REGISTRY_DEVICEMAP, RTL_REGISTRY_HANDLE, RTL_REGISTRY_OPTIONAL,
-    RTL_REGISTRY_SERVICES, RTL_REGISTRY_USER, RTL_REGISTRY_WINDOWS_NT,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_NONE, REG_SZ, RTL_QUERY_REGISTRY_ROUTINE,
+    RTL_QUERY_REGISTRY_TABLE, RTL_REGISTRY_ABSOLUTE, RTL_REGISTRY_CONTROL, RTL_REGISTRY_DEVICEMAP,
+    RTL_REGISTRY_HANDLE, RTL_REGISTRY_OPTIONAL, RTL_REGISTRY_SERVICES, RTL_REGISTRY_USER,
+    RTL_REGISTRY_WINDOWS_NT,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
@@ -43,12 +44,12 @@ const USER: &str = "\\Registry\\User\\.Default\\";
 
 /// One entry of the caller's table, copied.
 struct Row {
-    /// `QueryRoutine`, or zero.
-    routine: usize,
+    /// `QueryRoutine`, or null.
+    routine: DriverFn<RTL_QUERY_REGISTRY_ROUTINE>,
     flags: u32,
     name: Option<Vec<u16>>,
-    /// `EntryContext`.
-    context: usize,
+    /// `EntryContext`, preserving pointer provenance.
+    context: *mut c_void,
     default_type: u32,
     default_data: Vec<u8>,
 }
@@ -59,7 +60,7 @@ struct Rows(Vec<Row>);
 impl Table for Rows {
     fn entry(&self, index: usize) -> Option<Entry<'_>> {
         self.0.get(index).map(|row| Entry {
-            routine: row.routine != 0,
+            routine: row.routine.is_some(),
             flags: row.flags,
             name: row.name.as_deref(),
             default_type: row.default_type,
@@ -72,7 +73,7 @@ impl Table for Rows {
 ///
 /// # Safety
 /// `text` points to 16-bit units that end with a zero.
-unsafe fn wide_len(text: *const u16) -> usize {
+pub(super) unsafe fn wide_len(text: *const u16) -> usize {
     let mut len = 0;
     // SAFETY: per the contract, every unit up to the zero is readable.
     while unsafe { text.add(len).read_unaligned() } != 0 {
@@ -86,7 +87,7 @@ unsafe fn wide_len(text: *const u16) -> usize {
 ///
 /// # Safety
 /// `text` points to terminated strings, the last of them empty.
-unsafe fn wide_list_len(text: *const u16) -> usize {
+pub(super) unsafe fn wide_list_len(text: *const u16) -> usize {
     let mut at = 0;
     loop {
         // SAFETY: per the contract, another string starts here.
@@ -148,6 +149,9 @@ unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8
 /// each name is a terminated string and each default what
 /// [`default_data`] takes.
 unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
+    if table.is_null() {
+        return None;
+    }
     let mut rows = Vec::new();
     for index in 0.. {
         // SAFETY: per the contract, no entry before this one ended the
@@ -155,9 +159,7 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
         let (routine, flags, name, context, default_type, data, length) = unsafe {
             let entry = table.add(index);
             (
-                (&raw const (*entry).QueryRoutine)
-                    .cast::<usize>()
-                    .read_unaligned(),
+                (&raw const (*entry).QueryRoutine).read_unaligned(),
                 (&raw const (*entry).Flags).read_unaligned(),
                 (&raw const (*entry).Name).read_unaligned(),
                 (&raw const (*entry).EntryContext).read_unaligned(),
@@ -166,7 +168,7 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
                 (&raw const (*entry).DefaultLength).read_unaligned(),
             )
         };
-        if routine == 0 && name.is_null() {
+        if !routine.is_some() && name.is_null() {
             break;
         }
         // Only read `DefaultData` / `DefaultLength` on rows that can actually
@@ -202,7 +204,7 @@ unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
             routine,
             flags,
             name,
-            context: context.addr(),
+            context,
             default_type,
             default_data,
         });
@@ -301,7 +303,7 @@ unsafe fn release(run: *mut c_void) {
 
 /// A query routine's arguments.
 struct RoutineCall {
-    routine: usize,
+    routine: DriverFn<RTL_QUERY_REGISTRY_ROUTINE>,
     name: *mut u16,
     kind: u32,
     data: *mut c_void,
@@ -342,10 +344,13 @@ fn lend(name: &[u16], data: &[u8]) -> Option<(*mut u8, *mut u16)> {
 /// # Safety
 /// `target` points to at least `slot + 1` counted strings, each
 /// without a buffer or with one of its `MaximumLength` bytes.
-unsafe fn store_string(target: usize, slot: usize, text: &[u8]) -> Result<(), NTSTATUS> {
+unsafe fn store_string(target: *mut c_void, slot: usize, text: &[u8]) -> Result<(), NTSTATUS> {
+    if target.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let chars = query::string_to_store(text);
     let room = chars.len() + 2;
-    let string = core::ptr::without_provenance_mut::<UNICODE_STRING>(target).wrapping_add(slot);
+    let string = target.cast::<UNICODE_STRING>().wrapping_add(slot);
     // SAFETY: per the contract. The structure and its buffer are the
     // driver's, read and written field by field and byte by byte.
     unsafe {
@@ -381,8 +386,11 @@ unsafe fn store_string(target: usize, slot: usize, text: &[u8]) -> Result<(), NT
 /// # Safety
 /// `target` points to a buffer of the size its first 32 bits give,
 /// negated or not.
-unsafe fn store_buffer(target: usize, kind: u32, data: &[u8]) -> Result<(), NTSTATUS> {
-    let buffer = core::ptr::without_provenance_mut::<u8>(target);
+unsafe fn store_buffer(target: *mut c_void, kind: u32, data: &[u8]) -> Result<(), NTSTATUS> {
+    if target.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let buffer = target.cast::<u8>();
     // SAFETY: per the contract; the data fit, by the check.
     unsafe {
         let declared = buffer.cast::<i32>().read_unaligned();
@@ -424,62 +432,77 @@ unsafe fn act(
     action: Action<'_>,
 ) -> Rest {
     let target = |entry: usize| rows.0[entry].context;
-    // SAFETY: per the contract.
-    Rest::Done(unsafe {
-        match action {
-            Action::Call {
-                entry,
+    Rest::Done(match action {
+        Action::Call {
+            entry,
+            name,
+            kind,
+            data,
+        } => {
+            let (routine, entry_context) = (rows.0[entry].routine, target(entry));
+            // The call that carries no value carries no pointers.
+            let (block, name) = match name.map(|name| lend(name, data)) {
+                Some(Some(lent)) => lent,
+                Some(None) => return Rest::Done(Err(STATUS_INSUFFICIENT_RESOURCES)),
+                None => (core::ptr::null_mut(), core::ptr::null_mut()),
+            };
+            *lent = block;
+            return Rest::Call(RoutineCall {
+                routine,
                 name,
                 kind,
-                data,
-            } => {
-                let (routine, entry_context) = (rows.0[entry].routine, target(entry));
-                // The call that carries no value carries no pointers.
-                let (block, name) = match name.map(|name| lend(name, data)) {
-                    Some(Some(lent)) => lent,
-                    Some(None) => return Rest::Done(Err(STATUS_INSUFFICIENT_RESOURCES)),
-                    None => (core::ptr::null_mut(), core::ptr::null_mut()),
-                };
-                *lent = block;
-                return Rest::Call(RoutineCall {
-                    routine,
-                    name,
-                    kind,
-                    data: block.cast(),
-                    length: data.len() as u32,
-                    context,
-                    entry_context: core::ptr::without_provenance_mut(entry_context),
-                });
+                data: block.cast(),
+                length: data.len() as u32,
+                context,
+                entry_context,
+            });
+        }
+        Action::StoreString { entry, slot, text } => {
+            // SAFETY: per caller contract.
+            unsafe { store_string(target(entry), slot, text) }
+        }
+        Action::StoreSmall { entry, data } => {
+            let to = target(entry).cast::<u8>();
+            if to.is_null() {
+                return Rest::Done(Err(STATUS_INVALID_PARAMETER));
             }
-            Action::StoreString { entry, slot, text } => store_string(target(entry), slot, text),
-            Action::StoreSmall { entry, data } => {
-                let to = core::ptr::without_provenance_mut::<u8>(target(entry));
+            // SAFETY: per caller contract, `to` has room for `data.len()` bytes.
+            unsafe {
                 for (i, &byte) in data.iter().enumerate() {
                     to.add(i).write(byte);
                 }
-                Ok(())
             }
-            Action::StoreBuffer { entry, kind, data } => store_buffer(target(entry), kind, data),
-            Action::Delete { subkey, name } => {
-                let now = now();
-                let mut hive = HIVE.lock();
-                let deleted = hive
-                    .open(key, subkey.unwrap_or(&[]))
-                    .and_then(|key| {
-                        hive.delete_value(key, name)?;
-                        hive.set_last_write(key, now)?;
-                        Ok(key)
-                    })
-                    .map_err(status);
-                if deleted.is_ok() {
-                    hive.bump_write_seq();
-                }
-                drop(hive);
-                if let Ok(key) = deleted {
-                    super::hive::mark_dirty(key);
-                }
-                deleted.map(|_| ())
+            Ok(())
+        }
+        Action::StoreBuffer { entry, kind, data } => {
+            // SAFETY: per caller contract.
+            unsafe { store_buffer(target(entry), kind, data) }
+        }
+        Action::Delete { subkey, name } => {
+            let now = now();
+            let mut hive = HIVE.lock();
+            let deleted = hive
+                .open(key, subkey.unwrap_or(&[]))
+                .and_then(|key| {
+                    hive.delete_value(key, name)?;
+                    hive.set_last_write(key, now)?;
+                    Ok(key)
+                })
+                .map_err(status);
+            let met = deleted
+                .ok()
+                .map(|k| super::notify::changed(&hive, k, nk_cm::notify::CHANGE_LAST_SET));
+            if deleted.is_ok() {
+                hive.bump_write_seq();
             }
+            drop(hive);
+            if let Ok(key) = deleted {
+                super::hive::mark_dirty(key);
+            }
+            if let Some(met) = met {
+                met.tell();
+            }
+            deleted.map(|_| ())
         }
     })
 }
@@ -524,19 +547,20 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
                 // run, and this frame and those above it in this file hold
                 // nothing else.
                 let status = unsafe {
-                    seh::call(
-                        call.routine,
-                        &[
-                            call.name.addr(),
-                            call.kind as usize,
-                            call.data.addr(),
-                            call.length as usize,
-                            call.context.addr(),
-                            call.entry_context.addr(),
-                        ],
-                        &guard,
-                    )
-                } as NTSTATUS;
+                    call.routine
+                        .call(
+                            (
+                                call.name,
+                                call.kind,
+                                call.data,
+                                call.length,
+                                call.context,
+                                call.entry_context,
+                            ),
+                            &guard,
+                        )
+                        .unwrap_or(STATUS_SUCCESS)
+                };
                 // SAFETY: per the contract; the routine has returned,
                 // and what it was lent is taken back.
                 let lent = unsafe { core::mem::replace(&mut (*run).lent, core::ptr::null_mut()) };
@@ -597,11 +621,12 @@ pub(super) unsafe fn relative(
         RTL_REGISTRY_USER => USER,
         _ => return Err(STATUS_INVALID_PARAMETER),
     };
-    let mut full: Vec<u16> = prefix.encode_utf16().collect();
+    let mut full = crate::rt::try_vec_with_capacity::<u16>(prefix.len())?;
+    full.extend(prefix.encode_utf16());
     if !path.is_null() {
         // SAFETY: per the contract.
-        let path = unsafe { units(path, wide_len(path)) };
-        full.extend(path.ok_or(STATUS_INSUFFICIENT_RESOURCES)?);
+        let path = unsafe { units(path, wide_len(path)) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        crate::rt::try_extend_from_slice(&mut full, &path)?;
     }
     absolute(&full)
 }
@@ -645,6 +670,9 @@ unsafe fn query_table(
     table: *const RTL_QUERY_REGISTRY_TABLE,
     context: *mut c_void,
 ) -> NTSTATUS {
+    if table.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract.
     let key = match unsafe { top_key(relative_to, path) } {
         Ok(key) => key,

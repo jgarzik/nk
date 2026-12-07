@@ -1038,3 +1038,67 @@ fn an_unreadable_stack_is_an_error_wherever_it_is_needed() {
         );
     }
 }
+
+#[test]
+fn chained_child_alloc_updates_parent_establisher_and_save_nonvol() {
+    let mut img = Image::new();
+    // Parent allocates 0x20, pushes rdi & rbx, saves rdi at [parent_sp + 0x20]
+    // (wait: plain() puts rdi at SP+0x20, rbx at SP+0x28, ret at SP+0x30).
+    // Build an explicit parent with SaveNonvol(RBX, 0x10) + Alloc(0x20) + Handler.
+    let parent_codes = [
+        slot(8, UWOP_SAVE_NONVOL, RBX as u8),
+        0x0002,                       // offset 0x10 relative to parent frame base
+        slot(4, UWOP_ALLOC_SMALL, 3), // +0x20
+    ];
+    let parent_info = img.info(1, UNW_FLAG_EHANDLER, 8, 0, &parent_codes, &[0x1F00]);
+    let parent = img.func(0x1000, 0x1100, parent_info);
+
+    // Child allocates an extra 0x20 bytes (`child_sp = parent_sp - 0x20`) and
+    // chains to parent.
+    let child_codes = [slot(4, UWOP_ALLOC_SMALL, 3)]; // +0x20
+    let child_info = img.info(
+        1,
+        UNW_FLAG_CHAININFO,
+        4,
+        0,
+        &child_codes,
+        &[parent.begin, parent.end, parent.unwind],
+    );
+    let child = img.func(0x1800, 0x1840, child_info);
+
+    let child_sp = SP;
+    let parent_sp = child_sp + 0x20;
+    let mem = stack(&[
+        (child_sp + 0x10, 0xBAD0_BAD0), // stale child offset (must NOT be read!)
+        (parent_sp + 0x10, 0xBEEF_CAFE), // parent's saved RBX
+        (parent_sp + 0x20, RET),        // parent's return address
+    ]);
+    let r = regs(child_sp);
+    let u = unwind(&img, &child, 0x1810, &r, &mem).unwrap();
+    assert_eq!(
+        u.establisher, parent_sp,
+        "establisher must be parent's frame base"
+    );
+    assert_eq!(
+        u.regs.gpr[RBX], 0xBEEF_CAFE,
+        "parent SaveNonvol must use parent's frame base"
+    );
+    assert_eq!(u.regs.gpr[RSP], parent_sp + 0x28);
+    assert_eq!(u.regs.rip, RET);
+    assert_eq!(u.handler.map(|h| h.rva), Some(0x1F00));
+}
+
+#[test]
+fn decode_epilog_rex_jmp_register_at_end_of_image() {
+    // 3-byte `rex.w jmp rax` (`48 FF E0`, mod=3) at the very end of the image
+    // has no SIB/disp byte following ModRM.
+    let mut image = vec![0u8; 0x1003];
+    image[0x1000..0x1003].copy_from_slice(&[0x48, 0xFF, 0xE0]);
+    let func = RuntimeFunction {
+        begin: 0x1000,
+        end: 0x1003,
+        unwind: 0,
+    };
+    let e = decode_epilog(&image, &func, 0x1000).expect("48 FF E0 at EOF must decode as epilog");
+    assert_eq!(e.len, 3);
+}

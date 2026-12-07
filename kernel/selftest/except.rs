@@ -378,11 +378,11 @@ extern "C" fn through_kernel(kind: usize) {
             let raised = irql::raise_to(irql::DISPATCH_LEVEL);
             struct NoteRaised {
                 raised: Option<irql::Raised>,
-                armed: bool,
+                armed: core::cell::Cell<bool>,
             }
             impl Drop for NoteRaised {
                 fn drop(&mut self) {
-                    if self.armed {
+                    if self.armed.replace(false) {
                         note(UNDO | IRQL as u32);
                     }
                     drop(self.raised.take());
@@ -391,11 +391,11 @@ extern "C" fn through_kernel(kind: usize) {
             seh::drop_on_unwind(
                 NoteRaised {
                     raised: Some(raised),
-                    armed: true,
+                    armed: core::cell::Cell::new(true),
                 },
                 |g| {
                     call(&Guard::Nothing, callee, CODE as usize);
-                    g.armed = false;
+                    g.armed.set(false);
                 },
             );
         }

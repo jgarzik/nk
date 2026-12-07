@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ob.handle-access
 file: kernel/ob/handle.rs
-replace:     let Entry(body) = table.reference(index, desired, mode).map_err(status)?;
-with:     let Entry(body) = table.reference(index, desired, Mode::Kernel).map_err(status)?;
+replace:     if mode == Mode::User && (desired & !open.granted) != 0 {
+with:     if false && (desired & !open.granted) != 0 {

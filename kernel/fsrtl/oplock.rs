@@ -235,15 +235,14 @@ impl Drop for ProcDerefGuard {
 struct SyncWaiterGuard {
     oplock: *mut *mut c_void,
     event: *mut KEVENT,
-    armed: bool,
+    armed: core::cell::Cell<bool>,
 }
 
 impl Drop for SyncWaiterGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed.replace(false) {
             return;
         }
-        self.armed = false;
         let removed = {
             let g = OPLOCK_LOCK.lock();
             // SAFETY: holding `OPLOCK_LOCK`.
@@ -267,106 +266,91 @@ impl Drop for SyncWaiterGuard {
     }
 }
 
-/// Complete drained oplock-break IRPs outside `OPLOCK_LOCK`.
+/// Complete one claimed oplock-break IRP outside `OPLOCK_LOCK`.
 ///
 /// # Safety
-/// Every IRP in `completions` is live and exclusively owned by the caller.
-unsafe fn finish_break_completions(completions: Vec<(*mut IRP, BreakCompletion)>) {
-    seh::drop_on_unwind(completions.into_iter(), |iter| {
-        for (irp_ptr, bc) in iter {
-            // SAFETY: we own `irp_ptr` exclusively.
-            unsafe {
-                let loc = (*irp_ptr).CurrentStackLocation;
-                if bc.handle_closed {
-                    (*irp_ptr).IoStatus.Status = STATUS_OPLOCK_HANDLE_CLOSED;
-                    (*irp_ptr).IoStatus.Information = 0;
-                } else if bc.granular {
-                    let out_len = if loc.is_null() {
+/// `irp_ptr` is live and exclusively owned by the caller.
+unsafe fn finish_one_break(irp_ptr: *mut IRP, bc: BreakCompletion) {
+    // SAFETY: we own `irp_ptr` exclusively.
+    unsafe {
+        let loc = (*irp_ptr).CurrentStackLocation;
+        if bc.handle_closed {
+            (*irp_ptr).IoStatus.Status = STATUS_OPLOCK_HANDLE_CLOSED;
+            (*irp_ptr).IoStatus.Information = 0;
+        } else if bc.granular {
+            let out_len = if loc.is_null() {
+                0
+            } else {
+                (*loc).Parameters[0] as usize
+            };
+            if !(*irp_ptr).SystemBuffer.is_null()
+                && out_len >= size_of::<RequestOplockOutputBuffer>()
+            {
+                let out = RequestOplockOutputBuffer {
+                    structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
+                    structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
+                    original_oplock_level: bc.original_level,
+                    new_oplock_level: bc.new_level,
+                    flags: if bc.ack_required {
+                        OUTPUT_FLAG_ACK_REQUIRED
+                    } else {
                         0
-                    } else {
-                        (*loc).Parameters[0] as usize
-                    };
-                    if !(*irp_ptr).SystemBuffer.is_null()
-                        && out_len >= size_of::<RequestOplockOutputBuffer>()
-                    {
-                        let out = RequestOplockOutputBuffer {
-                            structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-                            structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
-                            original_oplock_level: bc.original_level,
-                            new_oplock_level: bc.new_level,
-                            flags: if bc.ack_required {
-                                OUTPUT_FLAG_ACK_REQUIRED
-                            } else {
-                                0
-                            },
-                            access_mode: 0,
-                            share_mode: 0,
-                            _pad: 0,
-                        };
-                        (*irp_ptr)
-                            .SystemBuffer
-                            .cast::<RequestOplockOutputBuffer>()
-                            .write_unaligned(out);
-                        (*irp_ptr).IoStatus.Information = size_of::<RequestOplockOutputBuffer>();
-                    } else {
-                        (*irp_ptr).IoStatus.Information = 0;
-                    }
-                    (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                } else {
-                    (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                    (*irp_ptr).IoStatus.Information = if (bc.new_level & LEVEL_R) != 0 {
-                        FILE_OPLOCK_BROKEN_TO_LEVEL_2
-                    } else {
-                        FILE_OPLOCK_BROKEN_TO_NONE
-                    };
-                }
+                    },
+                    access_mode: 0,
+                    share_mode: 0,
+                    _pad: 0,
+                };
+                (*irp_ptr)
+                    .SystemBuffer
+                    .cast::<RequestOplockOutputBuffer>()
+                    .write_unaligned(out);
+                (*irp_ptr).IoStatus.Information = size_of::<RequestOplockOutputBuffer>();
+            } else {
+                (*irp_ptr).IoStatus.Information = 0;
+            }
+            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+        } else {
+            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+            (*irp_ptr).IoStatus.Information = if (bc.new_level & LEVEL_R) != 0 {
+                FILE_OPLOCK_BROKEN_TO_LEVEL_2
+            } else {
+                FILE_OPLOCK_BROKEN_TO_NONE
+            };
+        }
+        irp::IofCompleteRequest(irp_ptr, 1);
+    }
+}
+
+/// Wake one drained oplock break waiter outside `OPLOCK_LOCK`.
+///
+/// # Safety
+/// `w` is live and exclusively owned by the caller.
+unsafe fn wake_one_waiter(w: Waiter) {
+    use seh::DriverCall;
+    match w {
+        Waiter::Async {
+            irp: irp_ptr,
+            context,
+            completion,
+        } => {
+            // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
+            let _ = unsafe { completion.call((context, irp_ptr.cast()), &Guard::Nothing) };
+        }
+        Waiter::Notify { irp: irp_ptr } => {
+            // SAFETY: `irp_ptr` is exclusively owned.
+            unsafe {
+                (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+                (*irp_ptr).IoStatus.Information = 0;
                 irp::IofCompleteRequest(irp_ptr, 1);
             }
         }
-    });
-}
-
-/// Wake a drained list of oplock break waiters outside `OPLOCK_LOCK`.
-///
-/// # Safety
-/// Every waiter in `waiters` is live and exclusively owned by the caller.
-unsafe fn wake_waiters(waiters: Vec<Waiter>) {
-    seh::drop_on_unwind(waiters.into_iter(), |iter| {
-        for w in iter {
-            match w {
-                Waiter::Async {
-                    irp: irp_ptr,
-                    context,
-                    completion,
-                } => {
-                    if let Some(addr) = completion.addr() {
-                        // SAFETY: `completion` is a valid driver callback and `irp_ptr` is owned.
-                        unsafe {
-                            seh::call(
-                                addr,
-                                [context.addr(), irp_ptr.addr(), 0, 0],
-                                &Guard::Nothing,
-                            );
-                        }
-                    }
-                }
-                Waiter::Notify { irp: irp_ptr } => {
-                    // SAFETY: `irp_ptr` is exclusively owned.
-                    unsafe {
-                        (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                        (*irp_ptr).IoStatus.Information = 0;
-                        irp::IofCompleteRequest(irp_ptr, 1);
-                    }
-                }
-                Waiter::Sync { event } => {
-                    // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
-                    unsafe {
-                        wait::set_event_raw(event, 1);
-                    }
-                }
+        Waiter::Sync { event } => {
+            // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
+            unsafe {
+                wait::set_event_raw(event, 1);
             }
         }
-    });
+    }
 }
 
 /// Pop all claimed IRPs matching `breaks` from `obj.pending_irps`.
@@ -477,30 +461,32 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     // transferring exclusive completion ownership even if `FsRtlUninitializeOplock`
     // concurrently unlinked `obj` from `g.objects`.
     seh::drop_on_unwind(
-        (waiters_to_wake, ProcDerefGuard(dropped_procs)),
+        (
+            core::cell::RefCell::new(waiters_to_wake.into_iter()),
+            ProcDerefGuard(dropped_procs),
+        ),
         |(waiters, _procs)| {
+            use seh::DriverCall;
             // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
             unsafe {
                 (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
                 (*irp_ptr).IoStatus.Information = 0;
-                if let Some((context, completion)) = cancelled_async {
-                    // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
-                    // up its `IRP_CONTEXT` allocated in `PostIrpRoutine`.
-                    if let Some(addr) = completion.addr() {
-                        seh::call(
-                            addr,
-                            [context.addr(), irp_ptr.addr(), 0, 0],
-                            &Guard::Nothing,
-                        );
-                    }
-                } else {
-                    irp::IofCompleteRequest(irp_ptr, 1);
-                }
             }
-            let to_wake = core::mem::take(waiters);
-            if !to_wake.is_empty() {
+            if let Some((context, completion)) = cancelled_async {
+                // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
+                // up its `IRP_CONTEXT` allocated in `PostIrpRoutine`.
+                // SAFETY: `completion` is the registered callback for `irp_ptr`.
+                let _ = unsafe { completion.call((context, irp_ptr.cast()), &Guard::Nothing) };
+            } else {
+                // SAFETY: `irp_ptr` is exclusively owned by this cancel routine.
+                unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+            }
+            loop {
+                let Some(w) = waiters.borrow_mut().next() else {
+                    break;
+                };
                 // SAFETY: drained under `OPLOCK_LOCK`.
-                unsafe { wake_waiters(to_wake) };
+                unsafe { wake_one_waiter(w) };
             }
         },
     );
@@ -705,12 +691,26 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
     // SAFETY: `boxed_ptr` is unlinked from `g.objects` and `*oplock`.
     let boxed = unsafe { Box::from_raw(boxed_ptr) };
     seh::drop_on_unwind(
-        (to_complete, to_wake, ProcDerefGuard(to_deref), boxed),
+        (
+            core::cell::RefCell::new(to_complete.into_iter()),
+            core::cell::RefCell::new(to_wake.into_iter()),
+            ProcDerefGuard(to_deref),
+            boxed,
+        ),
         |(completions, waiters, _procs, _boxed)| {
-            // SAFETY: claimed/drained under `OPLOCK_LOCK`.
-            unsafe {
-                finish_break_completions(core::mem::take(completions));
-                wake_waiters(core::mem::take(waiters));
+            loop {
+                let Some((irp_ptr, bc)) = completions.borrow_mut().next() else {
+                    break;
+                };
+                // SAFETY: claimed under `OPLOCK_LOCK`.
+                unsafe { finish_one_break(irp_ptr, bc) };
+            }
+            loop {
+                let Some(w) = waiters.borrow_mut().next() else {
+                    break;
+                };
+                // SAFETY: drained under `OPLOCK_LOCK`.
+                unsafe { wake_one_waiter(w) };
             }
         },
     );
@@ -893,8 +893,10 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                 }
             };
             if !waiters_to_wake.is_empty() {
-                // SAFETY: drained under `OPLOCK_LOCK`.
-                unsafe { wake_waiters(waiters_to_wake) };
+                seh::for_each_drop_on_unwind(waiters_to_wake.into_iter(), |w| {
+                    // SAFETY: drained under `OPLOCK_LOCK`.
+                    unsafe { wake_one_waiter(w) };
+                });
             }
             if !dropped_procs.is_empty() {
                 // SAFETY: pruned under `OPLOCK_LOCK`.
@@ -961,8 +963,10 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     }
                 };
                 if !break_irps.is_empty() {
-                    // SAFETY: claimed under `OPLOCK_LOCK`.
-                    unsafe { finish_break_completions(break_irps) };
+                    seh::for_each_drop_on_unwind(break_irps.into_iter(), |(irp_ptr, bc)| {
+                        // SAFETY: claimed under `OPLOCK_LOCK`.
+                        unsafe { finish_one_break(irp_ptr, bc) };
+                    });
                 }
                 if sync_event_needed {
                     // Wait for the exclusive holder we just broke to acknowledge, then re-try.
@@ -1006,56 +1010,44 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
     }
 }
 
-/// Classify an IRP into a pure [`CheckOp`] for `FsRtlCheckOplock*`.
+/// Result of attempting to enqueue an async oplock-break waiter under `OPLOCK_LOCK`.
+enum AsyncEnqueue {
+    Queued,
+    Cancelled,
+    Immediate,
+}
+
+/// Enqueue an async waiter under `OPLOCK_LOCK`, isolated from the SEH callback frame so the
+/// spinlock guard never lives in the same function as `seh::call`.
 ///
 /// # Safety
-/// `irp_ptr` is a live IRP at its current stack location.
-unsafe fn classify_irp(irp_ptr: *mut IRP) -> (CheckOp, *mut FILE_OBJECT) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let loc: *const IO_STACK_LOCATION = (*irp_ptr).CurrentStackLocation;
-        if loc.is_null() {
-            return (CheckOp::Read, core::ptr::null_mut());
+/// `oplock` is a valid oplock pointer and `irp_ptr` is owned by the caller.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+unsafe fn enqueue_async_waiter(
+    oplock: *mut *mut c_void,
+    irp_ptr: *mut IRP,
+    context: *mut c_void,
+    comp_fn: seh::DriverFn<WaitCompleteFn>,
+) -> AsyncEnqueue {
+    let g = OPLOCK_LOCK.lock();
+    // SAFETY: holding `OPLOCK_LOCK`.
+    let obj_opt = unsafe { get_object(&g, oplock) };
+    if let Some(obj) = obj_opt
+        && obj.machine.is_breaking()
+    {
+        // SAFETY: `irp_ptr` is owned by caller.
+        if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
+            obj.waiters.push(Waiter::Async {
+                irp: irp_ptr,
+                context,
+                completion: comp_fn,
+            });
+            AsyncEnqueue::Queued
+        } else {
+            AsyncEnqueue::Cancelled
         }
-        let fo = (*loc).FileObject;
-        let op = match (*loc).MajorFunction {
-            IRP_MJ_CREATE => {
-                let sec_ctx = (*loc).Parameters[0] as *const IO_SECURITY_CONTEXT;
-                let desired = if sec_ctx.is_null() {
-                    0
-                } else {
-                    (*sec_ctx).DesiredAccess
-                };
-                let options = (*loc).Parameters[1] as u32;
-                let disp = options >> 24;
-                let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
-                let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
-                CheckOp::Create {
-                    is_write_or_delete: is_write,
-                    is_overwrite_or_supersede: is_overwrite,
-                    is_share_conflict: false,
-                }
-            }
-            IRP_MJ_READ => CheckOp::Read,
-            IRP_MJ_WRITE => CheckOp::Write,
-            IRP_MJ_SET_INFORMATION => {
-                let info_class = (*loc).Parameters[1] as u32;
-                // FileRenameInformation(10), FileLinkInformation(11), FileDispositionInformation(13),
-                // FileDispositionInformationEx(64), FileRenameInformationEx(65)
-                if matches!(info_class, 10 | 11 | 13 | 64 | 65) {
-                    CheckOp::RenameOrDelete
-                } else if matches!(info_class, 19 | 20 | 39) {
-                    // Allocation / EndOfFile / ValidDataLength
-                    CheckOp::Write
-                } else {
-                    CheckOp::Read
-                }
-            }
-            IRP_MJ_LOCK_CONTROL => CheckOp::LockControl,
-            IRP_MJ_CLEANUP | IRP_MJ_CLOSE => CheckOp::Cleanup,
-            _ => CheckOp::Read,
-        };
-        (op, fo)
+    } else {
+        AsyncEnqueue::Immediate
     }
 }
 
@@ -1098,8 +1090,53 @@ unsafe fn check_or_break_impl(
     } else if irp_ptr.is_null() {
         return STATUS_SUCCESS;
     } else {
-        // SAFETY: live IRP.
-        unsafe { classify_irp(irp_ptr) }
+        // SAFETY: live IRP at its current stack location.
+        unsafe {
+            let loc: *const IO_STACK_LOCATION = (*irp_ptr).CurrentStackLocation;
+            if loc.is_null() {
+                (CheckOp::Read, core::ptr::null_mut())
+            } else {
+                let fo = (*loc).FileObject;
+                let op = match (*loc).MajorFunction {
+                    IRP_MJ_CREATE => {
+                        let sec_ctx = (*loc).Parameters[0] as *const IO_SECURITY_CONTEXT;
+                        let desired = if sec_ctx.is_null() {
+                            0
+                        } else {
+                            (*sec_ctx).DesiredAccess
+                        };
+                        let options = (*loc).Parameters[1] as u32;
+                        let disp = options >> 24;
+                        let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
+                        let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
+                        CheckOp::Create {
+                            is_write_or_delete: is_write,
+                            is_overwrite_or_supersede: is_overwrite,
+                            is_share_conflict: false,
+                        }
+                    }
+                    IRP_MJ_READ => CheckOp::Read,
+                    IRP_MJ_WRITE => CheckOp::Write,
+                    IRP_MJ_SET_INFORMATION => {
+                        let info_class = (*loc).Parameters[1] as u32;
+                        // FileRenameInformation(10), FileLinkInformation(11), FileDispositionInformation(13),
+                        // FileDispositionInformationEx(64), FileRenameInformationEx(65)
+                        if matches!(info_class, 10 | 11 | 13 | 64 | 65) {
+                            CheckOp::RenameOrDelete
+                        } else if matches!(info_class, 19 | 20 | 39) {
+                            // Allocation / EndOfFile / ValidDataLength
+                            CheckOp::Write
+                        } else {
+                            CheckOp::Read
+                        }
+                    }
+                    IRP_MJ_LOCK_CONTROL => CheckOp::LockControl,
+                    IRP_MJ_CLEANUP | IRP_MJ_CLOSE => CheckOp::Cleanup,
+                    _ => CheckOp::Read,
+                };
+                (op, fo)
+            }
+        }
     };
 
     let file_id = file_obj as usize as u64;
@@ -1198,25 +1235,30 @@ unsafe fn check_or_break_impl(
     let sync_event_ptr = sync_event.as_mut_ptr();
     seh::drop_on_unwind(
         (
-            break_irps,
-            waiters_to_wake,
+            core::cell::RefCell::new(break_irps.into_iter()),
+            core::cell::RefCell::new(waiters_to_wake.into_iter()),
             ProcDerefGuard(dropped_procs),
             SyncWaiterGuard {
                 oplock,
                 event: sync_event_ptr,
-                armed: sync_armed,
+                armed: core::cell::Cell::new(sync_armed),
             },
         ),
         |(break_irps, waiters_to_wake, _procs, sync_guard)| {
-            if !break_irps.is_empty() {
-                let to_complete = core::mem::take(break_irps);
+            use seh::DriverCall;
+            loop {
+                let Some((irp_ptr, bc)) = break_irps.borrow_mut().next() else {
+                    break;
+                };
                 // SAFETY: claimed under `OPLOCK_LOCK`.
-                unsafe { finish_break_completions(to_complete) };
+                unsafe { finish_one_break(irp_ptr, bc) };
             }
-            if !waiters_to_wake.is_empty() {
-                let to_wake = core::mem::take(waiters_to_wake);
+            loop {
+                let Some(w) = waiters_to_wake.borrow_mut().next() else {
+                    break;
+                };
                 // SAFETY: drained under `OPLOCK_LOCK`.
-                unsafe { wake_waiters(to_wake) };
+                unsafe { wake_one_waiter(w) };
             }
 
             match wait_action {
@@ -1236,62 +1278,33 @@ unsafe fn check_or_break_impl(
                     // SAFETY: caller supplied a valid `POPLOCK_WAIT_COMPLETE_ROUTINE`.
                     let comp_fn: seh::DriverFn<WaitCompleteFn> =
                         unsafe { seh::driver_fn_from_addr(completion_routine.addr()) };
-                    let immediate_complete = {
-                        let g = OPLOCK_LOCK.lock();
-                        // SAFETY: holding `OPLOCK_LOCK`.
-                        let obj_opt = unsafe { get_object(&g, oplock) };
-                        if let Some(obj) = obj_opt
-                            && obj.machine.is_breaking()
-                        {
-                            // SAFETY: `irp_ptr` is owned by caller.
-                            if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                                obj.waiters.push(Waiter::Async {
-                                    irp: irp_ptr,
-                                    context,
-                                    completion: comp_fn,
-                                });
-                                false
-                            } else {
-                                // Already cancelled after `post_fn` ran; invoke `comp_fn`
-                                // with `STATUS_CANCELLED` so the caller frees its context.
-                                drop(g);
-                                // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
-                                // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
-                                unsafe {
-                                    let loc = (*irp_ptr).CurrentStackLocation;
-                                    if !loc.is_null() {
-                                        (*loc).Control |= SL_PENDING_RETURNED;
-                                    }
-                                    (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-                                    (*irp_ptr).IoStatus.Information = 0;
-                                    if let Some(addr) = comp_fn.addr() {
-                                        seh::call(
-                                            addr,
-                                            [context.addr(), irp_ptr.addr(), 0, 0],
-                                            &Guard::Nothing,
-                                        );
-                                    }
+                    // SAFETY: `oplock` is valid and `irp_ptr` is owned by caller.
+                    match unsafe { enqueue_async_waiter(oplock, irp_ptr, context, comp_fn) } {
+                        AsyncEnqueue::Queued => {}
+                        AsyncEnqueue::Cancelled => {
+                            // Already cancelled after `post_fn` ran; invoke `comp_fn`
+                            // with `STATUS_CANCELLED` so the caller frees its context.
+                            // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
+                            // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
+                            unsafe {
+                                let loc = (*irp_ptr).CurrentStackLocation;
+                                if !loc.is_null() {
+                                    (*loc).Control |= SL_PENDING_RETURNED;
                                 }
-                                return STATUS_PENDING;
+                                (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
+                                (*irp_ptr).IoStatus.Information = 0;
+                                let _ = comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing);
                             }
-                        } else {
-                            true
                         }
-                    };
-                    if immediate_complete {
-                        // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
-                        // then invoke `comp_fn` through SEH.
-                        unsafe {
-                            let loc = (*irp_ptr).CurrentStackLocation;
-                            if !loc.is_null() {
-                                (*loc).Control |= SL_PENDING_RETURNED;
-                            }
-                            if let Some(addr) = comp_fn.addr() {
-                                seh::call(
-                                    addr,
-                                    [context.addr(), irp_ptr.addr(), 0, 0],
-                                    &Guard::Nothing,
-                                );
+                        AsyncEnqueue::Immediate => {
+                            // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
+                            // then invoke `comp_fn` through SEH.
+                            unsafe {
+                                let loc = (*irp_ptr).CurrentStackLocation;
+                                if !loc.is_null() {
+                                    (*loc).Control |= SL_PENDING_RETURNED;
+                                }
+                                let _ = comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing);
                             }
                         }
                     }
@@ -1319,7 +1332,7 @@ unsafe fn check_or_break_impl(
                             };
                             continue;
                         }
-                        sync_guard.armed = false;
+                        sync_guard.armed.set(false);
                         break;
                     }
                     STATUS_SUCCESS

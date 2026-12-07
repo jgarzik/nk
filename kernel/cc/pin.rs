@@ -468,8 +468,8 @@ unsafe fn map_data(
             None => Ok(false),
         };
     }
-    seh::drop_on_unwind(Some(v), |view_slot| {
-        let va = view_slot.as_ref().expect("MappedView held").va();
+    let va = v.va();
+    seh::drop_on_unwind(Cell::new(Some(v)), |view_slot| {
         let resident = if wait && flags & MAP_NO_READ != 0 {
             Ok(true)
         } else {
@@ -692,7 +692,7 @@ fn pin_file_data(
             _ if wait => Resident::FaultIn,
             _ => Resident::NoIo,
         };
-        let ok = seh::drop_on_unwind(Some(pinned), |slot| {
+        let ok = seh::drop_on_unwind(Cell::new(Some(pinned)), |slot| {
             match cache::make_resident(buffer, length as usize, mode) {
                 Ok(true) => Ok(Some(slot.take().expect("PinnedBcb held").into_raw())),
                 Ok(false) => Ok(None),
@@ -1264,7 +1264,7 @@ pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
 fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     struct DirtyGuard<'a> {
         b: &'a Bcb,
-        restore: Option<(i64, i64)>,
+        restore: Cell<Option<(i64, i64)>>,
     }
     impl Drop for DirtyGuard<'_> {
         fn drop(&mut self) {
@@ -1279,11 +1279,17 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     let res = uses_resource(scm)
         .then(|| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true) });
     crate::ke::seh::drop_on_unwind(
-        (DirtyGuard { b, restore: None }, res),
+        (
+            DirtyGuard {
+                b,
+                restore: Cell::new(None),
+            },
+            res,
+        ),
         |(dirty_guard, _res)| {
             let (was_dirty, oldest, lsn) = set_clean(b);
             was_dirty.then(|| {
-                dirty_guard.restore = Some((oldest, lsn));
+                dirty_guard.restore.set(Some((oldest, lsn)));
                 if lsn != 0 {
                     scm.flush_log_to_lsn(lsn);
                 }
@@ -1296,7 +1302,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
                 if !(nt_error(result.Status)
                     && !nk_mm::section::is_write_error_fatal(true, false, result.Status))
                 {
-                    dirty_guard.restore = None;
+                    dirty_guard.restore.set(None);
                 }
                 result
             })

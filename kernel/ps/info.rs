@@ -270,7 +270,7 @@ pub fn query_information_process(
             dm[4..36].copy_from_slice(&drive_type);
             write_info_out(information.into_out(), length, return_length, &dm)
         }
-        nk_ps::info::ProcessQuery::LdtInformation => {
+        nk_ps::info::ProcessQuery::LuidDeviceMapsEnabled => {
             let val = 0u32.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
         }
@@ -683,7 +683,10 @@ fn set_process_tls_information(
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
-            let off = tls::entry_offset(entry_idx);
+            let Some(off) = tls::entry_offset(entry_idx) else {
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            };
             let new_ptr = tls::entry_new_ptr(&buf, off).unwrap_or(0);
 
             let (target_va, old_out) = match step {

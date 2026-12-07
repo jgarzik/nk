@@ -2700,7 +2700,7 @@ pub(crate) fn create_section(
             rq,
         )?
     } else {
-        ob::Inserted::Created(sec_ref)
+        ob::Inserted::unnamed(sec_ref)
     };
     drop(ns_root);
 
@@ -2717,6 +2717,7 @@ pub(crate) fn create_section(
         kernel_handle,
     )?;
     pending.publish_to(section_handle)?;
+    final_ob.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {

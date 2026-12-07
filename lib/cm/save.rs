@@ -7,7 +7,6 @@
 
 use crate::regf::{BASE_BLOCK, BIG_SEGMENT, KEY_SYM_LINK, checksum, lh_hash};
 use crate::{Error, Hive, KeyId};
-use alloc::vec;
 use alloc::vec::Vec;
 
 const NIL: u32 = u32::MAX;
@@ -102,12 +101,24 @@ impl BinBuilder {
 
     /// Allocate an 8-byte-aligned cell containing `data` and return its cell offset.
     fn alloc_cell(&mut self, data: &[u8]) -> Result<u32, SaveError> {
-        let cell_size = (4 + data.len() + 7) & !7;
-        if self.cursor + cell_size > self.bin_end {
-            self.open_bin(HBIN_HEADER + cell_size)?;
+        let cell_size = data
+            .len()
+            .checked_add(4 + 7)
+            .map(|n| n & !7)
+            .ok_or(SaveError::TooLarge)?;
+        let cell_i32 = i32::try_from(cell_size).map_err(|_| SaveError::TooLarge)?;
+        let neg_size = cell_i32.checked_neg().ok_or(SaveError::TooLarge)?;
+        let next_cursor = self
+            .cursor
+            .checked_add(cell_size)
+            .ok_or(SaveError::TooLarge)?;
+        if next_cursor > self.bin_end {
+            let need = HBIN_HEADER
+                .checked_add(cell_size)
+                .ok_or(SaveError::TooLarge)?;
+            self.open_bin(need)?;
         }
         let at = self.cursor;
-        let neg_size = -(cell_size as i32);
         self.bins[at..at + 4].copy_from_slice(&neg_size.to_le_bytes());
         self.bins[at + 4..at + 4 + data.len()].copy_from_slice(data);
         self.cursor += cell_size;
@@ -147,10 +158,16 @@ impl SkTable {
                 return Ok(*cell);
             }
         }
-        let mut record = vec![0u8; 0x14 + sd.len()];
+        let rec_len = 0x14usize.checked_add(sd.len()).ok_or(SaveError::TooLarge)?;
+        let sd_len_u32 = u32::try_from(sd.len()).map_err(|_| SaveError::TooLarge)?;
+        let mut record = Vec::new();
+        record
+            .try_reserve_exact(rec_len)
+            .map_err(|_| SaveError::NoMemory)?;
+        record.resize(rec_len, 0);
         record[..2].copy_from_slice(b"sk");
         // Flink, Blink, ReferenceCount patched at link_all().
-        record[0x10..0x14].copy_from_slice(&(sd.len() as u32).to_le_bytes());
+        record[0x10..0x14].copy_from_slice(&sd_len_u32.to_le_bytes());
         record[0x14..].copy_from_slice(sd);
         let cell = builder.alloc_cell(&record)?;
         let mut copy = Vec::new();
