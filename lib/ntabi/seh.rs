@@ -9,6 +9,7 @@
 //! compiler produced (`probe.rs`), the x86-64 forms also with the
 //! kernel's public symbols (`pdb.rs`).
 
+use crate::user::UserVa;
 use core::ffi::c_void;
 
 /// Most parameters an exception carries.
@@ -28,6 +29,57 @@ pub struct EXCEPTION_RECORD {
     pub __unusedAlignment: u32,
     pub ExceptionInformation: [u64; EXCEPTION_MAXIMUM_PARAMETERS],
 }
+
+/// User-mode wire form of [`EXCEPTION_RECORD`] (`EXCEPTION_RECORD64`-layout)
+/// pushed onto a Ring 3 stack by `KiUserExceptionDispatcher` delivery.
+///
+/// Carrying `UserVa` instead of raw kernel pointers prevents accidental
+/// `IntoBytes` disclosure of kernel addresses while preserving exact ABI layout
+/// with `EXCEPTION_RECORD` (asserted below).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct USER_EXCEPTION_RECORD {
+    pub ExceptionCode: u32,
+    pub ExceptionFlags: u32,
+    pub ExceptionRecord: UserVa,
+    pub ExceptionAddress: UserVa,
+    pub NumberParameters: u32,
+    pub __unusedAlignment: u32,
+    pub ExceptionInformation: [u64; EXCEPTION_MAXIMUM_PARAMETERS],
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<USER_EXCEPTION_RECORD>() == size_of::<EXCEPTION_RECORD>());
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, ExceptionCode)
+            == offset_of!(EXCEPTION_RECORD, ExceptionCode)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, ExceptionFlags)
+            == offset_of!(EXCEPTION_RECORD, ExceptionFlags)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, ExceptionRecord)
+            == offset_of!(EXCEPTION_RECORD, ExceptionRecord)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, ExceptionAddress)
+            == offset_of!(EXCEPTION_RECORD, ExceptionAddress)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, NumberParameters)
+            == offset_of!(EXCEPTION_RECORD, NumberParameters)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, __unusedAlignment)
+            == offset_of!(EXCEPTION_RECORD, __unusedAlignment)
+    );
+    assert!(
+        offset_of!(USER_EXCEPTION_RECORD, ExceptionInformation)
+            == offset_of!(EXCEPTION_RECORD, ExceptionInformation)
+    );
+};
 
 /// `EXCEPTION_POINTERS`: what `GetExceptionInformation()` returns.
 #[repr(C)]

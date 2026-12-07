@@ -26,8 +26,8 @@ const fn zero_port_message() -> PORT_MESSAGE {
         Type: 0,
         DataInfoOffset: 0,
         ClientId: nk_ntabi::user::CLIENT_ID {
-            UniqueProcess: core::ptr::null_mut(),
-            UniqueThread: core::ptr::null_mut(),
+            UniqueProcess: nk_ntabi::ob::Handle::NULL,
+            UniqueThread: nk_ntabi::ob::Handle::NULL,
         },
         MessageId: 0,
         _pad: 0,
@@ -108,7 +108,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
         consecutive_errs = 0;
         let msg_type = recv_hdr.Type & 0xFF;
         let data_len = recv_payload.len().min(UMPO_BUF_PAYLOAD);
-        let client_pid = recv_hdr.ClientId.UniqueProcess.addr();
+        let client_pid = recv_hdr.ClientId.UniqueProcess.as_usize();
         match msg_type {
             LPC_CONNECTION_REQUEST => {
                 if crate::kd::trace_miss() {

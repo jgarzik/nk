@@ -1045,7 +1045,7 @@ pub(crate) fn alpc_query_information(
             let info = ALPC_BASIC_INFORMATION {
                 Flags: flags,
                 SequenceNo: seq,
-                PortContext: core::ptr::with_exposed_provenance_mut(ctx),
+                PortContext: UserVa::from_usize(ctx),
             };
             port_information.write(info)?;
             Ok(STATUS_SUCCESS)

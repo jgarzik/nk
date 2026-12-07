@@ -1392,11 +1392,11 @@ pub(crate) fn set_system_information(
         if !(1..=31).contains(&req.Priority) {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let held = crate::ps::cid::lookup_thread(req.ClientId.UniqueThread.addr() as u64)?;
+        let held = crate::ps::cid::lookup_thread(req.ClientId.UniqueThread.as_u64())?;
         if !req.ClientId.UniqueProcess.is_null() {
             // SAFETY: `held` owns a live reference to the thread object.
             let owner_pid = unsafe { crate::ps::process::PsGetThreadProcessId(held.as_ptr()) };
-            if owner_pid != req.ClientId.UniqueProcess {
+            if owner_pid.addr() != req.ClientId.UniqueProcess.as_usize() {
                 return Err(nk_ntabi::status::STATUS_INVALID_CID);
             }
         }

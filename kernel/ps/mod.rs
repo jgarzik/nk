@@ -241,8 +241,12 @@ pub unsafe extern "C" fn PsCreateSystemThread(
             if !client_id.is_null() {
                 let cid = client_id.cast::<CLIENT_ID>();
                 cid.write_unaligned(CLIENT_ID {
-                    UniqueProcess: process::PsGetProcessId(proc_body),
-                    UniqueThread: process::PsGetThreadId(thread.cast()),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(process::PsGetProcessId(
+                        proc_body,
+                    )),
+                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetThreadId(
+                        thread.cast(),
+                    )),
                 });
             }
             if thread_handle.is_null() {
@@ -397,8 +401,8 @@ pub fn open_process(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let cid = client_id.read()?;
-    let pid = cid.UniqueProcess.addr() as u64;
-    let tid = cid.UniqueThread.addr() as u64;
+    let pid = cid.UniqueProcess.as_u64();
+    let tid = cid.UniqueThread.as_u64();
     let target = if tid != 0 {
         let th = cid::lookup_thread(tid)?;
         // SAFETY: `th` holds a reference to a live `ETHREAD`.
@@ -451,8 +455,8 @@ pub fn open_thread(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let cid = client_id.read()?;
-    let pid = cid.UniqueProcess.addr() as u64;
-    let tid = cid.UniqueThread.addr() as u64;
+    let pid = cid.UniqueProcess.as_u64();
+    let tid = cid.UniqueThread.as_u64();
     let target = cid::lookup_thread(tid)?;
     if pid != 0 {
         // SAFETY: `target` holds a reference to a live `ETHREAD`.

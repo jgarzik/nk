@@ -11,10 +11,11 @@ use super::{
 use crate::ob::handle;
 use crate::ob::object::ObRef;
 use crate::ps;
-use crate::svc::capture::{Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut};
+use crate::svc::capture::{
+    Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserVa,
+};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::{MessageId, PortId};
 use nk_ntabi::alpc::*;
@@ -145,8 +146,8 @@ fn build_port_message_header(msg: &KernelMessage, needed: usize) -> Result<PORT_
         Type: msg.msg_type,
         DataInfoOffset: msg.data_info_offset,
         ClientId: CLIENT_ID {
-            UniqueProcess: core::ptr::with_exposed_provenance_mut(msg.client_pid),
-            UniqueThread: core::ptr::with_exposed_provenance_mut(msg.client_tid),
+            UniqueProcess: Handle::from_usize(msg.client_pid),
+            UniqueThread: Handle::from_usize(msg.client_tid),
         },
         MessageId: msg.id.0,
         _pad: 0,
@@ -259,8 +260,8 @@ pub(crate) fn send_wait_receive_kernel(
             Type: 0,
             DataInfoOffset: 0,
             ClientId: CLIENT_ID {
-                UniqueProcess: core::ptr::null_mut(),
-                UniqueThread: core::ptr::null_mut(),
+                UniqueProcess: Handle::NULL,
+                UniqueThread: Handle::NULL,
             },
             MessageId: 0,
             _pad: 0,
@@ -301,7 +302,7 @@ pub(super) fn send_wait_receive_core<'s>(
     receive_message: RecvTarget<'s>,
     receive_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
-    port_context_out: UserOut<'s, *mut c_void>,
+    port_context_out: UserOut<'s, UserVa>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let timeout_val = timeout.read_opt()?;
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
@@ -578,9 +579,7 @@ pub(super) fn send_wait_receive_core<'s>(
         cap,
     );
     write_recv_attrs(rq, port_id, receive_message_attributes, &mut delivered)?;
-    let _ = port_context_out.write_opt(core::ptr::with_exposed_provenance_mut(
-        delivered.port_context,
-    ));
+    let _ = port_context_out.write_opt(UserVa::from_usize(delivered.port_context));
     Ok(STATUS_SUCCESS)
 }
 

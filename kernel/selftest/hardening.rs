@@ -328,8 +328,8 @@ mod x64 {
             // SAFETY: valid user slots.
             unsafe {
                 cid_ptr.write(CLIENT_ID {
-                    UniqueProcess: process::PsGetCurrentProcessId(),
-                    UniqueThread: process::PsGetCurrentThreadId(),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentProcessId()),
+                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentThreadId()),
                 });
                 oa_ptr.write(OBJECT_ATTRIBUTES {
                     Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -3125,8 +3125,8 @@ nk_harden_ss_end:
             let mut dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
-                SectionHandle: sec_h,
-                ViewBase: core::ptr::null_mut(),
+                SectionHandle: nk_ntabi::ob::Handle::from_raw(sec_h),
+                ViewBase: nk_ntabi::UserVa::NULL,
                 ViewSize: 4096,
             };
             // SAFETY: valid kernel pointer.
@@ -3144,8 +3144,8 @@ nk_harden_ss_end:
             )
             .ok_or("zero PORT_MESSAGE")?;
             forged.MessageId = 0xDEAD_BEEF;
-            forged.ClientId.UniqueProcess = core::ptr::with_exposed_provenance_mut(4);
-            forged.ClientId.UniqueThread = core::ptr::with_exposed_provenance_mut(8);
+            forged.ClientId.UniqueProcess = nk_ntabi::ob::Handle::from_usize(4);
+            forged.ClientId.UniqueThread = nk_ntabi::ob::Handle::from_usize(8);
             // SAFETY: valid kernel pointer.
             if unsafe {
                 crate::svc::nt::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0)
@@ -4467,8 +4467,12 @@ nk_harden_ss_end:
                 unsafe {
                     info_ptr.write(nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
                         ClientId: nk_ntabi::user::CLIENT_ID {
-                            UniqueProcess: crate::ps::process::PsGetCurrentProcessId(),
-                            UniqueThread: crate::ps::process::PsGetCurrentThreadId(),
+                            UniqueProcess: nk_ntabi::ob::Handle::from_raw(
+                                crate::ps::process::PsGetCurrentProcessId(),
+                            ),
+                            UniqueThread: nk_ntabi::ob::Handle::from_raw(
+                                crate::ps::process::PsGetCurrentThreadId(),
+                            ),
                         },
                         Priority: bad_prio,
                         _pad: 0,
@@ -5532,7 +5536,7 @@ nk_harden_ss_end:
                                 .then_some("NtSetValueKey for QMVK OOM test failed");
                             for i in 0..2usize {
                                 entries_ptr.add(i).write(nk_ntabi::cm::KEY_VALUE_ENTRY {
-                                    ValueName: v_us.cast(),
+                                    ValueName: nk_ntabi::UserVa::from_usize(v_us.addr()),
                                     DataLength: 0,
                                     DataOffset: 0,
                                     Type: 0,
@@ -6314,7 +6318,7 @@ nk_harden_ss_end:
                             (*sc).s_ha = nk_ntabi::alpc::ALPC_HANDLE_ATTR {
                                 Flags: nk_ntabi::alpc::ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS,
                                 _pad: 0,
-                                Handle: (*sc).ev_h.as_raw(),
+                                Handle: (*sc).ev_h,
                                 ObjectType: 0x0040, // forged Mutant code for Event
                                 DesiredAccess: 0,
                             };

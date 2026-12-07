@@ -556,8 +556,8 @@ pub fn create_process_with_params_as(
         _pad0: 0,
         ParentProcessId: core::ptr::without_provenance_mut(parent_pid as usize),
         CreatingThreadId: CLIENT_ID {
-            UniqueProcess: super::process::PsGetCurrentProcessId(),
-            UniqueThread: super::process::PsGetCurrentThreadId(),
+            UniqueProcess: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentProcessId()),
+            UniqueThread: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentThreadId()),
         },
         FileObject: core::ptr::null_mut(),
         ImageFileName: &raw mut img_us,
@@ -758,8 +758,8 @@ pub fn create_thread(
                         core::ptr::with_exposed_provenance_mut(commit_lo as usize);
                     teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
                     let cid = CLIENT_ID {
-                        UniqueProcess: core::ptr::with_exposed_provenance_mut(pid as usize),
-                        UniqueThread: core::ptr::with_exposed_provenance_mut(tid as usize),
+                        UniqueProcess: nk_ntabi::ob::Handle::from_u64(pid),
+                        UniqueThread: nk_ntabi::ob::Handle::from_u64(tid),
                     };
                     teb.ClientId = cid;
                     teb.RealClientId = cid;

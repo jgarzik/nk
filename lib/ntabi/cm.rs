@@ -5,8 +5,8 @@
 //! here: they are variable-length byte layouts, which `nk_cm` writes.
 
 use crate::DriverFn;
-use crate::io::UNICODE_STRING;
 use crate::status::NTSTATUS;
+use crate::user::UserVa;
 use core::ffi::c_void;
 
 /// [`RTL_QUERY_REGISTRY_ROUTINE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-rtl_query_registry_routine):
@@ -41,7 +41,7 @@ pub struct RTL_QUERY_REGISTRY_TABLE {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KEY_VALUE_ENTRY {
-    pub ValueName: *mut UNICODE_STRING,
+    pub ValueName: UserVa,
     pub DataLength: u32,
     pub DataOffset: u32,
     pub Type: u32,

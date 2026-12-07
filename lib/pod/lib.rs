@@ -454,14 +454,13 @@ impl_pod_prim!(
 );
 
 // SAFETY: raw pointers carry no validity invariant beyond bit width (like
-// integers) and have no padding bytes.
+// integers) and may be read from untrusted input (`FromBytes`). They
+// intentionally do NOT implement `IntoBytes`, so structs with raw kernel
+// pointers cannot be written to Ring 3 wholesale without an explicit `UserVa`
+// or `Handle` field conversion.
 unsafe impl<T: 'static> FromBytes for *const T {}
-// SAFETY: raw pointers have no padding bytes.
-unsafe impl<T: 'static> IntoBytes for *const T {}
 // SAFETY: raw pointers carry no validity invariant beyond bit width.
 unsafe impl<T: 'static> FromBytes for *mut T {}
-// SAFETY: raw pointers have no padding bytes.
-unsafe impl<T: 'static> IntoBytes for *mut T {}
 
 // SAFETY: arrays of `FromBytes` elements are `FromBytes`.
 unsafe impl<T: FromBytes, const N: usize> FromBytes for [T; N] {}
@@ -472,6 +471,11 @@ unsafe impl<T: IntoBytes, const N: usize> IntoBytes for [T; N] {}
 unsafe impl FromBytes for nk_ntabi::ob::Handle {}
 // SAFETY: `Handle` is `#[repr(transparent)]` over `usize` (no padding).
 unsafe impl IntoBytes for nk_ntabi::ob::Handle {}
+
+// SAFETY: `UserVa` is `#[repr(transparent)]` over `usize`.
+unsafe impl FromBytes for nk_ntabi::UserVa {}
+// SAFETY: `UserVa` is `#[repr(transparent)]` over `usize` (no padding).
+unsafe impl IntoBytes for nk_ntabi::UserVa {}
 
 /// Declare a `#[repr(C)]` struct as [`FromBytes`] after statically verifying
 /// that every listed field exists with the exact [`FromBytes`] type.
@@ -504,6 +508,13 @@ unsafe impl IntoBytes for nk_ntabi::ob::Handle {}
 /// #[derive(Clone, Copy)]
 /// struct TwoFields { a: u32, b: bool }
 /// nk_pod::impl_from_bytes_struct!(TwoFields { a: u32 });
+/// ```
+/// Rejects pointer mutability coercions (`*mut u8` claimed as `*const u8`):
+/// ```compile_fail
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct CoercedPtr { p: *mut u8 }
+/// nk_pod::impl_from_bytes_struct!(CoercedPtr { p: *const u8 });
 /// ```
 #[macro_export]
 macro_rules! impl_from_bytes_struct {
@@ -572,12 +583,20 @@ macro_rules! impl_from_bytes_struct {
 /// nk_pod::impl_pod_struct!(CoercedRef { r: u64 });
 /// ```
 ///
-/// Rejects pointer mutability coercions (`*mut u8` claimed as `*const u8`):
+/// Rejects raw pointer fields (pointers are `FromBytes`-only, never `IntoBytes`):
 /// ```compile_fail
 /// #[repr(C)]
 /// #[derive(Clone, Copy)]
-/// struct CoercedPtr { p: *mut u8 }
-/// nk_pod::impl_pod_struct!(CoercedPtr { p: *const u8 });
+/// struct RawPtrOut { p: *const u8 }
+/// nk_pod::impl_pod_struct!(RawPtrOut { p: *const u8 });
+/// ```
+///
+/// Rejects mutable raw pointer fields:
+/// ```compile_fail
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct RawMutPtrOut { p: *mut u8 }
+/// nk_pod::impl_pod_struct!(RawMutPtrOut { p: *mut u8 });
 /// ```
 ///
 /// Rejects custom `Deref` newtypes claimed as their deref target:
@@ -664,15 +683,15 @@ impl_from_bytes_struct!(nk_ntabi::se::SID_AND_ATTRIBUTES {
     Attributes: u32,
 });
 
-impl_pod_struct!(nk_ntabi::se::TOKEN_OWNER {
+impl_from_bytes_struct!(nk_ntabi::se::TOKEN_OWNER {
     Owner: *mut c_void,
 });
 
-impl_pod_struct!(nk_ntabi::se::TOKEN_PRIMARY_GROUP {
+impl_from_bytes_struct!(nk_ntabi::se::TOKEN_PRIMARY_GROUP {
     PrimaryGroup: *mut c_void,
 });
 
-impl_pod_struct!(nk_ntabi::se::TOKEN_DEFAULT_DACL {
+impl_from_bytes_struct!(nk_ntabi::se::TOKEN_DEFAULT_DACL {
     DefaultDacl: *mut c_void,
 });
 
@@ -886,11 +905,21 @@ impl_pod_struct!(nk_ntabi::se::PRIVILEGE_SET {
     Privilege: [nk_ntabi::se::LUID_AND_ATTRIBUTES; 1],
 });
 
-impl_pod_struct!(nk_ntabi::seh::EXCEPTION_RECORD {
+impl_from_bytes_struct!(nk_ntabi::seh::EXCEPTION_RECORD {
     ExceptionCode: u32,
     ExceptionFlags: u32,
     ExceptionRecord: *mut nk_ntabi::seh::EXCEPTION_RECORD,
     ExceptionAddress: *mut c_void,
+    NumberParameters: u32,
+    __unusedAlignment: u32,
+    ExceptionInformation: [u64; nk_ntabi::seh::EXCEPTION_MAXIMUM_PARAMETERS],
+});
+
+impl_pod_struct!(nk_ntabi::seh::USER_EXCEPTION_RECORD {
+    ExceptionCode: u32,
+    ExceptionFlags: u32,
+    ExceptionRecord: nk_ntabi::UserVa,
+    ExceptionAddress: nk_ntabi::UserVa,
     NumberParameters: u32,
     __unusedAlignment: u32,
     ExceptionInformation: [u64; nk_ntabi::seh::EXCEPTION_MAXIMUM_PARAMETERS],
@@ -902,8 +931,8 @@ impl_pod_struct!(nk_ntabi::seh::M128A {
 });
 
 impl_pod_struct!(nk_ntabi::user::CLIENT_ID {
-    UniqueProcess: *mut c_void,
-    UniqueThread: *mut c_void,
+    UniqueProcess: nk_ntabi::ob::Handle,
+    UniqueThread: nk_ntabi::ob::Handle,
 });
 
 impl_pod_struct!(nk_ntabi::user::KCONTINUE_ARGUMENT {
@@ -913,14 +942,14 @@ impl_pod_struct!(nk_ntabi::user::KCONTINUE_ARGUMENT {
 });
 
 impl_pod_struct!(nk_ntabi::cm::KEY_VALUE_ENTRY {
-    ValueName: *mut nk_ntabi::io::UNICODE_STRING,
+    ValueName: nk_ntabi::UserVa,
     DataLength: u32,
     DataOffset: u32,
     Type: u32,
     _pad: u32,
 });
 
-impl_pod_struct!(nk_ntabi::io::FILE_COMPLETION_INFORMATION {
+impl_from_bytes_struct!(nk_ntabi::io::FILE_COMPLETION_INFORMATION {
     Port: *mut c_void,
     Key: *mut c_void,
 });
@@ -1066,21 +1095,21 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
 impl_pod_struct!(nk_ntabi::alpc::ALPC_DATA_VIEW_ATTR {
     Flags: u32,
     _pad: u32,
-    SectionHandle: *mut c_void,
-    ViewBase: *mut c_void,
+    SectionHandle: nk_ntabi::ob::Handle,
+    ViewBase: nk_ntabi::UserVa,
     ViewSize: usize,
 });
 
 impl_pod_struct!(nk_ntabi::alpc::ALPC_SECURITY_ATTR {
     Flags: u32,
     _pad: u32,
-    QoS: *mut nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
+    QoS: nk_ntabi::UserVa,
     ContextHandle: usize,
 });
 
 impl_pod_struct!(nk_ntabi::alpc::ALPC_CONTEXT_ATTR {
-    PortContext: *mut c_void,
-    MessageContext: *mut c_void,
+    PortContext: nk_ntabi::UserVa,
+    MessageContext: nk_ntabi::UserVa,
     Sequence: u32,
     MessageId: u32,
     CallbackId: u32,
@@ -1090,7 +1119,7 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_CONTEXT_ATTR {
 impl_pod_struct!(nk_ntabi::alpc::ALPC_HANDLE_ATTR {
     Flags: u32,
     _pad: u32,
-    Handle: *mut c_void,
+    Handle: nk_ntabi::ob::Handle,
     ObjectType: u32,
     DesiredAccess: u32,
 });
@@ -1110,12 +1139,12 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_MESSAGE_HANDLE_INFO {
     GrantedAccess: u32,
 });
 
-impl_pod_struct!(nk_ntabi::alpc::ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+impl_from_bytes_struct!(nk_ntabi::alpc::ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
     CompletionKey: *mut c_void,
     CompletionPort: *mut c_void,
 });
 
-impl_pod_struct!(nk_ntabi::alpc::ALPC_REGISTER_CALLBACK {
+impl_from_bytes_struct!(nk_ntabi::alpc::ALPC_REGISTER_CALLBACK {
     CallbackObject: *mut c_void,
     CallbackContext: *mut c_void,
 });
@@ -1123,25 +1152,25 @@ impl_pod_struct!(nk_ntabi::alpc::ALPC_REGISTER_CALLBACK {
 impl_pod_struct!(nk_ntabi::alpc::ALPC_BASIC_INFORMATION {
     Flags: u32,
     SequenceNo: u32,
-    PortContext: *mut c_void,
+    PortContext: nk_ntabi::UserVa,
 });
 
 impl_pod_struct!(nk_ntabi::alpc::PORT_VIEW {
     Length: u32,
     _pad: u32,
-    SectionHandle: *mut c_void,
+    SectionHandle: nk_ntabi::ob::Handle,
     SectionOffset: u32,
     _pad2: u32,
     ViewSize: usize,
-    ViewBase: *mut c_void,
-    ViewRemoteBase: *mut c_void,
+    ViewBase: nk_ntabi::UserVa,
+    ViewRemoteBase: nk_ntabi::UserVa,
 });
 
 impl_pod_struct!(nk_ntabi::alpc::REMOTE_PORT_VIEW {
     Length: u32,
     _pad: u32,
     ViewSize: usize,
-    ViewBase: *mut c_void,
+    ViewBase: nk_ntabi::UserVa,
 });
 
 impl_pod_struct!(nk_ntabi::io::UNICODE_STRING64 {
@@ -1154,7 +1183,7 @@ impl_pod_struct!(nk_ntabi::io::UNICODE_STRING64 {
 impl_pod_struct!(nk_ntabi::user::PROCESS_BASIC_INFORMATION {
     ExitStatus: nk_ntabi::status::NTSTATUS,
     _pad0: u32,
-    PebBaseAddress: *mut nk_ntabi::user::PEB,
+    PebBaseAddress: nk_ntabi::UserVa,
     AffinityMask: usize,
     BasePriority: i32,
     _pad1: u32,
@@ -1165,7 +1194,7 @@ impl_pod_struct!(nk_ntabi::user::PROCESS_BASIC_INFORMATION {
 impl_pod_struct!(nk_ntabi::user::THREAD_BASIC_INFORMATION {
     ExitStatus: nk_ntabi::status::NTSTATUS,
     _pad0: u32,
-    TebBaseAddress: *mut nk_ntabi::user::TEB,
+    TebBaseAddress: nk_ntabi::UserVa,
     ClientId: nk_ntabi::user::CLIENT_ID,
     AffinityMask: usize,
     Priority: i32,

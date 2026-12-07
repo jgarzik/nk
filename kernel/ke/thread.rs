@@ -355,10 +355,7 @@ impl Thread {
     pub fn cid(&self) -> [u64; 2] {
         // SAFETY: `CID` is initialized before publication and immutable thereafter.
         let cid = unsafe { self.field_ptr(layout::field::CID).read() };
-        [
-            cid.UniqueProcess.addr() as u64,
-            cid.UniqueThread.addr() as u64,
-        ]
+        [cid.UniqueProcess.as_u64(), cid.UniqueThread.as_u64()]
     }
 
     /// Read `KTHREAD.State` atomically.

@@ -11,11 +11,11 @@ use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use nk_ntabi::io::USER_MODE;
-use nk_ntabi::seh::EXCEPTION_RECORD;
 use nk_ntabi::seh::x64::{
     CONTEXT, CONTEXT_CONTROL, CONTEXT_FLOATING_POINT, CONTEXT_FULL, CONTEXT_INTEGER,
     CONTEXT_SEGMENTS, KEXCEPTION_FRAME, KTRAP_FRAME,
 };
+use nk_ntabi::seh::{EXCEPTION_RECORD, USER_EXCEPTION_RECORD};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE,
     STATUS_NO_CALLBACK_ACTIVE, STATUS_PRIVILEGED_INSTRUCTION, STATUS_STACK_OVERFLOW,
@@ -727,10 +727,10 @@ fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
     Some(writer.new_sp())
 }
 
-/// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `EXCEPTION_RECORD`)
+/// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `USER_EXCEPTION_RECORD`)
 /// onto the user stack below `sp`, returning the new aligned `RSP`.
-fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &EXCEPTION_RECORD) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<EXCEPTION_RECORD>();
+fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &USER_EXCEPTION_RECORD) -> Option<u64> {
+    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<USER_EXCEPTION_RECORD>();
     let writer = crate::mm::user::UserStackWriter::reserve(sp, frame_bytes)?;
     writer.write_pod(0, ctx).ok()?;
     writer
@@ -892,7 +892,16 @@ pub fn raise_exception(
     if tf_ptr == 0 || ef_ptr == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &exc) else {
+    let user_exc = USER_EXCEPTION_RECORD {
+        ExceptionCode: exc.ExceptionCode,
+        ExceptionFlags: exc.ExceptionFlags,
+        ExceptionRecord: capture::UserVa::from_usize(exc.ExceptionRecord.addr()),
+        ExceptionAddress: capture::UserVa::from_usize(exc.ExceptionAddress.addr()),
+        NumberParameters: exc.NumberParameters,
+        __unusedAlignment: 0,
+        ExceptionInformation: exc.ExceptionInformation,
+    };
+    let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &user_exc) else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(STATUS_SUCCESS);
     };
@@ -1510,11 +1519,11 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         return terminate_user_trap(frame, code as NTSTATUS);
     };
     let ctx = trap::context_of(frame);
-    let mut exc = EXCEPTION_RECORD {
+    let mut exc = USER_EXCEPTION_RECORD {
         ExceptionCode: code,
         ExceptionFlags: 0,
-        ExceptionRecord: core::ptr::null_mut(),
-        ExceptionAddress: core::ptr::with_exposed_provenance_mut(frame.rip as usize),
+        ExceptionRecord: capture::UserVa::NULL,
+        ExceptionAddress: capture::UserVa::from_u64(frame.rip),
         NumberParameters: parameters.len().min(15) as u32,
         __unusedAlignment: 0,
         ExceptionInformation: [0; 15],

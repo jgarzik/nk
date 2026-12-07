@@ -250,11 +250,32 @@ impl<'s, T> FromReqParam<'s, *const T> for UserIn<'s, T> {
     }
 }
 
-impl<'s, T> FromReqParam<'s, *mut T> for UserOut<'s, T> {
+/// Safe layout-preserving pointer cast for `UserOut`/`UserInOut` syscall slots
+/// (`*mut T` -> `*mut T`, and `*mut *mut c_void` -> `*mut UserVa`).
+trait RawOutPtr<T> {
+    fn into_out_ptr(self) -> *mut T;
+}
+
+impl<T> RawOutPtr<T> for *mut T {
     #[inline(always)]
-    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
-        // SAFETY: per the contract.
-        unsafe { UserOut::new(raw, rq) }
+    fn into_out_ptr(self) -> *mut T {
+        self
+    }
+}
+
+impl RawOutPtr<UserVa> for *mut *mut c_void {
+    #[inline(always)]
+    fn into_out_ptr(self) -> *mut UserVa {
+        self.cast()
+    }
+}
+
+impl<'s, T, R: RawOutPtr<T>> FromReqParam<'s, R> for UserOut<'s, T> {
+    #[inline(always)]
+    unsafe fn from_req(raw: R, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract; `RawOutPtr` preserves layout (`UserVa` is
+        // `#[repr(transparent)]` over `usize`, ABI-identical to `*mut c_void`).
+        unsafe { UserOut::new(raw.into_out_ptr(), rq) }
     }
 }
 
@@ -268,11 +289,11 @@ impl<'s> FromReqParam<'s, *mut PORT_MESSAGE> for UserMsgOut<'s> {
     }
 }
 
-impl<'s, T> FromReqParam<'s, *mut T> for UserInOut<'s, T> {
+impl<'s, T, R: RawOutPtr<T>> FromReqParam<'s, R> for UserInOut<'s, T> {
     #[inline(always)]
-    unsafe fn from_req(raw: *mut T, rq: &'s Requestor<'s>) -> Self {
-        // SAFETY: per the contract.
-        unsafe { UserInOut::new(raw, rq) }
+    unsafe fn from_req(raw: R, rq: &'s Requestor<'s>) -> Self {
+        // SAFETY: per the contract; `RawOutPtr` preserves layout.
+        unsafe { UserInOut::new(raw.into_out_ptr(), rq) }
     }
 }
 
@@ -1154,8 +1175,8 @@ register_services! {
     );
     typed Implemented, NtRemoveIoCompletion => crate::io::completion::remove_io_completion, ZwRemoveIoCompletion(
         io_completion_handle: Handle,
-        key_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
-        apc_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        key_context: *mut *mut c_void => UserOut<'_, UserVa>,
+        apc_context: *mut *mut c_void => UserOut<'_, UserVa>,
         io_status_block: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
         timeout: *const i64 => UserIn<'_, i64>,
     );
@@ -1255,7 +1276,7 @@ register_services! {
     // Memory (`kernel/mm`)
     typed Implemented, NtAllocateVirtualMemory => crate::mm::vm::allocate_virtual_memory, ZwAllocateVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         zero_bits: usize,
         region_size: *mut usize => UserInOut<'_, usize>,
         allocation_type: u32,
@@ -1263,7 +1284,7 @@ register_services! {
     );
     typed Partial, NtAllocateVirtualMemoryEx => crate::mm::vm::allocate_virtual_memory_ex, ZwAllocateVirtualMemoryEx(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         allocation_type: u32,
         page_protection: u32,
@@ -1272,13 +1293,13 @@ register_services! {
     );
     typed Implemented, NtFreeVirtualMemory => crate::mm::vm::free_virtual_memory, ZwFreeVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         free_type: u32,
     );
     typed Implemented, NtProtectVirtualMemory => crate::mm::vm::protect_virtual_memory, ZwProtectVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         new_protect: u32,
         old_protect: *mut u32 => UserOut<'_, u32>,
@@ -1337,7 +1358,7 @@ register_services! {
     typed Partial, NtMapViewOfSection => crate::mm::view::map_view_of_section, ZwMapViewOfSection(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         zero_bits: usize,
         commit_size: usize,
         section_offset: *mut i64 => UserInOut<'_, i64>,
@@ -1357,7 +1378,7 @@ register_services! {
     );
     typed Implemented, NtFlushVirtualMemory => crate::mm::view::flush_virtual_memory, ZwFlushVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         io_status: *mut IO_STATUS_BLOCK => UserOut<'_, IO_STATUS_BLOCK>,
     );
@@ -1695,7 +1716,7 @@ register_services! {
     );
     safe Implemented, NtIsUILanguageComitted => crate::ex::misc::is_ui_language_comitted, ZwIsUILanguageComitted();
     typed Implemented, NtInitializeNlsFiles => crate::ex::misc::initialize_nls_files, ZwInitializeNlsFiles(
-        base_address: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserOut<'_, UserVa>,
         default_locale_id: *mut u32 => UserOut<'_, u32>,
         default_casing_table_size: *mut i64 => UserOut<'_, i64>,
     );
@@ -1703,7 +1724,7 @@ register_services! {
         nls_type: u32,
         code_page: u32,
         context_data: *mut c_void => UserVa,
-        section_pointer: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        section_pointer: *mut *mut c_void => UserOut<'_, UserVa>,
         section_size: *mut u32 => UserOut<'_, u32>,
     );
     typed Implemented, NtFlushInstructionCache => crate::mm::vm::flush_instruction_cache, ZwFlushInstructionCache(
@@ -1819,7 +1840,7 @@ register_services! {
         flags: u32,
         section_handle: Handle,
         section_size: usize,
-        alpc_section_handle: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        alpc_section_handle: *mut *mut c_void => UserOut<'_, UserVa>,
         actual_section_size: *mut usize => UserOut<'_, usize>,
     );
     typed Implemented, NtAlpcDeletePortSection => crate::alpc::alpc_delete_port_section, ZwAlpcDeletePortSection(
@@ -1841,7 +1862,7 @@ register_services! {
         port_handle: Handle,
         flags: u32,
         message_size: usize,
-        resource_id: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        resource_id: *mut *mut c_void => UserOut<'_, UserVa>,
     );
     typed Implemented, NtAlpcDeleteResourceReserve => crate::alpc::alpc_delete_resource_reserve, ZwAlpcDeleteResourceReserve(
         port_handle: Handle,
@@ -1906,13 +1927,13 @@ register_services! {
     );
     typed Implemented, NtReplyWaitReceivePort => crate::alpc::reply_wait_receive_port, ZwReplyWaitReceivePort(
         port_handle: Handle,
-        port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        port_context: *mut *mut c_void => UserOut<'_, UserVa>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
         receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
     );
     typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
         port_handle: Handle,
-        port_context: *mut *mut c_void => UserOut<'_, *mut c_void>,
+        port_context: *mut *mut c_void => UserOut<'_, UserVa>,
         reply_message: *const PORT_MESSAGE => UserIn<'_, PORT_MESSAGE>,
         receive_message: *mut PORT_MESSAGE => UserMsgOut<'_>,
         timeout: *const i64 => UserIn<'_, i64>,
@@ -2453,7 +2474,7 @@ register_services! {
     typed Partial, NtMapViewOfSectionEx => crate::mm::view::map_view_of_section_ex, ZwMapViewOfSectionEx(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         section_offset: *mut i64 => UserInOut<'_, i64>,
         view_size: *mut usize => UserInOut<'_, usize>,
         allocation_type: u32,
@@ -2559,13 +2580,13 @@ register_services! {
     );
     typed Implemented, NtLockVirtualMemory => crate::mm::vm::lock_virtual_memory, ZwLockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         map_type: u32,
     );
     typed Implemented, NtUnlockVirtualMemory => crate::mm::vm::unlock_virtual_memory, ZwUnlockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void => UserInOut<'_, *mut c_void>,
+        base_address: *mut *mut c_void => UserInOut<'_, UserVa>,
         region_size: *mut usize => UserInOut<'_, usize>,
         map_type: u32,
     );

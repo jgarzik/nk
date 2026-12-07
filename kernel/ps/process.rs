@@ -2523,8 +2523,8 @@ mod embedded_tests {
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
                 let cid_p2 = CLIENT_ID {
-                    UniqueProcess: p2_pid,
-                    UniqueThread: core::ptr::null_mut(),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(p2_pid),
+                    UniqueThread: nk_ntabi::ob::Handle::NULL,
                 };
                 let mut h_p2 = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
@@ -2541,8 +2541,8 @@ mod embedded_tests {
                 }
                 let _ = handle::close(h_p2.as_u64());
                 let cid_me = CLIENT_ID {
-                    UniqueProcess: PsGetCurrentProcessId(),
-                    UniqueThread: PsGetCurrentThreadId(),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(PsGetCurrentProcessId()),
+                    UniqueThread: nk_ntabi::ob::Handle::from_raw(PsGetCurrentThreadId()),
                 };
                 let mut h_th = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
@@ -2559,8 +2559,8 @@ mod embedded_tests {
                 }
                 let _ = handle::close(h_th.as_u64());
                 let cid_bad = CLIENT_ID {
-                    UniqueProcess: core::ptr::with_exposed_provenance_mut(0xDEAD_0000),
-                    UniqueThread: core::ptr::null_mut(),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_usize(0xDEAD_0000),
+                    UniqueThread: nk_ntabi::ob::Handle::NULL,
                 };
                 // SAFETY: local pointers in kernel mode.
                 if unsafe {

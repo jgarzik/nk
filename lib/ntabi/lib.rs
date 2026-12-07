@@ -49,6 +49,7 @@ pub mod status;
 pub mod sysinfo;
 pub mod thread;
 pub mod user;
+pub use user::UserVa;
 pub mod whea;
 
 #[cfg(test)]

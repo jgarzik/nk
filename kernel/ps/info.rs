@@ -211,7 +211,7 @@ pub fn query_information_process(
             let pbi = PROCESS_BASIC_INFORMATION {
                 ExitStatus: target.exit_status(),
                 _pad0: 0,
-                PebBaseAddress: core::ptr::without_provenance_mut(target.peb() as usize),
+                PebBaseAddress: nk_ntabi::UserVa::from_u64(target.peb()),
                 AffinityMask: crate::ke::smp::online() as usize,
                 BasePriority: i32::from(target.base_priority() as i8),
                 _pad1: 0,
@@ -823,10 +823,10 @@ pub fn query_information_thread(
                     STATUS_PENDING
                 },
                 _pad0: 0,
-                TebBaseAddress: teb,
+                TebBaseAddress: nk_ntabi::UserVa::from_usize(teb.addr()),
                 ClientId: CLIENT_ID {
-                    UniqueProcess: core::ptr::with_exposed_provenance_mut(cid[0] as usize),
-                    UniqueThread: core::ptr::with_exposed_provenance_mut(cid[1] as usize),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_u64(cid[0]),
+                    UniqueThread: nk_ntabi::ob::Handle::from_u64(cid[1]),
                 },
                 AffinityMask: affinity as usize,
                 Priority: i32::from(target.priority() as i8),
@@ -939,7 +939,7 @@ pub fn create_thread_ex<'s>(
         value: usize,
         return_length: *mut usize,
     }
-    crate::impl_pod_struct!(PsAttribute {
+    crate::impl_from_bytes_struct!(PsAttribute {
         attribute: usize,
         size: usize,
         value: usize,
@@ -953,7 +953,7 @@ pub fn create_thread_ex<'s>(
         capture::UserOut<'s, usize>,
     )> = None;
     let mut out_teb_addr: Option<(
-        capture::UserOut<'s, *mut c_void>,
+        capture::UserOut<'s, nk_ntabi::UserVa>,
         usize,
         capture::UserOut<'s, usize>,
     )> = None;
@@ -972,9 +972,9 @@ pub fn create_thread_ex<'s>(
                     out_client_id = Some((dst, attr.size, ret));
                 }
                 PS_ATTR_TEB_ADDRESS => {
-                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut *mut c_void`.
+                    // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<*mut c_void>(
+                        attr.nested_user_out_union::<nk_ntabi::UserVa>(
                             core::ptr::with_exposed_provenance_mut(attr.value),
                         )
                     };
@@ -1018,8 +1018,8 @@ pub fn create_thread_ex<'s>(
     {
         let raw = th_ref.cid();
         let cid = CLIENT_ID {
-            UniqueProcess: core::ptr::with_exposed_provenance_mut(raw[0] as usize),
-            UniqueThread: core::ptr::with_exposed_provenance_mut(raw[1] as usize),
+            UniqueProcess: nk_ntabi::ob::Handle::from_u64(raw[0]),
+            UniqueThread: nk_ntabi::ob::Handle::from_u64(raw[1]),
         };
         if let Err(st) = dst.write(cid) {
             th_ref.request_terminate(STATUS_CANCELLED);
@@ -1029,15 +1029,15 @@ pub fn create_thread_ex<'s>(
     }
     if let Some((dst, size, ret_len)) = out_teb_addr
         && !dst.is_null()
-        && size >= size_of::<*mut c_void>()
+        && size >= size_of::<nk_ntabi::UserVa>()
     {
         // SAFETY: `th_ref` is live.
         let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
-        if let Err(st) = dst.write(teb_va) {
+        if let Err(st) = dst.write(nk_ntabi::UserVa::from_usize(teb_va.addr())) {
             th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st);
         }
-        let _ = ret_len.write_opt(size_of::<*mut c_void>());
+        let _ = ret_len.write_opt(size_of::<nk_ntabi::UserVa>());
     }
 
     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);

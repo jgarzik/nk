@@ -162,7 +162,7 @@ crate::impl_pod_struct!(JobExtendedLimits {
     peak_job_memory_used: usize,
 });
 
-crate::impl_pod_struct!(JobAssociateCompletionPort {
+crate::impl_from_bytes_struct!(JobAssociateCompletionPort {
     completion_key: *mut c_void,
     completion_port: *mut c_void,
 });

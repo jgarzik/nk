@@ -30,8 +30,8 @@ pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FileIoCompletionInformation {
-    pub key_context: *mut c_void,
-    pub apc_context: *mut c_void,
+    pub key_context: UserVa,
+    pub apc_context: UserVa,
     pub status: NTSTATUS,
     pub _pad: u32,
     pub information: usize,
@@ -47,8 +47,8 @@ const _: () = {
 };
 
 crate::impl_pod_struct!(FileIoCompletionInformation {
-    key_context: *mut c_void,
-    apc_context: *mut c_void,
+    key_context: UserVa,
+    apc_context: UserVa,
     status: NTSTATUS,
     _pad: u32,
     information: usize,
@@ -56,8 +56,8 @@ crate::impl_pod_struct!(FileIoCompletionInformation {
 
 impl FileIoCompletionInformation {
     pub const ZERO: Self = Self {
-        key_context: core::ptr::null_mut(),
-        apc_context: core::ptr::null_mut(),
+        key_context: UserVa::NULL,
+        apc_context: UserVa::NULL,
         status: 0,
         _pad: 0,
         information: 0,
@@ -291,8 +291,8 @@ impl IoCompletion {
                 break;
             };
             out[n] = FileIoCompletionInformation {
-                key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
-                apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
+                key_context: UserVa::from_usize(pkt.key),
+                apc_context: UserVa::from_usize(pkt.apc_context),
                 status: pkt.status,
                 _pad: 0,
                 information: pkt.information,
@@ -526,8 +526,8 @@ pub(crate) fn query_io_completion(
 pub(crate) fn remove_io_completion(
     rq: &Requestor<'_>,
     io_completion_handle: Handle,
-    key_context: UserOut<'_, *mut c_void>,
-    apc_context: UserOut<'_, *mut c_void>,
+    key_context: UserOut<'_, UserVa>,
+    apc_context: UserOut<'_, UserVa>,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     timeout: UserIn<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {

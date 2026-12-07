@@ -6,7 +6,6 @@
 
 use crate::svc::capture::{Requestor, Unsupported, UserIn, UserInBuf, UserOut, UserOutBuf, UserVa};
 use alloc::string::String;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
@@ -82,7 +81,7 @@ pub(crate) fn is_ui_language_comitted(_rq: &Requestor<'_>) -> Result<NTSTATUS, N
 /// when `locale.nls` is absent so `ntdll` falls back to built-in tables.
 pub(crate) fn initialize_nls_files(
     _rq: &Requestor<'_>,
-    base_address: UserOut<'_, *mut c_void>,
+    base_address: UserOut<'_, UserVa>,
     default_locale_id: UserOut<'_, u32>,
     default_casing_table_size: UserOut<'_, i64>,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -91,9 +90,7 @@ pub(crate) fn initialize_nls_files(
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
     let (base, size) = crate::ps::sysdll::map_locale_nls_into(&me)?;
-    base_address.write_opt(core::ptr::with_exposed_provenance_mut::<c_void>(
-        base as usize,
-    ))?;
+    base_address.write_opt(UserVa::from_u64(base))?;
     default_casing_table_size.write_opt(size as i64)?;
     Ok(STATUS_SUCCESS)
 }
@@ -105,16 +102,14 @@ pub(crate) fn get_nls_section_ptr(
     nls_type: u32,
     code_page: u32,
     _context_data: UserVa,
-    section_pointer: UserOut<'_, *mut c_void>,
+    section_pointer: UserOut<'_, UserVa>,
     section_size: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let me = crate::ps::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
     let (base, size) = crate::ps::sysdll::map_nls_section_into(&me, nls_type, code_page)?;
-    section_pointer.write_opt(core::ptr::with_exposed_provenance_mut::<c_void>(
-        base as usize,
-    ))?;
+    section_pointer.write_opt(UserVa::from_u64(base))?;
     section_size.write_opt(size)?;
     Ok(STATUS_SUCCESS)
 }
@@ -225,7 +220,7 @@ pub(crate) fn raise_hard_error<'s>(
             _pad: u32,
             buffer: *const u8,
         }
-        crate::impl_pod_struct!(AnsiStr {
+        crate::impl_from_bytes_struct!(AnsiStr {
             length: u16,
             max_length: u16,
             _pad: u32,

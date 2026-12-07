@@ -2818,7 +2818,7 @@ pub(crate) fn query_section(
 
 /// Caller I/O parameters for [`map_view_objects`].
 struct MapViewIo<'s> {
-    base_address: UserInOut<'s, *mut c_void>,
+    base_address: UserInOut<'s, UserVa>,
     section_offset: UserInOut<'s, i64>,
     view_size: UserInOut<'s, usize>,
 }
@@ -2866,7 +2866,7 @@ fn map_view_objects(
     )?;
     let out_base = pending.base();
     let out_size = pending.size();
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    base_out.write(UserVa::from_u64(out_base))?;
     size_out.write(out_size as usize)?;
     if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
@@ -2894,7 +2894,7 @@ pub(crate) fn map_view_of_section(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     zero_bits: usize,
     commit_size: usize,
     section_offset: UserInOut<'_, i64>,
@@ -3096,7 +3096,7 @@ pub(crate) fn are_mapped_files_the_same(
 pub(crate) fn flush_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     io_status: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -3210,7 +3210,7 @@ pub(crate) fn flush_virtual_memory(
         }
     };
 
-    let _ = base_out.write(core::ptr::with_exposed_provenance_mut(flush_start as usize));
+    let _ = base_out.write(UserVa::from_u64(flush_start));
     let _ = size_out.write(flush_len as usize);
     if !io_status.is_null() {
         let _ = io_status.write_iosb(iosb);
@@ -3647,7 +3647,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
     let (base_io, off_io, size_io) = unsafe {
         (
-            UserInOut::new(base_address, &rq),
+            UserInOut::new(base_address.cast::<UserVa>(), &rq),
             UserInOut::new(section_offset, &rq),
             UserInOut::new(view_size, &rq),
         )
@@ -3734,7 +3734,7 @@ pub(crate) fn map_view_of_section_ex(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     section_offset: UserInOut<'_, i64>,
     view_size: UserInOut<'_, usize>,
     allocation_type: u32,

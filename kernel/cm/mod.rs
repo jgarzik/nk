@@ -2147,13 +2147,13 @@ pub(crate) fn query_multiple_value_key<'s>(
     const STRIDE: usize = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
     let (raw_entries, mut entries_out) = value_entries.capture_for_write(count * STRIDE)?;
     for chunk in raw_entries.as_chunks::<STRIDE>().0 {
-        // SAFETY: `KEY_VALUE_ENTRY: FromBytes`; `chunk` has exact size `STRIDE`.
-        let e = unsafe {
-            core::ptr::read_unaligned(chunk.as_ptr().cast::<nk_ntabi::cm::KEY_VALUE_ENTRY>())
+        let Some(e) = <nk_ntabi::cm::KEY_VALUE_ENTRY as nk_pod::FromBytes>::read_from(chunk) else {
+            return Err(STATUS_INVALID_PARAMETER);
         };
         // SAFETY: `e.ValueName` came from the single captured `KEY_VALUE_ENTRY` snapshot;
         // `UserIn::capture_unicode_string` probes and fault-copies for `UserMode`.
-        let n = unsafe { UserIn::new(e.ValueName.cast_const(), rq) }.capture_unicode_string()?;
+        let n = unsafe { UserIn::<UNICODE_STRING>::new(e.ValueName.as_ptr(), rq) }
+            .capture_unicode_string()?;
         entries.push(e);
         names.push(n);
     }

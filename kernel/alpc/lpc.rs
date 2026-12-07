@@ -21,7 +21,6 @@ use crate::svc::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::MessageId;
 use nk_ntabi::alpc::*;
@@ -98,7 +97,7 @@ fn connect_port_inner(
         let sec_ref = handle::lookup::<
             crate::mm::section::Section,
             crate::mm::section::SectionMapReadWrite,
-        >(nk_ntabi::ob::Handle::from_raw(pv.SectionHandle), rq)?
+        >(pv.SectionHandle, rq)?
         .into_inner();
         let sec_offset = u64::from(pv.SectionOffset);
         let pending_view = view::map_view_in_current_pending(
@@ -107,7 +106,7 @@ fn connect_port_inner(
             pv.ViewSize as u64,
             PAGE_READWRITE,
         )?;
-        pv.ViewBase = super::attr::pending_view_ptr(&pending_view);
+        pv.ViewBase = super::attr::pending_view_va(&pending_view);
         pv.ViewSize = pending_view.size();
         let csize_usize = pending_view.size();
         mapped_view = Some((pv, pending_view));
@@ -148,7 +147,7 @@ fn connect_port_inner(
                     .and_then(|meta| meta.sections.iter().find(|s| s.id == sec_id))
                     .map_or(0u64, |s| s.remote_view_base);
                 let remote_usize = usize::try_from(remote_base).unwrap_or(0);
-                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_usize);
+                pv.ViewRemoteBase = UserVa::from_usize(remote_usize);
                 let _ = client_view_out.write(*pv);
             }
             if let Some(ref mut out) = conn_info_out {
@@ -224,7 +223,7 @@ pub(crate) fn request_wait_reply_port<'s>(
 pub(crate) fn reply_wait_receive_port<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: UserOut<'s, *mut c_void>,
+    port_context: UserOut<'s, UserVa>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
     receive_message: UserMsgOut<'s>,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -243,7 +242,7 @@ pub(crate) fn reply_wait_receive_port<'s>(
 pub(crate) fn reply_wait_receive_port_ex<'s>(
     rq: &'s Requestor<'s>,
     port_handle: Handle,
-    port_context: UserOut<'s, *mut c_void>,
+    port_context: UserOut<'s, UserVa>,
     reply_message: UserIn<'s, PORT_MESSAGE>,
     receive_message: UserMsgOut<'s>,
     timeout: UserIn<'s, i64>,

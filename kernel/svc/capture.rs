@@ -650,43 +650,7 @@ impl CapturedObjectAttributes {
     }
 }
 
-/// Opaque caller virtual address, key, or context token.
-///
-/// Wraps pointer-sized system-call arguments that the kernel treats strictly as
-/// opaque numbers (base addresses, APC routines/contexts, completion keys,
-/// enlistment keys, port contexts, thread IDs) and never dereferences directly.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct UserVa(usize);
-
-impl UserVa {
-    /// Null (`0`) address.
-    pub const NULL: Self = Self(0);
-
-    /// Construct from a raw address integer.
-    #[inline(always)]
-    pub const fn from_usize(addr: usize) -> Self {
-        Self(addr)
-    }
-
-    /// Raw address value as `usize`.
-    #[inline(always)]
-    pub const fn addr(self) -> usize {
-        self.0
-    }
-
-    /// Raw address value as `u64`.
-    #[inline(always)]
-    pub const fn as_u64(self) -> u64 {
-        self.0 as u64
-    }
-
-    /// Whether the address is zero (`NULL`).
-    #[inline(always)]
-    pub const fn is_null(self) -> bool {
-        self.0 == 0
-    }
-}
+pub use nk_ntabi::UserVa;
 
 /// Optional pointer parameter whose feature is not yet implemented.
 ///
@@ -875,19 +839,57 @@ impl<S> SelfDelimitedField<S> {
     }
 }
 
-/// Declare a compile-time type-checked [`Field<S, U>`] for a `*const U` or
-/// `*mut U` struct field.
+/// Safe projection from a captured struct pointer field (`*const U`, `*mut U`,
+/// or `UserVa`) to a `*const U` for [`Field`].
+pub trait FieldPtr<U> {
+    /// Convert the captured field value into a `*const U`.
+    fn into_field_ptr(self) -> *const U;
+}
+
+impl<U> FieldPtr<U> for *const U {
+    #[inline(always)]
+    fn into_field_ptr(self) -> *const U {
+        self
+    }
+}
+
+impl<U> FieldPtr<U> for *mut U {
+    #[inline(always)]
+    fn into_field_ptr(self) -> *const U {
+        self.cast_const()
+    }
+}
+
+impl<U> FieldPtr<U> for UserVa {
+    #[inline(always)]
+    fn into_field_ptr(self) -> *const U {
+        self.as_ptr()
+    }
+}
+
+/// Declare a compile-time type-checked [`Field<S, U>`] for a `*const U`,
+/// `*mut U`, or `UserVa` struct field.
 #[macro_export]
 macro_rules! nested_in {
     ($S:ty, $f:ident : *const $U:ty) => {{
         const _: fn(&$S) -> *const $U = |s| s.$f;
-        // SAFETY: statically verified to project `S.$f: *const U` above.
-        unsafe { $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| s.$f) }
+        $crate::nested_in!(@build $S, $f, $U)
     }};
     ($S:ty, $f:ident : *mut $U:ty) => {{
         const _: fn(&$S) -> *mut $U = |s| s.$f;
-        // SAFETY: statically verified to project `S.$f: *mut U` above.
-        unsafe { $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| s.$f.cast_const()) }
+        $crate::nested_in!(@build $S, $f, $U)
+    }};
+    ($S:ty, $f:ident : UserVa => $U:ty) => {{
+        const _: fn(&$S) -> $crate::svc::capture::UserVa = |s| s.$f;
+        $crate::nested_in!(@build $S, $f, $U)
+    }};
+    (@build $S:ty, $f:ident, $U:ty) => {{
+        // SAFETY: statically verified to project `S.$f` with exact field type above.
+        unsafe {
+            $crate::svc::capture::Field::<$S, $U>::new(|s: &$S| {
+                $crate::svc::capture::FieldPtr::<$U>::into_field_ptr(s.$f)
+            })
+        }
     }};
 }
 
@@ -940,7 +942,7 @@ pub mod fields {
         nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
     > = crate::nested_in!(
         nk_ntabi::alpc::ALPC_SECURITY_ATTR,
-        QoS: *mut nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE
+        QoS: UserVa => nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE
     );
 }
 
@@ -2802,8 +2804,8 @@ pub fn self_test() -> Result<(), &'static str> {
             Type: 0,
             DataInfoOffset: 0,
             ClientId: nk_ntabi::user::CLIENT_ID {
-                UniqueProcess: core::ptr::null_mut(),
-                UniqueThread: core::ptr::null_mut(),
+                UniqueProcess: nk_ntabi::ob::Handle::NULL,
+                UniqueThread: nk_ntabi::ob::Handle::NULL,
             },
             MessageId: 0x1234_5678,
             _pad: 0,
@@ -2821,8 +2823,8 @@ pub fn self_test() -> Result<(), &'static str> {
                 Type: 0,
                 DataInfoOffset: 0,
                 ClientId: nk_ntabi::user::CLIENT_ID {
-                    UniqueProcess: core::ptr::null_mut(),
-                    UniqueThread: core::ptr::null_mut(),
+                    UniqueProcess: nk_ntabi::ob::Handle::NULL,
+                    UniqueThread: nk_ntabi::ob::Handle::NULL,
                 },
                 MessageId: 0xAAAA_AAAA,
                 _pad: 0,

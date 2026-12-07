@@ -756,7 +756,7 @@ pub(crate) fn set_timer_ex<'s>(
         tolerable_delay: u32,
         previous_state: *mut u8,
     }
-    crate::impl_pod_struct!(TimerSetCoalescableInfo {
+    crate::impl_from_bytes_struct!(TimerSetCoalescableInfo {
         due_time: i64,
         apc_routine: *mut c_void,
         apc_context: *mut c_void,
@@ -1270,9 +1270,9 @@ struct WorkerFactoryBasicInformation {
     release_count: u32,
     _pad_align: u32,
     infinite_wait_goal: i64,
-    start_routine: *mut c_void,
-    start_parameter: *mut c_void,
-    process_id: *mut c_void,
+    start_routine: UserVa,
+    start_parameter: UserVa,
+    process_id: Handle,
     stack_reserve: usize,
     stack_commit: usize,
     last_thread_creation_status: NTSTATUS,
@@ -1300,9 +1300,9 @@ crate::impl_pod_struct!(WorkerFactoryBasicInformation {
     release_count: u32,
     _pad_align: u32,
     infinite_wait_goal: i64,
-    start_routine: *mut c_void,
-    start_parameter: *mut c_void,
-    process_id: *mut c_void,
+    start_routine: UserVa,
+    start_parameter: UserVa,
+    process_id: Handle,
     stack_reserve: usize,
     stack_commit: usize,
     last_thread_creation_status: NTSTATUS,
@@ -1354,9 +1354,9 @@ pub(crate) fn query_information_worker_factory(
             release_count: st.release_count,
             _pad_align: 0,
             infinite_wait_goal: 0,
-            start_routine: core::ptr::with_exposed_provenance_mut(wf.start_routine as usize),
-            start_parameter: core::ptr::with_exposed_provenance_mut(wf.start_param as usize),
-            process_id: pid,
+            start_routine: UserVa::from_u64(wf.start_routine),
+            start_parameter: UserVa::from_u64(wf.start_param),
+            process_id: Handle::from_raw(pid),
             stack_reserve: wf.stack_reserve as usize,
             stack_commit: wf.stack_commit as usize,
             last_thread_creation_status: st.last_thread_creation_status,
@@ -1509,7 +1509,7 @@ struct WorkerFactoryDeferredWork {
     flags: u32,
 }
 
-crate::impl_pod_struct!(WorkerFactoryDeferredWork {
+crate::impl_from_bytes_struct!(WorkerFactoryDeferredWork {
     alpc_send_message: *const nk_ntabi::alpc::PORT_MESSAGE,
     alpc_send_message_port: *mut c_void,
     alpc_send_message_flags: u32,

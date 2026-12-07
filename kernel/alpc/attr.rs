@@ -88,7 +88,11 @@ pub(super) fn capture_send_attrs<'s>(
         } else if !s.QoS.is_null() {
             // SAFETY: `s.QoS` came from the single-fetched `ALPC_SECURITY_ATTR`
             // snapshot; `UserIn::read` probes and fault-copies for `UserMode`.
-            if let Ok(qos) = unsafe { UserIn::new(s.QoS.cast_const(), rq) }.read() {
+            if let Ok(qos) = unsafe {
+                UserIn::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>::new(s.QoS.as_ptr(), rq)
+            }
+            .read()
+            {
                 sec_override = Some((None, qos.ImpersonationLevel.min(3), false));
             }
         }
@@ -99,7 +103,7 @@ pub(super) fn capture_send_attrs<'s>(
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_VIEW_ATTRIBUTE)
     {
         let v = read_pod_at::<ALPC_DATA_VIEW_ATTR>(&bytes, off)?;
-        let sec_id = v.SectionHandle as u64;
+        let sec_id = v.SectionHandle.as_u64();
         let authorized = {
             let st = STATE.read();
             st.engine.ports_meta().any(|(owner_pid, meta)| {
@@ -152,7 +156,8 @@ pub(super) fn capture_send_attrs<'s>(
                 // SAFETY: `h.Handle` and `h.ObjectType` (count) come from the
                 // single-fetched `ALPC_HANDLE_ATTR` snapshot `h`.
                 let arr_bytes =
-                    unsafe { rq.nested_in_buf(h.Handle.cast(), count * STRIDE) }.capture_all()?;
+                    unsafe { rq.nested_in_buf(h.Handle.as_raw().cast(), count * STRIDE) }
+                        .capture_all()?;
                 for chunk in arr_bytes.as_chunks::<STRIDE>().0 {
                     let Some(entry) = ALPC_HANDLE_ATTR32::read_from(chunk) else {
                         continue;
@@ -177,7 +182,7 @@ pub(super) fn capture_send_attrs<'s>(
             }
         } else if !h.Handle.is_null() {
             handle_tx = Some(capture_one_handle(
-                h.Handle as u64,
+                h.Handle.as_u64(),
                 h.Flags,
                 h.DesiredAccess,
             )?);
@@ -228,8 +233,8 @@ pub(super) fn write_recv_attrs(
 
         if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_CONTEXT_ATTRIBUTE) {
             let ctx = ALPC_CONTEXT_ATTR {
-                PortContext: core::ptr::with_exposed_provenance_mut(msg.port_context),
-                MessageContext: core::ptr::with_exposed_provenance_mut(msg.message_context),
+                PortContext: UserVa::from_usize(msg.port_context),
+                MessageContext: UserVa::from_usize(msg.message_context),
                 Sequence: msg.sequence,
                 MessageId: msg.id.0,
                 CallbackId: u32::try_from(msg.callback_id).unwrap_or(u32::MAX),
@@ -247,8 +252,8 @@ pub(super) fn write_recv_attrs(
             let dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
-                SectionHandle: v.section_id as *mut c_void,
-                ViewBase: pending_view.view_ptr(),
+                SectionHandle: Handle::from_u64(v.section_id),
+                ViewBase: pending_view.view_va(),
                 ViewSize: pending_view.size(),
             };
             mapped_view = Some(pending_view);
@@ -278,7 +283,7 @@ pub(super) fn write_recv_attrs(
                     let ha = ALPC_HANDLE_ATTR {
                         Flags: ALPC_HANDLEFLG_DUPLICATE_INDIRECT,
                         _pad: 0,
-                        Handle: core::ptr::null_mut(),
+                        Handle: Handle::NULL,
                         ObjectType: u32::try_from(pending_delivered.len()).unwrap_or(u32::MAX),
                         DesiredAccess: 0,
                     };
@@ -320,10 +325,10 @@ pub(super) fn write_recv_attrs(
     res
 }
 
-/// Convert a [`view::PendingProcessView`]'s base address into a user-space
-/// pointer for ALPC/LPC view attribute copy-out.
-pub(super) fn pending_view_ptr(v: &view::PendingProcessView) -> *mut c_void {
-    core::ptr::with_exposed_provenance_mut(v.base_usize())
+/// Convert a [`view::PendingProcessView`]'s base address into a [`UserVa`]
+/// for ALPC/LPC view attribute copy-out.
+pub(super) fn pending_view_va(v: &view::PendingProcessView) -> UserVa {
+    UserVa::from_usize(v.base_usize())
 }
 
 /// A pending ALPC port-section view whose `AlpcSection.remote_view_base`
@@ -337,8 +342,8 @@ pub(super) struct AlpcPendingView {
 
 impl AlpcPendingView {
     #[inline]
-    pub(super) fn view_ptr(&self) -> *mut c_void {
-        pending_view_ptr(&self.view)
+    pub(super) fn view_va(&self) -> UserVa {
+        pending_view_va(&self.view)
     }
 
     #[inline]
@@ -448,7 +453,7 @@ pub(crate) fn alpc_create_port_section(
     _flags: u32,
     section_handle: Handle,
     section_size: usize,
-    alpc_section_handle: UserOut<'_, *mut c_void>,
+    alpc_section_handle: UserOut<'_, UserVa>,
     actual_section_size: UserOut<'_, usize>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
@@ -505,7 +510,7 @@ pub(crate) fn alpc_create_port_section(
         }
     };
 
-    if let Err(st) = alpc_section_handle.write(sec_id as *mut c_void) {
+    if let Err(st) = alpc_section_handle.write(UserVa::from_u64(sec_id)) {
         let _ = remove_port_section(port_id, sec_id);
         return Err(st);
     }
@@ -548,8 +553,8 @@ pub(crate) fn alpc_create_section_view(
     }
     let (mut attr, attr_out) = view_attributes.read_for_write()?;
     let pending_view =
-        map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize, false)?;
-    attr.ViewBase = pending_view.view_ptr();
+        map_alpc_section_into_current(port_id, attr.SectionHandle.as_u64(), attr.ViewSize, false)?;
+    attr.ViewBase = pending_view.view_va();
     attr.ViewSize = pending_view.size();
     attr_out.write(attr)?;
     let _ = pending_view.commit();
@@ -579,7 +584,7 @@ pub(crate) fn alpc_create_resource_reserve(
     port_handle: Handle,
     _flags: u32,
     message_size: usize,
-    resource_id: UserOut<'_, *mut c_void>,
+    resource_id: UserOut<'_, UserVa>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let id = {
@@ -595,7 +600,7 @@ pub(crate) fn alpc_create_resource_reserve(
         st.next_reserve_id = next_id.wrapping_add(1).max(1);
         next_id
     };
-    if let Err(st) = resource_id.write_opt(id as *mut c_void) {
+    if let Err(st) = resource_id.write_opt(UserVa::from_usize(id)) {
         let mut lock = STATE.lock();
         if let Some(meta) = lock.engine.port_meta_mut(port_id) {
             meta.reserves.retain(|&(rid, _)| rid != id);

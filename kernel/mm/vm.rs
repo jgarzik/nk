@@ -860,7 +860,7 @@ pub(crate) fn allocate_in_current_process(
 pub(crate) fn allocate_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     zero_bits: usize,
     region_size: UserInOut<'_, usize>,
     allocation_type: u32,
@@ -892,7 +892,7 @@ pub(crate) fn allocate_virtual_memory(
             return Err(st);
         }
     };
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    base_out.write(UserVa::from_u64(out_base))?;
     size_out.write(out_size as usize)?;
     Ok(STATUS_SUCCESS)
 }
@@ -902,7 +902,7 @@ pub(crate) fn allocate_virtual_memory(
 pub(crate) fn allocate_virtual_memory_ex<'s>(
     rq: &'s Requestor<'s>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'s, *mut c_void>,
+    base_address: UserInOut<'s, UserVa>,
     region_size: UserInOut<'s, usize>,
     allocation_type: u32,
     page_protection: u32,
@@ -980,7 +980,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
             return Err(st);
         }
     };
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    base_out.write(UserVa::from_u64(out_base))?;
     size_out.write(out_size as usize)?;
     Ok(STATUS_SUCCESS)
 }
@@ -1118,7 +1118,7 @@ pub(crate) fn free_in_current_process(
 pub(crate) fn free_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     free_type: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -1131,7 +1131,7 @@ pub(crate) fn free_virtual_memory(
     }
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (out_base, out_size) = free_vm(&target, req_base, req_size, free_type)?;
-    base_out.write(core::ptr::with_exposed_provenance_mut(out_base as usize))?;
+    base_out.write(UserVa::from_u64(out_base))?;
     size_out.write(out_size as usize)?;
     Ok(STATUS_SUCCESS)
 }
@@ -1278,7 +1278,7 @@ fn free_vm(
 pub(crate) fn protect_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     new_protect: u32,
     old_protect: UserOut<'_, u32>,
@@ -1368,7 +1368,7 @@ pub(crate) fn protect_virtual_memory(
     }
     drop(inner);
 
-    base_out.write(core::ptr::with_exposed_provenance_mut(start as usize))?;
+    base_out.write(UserVa::from_u64(start))?;
     size_out.write((end - start) as usize)?;
     old_protect.write(first_old)?;
     Ok(STATUS_SUCCESS)
@@ -1673,7 +1673,7 @@ pub(crate) fn set_information_virtual_memory(
 fn lock_or_unlock_range(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     map_type: u32,
     lock: bool,
@@ -1855,7 +1855,7 @@ fn lock_or_unlock_range(
         }
     }
 
-    base_out.write(core::ptr::with_exposed_provenance_mut(start as usize))?;
+    base_out.write(UserVa::from_u64(start))?;
     size_out.write((end - start) as usize)?;
     Ok(STATUS_SUCCESS)
 }
@@ -1866,7 +1866,7 @@ fn lock_or_unlock_range(
 pub(crate) fn lock_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     map_type: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -1885,7 +1885,7 @@ pub(crate) fn lock_virtual_memory(
 pub(crate) fn unlock_virtual_memory(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, *mut c_void>,
+    base_address: UserInOut<'_, UserVa>,
     region_size: UserInOut<'_, usize>,
     map_type: u32,
 ) -> Result<NTSTATUS, NTSTATUS> {
@@ -2018,10 +2018,7 @@ pub(crate) fn get_write_watch(
     };
 
     for (i, &addr) in collected.iter().enumerate() {
-        user_address_array.write_at::<*mut c_void>(
-            i * size_of::<*mut c_void>(),
-            core::ptr::with_exposed_provenance_mut(addr as usize),
-        )?;
+        user_address_array.write_at::<UserVa>(i * size_of::<UserVa>(), UserVa::from_u64(addr))?;
     }
     entries_in_user_address_array.write(collected.len())?;
     granularity.write(PAGE_SIZE as u32)?;
