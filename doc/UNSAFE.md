@@ -96,12 +96,14 @@ points to the design document that holds the mechanism.
    and the kernel binary is prohibited by `[link.unwinding.prohibited]`. Every
    frame an exception can cross therefore owns no uncovered `Drop` resource
    across a driver call; live guards and owners must be covered by
-   `ke::seh::drop_on_unwind` or `Guard::Undo` / `Guard::UndoGuards` /
-   `Guard::Base`. Non-local transfers (`NtCallbackReturn`, thread termination)
-   defer until Rust service frames return.
+   `ke::seh::drop_on_unwind`, `Guard::Undo`, or a non-unwinding
+   `ke::seh::call_base` (`Guard::Base`). Non-local transfers (`NtCallbackReturn`,
+   thread termination) defer until Rust service frames return.
    - *Enforcer:* runtime guard-counter assertions in `kernel/ke/seh.rs` (`call`,
      `drop_on_unwind`, `raise`, `fault`) and `kernel/ke/thread.rs` (`exit`),
-     plus `doc/design/exceptions.md`.
+     compiler-derived FuncInfo audit (`make unwind-audit`, zero entries in
+     `tools/unwind_audit_allowlist.toml`, wired into `make gate-full`), plus
+     `doc/design/exceptions.md`.
 
 8. **Paired operations are scoped.** Prefer locks that own their data (such as
    `hal::interrupt::STATE` owning `arch::LineController` and `hal::pci::CONFIG`

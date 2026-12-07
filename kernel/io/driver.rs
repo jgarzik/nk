@@ -290,10 +290,10 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` and `reg`
         // live through the SEH-guarded call.
         let status = unsafe {
-            seh::call(
+            seh::call_base(
                 entry_addr as usize,
                 [obj.as_ptr().addr(), (&raw mut reg).addr(), 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
+                Unhandled::SystemThread,
             ) as u32 as NTSTATUS
         };
         if !nt_success(status)
@@ -363,10 +363,10 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
 
     // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call.
     let status = unsafe {
-        seh::call(
+        seh::call_base(
             entry_addr as usize,
             [object.addr(), (&raw mut reg).addr(), 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
+            Unhandled::SystemThread,
         ) as u32 as NTSTATUS
     };
     if nt_success(status) {
@@ -549,10 +549,10 @@ pub(super) fn load(
         // too when a driver started the service (`ZwLoadDriver`):
         // Windows would search that driver's frames for a handler, NK
         // stops the system.
-        seh::call(
+        seh::call_base(
             entry_addr,
             [object.addr(), (&raw mut registry).addr(), 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
+            Unhandled::SystemThread,
         ) as u32 as NTSTATUS
     };
     if !nt_success(status) {
@@ -981,9 +981,9 @@ pub(super) fn unload(mut claim: UnloadClaim) -> Result<(), &'static str> {
     // pending reinit registrations so they neither run after unload nor pin
     // `object`.
     let leftover = unsafe {
-        let _ = claim
-            .routine
-            .call((object,), &Guard::Base(Unhandled::SystemThread));
+        if let Some(addr) = claim.routine.addr() {
+            let _ = seh::call_base(addr, [object.addr(), 0, 0, 0], Unhandled::SystemThread);
+        }
         drain_reinitialize(object);
         !(*object).DeviceObject.is_null()
     };

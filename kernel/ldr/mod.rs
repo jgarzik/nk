@@ -724,11 +724,7 @@ fn rollback_transaction(
             // SAFETY: `DllInitialize` succeeded for this library and every
             // image in the transaction is still mapped.
             unsafe {
-                seh::call(
-                    unload as usize,
-                    [0; 4],
-                    &Guard::Base(Unhandled::SystemThread),
-                );
+                seh::call_base(unload as usize, [0; 4], Unhandled::SystemThread);
             }
         }
     }
@@ -803,10 +799,10 @@ fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
             // an exception the library lets out is unhandled, in the system
             // thread that loads images.
             let status = unsafe {
-                seh::call(
+                seh::call_base(
                     initialize as usize,
                     [(&raw mut registry).addr(), 0, 0, 0],
-                    &Guard::Base(Unhandled::SystemThread),
+                    Unhandled::SystemThread,
                 ) as u32 as NTSTATUS
             };
             if !nt_success(status) {

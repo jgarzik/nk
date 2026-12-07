@@ -336,32 +336,31 @@ struct GenericCallState {
     sync: CallDpcSync,
 }
 
-/// Unwind context for the initiator's local `KeGenericCallDpc` call: waits
-/// for remote CPUs to leave `state`/`dpcs` on this stack and restores IRQL
-/// before an SEH unwind discards the frame.
-struct GenericCallUnwind {
-    state: *const GenericCallState,
-    old_irql: u8,
-    locked: bool,
+/// RAII owner for a [`KeGenericCallDpc`] broadcast: keeps `state` and `dpcs`
+/// pinned in `drop_on_unwind`'s slot until every remote CPU has exited, then
+/// releases `GENERIC_CALL_ACTIVE`, lowers IRQL, and finally drops `_serial`.
+struct GenericCallFrame<'a> {
+    state: GenericCallState,
+    dpcs: core::cell::UnsafeCell<[MaybeUninit<KDPC>; MAX_CPUS]>,
+    old_irql: core::cell::Cell<Option<u8>>,
+    /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
+    /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
+    _serial: Option<crate::ex::pushlock::WriteGuard<'a, ()>>,
 }
 
-/// # Safety
-/// `ctx` points to a live [`GenericCallUnwind`] on the initiator's stack.
-unsafe fn generic_call_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    let u = unsafe { &*ctx.cast::<GenericCallUnwind>() };
-    // SAFETY: `state` lives on the initiator's stack until this cleanup returns.
-    let st = unsafe { &*u.state };
-    st.sync.aborted.store(true, Ordering::Release);
-    st.exited.fetch_sub(1, Ordering::AcqRel);
-    while st.exited.load(Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
-    }
-    GENERIC_CALL_ACTIVE.store(false, Ordering::Release);
-    irql::lower(u.old_irql);
-    if u.locked {
-        // SAFETY: SEH unwind skips `Drop` of `_serial` on `KeGenericCallDpc`'s frame.
-        unsafe { GENERIC_CALL_LOCK.unlock_for_unwind() };
+impl Drop for GenericCallFrame<'_> {
+    fn drop(&mut self) {
+        if let Some(old_irql) = self.old_irql.take() {
+            // Unwind path (normal return already cleared `old_irql` after
+            // waiting for `done == 0 && exited == 0`).
+            self.state.sync.aborted.store(true, Ordering::Release);
+            self.state.exited.fetch_sub(1, Ordering::AcqRel);
+            while self.state.exited.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            GENERIC_CALL_ACTIVE.store(false, Ordering::Release);
+            irql::lower(old_irql);
+        }
     }
 }
 
@@ -413,81 +412,81 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeGenericCallDpc called at IRQL {caller_irql}"
         ));
     }
+    let serial = (caller_irql < irql::DISPATCH_LEVEL).then(|| GENERIC_CALL_LOCK.lock());
     let active = super::smp::online_count();
-    let state = GenericCallState {
-        routine: DriverFn::some(routine),
-        context,
-        done: core::sync::atomic::AtomicUsize::new(active),
-        exited: core::sync::atomic::AtomicUsize::new(active),
-        sync: CallDpcSync {
-            total: active,
-            arrived: core::sync::atomic::AtomicUsize::new(0),
-            generation: core::sync::atomic::AtomicUsize::new(0),
-            aborted: core::sync::atomic::AtomicBool::new(false),
+    let frame = GenericCallFrame {
+        state: GenericCallState {
+            routine: DriverFn::some(routine),
+            context,
+            done: core::sync::atomic::AtomicUsize::new(active),
+            exited: core::sync::atomic::AtomicUsize::new(active),
+            sync: CallDpcSync {
+                total: active,
+                arrived: core::sync::atomic::AtomicUsize::new(0),
+                generation: core::sync::atomic::AtomicUsize::new(0),
+                aborted: core::sync::atomic::AtomicBool::new(false),
+            },
         },
+        dpcs: core::cell::UnsafeCell::new([const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS]),
+        old_irql: core::cell::Cell::new(None),
+        _serial: serial,
     };
-    let locked = caller_irql < irql::DISPATCH_LEVEL;
-    let _serial = locked.then(|| GENERIC_CALL_LOCK.lock());
-    let old_irql = irql::raise(irql::DISPATCH_LEVEL);
-    while GENERIC_CALL_ACTIVE.swap(true, Ordering::Acquire) {
-        drain_local_at_dispatch();
-        core::hint::spin_loop();
-    }
-    let me = super::pcr::current_processor() as usize;
-    let mut dpcs = [const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS];
-    for (cpu, slot) in dpcs.iter_mut().enumerate().take(active) {
-        let dpc = slot.as_mut_ptr();
-        if cpu == me {
-            // SAFETY: local uninit `KDPC`.
-            unsafe { KeInitializeDpc(dpc, Some(routine), context) };
-        } else {
-            // SAFETY: local uninit `KDPC`, live until `state.exited == 0`.
-            unsafe {
-                KeInitializeDpc(
-                    dpc,
-                    Some(generic_call_trampoline),
-                    (&raw const state).cast_mut().cast(),
-                );
-                KeSetImportanceDpc(dpc, u32::from(HIGH_IMPORTANCE));
-                KeSetTargetProcessorDpc(dpc, cpu as i8);
-                KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+    seh::drop_on_unwind(frame, |frame| {
+        let old_irql = irql::raise(irql::DISPATCH_LEVEL);
+        while GENERIC_CALL_ACTIVE.swap(true, Ordering::Acquire) {
+            drain_local_at_dispatch();
+            core::hint::spin_loop();
+        }
+        frame.old_irql.set(Some(old_irql));
+        let me = super::pcr::current_processor() as usize;
+        let dpcs_base = frame.dpcs.get().cast::<MaybeUninit<KDPC>>();
+        for cpu in 0..active {
+            // SAFETY: `cpu < active <= MAX_CPUS`; `frame.dpcs` is exclusively
+            // initialized by this thread before queueing to remote CPUs.
+            let dpc = unsafe { (*dpcs_base.add(cpu)).as_mut_ptr() };
+            if cpu == me {
+                // SAFETY: local uninit `KDPC`.
+                unsafe { KeInitializeDpc(dpc, Some(routine), context) };
+            } else {
+                // SAFETY: local uninit `KDPC`, live until `frame.state.exited == 0`.
+                unsafe {
+                    KeInitializeDpc(
+                        dpc,
+                        Some(generic_call_trampoline),
+                        (&raw const frame.state).cast_mut().cast(),
+                    );
+                    KeSetImportanceDpc(dpc, u32::from(HIGH_IMPORTANCE));
+                    KeSetTargetProcessorDpc(dpc, cpu as i8);
+                    KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+                }
             }
         }
-    }
-    // Run on the current processor under `seh::call` with `Guard::UndoGuards`
-    // covering `u32::from(locked)` thread guard (`GENERIC_CALL_LOCK`'s
-    // `WriteGuard` when acquired below `DISPATCH_LEVEL`) so an exception cannot
-    // unwind `dpcs`/`state` out from under remote CPUs or leak `DISPATCH_LEVEL`
-    // or `GENERIC_CALL_LOCK`.
-    let my_dpc = dpcs[me].as_mut_ptr();
-    let unwind_ctx = GenericCallUnwind {
-        state: &raw const state,
-        old_irql,
-        locked,
-    };
-    // SAFETY: local `KDPC`, `state`, and `unwind_ctx`; we are at DISPATCH_LEVEL.
-    unsafe {
-        seh::call(
-            routine as *const () as usize,
-            [
-                my_dpc.addr(),
-                context.addr(),
-                (&raw const state.done).addr(),
-                (&raw const state.sync).addr(),
-            ],
-            &Guard::UndoGuards {
-                undo: generic_call_unwind,
-                context: (&raw const unwind_ctx).cast_mut().cast(),
-                thread_guards: u32::from(locked),
-            },
-        );
-    }
-    state.exited.fetch_sub(1, Ordering::AcqRel);
-    while state.done.load(Ordering::Acquire) != 0 || state.exited.load(Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
-    }
-    GENERIC_CALL_ACTIVE.store(false, Ordering::Release);
-    irql::lower(old_irql);
+        // SAFETY: `me < active <= MAX_CPUS`; `frame.dpcs` is live in `drop_on_unwind`'s slot.
+        let my_dpc = unsafe { (*dpcs_base.add(me)).as_mut_ptr() };
+        // SAFETY: local `KDPC` and `frame.state` stay pinned by `drop_on_unwind`
+        // until `GenericCallFrame::drop` drains all remote CPUs.
+        unsafe {
+            seh::call(
+                routine as *const () as usize,
+                [
+                    my_dpc.addr(),
+                    context.addr(),
+                    (&raw const frame.state.done).addr(),
+                    (&raw const frame.state.sync).addr(),
+                ],
+                &Guard::Nothing,
+            );
+        }
+        frame.state.exited.fetch_sub(1, Ordering::AcqRel);
+        while frame.state.done.load(Ordering::Acquire) != 0
+            || frame.state.exited.load(Ordering::Acquire) != 0
+        {
+            core::hint::spin_loop();
+        }
+        GENERIC_CALL_ACTIVE.store(false, Ordering::Release);
+        frame.old_irql.set(None);
+        irql::lower(old_irql);
+    });
 }
 
 /// [`KeSignalCallDpcDone`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesignalcalldpcdone):

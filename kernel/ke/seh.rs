@@ -78,15 +78,6 @@ pub(crate) enum Guard {
         undo: unsafe fn(*mut c_void),
         context: *mut c_void,
     },
-    /// The call may be unwound; `undo(context)` is then called, once, when the
-    /// unwind passes and releases exactly `thread_guards` counted thread RAII
-    /// guard(s) (verifies `live - thread_guards == prev_covered` on entry and
-    /// `live == prev_covered` after `undo` on unwind).
-    UndoGuards {
-        undo: unsafe fn(*mut c_void),
-        context: *mut c_void,
-        thread_guards: u32,
-    },
     /// No driver's frame lies beneath this call, so no handler can: an
     /// exception that reaches it is unhandled, and the system stops as
     /// Windows does for where the call is made. Nothing is ever unwound
@@ -345,28 +336,6 @@ fn with_guard_accounting(routine: usize, guard: &Guard, invoke: impl FnOnce() ->
             assert_no_uncovered_guards("seh::call(Guard::Undo)", routine as u64);
             invoke()
         }
-        Guard::UndoGuards { thread_guards, .. } => {
-            let prev_thread = super::thread::unwind_covered();
-            let owned = *thread_guards;
-            if live < owned || live - owned != prev_thread {
-                kd::bugcheck(format_args!(
-                    "seh::call(Guard::UndoGuards(thread_guards={owned})) to {routine:#x} with uncovered thread RAII guard(s) (live={live}, covered={prev_thread})",
-                ));
-            }
-            if pinned {
-                let spin_covered = super::percpu::PerCpu::spin_guard_covered();
-                if spin_live != spin_covered {
-                    kd::bugcheck(format_args!(
-                        "seh::call(Guard::UndoGuards) to {routine:#x} with {} uncovered SpinLock guard(s) (live={spin_live}, covered={spin_covered})",
-                        spin_live.saturating_sub(spin_covered),
-                    ));
-                }
-            }
-            let _ = super::thread::swap_unwind_covered(live);
-            let r = invoke();
-            super::thread::swap_unwind_covered(prev_thread.min(super::thread::live_guards()));
-            r
-        }
         Guard::Base(_) => {
             let prev_thread = super::thread::swap_unwind_covered(live);
             let prev_spin = pinned.then(|| {
@@ -544,6 +513,27 @@ impl<F: DriverAbi> DriverCall for DriverFn<F> {
         let raw = unsafe { call(addr, packed, guard) };
         Some(F::Out::from_reg(raw))
     }
+}
+
+/// Invoke a driver routine behind a non-unwinding [`Guard::Base`] barrier.
+///
+/// Any unhandled exception raised inside `routine` bugchecks immediately in
+/// `guard_handler` (and Pass-2 unwinds targeting past `Guard::Base` bugcheck
+/// `STATUS_INVALID_UNWIND_TARGET`), so no exception can ever unwind into the
+/// caller's Rust frame. Marked `#[inline(never)]` under `unwind_audit` so its
+/// destructor-free frame separates the `Guard::Base` barrier from caller locals.
+///
+/// # Safety
+/// `routine` is a valid C/system-ABI entry point accepting `args`.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+pub(crate) unsafe fn call_base<A: CallArgs>(
+    routine: usize,
+    args: A,
+    unhandled: Unhandled,
+) -> usize {
+    let guard = Guard::Base(unhandled);
+    // SAFETY: per caller contract; `Guard::Base` forbids unwinding past this frame.
+    unsafe { call(routine, args, &guard) }
 }
 
 /// Run `work(&guards)` behind an SEH [`Guard::Undo`] frame so `guards` is
@@ -808,9 +798,7 @@ pub(crate) unsafe extern "C" fn guard_handler(
         )
     };
     match guard {
-        Some(Guard::Undo { undo, context } | Guard::UndoGuards { undo, context, .. })
-            if unwinding =>
-        {
+        Some(Guard::Undo { undo, context }) if unwinding => {
             if !dispatcher.is_null() {
                 // SAFETY: recording `ScopeIndex = 1` before invoking `undo`
                 // ensures a collided unwind taking over this frame never runs
@@ -820,11 +808,6 @@ pub(crate) unsafe extern "C" fn guard_handler(
                 }
                 // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
                 unsafe { (&raw mut (*dispatcher).ScopeIndex).write(1) };
-            }
-            if let Some(Guard::UndoGuards { thread_guards, .. }) = guard {
-                let prev = super::thread::unwind_covered();
-                let expected = prev.saturating_sub(*thread_guards);
-                super::thread::swap_unwind_covered(expected.min(super::thread::live_guards()));
             }
             // SAFETY: what the caller asked to have done once on unwind.
             unsafe { undo(*context) };
@@ -1837,7 +1820,7 @@ unsafe extern "C" fn nk_probe_for_write(
 /// tables). Never enabled in booted or shipped kernel images.
 #[cfg(feature = "unwind_audit")]
 #[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3(
+pub(crate) extern "C" fn __CxxFrameHandler3(
     _record: usize,
     _frame: u64,
     _context: usize,

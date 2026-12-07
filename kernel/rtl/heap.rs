@@ -267,144 +267,157 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let mut sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
+    let sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
         .then(crate::ps::session::current_session_ref)
         .flatten();
-    // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
-    let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
-    let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
-    let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
-        return core::ptr::null_mut();
-    };
-    let mut guard = heap.backing.lock();
-    match &mut *guard {
-        HeapBacking::Pool(ptrs) => {
-            if ptrs.try_reserve(1).is_err() {
-                return core::ptr::null_mut();
-            }
-            let ptr = if zero {
-                pool::alloc_zeroed(alloc_size, HEAP_TAG)
-            } else {
-                pool::alloc(alloc_size, HEAP_TAG)
-            };
-            if !ptr.is_null() {
-                ptrs.push(ptr.addr());
-            }
-            ptr.cast()
+    crate::ke::seh::drop_on_unwind(sess, |sess| {
+        // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
+        let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
+        let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
+        let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
+            return core::ptr::null_mut();
+        };
+        enum Step {
+            Done(*mut c_void),
+            Commit {
+                commit_fn: DriverFn<CommitRoutine>,
+                base_addr: usize,
+                old_committed: usize,
+                new_committed: usize,
+            },
         }
-        HeapBacking::Region(_) => loop {
-            let HeapBacking::Region(reg) = &mut *guard else {
-                return core::ptr::null_mut();
-            };
-            // 1. Check free list (first-fit).
-            if let Some(pos) = reg.free_list.iter().position(|f| f.size >= alloc_size) {
-                if reg.live.try_reserve(1).is_err() {
-                    return core::ptr::null_mut();
+        loop {
+            let step = {
+                let mut guard = heap.backing.lock();
+                match &mut *guard {
+                    HeapBacking::Pool(ptrs) => {
+                        if ptrs.try_reserve(1).is_err() {
+                            return core::ptr::null_mut();
+                        }
+                        let ptr = if zero {
+                            pool::alloc_zeroed(alloc_size, HEAP_TAG)
+                        } else {
+                            pool::alloc(alloc_size, HEAP_TAG)
+                        };
+                        if !ptr.is_null() {
+                            ptrs.push(ptr.addr());
+                        }
+                        Step::Done(ptr.cast())
+                    }
+                    HeapBacking::Region(reg) => {
+                        // 1. Check free list (first-fit).
+                        if let Some(pos) = reg.free_list.iter().position(|f| f.size >= alloc_size) {
+                            if reg.live.try_reserve(1).is_err() {
+                                return core::ptr::null_mut();
+                            }
+                            let span = reg.free_list.swap_remove(pos);
+                            if span.size > alloc_size {
+                                insert_free_span_coalesced(
+                                    &mut reg.free_list,
+                                    span.offset + alloc_size,
+                                    span.size - alloc_size,
+                                );
+                            }
+                            reg.live.push(AllocSpan {
+                                offset: span.offset,
+                                size: alloc_size,
+                            });
+                            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
+                                reg.base + span.offset,
+                            );
+                            if zero {
+                                // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
+                                unsafe { ptr.write_bytes(0, alloc_size) };
+                            }
+                            Step::Done(ptr.cast())
+                        } else {
+                            // 2. Bump from cursor; commit if crossing `committed`.
+                            let Some(offset) = align_up(reg.cursor, ALIGN) else {
+                                return core::ptr::null_mut();
+                            };
+                            let Some(end) = offset.checked_add(alloc_size) else {
+                                return core::ptr::null_mut();
+                            };
+                            if end > reg.reserved {
+                                return core::ptr::null_mut();
+                            }
+                            let need_commit = if end > reg.committed {
+                                let new_committed = align_up(end, 0x1000)
+                                    .map_or(reg.reserved, |n| n.min(reg.reserved));
+                                if reg.commit_routine.addr().is_some() {
+                                    Some(Step::Commit {
+                                        commit_fn: reg.commit_routine,
+                                        base_addr: reg.base,
+                                        old_committed: reg.committed,
+                                        new_committed,
+                                    })
+                                } else {
+                                    reg.committed = new_committed;
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(commit_step) = need_commit {
+                                commit_step
+                            } else {
+                                if reg.live.try_reserve(1).is_err() {
+                                    return core::ptr::null_mut();
+                                }
+                                reg.cursor = end;
+                                reg.live.push(AllocSpan {
+                                    offset,
+                                    size: alloc_size,
+                                });
+                                let ptr =
+                                    core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset);
+                                if zero {
+                                    // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
+                                    unsafe { ptr.write_bytes(0, alloc_size) };
+                                }
+                                Step::Done(ptr.cast())
+                            }
+                        }
+                    }
                 }
-                let span = reg.free_list.swap_remove(pos);
-                if span.size > alloc_size {
-                    insert_free_span_coalesced(
-                        &mut reg.free_list,
-                        span.offset + alloc_size,
-                        span.size - alloc_size,
-                    );
-                }
-                reg.live.push(AllocSpan {
-                    offset: span.offset,
-                    size: alloc_size,
-                });
-                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(reg.base + span.offset);
-                if zero {
-                    // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
-                    unsafe { ptr.write_bytes(0, alloc_size) };
-                }
-                return ptr.cast();
-            }
-            // 2. Bump from cursor; commit if crossing `committed`.
-            let Some(offset) = align_up(reg.cursor, ALIGN) else {
-                return core::ptr::null_mut();
             };
-            let Some(end) = offset.checked_add(alloc_size) else {
-                return core::ptr::null_mut();
-            };
-            if end > reg.reserved {
-                return core::ptr::null_mut();
-            }
-            if end > reg.committed {
-                let new_committed =
-                    align_up(end, 0x1000).map_or(reg.reserved, |n| n.min(reg.reserved));
-                let commit_fn = reg.commit_routine;
-                let base_addr = reg.base;
-                let old_committed = reg.committed;
-                let commit_delta = new_committed - old_committed;
-                if commit_fn.addr().is_some() {
-                    // Release lock before invoking caller's CommitRoutine
-                    // (which runs at PASSIVE_LEVEL, e.g. `MmCommitSessionMappedView`),
-                    // then re-acquire and retry from the top of the loop so
-                    // concurrent allocators advancing `cursor` never cause a
-                    // spurious OOM while reserved space remains.
-                    drop(guard);
+            match step {
+                Step::Done(ptr) => return ptr,
+                Step::Commit {
+                    commit_fn,
+                    base_addr,
+                    old_committed,
+                    new_committed,
+                } => {
                     let mut commit_addr =
                         core::ptr::with_exposed_provenance_mut::<c_void>(base_addr + old_committed);
-                    let mut commit_sz = commit_delta;
+                    let mut commit_sz = new_committed - old_committed;
                     let base_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(base_addr);
-                    /// # Safety
-                    /// `ctx` points to `sess` on `RtlAllocateHeap`'s stack during SEH unwind.
-                    unsafe fn drop_session_slot(ctx: *mut c_void) {
-                        // SAFETY: `ctx` points to `sess` on `RtlAllocateHeap`'s
-                        // frame, which is being unwound so normal drop will not run.
-                        let slot =
-                            unsafe { &mut *ctx.cast::<Option<crate::ps::session::SessionRef>>() };
-                        drop(slot.take());
-                    }
-                    let seh_guard = if sess.is_some() {
-                        Guard::Undo {
-                            undo: drop_session_slot,
-                            context: (&raw mut sess).cast(),
-                        }
-                    } else {
-                        Guard::Nothing
-                    };
                     // SAFETY: invoking caller-supplied `CommitRoutine` through SEH
-                    // trampoline at caller IRQL; `guard` was dropped and `sess` is
-                    // covered by `seh_guard`.
+                    // trampoline at caller IRQL; `heap.backing` lock was dropped
+                    // before leaving the inner scope and `sess` is covered by
+                    // the enclosing `drop_on_unwind`.
                     let st = unsafe {
                         commit_fn
                             .call(
                                 (base_ptr, &raw mut commit_addr, &raw mut commit_sz),
-                                &seh_guard,
+                                &Guard::Nothing,
                             )
                             .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
                     };
                     if !nt_success(st) {
                         return core::ptr::null_mut();
                     }
-                    guard = heap.backing.lock();
+                    let mut guard = heap.backing.lock();
                     if let HeapBacking::Region(reg) = &mut *guard
                         && new_committed > reg.committed
                     {
                         reg.committed = new_committed;
                     }
-                    continue;
                 }
-                reg.committed = new_committed;
             }
-            if reg.live.try_reserve(1).is_err() {
-                return core::ptr::null_mut();
-            }
-            reg.cursor = end;
-            reg.live.push(AllocSpan {
-                offset,
-                size: alloc_size,
-            });
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset);
-            if zero {
-                // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
-                unsafe { ptr.write_bytes(0, alloc_size) };
-            }
-            return ptr.cast();
-        },
-    }
+        }
+    })
 }
 
 /// [`RtlFreeHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfreeheap):

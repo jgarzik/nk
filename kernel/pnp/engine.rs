@@ -1003,10 +1003,10 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
             if add.is_null() {
                 STATUS_NOT_SUPPORTED
             } else {
-                seh::call(
+                seh::call_base(
                     add as usize,
                     [driver.addr(), pdo_addr, 0, 0],
-                    &Guard::Base(Unhandled::SystemThread),
+                    Unhandled::SystemThread,
                 ) as u32 as NTSTATUS
             }
         };

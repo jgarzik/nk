@@ -123,7 +123,7 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
     if raw.is_null() {
         return STATUS_SUCCESS;
     }
-    let mut sess_slot: Option<super::session::SessionRef> =
+    let sess_slot: Option<super::session::SessionRef> =
         if crate::mm::session::is_session_address(raw.addr() as u64) {
             let Some(sess) = super::session::current_session_ref() else {
                 return STATUS_SUCCESS;
@@ -135,31 +135,9 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
         } else {
             None
         };
-    if sess_slot.is_some() {
-        /// # Safety
-        /// `ctx` points to `sess_slot` on `invoke_callout`'s live stack frame.
-        unsafe fn drop_session_ref(ctx: *mut c_void) {
-            // SAFETY: `ctx` points to `sess_slot` on `invoke_callout`'s stack frame.
-            let slot = unsafe { &mut *ctx.cast::<Option<super::session::SessionRef>>() };
-            drop(slot.take());
-        }
-        let guard = crate::ke::seh::Guard::Undo {
-            undo: drop_session_ref,
-            context: (&raw mut sess_slot).cast(),
-        };
-        // SAFETY: `raw` is a registered `Win32CalloutFn`; `sess_slot` outlives
-        // `seh::call` and `drop_session_ref` runs on SEH unwind.
-        let st = unsafe {
-            crate::ke::seh::call(
-                raw as usize,
-                [0, callout_type as usize, params as usize, 0],
-                &guard,
-            ) as NTSTATUS
-        };
-        drop(sess_slot.take());
-        st
-    } else {
-        // SAFETY: `raw` is a registered `Win32CalloutFn` per caller contract.
+    crate::ke::seh::drop_on_unwind(sess_slot, |_| {
+        // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
+        // is owned by `drop_on_unwind` across the callout.
         unsafe {
             crate::ke::seh::call(
                 raw as usize,
@@ -167,7 +145,7 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
                 &crate::ke::seh::Guard::Nothing,
             ) as NTSTATUS
         }
-    }
+    })
 }
 
 /// Convert the current thread (and its owning process, if not yet converted)

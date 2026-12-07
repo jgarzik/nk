@@ -266,7 +266,7 @@ impl Reader for Registry {
 }
 
 /// Everything a query holds while a routine of the driver's runs.
-struct Run {
+struct RunState {
     /// The key the call names, counted as open: it stays the key it
     /// is, whatever the routine does to it.
     key: KeyId,
@@ -276,30 +276,27 @@ struct Run {
     lent: *mut u8,
 }
 
-/// Give back what a query holds: at its end, or when the call into a
-/// routine is unwound, as that call's guard.
-///
-/// # Safety
-/// `run` is a `Run` in a pool block of its own, given back nowhere
-/// else.
-unsafe fn release(run: *mut c_void) {
-    let run = run.cast::<Run>();
-    // SAFETY: per the contract. What the run names is read before the
-    // run is dropped; the blocks are the pool's, allocated by this
-    // file.
-    unsafe {
-        let (key, lent) = ((*run).key, (*run).lent);
-        run.drop_in_place();
-        for block in [lent, run.cast()] {
-            if !block.is_null()
-                && let Err(error) = pool::free(block)
-            {
-                crate::kd::bugcheck(format_args!("a query table's block: {error:?}"));
-            }
+impl RunState {
+    fn free_lent(&mut self) {
+        let lent = core::mem::replace(&mut self.lent, core::ptr::null_mut());
+        if !lent.is_null()
+            // SAFETY: pool block is uniquely owned and no longer referenced.
+            && let Err(error) = unsafe { pool::free(lent) }
+        {
+            crate::kd::bugcheck(format_args!("a query routine's value: {error:?}"));
         }
-        HIVE.lock().closed(key);
     }
 }
+
+impl Drop for RunState {
+    fn drop(&mut self) {
+        self.free_lent();
+        HIVE.lock().closed(self.key);
+    }
+}
+
+/// Interior-mutable wrapper over [`RunState`] owned by [`crate::ke::seh::drop_on_unwind`].
+struct Run(core::cell::RefCell<RunState>);
 
 /// A query routine's arguments.
 struct RoutineCall {
@@ -510,16 +507,15 @@ unsafe fn act(
 /// Work through the table of `run`.
 ///
 /// # Safety
-/// `run` is a `Run` no one else has; its rows are a table as [`act`]
-/// takes it, and their routines are routines that may be called now.
-unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
+/// `run`'s rows are a table as [`act`] takes it, their routines may be called
+/// now, and `run` is owned by an enclosing `seh::drop_on_unwind`.
+unsafe fn work(run: &Run, context: *mut c_void) -> NTSTATUS {
     let mut done = Ok(());
     loop {
         let rest = {
-            // SAFETY: per the contract. The borrow ends with this
-            // block, before any routine is called: a call that is
-            // unwound gives the run back with nothing borrowed from it.
-            let state = unsafe { &mut *run };
+            // The `RefMut` borrow ends with this block, before any routine is
+            // called, so no guard or borrow is live across `call.routine.call`.
+            let state = &mut *run.0.borrow_mut();
             let mut registry = Registry(state.key);
             let next = state.query.next(&state.rows, &mut registry, done);
             match next {
@@ -538,14 +534,9 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
         done = match rest {
             Rest::Done(result) => result,
             Rest::Call(call) => {
-                let guard = Guard::Undo {
-                    undo: release,
-                    context: run.cast(),
-                };
                 // SAFETY: per the contract, the routine may be called with its
-                // six arguments. If the call is unwound the guard releases the
-                // run, and this frame and those above it in this file hold
-                // nothing else.
+                // six arguments. If the call is unwound the enclosing
+                // `drop_on_unwind` drops `Run` (freeing `lent` and closing `key`).
                 let status = unsafe {
                     call.routine
                         .call(
@@ -557,19 +548,11 @@ unsafe fn work(run: *mut Run, context: *mut c_void) -> NTSTATUS {
                                 call.context,
                                 call.entry_context,
                             ),
-                            &guard,
+                            &Guard::Nothing,
                         )
                         .unwrap_or(STATUS_SUCCESS)
                 };
-                // SAFETY: per the contract; the routine has returned,
-                // and what it was lent is taken back.
-                let lent = unsafe { core::mem::replace(&mut (*run).lent, core::ptr::null_mut()) };
-                if !lent.is_null()
-                    // SAFETY: pool block is uniquely owned and no longer referenced.
-                    && let Err(error) = unsafe { pool::free(lent) }
-                {
-                    crate::kd::bugcheck(format_args!("a query routine's value: {error:?}"));
-                }
+                run.0.borrow_mut().free_lent();
                 if nt_success(status) {
                     Ok(())
                 } else {
@@ -679,30 +662,21 @@ unsafe fn query_table(
         Err(status) => return status,
     };
     // SAFETY: per the contract.
-    let copied = unsafe { rows(table) };
-    let run = pool::alloc(size_of::<Run>(), TAG).cast::<Run>();
-    let (Some(rows), false) = (copied, run.is_null()) else {
-        if !run.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(run.cast()) }.ok();
-        }
+    let Some(rows) = (unsafe { rows(table) }) else {
         HIVE.lock().closed(key);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: a fresh block of a `Run`'s size, aligned as the pool
-    // aligns; from here on the run owns the copies and the key's
-    // count, and `release` gives them back, here or as a guard.
-    unsafe {
-        run.write(Run {
-            key,
-            rows: Rows(rows),
-            query: Query::new(),
-            lent: core::ptr::null_mut(),
-        });
-        let status = work(run, context);
-        release(run.cast());
-        status
-    }
+    let run = Run(core::cell::RefCell::new(RunState {
+        key,
+        rows: Rows(rows),
+        query: Query::new(),
+        lent: core::ptr::null_mut(),
+    }));
+    let call_work = |run: &Run| {
+        // SAFETY: per the contract; `run` is owned by `drop_on_unwind`.
+        unsafe { work(run, context) }
+    };
+    crate::ke::seh::drop_on_unwind(run, call_work)
 }
 
 /// [`RtlQueryRegistryValues`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):

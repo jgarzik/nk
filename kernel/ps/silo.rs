@@ -611,33 +611,15 @@ pub(crate) fn init() {
     unsafe { MONITORS.init() };
 }
 
-/// Release the monitors' mutex when an exception unwinds a monitor callback.
+/// Call a monitor's callback for the host silo while the caller holds
+/// `MONITORS` covered by `seh::drop_on_unwind`.
 ///
 /// # Safety
-/// The calling thread holds `MONITORS` and `ctx` encodes the unwound guard's
-/// `entered_rank` flag (`0` = false, non-zero = true).
-unsafe fn unlock_monitors_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe { MONITORS.unlock_for_unwind(!ctx.is_null()) };
-}
-
-/// Call a monitor's callback for the host silo, with the monitors'
-/// mutex held.
-///
-/// # Safety
-/// `routine` is the driver's callback; the calling thread holds `MONITORS`
-/// via `guard`.
-unsafe fn call_monitor(
-    routine: usize,
-    guard: &crate::ex::pushlock::RankedMutexGuard<'_>,
-) -> NTSTATUS {
-    let guard = Guard::UndoGuards {
-        undo: unlock_monitors_unwind,
-        context: core::ptr::without_provenance_mut(usize::from(guard.entered_rank())),
-        thread_guards: 1,
-    };
-    // SAFETY: per the contract; the host silo is the null argument.
-    unsafe { seh::call(routine, [0, 0, 0, 0], &guard) as NTSTATUS }
+/// `routine` is the driver's callback; `MONITORS` is held and SEH-covered.
+unsafe fn call_monitor(routine: usize) -> NTSTATUS {
+    // SAFETY: per the contract; the host silo is the null argument, and
+    // `MONITORS` is covered by the enclosing `seh::drop_on_unwind`.
+    unsafe { seh::call(routine, [0, 0, 0, 0], &Guard::Nothing) as NTSTATUS }
 }
 
 /// [`PsRegisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psregistersilomonitor):
@@ -731,40 +713,39 @@ pub(crate) unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void
 /// `PASSIVE_LEVEL`.
 pub(crate) unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
     let monitor = monitor.cast::<Monitor>();
-    let guard = MONITORS.lock();
-    // SAFETY: per the contract; the monitor is NK's own memory, and its
-    // state belongs to the mutex. The callbacks are the driver's, given
-    // to be called for a silo; nothing of the monitor is borrowed
-    // across them.
-    let status = unsafe {
-        let Monitor {
-            started,
-            monitor_host,
-            create,
-            terminate,
-            ..
-        } = monitor.read();
-        if started || create == 0 {
-            STATUS_SUCCESS
-        } else {
-            let created = if monitor_host {
-                call_monitor(create, &guard)
-            } else {
-                STATUS_SUCCESS
-            };
-            if created >= 0 {
-                (&raw mut (*monitor).started).write(true);
+    seh::drop_on_unwind(MONITORS.lock(), |_guard| {
+        // SAFETY: per the contract; the monitor is NK's own memory, and its
+        // state belongs to the mutex. The callbacks are the driver's, given
+        // to be called for a silo; nothing of the monitor is borrowed
+        // across them.
+        unsafe {
+            let Monitor {
+                started,
+                monitor_host,
+                create,
+                terminate,
+                ..
+            } = monitor.read();
+            if started || create == 0 {
                 STATUS_SUCCESS
             } else {
-                if terminate != 0 {
-                    call_monitor(terminate, &guard);
+                let created = if monitor_host {
+                    call_monitor(create)
+                } else {
+                    STATUS_SUCCESS
+                };
+                if created >= 0 {
+                    (&raw mut (*monitor).started).write(true);
+                    STATUS_SUCCESS
+                } else {
+                    if terminate != 0 {
+                        call_monitor(terminate);
+                    }
+                    created
                 }
-                created
             }
         }
-    };
-    drop(guard);
-    status
+    })
 }
 
 /// [`PsUnregisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psunregistersilomonitor):
@@ -778,25 +759,25 @@ pub(crate) unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTST
 /// again; the caller is at `PASSIVE_LEVEL`.
 pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     let monitor = monitor.cast::<Monitor>();
-    let guard = MONITORS.lock();
-    // SAFETY: per the contract, as in `PsStartSiloMonitor`.
-    let (monitor_host, slot) = unsafe {
-        let Monitor {
-            started,
-            monitor_host,
-            slot,
-            terminate,
-            ..
-        } = monitor.read();
-        if started {
-            (&raw mut (*monitor).started).write(false);
-            if terminate != 0 && monitor_host {
-                call_monitor(terminate, &guard);
+    let (monitor_host, slot) = seh::drop_on_unwind(MONITORS.lock(), |_guard| {
+        // SAFETY: per the contract, as in `PsStartSiloMonitor`.
+        unsafe {
+            let Monitor {
+                started,
+                monitor_host,
+                slot,
+                terminate,
+                ..
+            } = monitor.read();
+            if started {
+                (&raw mut (*monitor).started).write(false);
+                if terminate != 0 && monitor_host {
+                    call_monitor(terminate);
+                }
             }
+            (monitor_host, slot)
         }
-        (monitor_host, slot)
-    };
-    drop(guard);
+    });
     if monitor_host {
         let held = core::mem::replace(
             &mut HOST.lock().contexts[slot as usize],

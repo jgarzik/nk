@@ -739,18 +739,21 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
     unsafe { report_target_change(physical_device_object, notification_structure) }
 }
 
-/// Release `Report`'s device reference and pool block if the reporter's
-/// completion callback unwinds via SEH.
-///
-/// # Safety
-/// `ctx` points to the live `Report` pool block.
-unsafe fn free_report_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe {
-        let block = ctx.cast::<u8>();
-        let device = (*ctx.cast::<Report>()).device;
-        object::dereference(device as *mut u8);
-        pool::free(block).ok();
+/// RAII owner for a `Report` pool block and its referenced PDO across
+/// target-device notification delivery and reporter completion callbacks.
+struct ReportGuard {
+    block: *mut u8,
+    device: usize,
+}
+
+impl Drop for ReportGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.device` holds the +1 OB reference taken in `report`
+        // and `self.block` is the uniquely owned pool allocation.
+        unsafe {
+            object::dereference(self.device as *mut u8);
+            pool::free(self.block).ok();
+        }
     }
 }
 
@@ -760,37 +763,39 @@ unsafe fn free_report_unwind(ctx: *mut c_void) {
 /// `parameter` is the report's block.
 unsafe extern "C" fn deliver(parameter: *mut c_void) {
     let block = parameter.cast::<u8>();
-    // SAFETY: per the contract; the copy is the kernel's, handed to each
-    // callback in turn.
-    unsafe {
+    // SAFETY: per the contract; `block` starts with a `Report` followed by the
+    // copied notification payload.
+    let (device, callback, context, copy) = unsafe {
         let report = block.cast::<Report>();
-        let device = (*report).device;
-        let copy = block
-            .add(size_of::<Report>())
-            .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>();
-        let targets: Vec<(u64, usize)> = REGISTRATIONS
-            .lock()
-            .iter()
-            .filter(|r| {
-                r.category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE && r.target == device && !r.gone
-            })
-            .map(|r| (r.id, r.file))
-            .collect();
-        for (id, file) in targets {
-            (&raw mut (*copy).FileObject).write_unaligned(file as *mut _);
+        (
+            (*report).device,
+            (*report).callback,
+            (*report).context,
+            block
+                .add(size_of::<Report>())
+                .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>(),
+        )
+    };
+    let targets: Vec<(u64, usize)> = REGISTRATIONS
+        .lock()
+        .iter()
+        .filter(|r| {
+            r.category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE && r.target == device && !r.gone
+        })
+        .map(|r| (r.id, r.file))
+        .collect();
+    let owner = (ReportGuard { block, device }, targets);
+    seh::drop_on_unwind(owner, |(_, targets)| {
+        for &(id, file) in targets {
+            // SAFETY: `copy` points into the live `ReportGuard` pool block.
+            unsafe { (&raw mut (*copy).FileObject).write_unaligned(file as *mut _) };
             call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.cast());
         }
-        let (callback, context) = ((*report).callback, (*report).context);
         if callback != 0 {
-            let guard = Guard::Undo {
-                undo: free_report_unwind,
-                context: block.cast(),
-            };
-            // SAFETY: the reporter's routine, called at `PASSIVE_LEVEL`
-            // with its context. `guard` frees `block` and derefs `device` on unwind.
-            seh::call(callback, [context, 0, 0, 0], &guard);
+            // SAFETY: the reporter's routine, called at `PASSIVE_LEVEL` with
+            // its context; `ReportGuard` and `targets` are covered by
+            // `drop_on_unwind`.
+            unsafe { seh::call(callback, [context, 0, 0, 0], &Guard::Nothing) };
         }
-        object::dereference(device as *mut u8);
-        pool::free(block).ok();
-    }
+    });
 }

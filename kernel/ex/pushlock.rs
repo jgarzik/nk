@@ -334,31 +334,6 @@ impl RankedMutex {
             _not_send: core::marker::PhantomData,
         }
     }
-
-    /// Release a hold from an SEH `Guard::Undo` unwind handler whose Rust stack
-    /// frame (and `RankedMutexGuard::drop`) is being unwound past.
-    ///
-    /// # Safety
-    /// The calling thread holds this mutex and `entered_rank` matches the
-    /// unwound [`RankedMutexGuard`]'s rank-entry flag.
-    pub(crate) unsafe fn unlock_for_unwind(&self, entered_rank: bool) {
-        crate::ke::thread::guard_leave();
-        // SAFETY: per the contract.
-        unsafe { crate::ke::mutex::KeReleaseMutex(self.mutant.get().cast(), 0) };
-        if entered_rank {
-            leave_passive_rank(self.mutant.get().addr());
-        }
-    }
-}
-
-impl RankedMutexGuard<'_> {
-    /// Whether this guard recorded the passive rank entry (true on outermost
-    /// acquisition, false on recursive re-entry). Needed when pairing with
-    /// [`RankedMutex::unlock_for_unwind`] across an SEH boundary.
-    #[inline]
-    pub(crate) fn entered_rank(&self) -> bool {
-        self.entered_rank
-    }
 }
 
 impl Drop for RankedMutexGuard<'_> {
@@ -600,20 +575,6 @@ impl<T> PushLock<T> {
     /// safe at any IRQL, e.g., inside `Drop`).
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
-    }
-
-    /// Release an exclusive hold from an SEH `Guard::Undo` unwind handler whose
-    /// Rust stack frame (and `WriteGuard::drop`) is being unwound past.
-    ///
-    /// # Safety
-    /// The calling thread holds an exclusive `WriteGuard` on `self` whose
-    /// `Drop` will not run because SEH is unwinding past its frame.
-    pub(crate) unsafe fn unlock_for_unwind(&self) {
-        crate::ke::thread::guard_leave();
-        // SAFETY: per the contract.
-        unsafe { release(self.lock_ptr(), pushlock::release_exclusive) };
-        self.leave_rank();
-        self.leave_region();
     }
 }
 

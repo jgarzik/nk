@@ -14,16 +14,16 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 987
-unsafe_stmts = 12041
+interior_unsafe_fn = 979
+unsafe_stmts = 12014
 safe_fn_raw_ptr = 214
 unsafe_impl_send_sync = 62
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 584
+per_the_contract_interior = 576
 mode_lowering = 0
 dot_body = 0
-provenance = 195
+provenance = 194
 ignored_user_params = 0
 atomics = 150
 seq_cst = 71
@@ -80,13 +80,13 @@ atomics = 3
 seq_cst = 0
 
 [subsystems.cm]
-interior_unsafe_fn = 16
-unsafe_stmts = 112
+interior_unsafe_fn = 15
+unsafe_stmts = 102
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 20
+per_the_contract_interior = 18
 mode_lowering = 0
 dot_body = 0
 provenance = 2
@@ -110,13 +110,13 @@ atomics = 3
 seq_cst = 0
 
 [subsystems.ex]
-interior_unsafe_fn = 52
-unsafe_stmts = 669
+interior_unsafe_fn = 50
+unsafe_stmts = 667
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 44
+per_the_contract_interior = 42
 mode_lowering = 0
 dot_body = 0
 provenance = 12
@@ -206,7 +206,7 @@ safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 86
+per_the_contract_interior = 85
 mode_lowering = 0
 dot_body = 0
 provenance = 10
@@ -260,13 +260,13 @@ atomics = 4
 seq_cst = 14
 
 [subsystems.pnp]
-interior_unsafe_fn = 24
-unsafe_stmts = 348
+interior_unsafe_fn = 23
+unsafe_stmts = 339
 safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 17
+per_the_contract_interior = 16
 mode_lowering = 0
 dot_body = 0
 provenance = 5
@@ -290,16 +290,16 @@ atomics = 3
 seq_cst = 0
 
 [subsystems.ps]
-interior_unsafe_fn = 25
-unsafe_stmts = 480
+interior_unsafe_fn = 22
+unsafe_stmts = 475
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 8
+per_the_contract_interior = 6
 mode_lowering = 0
 dot_body = 0
-provenance = 49
+provenance = 48
 ignored_user_params = 0
 atomics = 12
 seq_cst = 3
@@ -320,8 +320,8 @@ atomics = 0
 seq_cst = 0
 
 [subsystems.rtl]
-interior_unsafe_fn = 53
-unsafe_stmts = 1513
+interior_unsafe_fn = 52
+unsafe_stmts = 1512
 safe_fn_raw_ptr = 12
 unsafe_impl_send_sync = 0
 missing_invariants = 0
