@@ -6,10 +6,10 @@
 use super::PAGE_SIZE;
 use crate::ex::pushlock::PushLock;
 use crate::io::{file, paging};
-use crate::ob::object;
+use crate::ob::object::ObRef;
 use crate::svc::capture::Requestor;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pagefile::{MAX_PAGEFILES, PagefileError, PagefilePool, PagefileStats};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
@@ -41,10 +41,12 @@ struct SwapMdl {
 }
 
 struct ActivePagefile {
+    /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs; declared before
+    /// `_handle` so the extra pointer reference drops before the private
+    /// kernel handle closes.
+    file: ObRef<FILE_OBJECT>,
     /// Kernel handle keeping `ShareAccess = 0` and EOF live until closed.
     _handle: file::KernelFile,
-    /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs.
-    file: *mut FILE_OBJECT,
     /// NT path passed to `NtCreatePagingFile` (for `SystemPageFileInformation`).
     name: alloc::vec::Vec<u16>,
 }
@@ -56,12 +58,6 @@ pub struct PagefileInfo {
     pub peak_used_pages: u32,
     pub name: alloc::vec::Vec<u16>,
 }
-
-// SAFETY: `FILE_OBJECT` pointers are reference-counted kernel objects shared
-// across threads and guarded by `PAGEFILES`.
-unsafe impl Send for ActivePagefile {}
-// SAFETY: as above.
-unsafe impl Sync for ActivePagefile {}
 
 struct PagefileState {
     pool: PagefilePool,
@@ -76,8 +72,6 @@ static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
     },
 );
 
-// ATOMIC(stat): fast-path pagefile presence hint
-static HAS_PAGEFILE: AtomicBool = AtomicBool::new(false);
 // ATOMIC(stat): total configured pagefile page count for commit limit
 static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
 // ATOMIC(stat): cumulative swapped-out page counter
@@ -87,7 +81,7 @@ static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
 
 /// Fast lock-free check whether at least one paging file is active.
 pub fn has_pagefile() -> bool {
-    HAS_PAGEFILE.load(Ordering::Acquire)
+    TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire) != 0
 }
 
 /// Lock-free total page capacity across all active OS paging files (in 4 KiB pages).
@@ -132,14 +126,14 @@ pub fn query_info() -> alloc::vec::Vec<PagefileInfo> {
 /// first active paging file's `FILE_OBJECT` (used by `fat.pagefile` selftest).
 #[allow(dead_code)]
 pub fn verify_fsrtl_recognized() -> bool {
-    let Some(file_ptr) = ref_pagefile_object(0) else {
+    let Some(file_ref) = ref_pagefile_object(0) else {
         return false;
     };
-    // SAFETY: `file_ptr` is a referenced `FILE_OBJECT`.
+    let file_ptr = file_ref.as_ptr();
+    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live across both checks.
     let (a, b) = unsafe {
         let r1 = crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast());
         let r2 = crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast());
-        object::dereference(file_ptr.cast());
         (r1, r2)
     };
     a != 0 && b != 0
@@ -169,7 +163,11 @@ pub unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
         return false;
     }
     let state = PAGEFILES.read();
-    state.files.iter().flatten().any(|pf| pf.file == file_obj)
+    state
+        .files
+        .iter()
+        .flatten()
+        .any(|pf| pf.file.as_ptr() == file_obj)
 }
 
 /// Create and activate a disk-backed paging file at NT path `name` with size
@@ -231,6 +229,9 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         Ok(v) => v,
         Err(st) => return st,
     };
+    let Ok(name_vec) = crate::rt::try_clone_slice(name) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let mut state = PAGEFILES.lock();
     let pf_index = match state.pool.add_pagefile(min_pages, max_pages, priority) {
         Ok(idx) => idx,
@@ -243,14 +244,12 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
             };
         }
     };
-    let file_ptr = file_ob.into_typed_raw();
     state.files[pf_index as usize] = Some(ActivePagefile {
+        file: file_ob,
         _handle: kf,
-        file: file_ptr,
-        name: name.to_vec(),
+        name: name_vec,
     });
     TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
-    HAS_PAGEFILE.store(true, Ordering::Release);
     STATUS_SUCCESS
 }
 
@@ -288,13 +287,11 @@ pub fn free_slot(pf_index: u8, page_offset: u32) {
     let _ = PAGEFILES.lock().pool.free_slot(pf_index, page_offset);
 }
 
-/// Obtain a referenced `FILE_OBJECT` pointer for `pf_index` (released by caller).
-fn ref_pagefile_object(pf_index: u8) -> Option<*mut FILE_OBJECT> {
+/// Obtain a counted `ObRef<FILE_OBJECT>` for `pf_index`.
+fn ref_pagefile_object(pf_index: u8) -> Option<ObRef<FILE_OBJECT>> {
     let state = PAGEFILES.read();
     let pf = state.files.get(pf_index as usize)?.as_ref()?;
-    // SAFETY: `pf.file` is kept alive while inside `PAGEFILES`.
-    unsafe { object::reference(pf.file.cast()) };
-    Some(pf.file)
+    Some(pf.file.clone())
 }
 
 /// Write a contiguous cluster of physical frames (`pfns`, length `1..=SWAP_WRITE_CLUSTER`)
@@ -304,9 +301,10 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
     if pfns.is_empty() || pfns.len() > SWAP_WRITE_CLUSTER || start_page == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(file_ptr) = ref_pagefile_object(pf_index) else {
+    let Some(file_ref) = ref_pagefile_object(pf_index) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let file_ptr = file_ref.as_ptr();
     let mut storage = MaybeUninit::<SwapMdl>::zeroed();
     let mdl = storage.as_mut_ptr().cast::<MDL>();
     let mut event = MaybeUninit::<KEVENT>::zeroed();
@@ -316,7 +314,7 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
     };
     let offset = u64::from(start_page) * PAGE_SIZE as u64;
     // SAFETY: stack-owned MDL with pinned PFN slots, stack-owned KEVENT/IOSB,
-    // and referenced `file_ptr` held until completion.
+    // and `file_ref` held live until completion.
     let status = unsafe {
         (*mdl).Size = (size_of::<MDL>() + pfns.len() * 8) as i16;
         (*mdl).MdlFlags = MDL_PAGES_LOCKED;
@@ -343,7 +341,6 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
             crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         super::fault::unmap_system(mdl);
-        object::dereference(file_ptr.cast());
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
         } else if !nt_error(iosb.Status) && iosb.Information < pfns.len() * PAGE_SIZE {
@@ -364,9 +361,10 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
     if page_offset == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(file_ptr) = ref_pagefile_object(pf_index) else {
+    let Some(file_ref) = ref_pagefile_object(pf_index) else {
         return STATUS_INVALID_PARAMETER;
     };
+    let file_ptr = file_ref.as_ptr();
     let mut storage = MaybeUninit::<SwapMdl>::zeroed();
     let mdl = storage.as_mut_ptr().cast::<MDL>();
     let mut event = MaybeUninit::<KEVENT>::zeroed();
@@ -375,7 +373,7 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         Information: 0,
     };
     let offset = u64::from(page_offset) * PAGE_SIZE as u64;
-    // SAFETY: stack-owned MDL describing `pa`, referenced `file_ptr` held until completion.
+    // SAFETY: stack-owned MDL describing `pa`, `file_ref` held live until completion.
     let status = unsafe {
         (*mdl).Size = (size_of::<MDL>() + 8) as i16;
         (*mdl).MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
@@ -398,7 +396,6 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
             crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
         }
         super::fault::unmap_system(mdl);
-        object::dereference(file_ptr.cast());
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
         } else if !nt_error(iosb.Status) && iosb.Information < PAGE_SIZE {
@@ -428,11 +425,6 @@ pub fn close_idle_pagefiles() {
             }
         }
         TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
-        HAS_PAGEFILE.store(state.pool.has_pagefile(), Ordering::Release);
     }
-    for pf in to_close {
-        // SAFETY: `pf.file` is kernel-owned after removal; dropping `pf` then
-        // closes its private `KernelFile` handle.
-        unsafe { object::dereference(pf.file.cast()) };
-    }
+    drop(to_close);
 }

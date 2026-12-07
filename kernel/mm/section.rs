@@ -141,83 +141,74 @@ impl Drop for SpareSubsection {
     }
 }
 
-/// Counted ownership handle for one `ControlArea::section_refs` reference.
+/// Internal trait implemented by section control-area records (`ControlArea`,
+/// `ImageControlArea`) whose lifetime is tracked by `section_refs` under
+/// `PfnLock`.
+pub trait SectionArea: Sized {
+    fn release_section_ref(&self, g: &mut Guard);
+}
+
+impl SectionArea for ControlArea {
+    fn release_section_ref(&self, g: &mut Guard) {
+        self.section_refs.update(g, |r| r.saturating_sub(1));
+        let _ = check(g, self);
+    }
+}
+
+impl SectionArea for ImageControlArea {
+    fn release_section_ref(&self, g: &mut Guard) {
+        self.section_refs.update(g, |r| r.saturating_sub(1));
+        let _ = check_image(g, self);
+    }
+}
+
+/// Counted ownership handle for one `section_refs` reference on `A`.
 ///
 /// # Invariants
-/// `0` points to a live [`ControlArea`] whose `section_refs >= 1` for the
-/// lifetime of this handle. Dropping decrements `section_refs`, calls
-/// [`check`], and runs [`reap`] outside `pfn::lock()`.
-pub struct CaRef(NonNull<ControlArea>);
+/// `0` points to a live `A` whose `section_refs >= 1` for the lifetime of this
+/// handle. Dropping decrements `section_refs`, queues teardown if idle, and
+/// runs [`reap`] outside `pfn::lock()`.
+pub struct AreaRef<A: SectionArea>(NonNull<A>);
 
-// SAFETY: `ControlArea` fields are immutable after publication or synchronized
-// by `PfnLock`; `CaRef` keeps the allocation alive via `section_refs`.
-unsafe impl Send for CaRef {}
+// SAFETY: `ControlArea` and `ImageControlArea` fields are immutable after
+// publication or synchronized by `PfnLock`; `AreaRef` keeps the allocation
+// alive via `section_refs`.
+unsafe impl<A: SectionArea> Send for AreaRef<A> {}
 // SAFETY: as above.
-unsafe impl Sync for CaRef {}
+unsafe impl<A: SectionArea> Sync for AreaRef<A> {}
 
-impl CaRef {
-    /// Borrow the live `ControlArea`.
+impl<A: SectionArea> AreaRef<A> {
+    /// Borrow the live control area.
     #[inline]
-    pub fn as_ref(&self) -> &ControlArea {
+    pub fn as_ref(&self) -> &A {
         // SAFETY: `self` owns a live `section_refs` count keeping `self.0` valid.
         unsafe { self.0.as_ref() }
     }
 
     /// Raw pointer for identity comparison.
     #[inline]
-    pub fn as_ptr(&self) -> *mut ControlArea {
+    pub fn as_ptr(&self) -> *mut A {
         self.0.as_ptr()
     }
 }
 
-impl Drop for CaRef {
+impl<A: SectionArea> Drop for AreaRef<A> {
     fn drop(&mut self) {
         {
             let mut g = pfn::lock();
             // SAFETY: `self` owns one `section_refs` count until decremented here.
-            let ca = unsafe { self.0.as_ref() };
-            ca.section_refs.update(&mut g, |r| r.saturating_sub(1));
-            let _ = check(&mut g, ca);
+            let area = unsafe { self.0.as_ref() };
+            area.release_section_ref(&mut g);
         }
         reap();
     }
 }
+
+/// Counted ownership handle for one `ControlArea::section_refs` reference.
+pub type CaRef = AreaRef<ControlArea>;
 
 /// Counted ownership handle for one `ImageControlArea::section_refs` reference.
-///
-/// # Invariants
-/// `0` points to a live [`ImageControlArea`] whose `section_refs >= 1` for the
-/// lifetime of this handle. Dropping decrements `section_refs`, calls
-/// [`check_image`], and runs [`reap`] outside `pfn::lock()`.
-pub struct IcaRef(NonNull<ImageControlArea>);
-
-// SAFETY: `ImageControlArea` fields are immutable after publication or
-// synchronized by `PfnLock`; `IcaRef` keeps the allocation alive via `section_refs`.
-unsafe impl Send for IcaRef {}
-// SAFETY: as above.
-unsafe impl Sync for IcaRef {}
-
-impl IcaRef {
-    /// Borrow the live `ImageControlArea`.
-    #[inline]
-    pub fn as_ref(&self) -> &ImageControlArea {
-        // SAFETY: `self` owns a live `section_refs` count keeping `self.0` valid.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl Drop for IcaRef {
-    fn drop(&mut self) {
-        {
-            let mut g = pfn::lock();
-            // SAFETY: `self` owns one `section_refs` count until decremented here.
-            let ica = unsafe { self.0.as_ref() };
-            ica.section_refs.update(&mut g, |r| r.saturating_sub(1));
-            let _ = check_image(&mut g, ica);
-        }
-        reap();
-    }
-}
+pub type IcaRef = AreaRef<ImageControlArea>;
 
 /// Scoped pin owning one `ControlArea::flushes` increment across paging I/O.
 ///
@@ -602,25 +593,31 @@ pub(super) fn create_backing_control_area(
         rule::subsections(size).max(1)
     };
     let dir = SubDir::new(dir_len).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let fresh =
-        pool::alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA).cast::<ControlArea>();
-    let Some(fresh_nn) = NonNull::new(fresh) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    let (dir_ptr, len) = dir.into_raw();
-    // SAFETY: `fresh` is newly allocated and exclusively owned here.
-    unsafe {
-        (&raw mut (*fresh).sop).write(None);
-        (&raw mut (*fresh).file).write(None);
-        let ca = &mut *fresh;
-        *ca.size.get_mut_unshared() = size;
-        *ca.dir.get_mut_unshared() = dir_ptr;
-        *ca.dir_len.get_mut_unshared() = len;
-        *ca.section_refs.get_mut_unshared() = 1;
-        *ca.locked_pages.get_mut_unshared() = 1;
-        *ca.flags.get_mut_unshared() = flags | flag::NO_MODIFIED_WRITING;
-    }
-    Ok(CaRef(fresh_nn))
+    let dir_ptr = dir.ptr.as_ptr();
+    let len = dir.len;
+    let fresh = pool::PoolBox::try_new(
+        TAG_CONTROL_AREA,
+        ControlArea {
+            sop: None,
+            file: None,
+            size: LockedCell::new(size),
+            dir: LockedCell::new(dir_ptr),
+            dir_len: LockedCell::new(len),
+            section_refs: LockedCell::new(1),
+            user_refs: LockedCell::new(0),
+            writable_user_refs: LockedCell::new(0),
+            mapped_views: LockedCell::new(0),
+            cache_views: LockedCell::new(0),
+            pfn_refs: LockedCell::new(0),
+            flushes: LockedCell::new(0),
+            locked_pages: LockedCell::new(1),
+            flags: LockedCell::new(flags | flag::NO_MODIFIED_WRITING),
+            next: LockedCell::new(core::ptr::null_mut()),
+        },
+    )?;
+    let _ = dir.into_raw();
+    // SAFETY: `PoolBox::into_raw` on non-ZST `ControlArea` is non-null.
+    Ok(AreaRef(unsafe { NonNull::new_unchecked(fresh.into_raw()) }))
 }
 
 /// Ensure a backing `ControlArea`'s subsection directory has at least `needed`
@@ -796,7 +793,7 @@ pub fn attach_data_section(file: &ObRef<FILE_OBJECT>, max_size: u64) -> Result<C
             ca.flags.set(&mut g, flag::FILE);
             // SAFETY: `sop` is live and `DataSectionObject` is guarded by `pfn::PFN`.
             unsafe { (*sop.as_ptr()).DataSectionObject = fresh.cast() };
-            (CaRef(fresh_nn), None, None, None)
+            (AreaRef(fresh_nn), None, None, None)
         } else {
             // SAFETY: a live control area; cleared under `pfn::PFN` before reaping.
             let ca = unsafe { &*existing };
@@ -804,7 +801,7 @@ pub fn attach_data_section(file: &ObRef<FILE_OBJECT>, max_size: u64) -> Result<C
             let old_dir = grow(&mut g, ca, size, dir);
             (
                 // SAFETY: `existing` was checked non-null above.
-                CaRef(unsafe { NonNull::new_unchecked(existing) }),
+                AreaRef(unsafe { NonNull::new_unchecked(existing) }),
                 Some(fresh_nn),
                 Some(old_dir),
                 Some(file_clone),
@@ -857,7 +854,7 @@ pub fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<SectionRef, 
         let mut g = pfn::lock();
         with_control_area(&mut g, sop, |g, live| {
             live.section_refs.update(g, |r| r + 1);
-            (CaRef(NonNull::from(live)), live.size.read(g))
+            (AreaRef(NonNull::from(live)), live.size.read(g))
         })?
     };
     let Some(section) = object::create_in_place(object::InitValue(Section {
@@ -921,7 +918,7 @@ pub(super) fn reuse_image_section(
             return None;
         }
         ica.section_refs.update(g, |r| r + 1);
-        Some((IcaRef(NonNull::from(ica)), Arc::clone(&ica.backing)))
+        Some((AreaRef(NonNull::from(ica)), Arc::clone(&ica.backing)))
     })?
 }
 
@@ -963,7 +960,7 @@ pub(super) fn attach_image_section(
             ica.flags.set(&mut g, flag::IMAGE);
             // SAFETY: `sop` is live and `ImageSectionObject` is guarded by `pfn::PFN`.
             unsafe { (*sop.as_ptr()).ImageSectionObject = fresh.cast() };
-            (IcaRef(fresh_nn), backing, None, None)
+            (AreaRef(fresh_nn), backing, None, None)
         } else {
             // SAFETY: live under `pfn::PFN`.
             let ica = unsafe { &*existing };
@@ -971,7 +968,7 @@ pub(super) fn attach_image_section(
             let arc = Arc::clone(&ica.backing);
             (
                 // SAFETY: `existing` was checked non-null above.
-                IcaRef(unsafe { NonNull::new_unchecked(existing) }),
+                AreaRef(unsafe { NonNull::new_unchecked(existing) }),
                 arc,
                 Some(fresh_nn),
                 Some(file_clone),
@@ -1071,12 +1068,8 @@ pub fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
 }
 
 /// Current byte size of a live `Section` object.
-///
-/// # Safety
-/// `body` points to a live `SECTION_TYPE` object.
-pub(super) unsafe fn section_size(body: *const Section) -> u64 {
-    // SAFETY: per the contract.
-    unsafe { (*body).size.peek_acquire() }
+pub(super) fn section_size(body: &Section) -> u64 {
+    body.size.peek_acquire()
 }
 
 /// Grow `ca`'s subsection directory and size to at least `new_size` rounded up

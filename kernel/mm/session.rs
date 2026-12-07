@@ -651,10 +651,6 @@ struct SystemView {
     section: ObRef<super::section::Section>,
 }
 
-// SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
-// object; `SYSTEM_VIEWS` serializes all access under its push lock.
-unsafe impl Send for SystemView {}
-
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
 // ATOMIC(stat): active system-view diagnostic counter

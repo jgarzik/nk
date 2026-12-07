@@ -3353,7 +3353,7 @@ pub(super) unsafe fn section_info(section_body: *const section::Section) -> Opti
         )),
         UserSection::DataFile(df) => Some((
             // SAFETY: per caller contract, `section_body` is a live `Section`.
-            unsafe { section::section_size(section_body) },
+            section::section_size(unsafe { &*section_body }),
             (df.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::Image(im, _) => Some((im.image_size, true)),

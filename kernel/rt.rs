@@ -62,6 +62,13 @@ fn refused() -> bool {
     false
 }
 
+/// Whether a tagged pool allocation (`PoolBox` / `PoolArc`) should be refused
+/// by the active [`watch`] OOM injector.
+#[inline]
+pub(crate) fn pool_refused() -> bool {
+    refused()
+}
+
 struct PoolAllocator;
 
 // SAFETY: `pool::alloc` returns exclusive memory of at least the requested
@@ -162,4 +169,14 @@ pub fn try_extend_from_slice<T: Copy>(
         .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
     vec.extend_from_slice(src);
     Ok(())
+}
+
+/// Fallibly clone `src` into an owned `Vec<T>`, returning
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
+pub fn try_clone_slice<T: Clone>(
+    src: &[T],
+) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
+    let mut v = try_vec_with_capacity::<T>(src.len())?;
+    v.extend_from_slice(src);
+    Ok(v)
 }
