@@ -394,7 +394,7 @@ pub(crate) fn create_io_completion(
         let open_if = (attrs & OBJ_OPENIF) != 0;
         ob::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?
     } else {
-        ob::Inserted::Created(held)
+        ob::Inserted::unnamed(held)
     };
 
     let (target_ref, granted, existed) = inserted.authorize_or_resolve(
@@ -413,6 +413,7 @@ pub(crate) fn create_io_completion(
         kernel_handle,
     )?;
     pending.publish_to(io_completion_handle)?;
+    target_ref.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {

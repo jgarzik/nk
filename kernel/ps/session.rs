@@ -559,7 +559,7 @@ pub(crate) fn open_session(
         rq,
     );
     let (held, granted) = match found {
-        Ok(ok) => ok,
+        Ok((obj, granted)) => (crate::ob::PendingName::untracked(obj), granted),
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
             if !rq.has_privilege(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE) {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
@@ -608,6 +608,7 @@ pub(crate) fn open_session(
         kernel_handle,
     )?;
     pending.publish_to(session_handle)?;
+    held.commit();
     Ok(NtSuccess::SUCCESS)
 }
 

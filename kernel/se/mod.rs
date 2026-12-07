@@ -1641,7 +1641,7 @@ pub fn query_security_object(
     length: u32,
     length_needed: crate::svc::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    use crate::ob::{handle as ob_handle, security as ob_sec};
+    use crate::ob::handle as ob_handle;
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
@@ -1669,19 +1669,13 @@ pub fn query_security_object(
             held.query_security_via_procedure(proc, security_information)
         })?
         .unwrap_or_default()
+    } else if let Some(sd) = held.security_descriptor() {
+        // SAFETY: `sd` holds a live reference to an immutable stored self-relative SD.
+        unsafe { Copies::of(sd.bytes().as_ptr()) }
+            .and_then(|c| encode_filtered(&c))
+            .unwrap_or_default()
     } else {
-        let sd_ptr = held.reference_security();
-        if !sd_ptr.is_null() {
-            // SAFETY: `sd_ptr` is a live referenced security descriptor.
-            let bytes = unsafe { Copies::of(sd_ptr.cast()) }
-                .and_then(|c| encode_filtered(&c))
-                .unwrap_or_default();
-            // SAFETY: balances `held.reference_security()` above.
-            unsafe { ob_sec::release(sd_ptr) };
-            bytes
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     };
     let filtered: Vec<u8> = if !filtered.is_empty() {
         filtered

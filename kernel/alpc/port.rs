@@ -50,8 +50,9 @@ pub(super) fn create_port_with_params(
     flags: u32,
     max_len: usize,
 ) -> NtResult {
-    let (pending, existed) = create_port_core(rq, oa, flags, max_len)?;
+    let (pending, pending_name, existed) = create_port_core(rq, oa, flags, max_len)?;
     pending.publish_to(port_handle)?;
+    pending_name.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {
@@ -68,8 +69,10 @@ pub(crate) fn create_kernel_port(
     max_len: usize,
 ) -> Result<Handle, NTSTATUS> {
     let oa = CapturedObjectAttributes::for_kernel_name(name.to_vec(), oa_attrs);
-    let (pending, _) = create_port_core(rq, Some(oa), flags, max_len)?;
-    pending.publish()
+    let (pending, pending_name, _) = create_port_core(rq, Some(oa), flags, max_len)?;
+    let h = pending.publish()?;
+    pending_name.commit();
+    Ok(h)
 }
 
 /// Kernel-internal synchronous connection to a named ALPC/LPC port.
@@ -159,7 +162,7 @@ fn create_port_core(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-) -> Result<(handle::PendingHandle, bool), NTSTATUS> {
+) -> Result<(handle::PendingHandle, ob::PendingName<AlpcPort>, bool), NTSTATUS> {
     let (root, name, attrs, explicit_sd) = match oa {
         Some(mut o) => {
             let sd = o.security_descriptor()?.map(|_| ());
@@ -231,7 +234,7 @@ fn create_port_core(
             }
         }
     } else {
-        ob::Inserted::Created(obj)
+        ob::Inserted::unnamed(obj)
     };
 
     let (target_ref, granted, existed) = inserted.authorize_or_resolve(
@@ -240,7 +243,7 @@ fn create_port_core(
         (attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0,
     )?;
     let pending = reserve_port_handle(rq, &target_ref, granted, attrs)?;
-    Ok((pending, existed))
+    Ok((pending, target_ref, existed))
 }
 
 /// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).

@@ -335,8 +335,13 @@ pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
         .insert_object(None, path, OPTIONS, Entry::borrowed(body))
     {
         Ok(dir) => {
-            // SAFETY: per the contract, a named object.
-            unsafe { object::entered(body, directory(&ns, dir)) };
+            // SAFETY: per the contract, a named kernel-managed object; mark
+            // permanent so opening/closing a handle to it does not strip its
+            // name before the caller's explicit `ob::remove`.
+            unsafe {
+                object::set_permanent(body, true);
+                object::entered(body, directory(&ns, dir));
+            }
             STATUS_SUCCESS
         }
         Err(error) => status(error),
@@ -443,17 +448,20 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
 }
 
 /// Make the symbolic link `path` (absolute, or relative to `start`), leading to
-/// `target`. Enforces `OBJ_PERMANENT` privilege and parent directory
+/// `target`. Attaches `sd` before publishing the link in `NAMESPACE` (failing
+/// closed on OOM) and enforces `OBJ_PERMANENT` privilege and parent directory
 /// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
 /// callers. Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
 pub(super) fn create_link_as(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     target: &[u16],
     permanent: bool,
+    sd: Option<&[u8]>,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> Result<*mut u8, NTSTATUS> {
-    check_namespace_create(start, path, false, permanent, false, rq.mode())?;
+    let start_ptr = start.map(|d| d.as_ptr().cast::<u8>());
+    check_namespace_create(start_ptr, path, false, permanent, false, rq.mode())?;
     let Some(raw) = new_link(leaf(path), target) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -461,8 +469,15 @@ pub(super) fn create_link_as(
     // any early error path.
     let link = unsafe { ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(raw.cast()) };
     let link_raw = link.as_ptr().cast::<u8>();
+    if let Some(bytes) = sd {
+        // SAFETY: `link` is not yet published in `NAMESPACE`; attach its SD
+        // atomically before insertion so no concurrent opener observes a null SD.
+        if !unsafe { security::set(link_raw, bytes) } {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
     let mut ns = NAMESPACE.lock();
-    let start_dir = match start {
+    let start_dir = match start_ptr {
         Some(dir_body) => Some(dir_of(&ns, dir_body).ok_or(STATUS_INVALID_HANDLE)?),
         None => None,
     };
@@ -884,7 +899,7 @@ pub unsafe fn check_access_with_prev(
                 mode,
                 force_access_check,
             )
-        })
+        })?
     }
 }
 
@@ -1486,31 +1501,94 @@ impl<T: object::TypedBody> UncheckedExisting<T> {
     }
 }
 
+/// RAII guard for a typed object reference that may have just been inserted
+/// into the OB namespace. Dropping an uncommitted `PendingName` whose
+/// `rollback_name` flag is set calls [`make_temporary_ref`] so a failed handle
+/// reservation or copy-out never leaves an orphan namespace entry behind.
+#[must_use = "commit a PendingName after publishing its handle, or drop it to roll back"]
+pub struct PendingName<T: object::TypedBody> {
+    obj: ObRef<T>,
+    rollback_name: bool,
+}
+
+impl<T: object::TypedBody> PendingName<T> {
+    /// Wrap an unnamed or pre-existing object (no namespace rollback on drop).
+    #[inline]
+    pub fn untracked(obj: ObRef<T>) -> Self {
+        Self {
+            obj,
+            rollback_name: false,
+        }
+    }
+
+    /// Wrap a newly named object whose namespace entry must be rolled back if
+    /// dropped before [`Self::commit`].
+    #[inline]
+    pub(super) fn named(obj: ObRef<T>) -> Self {
+        Self {
+            obj,
+            rollback_name: true,
+        }
+    }
+
+    /// Disarm namespace rollback after the object's handle has been published.
+    #[inline]
+    pub fn commit(mut self) {
+        self.rollback_name = false;
+    }
+}
+
+impl<T: object::TypedBody> core::ops::Deref for PendingName<T> {
+    type Target = ObRef<T>;
+
+    #[inline]
+    fn deref(&self) -> &ObRef<T> {
+        &self.obj
+    }
+}
+
+impl<T: object::TypedBody> Drop for PendingName<T> {
+    fn drop(&mut self) {
+        if self.rollback_name {
+            make_temporary_ref(&self.obj);
+        }
+    }
+}
+
 /// Outcome of [`insert_named_typed`], distinguishing a newly inserted object
 /// from a pre-existing `OBJ_OPENIF` match that still requires an access check.
 pub enum Inserted<T: object::TypedBody> {
-    /// The newly created object was inserted under the requested name.
-    Created(ObRef<T>),
+    /// The newly created object (named or unnamed).
+    Created(PendingName<T>),
     /// An object of type `T` already existed under the requested name.
     Existing(UncheckedExisting<T>),
 }
 
 impl<T: object::TypedBody> Inserted<T> {
+    /// Construct an [`Inserted::Created`] for an unnamed object that needs no
+    /// namespace rollback on failure.
+    #[inline]
+    pub fn unnamed(obj: ObRef<T>) -> Self {
+        Self::Created(PendingName::untracked(obj))
+    }
+
     /// Resolve generic access for a newly created object or authorise access
     /// against a pre-existing `OBJ_OPENIF` object.
     ///
-    /// Returns `(object, granted_access, existed)`.
+    /// Returns `(pending_name, granted_access, existed)`. Callers must invoke
+    /// [`PendingName::commit`] once the handle is published; dropping it before
+    /// commit rolls back any newly inserted namespace entry automatically.
     pub fn authorize_or_resolve(
         self,
         desired: u32,
         rq: &crate::svc::capture::Requestor<'_>,
         force_access_check: bool,
-    ) -> Result<(ObRef<T>, u32, bool), NTSTATUS> {
+    ) -> Result<(PendingName<T>, u32, bool), NTSTATUS> {
         match self {
-            Self::Created(obj) => Ok((obj, T::TYPE.resolve_access(desired), false)),
+            Self::Created(pending) => Ok((pending, T::TYPE.resolve_access(desired), false)),
             Self::Existing(existing) => {
                 let (obj, granted) = existing.authorize(desired, rq, force_access_check)?;
-                Ok((obj, granted, true))
+                Ok((PendingName::untracked(obj), granted, true))
             }
         }
     }
@@ -1519,9 +1597,11 @@ impl<T: object::TypedBody> Inserted<T> {
 /// Safe typed wrapper around [`insert_named_ref`].
 ///
 /// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`
-/// collisions) and returns [`Inserted::Created`] or [`Inserted::Existing`].
-/// When an object already exists, `obj` is dropped and callers must authorise
-/// access before opening a handle to the pre-existing object.
+/// collisions) and returns [`Inserted::Created`] (armed to roll back the new
+/// namespace entry on drop until [`PendingName::commit`]) or
+/// [`Inserted::Existing`]. When an object already exists, `obj` is dropped and
+/// callers must authorise access before opening a handle to the pre-existing
+/// object.
 pub fn insert_named_typed<T: object::TypedBody>(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
@@ -1547,7 +1627,7 @@ pub fn insert_named_typed<T: object::TypedBody>(
             Ok(typed) => Ok(Inserted::Existing(UncheckedExisting(typed))),
             Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
         },
-        Ok(None) => Ok(Inserted::Created(obj)),
+        Ok(None) => Ok(Inserted::Created(PendingName::named(obj))),
         Err(st) => Err(st),
     }
 }
@@ -1971,7 +2051,7 @@ pub unsafe extern "C" fn ObMakeTemporaryObject(object: *mut core::ffi::c_void) {
 pub unsafe extern "C" fn ObReferenceObjectByName(
     object_name: *const UNICODE_STRING,
     attributes: u32,
-    _access_state: *mut core::ffi::c_void,
+    access_state: *mut core::ffi::c_void,
     desired_access: u32,
     object_type: *const object::ObjectType,
     access_mode: i8,
@@ -1996,30 +2076,43 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
             None => return STATUS_OBJECT_TYPE_MISMATCH,
         }
     };
+    let eff_desired = if desired_access != 0 || access_state.is_null() {
+        desired_access
+    } else {
+        // SAFETY: caller supplied a live `ACCESS_STATE`.
+        unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).RemainingDesiredAccess }
+    };
     let ctx = if parse_context.is_null() {
         ParseContext::None
     } else {
         // SAFETY: per the contract, `parse_context` matches the target type's parser.
         ParseContext::Driver(unsafe { DriverParseContext::new(parse_context) })
     };
-    // SAFETY: `access_mode` is the driver-supplied WDK `KPROCESSOR_MODE`.
-    let rq = unsafe {
-        crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
-            access_mode,
-        ))
-    };
-    let (found, _granted) = match open_by_name(
-        nk_ntabi::ob::Handle::NULL,
-        &name,
-        attributes,
-        expected,
-        desired_access,
-        &rq,
-        ctx,
-    ) {
+    let mode = crate::svc::capture::PreviousMode::from_raw(access_mode);
+    // SAFETY: `access_state` is null or valid per the contract.
+    let (found, granted, _, _) = match unsafe {
+        open_by_name_with_state(
+            core::ptr::null_mut(),
+            &name,
+            attributes,
+            expected,
+            eff_desired,
+            mode,
+            access_state,
+            ctx,
+        )
+    } {
         Ok(res) => res,
         Err(st) => return st,
     };
+    if !access_state.is_null() {
+        let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+        // SAFETY: caller supplied a live `ACCESS_STATE`.
+        unsafe {
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
+        }
+    }
     // SAFETY: per the contract; transfer the reference out to `*object`.
     unsafe { object.write_unaligned(found.into_raw().cast()) };
     STATUS_SUCCESS
@@ -2201,11 +2294,11 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
             let comp = crate::rtl::copy_unicode(&raw const (*info).Name);
             (dir, comp)
         };
-        if comp.is_empty() {
+        if comp.is_empty() || dir.is_null() {
             break;
         }
         crate::rt::try_push(&mut parts, comp).ok()?;
-        if dir.is_null() || dir == ns.root.0 {
+        if dir == ns.root.0 {
             break;
         }
         cur = dir;
@@ -2220,6 +2313,83 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
         full.extend_from_slice(comp);
     }
     Some(full)
+}
+
+/// Query an object's name as UTF-16 units for `NtQueryObject(ObjectNameInformation)`,
+/// honoring `ObjectType::query_name_procedure` via a kernel staging buffer when
+/// registered, and falling back to [`query_name`] otherwise.
+pub(super) fn query_name_for_info(held: &ObRef) -> Result<Option<Vec<u16>>, NTSTATUS> {
+    let body = held.cast::<u8>();
+    let ty = held.object_type();
+    let query_proc = ty.query_name_procedure();
+    if !query_proc.is_some() {
+        return Ok(held.query_name());
+    }
+    let has_name = u8::from(held.has_name());
+    let guard = ty.procedure_guard(query_proc, &crate::ke::seh::Guard::Nothing);
+    use crate::ke::seh::DriverCall;
+    let hdr_size = size_of::<UNICODE_STRING>();
+    let mut cap = 512usize;
+    for _ in 0..3 {
+        let mut buf =
+            crate::rt::try_zeroed_bytes(cap).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let buf_ptr = buf.as_mut_ptr();
+        let req_len = u32::try_from(cap).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let (st, ret_len, maybe_buf) =
+            crate::ke::seh::drop_on_unwind(core::cell::Cell::new(Some(buf)), |buf_slot| {
+                let mut ret_len = 0u32;
+                // SAFETY: `buf_slot` owns `req_len` writable kernel bytes freed on SEH unwind.
+                let st = unsafe {
+                    query_proc
+                        .call(
+                            (
+                                body.cast(),
+                                has_name,
+                                buf_ptr.cast(),
+                                req_len,
+                                &raw mut ret_len,
+                                nk_ntabi::io::KERNEL_MODE,
+                            ),
+                            guard,
+                        )
+                        .unwrap_or(STATUS_NOT_SUPPORTED)
+                };
+                let out = (st == STATUS_SUCCESS).then(|| buf_slot.take()).flatten();
+                (st, ret_len, out)
+            });
+        if matches!(
+            st,
+            STATUS_INFO_LENGTH_MISMATCH
+                | STATUS_BUFFER_OVERFLOW
+                | nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
+        ) && (ret_len as usize) > cap
+            && (ret_len as usize) <= 65_536
+        {
+            cap = ret_len as usize;
+            continue;
+        }
+        if st == STATUS_OBJECT_NAME_NOT_FOUND {
+            return Ok(None);
+        }
+        if st != STATUS_SUCCESS {
+            return Err(st);
+        }
+        let Some(buf) = maybe_buf else {
+            return Ok(None);
+        };
+        if buf.len() < hdr_size {
+            return Ok(None);
+        }
+        // SAFETY: `buf` is at least `size_of::<UNICODE_STRING>()` bytes.
+        let us = unsafe { buf.as_ptr().cast::<UNICODE_STRING>().read_unaligned() };
+        if us.Length == 0 || us.Buffer.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `query_proc` wrote `us` into `buf`.
+        let units = unsafe { crate::rtl::copy_unicode(&raw const us) };
+        return Ok((!units.is_empty()).then_some(units));
+    }
+    Err(STATUS_INFO_LENGTH_MISMATCH)
 }
 
 /// [`ObQueryNameString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obquerynamestring):
@@ -2311,42 +2481,6 @@ pub unsafe extern "C" fn ObQueryNameString(
             }
             STATUS_SUCCESS
         }
-    }
-}
-
-/// The event type's close procedure: a handle to an event has been
-/// closed. When it was the last, a temporary named event loses its
-/// name.
-///
-/// # Safety
-/// `object` is an event object the caller holds a reference to.
-pub unsafe extern "C" fn event_handle_closed(
-    _process: *mut core::ffi::c_void,
-    object: *mut core::ffi::c_void,
-    _process_handle_count: usize,
-    system_handle_count: usize,
-) {
-    if system_handle_count == 1 {
-        // SAFETY: per the contract.
-        unsafe { delete_object_name_check(object.cast()) };
-    }
-}
-
-/// The directory type's close procedure: a handle to a directory has
-/// been closed. When it was the last, a temporary directory loses its
-/// name.
-///
-/// # Safety
-/// `object` is a directory object the caller holds a reference to.
-pub unsafe extern "C" fn directory_handle_closed(
-    _process: *mut core::ffi::c_void,
-    object: *mut core::ffi::c_void,
-    _process_handle_count: usize,
-    system_handle_count: usize,
-) {
-    if system_handle_count == 1 {
-        // SAFETY: per the contract.
-        unsafe { delete_name_check(object.cast()) };
     }
 }
 

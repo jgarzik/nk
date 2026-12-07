@@ -57,10 +57,9 @@ pub(crate) fn create_directory_object_ex(
 /// the directory could then not be made or named, as the pinned
 /// kernel's `ObpCreateDirectoryObject` leaves it.
 ///
-/// `OBJ_OPENLINK` is invalid for a directory, as on Windows. The gap
-/// the ledger's "partial" stands for: `OBJ_EXCLUSIVE` is refused with
-/// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
-/// is not looked at: nothing checks access to an object.
+/// `OBJ_OPENLINK` is invalid for a directory, as on Windows. `OBJ_EXCLUSIVE`
+/// is refused with `STATUS_NOT_IMPLEMENTED`. An explicit or inherited
+/// security descriptor is attached via `se::assign_created_sd_from_oa`.
 pub(crate) fn create_directory_object(
     rq: &Requestor<'_>,
     directory_handle: UserOut<'_, Handle>,
@@ -165,7 +164,7 @@ pub(crate) fn create_directory_object(
             inherit: attributes & OBJ_INHERIT != 0,
             protect_from_close: false,
         },
-        attributes & OBJ_KERNEL_HANDLE != 0,
+        handle::is_kernel_handle_open(rq, attributes),
     );
     match pending {
         Ok(pending) => {
@@ -206,38 +205,12 @@ fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
 /// [`ZwMakeTemporaryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmaketemporaryobject):
 /// the object the handle names is no longer permanent, so its name
 /// goes when its last handle closes. Kernel mode's handle is asked
-/// for no access.
-///
-/// Directories and named events are the objects NK makes permanent by
-/// handle. An object without a name has no permanence to lose. A named
-/// object of another type has its name from the kernel code that made
-/// it, which takes it away again; making one temporary by handle stops
-/// the system by name: the ledger's "partial".
+/// for no access; user mode requires `DELETE`.
 pub(crate) fn make_temporary_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     const DELETE: u32 = 0x0001_0000;
     let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq)?;
-    let ty = held.object_type();
-    if core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE)
-        || core::ptr::eq(ty, &raw const object::EVENT_TYPE)
-        || core::ptr::eq(ty, &raw const object::SYMBOLIC_LINK_TYPE)
-        || core::ptr::eq(ty, &raw const object::SECTION_TYPE)
-        || core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE)
-        || core::ptr::eq(ty, &raw const object::MUTANT_TYPE)
-        || core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE)
-        || core::ptr::eq(ty, &raw const object::TIMER_TYPE)
-    {
+    if held.has_name() {
         held.make_temporary();
-    } else if held.has_name() {
-        if rq.is_user() {
-            return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-        }
-        let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
-            .map(|c| c.unwrap_or('?'))
-            .collect();
-        crate::kd::bugcheck(format_args!(
-            "ZwMakeTemporaryObject: making a named object of type {name} temporary is not \
-             implemented"
-        ));
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -555,17 +528,20 @@ pub(crate) fn create_symbolic_link_object(
         rq,
     )?;
     let start = super::resolve_namespace_root(oa.root(), false, rq)?;
-    let (held, existed, granted) = match super::create_link_as(
-        start.as_ref().map(|d| d.as_ptr().cast()),
+    let (pending_name, existed, granted) = match super::create_link_as(
+        start.as_ref(),
         &name,
         &target,
         oa.attributes() & OBJ_PERMANENT != 0,
+        sd.as_deref(),
         rq,
     ) {
         Ok(b) => (
             // SAFETY: `create_link_as` returned one caller reference to a
-            // `SYMBOLIC_LINK_TYPE` object.
-            unsafe { ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(b.cast()) },
+            // newly inserted `SYMBOLIC_LINK_TYPE` object.
+            super::PendingName::named(unsafe {
+                ObRef::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>::adopt_typed(b.cast())
+            }),
             false,
             object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
         ),
@@ -578,7 +554,7 @@ pub(crate) fn create_symbolic_link_object(
                     desired_access,
                     rq,
                 )?;
-            (existing, true, granted)
+            (super::PendingName::untracked(existing), true, granted)
         }
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -594,36 +570,19 @@ pub(crate) fn create_symbolic_link_object(
         }
     };
     drop(start);
-    if !existed && let Some(ref sd_bytes) = sd {
-        // SAFETY: `held` keeps the symbolic link object alive.
-        let _ = unsafe { super::security::set(held.as_ptr().cast(), sd_bytes) };
-    }
     let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    // Keep `held` (and any lookup `name_pin`) alive across reservation.
+    // Keep `pending_name` (and any lookup `name_pin`) alive across reservation.
     let pending = handle::PendingHandle::reserve_typed(
-        &held,
+        &pending_name,
         granted,
         Attributes {
             inherit: oa.attributes() & OBJ_INHERIT != 0,
             protect_from_close: false,
         },
         kernel_handle,
-    );
-    let pending = match pending {
-        Ok(p) => p,
-        Err(st) => {
-            if !existed {
-                super::make_temporary_ref(&held);
-            }
-            return Err(st.into());
-        }
-    };
-    if let Err(st) = pending.publish_to(link_handle) {
-        if !existed {
-            super::make_temporary_ref(&held);
-        }
-        return Err(st.into());
-    }
+    )?;
+    pending.publish_to(link_handle)?;
+    pending_name.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {
@@ -660,7 +619,8 @@ pub(super) unsafe fn duplicate_object_in(
     if dst_proc.is_null() {
         if close_source {
             // SAFETY: `src_proc` is a live `EPROCESS`.
-            let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
+            let st = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
+            return NtSuccess::from_status(st);
         }
         return Ok(NtSuccess::SUCCESS);
     }
@@ -804,9 +764,11 @@ pub(crate) fn query_object(
         OBJECT_BASIC_INFORMATION => {
             // `PUBLIC_OBJECT_BASIC_INFORMATION`: 56 bytes.
             let mut buf = [0u8; 56];
+            let handles = u32::try_from(held.handle_count().max(0)).unwrap_or(u32::MAX);
+            let pointers = u32::try_from(held.pointer_count().max(0)).unwrap_or(u32::MAX);
             buf[4..8].copy_from_slice(&info.granted.to_le_bytes());
-            buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
-            buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
+            buf[8..12].copy_from_slice(&handles.to_le_bytes());
+            buf[12..16].copy_from_slice(&pointers.to_le_bytes());
             return_length.write_opt(56u32)?;
             if length < 56 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -815,7 +777,7 @@ pub(crate) fn query_object(
             Ok(NtSuccess::SUCCESS)
         }
         OBJECT_NAME_INFORMATION => {
-            let name = held.query_name();
+            let name = super::query_name_for_info(&held)?;
             let hdr_size = size_of::<UNICODE_STRING>();
             let (needed, out) = match name {
                 None => {

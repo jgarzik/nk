@@ -624,7 +624,7 @@ pub(crate) fn create_timer(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let inserted = if name.is_empty() {
-        crate::ob::Inserted::Created(obj)
+        crate::ob::Inserted::unnamed(obj)
     } else {
         crate::ob::insert_named_typed(
             start.as_ref(),
@@ -650,18 +650,9 @@ pub(crate) fn create_timer(
             protect_from_close: false,
         },
         kernel_handle,
-    );
-    let publish_res = match pending {
-        Ok(pending) => pending.publish_to(timer_handle),
-        Err(st) => Err(st),
-    };
-    if let Err(st) = publish_res {
-        if !existed && !name.is_empty() {
-            // SAFETY: `final_obj` keeps the newly inserted timer alive.
-            unsafe { crate::ob::make_temporary(final_obj.as_ptr().cast()) };
-        }
-        return Err(st.into());
-    }
+    )?;
+    pending.publish_to(timer_handle)?;
+    final_obj.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {

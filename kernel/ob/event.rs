@@ -41,10 +41,9 @@ use nk_ntabi::ob::{
 /// permanent one (`OBJ_PERMANENT`) keeps it until made temporary; a
 /// collision fails with `STATUS_OBJECT_NAME_COLLISION`, or with
 /// `OBJ_OPENIF` opens an existing event and returns
-/// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` is refused with
-/// `STATUS_NOT_IMPLEMENTED` (the gap the ledger's "partial" stands
-/// for). A security descriptor in the attributes is not looked at:
-/// nothing checks access to an object.
+/// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` records the owning process,
+/// and an explicit or inherited security descriptor is attached via
+/// `se::assign_created_sd_from_oa`.
 pub(crate) fn create_event(
     rq: &Requestor<'_>,
     event_handle: UserOut<'_, Handle>,
@@ -770,7 +769,7 @@ pub(crate) fn create_semaphore(
     // SAFETY: `body` is a fresh `SEMAPHORE_TYPE` object with one caller reference.
     let created = unsafe { ObRef::<nk_ntabi::ke::KSEMAPHORE>::adopt_typed(body.cast()) };
     let inserted = if name.is_empty() {
-        super::Inserted::Created(created)
+        super::Inserted::unnamed(created)
     } else {
         super::insert_named_typed(
             start.as_ref(),
@@ -797,18 +796,9 @@ pub(crate) fn create_semaphore(
             protect_from_close: false,
         },
         kernel_handle,
-    );
-    let publish_res = match pending {
-        Ok(pending) => pending.publish_to(semaphore_handle),
-        Err(st) => Err(st),
-    };
-    if let Err(st) = publish_res {
-        if !existed && !name.is_empty() {
-            super::make_temporary_ref(&final_ob);
-        }
-        return Err(st.into());
-    }
-    drop(final_ob);
+    )?;
+    pending.publish_to(semaphore_handle)?;
+    final_ob.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
     } else {
@@ -905,30 +895,58 @@ pub(crate) fn signal_and_wait_for_single_object(
     timeout: UserIn<'_, i64>,
 ) -> NtResult {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
+    let timeout_val = timeout.read_opt()?;
     let (sig, info) = handle::reference_for(signal_handle.as_u64(), None, 0, rq)?;
+    enum SignalKind {
+        Event,
+        Semaphore,
+        Mutant,
+    }
     let ty = sig.object_type();
-    if core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
+    let kind = if core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
         if rq.is_user() && (info.granted & EVENT_MODIFY_STATE) == 0 {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
-        // SAFETY: `sig` is a `KEVENT`.
-        unsafe { crate::ke::wait::set_event_raw(sig.cast(), 0) };
+        SignalKind::Event
     } else if core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE) {
         if rq.is_user() && (info.granted & SEMAPHORE_MODIFY_STATE) == 0 {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
-        // SAFETY: `sig` is a `KSEMAPHORE`; `try_release_semaphore` returns
-        // `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking when full.
-        unsafe { crate::ke::wait::try_release_semaphore(sig.cast(), 1) }?;
+        SignalKind::Semaphore
     } else if core::ptr::eq(ty, &raw const object::MUTANT_TYPE) {
-        // Windows does not require an extra modify right to release a mutant.
-        // SAFETY: `sig` is a `KMUTANT`.
-        unsafe { crate::ke::mutex::try_release_mutant(sig.cast()) }?;
+        SignalKind::Mutant
     } else {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
+    };
+    // Resolve and validate `wait_handle` before mutating `signal_handle` so
+    // an invalid/unwaitable wait target or denied `SYNCHRONIZE` right leaves
+    // `signal_handle` untouched.
+    let (wait_obj, _) = handle::reference_for(wait_handle.as_u64(), None, SYNCHRONIZE, rq)?;
+    let Some(disp) = wait_obj.waitable_dispatcher() else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
+    };
+    match kind {
+        SignalKind::Event => {
+            // SAFETY: `sig` is a `KEVENT`.
+            unsafe { crate::ke::wait::set_event_raw(sig.cast(), 0) };
+        }
+        SignalKind::Semaphore => {
+            // SAFETY: `sig` is a `KSEMAPHORE`; `try_release_semaphore` returns
+            // `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking when full.
+            unsafe { crate::ke::wait::try_release_semaphore(sig.cast(), 1) }?;
+        }
+        SignalKind::Mutant => {
+            // Windows does not require an extra modify right to release a mutant.
+            // SAFETY: `sig` is a `KMUTANT`.
+            unsafe { crate::ke::mutex::try_release_mutant(sig.cast()) }?;
+        }
     }
     drop(sig);
-    wait_for_single_object(rq, wait_handle, alertable, timeout)
+    let mode = rq.mode();
+    // SAFETY: `wait_obj` keeps the dispatcher object alive for the duration of the wait.
+    NtSuccess::from_status(unsafe {
+        wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
+    })
 }
 
 /// `NtQueryMutant`: query `MutantBasicInformation` (class 0).

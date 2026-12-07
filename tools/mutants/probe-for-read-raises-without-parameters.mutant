@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: seh.probe
 file: kernel/ke/seh.rs
-replace:                 &[ACCESS_READ, USER_PROBE_ADDRESS as u64],
-with:                 &[],
+replace:             &[ACCESS_READ, USER_PROBE_ADDRESS as u64],
+with:             &[],

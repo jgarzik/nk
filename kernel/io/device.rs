@@ -585,21 +585,25 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
 }
 
 /// Copy `device`'s self-relative security descriptor into a fresh byte buffer
-/// under the I/O database lock, or `None` if the device has none or memory is
-/// exhausted.
+/// under the I/O database lock, returning `Ok(None)` if the device has none or
+/// `Err(STATUS_INSUFFICIENT_RESOURCES)` if memory is exhausted.
 ///
 /// # Safety
 /// `device` is a live device object the caller holds a pointer reference to.
-pub unsafe fn copy_security(device: *mut DEVICE_OBJECT) -> Option<alloc::vec::Vec<u8>> {
+pub unsafe fn copy_security(
+    device: *mut DEVICE_OBJECT,
+) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
     let _database = DATABASE.lock();
     // SAFETY: per the contract; `SecurityDescriptor` belongs to `DATABASE`.
     unsafe {
         let sd = (*device).SecurityDescriptor.cast::<u8>();
         if sd.is_null() {
-            return None;
+            return Ok(None);
         }
         let len = crate::se::RtlLengthSecurityDescriptor(sd.cast()) as usize;
         crate::se::copied(sd, len)
+            .map(Some)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)
     }
 }
 
@@ -653,9 +657,13 @@ pub unsafe extern "C" fn security_procedure(
                 if security_information.is_null() || captured_length.is_null() {
                     return STATUS_INVALID_PARAMETER;
                 }
-                let Some(copy) = copy_security(object.cast::<DEVICE_OBJECT>()) else {
-                    captured_length.write_unaligned(0);
-                    return STATUS_SUCCESS;
+                let copy = match copy_security(object.cast::<DEVICE_OBJECT>()) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        captured_length.write_unaligned(0);
+                        return STATUS_SUCCESS;
+                    }
+                    Err(st) => return st,
                 };
                 let mut sd_ptr = copy.as_ptr().cast_mut().cast::<core::ffi::c_void>();
                 crate::se::descriptor::SeQuerySecurityDescriptorInfo(

@@ -1421,10 +1421,8 @@ pub unsafe extern "C" fn __C_specific_handler(
                 // block again.
                 unsafe {
                     (&raw mut (*dispatcher).ScopeIndex).write(index);
-                    core::mem::transmute::<u64, Termination>(finally_addr)(
-                        1,
-                        cpu::block_frame(&given, frame),
-                    );
+                    let finally: Termination = core::mem::transmute(finally_addr);
+                    finally(1, cpu::block_frame(&given, frame));
                 }
                 None
             }
