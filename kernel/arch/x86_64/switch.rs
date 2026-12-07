@@ -651,12 +651,16 @@ pub unsafe fn call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argumen
 }
 
 /// Wait for an interrupt, with no gap in which one could be missed.
-/// Called with interrupts disabled; returns with them enabled.
-pub fn wait_for_interrupt() {
-    // SAFETY: `sti` takes effect after the next instruction, so an
-    // interrupt cannot arrive between enabling and halting. Not `nomem`:
-    // prevents reordering state checks past the halt boundary.
-    unsafe { core::arch::asm!("sti", "hlt", options(nostack)) };
+/// Called via `arch::wait_for_interrupt(mask)` with interrupts disabled;
+/// unmasks and halts only if `were_on` was witnessed true by `interrupts_off`.
+pub(in crate::arch) fn wait_for_interrupt_raw(were_on: bool) {
+    if were_on {
+        // SAFETY: `sti` takes effect after the next instruction, so an
+        // interrupt cannot arrive between enabling and halting; `were_on` was
+        // witnessed true by `IrqMask`. Not `nomem`: prevents reordering state
+        // checks past the halt boundary.
+        unsafe { core::arch::asm!("sti", "hlt", options(nostack)) };
+    }
 }
 
 #[cfg(feature = "selftest")]

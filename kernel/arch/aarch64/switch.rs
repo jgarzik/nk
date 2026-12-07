@@ -830,14 +830,21 @@ pub unsafe fn call_on_stack(top: u64, call: unsafe extern "C" fn(usize), argumen
 }
 
 /// Wait for an interrupt, with no gap in which one could be missed.
-/// Called with interrupts disabled; returns with them enabled.
-pub fn wait_for_interrupt() {
-    // SAFETY: `dsb sy` ensures prior GIC priority-mask / state writes are
-    // visible to the Redistributor before halting; `wfi` returns when an
-    // interrupt is pending even while interrupts are masked, so none is
-    // missed; then they are unmasked. Not `nomem`: prevents reordering state
-    // checks past the halt boundary.
-    unsafe { core::arch::asm!("dsb sy", "wfi", "msr daifclr, #2", options(nostack)) };
+/// Called via `arch::wait_for_interrupt(mask)` with interrupts disabled;
+/// waits and restores `daif` only if IRQ was unmasked before `interrupts_off`.
+pub(in crate::arch) fn wait_for_interrupt_raw(daif: u64) {
+    if daif & (1 << 7) == 0 {
+        // SAFETY: `dsb sy` ensures prior GIC priority-mask / state writes are
+        // visible to the Redistributor before halting; `wfi` returns when an
+        // interrupt is pending even while interrupts are masked, so none is
+        // missed; then `daif` is restored to its witnessed value.
+        unsafe {
+            core::arch::asm!("dsb sy", "wfi", "msr daif, {}", in(reg) daif, options(nostack))
+        };
+    } else {
+        // SAFETY: restoring the masked `daif` witnessed by `IrqMask`.
+        unsafe { core::arch::asm!("msr daif, {}", in(reg) daif, options(nostack)) };
+    }
 }
 
 #[cfg(feature = "selftest")]

@@ -161,7 +161,8 @@ pub fn ap_main(number: usize) -> ! {
     }
     KeNumberProcessors.0.fetch_add(1, Ordering::AcqRel);
     ONLINE.fetch_or(1 << number, Ordering::Release);
-    arch::enable_interrupts();
+    // SAFETY: AP bootstrap is complete and no masked-IRQ guard is held.
+    unsafe { arch::enable_interrupts() };
     thread::idle_loop()
 }
 

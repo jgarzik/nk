@@ -8,21 +8,37 @@ use core::arch::asm;
 const ADDRESS: u16 = 0xCF8;
 const DATA: u16 = 0xCFC;
 
-/// The configuration ports. The caller serialises their use: the address
-/// register is shared by every access.
-#[derive(Clone, Copy)]
-pub struct PciPorts;
-
-/// Every PC has them.
-pub const PCI_PORTS: Option<PciPorts> = Some(PciPorts);
+/// Non-`Copy` capability for PC PCI configuration mechanism #1 ports
+/// (`0xCF8`/`0xCFC..=0xCFF`). Stored inside `hal::pci::CONFIG` so exclusive
+/// `&mut self` access enforces index/data serialization by construction.
+///
+/// # Invariants
+/// - At most one `PciPorts` instance exists machine-wide, owned by
+///   `hal::pci::CONFIG` so `0xCF8`/`0xCFC` transactions are never interleaved.
+pub struct PciPorts {
+    _private: (),
+}
 
 impl PciPorts {
+    /// Whether this architecture implements legacy PCI/I/O port space.
+    pub const SUPPORTED: bool = true;
+
+    /// Mint the singleton PCI configuration port capability on x86-64.
+    ///
+    /// # Safety
+    /// Must be called at most once to initialize the lock-owned
+    /// `hal::pci::CONFIG` state; concurrent unserialized use of `0xCF8`/`0xCFC`
+    /// corrupts PCI configuration transactions.
+    pub const unsafe fn new() -> Option<Self> {
+        Some(Self { _private: () })
+    }
+
     /// Read `width` bytes (1, 2 or 4) from byte `lane` of the register
     /// `address` selects.
-    pub fn read(self, address: u32, lane: u32, width: u8) -> u32 {
+    pub fn read(&mut self, address: u32, lane: u32, width: u8) -> u32 {
         let port = DATA + lane as u16;
-        // SAFETY: the configuration ports of a PC; port access touches
-        // no memory.
+        // SAFETY: the configuration ports of a PC, exclusively borrowed via
+        // `&mut self`; port access touches no memory.
         unsafe {
             asm!("out dx, eax", in("dx") ADDRESS, in("eax") address, options(nomem, nostack));
             match width {
@@ -47,7 +63,7 @@ impl PciPorts {
 
     /// Write `width` bytes of `value` to byte `lane` of the register
     /// `address` selects.
-    pub fn write(self, address: u32, lane: u32, width: u8, value: u32) {
+    pub fn write(&mut self, address: u32, lane: u32, width: u8, value: u32) {
         let port = DATA + lane as u16;
         // SAFETY: as in `read`.
         unsafe {

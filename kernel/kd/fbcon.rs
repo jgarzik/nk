@@ -7,9 +7,11 @@
 //! `kd::CONSOLE`, and reclaims the display with a re-entrancy-safe high-contrast
 //! stop screen on fatal bugchecks.
 
+#![forbid(unsafe_code)]
+
 use super::console::ConsoleSink;
 use crate::ex::bootgfx;
-use crate::mm;
+use crate::mm::io::{IoMapping, Mmio};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -17,7 +19,6 @@ use nk_bootinfo::Framebuffer;
 use nk_bootinfo::fbcon::{
     BUGCHECK_BG, FbConsole, PixelSink, fill_screen, pack_pixel, write_bugcheck_text,
 };
-use nk_mm::protect::{PAGE_READWRITE, PAGE_WRITECOMBINE, protection};
 
 /// Command-line policy for the GOP framebuffer console (`fbcon=on|off`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ const PANIC_RECLAIMED: u8 = 2;
 
 /// Write-only volatile MMIO pixel destination over the WC-mapped framebuffer.
 struct VramSink {
-    base: *mut u32,
+    mmio: Mmio,
     total_pixels: usize,
 }
 
@@ -69,20 +70,14 @@ impl PixelSink for VramSink {
     #[inline]
     fn write_pixel(&mut self, pixel_offset: usize, pixel: u32) {
         if pixel_offset < self.total_pixels {
-            // SAFETY: `base` is a 4-byte-aligned permanent WC MMIO mapping
-            // covering `total_pixels` 32-bit pixels (validated in
-            // `FbSink::create`), `pixel_offset < total_pixels` is checked
-            // above, and all accesses use raw volatile ops with no Rust
-            // references to VRAM.
-            unsafe { self.base.add(pixel_offset).write_volatile(pixel) };
+            self.mmio.write32(pixel_offset * size_of::<u32>(), pixel);
         }
     }
 }
 
 /// GOP framebuffer [`ConsoleSink`] owned by `kd::CONSOLE`.
 pub struct FbSink {
-    base: *mut u32,
-    mapped_bytes: usize,
+    mapping: IoMapping,
     total_pixels: usize,
     fb: Framebuffer,
     con: FbConsole,
@@ -102,45 +97,44 @@ pub struct FbSink {
     panic_row: AtomicUsize,
 }
 
-// SAFETY: `FbSink` exclusively owns its permanent WC framebuffer mapping and
-// shadow grid. Normal `&mut self` access is serialized by `kd::CONSOLE`;
-// `&self` forced bugcheck methods touch only immutable fields, volatile MMIO
-// stores, and atomics on the single stopping CPU after other CPUs are halted.
-unsafe impl Send for FbSink {}
-
 impl FbSink {
-    /// Map the visible GOP framebuffer (`stride * height * 4` bytes)
-    /// Write-Combined and allocate the RAM shadow grid.
-    /// Must be called outside `kd::CONSOLE` after `mm::map::init()`.
-    pub fn create(fb: Framebuffer, normal_enabled: bool, bugcheck_enabled: bool) -> Option<Self> {
-        if !normal_enabled && !bugcheck_enabled {
-            return None;
-        }
+    /// Compute the visible scanline region size (`stride * height * 4` bytes)
+    /// for a validated GOP framebuffer, or `None` if geometry is invalid.
+    pub fn visible_bytes(fb: Framebuffer) -> Option<usize> {
         if (fb.phys & 3) != 0 {
             return None;
         }
-        let con = FbConsole::new(fb)?;
-        // Map only the visible scanline region (`stride * height * 4`), never
-        // the full PCI VRAM aperture (which can be 64-512 MiB on bare-metal GPUs).
         let visible_u64 = u64::from(fb.stride)
             .checked_mul(u64::from(fb.height))?
             .checked_mul(size_of::<u32>() as u64)?;
         if visible_u64 == 0 || visible_u64 > fb.size {
             return None;
         }
-        let mapped_bytes = usize::try_from(visible_u64).ok()?;
-        let total_pixels = mapped_bytes / size_of::<u32>();
-        let prot = protection(PAGE_READWRITE | PAGE_WRITECOMBINE)?;
-        let va = mm::io::map_physical(fb.phys, mapped_bytes, prot)?;
-        if va.align_offset(align_of::<u32>()) != 0 {
-            // SAFETY: `va` was just returned by `map_physical` for `mapped_bytes`.
-            unsafe { mm::io::unmap_physical(va, mapped_bytes) };
+        usize::try_from(visible_u64).ok()
+    }
+
+    /// Build a GOP framebuffer console over an already-mapped WC [`IoMapping`]
+    /// covering [`Self::visible_bytes`] and allocate its RAM shadow grid.
+    pub fn create(
+        fb: Framebuffer,
+        mapping: IoMapping,
+        normal_enabled: bool,
+        bugcheck_enabled: bool,
+    ) -> Option<Self> {
+        if !normal_enabled && !bugcheck_enabled {
             return None;
         }
+        let mapped_bytes = Self::visible_bytes(fb)?;
+        if mapping.mmio().len() < mapped_bytes
+            || !mapping.mmio().base_addr().is_multiple_of(align_of::<u32>())
+        {
+            return None;
+        }
+        let con = FbConsole::new(fb)?;
+        let total_pixels = mapped_bytes / size_of::<u32>();
         let cells = vec![b' '; con.cell_count()].into_boxed_slice();
         Some(Self {
-            base: va.cast::<u32>(),
-            mapped_bytes,
+            mapping,
             total_pixels,
             fb,
             con,
@@ -163,24 +157,15 @@ impl FbSink {
         self.con.rows()
     }
 
-    pub fn mapped_ptr(&self) -> (*const u32, usize) {
-        (self.base.cast_const(), self.total_pixels)
+    pub const fn mapped_info(&self) -> (usize, usize) {
+        (self.mapping.mmio().base_addr(), self.total_pixels)
     }
 
     fn vram(&self) -> VramSink {
         VramSink {
-            base: self.base,
+            mmio: self.mapping.mmio(),
             total_pixels: self.total_pixels,
         }
-    }
-}
-
-impl Drop for FbSink {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` came from `mm::io::map_physical` for
-        // `self.mapped_bytes` in `FbSink::create`, and `Drop` runs only if
-        // `FbSink` is dropped outside `kd::CONSOLE` (e.g. if attachment fails).
-        unsafe { mm::io::unmap_physical(self.base.cast(), self.mapped_bytes) };
     }
 }
 

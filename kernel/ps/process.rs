@@ -2738,14 +2738,9 @@ mod embedded_tests {
         let _ = crate::mm::user::write_pod_user(test_ptr, &0x5555_6666_7777_8888u64);
         let read_p2 = crate::mm::user::read_pod_user(test_ptr).unwrap_or(0);
 
-        // Firmware enter/leave while attached to p2 must switch to System and back.
-        // SAFETY: switching to System space temporarily for firmware test.
-        let fw_ok = unsafe {
-            let saved = arch::firmware_enter();
-            let in_fw = arch::current_address_space() == sys_root;
-            arch::firmware_leave(saved);
-            in_fw && arch::current_address_space() == s2.root()
-        };
+        // Firmware call while attached to p2 must switch to System and back.
+        let in_fw = arch::firmware_call(|| arch::current_address_space() == sys_root);
+        let fw_ok = in_fw && arch::current_address_space() == s2.root();
 
         // SAFETY: balances nested `KeStackAttachProcess(p2)` above.
         unsafe { KeUnstackDetachProcess(st2.as_mut_ptr()) };

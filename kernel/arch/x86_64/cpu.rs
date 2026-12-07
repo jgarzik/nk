@@ -190,7 +190,7 @@ pub fn init(number: u32) {
     // SAFETY: only this processor touches its area during its own
     // set-up, and the pointers written stay valid for ever: the area is
     // never freed.
-    unsafe {
+    let pcr_addr = unsafe {
         let pcr = (&raw mut (*area).pcr).cast::<u8>();
         let tss = &raw mut (*area).tss;
         (*tss).ist[usize::from(FAULT_IST) - 1] =
@@ -293,101 +293,31 @@ pub fn init(number: u32) {
             tss = in(reg) u64::from(TSS_SELECTOR),
             tmp = out(reg) _,
         );
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_GS_BASE,
-            in("eax") pcr as u64 as u32,
-            in("edx") (pcr as u64 >> 32) as u32,
-            options(nomem, nostack),
-        );
-        // Enable SYSCALL/SYSRET (`IA32_EFER.SCE`) and programme STAR, LSTAR,
-        // SFMASK, and an initial zero user GS base (`IA32_KERNEL_GS_BASE`).
-        let (efer_lo, efer_hi): (u32, u32);
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") MSR_EFER,
-            out("eax") efer_lo,
-            out("edx") efer_hi,
-            options(nomem, nostack),
-        );
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_EFER,
-            in("eax") efer_lo | 1,
-            in("edx") efer_hi,
-            options(nomem, nostack),
-        );
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_STAR,
-            in("eax") STAR_VALUE as u32,
-            in("edx") (STAR_VALUE >> 32) as u32,
-            options(nomem, nostack),
-        );
-        let lstar = super::user::syscall_entry_addr();
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_LSTAR,
-            in("eax") lstar as u32,
-            in("edx") (lstar >> 32) as u32,
-            options(nomem, nostack),
-        );
-        let cstar = super::user::cstar_entry_addr();
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_CSTAR,
-            in("eax") cstar as u32,
-            in("edx") (cstar >> 32) as u32,
-            options(nomem, nostack),
-        );
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_SFMASK,
-            in("eax") SFMASK_VALUE as u32,
-            in("edx") (SFMASK_VALUE >> 32) as u32,
-            options(nomem, nostack),
-        );
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_KERNEL_GS_BASE,
-            in("eax") 0u32,
-            in("edx") 0u32,
-            options(nomem, nostack),
-        );
-        // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
-        // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
-        let pat_edx: u32;
-        core::arch::asm!(
-            "push rbx",
-            "mov eax, 1",
-            "cpuid",
-            "pop rbx",
-            out("edx") pat_edx,
-            out("eax") _,
-            out("ecx") _,
-            options(nomem),
-        );
-        if pat_edx & (1 << 11) != 0 {
-            // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
-            core::arch::asm!(
-                "wrmsr",
-                in("ecx") MSR_SYSENTER_CS,
-                in("eax") 0u32,
-                in("edx") 0u32,
-                options(nomem, nostack),
-            );
-        }
-        if pat_edx & (1 << 16) != 0 {
-            let pat = nk_mm::pt::IA32_PAT_VALUE;
-            core::arch::asm!(
-                "wrmsr",
-                in("ecx") MSR_PAT,
-                in("eax") pat as u32,
-                in("edx") (pat >> 32) as u32,
-                options(nomem, nostack),
-            );
-            // Flush all TLB entries (including global entries) after modifying
-            // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
+        pcr as u64
+    };
+    super::apic::wrmsr(MSR_GS_BASE, pcr_addr);
+    // Enable SYSCALL/SYSRET (`IA32_EFER.SCE`) and programme STAR, LSTAR,
+    // SFMASK, and an initial zero user GS base (`IA32_KERNEL_GS_BASE`).
+    let efer = super::apic::rdmsr(MSR_EFER);
+    super::apic::wrmsr(MSR_EFER, efer | 1);
+    super::apic::wrmsr(MSR_STAR, STAR_VALUE);
+    super::apic::wrmsr(MSR_LSTAR, super::user::syscall_entry_addr());
+    super::apic::wrmsr(MSR_CSTAR, super::user::cstar_entry_addr());
+    super::apic::wrmsr(MSR_SFMASK, SFMASK_VALUE);
+    super::apic::wrmsr(MSR_KERNEL_GS_BASE, 0);
+    // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
+    // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
+    let pat_edx = core::arch::x86_64::__cpuid_count(1, 0).edx;
+    if pat_edx & (1 << 11) != 0 {
+        // Clear `IA32_SYSENTER_CS` so any ring-3 `sysenter` faults with `#GP`.
+        super::apic::wrmsr(MSR_SYSENTER_CS, 0);
+    }
+    if pat_edx & (1 << 16) != 0 {
+        super::apic::wrmsr(MSR_PAT, nk_mm::pt::IA32_PAT_VALUE);
+        // Flush all TLB entries (including global entries) after modifying
+        // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
+        // SAFETY: toggling CR4.PGE flushes all TLB entries during early CPU init.
+        unsafe {
             core::arch::asm!(
                 "mov {t}, cr4",
                 "and {t}, {clear_pge}",
@@ -460,40 +390,19 @@ pub unsafe fn set_kernel_stack(base: u64, top: u64) {
 pub fn set_user_gs_base(base: u64) {
     // Disable interrupts so the thread cannot migrate between writing
     // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`.
-    let saved = super::interrupts_off();
-    // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
-    // base visible after `swapgs`; with interrupts off, `pcr()` stays on this
-    // CPU for the `KPCR.Used_Self` store.
-    unsafe {
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") MSR_KERNEL_GS_BASE,
-            in("eax") base as u32,
-            in("edx") (base >> 32) as u32,
-            options(nomem, nostack),
-        );
-        if let Some(off) = PCR.used_self {
-            pcr().add(off).cast::<u64>().write(base);
-        }
+    let _irq = crate::arch::InterruptsOff::new();
+    super::apic::wrmsr(MSR_KERNEL_GS_BASE, base);
+    if let Some(off) = PCR.used_self {
+        // SAFETY: with interrupts off, `pcr()` stays on this CPU for the
+        // `KPCR.Used_Self` store.
+        unsafe { pcr().add(off).cast::<u64>().write(base) };
     }
-    super::interrupts_restore(saved);
 }
 
 /// Read the current user-mode GS base (`IA32_KERNEL_GS_BASE`).
 #[allow(dead_code)]
 pub fn user_gs_base() -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: reading `IA32_KERNEL_GS_BASE` has no side effects.
-    unsafe {
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") MSR_KERNEL_GS_BASE,
-            out("eax") lo,
-            out("edx") hi,
-            options(nomem, nostack),
-        );
-    }
-    u64::from(lo) | (u64::from(hi) << 32)
+    super::apic::rdmsr(MSR_KERNEL_GS_BASE)
 }
 
 /// Lowest address of the current kernel stack, or 0 if not recorded.

@@ -101,7 +101,7 @@ fn dma_cache_sync(pa: u64, len: u32, write_to_device: bool) {
     if len == 0 {
         return;
     }
-    crate::arch::dma_cache_sync_va(mm::phys_to_virt(pa), len as usize, write_to_device);
+    crate::arch::dma_cache_sync_ram(pa, len as usize, write_to_device);
 }
 
 /// An adapter: NK's state, then what the driver sees.
@@ -2156,7 +2156,7 @@ pub unsafe extern "C" fn HalTranslateBusAddress(
     unsafe {
         match address_space.read() {
             0 => {}
-            1 if crate::arch::PCI_PORTS.is_some() => {}
+            1 if crate::arch::PciPorts::SUPPORTED => {}
             _ => return 0,
         }
         translated_address.write(bus_address);

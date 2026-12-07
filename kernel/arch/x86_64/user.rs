@@ -1172,7 +1172,8 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
         frame.rdx = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
         return 2;
     }
-    super::enable_interrupts();
+    // SAFETY: terminating a Ring 3 thread at PASSIVE_LEVEL after trap entry.
+    unsafe { super::enable_interrupts() };
     let st = thread::CurrentThread::current().exit_status();
     crate::ps::user::notify_thread_exit(st);
     // SAFETY: as above.
@@ -1182,7 +1183,8 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
 /// Mark the current process terminated with `status` and either unwind an
 /// active `KeUserModeCallback` (returning `2`) or exit the thread cleanly.
 pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
-    super::enable_interrupts();
+    // SAFETY: terminating a Ring 3 trap at PASSIVE_LEVEL with no masked-IRQ guard held.
+    unsafe { super::enable_interrupts() };
     crate::ps::user::request_terminate_current_process(status);
     finish_user_trap_exit(frame)
 }
@@ -1484,9 +1486,11 @@ pub use crate::testhooks::{
 
 /// Terminate a selftest observer thread after recording an exception.
 fn exit_observer() -> ! {
-    super::enable_interrupts();
-    // SAFETY: selftest observer thread holds no NK guards or callbacks.
-    unsafe { thread::exit() }
+    // SAFETY: selftest observer thread exits at PASSIVE_LEVEL with no guards or callbacks.
+    unsafe {
+        super::enable_interrupts();
+        thread::exit()
+    }
 }
 
 /// Dispatch a Ring 3 hardware exception to `ntdll!KiUserExceptionDispatcher`
@@ -1518,8 +1522,9 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     for (dst, &src) in exc.ExceptionInformation.iter_mut().zip(parameters.iter()) {
         *dst = src;
     }
-    // Re-enable interrupts so user stack demand/guard-page faults can resolve cleanly.
-    super::enable_interrupts();
+    // SAFETY: Ring 3 exception at PASSIVE_LEVEL; unmask so user stack
+    // demand/guard-page faults resolve cleanly.
+    unsafe { super::enable_interrupts() };
     if crate::kd::trace_miss() {
         let pid = crate::ps::process::PsGetCurrentProcessId().addr();
         let tid = crate::ps::process::PsGetCurrentThreadId().addr();
@@ -1608,7 +1613,8 @@ pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     {
         exit_observer();
     }
-    super::enable_interrupts();
+    // SAFETY: Ring 3 `__fastfail` at PASSIVE_LEVEL before logging and termination.
+    unsafe { super::enable_interrupts() };
     kprintln!(
         "user: __fastfail(int 0x29) rip={:#x} code={:#x} rsp={:#x}",
         frame.rip,

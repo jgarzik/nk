@@ -499,7 +499,8 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     // it had them on.
     let enabled = frame.rflags & FLAG_IF != 0;
     if enabled {
-        super::enable_interrupts();
+        // SAFETY: interrupted context had IF=1; SEH dispatch runs with interrupts enabled.
+        unsafe { super::enable_interrupts() };
     }
     // SAFETY: the context is the interrupted code's, whose frames lie
     // beneath this one; this function and its callers hold nothing a
@@ -589,19 +590,9 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     let from_user = (frame.cs & 3) == 3;
     if vector == DOUBLE_FAULT && !from_user {
         // Ensure GS_BASE points at kernel PCR even if `#DF` hit in a swapgs edge.
-        let (_, hi): (u32, u32);
-        // SAFETY: reading `IA32_GS_BASE` (`0xC000_0101`) has no side effects.
-        unsafe {
-            core::arch::asm!(
-                "rdmsr",
-                in("ecx") 0xC000_0101u32,
-                out("eax") _,
-                out("edx") hi,
-                options(nomem, nostack),
-            );
-            if (hi & 0x8000_0000) == 0 {
-                core::arch::asm!("swapgs", options(nomem, nostack));
-            }
+        if (super::apic::rdmsr(0xC000_0101) >> 63) == 0 {
+            // SAFETY: `#DF` entered with user GS_BASE still active; swap to kernel PCR.
+            unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) };
         }
     }
     if vector == BREAKPOINT {
@@ -626,7 +617,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     }
     if vector == DEBUG_SERVICE {
         if from_user {
-            super::enable_interrupts();
+            // SAFETY: Ring 3 `int 0x2d` runs at PASSIVE_LEVEL with interrupts enabled.
+            unsafe { super::enable_interrupts() };
         }
         // Windows `ntdll!DebugService` follows `int 0x2d` with a 1-byte `int3`
         // (`0xCC`) padding instruction; skip it when present.
@@ -716,7 +708,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                 return super::user::finish_user_trap_exit(frame);
             }
             if crate::ke::apc::user_pending() {
-                super::enable_interrupts();
+                // SAFETY: returning to Ring 3 at PASSIVE_LEVEL to push user APC frame.
+                unsafe { super::enable_interrupts() };
                 let _ = super::user::deliver_user_apc_from_trap(frame);
                 if me.is_terminating() {
                     return super::user::finish_user_trap_exit(frame);

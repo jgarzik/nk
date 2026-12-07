@@ -156,16 +156,17 @@ impl Timing {
             let time = arch::counter() as u32;
             // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
             // with interrupts masked on this processor.
-            let full = unsafe {
-                let count_atom = &(*state).EntropyCount;
-                let count = count_atom.load(Ordering::Relaxed);
-                let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
+            let count = unsafe { (*state).EntropyCount.load(Ordering::Relaxed) };
+            let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
+            let next = count.wrapping_add(1);
+            // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
+            // with interrupts masked on this processor.
+            unsafe {
                 let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
                 slot.write(slot.read().rotate_right(5) ^ time);
-                let count = count.wrapping_add(1);
-                count_atom.store(count, Ordering::Release);
-                count % (1 << HALF_SHIFT) == 0
-            };
+                (*state).EntropyCount.store(next, Ordering::Release);
+            }
+            let full = next % (1 << HALF_SHIFT) == 0;
             self.gate.store(GATE_IDLE, Ordering::Release);
             full
         } else {
@@ -206,13 +207,14 @@ unsafe extern "C" fn deliver(
     _argument2: *mut c_void,
 ) {
     let state = context.cast::<KENTROPY_TIMING_STATE>();
-    // SAFETY: the state of the processor this DPC runs on. Mask interrupts
-    // briefly to read `EntropyCount` and snapshot the completed half into a
-    // local buffer so a burst of ISRs on this processor cannot race or wrap
-    // into the half while the driver's callback reads it.
-    unsafe {
-        let mut snapshot = [0u8; HALF_BYTES];
-        let saved = arch::interrupts_off();
+    // Mask interrupts briefly to read `EntropyCount` and snapshot the
+    // completed half into a local buffer so a burst of ISRs on this processor
+    // cannot race or wrap into the half while the driver's callback reads it.
+    let mut snapshot = [0u8; HALF_BYTES];
+    let saved = arch::interrupts_off();
+    // SAFETY: `state` is the static `SYSTEM` entropy timing state; interrupts
+    // are masked so no ISR on this CPU updates the buffer concurrently.
+    let (half, last) = unsafe {
         let count = (*state).EntropyCount.load(Ordering::Acquire);
         let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
         let last = (&raw const (*state).LastDeliveredBuffer).read();
@@ -222,12 +224,17 @@ unsafe extern "C" fn deliver(
                 .add(half as usize * HALF_BYTES);
             core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES);
         }
-        arch::interrupts_restore(saved);
-        if half == last {
-            return;
-        }
-        // The driver's routine, at DISPATCH_LEVEL; nothing beneath it
-        // can handle an exception it lets out.
+        (half, last)
+    };
+    arch::interrupts_restore(saved);
+    if half == last {
+        return;
+    }
+    // The driver's routine, at DISPATCH_LEVEL; nothing beneath it
+    // can handle an exception it lets out.
+    // SAFETY: `SYSTEM.routine` was registered by the driver; `snapshot` is
+    // valid for `HALF_BYTES` bytes.
+    unsafe {
         seh::call(
             SYSTEM.routine.load(Ordering::Acquire),
             [snapshot.as_mut_ptr().addr(), HALF_BYTES, 0, 0],

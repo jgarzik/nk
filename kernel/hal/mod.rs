@@ -200,28 +200,13 @@ fn acpi_pm1_power_off() {
     };
     let (typa, typb) = s5.slp_typ;
     // pm1_cnt[0] = PM1a_CNT, pm1_cnt[1] = PM1b_CNT.
-    for (reg, typ) in [(s5.pm1_cnt[0], typa), (s5.pm1_cnt[1], typb)] {
+    for (idx, (reg, typ)) in [(s5.pm1_cnt[0], typa), (s5.pm1_cnt[1], typb)]
+        .into_iter()
+        .enumerate()
+    {
         if let Some(r) = reg {
             let sleep_bits = ((u16::from(typ) & 0x7) << 10) | SLP_EN;
-            match r.space {
-                nk_acpi::RegisterSpace::Port(port) => {
-                    // SAFETY: firmware-described ACPI PM1 control port.
-                    unsafe {
-                        let cur = arch::io_in16(port);
-                        arch::io_out16(port, (cur & !SLP_TYP_MASK) | sleep_bits);
-                    }
-                }
-                nk_acpi::RegisterSpace::Memory(pa) => {
-                    if let Some(base) = crate::mm::try_phys_to_virt(pa) {
-                        // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
-                        unsafe {
-                            let ptr = base.cast::<u16>();
-                            let cur = ptr.read_volatile();
-                            ptr.write_volatile((cur & !SLP_TYP_MASK) | sleep_bits);
-                        }
-                    }
-                }
-            }
+            pm::write_s5_control(idx, r, SLP_TYP_MASK, sleep_bits);
         }
     }
 }

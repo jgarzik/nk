@@ -751,7 +751,8 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     // it had them on.
     let enabled = frame.spsr & SPSR_I == 0;
     if enabled {
-        super::enable_interrupts();
+        // SAFETY: interrupted context had IRQ unmasked; SEH runs with interrupts enabled.
+        unsafe { super::enable_interrupts() };
     }
     // SAFETY: the context is the interrupted code's, whose frames lie
     // beneath this one; this function and its callers hold nothing a
@@ -781,7 +782,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 return super::user::finish_user_trap_exit(frame);
             }
             if crate::ke::apc::user_pending() {
-                super::enable_interrupts();
+                // SAFETY: returning to EL0 at PASSIVE_LEVEL to push user APC frame.
+                unsafe { super::enable_interrupts() };
                 let _ = super::user::deliver_user_apc(frame);
                 if me.is_terminating() {
                     return super::user::finish_user_trap_exit(frame);
@@ -798,20 +800,24 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
     if from_user && vector & 3 == 0 {
         if class == Some(EC_SVC64) {
             let frame_ptr = core::ptr::from_mut(frame);
-            super::enable_interrupts();
-            // SAFETY: `frame_ptr` points to the live EL0 `Frame` on our stack.
-            let disp = unsafe { super::user::syscall_dispatch(frame_ptr) };
+            // SAFETY: EL0 `svc` at PASSIVE_LEVEL; `frame_ptr` points to the live EL0 `Frame`.
+            let disp = unsafe {
+                super::enable_interrupts();
+                super::user::syscall_dispatch(frame_ptr)
+            };
             super::disable_interrupts();
             return disp;
         }
         let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
         let disp = match class {
             Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {
-                super::enable_interrupts();
+                // SAFETY: EL0 synchronous exception at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
             }
             Some(EC_DATA_ABORT_LOWER) if frame.esr & ABORT_STATUS == DFSC_ALIGNMENT => {
-                super::enable_interrupts();
+                // SAFETY: EL0 alignment fault at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
             }
             Some(abort @ (EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER))
@@ -830,7 +836,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 ) {
                     Some(Ok(())) => return 0,
                     Some(Err(status)) => {
-                        super::enable_interrupts();
+                        // SAFETY: EL0 page-fault exception delivery at PASSIVE_LEVEL.
+                        unsafe { super::enable_interrupts() };
                         if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
                             || status == nk_ntabi::status::STATUS_STACK_OVERFLOW
                         {
@@ -848,7 +855,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                         }
                     }
                     None => {
-                        super::enable_interrupts();
+                        // SAFETY: EL0 access-violation delivery at PASSIVE_LEVEL.
+                        unsafe { super::enable_interrupts() };
                         super::user::handle_user_exception(
                             frame,
                             STATUS_ACCESS_VIOLATION,
@@ -858,11 +866,13 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 }
             }
             Some(EC_SYSREG) => {
-                super::enable_interrupts();
+                // SAFETY: EL0 privileged-instruction delivery at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 super::user::handle_user_exception(frame, STATUS_PRIVILEGED_INSTRUCTION as u32, &[])
             }
             Some(EC_UNKNOWN) => {
-                super::enable_interrupts();
+                // SAFETY: EL0 illegal/privileged-instruction delivery at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 // Distinguish privileged EL1 system instructions (MSR/MRS, 0xD5xx_xxxx)
                 // from genuinely undefined opcodes.
                 let code = if crate::mm::user::UserPtr::<u32>::from_u64(frame.elr)
@@ -879,7 +889,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 if brk == Some(BRK_FAST_FAIL) {
                     return super::user::handle_user_fast_fail(frame);
                 }
-                super::enable_interrupts();
+                // SAFETY: EL0 breakpoint/divide-by-zero delivery at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 let code = match brk {
                     Some(BRK_DIVIDE_BY_ZERO) => STATUS_INTEGER_DIVIDE_BY_ZERO,
                     _ => STATUS_BREAKPOINT,
@@ -887,7 +898,8 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                 super::user::handle_user_exception(frame, code, &[0])
             }
             _ => {
-                super::enable_interrupts();
+                // SAFETY: EL0 unknown-exception delivery at PASSIVE_LEVEL.
+                unsafe { super::enable_interrupts() };
                 super::user::handle_user_exception(frame, STATUS_ILLEGAL_INSTRUCTION, &[])
             }
         };

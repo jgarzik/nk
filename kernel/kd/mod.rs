@@ -37,7 +37,8 @@ pub fn strict_svc() -> bool {
 }
 
 pub fn console_init(info: &BootInfo) {
-    if let Some(uart) = Uart::new(info) {
+    // SAFETY: `info` is the verified firmware-provided `BootInfo` from `nk_entry`.
+    if let Some(uart) = unsafe { Uart::new(info) } {
         CONSOLE.lock().set_uart(uart);
     }
     variables::init(info);
@@ -204,7 +205,16 @@ pub fn init_framebuffer() {
         CONSOLE.lock().close_early_log();
         return;
     }
-    let Some(sink) = fbcon::FbSink::create(fb, normal_enabled, bugcheck_enabled) else {
+    let sink = fbcon::FbSink::visible_bytes(fb)
+        .and_then(|bytes| {
+            let prot = nk_mm::protect::protection(
+                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_WRITECOMBINE,
+            )?;
+            // SAFETY: `fb` came from firmware's validated GOP `BootInfo` via `bootgfx`.
+            unsafe { crate::mm::io::IoMapping::map_device(fb.phys, bytes, prot) }
+        })
+        .and_then(|mapping| fbcon::FbSink::create(fb, mapping, normal_enabled, bugcheck_enabled));
+    let Some(sink) = sink else {
         CONSOLE.lock().close_early_log();
         print(format_args!(
             "kd: gop fbcon unavailable (map/geometry failed for {}x{} stride={} phys={:#x})\n",
@@ -213,12 +223,12 @@ pub fn init_framebuffer() {
         return;
     };
     let (cols, rows) = (sink.cols(), sink.rows());
-    let (base, total_pixels) = sink.mapped_ptr();
+    let (base_addr, total_pixels) = sink.mapped_info();
     let boxed: Box<dyn console::ConsoleSink> = Box::new(sink);
     let attached = CONSOLE.lock().attach_with_early_replay(boxed);
     match attached {
         Ok(()) => {
-            crate::testhooks::record_fbcon_attached(base.addr(), total_pixels);
+            crate::testhooks::record_fbcon_attached(base_addr, total_pixels);
             print(format_args!(
                 "kd: gop fbcon attached ({cols}x{rows}, mode={}, uart={})\n",
                 if normal_enabled {

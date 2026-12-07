@@ -289,6 +289,194 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
     unsafe { map::free_va(first, pages) };
 }
 
+/// Bounded capability for volatile MMIO register accesses over a mapped device
+/// register block `[base, base + len)`.
+///
+/// Storing `base` as `usize` keeps `Mmio` automatically `Send + Sync` without
+/// `unsafe impl`: registers are shared hardware reached solely through raw
+/// volatile loads and stores, never through Rust `&`/`&mut` references.
+///
+/// # Invariants
+/// - `base != 0`, `len > 0`, and `base.checked_add(len).is_some()`.
+/// - `[base, base + len)` is mapped as device/MMIO memory for the lifetime of
+///   every copy of this capability, and aligned volatile accesses within
+///   `[0, len)` do not violate Rust memory safety.
+#[derive(Clone, Copy)]
+pub struct Mmio {
+    base: usize,
+    len: usize,
+}
+
+impl Mmio {
+    /// Mint an [`Mmio`] capability over `[base, base + len)`.
+    ///
+    /// Returns `None` if `base` is null, `len == 0`, or `base + len` overflows.
+    ///
+    /// # Safety
+    /// `[base, base + len)` must be mapped as device/MMIO memory for the entire
+    /// lifetime of the returned capability (and any copies of it), and volatile
+    /// accesses within `[0, len)` must not alias Rust memory or cause memory
+    /// corruption.
+    pub unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
+        if base.is_null() || len == 0 {
+            return None;
+        }
+        let addr = base.addr();
+        addr.checked_add(len)?;
+        Some(Self { base: addr, len })
+    }
+
+    /// Virtual base address of this register block.
+    #[inline]
+    pub const fn base_addr(self) -> usize {
+        self.base
+    }
+
+    /// Length in bytes of this register block.
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    /// Narrow this capability to the sub-block `[offset, offset + len)`.
+    #[inline]
+    pub fn subrange(self, offset: usize, len: usize) -> Option<Self> {
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return None;
+        }
+        Some(Self {
+            base: self.base + offset,
+            len,
+        })
+    }
+
+    #[inline]
+    fn checked_ptr<T>(self, offset: usize) -> *mut T {
+        let size = size_of::<T>();
+        let end = offset.checked_add(size).expect("mmio: offset overflow");
+        assert!(
+            end <= self.len,
+            "mmio: offset {offset:#x}+{size} out of bounds (len {:#x})",
+            self.len
+        );
+        let addr = self.base + offset;
+        assert!(
+            addr.is_multiple_of(align_of::<T>()),
+            "mmio: unaligned access at {addr:#x} (align {})",
+            align_of::<T>()
+        );
+        addr as *mut T
+    }
+
+    #[inline]
+    fn read<T: Copy>(self, offset: usize) -> T {
+        let ptr = self.checked_ptr::<T>(offset).cast_const();
+        // SAFETY: per `Mmio` invariants and bounds/alignment checks above.
+        unsafe { ptr.read_volatile() }
+    }
+
+    #[inline]
+    fn write<T: Copy>(self, offset: usize, value: T) {
+        let ptr = self.checked_ptr::<T>(offset);
+        // SAFETY: per `Mmio` invariants and bounds/alignment checks above.
+        unsafe { ptr.write_volatile(value) }
+    }
+
+    #[inline]
+    pub fn read8(self, offset: usize) -> u8 {
+        self.read::<u8>(offset)
+    }
+
+    #[inline]
+    pub fn write8(self, offset: usize, value: u8) {
+        self.write::<u8>(offset, value)
+    }
+
+    #[inline]
+    pub fn read16(self, offset: usize) -> u16 {
+        self.read::<u16>(offset)
+    }
+
+    #[inline]
+    pub fn write16(self, offset: usize, value: u16) {
+        self.write::<u16>(offset, value)
+    }
+
+    #[inline]
+    pub fn read32(self, offset: usize) -> u32 {
+        self.read::<u32>(offset)
+    }
+
+    #[inline]
+    pub fn write32(self, offset: usize, value: u32) {
+        self.write::<u32>(offset, value)
+    }
+
+    #[inline]
+    #[allow(dead_code)] // Used by x86-64 HPET MMIO.
+    pub fn read64(self, offset: usize) -> u64 {
+        self.read::<u64>(offset)
+    }
+
+    #[inline]
+    pub fn write64(self, offset: usize, value: u64) {
+        self.write::<u64>(offset, value)
+    }
+}
+
+/// Owned device-memory mapping created via [`map_physical`] and unmapped
+/// automatically on [`Drop`].
+///
+/// # Invariants
+/// - `mmio` covers the live `[base, base + len)` dynamic mapping returned by
+///   `map_physical`, exclusively owned by this `IoMapping` until `Drop`.
+#[must_use = "dropping IoMapping immediately unmaps the device range"]
+pub struct IoMapping {
+    mmio: Mmio,
+}
+
+impl IoMapping {
+    /// Map `bytes` bytes of non-RAM device MMIO at physical address `pa` into
+    /// system space and return an RAII mapping owning it.
+    ///
+    /// Refuses RAM ranges (`super::is_ram`) so callers cannot obtain a device
+    /// MMIO capability over kernel/user RAM.
+    ///
+    /// # Safety
+    /// `[pa, pa + bytes)` must describe a valid hardware device register or
+    /// framebuffer range whose volatile accesses do not violate memory safety.
+    pub unsafe fn map_device(pa: u64, bytes: usize, protection: Protection) -> Option<Self> {
+        let (first, pages) = span(pa, bytes)?;
+        if super::is_ram(first, (pages * PAGE_SIZE) as u64) {
+            return None;
+        }
+        let va = map_physical(pa, bytes, protection)?;
+        // SAFETY: `va` is freshly mapped device memory for `bytes` bytes and
+        // stays mapped until `Drop`.
+        let Some(mmio) = (unsafe { Mmio::new(va, bytes) }) else {
+            // SAFETY: `va` was just returned by `map_physical` for `bytes`.
+            unsafe { unmap_physical(va, bytes) };
+            return None;
+        };
+        Some(Self { mmio })
+    }
+
+    /// Borrow an [`Mmio`] capability for this mapping. Callers must not let a
+    /// copy outlive `self`.
+    #[inline]
+    pub const fn mmio(&self) -> Mmio {
+        self.mmio
+    }
+}
+
+impl Drop for IoMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.mmio` came from `map_physical` for `self.mmio.len` and
+        // is exclusively owned by this `IoMapping`.
+        unsafe { unmap_physical(self.mmio.base as *mut u8, self.mmio.len) };
+    }
+}
+
 /// [`MmMapIoSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospaceex):
 /// map a range of physical addresses into system space with the given
 /// page protection. Null if the protection is not one a system mapping

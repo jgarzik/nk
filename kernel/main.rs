@@ -174,11 +174,11 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     let Some(stack) = mm::stack::alloc() else {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
+    ke::smp::set_stack(0, stack);
     // SAFETY: `stack` is a freshly allocated exclusive boot stack; no destructors
     // live on the loader stack being abandoned.
     unsafe {
         arch::set_kernel_stack(stack.base, stack.top);
-        ke::smp::set_stack(0, stack);
         arch::switch_stack(stack.top, on_kernel_stack, info)
     }
 }
@@ -213,7 +213,9 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
         test::abort("ke.thread", format_args!("{why}"));
     }
     // From here on interrupts are held back by the IRQL alone.
-    arch::enable_interrupts();
+    // SAFETY: IDT/vectors, APIC/GIC, and idle thread are initialized; no
+    // masked-IRQ guard is held.
+    unsafe { arch::enable_interrupts() };
     if let Err(why) = ke::time::init(info) {
         test::abort("ke.time", format_args!("{why}"));
     }

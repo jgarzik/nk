@@ -3,18 +3,29 @@
 
 /// The configuration ports, of which there are none: a type with no
 /// values.
-#[derive(Clone, Copy)]
+///
+/// # Invariants
+/// - Uninhabited on aarch64; no instance can exist.
 pub enum PciPorts {}
 
-pub const PCI_PORTS: Option<PciPorts> = None;
-
 impl PciPorts {
-    pub fn read(self, _address: u32, _lane: u32, _width: u8) -> u32 {
-        match self {}
+    /// Whether this architecture implements legacy PCI/I/O port space.
+    pub const SUPPORTED: bool = false;
+
+    /// No legacy PCI configuration I/O ports exist on aarch64.
+    ///
+    /// # Safety
+    /// Mirrors x86-64's `PciPorts::new` contract.
+    pub const unsafe fn new() -> Option<Self> {
+        None
     }
 
-    pub fn write(self, _address: u32, _lane: u32, _width: u8, _value: u32) {
-        match self {}
+    pub fn read(&mut self, _address: u32, _lane: u32, _width: u8) -> u32 {
+        match *self {}
+    }
+
+    pub fn write(&mut self, _address: u32, _lane: u32, _width: u8, _value: u32) {
+        match *self {}
     }
 }
 

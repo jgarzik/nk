@@ -2909,7 +2909,8 @@ extern "C" fn start() -> ! {
     }
     // `switch_to` masked interrupts across the context switch; unmask now that
     // `XSTATE` and per-CPU state are fully committed for this new thread.
-    arch::enable_interrupts();
+    // SAFETY: new thread entry holds no masked-IRQ guard.
+    unsafe { arch::enable_interrupts() };
     after_switch();
     super::apc::switched_in();
     // SAFETY: new thread starts execution at `PASSIVE_LEVEL` after initial switch-in.
@@ -3222,17 +3223,17 @@ pub fn idle_loop() -> ! {
         // slept through, so decide with interrupts off — but never spin
         // on `ready.lock()` with interrupts masked (a remote holder may be
         // preempted into an `IPI_LEVEL` broadcast waiting on this CPU).
-        arch::disable_interrupts();
+        let mask = arch::interrupts_off();
         if let Some(ready) = dispatcher.ready.try_lock() {
             let halt = ready.queues.highest().is_none()
                 && !dispatcher.switch_wanted.load(Ordering::Acquire);
             drop(ready);
             if halt {
-                arch::wait_for_interrupt();
+                arch::wait_for_interrupt(mask);
                 continue;
             }
         }
-        arch::enable_interrupts();
+        arch::interrupts_restore(mask);
     }
 }
 

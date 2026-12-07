@@ -15,7 +15,8 @@
 use super::gic;
 use crate::hal::platform;
 #[cfg(feature = "selftest")]
-use crate::mm;
+use crate::mm::io::IoMapping;
+use crate::mm::io::Mmio;
 use nk_hal::arm::{SPI_BASE, bit_of, config_of, priority, route_to, spi_level};
 use nk_hal::interrupt::{Line, Polarity, Trigger};
 
@@ -32,67 +33,86 @@ fn is_line(intid: u32) -> bool {
     (SPI_BASE..gic::lines()).contains(&intid)
 }
 
-/// The global system interrupts of the controller `gsi` is a line of:
-/// the first, and how many. The distributor's shared peripheral
-/// interrupts.
-pub fn line_set(gsi: u32) -> Option<(u32, u32)> {
-    is_line(gsi).then(|| (SPI_BASE, gic::lines() - SPI_BASE))
+/// Lock-owned GICv3 distributor capability for SPI line routing, stored inside
+/// `hal::interrupt::STATE`.
+pub struct LineController {
+    distributor: Option<(Mmio, u32)>,
 }
 
-/// Have `line` interrupt processor `processor` at IRQL `level`,
-/// disabled for now. `false` if the distributor has no such interrupt,
-/// or the line is active low, which the GIC cannot be told: a board
-/// inverts such a line before the GIC sees it.
-pub fn line_route(line: Line, _vector: u32, level: u8, processor: usize) -> bool {
-    let intid = line.gsi;
-    if !is_line(intid) || line.polarity == Polarity::Low {
-        return false;
+impl LineController {
+    pub const fn new() -> Self {
+        Self { distributor: None }
     }
-    let distributor = gic::distributor();
-    let (word, bit) = bit_of(intid);
-    gic::write32(distributor, GICD_ICENABLER + word, bit);
-    gic::wait_distributor_rwp(distributor);
-    // Group 1, the group this kernel takes as ordinary interrupts.
-    gic::write32(
-        distributor,
-        GICD_IGROUPR + word,
-        gic::read32(distributor, GICD_IGROUPR + word) | bit,
-    );
-    // SAFETY: the interrupt's priority byte and its routing register,
-    // in the distributor's frame.
-    unsafe {
-        ((distributor as usize + GICD_IPRIORITYR + intid as usize) as *mut u8)
-            .write_volatile(priority(level));
-        ((distributor as usize + GICD_IROUTER + 8 * intid as usize) as *mut u64)
-            .write_volatile(route_to(platform::get().cpus()[processor].hw_id));
-    }
-    let (word, edge) = config_of(intid);
-    let config = gic::read32(distributor, GICD_ICFGR + word);
-    gic::write32(
-        distributor,
-        GICD_ICFGR + word,
-        match line.trigger {
-            Trigger::Edge => config | edge,
-            Trigger::Level => config & !edge,
-        },
-    );
-    true
-}
 
-/// Enable or disable the line `gsi`.
-pub fn line_enable(gsi: u32, on: bool) {
-    if is_line(gsi) {
-        let distributor = gic::distributor();
-        let (word, bit) = bit_of(gsi);
-        if on {
-            // Ensure prior `LEVELS`/handler stores are globally visible before
-            // the distributor can signal this SPI to another CPU.
-            // SAFETY: memory barrier only.
-            unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
-            gic::write32(distributor, GICD_ISENABLER + word, bit);
-        } else {
-            gic::write32(distributor, GICD_ICENABLER + word, bit);
-            gic::wait_distributor_rwp(distributor);
+    /// Capture the GICv3 distributor [`Mmio`] initialized by `gic::init`.
+    pub fn init(&mut self) {
+        self.distributor = Some((gic::distributor(), gic::lines()));
+    }
+
+    /// The global system interrupts of the controller `gsi` is a line of:
+    /// the first, and how many. The distributor's shared peripheral
+    /// interrupts.
+    pub fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
+        let (_, lines) = self.distributor?;
+        (SPI_BASE..lines)
+            .contains(&gsi)
+            .then(|| (SPI_BASE, lines - SPI_BASE))
+    }
+
+    /// Have `line` interrupt processor `processor` at IRQL `level`,
+    /// disabled for now. `false` if the distributor has no such interrupt,
+    /// or the line is active low, which the GIC cannot be told: a board
+    /// inverts such a line before the GIC sees it.
+    pub fn line_route(&mut self, line: Line, _vector: u32, level: u8, processor: usize) -> bool {
+        let Some((distributor, lines)) = self.distributor else {
+            return false;
+        };
+        let intid = line.gsi;
+        if !(SPI_BASE..lines).contains(&intid) || line.polarity == Polarity::Low {
+            return false;
+        }
+        let (word, bit) = bit_of(intid);
+        distributor.write32(GICD_ICENABLER + word, bit);
+        gic::wait_distributor_rwp(distributor);
+        // Group 1, the group this kernel takes as ordinary interrupts.
+        distributor.write32(
+            GICD_IGROUPR + word,
+            distributor.read32(GICD_IGROUPR + word) | bit,
+        );
+        distributor.write8(GICD_IPRIORITYR + intid as usize, priority(level));
+        distributor.write64(
+            GICD_IROUTER + 8 * intid as usize,
+            route_to(platform::get().cpus()[processor].hw_id),
+        );
+        let (word, edge) = config_of(intid);
+        let config = distributor.read32(GICD_ICFGR + word);
+        distributor.write32(
+            GICD_ICFGR + word,
+            match line.trigger {
+                Trigger::Edge => config | edge,
+                Trigger::Level => config & !edge,
+            },
+        );
+        true
+    }
+
+    /// Enable or disable the line `gsi`.
+    pub fn line_enable(&mut self, gsi: u32, on: bool) {
+        let Some((distributor, lines)) = self.distributor else {
+            return;
+        };
+        if (SPI_BASE..lines).contains(&gsi) {
+            let (word, bit) = bit_of(gsi);
+            if on {
+                // Ensure prior `LEVELS`/handler stores are globally visible before
+                // the distributor can signal this SPI to another CPU.
+                // SAFETY: memory barrier only.
+                unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+                distributor.write32(GICD_ISENABLER + word, bit);
+            } else {
+                distributor.write32(GICD_ICENABLER + word, bit);
+                gic::wait_distributor_rwp(distributor);
+            }
         }
     }
 }
@@ -183,21 +203,12 @@ impl InterruptVectors {
 /// asking, and masking it is being served. The console itself never
 /// unmasks it.
 pub struct TestSource {
-    /// The UART's registers, mapped.
-    registers: *mut u8,
+    /// The UART's registers, mapped and automatically unmapped on drop.
+    registers: IoMapping,
     gsi: u32,
     /// The interrupt mask as found.
     was: u32,
 }
-
-// SAFETY: the pointer names device registers; the service routine and
-// the test use them from different processors by volatile accesses of
-// whole registers.
-#[cfg(feature = "selftest")]
-unsafe impl Sync for TestSource {}
-// SAFETY: as above.
-#[cfg(feature = "selftest")]
-unsafe impl Send for TestSource {}
 
 #[cfg(feature = "selftest")]
 const UART_MASK: usize = 0x038;
@@ -211,30 +222,21 @@ const UART_PAGE: usize = 0x1000;
 #[cfg(feature = "selftest")]
 impl TestSource {
     fn get(&self, offset: usize) -> u32 {
-        // SAFETY: a register of the UART, mapped by `find`.
-        unsafe { self.registers.add(offset).cast::<u32>().read_volatile() }
+        self.registers.mmio().read32(offset)
     }
 
     fn put(&self, offset: usize, value: u32) {
-        // SAFETY: as in `get`.
-        unsafe {
-            self.registers
-                .add(offset)
-                .cast::<u32>()
-                .write_volatile(value)
-        }
+        self.registers.mmio().write32(offset, value);
     }
 
     /// The console UART, if firmware describes it with its interrupt.
     pub fn find() -> Option<Self> {
         let (address, gsi) = platform::get().firmware.console?;
-        let registers = mm::io::map_physical(
-            address,
-            UART_PAGE,
-            nk_mm::protect::protection(
-                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
-            )?,
+        let prot = nk_mm::protect::protection(
+            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
         )?;
+        // SAFETY: ACPI SPCR describes this PL011 MMIO register page.
+        let registers = unsafe { IoMapping::map_device(address, UART_PAGE, prot) }?;
         let mut source = Self {
             registers,
             gsi,
@@ -274,7 +276,5 @@ impl TestSource {
 impl Drop for TestSource {
     fn drop(&mut self) {
         self.put(UART_MASK, self.was);
-        // SAFETY: `self.registers` came from `map_physical` and is dropped here.
-        unsafe { mm::io::unmap_physical(self.registers, UART_PAGE) };
     }
 }

@@ -1004,16 +1004,6 @@ pub unsafe fn image_info(
     }
 }
 
-/// Read the UTF-16 `FileName` stored inside a `FILE_OBJECT`, if any.
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT`.
-unsafe fn read_file_name(file: *const FILE_OBJECT) -> Vec<u16> {
-    // SAFETY: per the contract; `rtl::copy_unicode` reads driver-owned
-    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
-    unsafe { crate::rtl::copy_unicode(&raw const (*file).FileName) }
-}
-
 fn io_err_status(e: file::IoError) -> NTSTATUS {
     match e {
         file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
@@ -1091,8 +1081,9 @@ fn create_file_section_from_object(
     leaf_name: Option<&[u16]>,
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
     let file_obj = file.as_ptr();
-    // SAFETY: `file` owns a live `FILE_OBJECT`.
-    let fname = unsafe { read_file_name(file_obj) };
+    // SAFETY: `file` owns a live `FILE_OBJECT`; `rtl::copy_unicode` reads
+    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
+    let fname = unsafe { crate::rtl::copy_unicode(&raw const (*file_obj).FileName) };
     if is_image {
         let no_exec = (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // Reuse an already-attached `ImageSectionObject` if present.

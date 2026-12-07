@@ -89,36 +89,42 @@ pub fn page_fault(
         ACCESS_EXECUTE => nk_mm::pte::Access::Execute,
         _ => nk_mm::pte::Access::Read,
     };
-    if super::cache::is_cache_va(va) {
-        crate::arch::enable_interrupts();
-        let outcome = super::cache::fault(va, access, user_mode);
+    // Run a fault resolver with interrupts re-enabled (safe because the fault
+    // arrived below DISPATCH_LEVEL with interrupts previously enabled).
+    let with_interrupts = |f: &mut dyn FnMut()| {
+        // SAFETY: `interrupts` was true and IRQL < DISPATCH_LEVEL at fault entry.
+        unsafe { crate::arch::enable_interrupts() };
+        f();
         crate::arch::disable_interrupts();
+    };
+    if super::cache::is_cache_va(va) {
+        let mut outcome = None;
+        with_interrupts(&mut || outcome = super::cache::fault(va, access, user_mode));
         return outcome;
     }
     if super::session::is_session_va(va) {
-        crate::arch::enable_interrupts();
-        let outcome = super::session::fault(va, user_mode);
-        crate::arch::disable_interrupts();
+        let mut outcome = None;
+        with_interrupts(&mut || outcome = super::session::fault(va, user_mode));
         return outcome;
     }
     if super::map::is_dynamic_va(va) && super::session::has_system_views() {
-        crate::arch::enable_interrupts();
-        let outcome = super::session::fault_system_view(va, user_mode);
-        crate::arch::disable_interrupts();
+        let mut outcome = None;
+        with_interrupts(&mut || outcome = super::session::fault_system_view(va, user_mode));
         if outcome.is_some() {
             return outcome;
         }
     }
     if va < super::user::USER_PROBE_ADDRESS {
-        crate::arch::enable_interrupts();
-        let outcome = match super::vm::handle_fault(va, access, user_mode) {
-            super::vm::UserFault::Resolved => Some(Ok(())),
-            super::vm::UserFault::GuardViolation => Some(Err(STATUS_GUARD_PAGE_VIOLATION)),
-            super::vm::UserFault::StackOverflow => Some(Err(STATUS_STACK_OVERFLOW)),
-            super::vm::UserFault::InPageError(st) => Some(Err(st)),
-            super::vm::UserFault::AccessViolation | super::vm::UserFault::NotUser => None,
-        };
-        crate::arch::disable_interrupts();
+        let mut outcome = None;
+        with_interrupts(&mut || {
+            outcome = match super::vm::handle_fault(va, access, user_mode) {
+                super::vm::UserFault::Resolved => Some(Ok(())),
+                super::vm::UserFault::GuardViolation => Some(Err(STATUS_GUARD_PAGE_VIOLATION)),
+                super::vm::UserFault::StackOverflow => Some(Err(STATUS_STACK_OVERFLOW)),
+                super::vm::UserFault::InPageError(st) => Some(Err(st)),
+                super::vm::UserFault::AccessViolation | super::vm::UserFault::NotUser => None,
+            };
+        });
         return outcome;
     }
     None

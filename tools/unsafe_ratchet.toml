@@ -17,18 +17,18 @@ transmute_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 1013
-unsafe_stmts = 12897
-safe_fn_raw_ptr = 235
-unsafe_impl_send_sync = 67
+interior_unsafe_fn = 1012
+unsafe_stmts = 12880
+safe_fn_raw_ptr = 233
+unsafe_impl_send_sync = 65
 missing_invariants = 14
 per_the_contract_safe = 31
-per_the_contract_interior = 695
+per_the_contract_interior = 690
 mode_lowering = 82
 dot_body = 17
 provenance = 239
 ignored_user_params = 56
-atomics = 151
+atomics = 150
 seq_cst = 71
 
 [selftest]
@@ -54,9 +54,9 @@ seq_cst = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 90
-unsafe_stmts = 472
-safe_fn_raw_ptr = 10
-unsafe_impl_send_sync = 4
+unsafe_stmts = 460
+safe_fn_raw_ptr = 8
+unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 39
@@ -158,18 +158,18 @@ atomics = 5
 seq_cst = 0
 
 [subsystems.hal]
-interior_unsafe_fn = 31
-unsafe_stmts = 501
+interior_unsafe_fn = 30
+unsafe_stmts = 497
 safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 32
+per_the_contract_interior = 29
 mode_lowering = 0
 dot_body = 0
 provenance = 2
 ignored_user_params = 0
-atomics = 4
+atomics = 3
 seq_cst = 0
 
 [subsystems.io]
@@ -189,9 +189,9 @@ seq_cst = 20
 
 [subsystems.kd]
 interior_unsafe_fn = 2
-unsafe_stmts = 23
+unsafe_stmts = 22
 safe_fn_raw_ptr = 2
-unsafe_impl_send_sync = 1
+unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 0
@@ -204,7 +204,7 @@ seq_cst = 0
 
 [subsystems.ke]
 interior_unsafe_fn = 152
-unsafe_stmts = 1479
+unsafe_stmts = 1476
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -234,12 +234,12 @@ seq_cst = 0
 
 [subsystems.mm]
 interior_unsafe_fn = 43
-unsafe_stmts = 484
+unsafe_stmts = 487
 safe_fn_raw_ptr = 21
 unsafe_impl_send_sync = 7
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 22
+per_the_contract_interior = 20
 mode_lowering = 1
 dot_body = 0
 provenance = 16

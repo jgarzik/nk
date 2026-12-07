@@ -4,4 +4,4 @@ scenario: aarch64
 fails: ke.interrupts
 file: kernel/ke/interrupt.rs
 occurrence: 1
-remove:     unsafe { arch::set_irql(level) };
+remove:         arch::set_irql(level);

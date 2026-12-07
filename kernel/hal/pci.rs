@@ -21,20 +21,195 @@
 use super::platform::{self, MAX_ECAM};
 use crate::arch;
 use crate::ke::{Rank, SpinLock};
-use crate::mm;
+use crate::mm::{self, io::Mmio};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
 pub use nk_hal::pci::Function;
 use nk_hal::pci::{self, Piece};
 
-/// Where each stretch of memory-mapped configuration space is mapped, by
-/// its place in the platform description; 0 for one that is not.
-// ATOMIC(protocol(Lock-Free Publication and Claims)): lazily mapped PCI ECAM virtual base addresses published via CAS
-static MAPPED: [AtomicU64; MAX_ECAM] = [const { AtomicU64::new(0) }; MAX_ECAM];
+/// Lock-owned PCI configuration state: the singleton legacy configuration port
+/// capability, permanently mapped ECAM [`Mmio`] windows, and the last `0xCF8`
+/// address latched by firmware AML.
+struct ConfigState {
+    ports: Option<arch::PciPorts>,
+    ecam: [Option<Mmio>; MAX_ECAM],
+    aml_address: Option<u32>,
+}
 
-/// Serialises every configuration access and stores the configuration address
-/// AML last wrote to port `0xCF8`, if any.
-static CONFIG: SpinLock<Option<u32>> = SpinLock::new(Rank::PciConfig, None);
+impl ConfigState {
+    const fn new() -> Self {
+        Self {
+            // SAFETY: sole singleton initialization inside `CONFIG`.
+            ports: unsafe { arch::PciPorts::new() },
+            ecam: [None; MAX_ECAM],
+            aml_address: None,
+        }
+    }
+
+    fn memory(&self, function: Function) -> Option<Mmio> {
+        platform::get().ecam().find_map(|(index, entry)| {
+            if !entry.covers(function.segment, function.bus) {
+                return None;
+            }
+            let offset = entry.function_offset(function.bus, function.device, function.function)?;
+            self.ecam[index]?.subrange(offset as usize, pci::ECAM_SPACE as usize)
+        })
+    }
+
+    fn has_ports(&self, function: Function) -> bool {
+        self.ports.is_some()
+            && function.segment == 0
+            && function.device < 32
+            && function.function < 8
+    }
+
+    fn space(&self, function: Function) -> u32 {
+        if self.memory(function).is_some() {
+            pci::ECAM_SPACE
+        } else if self.has_ports(function) {
+            pci::PORT_SPACE
+        } else {
+            0
+        }
+    }
+
+    fn get(&mut self, function: Function, piece: Piece) -> Option<u32> {
+        if let Some(mmio) = self.memory(function) {
+            return Some(read_mmio(mmio, piece));
+        }
+        if self.has_ports(function)
+            && let Some(ports) = self.ports.as_mut()
+        {
+            return Some(read_ports(ports, function, piece));
+        }
+        None
+    }
+
+    fn put(&mut self, function: Function, piece: Piece, value: u32) -> bool {
+        if let Some(mmio) = self.memory(function) {
+            write_mmio(mmio, piece, value);
+            return true;
+        }
+        if self.has_ports(function)
+            && let Some(ports) = self.ports.as_mut()
+        {
+            write_ports(ports, function, piece, value);
+            return true;
+        }
+        false
+    }
+
+    /// Copy `len` bytes of `function`'s configuration space into `to`.
+    ///
+    /// # Safety
+    /// `to` is valid for `len` bytes of writes and `offset + len` lies in space.
+    unsafe fn copy_out(&mut self, function: Function, offset: u32, len: u32, to: *mut u8) {
+        for piece in pci::pieces(offset, len) {
+            let value = self.get(function, piece).unwrap_or(u32::MAX).to_le_bytes();
+            // SAFETY: the piece lies in the `len` bytes per caller contract.
+            unsafe {
+                to.add((piece.offset - offset) as usize)
+                    .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
+            }
+        }
+    }
+
+    /// Copy `len` bytes from `from` into `function`'s configuration space.
+    ///
+    /// # Safety
+    /// `from` is valid for `len` bytes of reads and `offset + len` lies in space.
+    unsafe fn copy_in(&mut self, function: Function, offset: u32, len: u32, from: *const u8) {
+        for piece in pci::pieces(offset, len) {
+            let mut value = [0u8; 4];
+            // SAFETY: the piece lies in the `len` bytes per caller contract.
+            unsafe {
+                from.add((piece.offset - offset) as usize)
+                    .copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width));
+            }
+            let _ = self.put(function, piece, u32::from_le_bytes(value));
+        }
+    }
+
+    fn copy_out_slice(&mut self, function: Function, offset: u32, to: &mut [u8]) {
+        let len = to.len() as u32;
+        for piece in pci::pieces(offset, len) {
+            let value = self.get(function, piece).unwrap_or(u32::MAX).to_le_bytes();
+            let start = (piece.offset - offset) as usize;
+            let width = usize::from(piece.width);
+            to[start..start + width].copy_from_slice(&value[..width]);
+        }
+    }
+
+    fn copy_in_slice(&mut self, function: Function, offset: u32, from: &[u8]) {
+        let len = from.len() as u32;
+        for piece in pci::pieces(offset, len) {
+            let mut value = [0u8; 4];
+            let start = (piece.offset - offset) as usize;
+            let width = usize::from(piece.width);
+            value[..width].copy_from_slice(&from[start..start + width]);
+            let _ = self.put(function, piece, u32::from_le_bytes(value));
+        }
+    }
+
+    fn present(&mut self, function: Function) -> bool {
+        let mut vendor = [0xFFu8; 2];
+        let mut header_type = [0u8; 1];
+        self.copy_out_slice(function, 0, &mut vendor);
+        if function.function != 0 {
+            self.copy_out_slice(function.first(), pci::HEADER_TYPE, &mut header_type);
+        }
+        pci::present(
+            function.function,
+            u16::from_le_bytes(vendor),
+            header_type[0],
+        )
+    }
+}
+
+fn read_mmio(mmio: Mmio, piece: Piece) -> u32 {
+    let off = piece.offset as usize;
+    match piece.width {
+        1 => u32::from(mmio.read8(off)),
+        2 => u32::from(mmio.read16(off)),
+        _ => mmio.read32(off),
+    }
+}
+
+fn write_mmio(mmio: Mmio, piece: Piece, value: u32) {
+    let off = piece.offset as usize;
+    match piece.width {
+        1 => mmio.write8(off, value as u8),
+        2 => mmio.write16(off, value as u16),
+        _ => mmio.write32(off, value),
+    }
+}
+
+fn read_ports(ports: &mut arch::PciPorts, function: Function, piece: Piece) -> u32 {
+    let Function {
+        bus,
+        device,
+        function,
+        ..
+    } = function;
+    match pci::port_address(bus, device, function, piece.offset) {
+        Some(address) => ports.read(address, piece.offset & 3, piece.width),
+        None => u32::MAX,
+    }
+}
+
+fn write_ports(ports: &mut arch::PciPorts, function: Function, piece: Piece, value: u32) {
+    let Function {
+        bus,
+        device,
+        function,
+        ..
+    } = function;
+    if let Some(address) = pci::port_address(bus, device, function, piece.offset) {
+        ports.write(address, piece.offset & 3, piece.width, value);
+    }
+}
+
+/// Serialises every configuration access and owns the hardware capabilities.
+static CONFIG: SpinLock<ConfigState> = SpinLock::new(Rank::PciConfig, ConfigState::new());
 
 /// Map the configuration space the MCFG describes. A stretch that cannot
 /// be mapped is reported and left out: its buses are then reached
@@ -42,9 +217,13 @@ static CONFIG: SpinLock<Option<u32>> = SpinLock::new(Rank::PciConfig, None);
 pub fn init() {
     for (index, entry) in platform::get().ecam() {
         let (base, bytes) = entry.span();
-        match mm::map::map_device_for_good(base, bytes) {
-            Some(va) => {
-                MAPPED[index].store(va, Ordering::Release);
+        match mm::map::map_device_for_good(base, bytes).and_then(|va| {
+            // SAFETY: `va` is a permanent device-memory ECAM mapping of `bytes`
+            // bytes described by ACPI MCFG.
+            unsafe { Mmio::new(va as *mut u8, usize::try_from(bytes).ok()?) }
+        }) {
+            Some(mmio) => {
+                CONFIG.lock().ecam[index] = Some(mmio);
                 kprintln!(
                     "hal: PCI segment {} buses {:#x}-{:#x}: configuration space at {base:#x}",
                     entry.segment,
@@ -76,12 +255,18 @@ pub unsafe extern "C" fn HalPciInterfaceReadConfig(
     length: u32,
 ) -> u32 {
     let function = Function::from_interface(bus, slot);
-    let read = mechanism(function).map_or(0, |m| {
-        let within = pci::within(offset, length, m.space());
-        // SAFETY: `within` is at most `length` and ends in the space.
-        unsafe { copy_out(m, function, offset, within, buffer) };
-        within
-    });
+    let read = {
+        let mut state = CONFIG.lock();
+        let space = state.space(function);
+        if space == 0 {
+            0
+        } else {
+            let within = pci::within(offset, length, space);
+            // SAFETY: `within` is at most `length` and ends in the space.
+            unsafe { state.copy_out(function, offset, within, buffer) };
+            within
+        }
+    };
     // SAFETY: the rest of the caller's buffer.
     unsafe {
         buffer
@@ -106,10 +291,12 @@ pub unsafe extern "C" fn HalPciInterfaceWriteConfig(
     length: u32,
 ) -> u32 {
     let function = Function::from_interface(bus, slot);
-    if let Some(m) = mechanism(function) {
-        let within = pci::within(offset, length, m.space());
+    let mut state = CONFIG.lock();
+    let space = state.space(function);
+    if space != 0 {
+        let within = pci::within(offset, length, space);
         // SAFETY: `within` is at most `length` and ends in the space.
-        unsafe { copy_in(m, function, offset, within, buffer) };
+        unsafe { state.copy_in(function, offset, within, buffer) };
     }
     length
 }
@@ -207,182 +394,12 @@ pub fn interface_test() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// How one function's registers are reached.
-#[derive(Clone, Copy)]
-enum Mechanism {
-    /// Its 4096 bytes are at this address.
-    Memory(u64),
-    /// Through the configuration ports.
-    Ports(arch::PciPorts),
-}
-
-impl Mechanism {
-    /// Bytes of configuration space the mechanism reaches.
-    fn space(self) -> u32 {
-        match self {
-            Mechanism::Memory(_) => pci::ECAM_SPACE,
-            Mechanism::Ports(_) => pci::PORT_SPACE,
-        }
-    }
-
-    /// Read one register of `function`. The caller holds the lock and
-    /// `piece` lies in the mechanism's space.
-    fn get(self, function: Function, piece: Piece) -> u32 {
-        match self {
-            Mechanism::Memory(base) => {
-                let register = (base + u64::from(piece.offset)) as *const u8;
-                // SAFETY: the register lies in the function's page of
-                // configuration space, mapped as device memory by `init`
-                // and aligned to its width; device registers are read
-                // with volatile accesses.
-                unsafe {
-                    match piece.width {
-                        1 => u32::from(register.read_volatile()),
-                        2 => u32::from(register.cast::<u16>().read_volatile()),
-                        _ => register.cast::<u32>().read_volatile(),
-                    }
-                }
-            }
-            Mechanism::Ports(ports) => {
-                let Function {
-                    bus,
-                    device,
-                    function,
-                    ..
-                } = function;
-                match pci::port_address(bus, device, function, piece.offset) {
-                    Some(address) => ports.read(address, piece.offset & 3, piece.width),
-                    None => u32::MAX,
-                }
-            }
-        }
-    }
-
-    /// Write one register of `function`; as [`get`](Self::get).
-    fn put(self, function: Function, piece: Piece, value: u32) {
-        match self {
-            Mechanism::Memory(base) => {
-                let register = (base + u64::from(piece.offset)) as *mut u8;
-                // SAFETY: as in `get`.
-                unsafe {
-                    match piece.width {
-                        1 => register.write_volatile(value as u8),
-                        2 => register.cast::<u16>().write_volatile(value as u16),
-                        _ => register.cast::<u32>().write_volatile(value),
-                    }
-                }
-            }
-            Mechanism::Ports(ports) => {
-                let Function {
-                    bus,
-                    device,
-                    function,
-                    ..
-                } = function;
-                if let Some(address) = pci::port_address(bus, device, function, piece.offset) {
-                    ports.write(address, piece.offset & 3, piece.width, value);
-                }
-            }
-        }
-    }
-}
-
-/// The mechanism through memory for `function`, if the MCFG covers its
-/// bus.
-fn memory(function: Function) -> Option<Mechanism> {
-    platform::get().ecam().find_map(|(index, entry)| {
-        if !entry.covers(function.segment, function.bus) {
-            return None;
-        }
-        let offset = entry.function_offset(function.bus, function.device, function.function)?;
-        match MAPPED[index].load(Ordering::Acquire) {
-            0 => None,
-            va => Some(Mechanism::Memory(va + offset)),
-        }
-    })
-}
-
-/// The mechanism through the ports for `function`: segment 0 of an
-/// architecture that has them.
-fn ports(function: Function) -> Option<Mechanism> {
-    let in_range = function.segment == 0 && function.device < 32 && function.function < 8;
-    arch::PCI_PORTS.filter(|_| in_range).map(Mechanism::Ports)
-}
-
-/// How `function` is reached: through memory if the MCFG covers its bus,
-/// else through the ports; `None` for a bus neither reaches.
-fn mechanism(function: Function) -> Option<Mechanism> {
-    memory(function).or_else(|| ports(function))
-}
-
 #[cfg(feature = "selftest")]
 /// Bytes of configuration space `function` has, as far as NK can reach
 /// them: 4096 through memory, 256 through the ports, 0 for a bus that
 /// does not exist. Says nothing about whether a device is there.
 pub fn space(function: Function) -> u32 {
-    mechanism(function).map_or(0, Mechanism::space)
-}
-
-/// Copy `len` bytes of `function`'s configuration space, from `offset`,
-/// to `to`, register by register. Caller holds [`CONFIG`].
-fn copy_out_locked_slice(m: Mechanism, function: Function, offset: u32, to: &mut [u8]) {
-    let len = to.len() as u32;
-    for piece in pci::pieces(offset, len) {
-        let value = m.get(function, piece).to_le_bytes();
-        let start = (piece.offset - offset) as usize;
-        let width = usize::from(piece.width);
-        to[start..start + width].copy_from_slice(&value[..width]);
-    }
-}
-
-/// Copy `len` bytes of `function`'s configuration space, from `offset`,
-/// to `to`, register by register.
-///
-/// # Safety
-/// `to` is valid for `len` bytes of writes, and `offset + len` lies in
-/// the mechanism's space.
-unsafe fn copy_out(m: Mechanism, function: Function, offset: u32, len: u32, to: *mut u8) {
-    let _held = CONFIG.lock();
-    for piece in pci::pieces(offset, len) {
-        let value = m.get(function, piece).to_le_bytes();
-        // SAFETY: the piece lies in the `len` bytes per the contract.
-        unsafe {
-            to.add((piece.offset - offset) as usize)
-                .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
-        }
-    }
-}
-
-/// Copy `from` to `function`'s configuration space at `offset`, register by
-/// register. Caller holds [`CONFIG`].
-fn copy_in_locked_slice(m: Mechanism, function: Function, offset: u32, from: &[u8]) {
-    let len = from.len() as u32;
-    for piece in pci::pieces(offset, len) {
-        let mut value = [0u8; 4];
-        let start = (piece.offset - offset) as usize;
-        let width = usize::from(piece.width);
-        value[..width].copy_from_slice(&from[start..start + width]);
-        m.put(function, piece, u32::from_le_bytes(value));
-    }
-}
-
-/// Copy `len` bytes from `from` to `function`'s configuration space at
-/// `offset`, register by register.
-///
-/// # Safety
-/// `from` is valid for `len` bytes of reads, and `offset + len` lies in
-/// the mechanism's space.
-unsafe fn copy_in(m: Mechanism, function: Function, offset: u32, len: u32, from: *const u8) {
-    let _held = CONFIG.lock();
-    for piece in pci::pieces(offset, len) {
-        let mut value = [0u8; 4];
-        // SAFETY: the piece lies in the `len` bytes per the contract.
-        unsafe {
-            from.add((piece.offset - offset) as usize)
-                .copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width));
-        }
-        m.put(function, piece, u32::from_le_bytes(value));
-    }
+    CONFIG.lock().space(function)
 }
 
 /// Carry out an AML access to legacy PCI configuration ports `0xCF8..=0xCFF`
@@ -398,16 +415,16 @@ pub(super) fn aml_port_access(
     use nk_ntabi::status::{STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
     const ADDRESS: u32 = 0xCF8;
     const DATA: u32 = 0xCFC;
-    let mut latched = CONFIG.lock();
+    let mut state = CONFIG.lock();
     if port == ADDRESS {
         if read {
-            *value = latched.unwrap_or(0);
+            *value = state.aml_address.unwrap_or(0);
         } else {
-            *latched = Some(*value);
+            state.aml_address = Some(*value);
         }
         return STATUS_SUCCESS;
     }
-    let Some(address) = *latched else {
+    let Some(address) = state.aml_address else {
         return STATUS_UNSUCCESSFUL;
     };
     if !(DATA..DATA + 4).contains(&port) || size == 0 || size > 4 {
@@ -420,18 +437,19 @@ pub(super) fn aml_port_access(
         function: (address >> 8 & 7) as u8,
     };
     let offset = (address & 0xFC) + (port - DATA);
+    let space = state.space(function);
     if read {
         let mut bytes = [0u8; 4];
-        if let Some(m) = mechanism(function) {
-            let len = pci::within(offset, size, m.space()) as usize;
-            copy_out_locked_slice(m, function, offset, &mut bytes[..len]);
+        if space != 0 {
+            let len = pci::within(offset, size, space) as usize;
+            state.copy_out_slice(function, offset, &mut bytes[..len]);
         }
         *value = u32::from_le_bytes(bytes);
     } else {
         let bytes = value.to_le_bytes();
-        if let Some(m) = mechanism(function) {
-            let len = pci::within(offset, size, m.space()) as usize;
-            copy_in_locked_slice(m, function, offset, &bytes[..len]);
+        if space != 0 {
+            let len = pci::within(offset, size, space) as usize;
+            state.copy_in_slice(function, offset, &bytes[..len]);
         }
     }
     STATUS_SUCCESS
@@ -443,70 +461,44 @@ pub(super) fn aml_port_access(
 /// not there reads as all ones, as the bus itself answers.
 #[cfg(feature = "selftest")]
 pub fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
-    let Some(m) = mechanism(function) else {
+    let mut state = CONFIG.lock();
+    let space = state.space(function);
+    if space == 0 {
         return 0;
-    };
-    let len = pci::within(offset, buffer.len() as u32, m.space());
-    // SAFETY: `len` is at most the buffer's length and ends in the space.
-    unsafe { copy_out(m, function, offset, len, buffer.as_mut_ptr()) };
-    len as usize
+    }
+    let len = pci::within(offset, buffer.len() as u32, space) as usize;
+    state.copy_out_slice(function, offset, &mut buffer[..len]);
+    len
 }
 
 /// Write `data` to `function`'s configuration space at `offset`. Returns
 /// how many bytes were written, as [`read`] counts them.
 #[cfg(feature = "selftest")]
 pub fn write(function: Function, offset: u32, data: &[u8]) -> usize {
-    let Some(m) = mechanism(function) else {
+    let mut state = CONFIG.lock();
+    let space = state.space(function);
+    if space == 0 {
         return 0;
-    };
-    let len = pci::within(offset, data.len() as u32, m.space());
-    // SAFETY: `len` is at most the data's length and ends in the space.
-    unsafe { copy_in(m, function, offset, len, data.as_ptr()) };
-    len as usize
-}
-
-/// Whether a function is at `function`, by `m`: its vendor register
-/// answers, and for a function other than 0 its device says it has
-/// several.
-fn present(m: Mechanism, function: Function) -> bool {
-    let mut vendor = [0xFF; 2];
-    let mut header_type = [0u8; 1];
-    // SAFETY: two bytes and one byte, in the first 256 of the space.
-    unsafe {
-        copy_out(m, function, 0, 2, vendor.as_mut_ptr());
-        if function.function != 0 {
-            copy_out(
-                m,
-                function.first(),
-                pci::HEADER_TYPE,
-                1,
-                header_type.as_mut_ptr(),
-            );
-        }
     }
-    pci::present(
-        function.function,
-        u16::from_le_bytes(vendor),
-        header_type[0],
-    )
+    let len = pci::within(offset, data.len() as u32, space) as usize;
+    state.copy_in_slice(function, offset, &data[..len]);
+    len
 }
 
-/// The function a bus-data routine's arguments name, and how it is
-/// reached; `None` for another kind of bus data or a bus that does not
-/// exist.
-fn named(bus_data_type: u32, bus_number: u32, slot_number: u32) -> Option<(Mechanism, Function)> {
+/// The function a bus-data routine's arguments name, or `None` for another
+/// kind of bus data.
+fn named_function(bus_data_type: u32, bus_number: u32, slot_number: u32) -> Option<Function> {
     if bus_data_type != pci::PCI_CONFIGURATION {
         return None;
     }
     let (segment, bus) = pci::bus_number(bus_number);
     let (device, function) = pci::slot(slot_number);
-    let function = Function {
+    Some(Function {
         segment,
         bus,
         device,
         function,
-    };
-    Some((mechanism(function)?, function))
+    })
 }
 
 /// [`HalGetBusDataByOffset`](https://learn.microsoft.com/en-us/previous-versions/windows/hardware/drivers/ff546599(v=vs.85)):
@@ -526,18 +518,24 @@ pub unsafe extern "C" fn HalGetBusDataByOffset(
     offset: u32,
     length: u32,
 ) -> u32 {
-    let Some((m, function)) = named(bus_data_type, bus_number, slot_number) else {
+    let Some(function) = named_function(bus_data_type, bus_number, slot_number) else {
         return 0;
     };
-    if !present(m, function) {
+    let mut state = CONFIG.lock();
+    let space = state.space(function);
+    if space == 0 {
+        return 0;
+    }
+    if !state.present(function) {
+        drop(state);
         let len = pci::absent_read(offset, length);
         // SAFETY: `len` is at most `length`.
         unsafe { buffer.cast::<u8>().write_bytes(0xFF, len as usize) };
         return len;
     }
-    let len = pci::within(offset, length, m.space());
+    let len = pci::within(offset, length, space);
     // SAFETY: per the contract; `len` is at most `length`.
-    unsafe { copy_out(m, function, offset, len, buffer.cast()) };
+    unsafe { state.copy_out(function, offset, len, buffer.cast()) };
     len
 }
 
@@ -556,15 +554,17 @@ pub unsafe extern "C" fn HalSetBusDataByOffset(
     offset: u32,
     length: u32,
 ) -> u32 {
-    let Some((m, function)) = named(bus_data_type, bus_number, slot_number) else {
+    let Some(function) = named_function(bus_data_type, bus_number, slot_number) else {
         return 0;
     };
-    if !present(m, function) {
+    let mut state = CONFIG.lock();
+    let space = state.space(function);
+    if space == 0 || !state.present(function) {
         return 0;
     }
-    let len = pci::within(offset, length, m.space());
+    let len = pci::within(offset, length, space);
     // SAFETY: per the contract; `len` is at most `length`.
-    unsafe { copy_in(m, function, offset, len, buffer.cast_const().cast()) };
+    unsafe { state.copy_in(function, offset, len, buffer.cast_const().cast()) };
     len
 }
 
@@ -572,12 +572,20 @@ pub unsafe extern "C" fn HalSetBusDataByOffset(
 /// The first 64 bytes of `function`, read through memory and through
 /// the ports: `None` unless both mechanisms reach it.
 pub fn both_mechanisms(function: Function) -> Option<([u8; 64], [u8; 64])> {
-    let (by_memory, by_ports) = (memory(function)?, ports(function)?);
+    let mut state = CONFIG.lock();
+    let mmio = state.memory(function)?;
+    if !state.has_ports(function) {
+        return None;
+    }
+    let ports = state.ports.as_mut()?;
     let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
-    // SAFETY: 64 bytes each, in the first 256 of the space.
-    unsafe {
-        copy_out(by_memory, function, 0, 64, a.as_mut_ptr());
-        copy_out(by_ports, function, 0, 64, b.as_mut_ptr());
+    for piece in pci::pieces(0, 64) {
+        let start = piece.offset as usize;
+        let width = usize::from(piece.width);
+        let ma = read_mmio(mmio, piece).to_le_bytes();
+        let pb = read_ports(ports, function, piece).to_le_bytes();
+        a[start..start + width].copy_from_slice(&ma[..width]);
+        b[start..start + width].copy_from_slice(&pb[..width]);
     }
     Some((a, b))
 }
