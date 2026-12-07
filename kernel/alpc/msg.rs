@@ -748,31 +748,29 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let requested = sender
         .impersonation_level
         .min(nk_alpc::SECURITY_IMPERSONATION);
-    let cur_thread = crate::ke::thread::current();
-    // SAFETY: `cur_thread` and `tok_ref` are live; enforces `SeImpersonatePrivilege`
-    // / `SeTokenCanImpersonate` downgrade to `SecurityIdentification` for
-    // unprivileged servers.
-    let level = unsafe {
-        crate::se::impersonate::cap_impersonation_level(
-            cur_thread,
-            tok_ref.as_ptr().cast(),
-            requested,
-            rq,
-        )
-    };
+    let cur_thread = crate::ke::thread::CurrentThread::get().ok_or(STATUS_NO_TOKEN)?;
+    let level = crate::se::impersonate::cap_impersonation_level(
+        cur_thread.thread(),
+        &tok_ref,
+        requested,
+        rq,
+    );
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
-    // `PsImpersonateClient` takes its own reference. Pass
-    // `copy_on_open = 1` so `NtOpenThreadToken` duplicates a captured primary
+    // `Worn` transfers a counted token ref into the thread slot. Pass
+    // `copy_on_open = true` so `NtOpenThreadToken` duplicates a captured primary
     // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
-    let st = unsafe {
-        crate::se::impersonate::PsImpersonateClient(
-            cur_thread.cast(),
-            tok_ref.as_ptr().cast(),
-            1,
-            0,
-            level,
-        )
-    };
+    unsafe {
+        crate::se::impersonate::set(
+            cur_thread.ptr(),
+            Some(crate::se::impersonate::Worn {
+                token: tok_ref,
+                level,
+                effective_only: false,
+                copy_on_open: true,
+            }),
+        );
+    }
+    let st = STATUS_SUCCESS;
     if st == STATUS_SUCCESS {
         NtSuccess::from_status(st)
     } else {

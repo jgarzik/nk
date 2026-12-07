@@ -7,7 +7,7 @@
 //! Microsoft's description of the parts:
 //! <https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens>
 
-use crate::{ACL_HEADER, ACL_REVISION, SID_MAX_SIZE, add_access_allowed, sid};
+use crate::{ACL_HEADER, ACL_REVISION, Acl, SID_MAX_SIZE, Sid, add_access_allowed, sid};
 use alloc::vec::Vec;
 
 /// A locally unique identifier: `LUID`, low part first, as one number.
@@ -137,7 +137,7 @@ pub const SYSTEM_LABEL: [u8; 12] = known(16, &[0x4000]);
 /// A SID with attributes: the user, or one group (`SID_AND_ATTRIBUTES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidAndAttributes {
-    pub sid: Vec<u8>,
+    pub sid: Sid,
     pub attributes: u32,
 }
 
@@ -197,16 +197,16 @@ pub struct Token {
     /// AppContainer package SID (`S-1-15-2-*`) for LowBox tokens, kept separate
     /// from regular enabled `groups` so `NtCreateLowBoxToken` can never inject
     /// arbitrary privileged group SIDs.
-    pub package_sid: Option<Vec<u8>>,
+    pub package_sid: Option<Sid>,
     pub privileges: Vec<Privilege>,
     /// The owner of objects this token creates: the user's SID or a
     /// group's with `SE_GROUP_OWNER`.
-    pub owner: Vec<u8>,
+    pub owner: Sid,
     /// The primary group of objects this token creates.
-    pub primary_group: Vec<u8>,
+    pub primary_group: Sid,
     /// The DACL of objects this token creates when nothing else gives
     /// them one.
-    pub default_dacl: Option<Vec<u8>>,
+    pub default_dacl: Option<Acl>,
     pub token_type: TokenType,
     /// One of `SECURITY_*`; meaningful for an impersonation token.
     pub impersonation_level: u32,
@@ -293,7 +293,7 @@ impl Token {
         ];
         const EVERYWHERE: u32 = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED;
         let group = |sid: &[u8], attributes| SidAndAttributes {
-            sid: sid.to_vec(),
+            sid: Sid::from_slice(sid).expect("well-known SID is valid"),
             attributes,
         };
         // GENERIC_ALL; GENERIC_READ | GENERIC_EXECUTE | READ_CONTROL.
@@ -334,9 +334,9 @@ impl Token {
                 .iter()
                 .map(|&(luid, attributes)| Privilege { luid, attributes })
                 .collect(),
-            owner: ADMINISTRATORS.to_vec(),
-            primary_group: LOCAL_SYSTEM.to_vec(),
-            default_dacl: Some(dacl.to_vec()),
+            owner: Sid::from_slice(&ADMINISTRATORS).expect("well-known SID is valid"),
+            primary_group: Sid::from_slice(&LOCAL_SYSTEM).expect("well-known SID is valid"),
+            default_dacl: Some(Acl::from_slice(&dacl).expect("system default DACL is valid")),
             token_type: TokenType::Primary,
             impersonation_level: SECURITY_ANONYMOUS,
             token_id: 0,
@@ -356,7 +356,7 @@ impl Token {
     pub fn system_winpe() -> Token {
         let mut tok = Token::system();
         tok.groups.push(SidAndAttributes {
-            sid: TRUSTED_INSTALLER.to_vec(),
+            sid: Sid::from_slice(&TRUSTED_INSTALLER).expect("well-known SID is valid"),
             attributes: SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED,
         });
         tok
@@ -385,11 +385,11 @@ impl Token {
         debug_assert_eq!(added, Ok(()));
         Token {
             user: SidAndAttributes {
-                sid: ANONYMOUS_LOGON.to_vec(),
+                sid: Sid::from_slice(&ANONYMOUS_LOGON).expect("well-known SID is valid"),
                 attributes: 0,
             },
             groups: [SidAndAttributes {
-                sid: UNTRUSTED_LABEL.to_vec(),
+                sid: Sid::from_slice(&UNTRUSTED_LABEL).expect("well-known SID is valid"),
                 attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
             }]
             .into(),
@@ -404,9 +404,9 @@ impl Token {
             is_appcontainer: false,
             package_sid: None,
             privileges: Vec::new(),
-            owner: ANONYMOUS_LOGON.to_vec(),
-            primary_group: ANONYMOUS_LOGON.to_vec(),
-            default_dacl: Some(dacl.to_vec()),
+            owner: Sid::from_slice(&ANONYMOUS_LOGON).expect("well-known SID is valid"),
+            primary_group: Sid::from_slice(&ANONYMOUS_LOGON).expect("well-known SID is valid"),
+            default_dacl: Some(Acl::from_slice(&dacl).expect("anonymous default DACL is valid")),
             token_type: TokenType::Primary,
             impersonation_level: SECURITY_ANONYMOUS,
             token_id: 0,
@@ -571,8 +571,8 @@ impl Token {
         self.groups
             .iter()
             .find(|group| group.attributes & SE_GROUP_INTEGRITY != 0)
-            .and_then(|label| label.sid.last_chunk::<4>())
-            .map_or(0, |rid| u32::from_le_bytes(*rid))
+            .and_then(|label| label.sid.sub_authorities().last())
+            .unwrap_or(0)
     }
 }
 
@@ -814,9 +814,9 @@ mod tests {
         let mut token = Token::system();
         token.groups.pop();
         assert_eq!(token.integrity_level(), 0);
-        // A label too short to carry a level.
+        // A label with zero sub-authorities carries no level RID.
         token.groups.push(SidAndAttributes {
-            sid: vec![1, 0],
+            sid: Sid::new(16, &[]).expect("0-sub-authority SID is valid"),
             attributes: SE_GROUP_INTEGRITY,
         });
         assert_eq!(token.integrity_level(), 0);

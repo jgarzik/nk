@@ -705,7 +705,7 @@ pub(crate) fn alpc_connect_port<'s>(
     let server_check = if required_server_sid.is_null() {
         ServerIdentityCheck::None
     } else {
-        ServerIdentityCheck::Sid(required_server_sid.capture_sid()?)
+        ServerIdentityCheck::Sid(required_server_sid.capture_sid()?.into_bytes())
     };
     connect_port_common(
         rq,

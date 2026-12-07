@@ -382,7 +382,7 @@ pub(crate) fn secure_connect_port(
     let req_sid = if required_server_sid.is_null() {
         None
     } else {
-        Some(required_server_sid.capture_sid()?)
+        Some(required_server_sid.capture_sid()?.into_bytes())
     };
     connect_port_inner(
         rq,

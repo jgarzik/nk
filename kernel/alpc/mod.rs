@@ -301,22 +301,10 @@ pub(super) fn capture_current_sender() -> CapturedSender {
     let cur_thread = crate::ke::thread::current();
     let cur_proc = ps::process::current_ptr();
     let (token, effective_level) = if !cur_thread.is_null() && !cur_proc.is_null() {
-        let mut subject =
-            core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-        // SAFETY: current thread and process are live.
-        unsafe {
-            crate::se::token::SeCaptureSubjectContext(subject.as_mut_ptr());
-            let client = (*subject.as_ptr()).ClientToken;
-            let primary = (*subject.as_ptr()).PrimaryToken;
-            let (eff, level) = if !client.is_null() {
-                (client, (*subject.as_ptr()).ImpersonationLevel.min(3))
-            } else {
-                (primary, 3u32)
-            };
-            let held = (!eff.is_null()).then(|| ObRef::new(eff.cast()));
-            crate::se::token::SeReleaseSubjectContext(subject.as_mut_ptr());
-            (held, level)
-        }
+        let subject = crate::se::token::SubjectContext::capture();
+        let level = subject.impersonation_level().map_or(3u32, |lvl| lvl.min(3));
+        let held = subject.effective().map(|tok| tok.clone().into_untyped());
+        (held, level)
     } else {
         (None, 0)
     };

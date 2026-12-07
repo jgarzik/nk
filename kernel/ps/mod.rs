@@ -555,14 +555,7 @@ pub fn set_information_thread(
             }
             let token = information.read::<nk_ntabi::ob::Handle>()?;
             with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
-                // SAFETY: `thread` is referenced by the handle lookup.
-                unsafe {
-                    crate::se::impersonate::set_thread_impersonation_token(
-                        rq,
-                        core::ptr::from_ref(thread).cast_mut(),
-                        token,
-                    )
-                }
+                crate::se::impersonate::set_thread_impersonation_token(rq, thread, token)
             })
         }
         nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {

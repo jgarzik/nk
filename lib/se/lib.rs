@@ -36,6 +36,9 @@ pub mod privilege;
 pub mod sddl;
 pub mod sid;
 pub mod token;
+pub mod types;
+
+pub use types::{Acl, AclRef, SecurityDescriptor, Sid, SidRef};
 
 /// The revision of every SID.
 pub const SID_REVISION: u8 = 1;
@@ -236,13 +239,133 @@ pub const fn aligned(length: usize) -> usize {
 
 /// A security descriptor's parts, whichever layout they came from. Each
 /// part is its bytes, exactly as long as it says it is.
+///
+/// Fields are crate-private so external callers can only construct `Parts`
+/// through validated constructors ([`Parts::new`], [`Parts::try_from_slices`],
+/// [`Parts::empty`], [`parse_relative`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Parts<'a> {
-    pub control: u16,
-    pub owner: Option<&'a [u8]>,
-    pub group: Option<&'a [u8]>,
-    pub sacl: Option<&'a [u8]>,
-    pub dacl: Option<&'a [u8]>,
+    pub(crate) control: u16,
+    pub(crate) owner: Option<&'a [u8]>,
+    pub(crate) group: Option<&'a [u8]>,
+    pub(crate) sacl: Option<&'a [u8]>,
+    pub(crate) dacl: Option<&'a [u8]>,
+}
+
+impl<'a> Parts<'a> {
+    /// An empty descriptor with no parts and zero control bits.
+    pub const fn empty() -> Self {
+        Self {
+            control: 0,
+            owner: None,
+            group: None,
+            sacl: None,
+            dacl: None,
+        }
+    }
+
+    /// Construct validated descriptor parts from pre-validated SID and ACL references.
+    pub const fn new(
+        control: u16,
+        owner: Option<SidRef<'a>>,
+        group: Option<SidRef<'a>>,
+        sacl: Option<AclRef<'a>>,
+        dacl: Option<AclRef<'a>>,
+    ) -> Self {
+        Self {
+            control,
+            owner: match owner {
+                Some(s) => Some(s.as_bytes()),
+                None => None,
+            },
+            group: match group {
+                Some(s) => Some(s.as_bytes()),
+                None => None,
+            },
+            sacl: match sacl {
+                Some(a) => Some(a.as_bytes()),
+                None => None,
+            },
+            dacl: match dacl {
+                Some(a) => Some(a.as_bytes()),
+                None => None,
+            },
+        }
+    }
+
+    /// Construct and validate descriptor parts from raw byte slices.
+    pub fn try_from_slices(
+        control: u16,
+        owner: Option<&'a [u8]>,
+        group: Option<&'a [u8]>,
+        sacl: Option<&'a [u8]>,
+        dacl: Option<&'a [u8]>,
+    ) -> Result<Self, Invalid> {
+        let owner = match owner {
+            Some(s) => Some(SidRef::parse(s).ok_or(Invalid::Sid)?),
+            None => None,
+        };
+        let group = match group {
+            Some(s) => Some(SidRef::parse(s).ok_or(Invalid::Sid)?),
+            None => None,
+        };
+        let sacl = match sacl {
+            Some(a) => Some(AclRef::parse(a).ok_or(Invalid::Acl)?),
+            None => None,
+        };
+        let dacl = match dacl {
+            Some(a) => Some(AclRef::parse(a).ok_or(Invalid::Acl)?),
+            None => None,
+        };
+        Ok(Self::new(control, owner, group, sacl, dacl))
+    }
+
+    /// Descriptor control flags (`SE_*`).
+    pub const fn control(&self) -> u16 {
+        self.control
+    }
+
+    /// Owner SID bytes, if present.
+    pub const fn owner(&self) -> Option<&'a [u8]> {
+        self.owner
+    }
+
+    /// Validated owner [`SidRef`], if present.
+    pub fn owner_sid(&self) -> Option<SidRef<'a>> {
+        self.owner.and_then(SidRef::parse)
+    }
+
+    /// Primary group SID bytes, if present.
+    pub const fn group(&self) -> Option<&'a [u8]> {
+        self.group
+    }
+
+    /// Validated primary group [`SidRef`], if present.
+    pub fn group_sid(&self) -> Option<SidRef<'a>> {
+        self.group.and_then(SidRef::parse)
+    }
+
+    /// SACL bytes, if present.
+    pub const fn sacl(&self) -> Option<&'a [u8]> {
+        self.sacl
+    }
+
+    /// DACL bytes, if present.
+    pub const fn dacl(&self) -> Option<&'a [u8]> {
+        self.dacl
+    }
+
+    /// Return a copy of `self` with its DACL replaced by a validated [`AclRef`].
+    #[must_use]
+    pub const fn with_dacl(self, dacl: Option<AclRef<'a>>) -> Self {
+        Self {
+            dacl: match dacl {
+                Some(a) => Some(a.as_bytes()),
+                None => None,
+            },
+            ..self
+        }
+    }
 }
 
 impl Parts<'_> {
@@ -989,6 +1112,7 @@ mod tests {
         // 1. Every truncation and every single-byte corruption of the sample SD.
         for len in 0..=sd.len() {
             exercise_sd(&sd[..len]);
+            let _ = SecurityDescriptor::from_slice(&sd[..len]);
         }
         let mut bad = sd.clone();
         for i in 0..sd.len() {
@@ -996,6 +1120,7 @@ mod tests {
             for mutated in [orig ^ 0xFF, 0x00, orig ^ 0x55] {
                 bad[i] = mutated;
                 exercise_sd(&bad);
+                let _ = SecurityDescriptor::from_slice(&bad);
             }
             bad[i] = orig;
         }
@@ -1004,8 +1129,14 @@ mod tests {
         let sample_sid = system();
         for len in 0..=sample_sid.len() {
             let _ = valid_sid(&sample_sid[..len]);
+            let _ = SidRef::parse(&sample_sid[..len]);
+            let _ = Sid::from_slice(&sample_sid[..len]);
             let _ = crate::sid::app_container_sid_type(&sample_sid[..len]);
             let _ = crate::sid::app_container_parent(&sample_sid[..len]);
+        }
+        for len in 0..=sacl.len() {
+            let _ = AclRef::parse(&sacl[..len]);
+            let _ = Acl::from_slice(&sacl[..len]);
         }
 
         // 3. Seeded PRNG sweep over SD, SID, ACL, and SDDL parsers.
@@ -1036,6 +1167,9 @@ mod tests {
             }
             exercise_sd(&buf);
             let _ = valid_sid(&buf);
+            let _ = Sid::from_slice(&buf);
+            let _ = Acl::from_slice(&buf);
+            let _ = SecurityDescriptor::from_slice(&buf);
             let _ = acl_used(&buf);
             let _ = crate::sid::app_container_sid_type(&buf);
             let _ = crate::sid::app_container_parent(&buf);
@@ -1050,5 +1184,47 @@ mod tests {
                 crate::sddl::parse_sid(&s).ok();
             }
         }
+    }
+
+    #[test]
+    fn validated_domain_types_reject_malformed_and_preserve_valid() {
+        let sys_sid = Sid::new(5, &[18]).expect("S-1-5-18");
+        assert_eq!(sys_sid.authority(), [0, 0, 0, 0, 0, 5]);
+        assert_eq!(sys_sid.sub_authorities().collect::<Vec<_>>(), [18]);
+        assert_eq!(SidRef::parse(&sys_sid).unwrap().revision(), 1);
+        assert_eq!(SidRef::parse(&sys_sid).unwrap().sub_authority_count(), 1);
+        assert!(Sid::new(5, &[0; 16]).is_none());
+        assert!(Sid::from_slice(&[]).is_none());
+        let mut trailing = sys_sid.as_bytes().to_vec();
+        trailing.push(0);
+        assert!(Sid::from_slice(&trailing).is_none());
+        assert_eq!(Sid::from_prefix(&trailing), Some(sys_sid.clone()));
+
+        let mut raw_acl = empty_acl(48);
+        add_access_allowed(&mut raw_acl, 2, 0x1000_0000, &sys_sid).unwrap();
+        let valid_acl = Acl::from_slice(&raw_acl).expect("valid ACL");
+        assert_eq!(valid_acl.as_bytes(), raw_acl.as_slice());
+        let mut bad_acl = raw_acl.clone();
+        bad_acl[4] = 9;
+        assert!(Acl::from_slice(&bad_acl).is_none());
+        let mut trailing_acl = raw_acl.clone();
+        trailing_acl.push(0);
+        assert!(Acl::from_slice(&trailing_acl).is_none());
+        assert_eq!(
+            AclRef::parse_prefix(&trailing_acl).unwrap().as_bytes(),
+            raw_acl.as_slice()
+        );
+
+        let parts = Parts::new(
+            SE_DACL_PRESENT,
+            Some(sys_sid.as_sid_ref()),
+            Some(sys_sid.as_sid_ref()),
+            None,
+            Some(valid_acl.as_acl_ref()),
+        );
+        let sd = SecurityDescriptor::from_parts(&parts).expect("valid SD");
+        assert_eq!(sd.parts().owner(), Some(sys_sid.as_bytes()));
+        assert_eq!(sd.parts().dacl(), Some(valid_acl.as_bytes()));
+        assert!(SecurityDescriptor::from_slice(&sd[..sd.len() - 1]).is_none());
     }
 }

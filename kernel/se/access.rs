@@ -146,12 +146,13 @@ pub unsafe extern "C" fn SeAccessCheck(
         } else if sd.is_null() {
             return 0;
         } else {
-            match Copies::of(sd.cast()) {
-                Some(copies) => copies,
-                None => {
+            match Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) {
+                Ok(copies) => copies,
+                Err(STATUS_INSUFFICIENT_RESOURCES) => {
                     status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES);
                     return 0;
                 }
+                Err(_) => return 0,
             }
         };
         let Some(snap) = token::effective_body(subject).map(token::TokenBody::snapshot) else {
@@ -241,12 +242,13 @@ unsafe fn access_check_with_token(
         } else if sd.is_null() {
             return 0;
         } else {
-            match Copies::of(sd.cast()) {
-                Some(copies) => copies,
-                None => {
+            match Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) {
+                Ok(copies) => copies,
+                Err(STATUS_INSUFFICIENT_RESOURCES) => {
                     status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES);
                     return 0;
                 }
+                Err(_) => return 0,
             }
         };
         let map = mapping_of(mapping);
@@ -508,20 +510,29 @@ pub fn check_current_subject_with_prev(
     if mapped == 0 {
         return Ok(previously_granted);
     }
-    let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
-    // SAFETY: local subject context initialized and released symmetrically.
-    unsafe {
-        token::SeCaptureSubjectContext(subject.as_mut_ptr());
-        let res = check_subject_sd_slice(
-            sd_bytes,
-            subject.as_mut_ptr(),
-            mapping,
-            mapped,
-            previously_granted,
-            crate::svc::capture::PreviousMode::User,
-        );
-        token::SeReleaseSubjectContext(subject.as_mut_ptr());
-        res
+    let subject = token::SubjectContext::capture();
+    let Some(snap) = subject.effective_snapshot() else {
+        return Err(STATUS_NO_TOKEN);
+    };
+    let Some(descriptor) = nk_se::parse_relative(sd_bytes) else {
+        return Err(STATUS_ACCESS_DENIED);
+    };
+    let Outcome {
+        granted, status, ..
+    } = access_check(&Request {
+        token: &snap,
+        impersonation_level: subject.impersonation_level(),
+        descriptor: &descriptor,
+        desired: mapped,
+        previously_granted,
+        mapping: map,
+        kernel_mode: false,
+    });
+    match status {
+        Status::Success => Ok(granted),
+        Status::AccessDenied => Err(STATUS_ACCESS_DENIED),
+        Status::PrivilegeNotHeld => Err(STATUS_PRIVILEGE_NOT_HELD),
+        Status::BadImpersonationLevel => Err(STATUS_BAD_IMPERSONATION_LEVEL),
     }
 }
 

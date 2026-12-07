@@ -409,12 +409,12 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.resize(sids_off, 0);
 
     // SID bytes
-    block.extend(&token.user.sid);
+    block.extend_from_slice(&token.user.sid);
     for group in &token.groups {
-        block.extend(&group.sid);
+        block.extend_from_slice(&group.sid);
     }
     for rsid in &token.restricted_sids {
-        block.extend(&rsid.sid);
+        block.extend_from_slice(&rsid.sid);
     }
     block
 }
@@ -482,9 +482,9 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
         sid_at += group.sid.len() as u64;
     }
     debug_assert_eq!(block.len(), sids_data_off);
-    block.extend(&token.user.sid);
+    block.extend_from_slice(&token.user.sid);
     for group in &token.groups {
-        block.extend(&group.sid);
+        block.extend_from_slice(&group.sid);
     }
 
     // Restricted SID_AND_ATTRIBUTES + SID bytes.
@@ -497,7 +497,7 @@ fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
     }
     debug_assert_eq!(block.len(), restricted_data_off);
     for rsid in &token.restricted_sids {
-        block.extend(&rsid.sid);
+        block.extend_from_slice(&rsid.sid);
     }
 
     // LUID_AND_ATTRIBUTES array.
@@ -741,7 +741,7 @@ mod tests {
             Ok(Information::Value(0))
         );
         token.restricted_sids.push(crate::token::SidAndAttributes {
-            sid: crate::token::WORLD.to_vec(),
+            sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
             attributes: crate::token::SE_GROUP_ENABLED,
         });
         assert_eq!(
@@ -793,7 +793,7 @@ mod tests {
         let mut restr = Token::system();
         restr.apply_restricted_sids(
             alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::token::WORLD.to_vec(),
+                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
                 attributes: crate::token::SE_GROUP_ENABLED,
             }],
             false,
@@ -804,7 +804,7 @@ mod tests {
         let mut wrestr = Token::system();
         wrestr.apply_restricted_sids(
             alloc::vec![crate::token::SidAndAttributes {
-                sid: crate::token::WORLD.to_vec(),
+                sid: crate::Sid::from_slice(&crate::token::WORLD).unwrap(),
                 attributes: crate::token::SE_GROUP_ENABLED,
             }],
             true,

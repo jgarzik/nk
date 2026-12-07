@@ -14,13 +14,13 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 992
-unsafe_stmts = 12401
+interior_unsafe_fn = 991
+unsafe_stmts = 12362
 safe_fn_raw_ptr = 215
 unsafe_impl_send_sync = 62
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 611
+per_the_contract_interior = 606
 mode_lowering = 0
 dot_body = 0
 provenance = 199
@@ -29,14 +29,14 @@ atomics = 150
 seq_cst = 71
 
 [selftest]
-unsafe_stmts = 6217
+unsafe_stmts = 6218
 per_the_contract = 69
 provenance = 96
 dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 36
+unsafe_stmts = 28
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -171,7 +171,7 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 194
-unsafe_stmts = 2666
+unsafe_stmts = 2663
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 6
 missing_invariants = 0
@@ -201,7 +201,7 @@ seq_cst = 0
 
 [subsystems.ke]
 interior_unsafe_fn = 152
-unsafe_stmts = 1474
+unsafe_stmts = 1473
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -291,7 +291,7 @@ seq_cst = 0
 
 [subsystems.ps]
 interior_unsafe_fn = 25
-unsafe_stmts = 482
+unsafe_stmts = 481
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -335,13 +335,13 @@ atomics = 4
 seq_cst = 6
 
 [subsystems.se]
-interior_unsafe_fn = 42
-unsafe_stmts = 826
+interior_unsafe_fn = 41
+unsafe_stmts = 800
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 38
+per_the_contract_interior = 33
 mode_lowering = 0
 dot_body = 0
 provenance = 3

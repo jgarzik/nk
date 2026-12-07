@@ -1707,7 +1707,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 
     let anon_tok = Token {
         user: SidAndAttributes {
-            sid: ANONYMOUS_LOGON.to_vec(),
+            sid: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
             attributes: 0,
         },
         groups: alloc::vec::Vec::new(),
@@ -1722,8 +1722,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         is_appcontainer: false,
         package_sid: None,
         privileges: alloc::vec::Vec::new(),
-        owner: ANONYMOUS_LOGON.to_vec(),
-        primary_group: ANONYMOUS_LOGON.to_vec(),
+        owner: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
+        primary_group: nk_se::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
         default_dacl: None,
         token_type: TokenType::Primary,
         impersonation_level: 0,
@@ -3587,7 +3587,7 @@ fn ob_audit() -> Result<(), &'static str> {
     // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
     let mut unpriv_tok = nk_se::token::Token::anonymous();
     unpriv_tok.groups.push(nk_se::token::SidAndAttributes {
-        sid: nk_se::token::WORLD.to_vec(),
+        sid: nk_se::Sid::from_slice(&nk_se::token::WORLD).expect("valid well-known SID"),
         attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
     });
     let low_ref =

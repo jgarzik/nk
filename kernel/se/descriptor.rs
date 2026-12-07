@@ -211,16 +211,21 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
             return STATUS_NO_SECURITY_ON_OBJECT;
         }
         let information = information.read_unaligned();
-        let (Some(old), Some(new)) = (Copies::of(old.cast()), Copies::of(modification.cast()))
-        else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        if old.control & nk_se::SE_SELF_RELATIVE == 0 {
+        if (old.cast::<u8>().add(2).cast::<u16>().read_unaligned() & nk_se::SE_SELF_RELATIVE) == 0 {
             return STATUS_BAD_DESCRIPTOR_FORMAT;
         }
+        let old = match Copies::try_of_selected(old.cast(), Copies::ALL_PARTS) {
+            Ok(c) => c,
+            Err(STATUS_INSUFFICIENT_RESOURCES) => return STATUS_INSUFFICIENT_RESOURCES,
+            Err(_) => return STATUS_BAD_DESCRIPTOR_FORMAT,
+        };
+        let new = match Copies::try_of_selected(modification.cast(), information) {
+            Ok(c) => c,
+            Err(st) => return st,
+        };
         // The owner's validity is the caller's subject's to give.
         if information & nk_se::OWNER_SECURITY_INFORMATION != 0
-            && let Some(owner) = new.parts().owner
+            && let Some(owner) = new.parts().owner()
         {
             let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
             if !valid {

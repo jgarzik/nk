@@ -576,13 +576,8 @@ mod embedded_tests {
 
     /// A self-relative descriptor that names `owner` and nothing else.
     fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let parts = nk_se::Parts {
-            control: 0,
-            owner: Some(owner),
-            group: None,
-            sacl: None,
-            dacl: None,
-        };
+        let parts = nk_se::Parts::try_from_slices(0, Some(owner), None, None, None)
+            .map_err(|_| "invalid owner SID")?;
         let mut bytes = alloc::vec![0u8; parts.relative_length()];
         parts
             .write_relative(&mut bytes)

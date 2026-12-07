@@ -635,49 +635,13 @@ pub fn filter_token(
     }
     let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
     let granted = tok_ref.granted_access();
-    if (flags & !token::FILTER_VALID_FLAGS) != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let mut restricted_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if let Some(entries) = restricted_sids.capture_entries(1024)? {
-        for entry in entries {
-            let sid = entry
-                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
-                .capture_sid()?;
-            if restricted_list.try_reserve(1).is_err() {
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            restricted_list.push(sid);
-        }
-    }
-    if (flags & token::FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-    if let Some(entries) = sids_to_disable.capture_entries(1024)? {
-        for entry in entries {
-            let sid_buf = entry.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
-            if sid_buf.is_null() {
-                continue;
-            }
-            let sid = sid_buf.capture_sid()?;
-            if disable_list.try_reserve(1).is_err() {
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            disable_list.push(sid);
-        }
-    }
-    let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    if let Some(entries) = privileges_to_delete.capture_entries(1024)? {
-        for la in entries {
-            let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
-            if delete_privs.try_reserve(1).is_err() {
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            delete_privs.push(luid);
-        }
-    }
-    let new_body = tok_ref.filter(flags, &disable_list, &delete_privs, &restricted_list)?;
+    let new_body = token::filter_token_core(
+        &tok_ref,
+        flags,
+        sids_to_disable,
+        privileges_to_delete,
+        restricted_sids,
+    )?;
     open_created(rq, &new_body, granted, 0, new_token_handle)
 }
 
@@ -1010,7 +974,7 @@ pub fn adjust_groups_token(
         tok_ref.into_inner()
     };
 
-    let mut reqs: alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)> = alloc::vec::Vec::new();
+    let mut reqs: alloc::vec::Vec<(nk_se::Sid, u32)> = alloc::vec::Vec::new();
     if reset_to_default == 0 {
         for entry in new_state
             .capture_entries(MAX_GROUPS)?

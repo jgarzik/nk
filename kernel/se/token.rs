@@ -80,9 +80,9 @@ struct TokenDefaults {
     /// `TokenId` of the token this token was derived from (via duplicate,
     /// filter, or LowBox creation), or `0` for root tokens.
     parent_token_id: u64,
-    owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
-    primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
-    default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
+    owner: Option<alloc::sync::Arc<nk_se::Sid>>,
+    primary_group: Option<alloc::sync::Arc<nk_se::Sid>>,
+    default_dacl: Option<Option<alloc::sync::Arc<nk_se::Acl>>>,
     /// Weak `TokenId` LUID of the linked token, resolved via `TOKEN_REGISTRY`
     /// with `ObRef::try_new` so mutual UAC pairs cannot cycle or leak.
     linked_token_id: Option<u64>,
@@ -294,7 +294,7 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 /// [`SeFilterToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefiltertoken):
 /// create a restricted copy of `existing_token` (disabling requested SIDs when
 /// `sids_to_disable` is provided) and return a referenced pointer in `*new_token`.
-fn filter_token_core(
+pub(super) fn filter_token_core(
     existing_token: &TokenBody,
     flags: u32,
     sids_to_disable: crate::svc::capture::UserCounted<'_, crate::svc::capture::TokenGroupsSpec>,
@@ -307,7 +307,7 @@ fn filter_token_core(
     if (flags & !FILTER_VALID_FLAGS) != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut restricted_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut restricted_list: alloc::vec::Vec<nk_se::Sid> = alloc::vec::Vec::new();
     if let Some(entries) = restricted_sids.capture_entries(1024)? {
         for entry in entries {
             let sid = entry
@@ -322,7 +322,7 @@ fn filter_token_core(
     if (flags & FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut disable_list: alloc::vec::Vec<nk_se::Sid> = alloc::vec::Vec::new();
     if let Some(entries) = sids_to_disable.capture_entries(1024)? {
         for entry in entries {
             let sid_sd = entry
@@ -330,11 +330,11 @@ fn filter_token_core(
             if sid_sd.is_null() {
                 continue;
             }
-            let sid_bytes = sid_sd.capture_sid()?;
+            let sid = sid_sd.capture_sid()?;
             if disable_list.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            disable_list.push(sid_bytes);
+            disable_list.push(sid);
         }
     }
     let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -512,7 +512,7 @@ impl TokenBody {
 
     /// Update the token's default owner SID (`TokenOwner`), dropping any
     /// replaced value outside the spinlock.
-    pub fn set_owner(&self, sid: alloc::vec::Vec<u8>) {
+    pub fn set_owner(&self, sid: nk_se::Sid) {
         let next = alloc::sync::Arc::new(sid);
         let old = self.defaults.lock().owner.replace(next);
         drop(old);
@@ -520,7 +520,7 @@ impl TokenBody {
 
     /// Update the token's default primary group SID (`TokenPrimaryGroup`),
     /// dropping any replaced value outside the spinlock.
-    pub fn set_primary_group(&self, sid: alloc::vec::Vec<u8>) {
+    pub fn set_primary_group(&self, sid: nk_se::Sid) {
         let next = alloc::sync::Arc::new(sid);
         let old = self.defaults.lock().primary_group.replace(next);
         drop(old);
@@ -528,7 +528,7 @@ impl TokenBody {
 
     /// Update the token's default DACL (`TokenDefaultDacl`), dropping any
     /// replaced value outside the spinlock.
-    pub fn set_default_dacl(&self, dacl: Option<alloc::vec::Vec<u8>>) {
+    pub fn set_default_dacl(&self, dacl: Option<nk_se::Acl>) {
         let next = dacl.map(alloc::sync::Arc::new);
         let old = self.defaults.lock().default_dacl.replace(next);
         drop(old);
@@ -605,17 +605,16 @@ impl TokenBody {
         };
         let integrity_rid = self.integrity_rid.load(Ordering::Acquire);
         if integrity_rid != u32::MAX {
-            let (bytes, len) = nk_se::sid(16, &[integrity_rid]);
+            let label_sid = nk_se::Sid::new(16, &[integrity_rid]).expect("integrity SID is valid");
             if let Some(label) = tok
                 .groups
                 .iter_mut()
                 .find(|g| (g.attributes & nk_se::token::SE_GROUP_INTEGRITY) != 0)
             {
-                label.sid.clear();
-                label.sid.extend_from_slice(&bytes[..len]);
+                label.sid = label_sid;
             } else {
                 tok.groups.push(SidAndAttributes {
-                    sid: bytes[..len].to_vec(),
+                    sid: label_sid,
                     attributes: nk_se::token::SE_GROUP_INTEGRITY
                         | nk_se::token::SE_GROUP_INTEGRITY_ENABLED,
                 });
@@ -638,9 +637,9 @@ impl TokenBody {
     pub fn filter(
         &self,
         flags: u32,
-        sids_to_disable: &[alloc::vec::Vec<u8>],
+        sids_to_disable: &[nk_se::Sid],
         privileges_to_delete: &[u64],
-        restricted_sids: &[alloc::vec::Vec<u8>],
+        restricted_sids: &[nk_se::Sid],
     ) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
         const SE_GROUP_OWNER: u32 = 0x0000_0008;
         const RESTRICTED_ATTRS: u32 = nk_se::token::SE_GROUP_MANDATORY
@@ -716,7 +715,7 @@ impl TokenBody {
     pub fn adjust_groups(
         &self,
         reset_to_default: bool,
-        reqs: &[(alloc::vec::Vec<u8>, u32)],
+        reqs: &[(nk_se::Sid, u32)],
         prev_buf_cap: Option<u32>,
     ) -> AdjustGroupsOutcome {
         const SE_GROUP_MANDATORY: u32 = 0x1;
@@ -819,7 +818,7 @@ impl TokenBody {
 
         let mut prev = alloc::vec::Vec::new();
         for (idx, old) in changed {
-            prev.push((self.token.groups[idx].sid.clone(), old));
+            prev.push((self.token.groups[idx].sid.as_bytes().to_vec(), old));
         }
         AdjustGroupsOutcome::Applied((prev, all_assigned), needed)
     }
@@ -1005,8 +1004,14 @@ unsafe fn parse_sid_hash(
             }
             let sid_bytes = crate::foreign::ForeignSlice::from_raw(entry.Sid.cast::<u8>(), len)
                 .and_then(|v| v.try_to_vec())?;
+            let Some(sid) = nk_se::Sid::from_vec(sid_bytes) else {
+                if i == 0 {
+                    return None;
+                }
+                continue;
+            };
             let sa = SidAndAttributes {
-                sid: sid_bytes,
+                sid,
                 attributes: entry.Attributes,
             };
             if i == 0 {
@@ -1177,6 +1182,61 @@ pub fn anonymous() -> *mut TokenBody {
         .map_or(core::ptr::null_mut(), |r| r.as_ptr())
 }
 
+/// Counted [`object::ObRef`] to the immortal anonymous logon token.
+pub fn anonymous_ref() -> Option<object::ObRef<TokenBody>> {
+    ANONYMOUS.try_get().cloned()
+}
+
+/// RAII owner of a captured subject security context, holding counted
+/// [`object::ObRef`] references to the process's primary token and any active
+/// client impersonation token and releasing both automatically on drop.
+#[must_use]
+pub struct SubjectContext {
+    primary: Option<object::ObRef<TokenBody>>,
+    client: Option<(object::ObRef<TokenBody>, u32)>,
+}
+
+impl SubjectContext {
+    /// Capture the calling thread's subject context (primary token plus active
+    /// impersonation token and level, if any).
+    pub fn capture() -> Self {
+        let cur_thread = crate::ke::thread::current();
+        let cur_proc = process::current_ptr();
+        let primary = if cur_proc.is_null() {
+            None
+        } else {
+            // SAFETY: `cur_proc` is the live running `Process` (`SafeBody`).
+            unsafe { &*cur_proc }.primary_token()
+        };
+        let client = if cur_thread.is_null() {
+            None
+        } else {
+            // SAFETY: `cur_thread` is the live running `Thread`.
+            unsafe { impersonate::reference(cur_thread) }.map(|worn| (worn.token, worn.level))
+        };
+        Self { primary, client }
+    }
+
+    /// Effective token the subject acts with: client impersonation token when
+    /// impersonating, else the process primary token.
+    pub fn effective(&self) -> Option<&object::ObRef<TokenBody>> {
+        self.client
+            .as_ref()
+            .map(|(tok, _)| tok)
+            .or(self.primary.as_ref())
+    }
+
+    /// Active impersonation level when impersonating (`None` for primary token).
+    pub fn impersonation_level(&self) -> Option<u32> {
+        self.client.as_ref().map(|(_, level)| *level)
+    }
+
+    /// Snapshot the effective token for `nk_se` access and privilege checks.
+    pub fn effective_snapshot(&self) -> Option<Token> {
+        self.effective().map(|t| t.snapshot())
+    }
+}
+
 /// The two tokens of a subject context: the client's (null when the
 /// thread impersonated nobody) and the primary.
 ///
@@ -1230,26 +1290,33 @@ pub unsafe extern "C" fn SeCaptureSubjectContextEx(
     } else {
         process
     };
-    // SAFETY: per the contract; `target_process` is a live `Process` (`SafeBody`).
+    let (audit_id, primary) = if target_process.is_null() {
+        (0, None)
+    } else {
+        // SAFETY: `target_process` is a live `Process` (`SafeBody`).
+        let proc = unsafe { &*target_process };
+        (proc.pid() as usize, proc.primary_token())
+    };
+    let client = if thread.is_null() {
+        None
+    } else {
+        // SAFETY: `thread` is a live `Thread` per caller contract.
+        unsafe { impersonate::reference(thread) }
+    };
+    let client_ptr = match client {
+        Some(worn) => {
+            // SAFETY: `context` is writable per caller contract.
+            unsafe { (&raw mut (*context).ImpersonationLevel).write(worn.level) };
+            worn.token.into_typed_raw().cast()
+        }
+        None => core::ptr::null_mut(),
+    };
+    let primary_ptr = primary.map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
+    // SAFETY: `context` is writable per caller contract.
     unsafe {
-        let proc = &*target_process;
-        (&raw mut (*context).ProcessAuditId).write(proc.pid() as usize as *mut c_void);
-        let client = if thread.is_null() {
-            core::ptr::null_mut()
-        } else {
-            match impersonate::reference(thread) {
-                Some(worn) => {
-                    (&raw mut (*context).ImpersonationLevel).write(worn.level);
-                    worn.token
-                }
-                None => core::ptr::null_mut(),
-            }
-        };
-        (&raw mut (*context).ClientToken).write(client.cast());
-        let primary = proc
-            .primary_token()
-            .map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
-        (&raw mut (*context).PrimaryToken).write(primary);
+        (&raw mut (*context).ProcessAuditId).write(audit_id as *mut c_void);
+        (&raw mut (*context).ClientToken).write(client_ptr);
+        (&raw mut (*context).PrimaryToken).write(primary_ptr);
     }
 }
 
@@ -1286,7 +1353,9 @@ pub unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_
         let (client, primary) = tokens(context);
         (&raw mut (*context).PrimaryToken).write(core::ptr::null_mut());
         (&raw mut (*context).ClientToken).write(core::ptr::null_mut());
-        object::dereference(primary.cast());
+        if !primary.is_null() {
+            object::dereference(primary.cast());
+        }
         if !client.is_null() {
             object::dereference(client.cast());
         }

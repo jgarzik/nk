@@ -3512,8 +3512,6 @@ nk_harden_ss_end:
                                 crate::se::impersonate::reference(crate::ke::thread::current())
                             } {
                                 imp_ok = worn.level <= 1;
-                                // SAFETY: release reference from `impersonate::reference`.
-                                unsafe { object::dereference(worn.token.cast()) };
                             }
                             crate::se::impersonate::PsRevertToSelf();
                         }
@@ -4349,12 +4347,12 @@ nk_harden_ss_end:
             let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
                 .ok_or("failed to create anonymous token for duplicate escalation test")?;
             let cur_thr = crate::ke::thread::current();
-            // SAFETY: `cur_thr` is current thread; `anon_tok` is live & referenced.
+            // SAFETY: `cur_thr` is current thread; `Worn` transfers `anon_tok` ref.
             unsafe {
                 crate::se::impersonate::set(
                     cur_thr,
-                    Some(crate::se::impersonate::Impersonation {
-                        token: anon_tok.as_ptr(),
+                    Some(crate::se::impersonate::Worn {
+                        token: anon_tok.clone(),
                         level: nk_se::token::SECURITY_IMPERSONATION,
                         effective_only: false,
                         copy_on_open: false,
@@ -5138,8 +5136,8 @@ nk_harden_ss_end:
                     }
                     crate::se::impersonate::set(
                         cur_thr,
-                        Some(crate::se::impersonate::Impersonation {
-                            token: unpriv_tok.as_ptr(),
+                        Some(crate::se::impersonate::Worn {
+                            token: unpriv_tok.clone(),
                             level: nk_se::token::SECURITY_IMPERSONATION,
                             effective_only: false,
                             copy_on_open: false,

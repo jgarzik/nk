@@ -103,7 +103,7 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
     // Windows' `IopDevObjApplyPostCreationSettings` does via
     // `SeSetSecurityDescriptorInfo`.
     if let Some(parts) = nk_se::parse_relative(&descriptor)
-        && let Some(dacl) = parts.dacl
+        && let Some(dacl) = parts.dacl()
     {
         let map = FILE_GENERIC_MAPPING;
         let mapping = nk_se::access::GenericMapping {
@@ -112,11 +112,10 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
             execute: map.GenericExecute,
             all: map.GenericAll,
         };
-        if let Some(mapped_dacl) = nk_se::acl::applied(dacl, &mapping) {
-            let updated = nk_se::Parts {
-                dacl: Some(&mapped_dacl),
-                ..parts
-            };
+        if let Some(mapped_dacl) = nk_se::acl::applied(dacl, &mapping)
+            && let Some(mapped_ref) = nk_se::AclRef::parse(&mapped_dacl)
+        {
+            let updated = parts.with_dacl(Some(mapped_ref));
             let mut rebuilt = alloc::vec![0u8; updated.relative_length()];
             if updated.write_relative(&mut rebuilt).is_ok() {
                 descriptor = rebuilt;
@@ -141,15 +140,15 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
     }
     let parts = nk_se::parse_relative(&descriptor);
     let information = parts.map_or(0, |p| {
-        (if p.owner.is_some() {
+        (if p.owner().is_some() {
             OWNER_SECURITY_INFORMATION
         } else {
             0
-        }) | (if p.group.is_some() {
+        }) | (if p.group().is_some() {
             GROUP_SECURITY_INFORMATION
         } else {
             0
-        }) | (if p.dacl.is_some() {
+        }) | (if p.dacl().is_some() {
             DACL_SECURITY_INFORMATION
         } else {
             0

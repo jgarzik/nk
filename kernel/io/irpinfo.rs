@@ -480,30 +480,25 @@ pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
         unsafe { trust_level.write_unaligned(2) };
         return STATUS_SUCCESS;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "zero-initializes SECURITY_SUBJECT_CONTEXT placeholder filled by SeCaptureSubjectContext"
-        )]
-        let mut captured = core::mem::zeroed::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>();
-        let ctx = if subject_context.is_null() {
-            crate::se::token::SeCaptureSubjectContext(&raw mut captured);
-            &raw const captured
-        } else {
-            subject_context
-        };
-        let token = if !(*ctx).ClientToken.is_null() {
-            (*ctx).ClientToken
-        } else {
-            (*ctx).PrimaryToken
-        };
-        let is_admin = !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0;
-        trust_level.write_unaligned(if is_admin { 2 } else { 1 });
-        if subject_context.is_null() {
-            crate::se::token::SeReleaseSubjectContext(&raw mut captured);
+    let is_admin = if subject_context.is_null() {
+        let subject = crate::se::token::SubjectContext::capture();
+        subject.effective().is_some_and(|tok| {
+            // SAFETY: `tok` owns a live `TokenBody` reference.
+            unsafe { crate::se::token::SeTokenIsAdmin(tok.as_ptr().cast()) != 0 }
+        })
+    } else {
+        // SAFETY: `subject_context` points to a captured `SECURITY_SUBJECT_CONTEXT` per contract.
+        unsafe {
+            let token = if !(*subject_context).ClientToken.is_null() {
+                (*subject_context).ClientToken
+            } else {
+                (*subject_context).PrimaryToken
+            };
+            !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0
         }
-    }
+    };
+    // SAFETY: `trust_level` is writable per caller contract.
+    unsafe { trust_level.write_unaligned(if is_admin { 2 } else { 1 }) };
     STATUS_SUCCESS
 }
 

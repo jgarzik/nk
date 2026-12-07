@@ -1188,9 +1188,7 @@ impl CurrentThread {
     ) -> Option<(crate::ob::object::ObRef<crate::se::token::TokenBody>, u32)> {
         // SAFETY: `self` witnesses the live currently executing thread.
         let worn = unsafe { crate::se::impersonate::reference(self.ptr()) }?;
-        // SAFETY: `impersonate::reference` returned a live `TokenBody` with +1 ref.
-        let tok = unsafe { crate::ob::object::ObRef::adopt_typed(worn.token) };
-        Some((tok, worn.level))
+        Some((worn.token, worn.level))
     }
 
     /// Owned reference to the running thread's effective token: its

@@ -2019,7 +2019,7 @@ impl<'s> UserSelfDelimited<'s> {
 
     /// Consuming capture of a binary Windows SID via `se::capture_sid`.
     #[inline]
-    pub fn capture_sid(self) -> Result<Vec<u8>, NTSTATUS> {
+    pub fn capture_sid(self) -> Result<nk_se::Sid, NTSTATUS> {
         let _ = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_sid` probes/validates for user.
         unsafe { crate::se::capture_sid(self.ptr, self.rq) }
@@ -2027,7 +2027,7 @@ impl<'s> UserSelfDelimited<'s> {
 
     /// Consuming capture of an `ACL` via `se::capture_acl`.
     #[inline]
-    pub fn capture_acl(self) -> Result<Vec<u8>, NTSTATUS> {
+    pub fn capture_acl(self) -> Result<nk_se::Acl, NTSTATUS> {
         let _ = self.rq.access_mode()?;
         // SAFETY: `UserSelfDelimited` invariant for kernel; `se::capture_acl` probes/validates for user.
         unsafe { crate::se::capture_acl(self.ptr, self.rq) }

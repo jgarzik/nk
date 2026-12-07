@@ -1009,7 +1009,7 @@ unsafe fn dump(descriptor: *mut c_void) -> Option<Dump> {
         core::slice::from_raw_parts(descriptor.cast::<u8>(), length)
     };
     let parts = nk_se::parse_relative(block)?;
-    let entries = parts.dacl.map(|dacl| {
+    let entries = parts.dacl().map(|dacl| {
         nk_se::acl::aces(dacl)
             .filter_map(|ace| {
                 let (mask, sid) = ace.basic()?;
@@ -1018,9 +1018,9 @@ unsafe fn dump(descriptor: *mut c_void) -> Option<Dump> {
             .collect()
     });
     Some((
-        parts.control,
-        parts.owner.unwrap_or_default().to_vec(),
-        parts.group.unwrap_or_default().to_vec(),
+        parts.control(),
+        parts.owner().unwrap_or_default().to_vec(),
+        parts.group().unwrap_or_default().to_vec(),
         entries,
     ))
 }
@@ -2196,16 +2196,16 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
     let group_attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
     let tok = Token {
         user: SidAndAttributes {
-            sid: TEST_USER.bytes().to_vec(),
+            sid: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
             attributes: 0,
         },
         groups: alloc::vec![
             SidAndAttributes {
-                sid: WORLD.bytes().to_vec(),
+                sid: nk_se::Sid::from_slice(WORLD.bytes()).expect("valid well-known SID"),
                 attributes: group_attrs,
             },
             SidAndAttributes {
-                sid: AUTHENTICATED.bytes().to_vec(),
+                sid: nk_se::Sid::from_slice(AUTHENTICATED.bytes()).expect("valid well-known SID"),
                 attributes: group_attrs,
             },
         ],
@@ -2220,8 +2220,8 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         is_appcontainer: false,
         package_sid: None,
         privileges: Vec::new(),
-        owner: TEST_USER.bytes().to_vec(),
-        primary_group: TEST_USER.bytes().to_vec(),
+        owner: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+        primary_group: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
         default_dacl: None,
         token_type: TokenType::Impersonation,
         impersonation_level: SECURITY_IMPERSONATION,
@@ -2294,10 +2294,12 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     let impersonate_user = || {
         // SAFETY: `cur_thread` is current thread; `user_tok` is live & referenced.
         unsafe {
+            crate::ob::object::reference(user_tok);
+            let tok_ref = crate::ob::object::ObRef::adopt_typed(user_tok.cast());
             crate::se::impersonate::set(
                 cur_thread,
-                Some(crate::se::impersonate::Impersonation {
-                    token: user_tok.cast(),
+                Some(crate::se::impersonate::Worn {
+                    token: tok_ref,
                     level: SECURITY_IMPERSONATION,
                     effective_only: false,
                     copy_on_open: false,
