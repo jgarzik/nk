@@ -1228,7 +1228,11 @@ const _: () = assert!(
 /// Takes raw `*mut KTRAP_FRAME` / `*mut KEXCEPTION_FRAME` (not `&mut`) so
 /// `KeUserModeCallback` / `NtContinue` / `NtRaiseException` can access the
 /// live frame via `KTHREAD.TrapFrame` without violating Rust aliasing rules.
-extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) -> u8 {
+///
+/// # Safety
+/// Must be called only from the `nk_syscall_entry` assembly stub with `tf` and
+/// `ef` pointing to the live trap and exception frames on the current kernel stack.
+unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) -> u8 {
     // SAFETY: `tf` and `ef` point to the live stack frames allocated by `nk_syscall_entry`.
     let (nr, arg0, arg1, arg2, arg3, user_rsp) = unsafe {
         (

@@ -1185,8 +1185,8 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 // record them in `umdl` with a non-null `Process`.
                 let p0 = f0 / PAGE as u64;
                 let p1 = f1 / PAGE as u64;
-                let _ = mm::pfn::pin_frame(p0, false);
-                let _ = mm::pfn::pin_frame(p1, false);
+                let _ = mm::pfn::pin_frame_for_test(p0, false);
+                let _ = mm::pfn::pin_frame_for_test(p1, false);
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
@@ -3038,10 +3038,9 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_before = 0i32;
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
-            if let Ok(ev_obj) = handle::reference(
-                disc_h.as_u64(),
-                Some(&raw const crate::ob::object::EVENT_TYPE),
-            ) {
+            if let Ok(ev_obj) =
+                handle::reference(disc_h.as_u64(), Some(&crate::ob::object::EVENT_TYPE))
+            {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
                 disc_signaled_before =
                     unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
@@ -3484,11 +3483,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
-    let low_ref = handle::reference(
-        h_low.as_u64(),
-        Some(&raw const crate::ob::object::TOKEN_TYPE),
-    )
-    .map_err(|_| "failed to reference LowBox token")?;
+    let low_ref = handle::reference(h_low.as_u64(), Some(&crate::ob::object::TOKEN_TYPE))
+        .map_err(|_| "failed to reference LowBox token")?;
     if let Ok(h_ro) = low_ref.open_handle_with_reason(
         0x0008,
         nk_ob::handles::Attributes {

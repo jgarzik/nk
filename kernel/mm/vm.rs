@@ -2385,18 +2385,16 @@ fn fault_and_pin(
 ) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
     let access = if write { Access::Write } else { Access::Read };
     let page = page_down(va);
-    let arch_pt = arch::pt_arch();
     for _ in 0..8 {
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
                 let mut inner = space.lock();
-                let raw = inner.read_pte(page);
-                if !arch_pt.present(raw) || (write && !arch_pt.writable(raw)) {
+                let Some((pin, page_pa)) =
+                    super::pfn::FramePin::of_present(&inner, page, write, write)?
+                else {
                     // Concurrent trim or protect raced between resolve and lock; retry.
                     continue;
-                }
-                let page_pa = arch_pt.addr(raw);
-                let pin = super::pfn::FramePin::new(page_pa / PAGE_SIZE as u64, write)?;
+                };
                 if write
                     && let Some(&vad) = inner.vads.find_containing(page)
                     && vad.write_watch

@@ -26,13 +26,18 @@ struct AtomTable {
     inner: PushLock<CoreAtomTable>,
 }
 
-fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
+/// Read a NUL-terminated UTF-16 string up to `MAX_ATOM_CHARS` units.
+///
+/// # Safety
+/// `ptr` is null or points to a NUL-terminated UTF-16 string readable up to
+/// `MAX_ATOM_CHARS + 1` units.
+unsafe fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
     if ptr.is_null() {
         return None;
     }
     let mut out = Vec::new();
     for i in 0..=MAX_ATOM_CHARS {
-        // SAFETY: caller provides a NUL-terminated UTF-16 string.
+        // SAFETY: per caller contract, `ptr` is a readable NUL-terminated UTF-16 string.
         let ch = unsafe { ptr.add(i).read_unaligned() };
         if ch == 0 {
             return Some(out);
@@ -66,7 +71,8 @@ pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16
         }
         return 1;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: `atom_name` is a non-integer pointer per `RtlGetIntegerAtom` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return 0;
     };
     let Some(val) = parse_integer_atom_str(&name) else {
@@ -160,7 +166,8 @@ pub unsafe extern "C" fn RtlAddAtomToAtomTableEx(
         }
         return STATUS_SUCCESS;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: per `RtlAddAtomToAtomTableEx` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -213,7 +220,8 @@ pub unsafe extern "C" fn RtlLookupAtomInAtomTable(
         }
         return STATUS_SUCCESS;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: per `RtlLookupAtomInAtomTable` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     if name.is_empty() {

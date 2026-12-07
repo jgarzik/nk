@@ -1198,10 +1198,11 @@ pub fn subsection_or<'g>(
     Some(ss_ref)
 }
 
-/// The subsection whose prototype PTE array holds `proto`, and the
-/// index in it, given the subsection `original` (the value the PTE
-/// holds when its page is in the file only) names.
-pub fn locate_proto(original: u64, proto: u64) -> (*mut Subsection, usize) {
+/// The subsection whose prototype PTE array holds `backing`, and the
+/// index in it.
+pub(super) fn locate_proto(backing: nk_mm::pfn::ProtoBacking) -> (*mut Subsection, usize) {
+    let original = backing.original_pte();
+    let proto = backing.pte();
     let Proto::Subsection(ss) = Proto::decode(original) else {
         crate::kd::bugcheck(format_args!(
             "mm: a page's original PTE {original:#x} is not in subsection format"
@@ -1354,11 +1355,11 @@ pub fn reap() {
 /// allocation (`pfn::take(1)`) finishes in O(1) without re-scanning the bitmap.
 pub fn reclaim_one(g: &mut Guard) -> Option<u64> {
     let f = pfn::frames(g);
-    let (frame, pte, original) = f.db.reclaim()?;
-    let (ss, index) = locate_proto(original, pte);
+    let (frame, backing) = f.db.reclaim()?;
+    let (ss, index) = locate_proto(backing);
     // SAFETY: a page in memory keeps its subsection alive.
     let ss = unsafe { &*ss };
-    ss.protos[index].set(g, original);
+    ss.protos[index].set(g, backing.original_pte());
     page_left(g, ss);
     Some(frame)
 }

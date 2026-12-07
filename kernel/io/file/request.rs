@@ -432,7 +432,7 @@ unsafe fn send_async_referenced_ex(
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
             // bit to suppress IOCP posting while still naming the same event).
-            match handle::reference_for(eh & !1, Some(&raw const object::EVENT_TYPE), 0x2, rq) {
+            match handle::reference_for(eh & !1, Some(&object::EVENT_TYPE), 0x2, rq) {
                 Ok((ev, _)) => Some(ev),
                 Err(st) => {
                     // SAFETY: consumed reference on `file`.
@@ -783,7 +783,7 @@ pub unsafe fn set_completion_context(
     const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
     let (port_ref, _) = match handle::reference_for(
         port_handle,
-        Some(&raw const object::IO_COMPLETION_TYPE),
+        Some(&object::IO_COMPLETION_TYPE),
         IO_COMPLETION_MODIFY_STATE,
         rq,
     ) {

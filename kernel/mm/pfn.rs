@@ -16,6 +16,7 @@ use crate::ke::spinlock::Guard as LockGuard;
 use crate::ke::{Rank, SpinLock};
 use nk_mm::frames::{FrameBitmap, Within};
 use nk_mm::pfn::{Location, Pfn, PfnDb};
+use nk_mm::pt::Arch as _;
 
 /// The allocator and the database.
 pub struct Frames {
@@ -198,20 +199,20 @@ pub fn give_back(guard: &mut Guard, first: u64, count: u64) {
 /// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
 /// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
 /// lost when hardware PTE dirty bits are bypassed.
-pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
+fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
     if pfn >= db.len() {
         return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
     }
     let e = *db.get(pfn);
-    if e.has(nk_mm::pfn::flag::PROTOTYPE) {
+    if let Some(backing) = e.proto_backing() {
         db.reference(pfn)
             .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
         if mark_dirty_if_proto {
             db.mark_modified(pfn);
         }
-        let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
+        let (ss, _) = super::section::locate_proto(backing);
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
         ca.locked_pages.update(&mut guard, |n| n + 1);
@@ -222,23 +223,32 @@ pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::st
     }
 }
 
+/// Selftest helper to pin a known test frame directly.
+#[cfg(feature = "selftest")]
+pub fn pin_frame_for_test(
+    pfn: u64,
+    mark_dirty_if_proto: bool,
+) -> Result<(), nk_ntabi::status::NTSTATUS> {
+    pin_frame(pfn, mark_dirty_if_proto)
+}
+
 /// Atomically check that `pfn` is currently unpinned and pin it under a single
 /// `PFN` lock acquisition (eliminating check-then-pin races in `mm::trim`).
-pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
+fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
     if pfn >= db.len() || db.is_pinned(pfn) {
         return false;
     }
     let e = *db.get(pfn);
-    if e.has(nk_mm::pfn::flag::PROTOTYPE) {
+    if let Some(backing) = e.proto_backing() {
         if db.reference(pfn).is_err() {
             return false;
         }
         if mark_dirty_if_proto {
             db.mark_modified(pfn);
         }
-        let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
+        let (ss, _) = super::section::locate_proto(backing);
         // SAFETY: a resident prototype frame keeps its subsection and control area live.
         let ca = unsafe { &*(*ss).ca };
         ca.locked_pages.update(&mut guard, |n| n + 1);
@@ -248,23 +258,49 @@ pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
     }
 }
 
-/// RAII guard owning one PFN pin acquired via [`pin_frame`] or
-/// [`try_pin_if_unpinned`]. Non-`Copy` so the pin is released exactly once on
-/// drop (or transferred to a driver MDL via [`Self::into_raw`]).
+/// RAII guard owning one PFN pin acquired from a live present PTE under an
+/// [`AddressSpaceInner`](super::space::AddressSpaceInner) lock. Non-`Copy` so
+/// the pin is released exactly once on drop (or transferred to a driver MDL
+/// via [`Self::into_raw`]).
 #[must_use]
 pub struct FramePin {
     pfn: u64,
 }
 
 impl FramePin {
-    /// Pin `pfn` and return an RAII guard that unpins it on drop.
-    pub fn new(pfn: u64, mark_dirty_if_proto: bool) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+    /// Pin the physical frame currently mapped by a present PTE at `page_va`
+    /// in `inner`, returning `Ok(None)` if the PTE is absent (or read-only
+    /// when `require_write` is true). On success returns `(FramePin, page_pa)`.
+    pub fn of_present(
+        inner: &super::space::AddressSpaceInner,
+        page_va: u64,
+        require_write: bool,
+        mark_dirty_if_proto: bool,
+    ) -> Result<Option<(Self, u64)>, nk_ntabi::status::NTSTATUS> {
+        let arch_pt = crate::arch::pt_arch();
+        let raw = inner.read_pte(page_va);
+        if !arch_pt.present(raw) || (require_write && !arch_pt.writable(raw)) {
+            return Ok(None);
+        }
+        let page_pa = arch_pt.addr(raw);
+        let pfn = page_pa / super::PAGE_SIZE as u64;
         pin_frame(pfn, mark_dirty_if_proto)?;
-        Ok(Self { pfn })
+        Ok(Some((Self { pfn }, page_pa)))
     }
 
-    /// Atomically pin `pfn` only if currently unpinned, returning an RAII guard.
-    pub fn try_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> Option<Self> {
+    /// Atomically pin the physical frame mapped by the present PTE at
+    /// `page_va` in `inner` only if currently unpinned.
+    pub fn try_present_if_unpinned(
+        inner: &super::space::AddressSpaceInner,
+        page_va: u64,
+        mark_dirty_if_proto: bool,
+    ) -> Option<Self> {
+        let arch_pt = crate::arch::pt_arch();
+        let raw = inner.read_pte(page_va);
+        if !arch_pt.present(raw) {
+            return None;
+        }
+        let pfn = arch_pt.addr(raw) / super::PAGE_SIZE as u64;
         try_pin_if_unpinned(pfn, mark_dirty_if_proto).then_some(Self { pfn })
     }
 
@@ -314,8 +350,8 @@ pub unsafe fn unpin_frame(pfn: u64) {
             }
             *f.db.get(pfn)
         };
-        if e.has(nk_mm::pfn::flag::PROTOTYPE) {
-            let (ss, _) = super::section::locate_proto(e.original_pte(), e.pte());
+        if let Some(backing) = e.proto_backing() {
+            let (ss, _) = super::section::locate_proto(backing);
             // SAFETY: a pinned prototype frame keeps its subsection and control area live.
             let ca = unsafe { &*(*ss).ca };
             ca.locked_pages.update(&mut guard, |n| n.saturating_sub(1));

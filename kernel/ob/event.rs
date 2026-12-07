@@ -141,7 +141,7 @@ fn create_event_core(
         }
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             match super::open_by_name_typed::<nk_ntabi::ke::KEVENT>(
-                root,
+                Handle::from_raw(root),
                 &name,
                 attributes,
                 desired_access,

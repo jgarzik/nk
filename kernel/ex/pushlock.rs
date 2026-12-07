@@ -757,7 +757,7 @@ impl Queue {
     /// oldest alone if it wants exclusive access, all of them if it
     /// wants shared. Returns them, oldest first, linked through `next`,
     /// and whether any waiter of `lock` is left.
-    fn take(&mut self, lock: *mut EX_PUSH_LOCK) -> (*mut Waiter, bool) {
+    fn take(&mut self, lock_addr: usize) -> (*mut Waiter, bool) {
         let mut taken: *mut Waiter = core::ptr::null_mut();
         let mut last_taken: *mut Waiter = core::ptr::null_mut();
         let mut whom = None;
@@ -769,7 +769,7 @@ impl Queue {
             // queue's lock is held.
             unsafe {
                 let next = (*at).next;
-                let wanted = (*at).lock == lock
+                let wanted = (*at).lock.addr() == lock_addr
                     && match *whom.get_or_insert(pushlock::wake((*at).access)) {
                         Wake::Oldest => taken.is_null(),
                         Wake::All => true,
@@ -791,7 +791,7 @@ impl Queue {
                     }
                     last_taken = at;
                 } else {
-                    left |= (*at).lock == lock;
+                    left |= (*at).lock.addr() == lock_addr;
                     before = at;
                 }
                 at = next;
@@ -885,7 +885,7 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
     if then == Release::Wake {
         let mut woken = {
             let mut queue = queue_of(lock).lock();
-            let (woken, left) = queue.take(lock);
+            let (woken, left) = queue.take(lock.addr());
             // The duty is done, and WAITING goes with the last waiter,
             // before another thread can queue.
             pushlock::update(word, |old| (pushlock::end_wake(old, left), ()));

@@ -2761,13 +2761,13 @@ nk_harden_ss_end:
         // SAFETY: attaching to `child` to verify exact slot values!
         unsafe { process::KeStackAttachProcess(child, apc.as_mut_ptr()) };
         let child_ok = (|| -> Result<(), &'static str> {
-            if handle::reference(h_non0, Some(&raw const object::EVENT_TYPE)).is_ok()
-                || handle::reference(h_non2, Some(&raw const object::EVENT_TYPE)).is_ok()
+            if handle::reference(h_non0, Some(&object::EVENT_TYPE)).is_ok()
+                || handle::reference(h_non2, Some(&object::EVENT_TYPE)).is_ok()
             {
                 return Err("non-inheritable handles leaked into child process");
             }
-            if handle::reference(h_inh1, Some(&raw const object::EVENT_TYPE)).is_err()
-                || handle::reference(h_inh3, Some(&raw const object::EVENT_TYPE)).is_err()
+            if handle::reference(h_inh1, Some(&object::EVENT_TYPE)).is_err()
+                || handle::reference(h_inh3, Some(&object::EVENT_TYPE)).is_err()
             {
                 return Err("inherited handles did not preserve exact parent slot indices");
             }
@@ -3300,7 +3300,7 @@ nk_harden_ss_end:
                 //    same ALPC port with `granted = 0` must be denied in UserMode.
                 let (uport_ob, _) = handle::reference_for(
                     uport.as_u64(),
-                    Some(&raw const object::ALPC_PORT_TYPE),
+                    Some(&object::ALPC_PORT_TYPE),
                     0,
                     &crate::svc::capture::Requestor::user(),
                 )
@@ -3346,8 +3346,7 @@ nk_harden_ss_end:
                         handle::close_for(uport.as_u64(), &crate::svc::capture::Requestor::user());
                     return Err("NtCreateIoCompletion failed in ALPC hardening test");
                 }
-                let iocp_ob =
-                    handle::reference(iocp_k.as_u64(), Some(&raw const object::IO_COMPLETION_TYPE));
+                let iocp_ob = handle::reference(iocp_k.as_u64(), Some(&object::IO_COMPLETION_TYPE));
                 let _ = handle::close(iocp_k.as_u64());
                 let iocp_ob = iocp_ob.map_err(|_| "ref iocp failed")?;
                 // Open user handle with only `IO_COMPLETION_QUERY_STATE` (0x1), no `MODIFY_STATE` (0x2).
@@ -6449,7 +6448,7 @@ nk_harden_ss_end:
         if st != STATUS_SUCCESS {
             return Err("ZwCreateSection(SEC_RESERVE) failed");
         }
-        let sec_obj = handle::reference(sec_h.as_u64(), Some(&raw const object::SECTION_TYPE))
+        let sec_obj = handle::reference(sec_h.as_u64(), Some(&object::SECTION_TYPE))
             .map_err(|_| "reference SEC_RESERVE section failed")?
             .downcast::<mm::section::Section>()
             .map_err(|_| "SEC_RESERVE section wrong type")?;
@@ -6570,7 +6569,7 @@ nk_harden_ss_end:
         if st != STATUS_SUCCESS {
             return Err("ZwCreateSection(130 pages) failed");
         }
-        let big_obj = handle::reference(big_h.as_u64(), Some(&raw const object::SECTION_TYPE))
+        let big_obj = handle::reference(big_h.as_u64(), Some(&object::SECTION_TYPE))
             .map_err(|_| "reference 130-page section failed")?
             .downcast::<mm::section::Section>()
             .map_err(|_| "130-page section wrong type")?;

@@ -681,8 +681,13 @@ pub(crate) fn open_timer(
     let Some(wide) = oa.into_name() else {
         return Err(STATUS_OBJECT_NAME_INVALID);
     };
-    let (held, granted) =
-        crate::ob::open_by_name_typed::<UserTimer2>(root, &wide, oa_attrs, desired_access, rq)?;
+    let (held, granted) = crate::ob::open_by_name_typed::<UserTimer2>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &wide,
+        oa_attrs,
+        desired_access,
+        rq,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &held,

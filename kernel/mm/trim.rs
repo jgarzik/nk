@@ -289,7 +289,9 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                             } else {
                                 let pa = arch_pt.addr(pte);
                                 let pfn = pa / PAGE_SIZE as u64;
-                                if let Some(pin) = pfn::FramePin::try_if_unpinned(pfn, false) {
+                                if let Some(pin) =
+                                    pfn::FramePin::try_present_if_unpinned(&inner, va, false)
+                                {
                                     let mm_prot = user_hw_to_mm(
                                         arch_pt.logical_writable(pte),
                                         arch_pt.executable(pte),
@@ -439,12 +441,11 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
                 if ncands >= want {
                     break;
                 }
-                let Some((head_pfn, pte, original)) =
-                    pfn::frames(&mut g).db.first_modified_no_write()
+                let Some((head_pfn, backing)) = pfn::frames(&mut g).db.first_modified_no_write()
                 else {
                     break;
                 };
-                let (ss_ptr, pg_idx) = section::locate_proto(original, pte);
+                let (ss_ptr, pg_idx) = section::locate_proto(backing);
                 // SAFETY: resident prototype frame keeps `ss_ptr` and `ca` live.
                 let ss = unsafe { &*ss_ptr };
                 // SAFETY: as above.

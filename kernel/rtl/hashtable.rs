@@ -90,13 +90,9 @@ unsafe fn with_dir_mut<R>(
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index` within `dir`.
-///
-/// # Safety
-/// `index < table.TableSize` so `(chunk, slot)` lies within `dir.chunks`.
-unsafe fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
+fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
     let (chunk, slot) = hashtable::chunk_coords(index);
-    // SAFETY: per the contract, `chunk < dir.chunks.len()` and `slot < CHUNK_SIZE`.
-    unsafe { dir.chunks[chunk].add(slot) }
+    dir.chunks[chunk].wrapping_add(slot)
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index`.

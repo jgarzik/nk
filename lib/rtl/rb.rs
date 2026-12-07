@@ -7,25 +7,30 @@
 
 /// Storage operations on an intrusive Red-Black tree.
 pub trait RbTree {
-    fn root(&self) -> usize;
-    fn set_root(&mut self, node: usize);
-    fn min(&self) -> usize;
-    fn set_min(&mut self, node: usize);
-    fn left(&self, node: usize) -> usize;
-    fn set_left(&mut self, node: usize, child: usize);
-    fn right(&self, node: usize) -> usize;
-    fn set_right(&mut self, node: usize, child: usize);
-    fn parent(&self, node: usize) -> usize;
-    fn set_parent(&mut self, node: usize, parent: usize);
-    fn is_red(&self, node: usize) -> bool;
-    fn set_red(&mut self, node: usize, red: bool);
+    /// Opaque handle naming a node of the tree (plus [`Self::NULL`]).
+    type Node: Copy + PartialEq;
+    /// Sentinel representing "no node".
+    const NULL: Self::Node;
+
+    fn root(&self) -> Self::Node;
+    fn set_root(&mut self, node: Self::Node);
+    fn min(&self) -> Self::Node;
+    fn set_min(&mut self, node: Self::Node);
+    fn left(&self, node: Self::Node) -> Self::Node;
+    fn set_left(&mut self, node: Self::Node, child: Self::Node);
+    fn right(&self, node: Self::Node) -> Self::Node;
+    fn set_right(&mut self, node: Self::Node, child: Self::Node);
+    fn parent(&self, node: Self::Node) -> Self::Node;
+    fn set_parent(&mut self, node: Self::Node, parent: Self::Node);
+    fn is_red(&self, node: Self::Node) -> bool;
+    fn set_red(&mut self, node: Self::Node, red: bool);
 }
 
-fn child<T: RbTree>(t: &T, node: usize, right: bool) -> usize {
+fn child<T: RbTree>(t: &T, node: T::Node, right: bool) -> T::Node {
     if right { t.right(node) } else { t.left(node) }
 }
 
-fn set_child<T: RbTree>(t: &mut T, node: usize, right: bool, c: usize) {
+fn set_child<T: RbTree>(t: &mut T, node: T::Node, right: bool, c: T::Node) {
     if right {
         t.set_right(node, c);
     } else {
@@ -33,21 +38,21 @@ fn set_child<T: RbTree>(t: &mut T, node: usize, right: bool, c: usize) {
     }
 }
 
-fn rotate<T: RbTree>(t: &mut T, x: usize, dir_right: bool) {
+fn rotate<T: RbTree>(t: &mut T, x: T::Node, dir_right: bool) {
     // `dir_right == false`: left-rotate (`y = x.right`);
     // `dir_right == true`: right-rotate (`y = x.left`).
     let y = child(t, x, !dir_right);
-    if y == 0 {
+    if y == T::NULL {
         return;
     }
     let b = child(t, y, dir_right);
     set_child(t, x, !dir_right, b);
-    if b != 0 {
+    if b != T::NULL {
         t.set_parent(b, x);
     }
     let p = t.parent(x);
     t.set_parent(y, p);
-    if p == 0 {
+    if p == T::NULL {
         t.set_root(y);
     } else if t.left(p) == x {
         t.set_left(p, y);
@@ -59,15 +64,15 @@ fn rotate<T: RbTree>(t: &mut T, x: usize, dir_right: bool) {
 }
 
 /// Insert `node` as the left (`right == false`) or right (`right == true`)
-/// child of `parent` (or as root when `parent == 0`), update `Min`, and
+/// child of `parent` (or as root when `parent == T::NULL`), update `Min`, and
 /// restore Red-Black invariants.
-pub fn insert<T: RbTree>(t: &mut T, parent: usize, right: bool, node: usize) {
-    t.set_left(node, 0);
-    t.set_right(node, 0);
+pub fn insert<T: RbTree>(t: &mut T, parent: T::Node, right: bool, node: T::Node) {
+    t.set_left(node, T::NULL);
+    t.set_right(node, T::NULL);
     t.set_parent(node, parent);
     t.set_red(node, true);
 
-    if parent == 0 {
+    if parent == T::NULL {
         t.set_root(node);
         t.set_min(node);
         t.set_red(node, false);
@@ -82,17 +87,17 @@ pub fn insert<T: RbTree>(t: &mut T, parent: usize, right: bool, node: usize) {
     let mut x = node;
     loop {
         let p = t.parent(x);
-        if p == 0 || !t.is_red(p) {
+        if p == T::NULL || !t.is_red(p) {
             break;
         }
         let g = t.parent(p);
-        if g == 0 {
+        if g == T::NULL {
             t.set_red(p, false);
             break;
         }
         let p_is_right = t.right(g) == p;
         let u = child(t, g, !p_is_right);
-        if u != 0 && t.is_red(u) {
+        if u != T::NULL && t.is_red(u) {
             t.set_red(p, false);
             t.set_red(u, false);
             t.set_red(g, true);
@@ -111,15 +116,15 @@ pub fn insert<T: RbTree>(t: &mut T, parent: usize, right: bool, node: usize) {
         break;
     }
     let root = t.root();
-    if root != 0 {
+    if root != T::NULL {
         t.set_red(root, false);
     }
 }
 
-fn leftmost<T: RbTree>(t: &T, mut n: usize) -> usize {
-    while n != 0 {
+fn leftmost<T: RbTree>(t: &T, mut n: T::Node) -> T::Node {
+    while n != T::NULL {
         let l = t.left(n);
-        if l == 0 {
+        if l == T::NULL {
             break;
         }
         n = l;
@@ -127,35 +132,35 @@ fn leftmost<T: RbTree>(t: &T, mut n: usize) -> usize {
     n
 }
 
-fn transplant<T: RbTree>(t: &mut T, u: usize, v: usize) {
+fn transplant<T: RbTree>(t: &mut T, u: T::Node, v: T::Node) {
     let p = t.parent(u);
-    if p == 0 {
+    if p == T::NULL {
         t.set_root(v);
     } else if t.left(p) == u {
         t.set_left(p, v);
     } else {
         t.set_right(p, v);
     }
-    if v != 0 {
+    if v != T::NULL {
         t.set_parent(v, p);
     }
 }
 
 /// Remove `node` from `t`, update `Min`, and restore Red-Black invariants.
-pub fn remove<T: RbTree>(t: &mut T, node: usize) {
-    if node == 0 {
+pub fn remove<T: RbTree>(t: &mut T, node: T::Node) {
+    if node == T::NULL {
         return;
     }
     let was_min = t.min() == node;
     let l = t.left(node);
     let r = t.right(node);
 
-    let (mut y_orig_red, fix_node, fix_parent) = if l == 0 {
+    let (mut y_orig_red, fix_node, fix_parent) = if l == T::NULL {
         let p = t.parent(node);
         let red = t.is_red(node);
         transplant(t, node, r);
         (red, r, p)
-    } else if r == 0 {
+    } else if r == T::NULL {
         let p = t.parent(node);
         let red = t.is_red(node);
         transplant(t, node, l);
@@ -165,7 +170,7 @@ pub fn remove<T: RbTree>(t: &mut T, node: usize) {
         let red = t.is_red(y);
         let x = t.right(y);
         let fp = if t.parent(y) == node {
-            if x != 0 {
+            if x != T::NULL {
                 t.set_parent(x, y);
             }
             y
@@ -183,9 +188,9 @@ pub fn remove<T: RbTree>(t: &mut T, node: usize) {
         (red, x, fp)
     };
 
-    t.set_left(node, 0);
-    t.set_right(node, 0);
-    t.set_parent(node, 0);
+    t.set_left(node, T::NULL);
+    t.set_right(node, T::NULL);
+    t.set_parent(node, T::NULL);
     t.set_red(node, false);
 
     if was_min {
@@ -196,42 +201,42 @@ pub fn remove<T: RbTree>(t: &mut T, node: usize) {
     if !y_orig_red {
         let mut x = fix_node;
         let mut p = fix_parent;
-        while x != t.root() && (x == 0 || !t.is_red(x)) {
-            if p == 0 {
+        while x != t.root() && (x == T::NULL || !t.is_red(x)) {
+            if p == T::NULL {
                 break;
             }
             let x_is_left = t.left(p) == x;
             let mut w = child(t, p, x_is_left);
-            if w != 0 && t.is_red(w) {
+            if w != T::NULL && t.is_red(w) {
                 t.set_red(w, false);
                 t.set_red(p, true);
                 rotate(t, p, !x_is_left);
                 w = child(t, p, x_is_left);
             }
-            if w == 0 {
+            if w == T::NULL {
                 x = p;
                 p = t.parent(x);
                 continue;
             }
             let wl = child(t, w, !x_is_left);
             let wr = child(t, w, x_is_left);
-            if (wl == 0 || !t.is_red(wl)) && (wr == 0 || !t.is_red(wr)) {
+            if (wl == T::NULL || !t.is_red(wl)) && (wr == T::NULL || !t.is_red(wr)) {
                 t.set_red(w, true);
                 x = p;
                 p = t.parent(x);
             } else {
-                if wr == 0 || !t.is_red(wr) {
-                    if wl != 0 {
+                if wr == T::NULL || !t.is_red(wr) {
+                    if wl != T::NULL {
                         t.set_red(wl, false);
                     }
                     t.set_red(w, true);
                     rotate(t, w, x_is_left);
                     w = child(t, p, x_is_left);
                 }
-                if w != 0 {
+                if w != T::NULL {
                     t.set_red(w, t.is_red(p));
                     let far = child(t, w, x_is_left);
-                    if far != 0 {
+                    if far != T::NULL {
                         t.set_red(far, false);
                     }
                 }
@@ -241,7 +246,7 @@ pub fn remove<T: RbTree>(t: &mut T, node: usize) {
                 break;
             }
         }
-        if x != 0 {
+        if x != T::NULL {
             t.set_red(x, false);
         }
         y_orig_red = true;
@@ -344,6 +349,9 @@ mod tests {
     }
 
     impl RbTree for MemTree {
+        type Node = usize;
+        const NULL: usize = 0;
+
         fn root(&self) -> usize {
             self.root
         }

@@ -135,7 +135,7 @@ pub(crate) fn create_directory_object(
         }
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
             match super::open_by_name_typed::<object::DirectoryBody>(
-                root,
+                nk_ntabi::ob::Handle::from_raw(root),
                 &name,
                 attributes,
                 desired_access,
@@ -319,7 +319,7 @@ pub(crate) fn open_directory_object(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) = match super::open_by_name_typed::<object::DirectoryBody>(
-        root,
+        nk_ntabi::ob::Handle::from_raw(root),
         &name,
         oa_attrs,
         desired_access,
@@ -369,7 +369,7 @@ pub(crate) fn open_symbolic_link_object(
     }
     // Opening a symbolic link itself always stops at the final link (`OBJ_OPENLINK`).
     let (found, granted) = match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
-        root,
+        nk_ntabi::ob::Handle::from_raw(root),
         &name,
         oa_attrs | OBJ_OPENLINK,
         desired_access,
@@ -580,7 +580,7 @@ pub(crate) fn create_symbolic_link_object(
         Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes() & OBJ_OPENIF != 0 => {
             let (existing, granted) =
                 super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
-                    oa.root(),
+                    nk_ntabi::ob::Handle::from_raw(oa.root()),
                     &name,
                     oa.attributes() | OBJ_OPENLINK,
                     desired_access,

@@ -422,7 +422,10 @@ pub unsafe fn lock_if_prototype(frame: u64) {
         }
         e
     };
-    let (ss, _) = section::locate_proto(e.original_pte(), e.pte());
+    let Some(backing) = e.proto_backing() else {
+        return;
+    };
+    let (ss, _) = section::locate_proto(backing);
     // SAFETY: a resident prototype page keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
     ca.locked_pages.update(&mut g, |n| n + 1);
@@ -448,7 +451,10 @@ pub unsafe fn unlock_page(frame: u64) -> bool {
         }
         e
     };
-    let (ss, _) = section::locate_proto(e.original_pte(), e.pte());
+    let Some(backing) = e.proto_backing() else {
+        return false;
+    };
+    let (ss, _) = section::locate_proto(backing);
     // SAFETY: a page in memory keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
     ca.locked_pages.update(&mut g, |n| n - 1);

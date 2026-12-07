@@ -946,7 +946,7 @@ mod embedded_tests {
         if jst != STATUS_SUCCESS {
             return Err("NtCreateJobObject failed in PsGetJobSilo test");
         }
-        let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&raw const object::JOB_TYPE));
+        let jref = crate::ob::handle::reference(job_h.as_u64(), Some(&object::JOB_TYPE));
         let _ = crate::ob::handle::close(job_h.as_u64());
         let job_ob = jref
             .map_err(|_| "PsGetJobSilo test failed to ref job")?

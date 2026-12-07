@@ -2604,8 +2604,13 @@ pub(crate) fn create_section(
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {
-            match ob::open_by_name_typed::<section::Section>(root, &name, attrs, desired_access, rq)
-            {
+            match ob::open_by_name_typed::<section::Section>(
+                nk_ntabi::ob::Handle::from_raw(root),
+                &name,
+                attrs,
+                desired_access,
+                rq,
+            ) {
                 Ok((found, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
                     let pending = handle::PendingHandle::reserve_typed(
@@ -2756,8 +2761,13 @@ pub(crate) fn open_section(
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    let (found, granted) =
-        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, rq)?;
+    let (found, granted) = ob::open_by_name_typed::<section::Section>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &name,
+        oa_attrs,
+        desired_access,
+        rq,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &found,

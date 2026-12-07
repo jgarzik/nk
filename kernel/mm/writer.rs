@@ -128,10 +128,10 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
         }
         let mut chosen = None;
         for _ in 0..max_scan {
-            let Some((head_pfn, pte, original)) = pfn::frames(&mut g).db.first_modified() else {
+            let Some((head_pfn, backing)) = pfn::frames(&mut g).db.first_modified() else {
                 break;
             };
-            let (ss_ptr, first_idx) = section::locate_proto(original, pte);
+            let (ss_ptr, first_idx) = section::locate_proto(backing);
             // SAFETY: `first_modified` returned a resident prototype frame belonging to `ss_ptr`.
             let ss = unsafe { &*ss_ptr };
             let ca_ptr = ss.ca;

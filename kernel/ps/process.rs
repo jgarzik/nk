@@ -2384,12 +2384,12 @@ mod embedded_tests {
         }
         // `NtCurrentProcess()` names it, and only as a process.
         let current = -1i64 as u64;
-        match handle::reference(current, Some(&raw const object::PROCESS_TYPE)) {
+        match handle::reference(current, Some(&object::PROCESS_TYPE)) {
             Ok(body) if body.addr() == proc_raw.addr() => {}
             Ok(_) => return Err("NtCurrentProcess names another object"),
             Err(_) => return Err("NtCurrentProcess names nothing"),
         }
-        if handle::reference(current, Some(&raw const object::THREAD_TYPE)).is_ok() {
+        if handle::reference(current, Some(&object::THREAD_TYPE)).is_ok() {
             return Err("NtCurrentProcess was accepted as a thread");
         }
         // F4: per-process handle table isolation, OBJ_INHERIT duplication, and

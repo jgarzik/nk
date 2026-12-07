@@ -540,13 +540,10 @@ pub fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
-    crate::ke::ipi::call_all(flush_range_local, (&raw const range).addr());
+    crate::ke::ipi::call_ref(u64::MAX, &range, flush_range_local);
 }
 
-fn flush_range_local(range: usize) {
-    // SAFETY: the caller's pair lives until every processor has
-    // answered (`ipi::call` waits).
-    let [va, pages] = unsafe { (range as *const [u64; 2]).read() };
+fn flush_range_local(&[va, pages]: &[u64; 2]) {
     if pages as usize > FULL_TLB_FLUSH_THRESHOLD {
         // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
         // them all in one shot. High-half kernel addresses have `PTE.G` set

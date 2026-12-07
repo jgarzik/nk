@@ -941,7 +941,7 @@ pub unsafe fn open_by_name(
 /// Safe typed wrapper around [`open_by_name`] for objects without a custom
 /// parse context.
 pub fn open_by_name_typed<T: object::TypedBody>(
-    root: *mut core::ffi::c_void,
+    root: nk_ntabi::ob::Handle,
     path: &[u16],
     attributes: u32,
     desired_access: u32,
@@ -951,7 +951,7 @@ pub fn open_by_name_typed<T: object::TypedBody>(
     // and that the opened object has type `T::TYPE`.
     let (obj, granted) = unsafe {
         open_by_name(
-            root,
+            root.as_raw(),
             path,
             attributes,
             Some(T::TYPE),
@@ -2770,7 +2770,7 @@ mod embedded_tests {
                 // SAFETY: kernel selftest opening a test directory in `KernelMode`.
                 let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
                 let open_res = open_by_name_typed::<object::DirectoryBody>(
-                    core::ptr::null_mut(),
+                    nk_ntabi::ob::Handle::NULL,
                     &wide("\\KernelObjects\\NkOb1Parser\\child"),
                     0,
                     0,
