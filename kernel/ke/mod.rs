@@ -30,6 +30,7 @@ pub use wait::{Event, EventKind, EventSlot, StaticEvent};
 
 #[cfg(feature = "selftest")]
 use crate::arch;
+use nk_ntabi::status::{NtResult, NtSuccess};
 
 #[cfg(feature = "selftest")]
 /// Take a breakpoint exception and come back: proves the vector table,
@@ -63,9 +64,7 @@ pub unsafe extern "C" fn KeInvalidateRangeAllCaches(base: *const core::ffi::c_vo
 
 /// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
 /// processor (imported by `d3d11.dll`).
-pub(crate) fn flush_process_write_buffers(
-    _rq: &crate::svc::capture::Requestor<'_>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+pub(crate) fn flush_process_write_buffers(_rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
     if smp::online_count() > 1 {
         ipi::call(
             u64::MAX,
@@ -79,7 +78,7 @@ pub(crate) fn flush_process_write_buffers(
         // SeqCst: full-barrier ABI required by `NtFlushProcessWriteBuffers`.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `KeInvalidateAllCaches`: invalidate CPU caches across every online processor

@@ -33,14 +33,14 @@ fn write_info_struct<T: IntoBytes>(
     len: u32,
     return_length: capture::UserOut<'_, u32>,
     value: T,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let needed = size_of::<T>() as u32;
     return_length.write_opt(needed)?;
     if (len as usize) < size_of::<T>() {
-        return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     buf.write(value)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Write `bytes` to caller buffer `(buf, len)` with optional `return_length`,
@@ -50,14 +50,14 @@ fn write_info_out(
     len: u32,
     return_length: capture::UserOut<'_, u32>,
     bytes: &[u8],
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let needed = bytes.len() as u32;
     return_length.write_opt(needed)?;
     if (len as usize) < bytes.len() {
-        return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     buf.copy_from_slice(bytes)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtTerminateProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminateprocess).
@@ -65,29 +65,29 @@ pub fn terminate_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if process_handle.is_null() {
         if let Some(cp) = process::CurrentProcess::get() {
             let me_proc = cp.reference();
             user::terminate_other_threads(&me_proc, exit_status);
         }
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     if process_handle == nk_ntabi::ob::Handle::CURRENT_PROCESS {
         // Defer actual thread exit to the syscall/trap boundary in every mode
         // so Rust service/Zw frames and any live NK guards unwind cleanly
         // instead of abandoning frames or tripping `thread::exit`'s 0x139 check.
         user::request_terminate_current_process(exit_status);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     let target = handle::lookup::<process::Process, process::ProcessTerminate>(process_handle, rq)?;
     if process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&target)) {
         drop(target);
         user::request_terminate_current_process(exit_status);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     user::mark_process_terminated(&target, exit_status);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtGetNextProcess`: enumerate live processes in PID order.
@@ -98,7 +98,7 @@ pub fn get_next_process(
     handle_attributes: u32,
     _flags: u32,
     new_process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let after_pid: u64 = if process_handle.is_null() {
         0
     } else {
@@ -125,12 +125,12 @@ pub fn get_next_process(
         ) {
             Ok(p) => p,
             Err(STATUS_ACCESS_DENIED) => continue,
-            Err(st) => return Err(st),
+            Err(st) => return Err(st.into()),
         };
         pending.publish_to(new_process_handle)?;
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
-    Err(STATUS_NO_MORE_ENTRIES)
+    Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES))
 }
 
 /// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in TID order.
@@ -142,7 +142,7 @@ pub fn get_next_thread(
     handle_attributes: u32,
     _flags: u32,
     new_thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let proc_ref =
         handle::lookup::<process::Process, process::ProcessQueryInformation>(process_handle, rq)?;
     let target_pid = proc_ref.pid();
@@ -159,7 +159,7 @@ pub fn get_next_thread(
                 .read_unaligned()
         };
         if cid[0] != target_pid {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         cid[1]
     };
@@ -184,7 +184,7 @@ pub fn get_next_thread(
     let pending =
         handle::PendingHandle::reserve_by_ref(next, handle_attributes, desired_access, rq)?;
     pending.publish_to(new_thread_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtQueryInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationprocess).
@@ -195,7 +195,7 @@ pub fn query_information_process(
     information: capture::UserInOutBuf<'_>,
     length: u32,
     return_length: capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let target =
         handle::lookup_any::<process::Process, process::ProcessQueryAny>(process_handle, rq)?;
     let lock_cfg = || target.lock_config();
@@ -205,7 +205,7 @@ pub fn query_information_process(
             const EXT_LEN: u32 = BASIC_LEN + 16; // `PROCESS_EXTENDED_BASIC_INFORMATION` (64 bytes)
             if length != BASIC_LEN && length != EXT_LEN {
                 let _ = return_length.write_opt(BASIC_LEN);
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let out_buf = information.into_out();
             let pbi = PROCESS_BASIC_INFORMATION {
@@ -224,7 +224,7 @@ pub fn query_information_process(
                 out_buf.write_at(0, u64::from(EXT_LEN))?;
                 out_buf.write_at(8, pbi)?;
                 out_buf.write_at(56, 0u64)?;
-                Ok(STATUS_SUCCESS)
+                Ok(NtSuccess::SUCCESS)
             } else {
                 write_info_struct(out_buf, length, return_length, pbi)
             }
@@ -237,7 +237,7 @@ pub fn query_information_process(
             let zero = 0u64.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &zero)
         }
-        PROCESS_DEBUG_OBJECT_HANDLE_CLASS => Err(STATUS_PORT_NOT_SET),
+        PROCESS_DEBUG_OBJECT_HANDLE_CLASS => Err(nk_ntabi::nt_err!(STATUS_PORT_NOT_SET)),
         PROCESS_DEBUG_FLAGS_CLASS => {
             let val = 1u32.to_le_bytes();
             write_info_out(information.into_out(), length, return_length, &val)
@@ -304,7 +304,7 @@ pub fn query_information_process(
         1 => {
             if length != 48 && length != 88 {
                 let _ = return_length.write_opt(48u32);
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut out = [0u8; 88];
             let pool_lim: usize = 256 * 1024 * 1024;
@@ -326,7 +326,7 @@ pub fn query_information_process(
         3 => {
             if length != 88 && length != 96 && length != 112 {
                 let _ = return_length.write_opt(88u32);
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut out = [0u8; 112];
             let ws: usize = 16 * 1024 * 1024;
@@ -348,7 +348,7 @@ pub fn query_information_process(
         PROCESS_COOKIE_CLASS => {
             if rq.is_user() && !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&target))
             {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let cookie = target.user_state().map_or(0x4E4B_0001u32, |s| s.cookie);
             let val = cookie.to_le_bytes();
@@ -367,11 +367,11 @@ pub fn query_information_process(
             let total = size_of::<UNICODE_STRING64>() + str_bytes + 2;
             return_length.write_opt(total as u32)?;
             if (length as usize) < total {
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info_addr = information.addr();
             if rq.is_user() && crate::mm::user::UserRange::new(info_addr, total).is_none() {
-                return Err(STATUS_ACCESS_VIOLATION);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             }
             let buf_va = info_addr
                 .checked_add(size_of::<UNICODE_STRING64>())
@@ -391,16 +391,16 @@ pub fn query_information_process(
             tail.extend_from_slice(&0u16.to_le_bytes());
             let mut out_buf = information.into_out();
             out_buf.write_struct_then_tail(us, &tail)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
             if !(8..=64).contains(&length) {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let (policy_u32, out_buf) = information.read_for_write::<u32>()?;
             let policy = policy_u32 as usize;
             if policy >= user::MAX_MITIGATION_POLICIES {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mut buf = [0u8; 64];
             buf[0..4].copy_from_slice(&policy_u32.to_le_bytes());
@@ -412,11 +412,11 @@ pub fn query_information_process(
         61 => {
             if length != 1 {
                 let _ = return_length.write_opt(1u32);
-                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             write_info_out(information.into_out(), length, return_length, &[0u8])
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -427,29 +427,29 @@ pub fn set_information_process(
     class: u32,
     information: capture::UserInOutBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let target =
         handle::lookup::<process::Process, process::ProcessSetInformation>(process_handle, rq)?;
     if information.is_null() && length != 0 {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let lock_cfg = || target.lock_config();
     match class {
         PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u32>()?;
             lock_cfg().default_hard_error_mode = val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         PROCESS_PRIORITY_CLASS => {
             if length != 2 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let bytes = information.read::<[u8; 2]>()?;
             if bytes[1] == 0 || bytes[1] > 6 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if bytes[1] == 4
                 && rq.is_user()
@@ -458,58 +458,58 @@ pub fn set_information_process(
                     rq,
                 )
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             lock_cfg().priority_class = u16::from_le_bytes(bytes);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
             if rq.is_user()
                 && !crate::se::access::has_privilege_id(nk_se::token::SE_DEBUG_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u32>()?;
             lock_cfg().break_on_termination = u32::from(val != 0);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
             if rq.is_user()
                 && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let sid = information.read::<u32>()?;
-            Ok(super::session::set_process_session(&target, sid))
+            NtSuccess::from_status(super::session::set_process_session(&target, sid))
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
             const MEM_EXECUTE_OPTION_PERMANENT: u32 = 0x08;
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u32>()?;
             let mut cfg = lock_cfg();
             if rq.is_user() && (cfg.execute_flags & MEM_EXECUTE_OPTION_PERMANENT) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             cfg.execute_flags = val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
             if !(8..=64).contains(&length) {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut buf = [0u8; 64];
             let _ = information.copy_to_slice_for_write(&mut buf[..length as usize])?;
             let policy = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             if policy >= user::MAX_MITIGATION_POLICIES {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let mut payload = [0u8; 8];
             let payload_len = (length as usize - 4).min(8);
@@ -518,14 +518,14 @@ pub fn set_information_process(
             let mut cfg = lock_cfg();
             let old = cfg.mitigation_policies[policy];
             if rq.is_user() && (old & !new_val) != 0 {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             cfg.mitigation_policies[policy] = new_val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         5 => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let prio = information.read::<i32>()?;
             let clamped = prio.clamp(1, 31) as u8;
@@ -541,7 +541,7 @@ pub fn set_information_process(
                 let mut cur = atom.load(core::sync::atomic::Ordering::Acquire);
                 loop {
                     if prio > i32::from(cur) {
-                        return Err(STATUS_PRIVILEGE_NOT_HELD);
+                        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
                     }
                     match atom.compare_exchange_weak(
                         cur,
@@ -554,53 +554,53 @@ pub fn set_information_process(
                     }
                 }
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         8 => {
             if length != size_of::<*mut c_void>() as u32
                 && length != (size_of::<*mut c_void>() * 2) as u32
             {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let port_h = information.read::<*mut c_void>()?;
             if !port_h.is_null() {
                 let _ = handle::reference_for(port_h as u64, Some(&object::ALPC_PORT_TYPE), 0, rq)?;
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         25 => {
             if length < 1 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u8>()?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         35 => set_process_tls_information(rq, &target, information, length),
         49 => {
             if length != size_of::<u64>() as u32 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u64>()?;
             lock_cfg().console_host_process = val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         54 => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _ = information.read::<u32>()?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        68 => Ok(STATUS_SUCCESS),
+        68 => Ok(NtSuccess::SUCCESS),
         71 => {
             if length != 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u32>()?;
             lock_cfg().raise_on_invalid_handle_close = val;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_NOT_IMPLEMENTED),
+        _ => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
     }
 }
 
@@ -610,7 +610,7 @@ fn set_process_tls_information(
     proc: &process::Process,
     information: capture::UserInOutBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const HDR_LEN: usize = 16;
     const ENTRY_LEN: usize = 24;
     const OP_REPLACE_INDEX: u32 = 0;
@@ -620,14 +620,14 @@ fn set_process_tls_information(
     const MAX_TLS_SLOTS: usize = 4096;
 
     if !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc)) {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let len = length as usize;
     if len < HDR_LEN {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     if len > MAX_TLS_INFO_BYTES {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     // Single-fetch the validated caller buffer once.
     let (mut buf, mut out_buf) = information.capture_for_write(len)?;
@@ -636,19 +636,19 @@ fn set_process_tls_information(
     let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
     let index_or_prev_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
     if reserved != 0 || (operation != OP_REPLACE_INDEX && operation != OP_REPLACE_VECTOR) {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if index_or_prev_len > MAX_TLS_SLOTS
         || (operation == OP_REPLACE_INDEX && index_or_prev_len >= MAX_TLS_SLOTS)
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let expected = count
         .checked_mul(ENTRY_LEN)
         .and_then(|n| n.checked_add(HDR_LEN))
         .ok_or(STATUS_INFO_LENGTH_MISMATCH)?;
     if len < expected {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     if rq.is_user() {
         out_buf.copy_from_slice(&buf)?;
@@ -678,7 +678,7 @@ fn set_process_tls_information(
             .checked_mul(8)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         if copy_tmp.try_reserve_exact(copy_bytes).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         copy_tmp.resize(copy_bytes, 0);
     }
@@ -785,10 +785,10 @@ fn set_process_tls_information(
     };
     let status = process::with_attached_process(proc, run_tls);
     if status != STATUS_SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     out_buf.copy_from_slice(&buf)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtQueryInformationThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationthread).
@@ -799,7 +799,7 @@ pub fn query_information_thread(
     mut information: capture::UserOutBuf<'_>,
     length: u32,
     return_length: capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let target = handle::lookup_any::<thread::Thread, thread::ThreadQueryAny>(thread_handle, rq)?;
     match class {
         THREAD_BASIC_INFORMATION_CLASS => {
@@ -885,11 +885,11 @@ pub fn query_information_thread(
             let total = size_of::<UNICODE_STRING64>() + str_bytes;
             return_length.write_opt(total as u32)?;
             if (length as usize) < total {
-                return Ok(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
             if rq.is_user() && crate::mm::user::UserRange::new(information.addr(), total).is_none()
             {
-                return Err(STATUS_ACCESS_VIOLATION);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             }
             let buf_va = information
                 .addr()
@@ -907,9 +907,9 @@ pub fn query_information_thread(
                 tail.extend_from_slice(&unit.to_le_bytes());
             }
             information.write_struct_then_tail(us, &tail)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -928,7 +928,7 @@ pub fn create_thread_ex<'s>(
     stack_size: usize,
     maximum_stack_size: usize,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const PS_ATTR_CLIENT_ID: usize = 3;
     const PS_ATTR_TEB_ADDRESS: usize = 4;
     #[repr(C)]
@@ -1023,7 +1023,7 @@ pub fn create_thread_ex<'s>(
         };
         if let Err(st) = dst.write(cid) {
             th_ref.request_terminate(STATUS_CANCELLED);
-            return Err(st);
+            return Err(st.into());
         }
         let _ = ret_len.write_opt(size_of::<CLIENT_ID>());
     }
@@ -1035,7 +1035,7 @@ pub fn create_thread_ex<'s>(
         let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
         if let Err(st) = dst.write(nk_ntabi::UserVa::from_usize(teb_va.addr())) {
             th_ref.request_terminate(STATUS_CANCELLED);
-            return Err(st);
+            return Err(st.into());
         }
         let _ = ret_len.write_opt(size_of::<nk_ntabi::UserVa>());
     }
@@ -1053,17 +1053,17 @@ pub fn create_thread_ex<'s>(
         Ok(p) => p,
         Err(st) => {
             th_ref.request_terminate(STATUS_CANCELLED);
-            return Err(st);
+            return Err(st.into());
         }
     };
     if let Err(st) = pending.publish_to(thread_handle) {
         th_ref.request_terminate(STATUS_CANCELLED);
-        return Err(st);
+        return Err(st.into());
     }
     if !caller_suspended {
         let _ = th_ref.resume();
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtResumeThread`: resume a suspended thread and optionally return its previous suspend count.
@@ -1071,11 +1071,11 @@ pub fn resume_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     previous_suspend_count: capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let target = handle::lookup::<thread::Thread, thread::ThreadSuspendResume>(thread_handle, rq)?;
     let prev = target.resume();
     previous_suspend_count.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSuspendThread`: stub returning `STATUS_NOT_IMPLEMENTED` for active threads.
@@ -1083,6 +1083,6 @@ pub fn suspend_thread(
     _rq: &capture::Requestor<'_>,
     _thread_handle: nk_ntabi::ob::Handle,
     _previous_suspend_count: capture::UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Err(STATUS_NOT_IMPLEMENTED)
+) -> NtResult {
+    Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }

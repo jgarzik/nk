@@ -12,8 +12,8 @@ use crate::ke::smp;
 use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
 use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS,
-    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
+    NTSTATUS, NtResult, NtSuccess, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
 };
 use nk_ntabi::sysinfo::{
     GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
@@ -25,11 +25,11 @@ fn fail_with_len(
     return_length: UserOut<'_, u32>,
     status: NTSTATUS,
     length: Option<u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if let Some(length) = length {
         return_length.write_opt(length)?;
     }
-    Err(status)
+    Err(status.into())
 }
 
 /// [`NtQuerySystemInformationEx`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
@@ -52,7 +52,7 @@ pub(crate) fn query_system_information_ex(
     mut output: UserOutBuf<'_>,
     output_length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     rules::has_input(input.is_null(), input_length)?;
     match class {
         SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS => {
@@ -71,9 +71,11 @@ pub(crate) fn query_system_information_ex(
                         Relationship::Group(e) => output.write::<GROUP_RELATIONSHIP_ENTRY>(e)?,
                     }
                     return_length.write_opt(entry.length())?;
-                    Ok(STATUS_SUCCESS)
+                    Ok(NtSuccess::SUCCESS)
                 }
-                Answer::NotImplemented if rq.is_user() => Err(STATUS_NOT_IMPLEMENTED),
+                Answer::NotImplemented if rq.is_user() => {
+                    Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
+                }
                 Answer::NotImplemented => crate::kd::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement processor relationship {}",
                     relationship.unwrap_or(0)
@@ -89,7 +91,7 @@ pub(crate) fn query_system_information_ex(
             let node = input.read::<u16>()?;
             let highest = crate::ke::smp::KeQueryHighestNodeNumber();
             if node > highest {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let needed = (u32::from(highest) + 1) * 4;
             if output_length < needed {
@@ -97,7 +99,7 @@ pub(crate) fn query_system_information_ex(
             }
             output.write::<u32>(10u32)?;
             return_length.write_opt(needed)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         // `SystemSupportedProcessorArchitectures` (181): returns a 0-terminated
         // array of `SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION` (`u32`).
@@ -116,7 +118,7 @@ pub(crate) fn query_system_information_ex(
             let entries: [u32; 2] = [native_entry, 0];
             output.write(entries)?;
             return_length.write_opt(NEEDED)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS => {
             let whole =
@@ -131,16 +133,18 @@ pub(crate) fn query_system_information_ex(
                 Answer::Written(steered) => {
                     output.write::<u32>(steered)?;
                     return_length.write_opt(4)?;
-                    Ok(STATUS_SUCCESS)
+                    Ok(NtSuccess::SUCCESS)
                 }
-                Answer::NotImplemented if rq.is_user() => Err(STATUS_NOT_IMPLEMENTED),
+                Answer::NotImplemented if rq.is_user() => {
+                    Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
+                }
                 Answer::NotImplemented => crate::kd::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement the steering mode of one interrupt (GSIV {:#x})",
                     question.map_or(0, |q| q.Gsiv)
                 )),
             }
         }
-        _ if rq.is_user() => Err(STATUS_INVALID_INFO_CLASS),
+        _ if rq.is_user() => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
         _ => crate::kd::bugcheck(format_args!(
             "NtQuerySystemInformationEx: NK does not implement information class {class}"
         )),

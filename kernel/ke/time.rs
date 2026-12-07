@@ -35,8 +35,8 @@ use nk_ntabi::ke::{
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
-    STATUS_SUCCESS,
+    NTSTATUS, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
 };
 
 /// Immutable boot-calibrated clock and `KUSER_SHARED_DATA` configuration,
@@ -393,12 +393,12 @@ pub(crate) fn query_timer_resolution(
     maximum_time: crate::svc::capture::UserOut<'_, u32>,
     minimum_time: crate::svc::capture::UserOut<'_, u32>,
     current_time: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let res = TIME_INCREMENT as u32;
     for out in [maximum_time, minimum_time, current_time] {
         out.write(res)?;
     }
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetTimerResolution`: request a timer resolution and report the active
@@ -408,9 +408,9 @@ pub(crate) fn set_timer_resolution(
     _desired_time: u32,
     _set_resolution: u8,
     current_time: crate::svc::capture::UserOut<'_, u32>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     current_time.write(TIME_INCREMENT as u32)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
@@ -481,21 +481,21 @@ pub(crate) fn query_performance_counter(
     _rq: &crate::svc::capture::Requestor<'_>,
     counter: crate::svc::capture::UserOut<'_, i64>,
     frequency_out: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64;
     counter.write(count)?;
     frequency_out.write_opt(frequency() as i64)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
 pub(crate) fn query_system_time(
     _rq: &crate::svc::capture::Requestor<'_>,
     current_time: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let now = system_time() as i64;
     current_time.write(now)?;
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
@@ -505,10 +505,10 @@ pub(crate) fn set_system_time(
     _rq: &crate::svc::capture::Requestor<'_>,
     new_time: crate::svc::capture::UserIn<'_, i64>,
     previous_time: crate::svc::capture::UserOut<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
     if requested < 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let old = system_time() as i64;
     previous_time.write_opt(old)?;
@@ -529,7 +529,7 @@ pub(crate) fn set_system_time(
         },
         core::ptr::from_ref(&target).addr(),
     );
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):

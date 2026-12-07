@@ -368,7 +368,7 @@ pub(crate) fn create_io_completion(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     number_of_concurrent_threads: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (root, name, attrs) = match oa.as_ref() {
         Some(a) => (
@@ -389,7 +389,7 @@ pub(crate) fn create_io_completion(
     if let Some(ref sd_bytes) = sd
         && !ob::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
 
     let inserted = if !name.is_empty() {
@@ -418,9 +418,9 @@ pub(crate) fn create_io_completion(
     )?;
     pending.publish_to(io_completion_handle)?;
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -430,7 +430,7 @@ pub(crate) fn open_io_completion(
     io_completion_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -438,7 +438,7 @@ pub(crate) fn open_io_completion(
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = ob::open_by_name_typed::<IoCompletion>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -458,7 +458,7 @@ pub(crate) fn open_io_completion(
         kernel_handle,
     )?;
     pending.publish_to(io_completion_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetIoCompletion`: post a completion packet to `io_completion_handle`.
@@ -469,9 +469,9 @@ pub(crate) fn set_io_completion(
     apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
-    Ok(held.post(
+    NtSuccess::from_status(held.post(
         key_context.addr(),
         apc_context.addr(),
         io_status,
@@ -489,7 +489,7 @@ pub(crate) fn set_io_completion_ex(
     apc_context: UserVa,
     io_status: NTSTATUS,
     io_status_information: usize,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     set_io_completion(
         rq,
         io_completion_handle,
@@ -508,18 +508,18 @@ pub(crate) fn query_io_completion(
     mut information: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if class != 0 {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     return_length.write_opt(4u32)?;
     if length < 4 {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let held = handle::lookup::<IoCompletion, IoCompletionQueryState>(io_completion_handle, rq)?;
     let d = held.depth();
     information.write(d)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtRemoveIoCompletion`: dequeue one packet from `io_completion_handle`.
@@ -530,7 +530,7 @@ pub(crate) fn remove_io_completion(
     apc_context: UserOut<'_, UserVa>,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     timeout: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let timeout_val = timeout.read_opt()?;
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
@@ -541,7 +541,7 @@ pub(crate) fn remove_io_completion(
         Status: entry[0].status,
         Information: entry[0].information,
     })?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtRemoveIoCompletionEx`: batch-dequeue up to `count` packets from `io_completion_handle`.
@@ -553,9 +553,9 @@ pub(crate) fn remove_io_completion_ex(
     num_entries_removed: UserOut<'_, u32>,
     timeout: UserIn<'_, i64>,
     alertable: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if count == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let capped = (count as usize).min(64);
     let timeout_val = timeout.read_opt()?;
@@ -570,7 +570,7 @@ pub(crate) fn remove_io_completion_ex(
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
     num_entries_removed.write(n as u32)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`IoSetIoCompletion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):

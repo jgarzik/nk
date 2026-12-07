@@ -1227,7 +1227,7 @@ pub fn delete_value(path: &str, name: &str) {
 /// delete an open key that has no subkeys. It is gone by name at once;
 /// handles still open to it, this one included, are good only for
 /// closing.
-pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> NtResult {
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyDelete>(rq, key_handle)?;
     let key = held.key();
@@ -1252,7 +1252,9 @@ pub(crate) fn delete_key(rq: &Requestor<'_>, key_handle: Handle) -> Result<NTSTA
     if let Some(met) = met {
         met.tell();
     }
-    deleted.map(|_| STATUS_SUCCESS).map_err(status)
+    deleted
+        .map(|_| NtSuccess::SUCCESS)
+        .map_err(|e| status(e).into())
 }
 
 /// `NtOpenKeyEx`: extended `NtOpenKey` accepting `open_options`.
@@ -1262,7 +1264,7 @@ pub(crate) fn open_key_ex(
     desired_access: u32,
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     open_key_inner(rq, key_handle, desired_access, attributes, open_options)
 }
 
@@ -1274,7 +1276,7 @@ pub(crate) fn open_key_transacted(
     desired_access: u32,
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     transaction_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     open_key(rq, key_handle, desired_access, attributes)
 }
@@ -1288,7 +1290,7 @@ pub(crate) fn open_key_transacted_ex(
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
     transaction_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     open_key_ex(rq, key_handle, desired_access, attributes, open_options)
 }
@@ -1306,7 +1308,7 @@ pub(crate) fn create_key_transacted(
     create_options: u32,
     transaction_handle: Handle,
     disposition: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     handle::lookup::<crate::tm::Transaction, handle::NoAccess>(transaction_handle, rq)?;
     create_key(
         rq,
@@ -1330,7 +1332,7 @@ pub(crate) fn open_key(
     key_handle: UserOut<'_, Handle>,
     desired_access: u32,
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     open_key_inner(rq, key_handle, desired_access, attributes, 0)
 }
 
@@ -1341,7 +1343,7 @@ fn open_key_inner(
     desired_access: u32,
     attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     open_options: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
     open_key_captured(rq, key_handle, desired_access, oa, open_options)
 }
@@ -1371,10 +1373,10 @@ pub(super) fn open_key_captured(
     desired_access: u32,
     oa: CapturedObjectAttributes,
     open_options: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let pending = open_key_core(rq, oa, desired_access, open_options)?;
     pending.publish_to(key_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 fn open_key_core(
@@ -1716,7 +1718,7 @@ pub(crate) fn create_key(
     class: UserIn<'_, UNICODE_STRING>,
     create_options: u32,
     disposition: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let class = class_of(class)?;
     let oa = attributes.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
     let (pending, disp) = create_key_core(rq, oa, desired_access, &class, create_options)?;
@@ -1724,7 +1726,7 @@ pub(crate) fn create_key(
         .write(pending.handle())
         .and_then(|()| disposition.write_opt(disp))?;
     pending.publish()?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 fn create_key_core(
@@ -1790,13 +1792,13 @@ pub(crate) fn set_value_key(
     kind: u32,
     data: UserInBuf<'_>,
     data_size: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeySetValue>(rq, key_handle)?;
     let key = held.key();
     let name = value_name.capture_unicode_string()?;
     let data = data.capture_bytes(data_size as usize)?;
-    Ok(set_value(key, &name, kind, &data))
+    NtSuccess::from_status(set_value(key, &name, kind, &data))
 }
 
 /// [`ZwDeleteValueKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwdeletevaluekey):
@@ -1807,12 +1809,12 @@ pub(crate) fn delete_value_key(
     rq: &Requestor<'_>,
     key_handle: Handle,
     value_name: UserIn<'_, UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeySetValue>(rq, key_handle)?;
     let key = held.key();
     let name = value_name.capture_unicode_string()?;
-    Ok(delete_value_of(key, &name))
+    NtSuccess::from_status(delete_value_of(key, &name))
 }
 
 /// Answer a query for an information structure. `format` writes the
@@ -1831,7 +1833,7 @@ fn inform(
     length: u32,
     result_length: UserOut<'_, u32>,
     mut format: impl FnMut(&mut [u8]) -> Result<(Fit, usize), NTSTATUS>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mut in_buf = Some(information);
     let mut out_buf: Option<UserOutBuf<'_>> = None;
     let mut out = Vec::new();
@@ -1848,7 +1850,7 @@ fn inform(
         } else {
             out.clear();
             if out.try_reserve_exact(room).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             out.resize(room, 0);
         }
@@ -1859,11 +1861,11 @@ fn inform(
     {
         writer.copy_from_slice(&out)?;
     }
-    Ok(match fit {
-        Fit::All => STATUS_SUCCESS,
-        Fit::Part => STATUS_BUFFER_OVERFLOW,
-        Fit::Nothing => STATUS_BUFFER_TOO_SMALL,
-    })
+    match fit {
+        Fit::All => Ok(NtSuccess::SUCCESS),
+        Fit::Part => Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW)),
+        Fit::Nothing => Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL)),
+    }
 }
 
 /// Write a key in the form `class`, one of [`KEY_BASIC`], [`KEY_NODE`]
@@ -1907,9 +1909,9 @@ pub(crate) fn enumerate_key(
     information: UserInOutBuf<'_>,
     length: u32,
     result_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if class > KEY_FULL {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyEnumerateSubKeys>(rq, key_handle)?;
@@ -1952,9 +1954,9 @@ pub(crate) fn query_key(
     information: UserInOutBuf<'_>,
     length: u32,
     result_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if class > KEY_TRUST {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // On Windows, `KeyNameInformation`, `KeyFlagsInformation`,
     // `KeyVirtualizationInformation`, `KeyHandleTagsInformation`, and
@@ -2001,9 +2003,9 @@ pub(crate) fn enumerate_value_key(
     information: UserInOutBuf<'_>,
     length: u32,
     result_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if class > PARTIAL {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
@@ -2033,9 +2035,9 @@ pub(crate) fn query_value_key(
     information: UserInOutBuf<'_>,
     length: u32,
     result_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if class > VALUE_PARTIAL_ALIGN64 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
@@ -2049,7 +2051,8 @@ pub(crate) fn query_value_key(
     let res = inform(information, length, result_length, format);
     if crate::kd::trace_registry() {
         let st = match res {
-            Ok(st) | Err(st) => st,
+            Ok(st) => st.as_raw(),
+            Err(e) => e.as_raw(),
         };
         kprintln!(
             "cm: query value {}: {:#x}",
@@ -2070,7 +2073,7 @@ pub(crate) fn set_information_key(
     key_set_information_class: u32,
     key_set_information: UserInBuf<'_>,
     key_set_information_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
     // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
     // `combase.dll`/`ole32.dll`).
@@ -2083,7 +2086,7 @@ pub(crate) fn set_information_key(
         // `KeyWriteTimeInformation`: update the key's `LastWriteTime` in the hive.
         0 => {
             if key_set_information_length != 8 || key_set_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let raw = key_set_information.read::<u64>()?;
             let res = {
@@ -2097,25 +2100,25 @@ pub(crate) fn set_information_key(
             match res {
                 Ok(()) => {
                     hive::mark_dirty(held.key());
-                    Ok(STATUS_SUCCESS)
+                    Ok(NtSuccess::SUCCESS)
                 }
-                Err(err) => Err(status(err)),
+                Err(err) => Err(status(err).into()),
             }
         }
         // `KeySetHandleTagsInformation`: record per-key handle tag bits
         // returned by `NtQueryKey(KeyHandleTagsInformation)`.
         5 => {
             if key_set_information_length != 4 || key_set_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let tags = key_set_information.read::<u32>()?;
             held.set_handle_tags(tags);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         // `KeyWow64FlagsInformation` (1), `KeyControlFlagsInformation` (2),
         // `KeySetLayerInformation` (4): not implemented on NK.
-        1 | 2 | 4 => Err(STATUS_NOT_IMPLEMENTED),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        1 | 2 | 4 => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -2130,25 +2133,25 @@ pub(crate) fn query_multiple_value_key<'s>(
     mut value_buffer: UserOutBuf<'s>,
     buffer_length: UserOut<'s, u32>,
     required_buffer_length: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // Single-fetch initial length already captured by the thunk.
     let buf_cap = value_buffer.len_checked()?;
     let count = (entry_count as usize).min(256);
     let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     const STRIDE: usize = size_of::<nk_ntabi::cm::KEY_VALUE_ENTRY>();
     let (raw_entries, mut entries_out) = value_entries.capture_for_write(count * STRIDE)?;
     for chunk in raw_entries.as_chunks::<STRIDE>().0 {
         let Some(e) = <nk_ntabi::cm::KEY_VALUE_ENTRY as nk_pod::FromBytes>::read_from(chunk) else {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         };
         // SAFETY: `e.ValueName` came from the single captured `KEY_VALUE_ENTRY` snapshot;
         // `UserIn::capture_unicode_string` probes and fault-copies for `UserMode`.
@@ -2191,7 +2194,7 @@ pub(crate) fn query_multiple_value_key<'s>(
 
     required_buffer_length.write_opt(u32::try_from(needed).unwrap_or(u32::MAX))?;
     let Some(packed) = packed else {
-        return Ok(STATUS_BUFFER_OVERFLOW);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
     };
     if needed != 0 && !value_buffer.is_null() {
         value_buffer.copy_from_slice(&packed)?;
@@ -2200,7 +2203,7 @@ pub(crate) fn query_multiple_value_key<'s>(
         entries_out.write_at(i * STRIDE, *e)?;
     }
     buffer_length.write(needed as u32)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 // ---- tests --------------------------------------------------------------

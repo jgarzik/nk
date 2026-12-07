@@ -48,7 +48,7 @@ pub(super) fn open_created(
     access: u32,
     attributes: u32,
     opened: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let granted = object::TOKEN_TYPE.resolve_access(access);
     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
     let pending = handle::PendingHandle::reserve_typed(
@@ -61,7 +61,7 @@ pub(super) fn open_created(
         kernel_handle,
     )?;
     pending.publish_to(opened)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// A handle to `token` with `access` and the attributes given, written
@@ -73,10 +73,10 @@ pub(super) fn open(
     access: u32,
     attributes: u32,
     opened: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let pending = handle::PendingHandle::reserve_by_ref(token, attributes, access, rq)?;
     pending.publish_to(opened)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`ZwOpenProcessTokenEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenprocesstokenex):
@@ -87,7 +87,7 @@ pub fn open_process_token_ex(
     desired_access: u32,
     handle_attributes: u32,
     token_handle: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let process = handle::lookup_any::<
         crate::ps::process::Process,
         crate::ps::process::ProcessQueryAny,
@@ -113,11 +113,11 @@ pub fn duplicate_token(
     effective_only: u8,
     token_type: u32,
     new_handle: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let new_type = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
-        _ => return Err(STATUS_INVALID_PARAMETER),
+        _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
     };
     let oa = object_attributes.capture_oa()?;
     let (attributes, requested) = match oa.as_ref() {
@@ -142,7 +142,7 @@ pub fn duplicate_token(
     if let Some(ref sd_bytes) = sd
         && !crate::ob::security::set_typed(&held, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let access = if desired_access == 0 {
         granted
@@ -162,12 +162,12 @@ pub fn query_information_token(
     mut buffer: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if !class_known(class) {
         if crate::kd::trace_miss() && rq.is_kernel() {
             kprintln!("se-miss: ZwQueryInformationToken(class={class}) -> InvalidInfoClass");
         }
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let source = if class == 7 {
         lookup_token::<TokenQuerySource>(token_handle, rq)?.into_inner()
@@ -180,22 +180,24 @@ pub fn query_information_token(
         let sid = source.session_id().to_le_bytes();
         return_length.write(sid.len() as u32)?;
         if sid.len() > length as usize {
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         buffer.copy_from_slice(&sid)?;
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     let snap = source.snapshot();
     match token_information_buffer(&snap, class, buffer.addr() as u64) {
-        Err(nk_se::information::QueryError::NotFound) => Err(STATUS_NOT_FOUND),
-        Err(nk_se::information::QueryError::InvalidInfoClass) => Err(STATUS_INVALID_INFO_CLASS),
+        Err(nk_se::information::QueryError::NotFound) => Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND)),
+        Err(nk_se::information::QueryError::InvalidInfoClass) => {
+            Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
+        }
         Ok(answer) => {
             return_length.write(answer.len() as u32)?;
             if answer.len() > length as usize {
-                Ok(STATUS_BUFFER_TOO_SMALL)
+                Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL))
             } else {
                 buffer.copy_from_slice(&answer)?;
-                Ok(STATUS_SUCCESS)
+                Ok(NtSuccess::SUCCESS)
             }
         }
     }
@@ -211,21 +213,21 @@ pub fn query_security_attributes_token(
     mut buffer: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let _ = lookup_token::<TokenQuery>(token_handle, rq)?;
     if attributes.is_null() && number_of_attributes == 0 {
         const EMPTY_LEN: u32 = 16;
         return_length.write_opt(EMPTY_LEN)?;
         if length < EMPTY_LEN {
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut out = [0u8; EMPTY_LEN as usize];
         out[0..2].copy_from_slice(&1u16.to_le_bytes()); // Version = 1
         buffer.copy_from_slice(&out)?;
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     return_length.write_opt(0u32)?;
-    Ok(STATUS_NOT_FOUND)
+    Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
 }
 
 /// `NtOpenProcessToken`: open the primary token of `process_handle`.
@@ -234,7 +236,7 @@ pub fn open_process_token(
     process_handle: Handle,
     desired_access: u32,
     token_handle: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     open_process_token_ex(rq, process_handle, desired_access, 0, token_handle)
 }
 
@@ -245,7 +247,7 @@ pub fn open_thread_token(
     desired_access: u32,
     open_as_self: u8,
     token_handle: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     super::impersonate::open_thread_token_ex(
         rq,
         thread_handle,
@@ -265,8 +267,7 @@ pub fn adjust_privileges_token(
     buffer_length: u32,
     mut previous_state: UserOutBuf<'_>,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
-    const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x0000_0106;
+) -> NtResult {
     const MAX_PRIVS: usize = 64;
 
     let base = lookup_token::<NoAccess>(token_handle, rq)?;
@@ -294,14 +295,14 @@ pub fn adjust_privileges_token(
             token::AdjustPrivilegesOutcome::Applied(res, needed) => (res, needed),
             token::AdjustPrivilegesOutcome::BufferTooSmall(needed) => {
                 return_length.write_opt(needed)?;
-                return Ok(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
         };
 
     return_length.write_opt(needed)?;
     if !previous_state.is_null() {
         if buffer_length < needed {
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         previous_state.write(prev.len() as u32)?;
         for (i, &(luid, attrs)) in prev.iter().enumerate() {
@@ -316,9 +317,9 @@ pub fn adjust_privileges_token(
         }
     }
     Ok(if all_assigned {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     } else {
-        STATUS_NOT_ALL_ASSIGNED
+        NtSuccess::NOT_ALL_ASSIGNED
     })
 }
 
@@ -329,7 +330,7 @@ pub fn set_information_token(
     token_information_class: u32,
     token_information: UserInBuf<'_>,
     token_information_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const TOKEN_OWNER: u32 = 4;
     const TOKEN_PRIMARY_GROUP: u32 = 5;
     const TOKEN_DEFAULT_DACL: u32 = 6;
@@ -350,108 +351,108 @@ pub fn set_information_token(
             let source = base.check::<TokenAdjustSessionId>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let sid = token_information.read::<u32>()?;
             source.set_session_id(sid);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_MANDATORY_POLICY => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let policy = token_information.read::<u32>()?;
             if (policy & !0x3) != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             source.set_mandatory_policy(policy);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_UI_ACCESS => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = token_information.read::<u32>()?;
             source.set_ui_access(u32::from(val != 0));
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_VIRTUALIZATION_ENABLED => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = token_information.read::<u32>()?;
             source.set_virtualization_enabled(u32::from(val != 0));
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_ORIGIN => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 8 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let origin = token_information.read::<u64>()?;
             source.set_origin(origin);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_VIRTUALIZATION_ALLOWED => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = token_information.read::<u32>()?;
             source.set_virtualization_allowed(u32::from(val != 0));
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_INTEGRITY_LEVEL => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < 16 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let label = token_information.capture::<SID_AND_ATTRIBUTES>()?;
             let sid_buf = label.nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID);
             if sid_buf.is_null() {
-                return Err(STATUS_INVALID_SID);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_SID));
             }
             let sid = sid_buf.capture_sid()?;
             if sid.len() != 12 || nk_se::sid::authority(&sid) != [0, 0, 0, 0, 0, 16] || sid[1] != 1
             {
-                return Err(STATUS_INVALID_SID);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_SID));
             }
             let new_rid = u32::from_le_bytes([sid[8], sid[9], sid[10], sid[11]]);
             let allow_raise = !rq.is_user()
                 || super::access::has_privilege_id(nk_se::token::SE_RELABEL_PRIVILEGE, rq)
                 || super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq);
             if !source.try_set_integrity_rid(new_rid, allow_raise) {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_OWNER => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_OWNER>() as u32 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let owner_cap = token_information.capture::<TOKEN_OWNER>()?;
             let sid_buf = owner_cap.nested_user_self_delimited(fields::TOKEN_OWNER_SID);
             if sid_buf.is_null() {
-                return Err(STATUS_INVALID_OWNER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
             }
             let sid = sid_buf.capture_sid()?;
             let snap = source.snapshot();
@@ -460,29 +461,29 @@ pub fn set_information_token(
                 && !super::access::has_privilege_id(nk_se::token::SE_RESTORE_PRIVILEGE, rq)
                 && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_INVALID_OWNER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
             }
             source.set_owner(sid);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_PRIMARY_GROUP => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_PRIMARY_GROUP>() as u32 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let pg_cap = token_information.capture::<TOKEN_PRIMARY_GROUP>()?;
             let sid_buf = pg_cap.nested_user_self_delimited(fields::TOKEN_PRIMARY_GROUP_SID);
             if sid_buf.is_null() {
-                return Err(STATUS_INVALID_PRIMARY_GROUP);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PRIMARY_GROUP));
             }
             let sid = sid_buf.capture_sid()?;
             source.set_primary_group(sid);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_DEFAULT_DACL => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if token_information_length < size_of::<TOKEN_DEFAULT_DACL>() as u32 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let dacl_cap = token_information.capture::<TOKEN_DEFAULT_DACL>()?;
             let acl_buf = dacl_cap.nested_user_self_delimited(fields::TOKEN_DEFAULT_DACL_ACL);
@@ -492,19 +493,19 @@ pub fn set_information_token(
                 Some(acl_buf.capture_acl()?)
             };
             source.set_default_dacl(dacl);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_SESSION_REFERENCE => {
             let _source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 4 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let _val = token_information.read::<u32>()?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_LINKED_TOKEN => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
@@ -512,10 +513,10 @@ pub fn set_information_token(
                 && !super::access::has_privilege_id(nk_se::token::SE_CREATE_TOKEN_PRIVILEGE, rq)
                 && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length < 8 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let raw_handle = token_information.read::<u64>()?;
             let linked_h = Handle::from_u64(raw_handle);
@@ -525,31 +526,31 @@ pub fn set_information_token(
                 let linked = lookup_token::<TokenQuery>(linked_h, rq)?.into_inner();
                 let linked_id = linked.token_id();
                 if linked_id == 0 || linked_id == source.token_id() {
-                    return Err(STATUS_INVALID_PARAMETER);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
                 }
                 source.set_linked_token(Some(linked_id));
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         TOKEN_AUDIT_POLICY => {
             let source = base.check::<TokenAdjustDefault>(rq)?;
             if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
             {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if token_information_length == 0 {
                 source.set_audit_policy(None);
             } else {
                 let len = token_information_length as usize;
                 if len > 64 * 1024 {
-                    return Err(STATUS_INVALID_PARAMETER);
+                    return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
                 }
                 let bytes = token_information.capture_bytes(len)?;
                 source.set_audit_policy(Some(bytes));
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -559,9 +560,9 @@ pub fn compare_tokens(
     first_token_handle: Handle,
     second_token_handle: Handle,
     equal: UserOut<'_, u8>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if equal.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let a = lookup_token::<TokenQuery>(first_token_handle, rq)?;
     let b = lookup_token::<TokenQuery>(second_token_handle, rq)?;
@@ -575,7 +576,7 @@ pub fn compare_tokens(
         && ta.restricted_sids == tb.restricted_sids
         && ta.write_restricted == tb.write_restricted;
     equal.write(u8::from(same))?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtPrivilegeCheck`: check whether `client_token` holds the privileges
@@ -585,15 +586,15 @@ pub fn privilege_check(
     client_token: Handle,
     required_privileges: UserCountedInOut<'_, PrivilegeSetSpec>,
     result: UserOut<'_, u8>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if result.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let tok_ref = lookup_token::<TokenQuery>(client_token, rq)?;
     let Some((hdr, entries, mut out_entries)) =
         required_privileges.capture_entries_for_write(64)?
     else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let count = entries.len();
     let any_mode = (hdr.control & 1) == 0; // PRIVILEGE_SET_ALL_NECESSARY = 1
@@ -614,7 +615,7 @@ pub fn privilege_check(
         matched == count
     };
     result.write(u8::from(ok))?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtFilterToken`: create a filtered duplicate of `existing_token_handle`.
@@ -626,14 +627,14 @@ pub fn filter_token(
     privileges_to_delete: UserCounted<'_, TokenPrivilegesSpec>,
     restricted_sids: UserCounted<'_, TokenGroupsSpec>,
     new_token_handle: UserOut<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if new_token_handle.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
     let granted = tok_ref.granted_access();
     if (flags & !token::FILTER_VALID_FLAGS) != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mut restricted_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     if let Some(entries) = restricted_sids.capture_entries(1024)? {
@@ -642,13 +643,13 @@ pub fn filter_token(
                 .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
                 .capture_sid()?;
             if restricted_list.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             restricted_list.push(sid);
         }
     }
     if (flags & token::FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mut disable_list: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     if let Some(entries) = sids_to_disable.capture_entries(1024)? {
@@ -659,7 +660,7 @@ pub fn filter_token(
             }
             let sid = sid_buf.capture_sid()?;
             if disable_list.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             disable_list.push(sid);
         }
@@ -669,7 +670,7 @@ pub fn filter_token(
         for la in entries {
             let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
             if delete_privs.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
             }
             delete_privs.push(luid);
         }
@@ -695,7 +696,7 @@ pub fn create_token<'s>(
     primary_group: UserInBuf<'s>,
     default_dacl: UserInBuf<'s>,
     source: UserInBuf<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let absent = capture::Unsupported::absent();
     create_token_ex(
         rq,
@@ -740,7 +741,7 @@ pub fn create_token_ex<'s>(
     primary_group: UserInBuf<'s>,
     default_dacl: UserInBuf<'s>,
     _source: UserInBuf<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     user_attributes.reject_if_present()?;
     device_attributes.reject_if_present()?;
     device_groups.reject_if_present()?;
@@ -753,16 +754,16 @@ pub fn create_token_ex<'s>(
         || privileges.is_null()
         || primary_group.is_null()
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if rq.is_user() && !super::access::has_privilege_id(nk_se::token::SE_CREATE_TOKEN_PRIVILEGE, rq)
     {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let ttype = match token_type {
         1 => TokenType::Primary,
         2 => TokenType::Impersonation,
-        _ => return Err(STATUS_INVALID_PARAMETER_4),
+        _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4)),
     };
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
@@ -886,11 +887,15 @@ pub fn create_token_ex<'s>(
             kernel_mode: true,
         }) {
             Ok(bytes) => Some(bytes),
-            Err(nk_se::assign::AssignError::InvalidOwner) => return Err(STATUS_INVALID_OWNER),
-            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+            Err(nk_se::assign::AssignError::InvalidOwner) => {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
             }
-            Err(nk_se::assign::AssignError::InvalidAcl) => return Err(STATUS_INVALID_ACL),
+            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            Err(nk_se::assign::AssignError::InvalidAcl) => {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_ACL));
+            }
         }
     } else {
         None
@@ -899,7 +904,7 @@ pub fn create_token_ex<'s>(
     if let Some(ref sd_bytes) = sd
         && !crate::ob::security::set_typed(&new_body, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     let grant = if desired_access == 0 {
         0x000F_01FF // TOKEN_ALL_ACCESS
@@ -923,12 +928,12 @@ pub fn create_low_box_token(
     capabilities: capture::Unsupported,
     _handle_count: u32,
     _handles: UserIn<'_, Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if capability_count != 0 {
         capabilities.reject_if_present()?;
     }
     if token_handle.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
     let granted = tok_ref.granted_access();
@@ -949,7 +954,7 @@ pub fn create_low_box_token(
         let pkg = package_sid.capture_sid()?;
         match nk_se::sid::app_container_sid_type(&pkg) {
             nk_se::sid::AppContainerSidType::Parent | nk_se::sid::AppContainerSidType::Child => {}
-            _ => return Err(STATUS_INVALID_PARAMETER),
+            _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         }
         copy.is_appcontainer = true;
         copy.package_sid = Some(pkg);
@@ -969,7 +974,7 @@ pub fn create_low_box_token(
     if let Some(ref sd_bytes) = sd
         && !crate::ob::security::set_typed(&new_body, sd_bytes)
     {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     }
     new_body.set_parent(parent_id, orig);
     let grant = if desired_access == 0 {
@@ -989,8 +994,7 @@ pub fn adjust_groups_token(
     buffer_length: u32,
     mut previous_state: UserOutBuf<'_>,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
-    const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x0000_0106;
+) -> NtResult {
     const MAX_GROUPS: usize = 1024;
 
     let base = lookup_token::<NoAccess>(token_handle, rq)?;
@@ -1021,16 +1025,16 @@ pub fn adjust_groups_token(
             token::AdjustGroupsOutcome::Applied(res, needed) => (res, needed),
             token::AdjustGroupsOutcome::BufferTooSmall(needed) => {
                 return_length.write_opt(needed)?;
-                return Ok(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
-            token::AdjustGroupsOutcome::Error(st) => return Err(st),
+            token::AdjustGroupsOutcome::Error(st) => return Err(st.into()),
         };
 
     let header_bytes = 8 + prev.len() * 16;
     return_length.write_opt(needed)?;
     if !previous_state.is_null() {
         if buffer_length < needed {
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut out = alloc::vec![0u8; needed as usize];
         out[0..4].copy_from_slice(&(prev.len() as u32).to_le_bytes());
@@ -1047,9 +1051,9 @@ pub fn adjust_groups_token(
         previous_state.copy_from_slice(&out)?;
     }
     Ok(if all_assigned {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     } else {
-        STATUS_NOT_ALL_ASSIGNED
+        NtSuccess::NOT_ALL_ASSIGNED
     })
 }
 
@@ -1063,9 +1067,9 @@ pub fn get_cached_signing_level(
     _thumbprint: UserOut<'_, u8>,
     _thumbprint_size: UserOut<'_, u32>,
     _thumbprint_algorithm: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let _ = handle::lookup::<nk_ntabi::io::FILE_OBJECT, handle::NoAccess>(file, rq)?;
-    Ok(STATUS_NOT_SUPPORTED)
+    Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 
 /// `NtSetCachedSigningLevel`: NK does not maintain a code-integrity signing
@@ -1077,20 +1081,16 @@ pub fn set_cached_signing_level(
     _source_files: capture::Unsupported,
     _source_file_count: u32,
     _target_file: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(STATUS_NOT_SUPPORTED)
+) -> NtResult {
+    Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 
 /// `NtCompareSigningLevels`: compare two signing levels (`STATUS_SUCCESS` when
 /// `first >= second`, else `STATUS_INVALID_IMAGE_HASH`).
-pub fn compare_signing_levels(
-    _rq: &Requestor<'_>,
-    first: u8,
-    second: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(if first >= second {
-        STATUS_SUCCESS
+pub fn compare_signing_levels(_rq: &Requestor<'_>, first: u8, second: u8) -> NtResult {
+    if first >= second {
+        Ok(NtSuccess::SUCCESS)
     } else {
-        0xC000_0428_u32 as i32 // STATUS_INVALID_IMAGE_HASH
-    })
+        Err(nk_ntabi::nt_err!(0xC000_0428_u32 as i32)) // STATUS_INVALID_IMAGE_HASH
+    }
 }

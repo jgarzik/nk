@@ -451,7 +451,7 @@ pub fn create_user_process<'s>(
     process_parameters: capture::UserCounted<'s, capture::ProcessParamsSpec>,
     create_info: capture::UserOut<'s, PsCreateInfo>,
     attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let proc_oa = process_object_attributes.capture_oa()?;
     let thr_oa = thread_object_attributes.capture_oa()?;
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
@@ -627,7 +627,7 @@ pub fn create_user_process<'s>(
                     .unwrap_or(p.image_path.len());
                 String::from_utf16_lossy(&p.image_path[..len])
             }
-            None => return Err(STATUS_INVALID_PARAMETER),
+            None => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         },
     };
 
@@ -662,7 +662,7 @@ pub fn create_user_process<'s>(
             )?
             .into_inner();
         if r.token().token_type != nk_se::token::TokenType::Primary {
-            return Err(STATUS_BAD_TOKEN_TYPE);
+            return Err(nk_ntabi::nt_err!(STATUS_BAD_TOKEN_TYPE));
         }
         let priv_ok =
             crate::se::access::has_privilege_id(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, rq);
@@ -682,7 +682,7 @@ pub fn create_user_process<'s>(
                     ok
                 });
             if !assignable {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
         }
         Some(r)
@@ -703,7 +703,7 @@ pub fn create_user_process<'s>(
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
         if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
         {
-            return Err(STATUS_PRIVILEGE_NOT_HELD);
+            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
         }
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
@@ -904,12 +904,12 @@ pub fn create_user_process<'s>(
         Ok(t) => t,
         Err(st) => {
             user::mark_process_terminated(&proc_ref, STATUS_CANCELLED);
-            return Err(st);
+            return Err(st.into());
         }
     };
 
     if !caller_suspended {
         let _ = th_ref.resume();
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

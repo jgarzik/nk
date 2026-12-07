@@ -518,7 +518,8 @@ macro_rules! define_nt_fn {
             let smap = crate::arch::smap_enter();
             let rq = Requestor::from_current_thread();
             let st = match $impl_path(&rq, $($arg),*) {
-                Ok(st) | Err(st) => st,
+                Ok(st) => nk_ntabi::status::NtSuccess::as_raw(st),
+                Err(st) => nk_ntabi::status::NtError::as_raw(st),
             };
             crate::arch::smap_exit(smap);
             st
@@ -537,7 +538,8 @@ macro_rules! define_nt_fn {
                 )
             };
             let st = match $impl_path(&rq, $($arg),*) {
-                Ok(st) | Err(st) => st,
+                Ok(st) => nk_ntabi::status::NtSuccess::as_raw(st),
+                Err(st) => nk_ntabi::status::NtError::as_raw(st),
             };
             crate::arch::smap_exit(smap);
             st

@@ -49,13 +49,13 @@ pub(super) fn create_port_with_params(
     oa: Option<CapturedObjectAttributes>,
     flags: u32,
     max_len: usize,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (pending, existed) = create_port_core(rq, oa, flags, max_len)?;
     pending.publish_to(port_handle)?;
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -249,7 +249,7 @@ pub(crate) fn alpc_create_port(
     port_handle: UserOut<'_, Handle>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     port_attributes: UserIn<'_, ALPC_PORT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (flags, max_len) = match port_attributes.read_opt()? {
         Some(pa) => (pa.Flags, pa.MaxMessageLength),
@@ -520,9 +520,9 @@ fn connect_port_common<'s>(
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     in_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (p_flags, max_len, qos_imp) = match port_attributes.read_opt()? {
         Some(pa) => {
@@ -595,12 +595,12 @@ fn connect_port_common<'s>(
                 Ok(p) => p,
                 Err(st) => {
                     rollback_port(connected.client_id, Some(connected.msg_id));
-                    return Err(st);
+                    return Err(st.into());
                 }
             };
         if let Err(st) = pending.publish_to(port_handle) {
             rollback_port(connected.client_id, Some(connected.msg_id));
-            return Err(st);
+            return Err(st.into());
         }
         if let Some(mut out_buf) = conn_out_buf {
             let _ = out_buf.write_message_id(connected.msg_id.0);
@@ -608,7 +608,7 @@ fn connect_port_common<'s>(
         if let Some(rw) = connected.async_wake {
             rw.fire();
         }
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
 
     let (pid, tid) = current_ids();
@@ -646,7 +646,7 @@ fn connect_port_common<'s>(
             let pending =
                 reserve_port_handle(rq, &connected.client_obj, PORT_ALL_ACCESS, oa_attrs)?;
             pending.publish_to(port_handle)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         Some(KernelReplyOutcome::Refused { payload }) => {
             if let Some(conn_out) = conn_out_buf
@@ -674,10 +674,10 @@ fn connect_port_common<'s>(
                 let fallback_cap = port_max_message_total(connected.client_id).min(conn_total_len);
                 let _ = write_port_message(conn_out, buffer_length, fallback_cap, &msg);
             }
-            Err(STATUS_PORT_CONNECTION_REFUSED)
+            Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
         }
-        Some(KernelReplyOutcome::Canceled) => Err(STATUS_CANCELLED),
-        _ => Err(STATUS_PORT_DISCONNECTED),
+        Some(KernelReplyOutcome::Canceled) => Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
+        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED)),
     }
 }
 
@@ -696,7 +696,7 @@ pub(crate) fn alpc_connect_port<'s>(
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     in_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let name = port_name.capture_unicode_string()?;
     let (root, oa_attrs) = match object_attributes.capture_oa()? {
         Some(o) => (o.root(), o.attributes()),
@@ -739,9 +739,9 @@ pub(crate) fn alpc_connect_port_ex<'s>(
     out_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     in_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     timeout: UserIn<'s, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let Some(conn_oa) = connection_port_oa.capture_oa()? else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let client_attrs = match client_port_oa.capture_oa()? {
         Some(o) => o.attributes(),
@@ -779,11 +779,11 @@ pub(super) fn finish_accept_server_port(
     port_handle: UserOut<'_, Handle>,
     oa_attrs: u32,
     ready_wake: ReadyWake,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if let Some(pending) = finish_accept_server_port_handle(rq, srv_id_opt, oa_attrs, ready_wake)? {
         pending.publish_to(port_handle)?;
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 fn finish_accept_server_port_handle(
@@ -829,10 +829,10 @@ pub(crate) fn alpc_accept_connect_port<'s>(
     connection_request: UserIn<'s, PORT_MESSAGE>,
     connection_message_attributes: UserInOut<'s, ALPC_MESSAGE_ATTRIBUTES>,
     accept_connection: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_conn_obj, conn_id) = ref_port(rq, connection_port_handle)?;
     if connection_request.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (hdr, reply_payload) = capture_port_message(connection_request)?;
     let (p_flags, max_len) = match port_attributes.read_opt()? {
@@ -870,7 +870,7 @@ pub(crate) fn alpc_accept_connect_port<'s>(
         }
         Err(e) => {
             remove_delivered_sender_if_owned(conn_id, hdr.MessageId);
-            return Err(alpc_err(e));
+            return Err(alpc_err(e).into());
         }
     };
 
@@ -882,7 +882,7 @@ pub(crate) fn alpc_disconnect_port(
     rq: &Requestor<'_>,
     port_handle: Handle,
     _flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let wakes = {
         let mut st = STATE.lock();
@@ -894,7 +894,7 @@ pub(crate) fn alpc_disconnect_port(
     for rw in wakes {
         rw.fire();
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcSetInformation`: configure an ALPC port (notably
@@ -905,14 +905,14 @@ pub(crate) fn alpc_set_information(
     port_information_class: u32,
     port_information: UserInBuf<'_>,
     length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
     match port_information_class {
         ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if (length as usize) < size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()
                 || port_information.is_null()
             {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info = port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()?;
             let mut new_iocp = if info.CompletionPort.is_null() {
@@ -954,15 +954,15 @@ pub(crate) fn alpc_set_information(
                     let _ = iocp_held.post(key, 0, STATUS_SUCCESS, 0);
                 }
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         ALPC_REGISTER_CALLBACK_INFORMATION => {
             if rq.is_user() {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             if (length as usize) < size_of::<ALPC_REGISTER_CALLBACK>() || port_information.is_null()
             {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info = port_information.read::<ALPC_REGISTER_CALLBACK>()?;
             let mut new_cb = if info.CallbackObject.is_null() {
@@ -974,7 +974,7 @@ pub(crate) fn alpc_set_information(
                     core::ptr::eq(object::type_of(cb_body), &raw const object::CALLBACK_TYPE)
                 };
                 if !is_cb {
-                    return Err(STATUS_OBJECT_TYPE_MISMATCH);
+                    return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
                 }
                 // SAFETY: verified live `CALLBACK_TYPE` object; take a typed reference.
                 let cb_ref =
@@ -1011,7 +1011,7 @@ pub(crate) fn alpc_set_information(
                     );
                 }
             }
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         ALPC_BASIC_INFORMATION_CLASS
         | ALPC_PORT_INFORMATION_CLASS_ATTR
@@ -1019,8 +1019,8 @@ pub(crate) fn alpc_set_information(
         | ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION
         | ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT
         | ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION
-        | ALPC_WAIT_FOR_PORT_REFERENCES => Ok(STATUS_SUCCESS),
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        | ALPC_WAIT_FOR_PORT_REFERENCES => Ok(NtSuccess::SUCCESS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -1032,7 +1032,7 @@ pub(crate) fn alpc_query_information(
     mut port_information: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     let (flags, seq, ctx, max_len) = STATE.read().engine.basic_info(port_id).map_err(alpc_err)?;
     match port_information_class {
@@ -1040,7 +1040,7 @@ pub(crate) fn alpc_query_information(
             let needed = u32::try_from(size_of::<ALPC_BASIC_INFORMATION>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info = ALPC_BASIC_INFORMATION {
                 Flags: flags,
@@ -1048,20 +1048,20 @@ pub(crate) fn alpc_query_information(
                 PortContext: UserVa::from_usize(ctx),
             };
             port_information.write(info)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION => {
             let needed = u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX);
             let _ = return_length.write_opt(needed);
             if length < needed || port_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             port_information.write(max_len)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         ALPC_SERVER_INFORMATION_CLASS => {
             if length < 16 || port_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let owner_pid = port_obj.owner_pid;
             let mut buf = [0u8; 24];
@@ -1069,23 +1069,20 @@ pub(crate) fn alpc_query_information(
             let copy_len = (length as usize).min(buf.len());
             let _ = return_length.write_opt(u32::try_from(copy_len).unwrap_or(u32::MAX));
             port_information.copy_from_slice(&buf[..copy_len])?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
 /// `NtRegisterThreadTerminatePort`: register `port_handle` to receive an
 /// `LPC_CLIENT_DIED` notification when the current thread terminates.
-pub(crate) fn register_thread_terminate_port(
-    rq: &Requestor<'_>,
-    port_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn register_thread_terminate_port(rq: &Requestor<'_>, port_handle: Handle) -> NtResult {
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
     let tid = crate::ke::pcr::current_thread().addr();
     let mut st = STATE.lock();
     crate::rt::try_push(&mut st.terminate_ports, (tid, port_id))?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Clean up any terminate ports registered by `thread_addr` on thread exit.
@@ -1102,9 +1099,9 @@ pub fn notify_thread_terminated(thread_addr: usize) {
 pub(crate) fn set_default_hard_error_port(
     rq: &Requestor<'_>,
     default_hard_error_port: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_port_obj, port_id) = ref_port(rq, default_hard_error_port)?;
     let mut st = STATE.lock();
     st.hard_error_port = Some(port_id);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

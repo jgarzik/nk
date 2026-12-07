@@ -1650,7 +1650,8 @@ pub unsafe extern "C" fn ObWaitForSingleObject(
         )
     };
     match super::event::wait_for_single_object_inner(&rq, handle, alertable, timeout_val) {
-        Ok(st) | Err(st) => st,
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
     }
 }
 
@@ -1783,7 +1784,8 @@ pub unsafe extern "C" fn ObDuplicateObject(
             &rq,
         )
     } {
-        Ok(st) | Err(st) => st,
+        Ok(st) => st.as_raw(),
+        Err(e) => e.as_raw(),
     }
 }
 
@@ -1793,13 +1795,13 @@ pub(crate) fn compare_objects(
     rq: &crate::svc::capture::Requestor<'_>,
     first_handle: nk_ntabi::ob::Handle,
     second_handle: nk_ntabi::ob::Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (a, _) = super::handle::reference_for(first_handle.as_u64(), None, 0, rq)?;
     let (b, _) = super::handle::reference_for(second_handle.as_u64(), None, 0, rq)?;
     if a.ptr_eq(&b) {
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Err(0xC000_01AC_u32 as i32) // STATUS_NOT_SAME_OBJECT
+        Err(nk_ntabi::nt_err!(0xC000_01AC_u32 as i32)) // STATUS_NOT_SAME_OBJECT
     }
 }
 

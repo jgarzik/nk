@@ -682,24 +682,24 @@ fn nt_access_check_core<'s>(
     )>,
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if security_descriptor.is_null()
         || generic_mapping.is_null()
         || granted_access.is_null()
         || access_status.is_null()
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let mapping = generic_mapping.read()?;
     let (priv_buf_len, mut privilege_set_out) = if let Some((ps, psl)) = privilege_set_out {
         if psl.is_null() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         // Single-fetch length already captured by the thunk.
         let l = ps.len_checked()? as u32;
         if l < size_of::<PRIVILEGE_SET>() as u32 {
             let _ = psl.write(size_of::<PRIVILEGE_SET>() as u32);
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         (l, Some((ps, psl)))
     } else {
@@ -733,7 +733,7 @@ fn nt_access_check_core<'s>(
             + priv_count.saturating_sub(1) * size_of::<LUID_AND_ATTRIBUTES>();
         if (priv_buf_len as usize) < req_ps_len {
             let _ = privilege_set_length.write(req_ps_len as u32);
-            return Ok(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut ps_out = alloc::vec![0u8; req_ps_len];
         ps_out[0..4].copy_from_slice(&(priv_count as u32).to_le_bytes());
@@ -765,7 +765,7 @@ fn nt_access_check_core<'s>(
             gen_map.all
         );
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -782,12 +782,12 @@ pub fn nt_access_check<'s>(
     privilege_set_length: crate::svc::capture::UserOut<'s, u32>,
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let is_pseudo_token = matches!(client_token.as_usize() as isize, -6..=-4);
     let tok_ref = super::zwtoken::lookup_token::<super::token::TokenQuery>(client_token, rq)?;
     let tok = tok_ref.snapshot();
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
-        return Err(STATUS_NO_IMPERSONATION_TOKEN);
+        return Err(nk_ntabi::nt_err!(STATUS_NO_IMPERSONATION_TOKEN));
     }
     nt_access_check_core(
         &tok,
@@ -815,7 +815,7 @@ pub fn nt_access_check_by_type<'s>(
     privilege_set_length: crate::svc::capture::UserOut<'s, u32>,
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if object_type_list_length != 0 {
         object_type_list.reject_if_present()?;
     }
@@ -848,7 +848,7 @@ pub fn nt_access_check_and_audit_alarm<'s>(
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
     generate_on_close: crate::svc::capture::UserOut<'s, u8>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     super::audit::check_audit_privilege(rq)?;
     const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
     let (imp_tok, imp_level) = crate::ke::thread::CurrentThread::get()
@@ -865,7 +865,7 @@ pub fn nt_access_check_and_audit_alarm<'s>(
         granted_access,
         access_status,
     )?;
-    if st == STATUS_SUCCESS {
+    if st == NtSuccess::SUCCESS {
         generate_on_close.write_opt(0u8)?;
     }
     Ok(st)
@@ -892,7 +892,7 @@ pub fn nt_access_check_by_type_and_audit_alarm<'s>(
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
     generate_on_close: crate::svc::capture::UserOut<'s, u8>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if object_type_list_length != 0 {
         object_type_list.reject_if_present()?;
     }

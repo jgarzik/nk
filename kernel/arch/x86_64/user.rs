@@ -17,9 +17,9 @@ use nk_ntabi::seh::x64::{
 };
 use nk_ntabi::seh::{EXCEPTION_RECORD, USER_EXCEPTION_RECORD};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE,
-    STATUS_NO_CALLBACK_ACTIVE, STATUS_PRIVILEGED_INSTRUCTION, STATUS_STACK_OVERFLOW,
-    STATUS_SUCCESS,
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER,
+    STATUS_INVALID_SYSTEM_SERVICE, STATUS_NO_CALLBACK_ACTIVE, STATUS_PRIVILEGED_INSTRUCTION,
+    STATUS_STACK_OVERFLOW,
 };
 use nk_ntabi::thread as thread_layout;
 
@@ -772,17 +772,13 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
     true
 }
 
-fn continue_with_context(
-    rq: &capture::Requestor<'_>,
-    ctx: &CONTEXT,
-    test_alert: bool,
-) -> Result<NTSTATUS, NTSTATUS> {
+fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert: bool) -> NtResult {
     // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
     // frame so Ring 0 `iretq` can never `#GP` with user GS active.
     if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
         && (!is_valid_user_va(ctx.Rip) || !is_valid_user_va(ctx.Rsp))
     {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -793,7 +789,7 @@ fn continue_with_context(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
@@ -805,7 +801,7 @@ fn continue_with_context(
         let _ = crate::ke::apc::test_alert(rq);
     }
     thread::set_force_iret(true);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
@@ -814,9 +810,9 @@ pub fn continue_thread(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     test_alert: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
     continue_with_context(rq, &ctx, test_alert != 0)
@@ -828,9 +824,9 @@ pub fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     continue_argument: capture::UserInBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ctx = context_record.read()?;
     let test_alert = match continue_argument.addr() {
@@ -852,9 +848,9 @@ pub fn raise_exception(
     exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
     context_record: capture::UserIn<'_, CONTEXT>,
     first_chance: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if exception_record.is_null() || context_record.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let exc = exception_record.read()?;
     if crate::kd::trace_miss() {
@@ -875,11 +871,11 @@ pub fn raise_exception(
             exc.ExceptionAddress.addr()
         );
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     let Some(sysdll) = current_sysdll() else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
@@ -890,7 +886,7 @@ pub fn raise_exception(
         )
     };
     if tf_ptr == 0 || ef_ptr == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let user_exc = USER_EXCEPTION_RECORD {
         ExceptionCode: exc.ExceptionCode,
@@ -903,7 +899,7 @@ pub fn raise_exception(
     };
     let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &user_exc) else {
         crate::ps::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
     // SAFETY: `tf_ptr` and `ef_ptr` are valid mutable frames belonging to this syscall.
     unsafe {
@@ -914,7 +910,7 @@ pub fn raise_exception(
         frame.redirect_to(sysdll.ki_user_exception_dispatcher, new_rsp);
     }
     thread::set_force_iret(true);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Maximum nested `KeUserModeCallback` depth (matches Windows 10's `cmp al, 0x1f; ja`).

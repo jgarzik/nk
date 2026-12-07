@@ -676,7 +676,8 @@ fn copy_out_fault() -> Result<u32, &'static str> {
                     )
                 };
                 file::close(ah);
-                r.map_err(|_| "control_referenced_async failed")
+                r.map(nk_ntabi::status::NtSuccess::as_raw)
+                    .map_err(|_| "control_referenced_async failed")
             };
         file::close(h);
         let r_async = run_async(

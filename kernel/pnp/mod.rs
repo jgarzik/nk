@@ -50,13 +50,17 @@ pub(crate) fn plug_play_control(
     pnp_control_class: u32,
     pnp_control_data: crate::svc::capture::UserInOutBuf<'_>,
     pnp_control_data_length: u32,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> nk_ntabi::status::NtResult {
     const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
     if pnp_control_class > MAX_PLUGPLAY_CONTROL_CLASS {
-        return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INVALID_PARAMETER
+        ));
     }
     if pnp_control_data_length > 0 && pnp_control_data.is_null() {
-        return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_INVALID_PARAMETER
+        ));
     }
     if !pnp_control_data.is_null() && pnp_control_data_length > 0 && rq.is_user() {
         if crate::mm::user::UserRange::new(
@@ -65,11 +69,11 @@ pub(crate) fn plug_play_control(
         )
         .is_none()
         {
-            return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
+            return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_VIOLATION));
         }
         // Fault-probe first byte so unmapped user pointers fail cleanly.
         let mut probe = [0u8; 1];
         let _ = pnp_control_data.copy_to_slice_for_write(&mut probe)?;
     }
-    Err(nk_ntabi::status::STATUS_NOT_IMPLEMENTED)
+    Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_NOT_IMPLEMENTED))
 }

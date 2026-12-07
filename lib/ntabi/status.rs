@@ -22,6 +22,7 @@ pub const STATUS_CANCELLED: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
 pub const STATUS_PENDING: NTSTATUS = 0x103;
 pub const STATUS_REPARSE: NTSTATUS = 0x104;
 pub const STATUS_MORE_ENTRIES: NTSTATUS = 0x105;
+pub const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x106;
 pub const STATUS_NOTIFY_CLEANUP: NTSTATUS = 0x10B;
 pub const STATUS_NOTIFY_ENUM_DIR: NTSTATUS = 0x10C;
 pub const STATUS_OBJECT_NAME_EXISTS: NTSTATUS = 0x4000_0000;
@@ -223,9 +224,162 @@ pub const STATUS_BAD_COMPRESSION_BUFFER: NTSTATUS = err(0xC000_0242);
 /// The requested compression format or engine is not supported.
 pub const STATUS_UNSUPPORTED_COMPRESSION: NTSTATUS = err(0xC000_025F);
 
+/// A non-negative `NTSTATUS` (`NT_SUCCESS(status)` — Success or Informational
+/// band, `0x0000_0000..=0x7FFF_FFFF`).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NtSuccess(NTSTATUS);
+
+impl NtSuccess {
+    pub const SUCCESS: Self = Self(STATUS_SUCCESS);
+    pub const PENDING: Self = Self(STATUS_PENDING);
+    pub const ALERTED: Self = Self(STATUS_ALERTED);
+    pub const TIMEOUT: Self = Self(STATUS_TIMEOUT);
+    pub const USER_APC: Self = Self(STATUS_USER_APC);
+    pub const ABANDONED_WAIT_0: Self = Self(STATUS_ABANDONED_WAIT_0);
+    pub const MORE_ENTRIES: Self = Self(STATUS_MORE_ENTRIES);
+    pub const NOT_ALL_ASSIGNED: Self = Self(STATUS_NOT_ALL_ASSIGNED);
+    pub const NOTIFY_CLEANUP: Self = Self(STATUS_NOTIFY_CLEANUP);
+    pub const NOTIFY_ENUM_DIR: Self = Self(STATUS_NOTIFY_ENUM_DIR);
+    pub const OBJECT_NAME_EXISTS: Self = Self(STATUS_OBJECT_NAME_EXISTS);
+    pub const REPARSE: Self = Self(STATUS_REPARSE);
+
+    /// Construct from a compile-time `NTSTATUS` constant; panics if `status < 0`.
+    #[inline(always)]
+    pub const fn new(status: NTSTATUS) -> Self {
+        assert!(
+            status >= 0,
+            "NtSuccess requires NT_SUCCESS(status) (status >= 0)"
+        );
+        Self(status)
+    }
+
+    /// Total runtime split of an `NTSTATUS` into `Ok(NtSuccess)` (`>= 0`) or
+    /// `Err(NtError)` (`< 0`). Never panics.
+    #[inline(always)]
+    pub const fn from_status(status: NTSTATUS) -> NtResult {
+        if status >= 0 {
+            Ok(Self(status))
+        } else {
+            Err(NtError(status))
+        }
+    }
+
+    /// Underlying raw `NTSTATUS` value.
+    #[inline(always)]
+    pub const fn as_raw(self) -> NTSTATUS {
+        self.0
+    }
+}
+
+/// A negative `NTSTATUS` (`!NT_SUCCESS(status)` — Warning or Error band,
+/// `0x8000_0000..=0xFFFF_FFFF`).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NtError(NTSTATUS);
+
+impl NtError {
+    /// Construct from a compile-time `NTSTATUS` constant; panics if `status >= 0`.
+    #[inline(always)]
+    pub const fn new(status: NTSTATUS) -> Self {
+        assert!(
+            status < 0,
+            "NtError requires !NT_SUCCESS(status) (status < 0)"
+        );
+        Self(status)
+    }
+
+    /// Underlying raw `NTSTATUS` value.
+    #[inline(always)]
+    pub const fn as_raw(self) -> NTSTATUS {
+        self.0
+    }
+}
+
+impl From<NTSTATUS> for NtError {
+    /// Convert a failing `NTSTATUS` propagated via `?` into [`NtError`].
+    /// Fails closed to `STATUS_UNSUCCESSFUL` if given a non-negative status
+    /// so user-reachable paths never panic.
+    #[inline(always)]
+    fn from(status: NTSTATUS) -> Self {
+        if status < 0 {
+            Self(status)
+        } else {
+            Self(STATUS_UNSUCCESSFUL)
+        }
+    }
+}
+
+impl From<NtError> for NTSTATUS {
+    #[inline(always)]
+    fn from(err: NtError) -> Self {
+        err.0
+    }
+}
+
+/// Typed system-service return value separating `NT_SUCCESS` (`>= 0`) from
+/// warning/error (`< 0`) statuses by type.
+pub type NtResult = Result<NtSuccess, NtError>;
+
+/// Flatten an [`NtResult`] back into its raw C-ABI `NTSTATUS` value.
+#[inline(always)]
+pub const fn into_status(res: NtResult) -> NTSTATUS {
+    match res {
+        Ok(s) => s.as_raw(),
+        Err(e) => e.as_raw(),
+    }
+}
+
+/// Compile-time-checked [`NtSuccess`] from a constant `NTSTATUS` (`>= 0`).
+#[macro_export]
+macro_rules! nt_ok {
+    ($st:expr) => {
+        const { $crate::status::NtSuccess::new($st) }
+    };
+}
+
+/// Compile-time-checked [`NtError`] from a constant `NTSTATUS` (`< 0`).
+#[macro_export]
+macro_rules! nt_err {
+    ($st:expr) => {
+        const { $crate::status::NtError::new($st) }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nt_success_and_nt_error_partition_status_space() {
+        assert_eq!(NtSuccess::SUCCESS.as_raw(), STATUS_SUCCESS);
+        assert_eq!(
+            NtSuccess::from_status(STATUS_SUCCESS),
+            Ok(NtSuccess::SUCCESS)
+        );
+        assert_eq!(
+            NtSuccess::from_status(STATUS_OBJECT_NAME_EXISTS),
+            Ok(NtSuccess::OBJECT_NAME_EXISTS)
+        );
+        assert_eq!(
+            NtSuccess::from_status(STATUS_BUFFER_OVERFLOW),
+            Err(NtError::new(STATUS_BUFFER_OVERFLOW))
+        );
+        assert_eq!(
+            NtSuccess::from_status(STATUS_ACCESS_DENIED),
+            Err(NtError::new(STATUS_ACCESS_DENIED))
+        );
+        assert_eq!(
+            NtError::from(STATUS_ACCESS_DENIED).as_raw(),
+            STATUS_ACCESS_DENIED
+        );
+        assert_eq!(NtError::from(STATUS_SUCCESS).as_raw(), STATUS_UNSUCCESSFUL);
+        assert_eq!(crate::nt_ok!(STATUS_PENDING), NtSuccess::PENDING);
+        assert_eq!(
+            crate::nt_err!(STATUS_BUFFER_TOO_SMALL).as_raw(),
+            STATUS_BUFFER_TOO_SMALL
+        );
+    }
 
     #[test]
     fn success_classes() {

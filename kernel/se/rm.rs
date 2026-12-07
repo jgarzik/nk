@@ -448,7 +448,8 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 match alpc::accept_kernel_connect(&rq, None, &recv_hdr, recv_payload, accept) {
                     Ok(Some(comm_h)) if accept => {
                         let comp = match alpc::complete_connect_port(&rq, comm_h) {
-                            Ok(s) | Err(s) => s,
+                            Ok(s) => s.as_raw(),
+                            Err(e) => e.as_raw(),
                         };
                         if crate::kd::trace_miss() {
                             kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");

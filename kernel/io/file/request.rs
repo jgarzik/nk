@@ -307,7 +307,7 @@ unsafe fn send_async_referenced_ex(
     async_comp: AsyncCompletion,
     sync_wait: bool,
     build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mode = rq.mode();
     let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
     let event_ref = match async_comp.event_handle {
@@ -319,7 +319,7 @@ unsafe fn send_async_referenced_ex(
                 Err(st) => {
                     // SAFETY: consumed reference on `file`.
                     unsafe { object::dereference(file.cast()) };
-                    return Err(st);
+                    return Err(st.into());
                 }
             }
         }
@@ -331,14 +331,14 @@ unsafe fn send_async_referenced_ex(
         Err(err) => {
             // SAFETY: consumed reference on `file`.
             unsafe { object::dereference(file.cast()) };
-            return Err(err.status());
+            return Err(err.status().into());
         }
     };
     if let Err(err) = build(file, &fresh_irp, granted) {
         // `fresh_irp` drops automatically, releasing any attached buffer/MDL.
         // SAFETY: drop consumed reference on `file`.
         unsafe { object::dereference(file.cast()) };
-        return Err(err.status());
+        return Err(err.status().into());
     }
     let irp = fresh_irp.into_raw();
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
@@ -409,12 +409,14 @@ unsafe fn send_async_referenced_ex(
                 file.cast()
             });
             if status == STATUS_PENDING {
-                return crate::svc::capture::UserIn::new(async_comp.iosb, rq)
-                    .read()
-                    .map(|completed| completed.Status);
+                return NtSuccess::from_status(
+                    crate::svc::capture::UserIn::new(async_comp.iosb, rq)
+                        .read()?
+                        .Status,
+                );
             }
         }
-        Ok(status)
+        NtSuccess::from_status(status)
     }
 }
 
@@ -585,7 +587,7 @@ pub unsafe fn transfer_referenced_async(
     offset: Option<i64>,
     rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let file = file_ref.into_typed_raw();
     let len = buffer.len;
     // SAFETY: `file` is an open file, referenced.
@@ -735,7 +737,7 @@ pub unsafe fn read_async(
     buffer: Buffer,
     offset: Option<i64>,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     // SAFETY: per the contract.
     unsafe {
         transfer_async(
@@ -772,7 +774,7 @@ pub unsafe fn transfer_async(
     buffer: Buffer,
     offset: Option<i64>,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, transfer_needs(major))?;
     // SAFETY: per the contract.
     unsafe {
@@ -812,7 +814,7 @@ pub unsafe fn transfer_scatter_gather_async(
     total_len: usize,
     offset: Option<i64>,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mode = rq.mode();
     let needs = if major == IRP_MJ_READ {
         Needs::All(FILE_READ_DATA)
@@ -830,10 +832,10 @@ pub unsafe fn transfer_scatter_gather_async(
         )
     };
     let Ok(len_i64) = i64::try_from(total_len) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     if off < 0 || off.checked_add(len_i64).is_none() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let async_comp = AsyncCompletion {
         event_handle,
@@ -1048,7 +1050,7 @@ pub unsafe fn control_referenced_async(
     output: Buffer,
     rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let mode = rq.mode();
     let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
@@ -1089,7 +1091,7 @@ pub unsafe fn control_async(
     input: Buffer,
     output: Buffer,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, control_needs(code))?;
     // SAFETY: per the contract.
     unsafe {
@@ -1192,7 +1194,7 @@ pub unsafe fn notify_directory_async(
     watch_tree: bool,
     info_class: u32,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
     const IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX: u8 = 0x03;
     const SL_WATCH_TREE: u8 = 0x01;

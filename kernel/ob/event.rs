@@ -52,9 +52,9 @@ pub(crate) fn create_event(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     event_type: u32,
     initial_state: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if event_type > 1 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let oa = object_attributes.capture_oa()?;
     let (pending, held, existed, named) =
@@ -65,12 +65,12 @@ pub(crate) fn create_event(
             // (including `OBJ_PERMANENT`) so no orphan name leaks.
             super::make_temporary_ref(&held);
         }
-        return Err(st);
+        return Err(st.into());
     }
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -187,12 +187,12 @@ pub(crate) fn open_event(
     event_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
     if oa.attributes() & OBJ_OPENLINK != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let root = oa.root();
     let given = oa.attributes();
@@ -218,7 +218,7 @@ pub(crate) fn open_event(
                     status as u32
                 );
             }
-            return Err(status);
+            return Err(status.into());
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, given);
@@ -233,7 +233,7 @@ pub(crate) fn open_event(
     );
     drop(held);
     pending?.publish_to(event_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Return the dispatcher header pointer to wait on for an object of type `ty`:
@@ -279,7 +279,7 @@ pub(crate) fn wait_for_single_object(
     handle: Handle,
     alertable: u8,
     timeout: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let timeout_val = timeout.read_opt()?;
     wait_for_single_object_inner(rq, handle, alertable, timeout_val)
 }
@@ -291,7 +291,7 @@ pub(super) fn wait_for_single_object_inner(
     handle: Handle,
     alertable: u8,
     timeout_val: Option<i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (held, _) = handle::reference_for(handle.as_u64(), None, SYNCHRONIZE, rq)?;
     let body = held.body();
     // SAFETY: the object is referenced until the wait is over; its
@@ -299,10 +299,12 @@ pub(super) fn wait_for_single_object_inner(
     unsafe {
         let ty = object::type_of(body);
         let Some(disp) = waitable_dispatcher(body, ty) else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let mode = rq.mode();
-        Ok(wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS)
+        NtSuccess::from_status(
+            wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS,
+        )
     }
 }
 
@@ -333,11 +335,11 @@ pub(crate) fn set_event(
     rq: &Requestor<'_>,
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     let prev = signal_event_ref(&held);
     previous_state.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtResetEvent`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntresetevent).
@@ -345,27 +347,27 @@ pub(crate) fn reset_event(
     rq: &Requestor<'_>,
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     let prev = reset_event_ref(&held);
     previous_state.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetEventBoostPriority`: set event with priority boost (NK does not apply boosts).
 pub(crate) fn set_event_boost_priority<'s>(
     rq: &'s Requestor<'s>,
     event_handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     set_event(rq, event_handle, UserOut::null(rq))
 }
 
 /// `NtClearEvent`: reset an event without returning its previous state.
-pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
     unsafe { wait::clear_event_raw(held.as_ptr()) };
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntwaitformultipleobjects).
@@ -376,29 +378,29 @@ pub(crate) fn wait_for_multiple_objects(
     wait_type: u32,
     alertable: u8,
     timeout: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const MAX_WAIT: usize = 64;
     let n = count as usize;
     if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let timeout_val = timeout.read_opt()?;
     let mut raw_handles = [Handle::NULL; MAX_WAIT];
     handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut raw_handles[..n]))?;
     let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     for &h in &raw_handles[..n] {
         let (held, _) = handle::reference_for(h.as_u64(), None, SYNCHRONIZE, rq)?;
         let Some(p) = held.waitable_dispatcher() else {
-            return Err(STATUS_INVALID_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
         let p = p.cast::<c_void>();
         if wait_type == 0 && ptrs.contains(&p) {
-            return Err(STATUS_INVALID_PARAMETER_2);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
         }
         ptrs.push(p);
         refs.push(held);
@@ -423,7 +425,7 @@ pub(crate) fn wait_for_multiple_objects(
         )
     };
     drop(refs);
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// [`NtCreateMutant`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatemutant).
@@ -433,12 +435,12 @@ pub(crate) fn create_mutant(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     initial_owner: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             (
                 oa.root(),
@@ -483,15 +485,15 @@ pub(crate) fn create_mutant(
                         kernel_handle,
                     )?;
                     pending.publish_to(mutant_handle)?;
-                    return Ok(STATUS_OBJECT_NAME_EXISTS);
+                    return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err);
+                    return Err(sd_err.into());
                 }
-                Err(st) => return Err(st),
+                Err(st) => return Err(st.into()),
             }
         }
-        Err(st) => return Err(st),
+        Err(st) => return Err(st.into()),
     };
     let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
     let leaf_name = super::leaf(&name);
@@ -505,7 +507,7 @@ pub(crate) fn create_mutant(
         )
     };
     let Some(body) = body else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: fresh zeroed `KMUTANT` storage.
     unsafe { crate::ke::mutex::init_mutant(body.cast(), initial_owner != 0) };
@@ -518,7 +520,7 @@ pub(crate) fn create_mutant(
             }
             // SAFETY: releasing our only reference.
             unsafe { object::dereference(body) };
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
@@ -553,7 +555,7 @@ pub(crate) fn create_mutant(
                 drop(created);
                 match existing.downcast::<nk_ntabi::ke::KMUTANT>() {
                     Ok(typed) => (typed, true),
-                    Err(_) => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+                    Err(_) => return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH)),
                 }
             }
             Err(st) => {
@@ -562,7 +564,7 @@ pub(crate) fn create_mutant(
                     let _ = unsafe { crate::ke::mutex::try_release_mutant(created.as_ptr()) };
                 }
                 drop(created);
-                return Err(st);
+                return Err(st.into());
             }
         }
     };
@@ -602,13 +604,13 @@ pub(crate) fn create_mutant(
                 super::make_temporary_ref(&final_ob);
             }
         }
-        return Err(st);
+        return Err(st.into());
     }
     drop(final_ob);
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -618,7 +620,7 @@ pub(crate) fn open_mutant(
     mutant_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -646,7 +648,7 @@ pub(crate) fn open_mutant(
                     st as u32
                 );
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
@@ -660,7 +662,7 @@ pub(crate) fn open_mutant(
         kernel_handle,
     )?;
     pending.publish_to(mutant_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtReleaseMutant`: release a `MUTANT_TYPE` object owned by the calling thread.
@@ -668,12 +670,12 @@ pub(crate) fn release_mutant(
     rq: &Requestor<'_>,
     mutant_handle: Handle,
     previous_count: UserOut<'_, i32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KMUTANT, handle::NoAccess>(mutant_handle, rq)?;
     // SAFETY: `held` is a live `KMUTANT`.
     let prev = unsafe { crate::ke::mutex::try_release_mutant(held.as_ptr()) }?;
     previous_count.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtCreateSemaphore`: create a `SEMAPHORE_TYPE` (`KSEMAPHORE`) object.
@@ -684,15 +686,15 @@ pub(crate) fn create_semaphore(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     initial_count: i32,
     maximum_count: i32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             (
                 oa.root(),
@@ -737,15 +739,15 @@ pub(crate) fn create_semaphore(
                         kernel_handle,
                     )?;
                     pending.publish_to(semaphore_handle)?;
-                    return Ok(STATUS_OBJECT_NAME_EXISTS);
+                    return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return Err(sd_err);
+                    return Err(sd_err.into());
                 }
-                Err(st) => return Err(st),
+                Err(st) => return Err(st.into()),
             }
         }
-        Err(st) => return Err(st),
+        Err(st) => return Err(st.into()),
     };
     let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
     let leaf_name = super::leaf(&name);
@@ -762,7 +764,7 @@ pub(crate) fn create_semaphore(
         )
     };
     let Some(body) = body else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: fresh zeroed `KSEMAPHORE` storage.
     unsafe { wait::KeInitializeSemaphore(body.cast(), initial_count, maximum_count) };
@@ -771,7 +773,7 @@ pub(crate) fn create_semaphore(
         if !unsafe { super::security::set(body, bytes) } {
             // SAFETY: releasing our only reference.
             unsafe { object::dereference(body) };
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
     if attributes & OBJ_EXCLUSIVE != 0 {
@@ -817,13 +819,13 @@ pub(crate) fn create_semaphore(
         if !existed && !name.is_empty() {
             super::make_temporary_ref(&final_ob);
         }
-        return Err(st);
+        return Err(st.into());
     }
     drop(final_ob);
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -833,7 +835,7 @@ pub(crate) fn open_semaphore(
     semaphore_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -861,7 +863,7 @@ pub(crate) fn open_semaphore(
                     st as u32
                 );
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
@@ -875,7 +877,7 @@ pub(crate) fn open_semaphore(
         kernel_handle,
     )?;
     pending.publish_to(semaphore_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtReleaseSemaphore`: increment a `SEMAPHORE_TYPE` object's count.
@@ -884,7 +886,7 @@ pub(crate) fn release_semaphore(
     semaphore_handle: Handle,
     release_count: i32,
     previous_count: UserOut<'_, i32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KSEMAPHORE, object::SemaphoreModifyState>(
         semaphore_handle,
         rq,
@@ -892,7 +894,7 @@ pub(crate) fn release_semaphore(
     // SAFETY: `held` is a live `KSEMAPHORE`.
     let prev = unsafe { wait::try_release_semaphore(held.as_ptr(), release_count) }?;
     previous_count.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtPulseEvent`: signal an event to release waiting threads and immediately
@@ -901,12 +903,12 @@ pub(crate) fn pulse_event(
     rq: &Requestor<'_>,
     event_handle: Handle,
     previous_state: UserOut<'_, i32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     let prev = signal_event_ref(&held);
     reset_event_ref(&held);
     previous_state.write_opt(prev)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSignalAndWaitForSingleObject`: signal `signal_handle` (event, semaphore,
@@ -917,19 +919,19 @@ pub(crate) fn signal_and_wait_for_single_object(
     wait_handle: Handle,
     alertable: u8,
     timeout: UserIn<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
     let (sig, info) = handle::reference_for(signal_handle.as_u64(), None, 0, rq)?;
     let ty = sig.object_type();
     if core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
         if rq.is_user() && (info.granted & EVENT_MODIFY_STATE) == 0 {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         // SAFETY: `sig` is a `KEVENT`.
         unsafe { crate::ke::wait::set_event_raw(sig.cast(), 0) };
     } else if core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE) {
         if rq.is_user() && (info.granted & SEMAPHORE_MODIFY_STATE) == 0 {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         // SAFETY: `sig` is a `KSEMAPHORE`; `try_release_semaphore` returns
         // `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking when full.
@@ -939,7 +941,7 @@ pub(crate) fn signal_and_wait_for_single_object(
         // SAFETY: `sig` is a `KMUTANT`.
         unsafe { crate::ke::mutex::try_release_mutant(sig.cast()) }?;
     } else {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     }
     drop(sig);
     wait_for_single_object(rq, wait_handle, alertable, timeout)
@@ -953,9 +955,9 @@ pub(crate) fn query_mutant(
     mut info: UserOutBuf<'_>,
     info_len: u32,
     return_len: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if info_class != 0 {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -974,7 +976,7 @@ pub(crate) fn query_mutant(
     let needed = size_of::<MutantBasicInformation>() as u32;
     if info_len < needed {
         let _ = return_len.write_opt(needed);
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
@@ -999,7 +1001,7 @@ pub(crate) fn query_mutant(
     };
     info.write(out)?;
     return_len.write_opt(needed)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtQueryEvent` (slot 86, 5 args / 1 stack): return `EVENT_BASIC_INFORMATION`
@@ -1011,14 +1013,14 @@ pub(crate) fn query_event(
     mut event_information: UserOutBuf<'_>,
     event_information_length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if event_information_class != 0 {
-        return Err(STATUS_INVALID_INFO_CLASS);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventQueryState>(event_handle, rq)?;
     let _ = return_length.write_opt(8u32);
     if event_information_length < 8 {
-        return Err(STATUS_INFO_LENGTH_MISMATCH);
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
     let (ev_type, ev_state) = unsafe {
@@ -1036,7 +1038,7 @@ pub(crate) fn query_event(
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());
     out[4..8].copy_from_slice(&ev_state.to_le_bytes());
     event_information.copy_from_slice(&out)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)

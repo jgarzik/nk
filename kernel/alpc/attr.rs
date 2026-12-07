@@ -455,13 +455,13 @@ pub(crate) fn alpc_create_port_section(
     section_size: usize,
     alpc_section_handle: UserOut<'_, UserVa>,
     actual_section_size: UserOut<'_, usize>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if section_size == 0 || section_size > MAX_ALPC_SECTION_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let Some(size) = section_size.checked_next_multiple_of(4096) else {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
         let r = handle::lookup::<crate::mm::section::Section, crate::mm::section::SectionMapRead>(
@@ -506,19 +506,19 @@ pub(crate) fn alpc_create_port_section(
         Ok(id) => id,
         Err((status, unused_ref)) => {
             drop(unused_ref);
-            return Err(status);
+            return Err(status.into());
         }
     };
 
     if let Err(st) = alpc_section_handle.write(UserVa::from_u64(sec_id)) {
         let _ = remove_port_section(port_id, sec_id);
-        return Err(st);
+        return Err(st.into());
     }
     if let Err(st) = actual_section_size.write_opt(size) {
         let _ = remove_port_section(port_id, sec_id);
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeletePortSection`: destroy an ALPC port section created by
@@ -528,12 +528,12 @@ pub(crate) fn alpc_delete_port_section(
     port_handle: Handle,
     _flags: u32,
     section_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if remove_port_section(port_id, section_handle.as_u64()) {
-        Ok(STATUS_SUCCESS)
+        Ok(NtSuccess::SUCCESS)
     } else {
-        Err(STATUS_NOT_FOUND)
+        Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
     }
 }
 
@@ -544,12 +544,12 @@ pub(crate) fn alpc_create_section_view(
     port_handle: Handle,
     _flags: u32,
     view_attributes: UserInOut<'_, ALPC_DATA_VIEW_ATTR>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
-        return Err(STATUS_INVALID_PORT_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
     if view_attributes.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (mut attr, attr_out) = view_attributes.read_for_write()?;
     let pending_view =
@@ -558,7 +558,7 @@ pub(crate) fn alpc_create_section_view(
     attr.ViewSize = pending_view.size();
     attr_out.write(attr)?;
     let _ = pending_view.commit();
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteSectionView`: unmap a view previously created by
@@ -568,12 +568,12 @@ pub(crate) fn alpc_delete_section_view(
     port_handle: Handle,
     _flags: u32,
     view_base: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if ref_port(rq, port_handle).is_err() {
-        return Err(STATUS_INVALID_PORT_HANDLE);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     }
     if view_base.is_null() {
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
     crate::mm::view::unmap_view_of_section(rq, nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
 }
@@ -585,16 +585,16 @@ pub(crate) fn alpc_create_resource_reserve(
     _flags: u32,
     message_size: usize,
     resource_id: UserOut<'_, UserVa>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let id = {
         let mut st = STATE.lock();
         let next_id = st.next_reserve_id;
         let Some(meta) = st.engine.port_meta_mut(port_id) else {
-            return Err(STATUS_INVALID_PORT_HANDLE);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
         };
         if meta.reserves.len() >= MAX_ALPC_RESERVES || meta.reserves.try_reserve(1).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         meta.reserves.push((next_id, message_size));
         st.next_reserve_id = next_id.wrapping_add(1).max(1);
@@ -605,9 +605,9 @@ pub(crate) fn alpc_create_resource_reserve(
         if let Some(meta) = lock.engine.port_meta_mut(port_id) {
             meta.reserves.retain(|&(rid, _)| rid != id);
         }
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteResourceReserve`: release a resource reserve created by
@@ -617,14 +617,14 @@ pub(crate) fn alpc_delete_resource_reserve(
     port_handle: Handle,
     _flags: u32,
     resource_id: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let rid = resource_id.addr();
     let mut st = STATE.lock();
     if let Some(meta) = st.engine.port_meta_mut(port_id) {
         meta.reserves.retain(|&(id, _)| id != rid);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcCreateSecurityContext`: capture the caller's token as an ALPC
@@ -635,10 +635,10 @@ pub(crate) fn alpc_create_security_context<'s>(
     port_handle: Handle,
     _flags: u32,
     security_attribute: UserInOut<'s, ALPC_SECURITY_ATTR>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     if security_attribute.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let (attr_cap, attr_out) = security_attribute.capture_for_write()?;
     let req_imp = if attr_cap.QoS.is_null() {
@@ -682,7 +682,7 @@ pub(crate) fn alpc_create_security_context<'s>(
         Ok(id) => id,
         Err((status, unused_tok)) => {
             drop(unused_tok);
-            return Err(status);
+            return Err(status.into());
         }
     };
     attr.ContextHandle = ctx_id;
@@ -697,9 +697,9 @@ pub(crate) fn alpc_create_security_context<'s>(
             })
         };
         drop(removed);
-        return Err(st);
+        return Err(st.into());
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcDeleteSecurityContext`: delete an ALPC security context, dropping its
@@ -709,7 +709,7 @@ pub(crate) fn alpc_delete_security_context(
     port_handle: Handle,
     _flags: u32,
     context_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     let cid = context_handle.addr();
     let removed = {
@@ -722,7 +722,7 @@ pub(crate) fn alpc_delete_security_context(
         })
     };
     drop(removed);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAlpcRevokeSecurityContext`: revoke an ALPC security context.
@@ -731,7 +731,7 @@ pub(crate) fn alpc_revoke_security_context(
     port_handle: Handle,
     flags: u32,
     context_handle: UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     alpc_delete_security_context(rq, port_handle, flags, context_handle)
 }
 

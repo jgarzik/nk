@@ -207,7 +207,7 @@ fn mount() -> Result<(), &'static str> {
             &crate::svc::capture::Requestor::kernel(),
         )
     };
-    let waited = if st == Ok(STATUS_PENDING) {
+    let waited = if st == Ok(NtSuccess::PENDING) {
         // SAFETY: `ev` is a valid event handle.
         unsafe { crate::svc::zw::ZwWaitForSingleObject(ev, 0, core::ptr::null()) }
     } else {
@@ -215,7 +215,7 @@ fn mount() -> Result<(), &'static str> {
     };
     crate::ob::handle::close(ev.as_u64());
     file::close(ah);
-    if !matches!(st, Ok(STATUS_SUCCESS | STATUS_PENDING))
+    if !matches!(st, Ok(NtSuccess::SUCCESS | NtSuccess::PENDING))
         || waited != STATUS_SUCCESS
         || async_iosb.Status != STATUS_SUCCESS
         || async_iosb.Information != 512

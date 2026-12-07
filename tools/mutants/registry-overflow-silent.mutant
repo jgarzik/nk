@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: cm.values
 file: kernel/cm/mod.rs
-replace:         Fit::Part => STATUS_BUFFER_OVERFLOW,
-with:         Fit::Part => STATUS_SUCCESS,
+replace:         Fit::Part => Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW)),
+with:         Fit::Part => Ok(NtSuccess::SUCCESS),

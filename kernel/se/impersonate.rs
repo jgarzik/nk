@@ -500,13 +500,13 @@ pub(crate) unsafe fn cap_impersonation_level(
 pub fn impersonate_anonymous_token(
     rq: &crate::svc::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if rq.is_user() {
         let restricted = crate::ps::process::CurrentProcess::get()
             .and_then(|p| p.primary_token())
             .is_some_and(|prim| !prim.token().restricted_sids.is_empty());
         if restricted {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
     let thread = handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(thread_handle, rq)?;
@@ -523,7 +523,7 @@ pub fn impersonate_anonymous_token(
             }),
         );
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `ThreadImpersonationToken` of `ZwSetInformationThread`: make
@@ -587,7 +587,7 @@ pub fn open_thread_token_ex(
     open_as_self: u8,
     handle_attributes: u32,
     token_handle: crate::svc::capture::UserOut<'_, nk_ntabi::ob::Handle>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let me = thread::current();
     let saved_imp = if open_as_self != 0 {
         // SAFETY: `me` is the running thread.
@@ -614,7 +614,7 @@ pub fn open_thread_token_ex(
         Ok(found) => found,
         Err(status) => {
             restore(saved_imp);
-            return Err(status);
+            return Err(status.into());
         }
     };
     let target_imp = if open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me) {
@@ -627,16 +627,16 @@ pub fn open_thread_token_ex(
         unsafe { reference(thread.as_ptr()) }
     };
     let status = match target_imp {
-        None => Err(STATUS_NO_TOKEN),
+        None => Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN)),
         Some(worn) => {
             // SAFETY: `reference` returned a live `TokenBody` with +1 ref.
             let worn_ref = unsafe { object::ObRef::adopt_typed(worn.token) };
             if worn.level == SECURITY_ANONYMOUS {
-                Err(STATUS_CANT_OPEN_ANONYMOUS)
+                Err(nk_ntabi::nt_err!(STATUS_CANT_OPEN_ANONYMOUS))
             } else if worn.copy_on_open || worn_ref.token().token_type != TokenType::Impersonation {
                 match worn_ref.duplicate(TokenType::Impersonation, worn.level, worn.effective_only)
                 {
-                    None => Err(STATUS_INSUFFICIENT_RESOURCES),
+                    None => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
                     Some(copy) => {
                         let res = zwtoken::open_created(
                             rq,
@@ -645,7 +645,7 @@ pub fn open_thread_token_ex(
                             handle_attributes,
                             token_handle,
                         );
-                        if res == Ok(STATUS_SUCCESS)
+                        if res == Ok(NtSuccess::SUCCESS)
                             && worn.copy_on_open
                             && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
                         {
@@ -689,13 +689,13 @@ pub fn impersonate_thread(
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,
     security_qos: crate::svc::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if security_qos.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let qos = security_qos.read()?;
     if qos.ImpersonationLevel > SECURITY_DELEGATION {
-        return Err(STATUS_BAD_IMPERSONATION_LEVEL);
+        return Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL));
     }
     let server =
         handle::lookup::<Thread, crate::ke::thread::ThreadImpersonate>(server_thread_handle, rq)?;
@@ -712,7 +712,7 @@ pub fn impersonate_thread(
             let proc = crate::ps::process::IoThreadToProcess(client.as_ptr());
             let prim = crate::ps::process::PsReferencePrimaryToken(proc);
             if prim.is_null() {
-                return Err(STATUS_NO_TOKEN);
+                return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
             }
             (prim, qos.ImpersonationLevel)
         };
@@ -720,7 +720,7 @@ pub fn impersonate_thread(
         let dup = (&*tok_ptr).duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0);
         object::dereference(tok_ptr.cast());
         let Some(imp_tok) = dup else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         };
         set(
             server.as_ptr(),
@@ -732,5 +732,5 @@ pub fn impersonate_thread(
             }),
         );
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

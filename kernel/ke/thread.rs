@@ -55,6 +55,7 @@ use nk_ke::{ListEntry, QUANTUM_TICKS, ReadyQueues, WaitRegister};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT, KTIMER, KWAIT_BLOCK};
 use nk_ntabi::pcr::NATIVE as PCR;
+use nk_ntabi::status::{NtResult, NtSuccess};
 use nk_ntabi::thread as layout;
 
 /// What a thread runs.
@@ -2137,7 +2138,7 @@ pub(crate) fn wait_for_alert_by_thread_id(
     _rq: &crate::svc::capture::Requestor<'_>,
     _address: crate::svc::capture::UserVa,
     timeout: crate::svc::capture::UserIn<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let due = timeout.read_opt()?;
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
@@ -2146,22 +2147,22 @@ pub(crate) fn wait_for_alert_by_thread_id(
         me.thread()
             .tid_alert_event()
             .wait_as(due, crate::svc::capture::PreviousMode::User, false);
-    Ok(if st == 0 {
-        nk_ntabi::status::STATUS_ALERTED
+    if st == 0 {
+        Ok(NtSuccess::ALERTED)
     } else {
-        st as nk_ntabi::status::NTSTATUS
-    })
+        NtSuccess::from_status(st as nk_ntabi::status::NTSTATUS)
+    }
 }
 
 /// `NtAlertThreadByThreadId`: signal the target thread's per-thread alert latch.
 pub(crate) fn alert_thread_by_thread_id(
     _rq: &crate::svc::capture::Requestor<'_>,
     thread_id: crate::svc::capture::UserVa,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> NtResult {
     let tid = thread_id.addr() as u64;
     let target = crate::ps::cid::lookup_thread(tid)?;
     target.tid_alert_event().set();
-    Ok(nk_ntabi::status::STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// A new thread that will run `entry(argument)`, whole, on no queue

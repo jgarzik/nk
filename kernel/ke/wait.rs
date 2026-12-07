@@ -608,31 +608,32 @@ pub(crate) fn delay_execution(
     rq: &crate::svc::capture::Requestor<'_>,
     alertable: u8,
     delay_interval: crate::svc::capture::UserIn<'_, i64>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> nk_ntabi::status::NtResult {
+    use nk_ntabi::status::NtSuccess;
     let interval = delay_interval.read()?;
     if interval == 0 {
         if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty() {
             super::apc::set_user_pending();
-            return Ok(nk_ntabi::status::STATUS_USER_APC);
+            return Ok(NtSuccess::USER_APC);
         }
         thread::yield_now();
-        return Ok(0);
+        return Ok(NtSuccess::SUCCESS);
     }
     // SAFETY: no dispatcher object waited on; `interval` is a valid timeout.
     let status = unsafe { wait_as(None, Some(interval), rq.mode(), alertable != 0) };
-    Ok(if status == STATUS_TIMEOUT {
-        0
+    if status == STATUS_TIMEOUT {
+        Ok(NtSuccess::SUCCESS)
     } else {
-        status as nk_ntabi::status::NTSTATUS
-    })
+        NtSuccess::from_status(status as nk_ntabi::status::NTSTATUS)
+    }
 }
 
 /// `NtYieldExecution`: yield the current processor timeslice.
 pub(crate) fn yield_execution(
     _rq: &crate::svc::capture::Requestor<'_>,
-) -> Result<nk_ntabi::status::NTSTATUS, nk_ntabi::status::NTSTATUS> {
+) -> nk_ntabi::status::NtResult {
     thread::yield_now();
-    Ok(0)
+    Ok(nk_ntabi::status::NtSuccess::SUCCESS)
 }
 
 /// Kind of kernel dispatcher event.

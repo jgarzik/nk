@@ -816,7 +816,7 @@ unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
 /// `NtTestAlert`: check whether the calling thread is alerted in its
 /// `PreviousMode`, clearing the alert flag, and mark user APC delivery pending
 /// if the caller is in `UserMode` and has queued user APCs.
-pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> NtResult {
     let mode_idx = usize::from(rq.is_user());
     let me = thread::current();
     // SAFETY: `me` is the running thread; lock its header for `Alerted`.
@@ -831,9 +831,9 @@ pub(crate) fn test_alert(rq: &crate::svc::capture::Requestor<'_>) -> Result<NTST
         set_user_pending();
     }
     Ok(if was_alerted {
-        STATUS_ALERTED
+        NtSuccess::ALERTED
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -845,7 +845,7 @@ pub(crate) fn queue_apc_thread(
     apc_arg1: crate::svc::capture::UserVa,
     apc_arg2: crate::svc::capture::UserVa,
     apc_arg3: crate::svc::capture::UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     queue_apc_thread_ex(
         rq,
         thread_handle,
@@ -959,14 +959,14 @@ pub(crate) fn queue_apc_thread_ex(
     apc_arg1: crate::svc::capture::UserVa,
     apc_arg2: crate::svc::capture::UserVa,
     apc_arg3: crate::svc::capture::UserVa,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     use crate::ob::handle;
     if apc_routine.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let target = handle::lookup::<thread::Thread, thread::ThreadSetContext>(thread_handle, rq)?;
     // SAFETY: `target` holds a live `ETHREAD` reference; `apc_routine` checked non-null.
-    Ok(unsafe {
+    NtSuccess::from_status(unsafe {
         queue_user_apc_to_thread(
             target.as_ptr(),
             core::ptr::with_exposed_provenance_mut(apc_routine.addr()),

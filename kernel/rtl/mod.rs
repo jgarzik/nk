@@ -1363,7 +1363,8 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
             crate::svc::capture::UserInBuf::null(rq),
             0,
         ) {
-            Ok(s) | Err(s) => s,
+            Ok(s) => s.as_raw(),
+            Err(e) => e.as_raw(),
         };
         if status == STATUS_SUCCESS && !handle_ptr.is_null() {
             crate::ob::handle::close_for(handle_ptr.as_u64(), rq);

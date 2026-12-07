@@ -4,8 +4,8 @@
 #![deny(unsafe_code)]
 
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_PRIVILEGE_NOT_HELD,
-    STATUS_SUCCESS,
+    NtResult, NtSuccess, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
+    STATUS_PRIVILEGE_NOT_HELD,
 };
 use nk_po::action::{Outcome, outcome};
 
@@ -30,15 +30,15 @@ pub(crate) fn initiate_power_action(
     lightest_state: i32,
     flags: u32,
     _asynchronous: u8,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     match outcome(action, lightest_state, flags) {
-        Outcome::Invalid => Err(STATUS_INVALID_PARAMETER),
+        Outcome::Invalid => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         Outcome::PowerOff => {
             if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
             if !crate::os_boot_active() && rq.is_user() {
-                return Ok(STATUS_SUCCESS);
+                return Ok(NtSuccess::SUCCESS);
             }
             let who = if rq.is_user() {
                 "user mode"
@@ -51,9 +51,9 @@ pub(crate) fn initiate_power_action(
         }
         Outcome::NotImplemented if rq.is_user() => {
             if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
-                return Err(STATUS_PRIVILEGE_NOT_HELD);
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
             }
-            Err(STATUS_NOT_IMPLEMENTED)
+            Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
         }
         Outcome::NotImplemented => crate::kd::bugcheck(format_args!(
             "ZwInitiatePowerAction: NK does not implement power action {action} (lightest \

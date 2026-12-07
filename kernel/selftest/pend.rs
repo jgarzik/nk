@@ -430,7 +430,8 @@ fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
                 file::Buffer::NONE,
                 &crate::svc::capture::Requestor::kernel(),
             ) {
-                Ok(s) | Err(s) => s,
+                Ok(s) => s.as_raw(),
+                Err(e) => e.as_raw(),
             };
             (*ctx).dispatch_status.store(st, Ordering::Release);
             (*ctx).worker_exiting.store(true, Ordering::Release);

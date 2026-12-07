@@ -38,7 +38,7 @@ pub(crate) fn create_directory_object_ex(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     _shadow_directory_handle: Handle,
     _flags: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     create_directory_object(rq, directory_handle, desired_access, object_attributes)
 }
 
@@ -66,15 +66,15 @@ pub(crate) fn create_directory_object(
     directory_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             if oa.attributes() & OBJ_EXCLUSIVE != 0 {
-                return Err(STATUS_NOT_IMPLEMENTED);
+                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
             }
             (
                 oa.root(),
@@ -96,7 +96,7 @@ pub(crate) fn create_directory_object(
                 Ok(start) => start,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
-                    return Err(status);
+                    return Err(status.into());
                 }
             };
             let made = super::create_directory_with_sd_ref(
@@ -112,7 +112,7 @@ pub(crate) fn create_directory_object(
                 Ok(made) => made,
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
-                    return Err(status);
+                    return Err(status.into());
                 }
             };
             let granted = if existed {
@@ -125,7 +125,7 @@ pub(crate) fn create_directory_object(
                     Ok(g) => g,
                     Err(status) => {
                         let _ = directory_handle.write(Handle::NULL);
-                        return Err(status);
+                        return Err(status.into());
                     }
                 }
             } else {
@@ -144,17 +144,17 @@ pub(crate) fn create_directory_object(
                 Ok((held, granted)) => (held, true, granted),
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     let _ = directory_handle.write(Handle::NULL);
-                    return Err(sd_err);
+                    return Err(sd_err.into());
                 }
                 Err(status) => {
                     let _ = directory_handle.write(Handle::NULL);
-                    return Err(status);
+                    return Err(status.into());
                 }
             }
         }
         Err(status) => {
             let _ = directory_handle.write(Handle::NULL);
-            return Err(status);
+            return Err(status.into());
         }
     };
     // Keep `held` (and any lookup `name_pin`) alive across reservation.
@@ -175,12 +175,12 @@ pub(crate) fn create_directory_object(
                     // (including `OBJ_PERMANENT`).
                     super::make_temporary_ref(&held);
                 }
-                return Err(status);
+                return Err(status.into());
             }
             Ok(if existed {
-                STATUS_OBJECT_NAME_EXISTS
+                NtSuccess::OBJECT_NAME_EXISTS
             } else {
-                STATUS_SUCCESS
+                NtSuccess::SUCCESS
             })
         }
         Err(status) => {
@@ -189,7 +189,7 @@ pub(crate) fn create_directory_object(
             }
             drop(held);
             let _ = directory_handle.write(Handle::NULL);
-            Err(status)
+            Err(status.into())
         }
     }
 }
@@ -213,10 +213,7 @@ fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
 /// object of another type has its name from the kernel code that made
 /// it, which takes it away again; making one temporary by handle stops
 /// the system by name: the ledger's "partial".
-pub(crate) fn make_temporary_object(
-    rq: &Requestor<'_>,
-    handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn make_temporary_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     const DELETE: u32 = 0x0001_0000;
     let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq)?;
     let body = held.body();
@@ -235,7 +232,7 @@ pub(crate) fn make_temporary_object(
             super::make_temporary(body);
         } else if object::has_name(body) {
             if rq.is_user() {
-                return Err(STATUS_NOT_IMPLEMENTED);
+                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
             }
             let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
                 .map(|c| c.unwrap_or('?'))
@@ -246,23 +243,22 @@ pub(crate) fn make_temporary_object(
             ));
         }
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtMakePermanentObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
 /// mark the named object referenced by `handle` permanent (`OBJ_PERMANENT`).
-pub(crate) fn make_permanent_object(
-    rq: &Requestor<'_>,
-    handle: Handle,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn make_permanent_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     if rq.is_user()
         && !crate::se::access::has_privilege_id(nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE, rq)
     {
-        return Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(
+            nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD
+        ));
     }
     let (held, _) = handle::reference_for(handle.as_u64(), None, 0, rq)?;
     super::make_permanent(&held);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtSetInformationObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntsetinformationobject):
@@ -273,14 +269,14 @@ pub(crate) fn set_information_object(
     object_information_class: u32,
     object_information: UserInBuf<'_>,
     object_information_length: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     const OBJECT_SESSION_INFORMATION: u32 = 5;
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
             if object_information_length < 2 || object_information.is_null() {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut flags = [0u8; 2];
             object_information.copy_to_slice(&mut flags)?;
@@ -292,13 +288,13 @@ pub(crate) fn set_information_object(
                 },
                 rq,
             );
-            if nt_success(st) { Ok(st) } else { Err(st) }
+            NtSuccess::from_status(st)
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
             handle::reference_for(handle.as_u64(), None, 0, rq)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -308,7 +304,7 @@ pub(crate) fn open_directory_object(
     directory_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -316,7 +312,7 @@ pub(crate) fn open_directory_object(
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let (found, granted) = match super::open_by_name_typed::<object::DirectoryBody>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -334,7 +330,7 @@ pub(crate) fn open_directory_object(
                     st as u32
                 );
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
@@ -348,7 +344,7 @@ pub(crate) fn open_directory_object(
         kernel_handle,
     )?;
     pending.publish_to(directory_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtOpenSymbolicLinkObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopensymboliclinkobject).
@@ -357,7 +353,7 @@ pub(crate) fn open_symbolic_link_object(
     link_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -365,7 +361,7 @@ pub(crate) fn open_symbolic_link_object(
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     // Opening a symbolic link itself always stops at the final link (`OBJ_OPENLINK`).
     let (found, granted) = match super::open_by_name_typed::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>(
@@ -384,7 +380,7 @@ pub(crate) fn open_symbolic_link_object(
                     st as u32
                 );
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
@@ -398,7 +394,7 @@ pub(crate) fn open_symbolic_link_object(
         kernel_handle,
     )?;
     pending.publish_to(link_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtQuerySymbolicLinkObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwquerysymboliclinkobject).
@@ -407,7 +403,7 @@ pub(crate) fn query_symbolic_link_object(
     link_handle: Handle,
     link_target: UserInOut<'_, UNICODE_STRING>,
     returned_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK, object::SymbolicLinkQuery>(
         link_handle,
         rq,
@@ -422,7 +418,7 @@ pub(crate) fn query_symbolic_link_object(
     let needed = (bytes_len + 2) as u32;
     returned_length.write_opt(needed)?;
     if usize::from(out_us.MaximumLength) < bytes_len {
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     if bytes_len > 0 {
         buf_out.copy_from_slice(nk_pod::as_bytes_slice(&target))?;
@@ -432,7 +428,7 @@ pub(crate) fn query_symbolic_link_object(
     }
     out_us.Length = bytes_len as u16;
     link_target_out.write_unicode_string(out_us)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `OBJECT_DIRECTORY_INFORMATION` (`ntifs.h`, 32 bytes on 64-bit Windows).
@@ -454,7 +450,7 @@ pub(crate) fn query_directory_object(
     restart_scan: u8,
     context: UserInOut<'_, u32>,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let dir =
         handle::lookup::<object::DirectoryBody, object::DirectoryQuery>(directory_handle, rq)?
             .into_inner();
@@ -476,15 +472,15 @@ pub(crate) fn query_directory_object(
         Ok(page) => page,
         Err(STATUS_NO_MORE_ENTRIES) => {
             let _ = return_length.write_opt(0u32);
-            return Err(STATUS_NO_MORE_ENTRIES);
+            return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
-        Err(st) => return Err(st),
+        Err(st) => return Err(st.into()),
     };
     if page.entries.is_empty() {
         if let Some(needed) = page.needed_if_empty {
             let _ = return_length.write_opt(needed);
         }
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     let chosen = page.entries.len();
     let str_bytes: usize = page
@@ -497,7 +493,7 @@ pub(crate) fn query_directory_object(
     let mut str_off = (chosen + 1) * rec_size;
     let base_va = buffer.addr();
     if base_va.checked_add(total).is_none() {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     for (i, entry) in page.entries.iter().enumerate() {
         let name = &entry.name;
@@ -534,9 +530,9 @@ pub(crate) fn query_directory_object(
     context_out.write(next_ctx)?;
     return_length.write_opt(total as u32)?;
     Ok(if page.has_more {
-        STATUS_MORE_ENTRIES
+        NtSuccess::MORE_ENTRIES
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -547,14 +543,14 @@ pub(crate) fn create_symbolic_link_object(
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     link_target: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let target = link_target.capture_unicode_string()?;
     let name = oa.name().map(|n| n.to_vec()).unwrap_or_default();
     if name.is_empty() || target.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
+        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
     }
     let sd = crate::se::assign_created_sd_from_oa(
         Some(&oa),
@@ -598,7 +594,7 @@ pub(crate) fn create_symbolic_link_object(
                     st as u32
                 );
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     drop(start);
@@ -623,19 +619,19 @@ pub(crate) fn create_symbolic_link_object(
             if !existed {
                 super::make_temporary_ref(&held);
             }
-            return Err(st);
+            return Err(st.into());
         }
     };
     if let Err(st) = pending.publish_to(link_handle) {
         if !existed {
             super::make_temporary_ref(&held);
         }
-        return Err(st);
+        return Err(st.into());
     }
     Ok(if existed {
-        STATUS_OBJECT_NAME_EXISTS
+        NtSuccess::OBJECT_NAME_EXISTS
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -655,7 +651,7 @@ pub(super) unsafe fn duplicate_object_in(
     handle_attributes: u32,
     options: u32,
     rq: &Requestor<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
@@ -670,7 +666,7 @@ pub(super) unsafe fn duplicate_object_in(
             // SAFETY: `src_proc` is a live `EPROCESS`.
             let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
         }
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     }
 
     let ty = obj.object_type();
@@ -711,7 +707,7 @@ pub(super) unsafe fn duplicate_object_in(
             if extra != 0 {
                 let granted_extra = check_object_sd(extra)?;
                 if (granted_extra & extra) != extra {
-                    return Err(STATUS_ACCESS_DENIED);
+                    return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
                 }
             }
             mapped
@@ -747,7 +743,7 @@ pub(super) unsafe fn duplicate_object_in(
         // SAFETY: `src_proc` is a live `EPROCESS`.
         let _ = unsafe { handle::close_in(src_proc, source_handle.as_u64(), rq) };
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtDuplicateObject`.
@@ -761,7 +757,7 @@ pub(crate) fn duplicate_object(
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let src_proc = handle::lookup::<
         crate::ps::process::Process,
         crate::ps::process::ProcessDupHandle,
@@ -802,7 +798,7 @@ pub(crate) fn query_object(
     mut information: UserOutBuf<'_>,
     length: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
@@ -817,10 +813,10 @@ pub(crate) fn query_object(
             buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
             return_length.write_opt(56u32)?;
             if length < 56 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             information.copy_from_slice(&buf)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         OBJECT_NAME_INFORMATION => {
             let name = held.query_name();
@@ -876,12 +872,12 @@ pub(crate) fn query_object(
                         str_va,
                     );
                     information.copy_from_slice(&trunc[..hdr_size + avail])?;
-                    return Err(STATUS_BUFFER_OVERFLOW);
+                    return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
                 }
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             information.copy_from_slice(&out)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         OBJECT_TYPE_INFORMATION => {
             // `PUBLIC_OBJECT_TYPE_INFORMATION`: 104 bytes header (`UNICODE_STRING` + 22 u32s) + UTF-16 name + NUL.
@@ -891,7 +887,7 @@ pub(crate) fn query_object(
             let total = hdr_size + name_bytes + 2;
             return_length.write_opt(total as u32)?;
             if (length as usize) < total {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let str_va = information
                 .addr()
@@ -908,7 +904,7 @@ pub(crate) fn query_object(
                 out[hdr_size + i * 2..hdr_size + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }
             information.copy_from_slice(&out)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         OBJECT_HANDLE_FLAG_INFORMATION => {
             // `OBJECT_HANDLE_FLAG_INFORMATION`: `{ Inherit: u8, ProtectFromClose: u8 }` (2 bytes).
@@ -918,12 +914,12 @@ pub(crate) fn query_object(
             ];
             return_length.write_opt(2u32)?;
             if length < 2 {
-                return Err(STATUS_INFO_LENGTH_MISMATCH);
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             information.copy_from_slice(&buf)?;
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
-        _ => Err(STATUS_INVALID_INFO_CLASS),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -956,14 +952,14 @@ pub(crate) fn allocate_reserve_object(
     memory_reserve_handle: UserOut<'_, Handle>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     reserve_type: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if reserve_type > 1 || memory_reserve_handle.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let oa = object_attributes.capture_oa()?;
     let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes());
     let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: newly created 16-byte reserve object body.
     unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
@@ -977,7 +973,7 @@ pub(crate) fn allocate_reserve_object(
     let pending =
         handle::PendingHandle::reserve_untyped(&held, 0x001F_0003, handle_attrs, kernel_handle)?;
     pending.publish_to(memory_reserve_handle)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 // ---- tests --------------------------------------------------------------

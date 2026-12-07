@@ -23,7 +23,9 @@ use crate::ke::{Rank, SpinLock, time};
 use crate::svc::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
 use nk_ex::uuid::{self, RPC_NT_UUID_LOCAL_ONLY, Sequencer};
 use nk_ntabi::ex::GUID;
-use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+};
 
 /// What this boot's UUIDs share.
 struct Identity {
@@ -72,7 +74,7 @@ pub(crate) fn allocate_uuids(
     range_out: UserOut<'_, u32>,
     sequence_out: UserOut<'_, u32>,
     mut seed_out: UserOutBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let now = uuid::timestamp(time::system_time());
     let (timestamp, sequence, node) = {
         let mut identity = IDENTITY.lock();
@@ -93,25 +95,25 @@ pub(crate) fn allocate_uuids(
     if !seed_out.is_null() {
         seed_out.copy_from_slice(&node)?;
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetUuidSeed`: set the 6-byte node identifier used for subsequent
 /// version-1 UUID allocations (`ExUuidCreate` / `NtAllocateUuids`).
 /// Restricted to kernel mode, `LocalSystem`, and `NetworkService`
 /// (`RpcEptMapper`).
-pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> NtResult {
     if rq.is_user() {
         let auth_id = crate::ke::thread::CurrentThread::get()
             .and_then(|t| t.effective_token())
             .map_or(0, |(tok, _)| tok.authentication_id());
         const NETWORK_SERVICE_LUID: u64 = 0x3E4;
         if auth_id != nk_se::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
     }
     if seed.is_null() {
-        return Err(STATUS_ACCESS_VIOLATION);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     let mut node = [0u8; 6];
     seed.copy_to_slice(&mut node)?;
@@ -125,7 +127,7 @@ pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> Result<N
         }
     });
     entry.node = node;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 // ---- tests --------------------------------------------------------------

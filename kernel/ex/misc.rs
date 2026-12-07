@@ -15,18 +15,18 @@ pub(crate) fn query_default_locale(
     _rq: &Requestor<'_>,
     _user_profile: u8,
     default_locale_id: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     default_locale_id.write(0x0409u32)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtQueryDefaultUILanguage`: return en-US (`0x0409`).
 pub(crate) fn query_default_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     language_id.write(0x0409u16)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetDefaultLocale`: accept default locale setting (NK stays en-US).
@@ -34,25 +34,22 @@ pub(crate) fn set_default_locale(
     _rq: &Requestor<'_>,
     _user_profile: u8,
     _default_locale_id: u32,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(STATUS_SUCCESS)
+) -> NtResult {
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtSetDefaultUILanguage`: accept default UI language setting (NK stays en-US).
-pub(crate) fn set_default_ui_language(
-    _rq: &Requestor<'_>,
-    _language_id: u16,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(STATUS_SUCCESS)
+pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, _language_id: u16) -> NtResult {
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtQueryInstallUILanguage`: return en-US (`0x0409`).
 pub(crate) fn query_install_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     language_id.write(0x0409u16)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtGetMUIRegistryInfo`: MUI language-pack registry info (none installed on NK,
@@ -62,17 +59,17 @@ pub(crate) fn get_mui_registry_info(
     _flags: u32,
     data_size: UserOut<'_, u32>,
     data: UserOutBuf<'_>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if !data_size.is_null() {
         let _initial_len = data.len_checked()?;
     }
     let _ = data_size.write_opt(0u32);
-    Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND))
 }
 
 /// `NtIsUILanguageComitted`: report UI language committed.
-pub(crate) fn is_ui_language_comitted(_rq: &Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(STATUS_SUCCESS)
+pub(crate) fn is_ui_language_comitted(_rq: &Requestor<'_>) -> NtResult {
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtInitializeNlsFiles`: map `\SystemRoot\System32\locale.nls` read-only into
@@ -84,7 +81,7 @@ pub(crate) fn initialize_nls_files(
     base_address: UserOut<'_, UserVa>,
     default_locale_id: UserOut<'_, u32>,
     default_casing_table_size: UserOut<'_, i64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     default_locale_id.write_opt(0x0409u32)?;
     let me = crate::ps::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
@@ -92,7 +89,7 @@ pub(crate) fn initialize_nls_files(
     let (base, size) = crate::ps::sysdll::map_locale_nls_into(&me)?;
     base_address.write_opt(UserVa::from_u64(base))?;
     default_casing_table_size.write_opt(size as i64)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtGetNlsSectionPtr`: map a read-only NLS section (code page `11`, sort
@@ -104,14 +101,14 @@ pub(crate) fn get_nls_section_ptr(
     _context_data: UserVa,
     section_pointer: UserOut<'_, UserVa>,
     section_size: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let me = crate::ps::process::CurrentProcess::get()
         .ok_or(STATUS_INVALID_PARAMETER)?
         .reference();
     let (base, size) = crate::ps::sysdll::map_nls_section_into(&me, nls_type, code_page)?;
     section_pointer.write_opt(UserVa::from_u64(base))?;
     section_size.write_opt(size)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtApphelpCacheControl`: shim cache query (no shims cached on NK).
@@ -119,23 +116,20 @@ pub(crate) fn apphelp_cache_control(
     _rq: &Requestor<'_>,
     _command: u32,
     _data: Unsupported,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Err(STATUS_NOT_FOUND)
+) -> NtResult {
+    Err(nk_ntabi::nt_err!(STATUS_NOT_FOUND))
 }
 
 /// `NtSerializeBoot`: synchronize native boot-time tools (`autochk.exe`).
-pub(crate) fn serialize_boot(_rq: &Requestor<'_>) -> Result<NTSTATUS, NTSTATUS> {
-    Ok(STATUS_SUCCESS)
+pub(crate) fn serialize_boot(_rq: &Requestor<'_>) -> NtResult {
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtAllocateLocallyUniqueId`: allocate a fresh monotonic `LUID`.
-pub(crate) fn allocate_locally_unique_id(
-    _rq: &Requestor<'_>,
-    luid: UserOut<'_, u64>,
-) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn allocate_locally_unique_id(_rq: &Requestor<'_>, luid: UserOut<'_, u64>) -> NtResult {
     let id = crate::se::token::allocate_luid();
     luid.write(id)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtVdmControl`: 16-bit VDM subsystem is unsupported on x86-64 Windows.
@@ -143,20 +137,20 @@ pub(crate) fn vdm_control(
     _rq: &Requestor<'_>,
     _service: u32,
     _service_data: Unsupported,
-) -> Result<NTSTATUS, NTSTATUS> {
-    Err(STATUS_NOT_SUPPORTED)
+) -> NtResult {
+    Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 
 /// `NtShutdownSystem`: require `SeShutdownPrivilege` for user-mode callers,
 /// flush dirty cache pages, and in OS-boot mode perform the requested shutdown
 /// action (`0 = ShutdownNoReboot` halt, `1 = ShutdownReboot` reset,
 /// `2 = ShutdownPowerOff` power off).
-pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> Result<NTSTATUS, NTSTATUS> {
+pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> NtResult {
     if action > 2 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if !crate::se::access::check_privilege(rq, nk_se::token::SE_SHUTDOWN_PRIVILEGE) {
-        return Err(STATUS_PRIVILEGE_NOT_HELD);
+        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     crate::cc::lazy::shutdown_flush();
     if crate::os_boot_active() {
@@ -168,7 +162,7 @@ pub(crate) fn shutdown_system(rq: &Requestor<'_>, action: u32) -> Result<NTSTATU
             _ => crate::hal::power_off_or_halt(),
         }
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// `NtRaiseHardError`: native-subsystem hard-error notification (no CSRSS
@@ -182,7 +176,7 @@ pub(crate) fn raise_hard_error<'s>(
     parameters: UserInBuf<'s>,
     _valid_response_options: u32,
     response: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     const RESPONSE_NOT_HANDLED: u32 = 6;
     let mut ps = [0usize; 4];
     let count = (number_of_parameters as usize).min(4);
@@ -254,5 +248,5 @@ pub(crate) fn raise_hard_error<'s>(
         msg_str.as_deref().unwrap_or("")
     );
     response.write_opt(RESPONSE_NOT_HANDLED)?;
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }

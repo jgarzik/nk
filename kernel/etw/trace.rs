@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES,
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
     STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_WMI_INSTANCE_NOT_FOUND,
 };
 
@@ -504,9 +504,9 @@ fn handle_logger_control<'s>(
     mut out_buf: UserOutBuf<'s>,
     out_len: u32,
     return_length: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let in_base_addr = in_buf.addr();
     let cap_in = (in_len as usize).min(16 * 1024);
@@ -533,7 +533,7 @@ fn handle_logger_control<'s>(
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_admin = caller_can_control_etw(rq);
     if operation == ETW_START_LOGGER && !is_admin {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let mut to_signal = Vec::new();
     let mut dropped_consumers = Vec::new();
@@ -688,10 +688,10 @@ fn handle_logger_control<'s>(
             let mut g = TRACE_STATE.lock();
             g.sessions.retain(|s| s.logger_id != id);
         }
-        return Err(st);
+        return Err(st.into());
     }
     let _ = return_length.write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX));
-    Ok(status)
+    NtSuccess::from_status(status)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeConnectCode = 11)`.
@@ -702,12 +702,12 @@ fn handle_realtime_connect(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(STATUS_BUFFER_TOO_SMALL);
+        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
     let mut ctx = in_buf.capture_bytes(REALTIME_CONNECT_SIZE)?;
     let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
@@ -734,7 +734,7 @@ fn handle_realtime_connect(
         || reserve_size > MAX_RESERVE_SIZE
         || !valid_user_range(reserve_ptr, u64::from(reserve_size), 4096)
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let total_pages = u64::from(reserve_size) / 4096;
     let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
@@ -742,7 +742,7 @@ fn handle_realtime_connect(
         || (list_head_ptr != 0 && !valid_user_range(list_head_ptr, 8, 8))
         || (buf_cnt_ptr != 0 && !valid_user_range(buf_cnt_ptr, 4, 4))
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
 
     let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
@@ -768,17 +768,17 @@ fn handle_realtime_connect(
         let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
+            return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
         };
         if !is_admin && sess.owner_pid != pid {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         if g.consumers.len() >= MAX_CONSUMERS {
             drop(g);
             drop((disconnect_event, data_available_event));
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
     }
 
@@ -793,7 +793,7 @@ fn handle_realtime_connect(
         delivery: Arc::clone(&delivery),
     })) else {
         drop((disconnect_event, data_available_event));
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
@@ -809,7 +809,7 @@ fn handle_realtime_connect(
         Ok(p) => p,
         Err(st) => {
             drop((obj_ref, disconnect_event, data_available_event));
-            return Err(st);
+            return Err(st.into());
         }
     };
     let connect_handle = pending.handle().as_u64();
@@ -825,7 +825,7 @@ fn handle_realtime_connect(
     // neither a live handle nor a consumer entry.
     if let Err(st) = out_buf.copy_from_slice(&ctx) {
         drop((pending, obj_ref, disconnect_event, data_available_event));
-        return Err(st);
+        return Err(st.into());
     }
 
     let proc_ptr = crate::ps::process::current_ptr();
@@ -879,7 +879,7 @@ fn handle_realtime_connect(
     };
     if let Err((st, p, d, a)) = insert_res {
         drop((pending, obj_ref, p, d, a));
-        return Err(st);
+        return Err(st.into());
     }
     if let Err(st) = pending.publish() {
         let removed = {
@@ -890,11 +890,11 @@ fn handle_realtime_connect(
                 .map(|i| g.consumers.swap_remove(i))
         };
         drop((removed, obj_ref));
-        return Err(st);
+        return Err(st.into());
     }
     drop(obj_ref);
     let _ = return_length.write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX));
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(EtwRealtimeDisconnectConsumerByHandle = 14)`.
@@ -903,9 +903,9 @@ fn handle_realtime_disconnect(
     in_buf: UserInBuf<'_>,
     in_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || in_len < 8 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ch = in_buf.read::<u64>()?;
     let obj = handle::lookup::<EtwConsumerObject, handle::NoAccess>(
@@ -960,7 +960,7 @@ fn handle_realtime_disconnect(
         signal_events(to_signal);
     }
     let _ = return_length.write_opt(0u32);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 27)`: bind the calling process's ETW
@@ -970,9 +970,9 @@ fn handle_register_proc_event(
     in_buf: UserInBuf<'_>,
     in_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || in_len < 4 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let ev_h = if in_len >= 8 {
         in_buf.read::<u64>()?
@@ -1004,14 +1004,14 @@ fn handle_register_proc_event(
         Ok(w) => w,
         Err((st, ev)) => {
             drop(ev);
-            return Err(st);
+            return Err(st.into());
         }
     };
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
     }
     let _ = return_length.write_opt(0u32);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 15)`: register a user-mode ETW provider GUID.
@@ -1022,13 +1022,13 @@ fn handle_register_um_guid(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null()
         || out_buf.is_null()
         || (in_len as usize) < 24
         || (out_len as usize) < REGISTER_GUID_SIZE
     {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
     let in_bytes = in_buf.capture_bytes(copy_in)?;
@@ -1039,7 +1039,7 @@ fn handle_register_um_guid(
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
 
     let Some(obj_ref) = object::create_in_place(object::InitValue(EtwRegObject { reg_id })) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
 
     let kernel_handle = handle::is_kernel_handle_open(rq, 0);
@@ -1057,7 +1057,7 @@ fn handle_register_um_guid(
     let existing_enable = {
         let g = TRACE_STATE.read();
         if g.regs.len() >= MAX_REGS {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         g.enables
             .iter()
@@ -1097,7 +1097,7 @@ fn handle_register_um_guid(
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
         if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+            return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
         }
         g.regs.push(UserRegEntry {
             reg_id,
@@ -1163,13 +1163,13 @@ fn handle_register_um_guid(
         if let Some(i) = g.regs.iter().position(|r| r.reg_id == reg_id) {
             g.regs.swap_remove(i);
         }
-        return Err(st);
+        return Err(st.into());
     }
     if let Some(ev) = wake_ev {
         signal_events(alloc::vec![ev]);
     }
     let _ = return_length.write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX));
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Handle `NtTraceControl(op = 16)`: dequeue the next pending ETW notification
@@ -1178,7 +1178,7 @@ fn handle_receive_notification(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     enum Dequeue {
         Empty,
@@ -1213,11 +1213,11 @@ fn handle_receive_notification(
     let (pkt, more) = match res {
         Dequeue::Empty => {
             let _ = return_length.write_opt(0u32);
-            return Err(STATUS_NO_MORE_ENTRIES);
+            return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
         }
         Dequeue::TooSmall(need) => {
             let _ = return_length.write_opt(need);
-            return Err(STATUS_BUFFER_TOO_SMALL);
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         Dequeue::Packet(p, m) => (p, m),
     };
@@ -1234,13 +1234,13 @@ fn handle_receive_notification(
         if let Some(ev) = wake {
             signal_events(alloc::vec![ev]);
         }
-        return Err(st);
+        return Err(st.into());
     }
     let _ = return_length.write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX));
     Ok(if more {
-        STATUS_MORE_ENTRIES
+        NtSuccess::MORE_ENTRIES
     } else {
-        STATUS_SUCCESS
+        NtSuccess::SUCCESS
     })
 }
 
@@ -1253,9 +1253,9 @@ fn handle_send_notification(
     mut out_buf: UserOutBuf<'_>,
     out_len: u32,
     return_length: UserOut<'_, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if in_buf.is_null() || (in_len as usize) < NOTIFICATION_HEADER_SIZE {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let cap_in = (in_len as usize).min(16 * 1024);
     let in_bytes = in_buf.capture_bytes(cap_in)?;
@@ -1288,12 +1288,12 @@ fn handle_send_notification(
             let is_admin = caller_can_control_etw(rq);
             let mut g = TRACE_STATE.lock();
             let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
-                return Err(STATUS_WMI_INSTANCE_NOT_FOUND);
+                return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
             };
             // Modifying session provider enables / injecting ETW notifications
             // requires ETW control privileges or session ownership.
             if !is_admin && sess.owner_pid != pid_caller {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             if is_enabled == 0 {
                 g.enables
@@ -1310,7 +1310,7 @@ fn handle_send_notification(
                 slot.match_all = match_all;
             } else {
                 if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
                 }
                 g.enables.push(EnableEntry {
                     guid: dest_guid,
@@ -1403,7 +1403,7 @@ fn handle_send_notification(
         0u32
     };
     let _ = return_length.write_opt(copy_out);
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// Snapshot of a real-time consumer target for per-consumer locked delivery.
@@ -1607,7 +1607,7 @@ pub(crate) fn trace_control<'s>(
     mut out_buf: UserOutBuf<'s>,
     out_len: u32,
     return_length: UserOut<'s, u32>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     match operation {
         ETW_START_LOGGER | ETW_STOP_LOGGER | ETW_QUERY_LOGGER | ETW_UPDATE_LOGGER
         | ETW_FLUSH_LOGGER => handle_logger_control(
@@ -1631,7 +1631,7 @@ pub(crate) fn trace_control<'s>(
         ETW_RECEIVE_NOTIFICATION => handle_receive_notification(out_buf, out_len, return_length),
         ETW_SEND_NOTIFICATION => {
             if !caller_can_control_etw(rq) {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
             handle_send_notification(rq, in_buf, in_len, out_buf, out_len, return_length)
         }
@@ -1639,15 +1639,15 @@ pub(crate) fn trace_control<'s>(
         ETW_GET_MAX_LOGGERS => {
             if out_buf.is_null() || out_len < 4 {
                 let _ = return_length.write_opt(4u32);
-                return Err(STATUS_BUFFER_TOO_SMALL);
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }
             out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
             let _ = return_length.write_opt(4u32);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
         _ => {
             let _ = return_length.write_opt(0u32);
-            Ok(STATUS_SUCCESS)
+            Ok(NtSuccess::SUCCESS)
         }
     }
 }
@@ -1660,9 +1660,9 @@ pub(crate) fn trace_event<'s>(
     flags: u32,
     field_size: u32,
     fields: UserInBuf<'s>,
-) -> Result<NTSTATUS, NTSTATUS> {
+) -> NtResult {
     if fields.is_null() || field_size == 0 || field_size > 65536 {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let raw = fields.capture_all()?;
 
@@ -1688,7 +1688,7 @@ pub(crate) fn trace_event<'s>(
     // followed by the concatenated user payload.
     let (provider_guid, event_record) = if (flags & 0x300) == 0x300 && raw.len() >= 0x60 {
         let Some(guid) = guid_from_reg else {
-            return Ok(STATUS_SUCCESS);
+            return Ok(NtSuccess::SUCCESS);
         };
         let ud_count = read_u32_le(&raw, 0x54) as usize;
         let ud_ptr = usize::try_from(read_u64_le(&raw, 0x58)).unwrap_or(0);
@@ -1743,7 +1743,7 @@ pub(crate) fn trace_event<'s>(
         rec[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
         (guid, rec)
     } else {
-        return Ok(STATUS_SUCCESS);
+        return Ok(NtSuccess::SUCCESS);
     };
 
     // SAFETY: null frequency pointer is permitted.
@@ -1757,7 +1757,7 @@ pub(crate) fn trace_event<'s>(
             .map(|e| e.logger_id)
             .collect();
         if enabled_loggers.is_empty() {
-            return Ok(STATUS_SUCCESS);
+            return Ok(NtSuccess::SUCCESS);
         }
         let mut out = Vec::new();
         for lid in enabled_loggers {
@@ -1794,7 +1794,7 @@ pub(crate) fn trace_event<'s>(
     for t in &targets {
         deliver_to_consumer(t, &event_record, qpc);
     }
-    Ok(STATUS_SUCCESS)
+    Ok(NtSuccess::SUCCESS)
 }
 
 #[allow(dead_code)]
