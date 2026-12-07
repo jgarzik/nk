@@ -455,44 +455,43 @@ pub(crate) fn query_directory_object(
     context: UserInOut<'_, u32>,
     return_length: UserOut<'_, u32>,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let held =
-        handle::lookup::<object::DirectoryBody, object::DirectoryQuery>(directory_handle, rq)?;
+    let dir =
+        handle::lookup::<object::DirectoryBody, object::DirectoryQuery>(directory_handle, rq)?
+            .into_inner();
     let (start_idx, context_out) = if restart_scan != 0 {
         (0usize, context.into_out())
     } else {
         let (c, out) = context.read_for_write()?;
         (c as usize, out)
     };
-    let entries = super::list_directory(held.as_ptr().cast())?;
-    if start_idx >= entries.len() {
-        let _ = return_length.write_opt(0u32);
-        return Err(STATUS_NO_MORE_ENTRIES);
-    }
-
     let rec_size = size_of::<ObjectDirectoryInformation>();
     let avail = length as usize;
-    let mut chosen = 0usize;
-    let mut str_bytes = 0usize;
-    for entry in entries.iter().skip(start_idx) {
-        let entry_str = (entry.name.len() + 1) * 2 + (entry.type_name.len() + 1) * 2;
-        let next_total = (chosen + 2) * rec_size + str_bytes + entry_str;
-        if next_total > avail {
-            break;
+    let page = match super::list_directory_page(
+        &dir,
+        start_idx,
+        rec_size,
+        avail,
+        return_single_entry != 0,
+    ) {
+        Ok(page) => page,
+        Err(STATUS_NO_MORE_ENTRIES) => {
+            let _ = return_length.write_opt(0u32);
+            return Err(STATUS_NO_MORE_ENTRIES);
         }
-        chosen += 1;
-        str_bytes += entry_str;
-        if return_single_entry != 0 {
-            break;
+        Err(st) => return Err(st),
+    };
+    if page.entries.is_empty() {
+        if let Some(needed) = page.needed_if_empty {
+            let _ = return_length.write_opt(needed);
         }
-    }
-    if chosen == 0 {
-        let entry = &entries[start_idx];
-        let needed =
-            (2 * rec_size + (entry.name.len() + 1) * 2 + (entry.type_name.len() + 1) * 2) as u32;
-        let _ = return_length.write_opt(needed);
         return Err(STATUS_BUFFER_TOO_SMALL);
     }
-
+    let chosen = page.entries.len();
+    let str_bytes: usize = page
+        .entries
+        .iter()
+        .map(|e| (e.name.len() + 1) * 2 + (e.type_name.len() + 1) * 2)
+        .sum();
     let total = (chosen + 1) * rec_size + str_bytes;
     let mut out = crate::rt::try_zeroed_bytes(total)?;
     let mut str_off = (chosen + 1) * rec_size;
@@ -500,7 +499,7 @@ pub(crate) fn query_directory_object(
     if base_va.checked_add(total).is_none() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    for (i, entry) in entries.iter().skip(start_idx).take(chosen).enumerate() {
+    for (i, entry) in page.entries.iter().enumerate() {
         let name = &entry.name;
         let ty = &entry.type_name;
         let name_bytes = name.len() * 2;
@@ -534,7 +533,7 @@ pub(crate) fn query_directory_object(
     let next_ctx = (start_idx + chosen) as u32;
     context_out.write(next_ctx)?;
     return_length.write_opt(total as u32)?;
-    Ok(if start_idx + chosen < entries.len() {
+    Ok(if page.has_more {
         STATUS_MORE_ENTRIES
     } else {
         STATUS_SUCCESS

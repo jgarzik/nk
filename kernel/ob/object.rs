@@ -3434,7 +3434,7 @@ impl<T> ObRef<T> {
 impl ObRef<DirectoryBody> {
     /// Snapshot the entries of this namespace directory object.
     pub fn list_entries(&self) -> Result<alloc::vec::Vec<super::DirectoryEntry>, NTSTATUS> {
-        super::list_directory(self.body)
+        super::list_directory(self)
     }
 }
 

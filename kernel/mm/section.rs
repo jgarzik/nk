@@ -22,9 +22,9 @@
 //! freed by [`reap`].
 
 use super::pfn::{self, Guard, PfnLock};
+use super::pool::PoolArc;
 use super::{PAGE_SIZE, pool};
 use crate::ob::object::{self, ObRef, SECTION_TYPE};
-use alloc::sync::Arc;
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
@@ -401,7 +401,7 @@ pub struct ImageControlArea {
     /// Active mapped user views of this image section.
     pub mapped_views: LockedCell<u64, PfnLock>,
     /// Shared `ImageBacking` kept alive while this image control area lives.
-    backing: Arc<super::view::ImageBacking>,
+    backing: PoolArc<super::view::ImageBacking>,
     pub flags: LockedCell<u32, PfnLock>,
     next: LockedCell<*mut ImageControlArea, PfnLock>,
 }
@@ -902,11 +902,11 @@ pub(super) unsafe fn user_section<'a>(
 }
 
 /// Return the existing live `ImageControlArea` for `file` (incrementing its
-/// `section_refs` and cloning its `Arc<ImageBacking>`), or `None` if the file
+/// `section_refs` and cloning its `PoolArc<ImageBacking>`), or `None` if the file
 /// has no attached `ImageSectionObject`.
 pub(super) fn reuse_image_section(
     file: &ObRef<FILE_OBJECT>,
-) -> Option<(IcaRef, Arc<super::view::ImageBacking>)> {
+) -> Option<(IcaRef, PoolArc<super::view::ImageBacking>)> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -918,7 +918,7 @@ pub(super) fn reuse_image_section(
             return None;
         }
         ica.section_refs.update(g, |r| r + 1);
-        Some((AreaRef(NonNull::from(ica)), Arc::clone(&ica.backing)))
+        Some((AreaRef(NonNull::from(ica)), ica.backing.clone()))
     })?
 }
 
@@ -927,8 +927,8 @@ pub(super) fn reuse_image_section(
 /// `(ica, backing)` with `ica.section_refs` incremented by 1 for the new section.
 pub(super) fn attach_image_section(
     file: &ObRef<FILE_OBJECT>,
-    backing: Arc<super::view::ImageBacking>,
-) -> Result<(Option<IcaRef>, Arc<super::view::ImageBacking>), NTSTATUS> {
+    backing: PoolArc<super::view::ImageBacking>,
+) -> Result<(Option<IcaRef>, PoolArc<super::view::ImageBacking>), NTSTATUS> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -947,7 +947,7 @@ pub(super) fn attach_image_section(
         // SAFETY: guarded by `pfn::PFN`.
         let existing = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
         if existing.is_null() {
-            let stored_backing = Arc::clone(&backing);
+            let stored_backing = backing.clone();
             // SAFETY: `fresh` is exclusively ours until published in `sop`.
             let ica = unsafe {
                 (&raw mut (*fresh).sop).write(sop);
@@ -965,7 +965,7 @@ pub(super) fn attach_image_section(
             // SAFETY: live under `pfn::PFN`.
             let ica = unsafe { &*existing };
             ica.section_refs.update(&mut g, |r| r + 1);
-            let arc = Arc::clone(&ica.backing);
+            let arc = ica.backing.clone();
             (
                 // SAFETY: `existing` was checked non-null above.
                 AreaRef(unsafe { NonNull::new_unchecked(existing) }),
@@ -983,11 +983,11 @@ pub(super) fn attach_image_section(
     Ok((Some(ica_ref), chosen_backing))
 }
 
-/// Clone the `Arc<ImageBacking>` attached to `file`'s `ImageSectionObject`
+/// Clone the `PoolArc<ImageBacking>` attached to `file`'s `ImageSectionObject`
 /// without altering `section_refs` (for `MmPrefetchPages` on image sections).
 pub(super) fn clone_image_backing(
     file: &ObRef<FILE_OBJECT>,
-) -> Option<Arc<super::view::ImageBacking>> {
+) -> Option<PoolArc<super::view::ImageBacking>> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -998,7 +998,7 @@ pub(super) fn clone_image_backing(
     if ica.flags.read(&g) & flag::BEING_DELETED != 0 {
         return None;
     }
-    Some(Arc::clone(&ica.backing))
+    Some(ica.backing.clone())
 }
 
 /// Increment or decrement `mapped_views` on an `ImageControlArea`.

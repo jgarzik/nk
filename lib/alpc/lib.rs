@@ -538,6 +538,10 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.pending
             .try_reserve(1)
             .map_err(|_| AlpcError::NoMemory)?;
+        {
+            let c = self.port_mut(conn_port).ok_or(AlpcError::InvalidPort)?;
+            c.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        }
 
         let client_id = self.alloc_port_id();
         let msg_id = self.alloc_msg_id();
@@ -578,7 +582,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             outcome: None,
         });
 
-        let c = self.port_mut(conn_port).expect("validated above");
+        let c = self.port_mut(conn_port).ok_or(AlpcError::InvalidPort)?;
         let conn_iocp = c.iocp.clone();
         let conn_cb = c.callback.clone();
         c.sequence_no = c.sequence_no.wrapping_add(1);
@@ -703,6 +707,9 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 // Asynchronous connection refusal: deliver `LPC_PORT_CLOSED`
                 // directly into `client_port`'s inbox before marking it
                 // disconnected so the client receives the refusal via IOCP/inbox.
+                if let Some(cp) = self.port_mut(client_port) {
+                    cp.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+                }
                 self.pending.swap_remove(slot_idx);
                 let mut wake = Wake::none();
                 if let Some(cp) = self.port_mut(client_port) {
@@ -767,6 +774,12 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         };
         let server_comm = self.alloc_port_id();
         self.ports.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        if !is_sync
+            && let Some(cp) = self.port_mut(client_port)
+            && !cp.disconnected
+        {
+            cp.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        }
         self.ports.push(PortState {
             id: server_comm,
             role: PortRole::ServerComm {
@@ -920,15 +933,16 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 }
             };
             {
-                let d = self.port(deliver_port).ok_or(AlpcError::Disconnected)?;
+                let d = self.port_mut(deliver_port).ok_or(AlpcError::Disconnected)?;
                 if d.disconnected {
                     return Err(AlpcError::Disconnected);
                 }
+                d.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
             }
             let slot = self.pending.swap_remove(slot_idx);
             let taken_handle = handle.take();
             let taken_sender = core::mem::take(sender);
-            let d = self.port_mut(deliver_port).expect("validated above");
+            let d = self.port_mut(deliver_port).ok_or(AlpcError::Disconnected)?;
             let dest_iocp = d.iocp.clone();
             let dest_cb = d.callback.clone();
             d.sequence_no = d.sequence_no.wrapping_add(1);
@@ -1186,6 +1200,16 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 .map_err(|_| AlpcError::NoMemory)?;
         }
 
+        if expects_reply {
+            self.pending
+                .try_reserve(1)
+                .map_err(|_| AlpcError::NoMemory)?;
+        }
+        {
+            let d = self.port_mut(dest_port).ok_or(AlpcError::InvalidPort)?;
+            d.inbox.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        }
+
         let msg_id = self.alloc_msg_id();
         let eff_type = if (msg_type & 0xFF) != 0 {
             msg_type
@@ -1214,7 +1238,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             });
         }
 
-        let d = self.port_mut(dest_port).expect("validated above");
+        let d = self.port_mut(dest_port).ok_or(AlpcError::InvalidPort)?;
         let dest_iocp = d.iocp.clone();
         let dest_cb = d.callback.clone();
         d.sequence_no = d.sequence_no.wrapping_add(1);
@@ -1344,17 +1368,24 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
         let mut dropped_handles = Vec::new();
         let mut dropped_senders = Vec::new();
-        if let Some((p_idx, m_pos)) = inbox_loc
-            && let Some(removed) = self.ports[p_idx].inbox.remove(m_pos)
-        {
-            self.ports[p_idx].queued_bytes = self.ports[p_idx]
-                .queued_bytes
-                .saturating_sub(removed.payload.len());
-            if let Some(ht) = removed.handle {
-                dropped_handles.push(ht);
+        if let Some((p_idx, m_pos)) = inbox_loc {
+            let extra_len = self.ports[p_idx].inbox[m_pos].extra_handles.len();
+            dropped_handles
+                .try_reserve(1 + extra_len)
+                .map_err(|_| AlpcError::NoMemory)?;
+            dropped_senders
+                .try_reserve(1)
+                .map_err(|_| AlpcError::NoMemory)?;
+            if let Some(removed) = self.ports[p_idx].inbox.remove(m_pos) {
+                self.ports[p_idx].queued_bytes = self.ports[p_idx]
+                    .queued_bytes
+                    .saturating_sub(removed.payload.len());
+                if let Some(ht) = removed.handle {
+                    dropped_handles.push(ht);
+                }
+                dropped_handles.extend(removed.extra_handles);
+                dropped_senders.push(removed.sender);
             }
-            dropped_handles.extend(removed.extra_handles);
-            dropped_senders.push(removed.sender);
         }
         if let Some(s_idx) = pending_idx {
             if !self.pending[s_idx].is_sync {
@@ -1399,13 +1430,18 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             p.role
         };
 
+        // Pre-reserve teardown wakes best-effort so port teardown never aborts
+        // on pool exhaustion.
+        let _ = wakes.try_reserve(self.pending.len().saturating_add(2));
         // Wake any receive-only waiter blocked on `port_id` itself.
-        wakes.push(Wake {
-            port: Some(port_id),
-            iocp: None,
-            callback: None,
-            waiter: None,
-        });
+        if wakes.try_reserve(1).is_ok() {
+            wakes.push(Wake {
+                port: Some(port_id),
+                iocp: None,
+                callback: None,
+                waiter: None,
+            });
+        }
 
         // Wake all waiters waiting on replies from `port_id` (or its peer).
         // Remove async slots immediately so they cannot leak, and notify their
@@ -1419,24 +1455,30 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             {
                 if !self.pending[i].is_sync {
                     let slot = self.pending.swap_remove(i);
-                    if !async_wake_ports.contains(&slot.waiter_port) {
+                    if !async_wake_ports.contains(&slot.waiter_port)
+                        && async_wake_ports.try_reserve(1).is_ok()
+                    {
                         async_wake_ports.push(slot.waiter_port);
                     }
                     continue;
                 }
                 self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                 let w = self.pending[i].waiter.take();
-                wakes.push(Wake {
-                    port: None,
-                    iocp: None,
-                    callback: None,
-                    waiter: w,
-                });
+                if wakes.try_reserve(1).is_ok() {
+                    wakes.push(Wake {
+                        port: None,
+                        iocp: None,
+                        callback: None,
+                        waiter: w,
+                    });
+                }
             }
             i += 1;
         }
         for wp in async_wake_ports {
-            if let Some(p) = self.port(wp) {
+            if let Some(p) = self.port(wp)
+                && wakes.try_reserve(1).is_ok()
+            {
                 wakes.push(Wake {
                     port: Some(wp),
                     iocp: p.iocp.clone(),
@@ -1460,16 +1502,19 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                     && let Some(sp) = self.port_mut(sp_id)
                 {
                     sp.disconnected = true;
-                    wakes.push(Wake {
-                        port: Some(sp_id),
-                        iocp: None,
-                        callback: None,
-                        waiter: None,
-                    });
+                    if wakes.try_reserve(1).is_ok() {
+                        wakes.push(Wake {
+                            port: Some(sp_id),
+                            iocp: None,
+                            callback: None,
+                            waiter: None,
+                        });
+                    }
                 }
                 let msg_id = self.alloc_msg_id();
                 if let Some(c) = self.port_mut(conn)
                     && !c.disconnected
+                    && c.inbox.try_reserve(1).is_ok()
                 {
                     c.sequence_no = c.sequence_no.wrapping_add(1);
                     let seq = c.sequence_no;
@@ -1494,23 +1539,27 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                         extra_handles: Vec::new(),
                         sender: S::default(),
                     });
-                    wakes.push(Wake {
-                        port: Some(conn),
-                        iocp,
-                        callback: cb,
-                        waiter: None,
-                    });
+                    if wakes.try_reserve(1).is_ok() {
+                        wakes.push(Wake {
+                            port: Some(conn),
+                            iocp,
+                            callback: cb,
+                            waiter: None,
+                        });
+                    }
                 }
             }
             PortRole::ServerComm { peer, .. } => {
                 if let Some(cp) = self.port_mut(peer) {
                     cp.disconnected = true;
-                    wakes.push(Wake {
-                        port: Some(peer),
-                        iocp: None,
-                        callback: None,
-                        waiter: None,
-                    });
+                    if wakes.try_reserve(1).is_ok() {
+                        wakes.push(Wake {
+                            port: Some(peer),
+                            iocp: None,
+                            callback: None,
+                            waiter: None,
+                        });
+                    }
                 }
                 // Wake/fail any client threads waiting on pending synchronous or
                 // asynchronous requests sent through this server comm port.
@@ -1528,16 +1577,21 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                         }
                         self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                         let w = self.pending[i].waiter.take();
-                        wakes.push(Wake {
-                            port: None,
-                            iocp: None,
-                            callback: None,
-                            waiter: w,
-                        });
+                        if wakes.try_reserve(1).is_ok() {
+                            wakes.push(Wake {
+                                port: None,
+                                iocp: None,
+                                callback: None,
+                                waiter: w,
+                            });
+                        }
                     }
                     i += 1;
                 }
-                if async_peer_wake && let Some(cp) = self.port(peer) {
+                if async_peer_wake
+                    && let Some(cp) = self.port(peer)
+                    && wakes.try_reserve(1).is_ok()
+                {
                     wakes.push(Wake {
                         port: Some(peer),
                         iocp: cp.iocp.clone(),
@@ -1555,13 +1609,17 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                             if conn == port_id =>
                         {
                             p.disconnected = true;
-                            child_peers.push(p.id);
-                            wakes.push(Wake {
-                                port: Some(p.id),
-                                iocp: None,
-                                callback: None,
-                                waiter: None,
-                            });
+                            if child_peers.try_reserve(1).is_ok() {
+                                child_peers.push(p.id);
+                            }
+                            if wakes.try_reserve(1).is_ok() {
+                                wakes.push(Wake {
+                                    port: Some(p.id),
+                                    iocp: None,
+                                    callback: None,
+                                    waiter: None,
+                                });
+                            }
                         }
                         _ => {}
                     }
@@ -1574,24 +1632,30 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                     {
                         if !self.pending[i].is_sync {
                             let slot = self.pending.swap_remove(i);
-                            if !async_child_wakes.contains(&slot.waiter_port) {
+                            if !async_child_wakes.contains(&slot.waiter_port)
+                                && async_child_wakes.try_reserve(1).is_ok()
+                            {
                                 async_child_wakes.push(slot.waiter_port);
                             }
                             continue;
                         }
                         self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
                         let w = self.pending[i].waiter.take();
-                        wakes.push(Wake {
-                            port: None,
-                            iocp: None,
-                            callback: None,
-                            waiter: w,
-                        });
+                        if wakes.try_reserve(1).is_ok() {
+                            wakes.push(Wake {
+                                port: None,
+                                iocp: None,
+                                callback: None,
+                                waiter: w,
+                            });
+                        }
                     }
                     i += 1;
                 }
                 for wp in async_child_wakes {
-                    if let Some(p) = self.port(wp) {
+                    if let Some(p) = self.port(wp)
+                        && wakes.try_reserve(1).is_ok()
+                    {
                         wakes.push(Wake {
                             port: Some(wp),
                             iocp: p.iocp.clone(),
@@ -1609,11 +1673,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     /// inbox (e.g. when `write_port_message` returned `STATUS_BUFFER_TOO_SMALL`
     /// so the caller can retry with a larger buffer without losing the message).
     /// Returns `None` on success, or `Some(msg)` if `port_id` no
-    /// longer exists.
+    /// longer exists or queue reservation fails.
     pub fn requeue_front(&mut self, port_id: PortId, msg: Message<S, H>) -> Option<Message<S, H>> {
         let Some(p) = self.port_mut(port_id) else {
             return Some(msg);
         };
+        if p.inbox.try_reserve(1).is_err() {
+            return Some(msg);
+        }
         p.queued_bytes = p.queued_bytes.saturating_add(msg.payload.len());
         p.inbox.push_front(msg);
         None
@@ -1632,12 +1699,19 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         let mut dropped_callback = None;
         let meta = if let Some(pos) = self.ports.iter().position(|p| p.id == port_id) {
             let mut removed = self.ports.swap_remove(pos);
+            let _ = dropped_senders.try_reserve(removed.inbox.len());
             while let Some(msg) = removed.inbox.pop_front() {
-                if let Some(ht) = msg.handle {
+                if let Some(ht) = msg.handle
+                    && dropped_handles.try_reserve(1).is_ok()
+                {
                     dropped_handles.push(ht);
                 }
-                dropped_handles.extend(msg.extra_handles);
-                dropped_senders.push(msg.sender);
+                if dropped_handles.try_reserve(msg.extra_handles.len()).is_ok() {
+                    dropped_handles.extend(msg.extra_handles);
+                }
+                if dropped_senders.try_reserve(1).is_ok() {
+                    dropped_senders.push(msg.sender);
+                }
             }
             dropped_iocp = removed.iocp.take();
             dropped_callback = removed.callback.take();
@@ -1652,15 +1726,23 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 && (self.pending[i].outcome.is_some() || !self.pending[i].is_sync)
             {
                 let slot = self.pending.swap_remove(i);
-                if let Some(w) = slot.waiter {
+                if let Some(w) = slot.waiter
+                    && dropped_waiters.try_reserve(1).is_ok()
+                {
                     dropped_waiters.push(w);
                 }
                 if let Some(ReplyOutcome::Replied(msg)) = slot.outcome {
-                    if let Some(ht) = msg.handle {
+                    if let Some(ht) = msg.handle
+                        && dropped_handles.try_reserve(1).is_ok()
+                    {
                         dropped_handles.push(ht);
                     }
-                    dropped_handles.extend(msg.extra_handles);
-                    dropped_senders.push(msg.sender);
+                    if dropped_handles.try_reserve(msg.extra_handles.len()).is_ok() {
+                        dropped_handles.extend(msg.extra_handles);
+                    }
+                    if dropped_senders.try_reserve(1).is_ok() {
+                        dropped_senders.push(msg.sender);
+                    }
                 }
             } else {
                 i += 1;

@@ -15,6 +15,7 @@ use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
 use crate::ke::wait;
 use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
@@ -95,7 +96,10 @@ fn create_event_core(
             }
             (
                 oa.root(),
-                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                match oa.name() {
+                    Some(n) => crate::rt::try_clone_slice(n)?,
+                    None => Vec::new(),
+                },
                 oa.attributes(),
             )
         }
@@ -438,7 +442,10 @@ pub(crate) fn create_mutant(
             }
             (
                 oa.root(),
-                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                match oa.name() {
+                    Some(n) => crate::rt::try_clone_slice(n)?,
+                    None => Vec::new(),
+                },
                 oa.attributes(),
             )
         }
@@ -689,7 +696,10 @@ pub(crate) fn create_semaphore(
             }
             (
                 oa.root(),
-                oa.name().map(|n| n.to_vec()).unwrap_or_default(),
+                match oa.name() {
+                    Some(n) => crate::rt::try_clone_slice(n)?,
+                    None => Vec::new(),
+                },
                 oa.attributes(),
             )
         }

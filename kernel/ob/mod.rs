@@ -482,32 +482,92 @@ pub struct DirectoryEntry {
     pub type_name: Vec<u16>,
 }
 
-/// Snapshot `(entry_name_utf16, type_name_utf16)` for every entry currently in
-/// the namespace directory object `dir_body` (used by `NtQueryDirectoryObject`).
-pub fn list_directory(dir_body: *mut u8) -> Result<Vec<DirectoryEntry>, NTSTATUS> {
+/// One page of `(entry_name_utf16, type_name_utf16)` entries from the
+/// namespace directory `dir_body`, enumerated strictly from `start_idx` and
+/// bounded by `avail_bytes` (or 1 entry when `single_entry` is true) so
+/// `NtQueryDirectoryObject(ReturnSingleEntry)` never snapshots the entire
+/// directory or allocates infallibly.
+pub struct DirectoryPage {
+    pub entries: Vec<DirectoryEntry>,
+    pub has_more: bool,
+    pub needed_if_empty: Option<u32>,
+}
+
+/// Enumerate directory `dir` starting at index `start_idx`, collecting
+/// only the entries that fit in `avail_bytes` (with per-record overhead
+/// `rec_size`, stopping after 1 entry when `single_entry` is true).
+pub fn list_directory_page(
+    dir: &ObRef<object::DirectoryBody>,
+    start_idx: usize,
+    rec_size: usize,
+    avail_bytes: usize,
+    single_entry: bool,
+) -> Result<DirectoryPage, NTSTATUS> {
     let ns = NAMESPACE.read();
-    let Some(dir_id) = dir_of(&ns, dir_body) else {
+    let Some(dir_id) = dir_of(&ns, dir.as_ptr().cast()) else {
         return Err(STATUS_INVALID_HANDLE);
     };
     let Some(iter) = ns.tree.entries(dir_id) else {
         return Err(STATUS_INVALID_HANDLE);
     };
-    let mut out = Vec::new();
-    for (name, found) in iter {
-        let type_name: Vec<u16> = match found {
-            Found::Directory(_) => object::DIRECTORY_TYPE.name().to_vec(),
-            Found::SymbolicLink(_, _) => object::SYMBOLIC_LINK_TYPE.name().to_vec(),
+    let mut entries = Vec::new();
+    let mut str_bytes = 0usize;
+    let mut has_more = false;
+    let mut needed_if_empty = None;
+    let mut seen_at_start = false;
+    for (name, found) in iter.skip(start_idx) {
+        seen_at_start = true;
+        let type_slice: &[u16] = match found {
+            Found::Directory(_) => object::DIRECTORY_TYPE.name(),
+            Found::SymbolicLink(_, _) => object::SYMBOLIC_LINK_TYPE.name(),
             Found::Object(Entry(ptr, _)) => {
                 // SAFETY: namespace lock keeps the named object alive.
-                unsafe { object::type_of(*ptr).name().to_vec() }
+                unsafe { object::type_of(*ptr).name() }
             }
         };
-        out.push(DirectoryEntry {
-            name: name.to_vec(),
-            type_name,
-        });
+        let entry_str = (name.len() + 1) * 2 + (type_slice.len() + 1) * 2;
+        let next_total = (entries.len() + 2) * rec_size + str_bytes + entry_str;
+        if next_total > avail_bytes {
+            if entries.is_empty() {
+                needed_if_empty = Some(next_total as u32);
+            } else {
+                has_more = true;
+            }
+            break;
+        }
+        if single_entry && !entries.is_empty() {
+            has_more = true;
+            break;
+        }
+        let name_vec = crate::rt::try_clone_slice(name)?;
+        let type_vec = crate::rt::try_clone_slice(type_slice)?;
+        crate::rt::try_push(
+            &mut entries,
+            DirectoryEntry {
+                name: name_vec,
+                type_name: type_vec,
+            },
+        )?;
+        str_bytes += entry_str;
     }
-    Ok(out)
+    if !seen_at_start {
+        return Err(STATUS_NO_MORE_ENTRIES);
+    }
+    Ok(DirectoryPage {
+        entries,
+        has_more,
+        needed_if_empty,
+    })
+}
+
+/// Snapshot `(entry_name_utf16, type_name_utf16)` for every entry currently in
+/// the namespace directory object `dir` (fallible).
+pub fn list_directory(dir: &ObRef<object::DirectoryBody>) -> Result<Vec<DirectoryEntry>, NTSTATUS> {
+    match list_directory_page(dir, 0, 0, usize::MAX, false) {
+        Ok(page) => Ok(page.entries),
+        Err(STATUS_NO_MORE_ENTRIES) => Ok(Vec::new()),
+        Err(st) => Err(st),
+    }
 }
 
 fn contains_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> bool {
@@ -972,7 +1032,7 @@ pub unsafe fn open_by_name_with_state(
             if path.first() == Some(&u16::from(b'\\')) && !is_file {
                 return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
             }
-            (root_ref, path.to_vec())
+            (root_ref, crate::rt::try_clone_slice(path)?)
         } else {
             return Err(STATUS_INVALID_HANDLE);
         }
@@ -981,7 +1041,7 @@ pub unsafe fn open_by_name_with_state(
     let found_ty = found.object_type();
     let parse = found_ty.parse_procedure();
     if parse.is_some() {
-        let complete_buf = path.to_vec();
+        let complete_buf = crate::rt::try_clone_slice(path)?;
         let remaining_buf = rest;
         let complete_len =
             u16::try_from(complete_buf.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
@@ -2024,16 +2084,16 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
         };
         if !file_name.is_empty() {
             if !out.is_empty() && file_name.first() != Some(&u16::from(b'\\')) {
-                out.push(u16::from(b'\\'));
+                crate::rt::try_push(&mut out, u16::from(b'\\')).ok()?;
             }
-            out.extend_from_slice(&file_name);
+            crate::rt::try_extend_from_slice(&mut out, &file_name).ok()?;
         }
         return (!out.is_empty()).then_some(out);
     }
 
     let ns = NAMESPACE.read();
     if body == ns.root.0 {
-        return Some(alloc::vec![u16::from(b'\\')]);
+        return crate::rt::try_clone_slice(&[u16::from(b'\\')]).ok();
     }
     // Walk `OBJECT_HEADER_NAME_INFO.Directory` up to the root directory.
     let mut parts: Vec<Vec<u16>> = Vec::new();
@@ -2058,7 +2118,7 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
         if comp.is_empty() {
             break;
         }
-        parts.push(comp);
+        crate::rt::try_push(&mut parts, comp).ok()?;
         if dir.is_null() || dir == ns.root.0 {
             break;
         }
@@ -2067,7 +2127,8 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
     if parts.is_empty() {
         return None;
     }
-    let mut full = Vec::new();
+    let total: usize = parts.iter().map(|c| 1 + c.len()).sum();
+    let mut full = crate::rt::try_vec_with_capacity::<u16>(total).ok()?;
     for comp in parts.iter().rev() {
         full.push(u16::from(b'\\'));
         full.extend_from_slice(comp);
