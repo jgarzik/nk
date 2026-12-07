@@ -277,6 +277,7 @@ pub struct TypeProcedures {
     pub delete: Option<OB_DELETE_METHOD>,
     pub parse: Option<OB_PARSE_METHOD>,
     pub security: Option<OB_SECURITY_METHOD>,
+    pub query_name: Option<OB_QUERYNAME_METHOD>,
     pub okay_to_close: Option<OB_OKAYTOCLOSE_METHOD>,
     /// Optional prefix bytes reserved in front of `OBJECT_HEADER` (e.g.
     /// `ps::silo::CONTEXT_RECORD`). Must be a multiple of pool alignment.
@@ -390,6 +391,9 @@ impl ObjectType {
             }
             if let Some(security) = procs.security {
                 (&raw mut (*ti).SecurityProcedure).write(DriverFn::some(security));
+            }
+            if let Some(query_name) = procs.query_name {
+                (&raw mut (*ti).QueryNameProcedure).write(DriverFn::some(query_name));
             }
             if let Some(okay) = procs.okay_to_close {
                 (&raw mut (*ti).OkayToCloseProcedure).write(DriverFn::some(okay));

@@ -281,7 +281,7 @@ pub(crate) struct Copies {
 
 impl Copies {
     /// A descriptor with no parts.
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             control: 0,
             owner: None,
@@ -2031,57 +2031,6 @@ pub(crate) unsafe fn set_default_object_security(
         }
         Ok(bytes)
     }
-}
-
-/// Default `QUERY_SECURITY_DESCRIPTOR` implementation for objects backed by
-/// `ob::security`. Writes `*length = 0` and returns `STATUS_SUCCESS` when no
-/// descriptor is attached.
-///
-/// # Safety
-/// `body` is a live referenced object; `information`, `out`, and `length`
-/// satisfy [`descriptor::SeQuerySecurityDescriptorInfo`].
-pub(crate) unsafe fn query_default_object_security(
-    body: *mut u8,
-    information: *const u32,
-    out: *mut u8,
-    length: *mut u32,
-) -> NTSTATUS {
-    if information.is_null() || length.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `body` is a live OB object per caller contract.
-    let Some(sd) = (unsafe { crate::ob::security::SdRef::get(body) }) else {
-        // SAFETY: `length` is writable per caller contract.
-        unsafe { length.write_unaligned(0) };
-        return STATUS_SUCCESS;
-    };
-    let Some(parts) = nk_se::parse_relative(sd.bytes()) else {
-        return STATUS_BAD_DESCRIPTOR_FORMAT;
-    };
-    // SAFETY: `length` and `information` are readable per caller contract.
-    let (room, info) = unsafe {
-        (
-            length.read_unaligned() as usize,
-            information.read_unaligned(),
-        )
-    };
-    let Ok(mut answer) = crate::rt::try_zeroed_bytes(room) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let (out_len, status) = match nk_se::descriptor::query_security(Some(&parts), info, &mut answer)
-    {
-        Ok(used) => {
-            if used > 0 {
-                // SAFETY: `out` has `room >= used` writable bytes per caller contract.
-                unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
-            }
-            (used as u32, STATUS_SUCCESS)
-        }
-        Err(needed) => (needed as u32, STATUS_BUFFER_TOO_SMALL),
-    };
-    // SAFETY: `length` is writable per caller contract.
-    unsafe { length.write_unaligned(out_len) };
-    status
 }
 
 /// Capture `descriptor` as self-relative bytes in a `Vec<u8>`.

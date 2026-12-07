@@ -174,7 +174,12 @@ pub fn build_log_file(
         .checked_add(desc_bytes)
         .and_then(|n| n.checked_add(payload_bytes))
         .ok_or(LogError::NoMemory)?;
-    let entry_size = (raw_entry_size + LOG_SECTOR - 1) & !(LOG_SECTOR - 1);
+    let entry_size = raw_entry_size
+        .checked_add(LOG_SECTOR - 1)
+        .map(|n| n & !(LOG_SECTOR - 1))
+        .ok_or(LogError::NoMemory)?;
+    let entry_size_u32 = u32::try_from(entry_size).map_err(|_| LogError::NoMemory)?;
+    let dirty_len_u32 = u32::try_from(dirty.len()).map_err(|_| LogError::NoMemory)?;
     let total_size = LOG_SECTOR
         .checked_add(entry_size)
         .ok_or(LogError::NoMemory)?;
@@ -202,11 +207,11 @@ pub fn build_log_file(
     // `HvLE` entry at offset 512.
     let entry = &mut out[LOG_SECTOR..LOG_SECTOR + entry_size];
     entry[0x00..0x04].copy_from_slice(b"HvLE");
-    entry[0x04..0x08].copy_from_slice(&(entry_size as u32).to_le_bytes());
+    entry[0x04..0x08].copy_from_slice(&entry_size_u32.to_le_bytes());
     entry[0x08..0x0C].copy_from_slice(&0u32.to_le_bytes()); // Flags
     entry[0x0C..0x10].copy_from_slice(&sequence.to_le_bytes());
     entry[0x10..0x14].copy_from_slice(&bins_size.to_le_bytes());
-    entry[0x14..0x18].copy_from_slice(&(dirty.len() as u32).to_le_bytes());
+    entry[0x14..0x18].copy_from_slice(&dirty_len_u32.to_le_bytes());
 
     let mut pos = HVLE_HEADER;
     for r in dirty {
@@ -265,7 +270,10 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
             break;
         }
         let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if size < HVLE_HEADER || size % LOG_SECTOR != 0 || off + size > log.len() {
+        if size < HVLE_HEADER
+            || size % LOG_SECTOR != 0
+            || off.checked_add(size).is_none_or(|end| end > log.len())
+        {
             break;
         }
         let entry = &log[off..off + size];
@@ -386,11 +394,14 @@ pub fn replay_with_slot_capped(
     }
 
     let mut entries: Vec<(u8, ParsedEntry<'_>)> = Vec::new();
-    if let Some(l1) = log1 {
-        entries.extend(parse_log_entries(l1).into_iter().map(|e| (0u8, e)));
-    }
-    if let Some(l2) = log2 {
-        entries.extend(parse_log_entries(l2).into_iter().map(|e| (1u8, e)));
+    for (slot, maybe_log) in [(0u8, log1), (1u8, log2)] {
+        if let Some(buf) = maybe_log {
+            let parsed = parse_log_entries(buf);
+            entries
+                .try_reserve(parsed.len())
+                .map_err(|_| LogError::NoMemory)?;
+            entries.extend(parsed.into_iter().map(|e| (slot, e)));
+        }
     }
 
     // Apply contiguous entries starting from `secondary_seq + 1` (skipping 0 on wrap).

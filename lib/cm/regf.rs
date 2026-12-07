@@ -9,8 +9,10 @@
 //!
 //! Input is untrusted: every offset is checked against the bins and
 //! against the cell it lies in, a cell must be allocated, and a
-//! malformed file is an `Err`, never a panic. Nothing is allocated: keys,
-//! values and data are iterators over the file's bytes.
+//! malformed file is an `Err`, never a panic. Core tree traversal allocates
+//! nothing: keys, values, and data are iterators over the file's bytes
+//! (convenience helpers such as [`Regf::for_each_boot_start_driver`] allocate
+//! temporary buffers while scanning).
 
 /// Size of the base block, which the bins follow.
 pub const BASE_BLOCK: usize = 4096;

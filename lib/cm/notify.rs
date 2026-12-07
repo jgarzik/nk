@@ -24,9 +24,10 @@ pub const THREAD_AGNOSTIC: u32 = 0x1000_0000;
 pub const LEGAL_FILTER: u32 =
     CHANGE_NAME | CHANGE_ATTRIBUTES | CHANGE_LAST_SET | CHANGE_SECURITY | THREAD_AGNOSTIC;
 
-/// Whether `filter` asks for some change and for nothing unknown.
+/// Whether `filter` asks for at least one change kind and for nothing unknown.
 pub fn filter_is_legal(filter: u32) -> bool {
-    filter != 0 && filter & !LEGAL_FILTER == 0
+    const ANY_CHANGE: u32 = CHANGE_NAME | CHANGE_ATTRIBUTES | CHANGE_LAST_SET | CHANGE_SECURITY;
+    (filter & ANY_CHANGE) != 0 && (filter & !LEGAL_FILTER) == 0
 }
 
 /// One watch. `what` is whatever is to be done when it is met.
@@ -103,6 +104,16 @@ impl<T> Watches<T> {
         self.take(|w| w.owner == owner)
     }
 
+    /// Remove and return the first watch matching `met` without allocating.
+    pub fn remove_first(&mut self, met: impl Fn(&Watch<T>) -> bool) -> Option<Watch<T>> {
+        let pos = self.list.iter().position(met)?;
+        let w = self.list.remove(pos);
+        if self.list.is_empty() {
+            self.list = Vec::new();
+        }
+        Some(w)
+    }
+
     /// How many watches there are.
     pub fn count(&self) -> usize {
         self.list.len()
@@ -134,6 +145,7 @@ mod tests {
         assert!(filter_is_legal(CHANGE_LAST_SET));
         assert!(filter_is_legal(LEGAL_FILTER));
         assert!(!filter_is_legal(0));
+        assert!(!filter_is_legal(THREAD_AGNOSTIC));
         assert!(!filter_is_legal(0x10));
         assert!(!filter_is_legal(CHANGE_NAME | 0x100));
     }
