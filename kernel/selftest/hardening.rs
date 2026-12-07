@@ -1390,7 +1390,7 @@ mod x64 {
                     let got_rb = if s4 == STATUS_SUCCESS {
                         let st_n = crate::svc::nt::NtGetNotificationResourceManager(
                             rm_h,
-                            notif_buf.as_mut_ptr(),
+                            notif_buf.as_mut_ptr().cast(),
                             notif_buf.len() as u32,
                             &raw const timeout_0,
                             &raw mut notif_len,
@@ -1681,7 +1681,7 @@ mod x64 {
                     crate::svc::nt::NtQueryInformationProcess(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
                         PROCESS_MITIGATION_POLICY_CLASS,
-                        user_page,
+                        user_page.cast(),
                         u32::MAX,
                         core::ptr::null_mut(),
                     )
@@ -2691,7 +2691,7 @@ nk_harden_ss_end:
             let st_q = unsafe {
                 zw::ZwQueryVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
-                    core::ptr::with_exposed_provenance(next_guard as usize),
+                    core::ptr::with_exposed_provenance_mut(next_guard as usize),
                     nk_ntabi::mm::MEMORY_BASIC_INFORMATION_CLASS,
                     mbi.as_mut_ptr().cast(),
                     size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
@@ -2788,7 +2788,7 @@ nk_harden_ss_end:
             // Non-alertable infinite wait via `NtWaitForAlertByThreadId`.
             // SAFETY: null timeout = infinite wait.
             let _ = unsafe {
-                crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null(), core::ptr::null())
+                crate::svc::nt::NtWaitForAlertByThreadId(core::ptr::null_mut(), core::ptr::null())
             };
             // If woken for termination, record exit and exit cleanly.
             let st = thread::CurrentThread::current().exit_status();
@@ -2960,7 +2960,7 @@ nk_harden_ss_end:
             crate::svc::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_HIDE_FROM_DEBUGGER_CLASS,
-                &raw mut hide_out,
+                (&raw mut hide_out).cast(),
                 1,
                 core::ptr::null_mut(),
             )
@@ -3016,7 +3016,7 @@ nk_harden_ss_end:
             crate::svc::nt::NtQueryInformationThread(
                 nk_ntabi::ob::Handle::from_raw(cur_th),
                 THREAD_NAME_INFORMATION_CLASS,
-                name_buf.as_mut_ptr(),
+                name_buf.as_mut_ptr().cast(),
                 name_buf.len() as u32,
                 &raw mut ret_len,
             )
@@ -3723,7 +3723,13 @@ nk_harden_ss_end:
                 let st_q = as_user_mode(|| {
                     // SAFETY: mapped user buffers.
                     unsafe {
-                        crate::svc::nt::NtQueryInformationTransaction(tx_h, 0, tx_info, 24, tx_ret)
+                        crate::svc::nt::NtQueryInformationTransaction(
+                            tx_h,
+                            0,
+                            tx_info.cast(),
+                            24,
+                            tx_ret,
+                        )
                     }
                 });
                 let st_commit = as_user_mode(|| crate::svc::nt::NtCommitTransaction(tx_h, 0));
@@ -3946,7 +3952,7 @@ nk_harden_ss_end:
                     crate::svc::nt::NtQueryInformationJobObject(
                         job_q_h,
                         1,
-                        acct_buf,
+                        acct_buf.cast(),
                         48,
                         core::ptr::null_mut(),
                     )
@@ -3965,7 +3971,7 @@ nk_harden_ss_end:
             });
             let st_set_deny = as_user_mode(|| {
                 // SAFETY: `acct_buf` is mapped user memory.
-                unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf, 4) }
+                unsafe { crate::svc::nt::NtSetInformationJobObject(job_q_h, 4, acct_buf.cast(), 4) }
             });
             let st_term_deny = as_user_mode(|| crate::svc::nt::NtTerminateJobObject(job_q_h, 0));
             if st_assign_deny != STATUS_ACCESS_DENIED
@@ -4638,7 +4644,7 @@ nk_harden_ss_end:
             }
             let st_pc1 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_before = unsafe { res_ptr.read() };
@@ -4667,7 +4673,7 @@ nk_harden_ss_end:
             let small_needed = unsafe { ret_len_ptr.read() };
             let st_pc_after_small = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after_small = unsafe { res_ptr.read() };
@@ -4695,7 +4701,7 @@ nk_harden_ss_end:
             });
             let st_pc2 = as_user_mode(|| {
                 // SAFETY: mapped user pointers.
-                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+                unsafe { crate::svc::nt::NtPrivilegeCheck(dup_tok_h, ps_ptr.cast(), res_ptr) }
             });
             // SAFETY: mapped user memory.
             let held_after = unsafe { res_ptr.read() };
@@ -5427,7 +5433,7 @@ nk_harden_ss_end:
                     crate::testhooks::watch(1);
                     let st_atom_oom = as_user_mode(|| {
                         // SAFETY: mapped user pointers.
-                        unsafe { crate::svc::nt::NtAddAtomEx(atom_name, 4, atom_out, 0) }
+                        unsafe { crate::svc::nt::NtAddAtomEx(atom_name.cast(), 4, atom_out, 0) }
                     });
                     let _ = crate::testhooks::unwatch();
                     if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
@@ -5446,7 +5452,7 @@ nk_harden_ss_end:
                         unsafe {
                             crate::svc::nt::NtWaitForMultipleObjects(
                                 1,
-                                wait_arr,
+                                wait_arr.cast(),
                                 1,
                                 0,
                                 core::ptr::null(),
@@ -6796,7 +6802,7 @@ nk_harden_ss_end:
                         let st = zw::ZwQueryInformationWorkerFactory(
                             h,
                             7, // WorkerFactoryBasicInformation
-                            buf.as_mut_ptr(),
+                            buf.as_mut_ptr().cast(),
                             buf.len() as u32,
                             &raw mut rlen,
                         );
@@ -6821,7 +6827,7 @@ nk_harden_ss_end:
                     let mut ret_cnt = 0u32;
                     let st_w1 = zw::ZwWaitForWorkViaWorkerFactory(
                         wf_h,
-                        pkt.as_mut_ptr(),
+                        pkt.as_mut_ptr().cast(),
                         1,
                         &raw mut ret_cnt,
                         core::ptr::null(),
@@ -6831,7 +6837,7 @@ nk_harden_ss_end:
                     }
                     let st_w2 = zw::ZwWaitForWorkViaWorkerFactory(
                         wf_h,
-                        pkt.as_mut_ptr(),
+                        pkt.as_mut_ptr().cast(),
                         1,
                         &raw mut ret_cnt,
                         core::ptr::null(),

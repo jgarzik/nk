@@ -56,7 +56,7 @@ fn generate_service_table(out_dir: &std::path::Path) {
 
     let contents = std::fs::read_to_string(&tsv_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", tsv_path.display()));
-    let mut rows: Vec<(u16, String, u8, bool)> = Vec::new();
+    let mut rows: Vec<(u16, String, u8, bool, Option<u8>)> = Vec::new();
     for (lineno, raw) in contents.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -65,8 +65,8 @@ fn generate_service_table(out_dir: &std::path::Path) {
         let parts: Vec<&str> = line.split('\t').collect();
         assert_eq!(
             parts.len(),
-            4,
-            "{}:{}: expected 4 columns",
+            5,
+            "{}:{}: expected 5 columns",
             tsv_path.display(),
             lineno + 1
         );
@@ -78,12 +78,32 @@ fn generate_service_table(out_dir: &std::path::Path) {
             "no" => false,
             other => panic!("unexpected ntdll_stub value {other:?}"),
         };
+        let argc: Option<u8> = if parts[4] == "-" {
+            assert_eq!(
+                stack_args,
+                0,
+                "{}:{}: missing argc requires stack_args == 0",
+                tsv_path.display(),
+                lineno + 1
+            );
+            None
+        } else {
+            let n: u8 = parts[4].parse().expect("argc");
+            assert_eq!(
+                n.saturating_sub(4),
+                stack_args,
+                "{}:{}: argc {n} disagrees with stack_args {stack_args}",
+                tsv_path.display(),
+                lineno + 1
+            );
+            Some(n)
+        };
         assert_eq!(
             num as usize,
             rows.len(),
             "service table numbers must be contiguous from 0"
         );
-        rows.push((num, name, stack_args, has_stub));
+        rows.push((num, name, stack_args, has_stub, argc));
     }
 
     let max_stack_args = rows.iter().map(|r| usize::from(r.2)).max().unwrap_or(0);
@@ -111,10 +131,11 @@ fn generate_service_table(out_dir: &std::path::Path) {
     writeln!(code, "    pub name: &'static str,").unwrap();
     writeln!(code, "    pub stack_args: u8,").unwrap();
     writeln!(code, "    pub ntdll_stub: bool,").unwrap();
+    writeln!(code, "    pub argc: Option<u8>,").unwrap();
     writeln!(code, "}}").unwrap();
     writeln!(code, "#[allow(non_upper_case_globals, dead_code)]").unwrap();
     writeln!(code, "pub mod nr {{").unwrap();
-    for (num, name, _, _) in &rows {
+    for (num, name, _, _, _) in &rows {
         writeln!(code, "    pub const {name}: u16 = {num};").unwrap();
     }
     writeln!(code, "}}").unwrap();
@@ -123,10 +144,14 @@ fn generate_service_table(out_dir: &std::path::Path) {
         "pub static SERVICE_META: [ServiceMeta; SERVICE_COUNT] = ["
     )
     .unwrap();
-    for (num, name, stack_args, has_stub) in &rows {
+    for (num, name, stack_args, has_stub, argc) in &rows {
+        let argc_lit = match argc {
+            Some(n) => format!("Some({n})"),
+            None => "None".to_owned(),
+        };
         writeln!(
             code,
-            "    ServiceMeta {{ number: {num}, name: {name:?}, stack_args: {stack_args}, ntdll_stub: {has_stub} }},"
+            "    ServiceMeta {{ number: {num}, name: {name:?}, stack_args: {stack_args}, ntdll_stub: {has_stub}, argc: {argc_lit} }},"
         )
         .unwrap();
     }

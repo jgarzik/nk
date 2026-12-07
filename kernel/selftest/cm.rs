@@ -161,7 +161,7 @@ fn query(handle: *mut c_void, name: &str, class: u32, room: usize) -> (u32, u32,
             nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             class,
-            out.as_mut_ptr(),
+            out.as_mut_ptr().cast(),
             room as u32,
             &raw mut length,
         )
@@ -179,7 +179,7 @@ fn set(handle: *mut c_void, name: &str, kind: u32, data: &[u8]) -> u32 {
             &raw const name,
             0,
             kind,
-            data.as_ptr(),
+            data.as_ptr().cast(),
             data.len() as u32,
         )
     }) as u32
@@ -745,7 +745,7 @@ fn enumerate_key(key: *mut c_void, index: u32, class: u32, room: usize) -> Answe
             nk_ntabi::ob::Handle::from_raw(key),
             index,
             class,
-            out,
+            out.cast(),
             room,
             length,
         )
@@ -818,7 +818,7 @@ fn enumerate_value(key: *mut c_void, index: u32, class: u32, room: usize) -> Ans
             nk_ntabi::ob::Handle::from_raw(key),
             index,
             class,
-            out,
+            out.cast(),
             room,
             length,
         )
@@ -962,7 +962,7 @@ fn query_key_info(key: *mut c_void, class: u32, room: usize) -> Answer {
         ZwQueryKey(
             nk_ntabi::ob::Handle::from_raw(key),
             class,
-            out,
+            out.cast(),
             room,
             length,
         )
@@ -1076,7 +1076,7 @@ fn query_value_info(key: *mut c_void, name: &str, class: u32, room: usize) -> An
             nk_ntabi::ob::Handle::from_raw(key),
             &raw const name,
             class,
-            out,
+            out.cast(),
             room,
             length,
         )
@@ -2177,7 +2177,7 @@ fn value_of(path: &str, name: &str) -> Result<(u32, Vec<u8>), u32> {
             nk_ntabi::ob::Handle::from_raw(handle),
             &raw const name,
             2,
-            out.as_mut_ptr(),
+            out.as_mut_ptr().cast(),
             needed,
             &raw mut needed,
         );

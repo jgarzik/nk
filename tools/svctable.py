@@ -41,8 +41,29 @@ MAX_STACK_ARGS = 13
 STUB_PREFIX = b"\x4c\x8b\xd1\xb8"  # mov r10, rcx; mov eax, imm32
 
 
-def load_tsv(path: Path) -> list[tuple[int, str, int, bool]]:
-    """Parse `services.tsv` into `(number, name, stack_args, has_ntdll_stub)`."""
+def load_tsv(path: Path) -> list[tuple[int, str, int, bool, int | None]]:
+    """Parse `services.tsv` into `(number, name, stack_args, has_ntdll_stub, argc)`."""
+    rows: list[tuple[int, str, int, bool, int | None]] = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            raise ValueError(f"{path}:{lineno}: expected 5 tab-separated columns, got {len(parts)}")
+        num = int(parts[0], 0)
+        name = parts[1]
+        stack_args = int(parts[2], 0)
+        if parts[3] not in ("yes", "no"):
+            raise ValueError(f"{path}:{lineno}: ntdll_stub must be 'yes' or 'no', got {parts[3]!r}")
+        has_stub = parts[3] == "yes"
+        argc = None if parts[4] == "-" else int(parts[4], 0)
+        rows.append((num, name, stack_args, has_stub, argc))
+    return rows
+
+
+def load_w32_tsv(path: Path) -> list[tuple[int, str, int, bool]]:
+    """Parse `w32_services.tsv` into `(number, name, stack_args, has_win32u_stub)`."""
     rows: list[tuple[int, str, int, bool]] = []
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
@@ -55,18 +76,18 @@ def load_tsv(path: Path) -> list[tuple[int, str, int, bool]]:
         name = parts[1]
         stack_args = int(parts[2], 0)
         if parts[3] not in ("yes", "no"):
-            raise ValueError(f"{path}:{lineno}: ntdll_stub must be 'yes' or 'no', got {parts[3]!r}")
+            raise ValueError(f"{path}:{lineno}: stub flag must be 'yes' or 'no', got {parts[3]!r}")
         has_stub = parts[3] == "yes"
         rows.append((num, name, stack_args, has_stub))
     return rows
 
 
-def validate_rows(rows: list[tuple[int, str, int, bool]]) -> None:
+def validate_rows(rows: list[tuple[int, str, int, bool, int | None]]) -> None:
     """Validate structural invariants of the service table."""
     if len(rows) != EXPECTED_COUNT:
         raise ValueError(f"expected {EXPECTED_COUNT} services, got {len(rows)}")
     seen_names: set[str] = set()
-    for expected_num, (num, name, stack_args, _has_stub) in enumerate(rows):
+    for expected_num, (num, name, stack_args, _has_stub, argc) in enumerate(rows):
         if num != expected_num:
             raise ValueError(f"expected service number {expected_num}, got {num} ({name})")
         if not name.startswith("Nt") or not name.isascii() or not name.isalnum():
@@ -76,6 +97,18 @@ def validate_rows(rows: list[tuple[int, str, int, bool]]) -> None:
         seen_names.add(name)
         if not (0 <= stack_args <= MAX_STACK_ARGS):
             raise ValueError(f"invalid stack_args {stack_args} for {name} (#{num})")
+        if argc is None:
+            if stack_args != 0:
+                raise ValueError(
+                    f"missing argc for {name} (#{num}) with stack_args={stack_args}"
+                )
+        else:
+            if not (0 <= argc <= 4 + MAX_STACK_ARGS):
+                raise ValueError(f"invalid argc {argc} for {name} (#{num})")
+            if max(0, argc - 4) != stack_args:
+                raise ValueError(
+                    f"argc {argc} disagrees with stack_args {stack_args} for {name} (#{num})"
+                )
 
 
 def parse_ntdll_stubs(data: bytes) -> dict[int, tuple[str, str]]:
@@ -160,13 +193,13 @@ def parse_ntdll_stubs(data: bytes) -> dict[int, tuple[str, str]]:
 
 
 def verify_against_ntdll(
-    rows: list[tuple[int, str, int, bool]], ntdll_path: Path
+    rows: list[tuple[int, str, int, bool, int | None]], ntdll_path: Path
 ) -> bool:
     """Compare `rows` against `ntdll_path`. Returns False if `ntdll_path` is absent."""
     if not ntdll_path.is_file():
         return False
     stubs = parse_ntdll_stubs(ntdll_path.read_bytes())
-    expected_stubs = {num: name for num, name, _sargs, has_stub in rows if has_stub}
+    expected_stubs = {num: name for num, name, _sargs, has_stub, _argc in rows if has_stub}
     actual_stubs = {num: nt_name for num, (nt_name, _zw_name) in stubs.items()}
     if expected_stubs != actual_stubs:
         missing = sorted(set(expected_stubs) - set(actual_stubs))
@@ -302,7 +335,7 @@ def main(argv: list[str]) -> int:
         else:
             print(f"svctable: {len(rows)} services structurally valid (SKIP: {ntdll_path} absent)")
         if DEFAULT_W32_TSV.is_file():
-            w32_rows = load_tsv(DEFAULT_W32_TSV)
+            w32_rows = load_w32_tsv(DEFAULT_W32_TSV)
             validate_w32_rows(w32_rows)
             if verify_against_win32u(w32_rows, DEFAULT_WIN32U):
                 print(f"svctable: {len(w32_rows)} Win32k services verified against {DEFAULT_WIN32U.name}")

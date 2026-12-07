@@ -1082,7 +1082,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_dir,
-            notify_buf.as_mut_ptr(),
+            notify_buf.as_mut_ptr().cast(),
             notify_buf.len() as u32,
             FILE_NOTIFY_CHANGE_FILE_NAME,
             0,
@@ -1150,7 +1150,7 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut iosb_dir2,
-            notify_buf2.as_mut_ptr(),
+            notify_buf2.as_mut_ptr().cast(),
             notify_buf2.len() as u32,
             FILE_NOTIFY_CHANGE_FILE_NAME | 0x10,
             0,
@@ -1213,10 +1213,10 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             zw::ZwReadFileScatter(
                 nk_ntabi::ob::Handle::from_raw(core::ptr::without_provenance_mut(0xDEAD)),
                 nk_ntabi::ob::Handle::NULL,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 &raw mut sg_iosb,
-                dummy_seg.as_ptr(),
+                dummy_seg.as_ptr().cast(),
                 0,
                 core::ptr::null(),
                 core::ptr::null(),
@@ -1231,10 +1231,10 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             zw::ZwWriteFileGather(
                 nk_ntabi::ob::Handle::from_raw(core::ptr::without_provenance_mut(0xDEAD)),
                 nk_ntabi::ob::Handle::NULL,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 &raw mut sg_iosb,
-                dummy_seg.as_ptr(),
+                dummy_seg.as_ptr().cast(),
                 4096,
                 &raw const ovf_off,
                 core::ptr::null(),
@@ -1286,10 +1286,10 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 zw::ZwWriteFileGather(
                     nk_ntabi::ob::Handle::from_raw(h_sg),
                     nk_ntabi::ob::Handle::from_raw(ev_sg),
-                    core::ptr::null(),
+                    core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     &raw mut w_iosb,
-                    w_segs.as_ptr(),
+                    w_segs.as_ptr().cast(),
                     8192,
                     &raw const off0,
                     core::ptr::null(),
@@ -1314,10 +1314,10 @@ fn fsrtl_proof() -> Result<(), &'static str> {
                 zw::ZwReadFileScatter(
                     nk_ntabi::ob::Handle::from_raw(h_sg),
                     nk_ntabi::ob::Handle::from_raw(ev_sg),
-                    core::ptr::null(),
+                    core::ptr::null_mut(),
                     core::ptr::null_mut(),
                     &raw mut r_iosb,
-                    r_segs.as_ptr(),
+                    r_segs.as_ptr().cast(),
                     8192,
                     &raw const off0,
                     core::ptr::null(),
@@ -1728,10 +1728,10 @@ fn fsrec_proof() -> Result<(), &'static str> {
         crate::svc::zw::ZwReadFile(
             handle,
             nk_ntabi::ob::Handle::NULL,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             &raw mut read_iosb,
-            buf.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
             buf.len() as u32,
             core::ptr::null(),
             core::ptr::null(),
@@ -2007,7 +2007,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         zw::ZwQueryInformationTransaction(
             tx_h,
             0,
-            basic.as_mut_ptr(),
+            basic.as_mut_ptr().cast(),
             basic.len() as u32,
             &raw mut ret_len,
         )
@@ -2092,7 +2092,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         zw::ZwQueryInformationTransaction(
             tx2_h,
             0,
-            basic2.as_mut_ptr(),
+            basic2.as_mut_ptr().cast(),
             basic2.len() as u32,
             &raw mut ret_len,
         )
@@ -2359,7 +2359,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 zw::ZwSetInformationEnlistment(
                     nk_ntabi::ob::Handle::from_raw(enh),
                     1, // EnlistmentRecoveryInformation
-                    payload.as_ptr(),
+                    payload.as_ptr().cast(),
                     payload.len() as u32,
                 )
             };
@@ -2553,7 +2553,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             zw::ZwQueryInformationTransactionManager(
                 ptm2_h,
                 0,
-                basic_tm.as_mut_ptr(),
+                basic_tm.as_mut_ptr().cast(),
                 basic_tm.len() as u32,
                 &raw mut basic_ret,
             )
@@ -2706,7 +2706,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             zw::ZwQueryInformationEnlistment(
                 nk_ntabi::ob::Handle::from_raw(en_e),
                 0, // EnlistmentBasicInformation
-                en_e_basic.as_mut_ptr(),
+                en_e_basic.as_mut_ptr().cast(),
                 en_e_basic.len() as u32,
                 &raw mut en_e_ret,
             )
@@ -2803,7 +2803,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 zw::ZwQueryInformationEnlistment(
                     poll_en_h,
                     0,
-                    poll_en_basic.as_mut_ptr(),
+                    poll_en_basic.as_mut_ptr().cast(),
                     poll_en_basic.len() as u32,
                     &raw mut poll_en_ret,
                 )
@@ -3329,13 +3329,13 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             zw::ZwSetInformationTransaction(
                 tx3_h,
                 1, // TransactionPropertiesInformation
-                props_in.as_ptr(),
+                props_in.as_ptr().cast(),
                 props_in.len() as u32,
             )
         };
         let st_set_bad =
             // SAFETY: valid handle, invalid info class 99.
-            unsafe { zw::ZwSetInformationTransaction(tx3_h, 99, props_in.as_ptr(), 24) };
+            unsafe { zw::ZwSetInformationTransaction(tx3_h, 99, props_in.as_ptr().cast(), 24) };
         let mut props_out = vec![0u8; 64];
         let mut props_ret = 0u32;
         // SAFETY: valid handle and buffer.
@@ -3343,7 +3343,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             zw::ZwQueryInformationTransaction(
                 tx3_h,
                 1,
-                props_out.as_mut_ptr(),
+                props_out.as_mut_ptr().cast(),
                 props_out.len() as u32,
                 &raw mut props_ret,
             )

@@ -1309,7 +1309,7 @@ nk_user_stub_cb_end:
                 let st_flush = unsafe {
                     crate::svc::nt::NtFlushInstructionCache(
                         nk_ntabi::ob::Handle::CURRENT_PROCESS,
-                        core::ptr::with_exposed_provenance(CODE_VA as usize),
+                        core::ptr::with_exposed_provenance_mut(CODE_VA as usize),
                         64,
                     )
                 };
@@ -1665,7 +1665,7 @@ nk_user_stub_cb_end:
                     &raw mut esize,
                     MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
                     PAGE_READWRITE,
-                    &raw mut ext,
+                    (&raw mut ext).cast(),
                     1,
                 );
                 if st != STATUS_SUCCESS
@@ -1913,7 +1913,7 @@ nk_user_stub_cb_end:
                     1, // WRITE_WATCH_FLAG_RESET
                     ww_base,
                     2 * mm::PAGE_SIZE,
-                    addrs.as_mut_ptr(),
+                    addrs.as_mut_ptr().cast(),
                     &raw mut count,
                     &raw mut gran,
                 );
@@ -1923,7 +1923,7 @@ nk_user_stub_cb_end:
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
-                    addrs.as_mut_ptr(),
+                    addrs.as_mut_ptr().cast(),
                     &raw mut count2,
                     &raw mut gran,
                 );
@@ -1975,7 +1975,7 @@ nk_user_stub_cb_end:
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
-                    addrs.as_mut_ptr(),
+                    addrs.as_mut_ptr().cast(),
                     &raw mut count3,
                     &raw mut gran,
                 );
@@ -1990,7 +1990,7 @@ nk_user_stub_cb_end:
                     0,
                     ww_base,
                     2 * mm::PAGE_SIZE,
-                    addrs.as_mut_ptr(),
+                    addrs.as_mut_ptr().cast(),
                     &raw mut count4,
                     &raw mut gran,
                 );
@@ -3425,7 +3425,7 @@ nk_user_stub_cb_end:
             let st_q0 = unsafe {
                 zw::ZwQueryVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
-                    kusd_p0,
+                    kusd_p0.cast_mut(),
                     MEMORY_BASIC_INFORMATION_CLASS,
                     m0.as_mut_ptr().cast(),
                     size_of::<MEMORY_BASIC_INFORMATION>(),
@@ -3436,7 +3436,7 @@ nk_user_stub_cb_end:
             let st_q1 = unsafe {
                 zw::ZwQueryVirtualMemory(
                     nk_ntabi::ob::Handle::from_raw(cur),
-                    kusd_p1,
+                    kusd_p1.cast_mut(),
                     MEMORY_BASIC_INFORMATION_CLASS,
                     m1.as_mut_ptr().cast(),
                     size_of::<MEMORY_BASIC_INFORMATION>(),

@@ -2085,7 +2085,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         crate::ps::win32::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
 
         let mut atom: u16 = 0;
-        let add_st = NtAddAtomEx(name.as_ptr(), byte_len, &raw mut atom, 0);
+        let add_st = NtAddAtomEx(name.as_ptr().cast(), byte_len, &raw mut atom, 0);
         let mut found_in_table: u16 = 0;
         let tbl_st = RtlLookupAtomInAtomTable(table, name.as_ptr(), &raw mut found_in_table);
 
@@ -2093,7 +2093,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         crate::ps::win32::clear_for_test();
         TEST_ATOM_TABLE.store(core::ptr::null_mut(), Ordering::Release);
         let mut fallback_atom: u16 = 0;
-        let fb_st = NtFindAtom(name.as_ptr(), byte_len, &raw mut fallback_atom);
+        let fb_st = NtFindAtom(name.as_ptr().cast(), byte_len, &raw mut fallback_atom);
 
         // Clean up atom inside `table` and destroy `table`.
         let _ = crate::rtl::atom::RtlDeleteAtomFromAtomTable(table, atom);
@@ -3356,7 +3356,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             h_tok,
             1,
             &raw const gm,
-            &raw mut ps,
+            (&raw mut ps).cast(),
             &raw mut ps_len,
             &raw mut granted,
             &raw mut acc_st,
@@ -3380,7 +3380,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
                 core::ptr::null(),
                 bad_sid.as_ptr().cast(),
                 0,
-                core::ptr::null(),
+                core::ptr::null_mut(),
                 0,
                 core::ptr::null(),
             )
@@ -3401,7 +3401,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
             core::ptr::null(),
             pkg_bytes[..pkg_len].as_ptr().cast(),
             0,
-            core::ptr::null(),
+            core::ptr::null_mut(),
             0,
             core::ptr::null(),
         )
@@ -3462,7 +3462,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
         NtQueryInformationToken(
             h_low,
             TOKEN_INTEGRITY_LEVEL,
-            il_buf.as_mut_ptr(),
+            il_buf.as_mut_ptr().cast(),
             il_buf.len() as u32,
             &raw mut ret_len,
         )
