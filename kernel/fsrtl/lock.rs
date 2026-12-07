@@ -543,7 +543,7 @@ unsafe fn finish_unlock_and_wake(
 ///
 /// # Safety
 /// `lock` is the file system's writable file lock.
-pub unsafe extern "C" fn FsRtlInitializeFileLock(
+pub(crate) unsafe extern "C" fn FsRtlInitializeFileLock(
     lock: *mut FILE_LOCK,
     complete: *mut c_void,
     unlock: *mut c_void,
@@ -565,7 +565,7 @@ pub unsafe extern "C" fn FsRtlInitializeFileLock(
 ///
 /// # Safety
 /// `lock` is an initialized file lock with no concurrent users.
-pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
+pub(crate) unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
     if lock.is_null() {
         return;
     }
@@ -620,7 +620,7 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
 /// # Safety
 /// `complete` and `unlock`, when non-null, are valid WDK
 /// `PCOMPLETE_LOCK_IRP_ROUTINE` / `PUNLOCK_ROUTINE` function pointers.
-pub unsafe extern "C" fn FsRtlAllocateFileLock(
+pub(crate) unsafe extern "C" fn FsRtlAllocateFileLock(
     complete: *mut c_void,
     unlock: *mut c_void,
 ) -> *mut FILE_LOCK {
@@ -637,7 +637,7 @@ pub unsafe extern "C" fn FsRtlAllocateFileLock(
 ///
 /// # Safety
 /// `lock` came from [`FsRtlAllocateFileLock`].
-pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
+pub(crate) unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     if lock.is_null() {
         return;
     }
@@ -662,7 +662,7 @@ pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
 /// `lock`, `file_offset`, `length`, and `io_status` are valid pointers; `irp`
 /// is null (fast I/O) or a live `IRP`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlPrivateLock(
+pub(crate) unsafe extern "C" fn FsRtlPrivateLock(
     lock: *mut FILE_LOCK,
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     file_offset: *const i64,
@@ -795,7 +795,7 @@ pub unsafe extern "C" fn FsRtlPrivateLock(
 ///
 /// # Safety
 /// `lock` is initialized and `irp_ptr` is a live `IRP_MJ_LOCK_CONTROL` IRP.
-pub unsafe extern "C" fn FsRtlProcessFileLock(
+pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
     lock: *mut FILE_LOCK,
     irp_ptr: *mut IRP,
     context: *mut c_void,
@@ -922,7 +922,7 @@ unsafe fn check_access_range(
 ///
 /// # Safety
 /// `lock` is an initialized file lock and `irp_ptr` is a live read IRP.
-pub unsafe extern "C" fn FsRtlCheckLockForReadAccess(
+pub(crate) unsafe extern "C" fn FsRtlCheckLockForReadAccess(
     lock: *mut FILE_LOCK,
     irp_ptr: *mut IRP,
 ) -> u8 {
@@ -952,7 +952,7 @@ pub unsafe extern "C" fn FsRtlCheckLockForReadAccess(
 ///
 /// # Safety
 /// `lock` is an initialized file lock and `irp_ptr` is a live write IRP.
-pub unsafe extern "C" fn FsRtlCheckLockForWriteAccess(
+pub(crate) unsafe extern "C" fn FsRtlCheckLockForWriteAccess(
     lock: *mut FILE_LOCK,
     irp_ptr: *mut IRP,
 ) -> u8 {
@@ -983,7 +983,7 @@ pub unsafe extern "C" fn FsRtlCheckLockForWriteAccess(
 ///
 /// # Safety
 /// `lock` is an initialized file lock.
-pub unsafe extern "C" fn FsRtlCheckLockForOplockRequest(
+pub(crate) unsafe extern "C" fn FsRtlCheckLockForOplockRequest(
     lock: *mut FILE_LOCK,
     _allocation_size: *mut i64,
 ) -> u8 {
@@ -1006,7 +1006,7 @@ pub unsafe extern "C" fn FsRtlCheckLockForOplockRequest(
 ///
 /// # Safety
 /// `lock`, `start`, and `length` are valid pointers.
-pub unsafe extern "C" fn FsRtlFastCheckLockForRead(
+pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForRead(
     lock: *mut FILE_LOCK,
     start: *mut i64,
     length: *mut i64,
@@ -1032,7 +1032,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForRead(
 ///
 /// # Safety
 /// `lock`, `start`, and `length` are valid pointers.
-pub unsafe extern "C" fn FsRtlFastCheckLockForWrite(
+pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForWrite(
     lock: *mut FILE_LOCK,
     start: *mut i64,
     length: *mut i64,
@@ -1059,7 +1059,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForWrite(
 ///
 /// # Safety
 /// `lock` is null or an initialized file lock.
-pub unsafe extern "C" fn FsRtlAreThereWaitingFileLocks(lock: *mut FILE_LOCK) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlAreThereWaitingFileLocks(lock: *mut FILE_LOCK) -> u8 {
     if lock.is_null() {
         return 0;
     }
@@ -1076,7 +1076,9 @@ pub unsafe extern "C" fn FsRtlAreThereWaitingFileLocks(lock: *mut FILE_LOCK) -> 
 ///
 /// # Safety
 /// `lock` is null or an initialized file lock.
-pub unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(lock: *mut FILE_LOCK) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(
+    lock: *mut FILE_LOCK,
+) -> u8 {
     if lock.is_null() {
         return 0;
     }
@@ -1100,7 +1102,7 @@ pub unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(lock: *mut FI
 ///
 /// # Safety
 /// `lock`, `start`, and `length` are valid pointers.
-pub unsafe extern "C" fn FsRtlFastUnlockSingle(
+pub(crate) unsafe extern "C" fn FsRtlFastUnlockSingle(
     lock: *mut FILE_LOCK,
     file: *mut nk_ntabi::io::FILE_OBJECT,
     start: *mut i64,
@@ -1145,7 +1147,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockSingle(
 ///
 /// # Safety
 /// `lock` is an initialized file lock.
-pub unsafe extern "C" fn FsRtlFastUnlockAll(
+pub(crate) unsafe extern "C" fn FsRtlFastUnlockAll(
     lock: *mut FILE_LOCK,
     file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
@@ -1190,7 +1192,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockAll(
 ///
 /// # Safety
 /// `lock` is an initialized file lock.
-pub unsafe extern "C" fn FsRtlFastUnlockAllByKey(
+pub(crate) unsafe extern "C" fn FsRtlFastUnlockAllByKey(
     lock: *mut FILE_LOCK,
     file: *mut nk_ntabi::io::FILE_OBJECT,
     process: *mut crate::ps::process::Process,
@@ -1238,7 +1240,10 @@ pub unsafe extern "C" fn FsRtlFastUnlockAllByKey(
 ///
 /// # Safety
 /// `lock` is null or an initialized `FILE_LOCK`.
-pub unsafe extern "C" fn FsRtlGetNextFileLock(lock: *const FILE_LOCK, restart: u8) -> *mut c_void {
+pub(crate) unsafe extern "C" fn FsRtlGetNextFileLock(
+    lock: *const FILE_LOCK,
+    restart: u8,
+) -> *mut c_void {
     if lock.is_null() {
         return core::ptr::null_mut();
     }

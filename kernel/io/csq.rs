@@ -37,7 +37,7 @@ fn unmark(irp: &DrvIrp<'_>) {
 ///
 /// # Safety
 /// `csq` is writable for an `IO_CSQ`.
-pub unsafe extern "C" fn IoCsqInitialize(
+pub(crate) unsafe extern "C" fn IoCsqInitialize(
     csq: *mut IO_CSQ,
     insert: CSQ_INSERT,
     remove: CSQ_REMOVE,
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn IoCsqInitialize(
 ///
 /// # Safety
 /// `csq` is writable for an `IO_CSQ`.
-pub unsafe extern "C" fn IoCsqInitializeEx(
+pub(crate) unsafe extern "C" fn IoCsqInitializeEx(
     csq: *mut IO_CSQ,
     insert: CSQ_INSERT_EX,
     remove: CSQ_REMOVE,
@@ -236,7 +236,7 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
 /// # Safety
 /// `csq` is an initialized queue; `irp` a request being dispatched to
 /// the caller; `context` null or writable for an `IO_CSQ_IRP_CONTEXT`.
-pub unsafe extern "C" fn IoCsqInsertIrp(
+pub(crate) unsafe extern "C" fn IoCsqInsertIrp(
     csq: *mut IO_CSQ,
     irp: *mut IRP,
     context: *mut IO_CSQ_IRP_CONTEXT,
@@ -254,7 +254,7 @@ pub unsafe extern "C" fn IoCsqInsertIrp(
 /// # Safety
 /// As `IoCsqInsertIrp`; `insert_context` is what the queue's insert
 /// routine takes.
-pub unsafe extern "C" fn IoCsqInsertIrpEx(
+pub(crate) unsafe extern "C" fn IoCsqInsertIrpEx(
     csq: *mut IO_CSQ,
     irp: *mut IRP,
     context: *mut IO_CSQ_IRP_CONTEXT,
@@ -306,7 +306,7 @@ pub unsafe extern "C" fn IoCsqInsertIrpEx(
 /// # Safety
 /// `csq` is an initialized queue; `context` is an `IO_CSQ_IRP_CONTEXT`
 /// previously passed to `IoCsqInsertIrp` / `IoCsqInsertIrpEx`.
-pub unsafe extern "C" fn IoCsqRemoveIrp(
+pub(crate) unsafe extern "C" fn IoCsqRemoveIrp(
     csq: *mut IO_CSQ,
     context: *mut IO_CSQ_IRP_CONTEXT,
 ) -> *mut IRP {
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn IoCsqRemoveIrp(
 ///
 /// # Safety
 /// `csq` is an initialized queue.
-pub unsafe extern "C" fn IoCsqRemoveNextIrp(
+pub(crate) unsafe extern "C" fn IoCsqRemoveNextIrp(
     csq: *mut IO_CSQ,
     peek_context: *mut c_void,
 ) -> *mut IRP {
@@ -372,6 +372,6 @@ const WDM_VERSION: (u8, u8) = (6, 0);
 
 /// [`IoIsWdmVersionAvailable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioiswdmversionavailable):
 /// whether the kernel offers at least the given WDM version.
-pub extern "C" fn IoIsWdmVersionAvailable(major: u8, minor: u8) -> u8 {
+pub(crate) extern "C" fn IoIsWdmVersionAvailable(major: u8, minor: u8) -> u8 {
     u8::from((major, minor) <= WDM_VERSION)
 }

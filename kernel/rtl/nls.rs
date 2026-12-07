@@ -12,29 +12,32 @@ use crate::export::Variable;
 
 /// `NlsMbOemCodePageTag`: a `BOOLEAN`, true when the OEM page has
 /// double-byte characters. 437 has none.
-pub static NlsMbOemCodePageTag: Variable<u8> = Variable::new(0);
+pub(crate) static NlsMbOemCodePageTag: Variable<u8> = Variable::new(0);
 
 /// For each byte, whether it leads a double-byte character: none do.
 static LEAD_BYTES: [u16; 256] = [0; 256];
 
 /// `NlsOemLeadByteInfo`: a pointer to the page's lead-byte table (no byte leads).
-pub static NlsOemLeadByteInfo: Variable<&'static [u16; 256]> = Variable::new(&LEAD_BYTES);
+pub(crate) static NlsOemLeadByteInfo: Variable<&'static [u16; 256]> = Variable::new(&LEAD_BYTES);
 
 /// `NlsMbCodePageTag`: `BOOLEAN`, true when the ANSI code page is MBCS (CP1252 is SBCS = 0).
-pub static NlsMbCodePageTag: Variable<u8> = Variable::new(0);
+pub(crate) static NlsMbCodePageTag: Variable<u8> = Variable::new(0);
 
 /// `NlsAnsiCodePage`: `1252` (Windows-1252, English US).
-pub static NlsAnsiCodePage: Variable<u16> = Variable::new(1252);
+pub(crate) static NlsAnsiCodePage: Variable<u16> = Variable::new(1252);
 
 /// `NlsOemCodePage`: `437` (IBM437, English US).
-pub static NlsOemCodePage: Variable<u16> = Variable::new(437);
+pub(crate) static NlsOemCodePage: Variable<u16> = Variable::new(437);
 
 /// `RtlGetDefaultCodePage`: return default ANSI (1252) and OEM (437) code pages.
 ///
 /// # Safety
 /// `ansi_code_page` and `oem_code_page` are writable when non-null.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlGetDefaultCodePage(ansi_code_page: *mut u16, oem_code_page: *mut u16) {
+pub(crate) unsafe extern "C" fn RtlGetDefaultCodePage(
+    ansi_code_page: *mut u16,
+    oem_code_page: *mut u16,
+) {
     // SAFETY: per the contract.
     unsafe {
         if !ansi_code_page.is_null() {
@@ -49,7 +52,7 @@ pub unsafe extern "C" fn RtlGetDefaultCodePage(ansi_code_page: *mut u16, oem_cod
 /// `CPTABLEINFO` (Windows `ntifs.h`, 64 bytes on x64).
 #[repr(C)]
 #[allow(non_snake_case, clippy::upper_case_acronyms)]
-pub struct CPTABLEINFO {
+pub(crate) struct CPTABLEINFO {
     pub CodePage: u16,
     pub MaximumCharacterSize: u16,
     pub DefaultChar: u16,
@@ -80,7 +83,7 @@ static IDENTITY_MB_TO_W: [u16; 256] = {
 /// # Safety
 /// `table_base` points to an NLS code-page file header; `code_page_table` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlInitCodePageTable(
+pub(crate) unsafe extern "C" fn RtlInitCodePageTable(
     table_base: *mut u16,
     code_page_table: *mut CPTABLEINFO,
 ) {
@@ -133,7 +136,7 @@ pub unsafe extern "C" fn RtlInitCodePageTable(
 /// # Safety
 /// Pointers follow the NT `RtlCustomCPToUnicodeN` contract.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlCustomCPToUnicodeN(
+pub(crate) unsafe extern "C" fn RtlCustomCPToUnicodeN(
     custom_cp: *const CPTABLEINFO,
     unicode_string: *mut u16,
     max_bytes_in_unicode_string: u32,
@@ -175,7 +178,7 @@ pub unsafe extern "C" fn RtlCustomCPToUnicodeN(
 /// # Safety
 /// Pointers follow the NT `RtlUnicodeToCustomCPN` contract.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlUnicodeToCustomCPN(
+pub(crate) unsafe extern "C" fn RtlUnicodeToCustomCPN(
     _custom_cp: *const CPTABLEINFO,
     custom_cp_string: *mut u8,
     max_bytes_in_custom_cp_string: u32,
@@ -207,7 +210,7 @@ pub unsafe extern "C" fn RtlUnicodeToCustomCPN(
 /// # Safety
 /// `bytes_in_unicode_string` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlMultiByteToUnicodeSize(
+pub(crate) unsafe extern "C" fn RtlMultiByteToUnicodeSize(
     bytes_in_unicode_string: *mut u32,
     _multi_byte_string: *const u8,
     bytes_in_multi_byte_string: u32,
@@ -227,7 +230,7 @@ pub unsafe extern "C" fn RtlMultiByteToUnicodeSize(
 /// # Safety
 /// `bytes_in_multi_byte_string` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlUnicodeToMultiByteSize(
+pub(crate) unsafe extern "C" fn RtlUnicodeToMultiByteSize(
     bytes_in_multi_byte_string: *mut u32,
     _unicode_string: *const u16,
     bytes_in_unicode_string: u32,
@@ -244,7 +247,7 @@ pub unsafe extern "C" fn RtlUnicodeToMultiByteSize(
 /// # Safety
 /// Pointers follow the NT `RtlUpcaseUnicodeToMultiByteN` contract.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn RtlUpcaseUnicodeToMultiByteN(
+pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToMultiByteN(
     multi_byte_string: *mut u8,
     max_bytes_in_multi_byte_string: u32,
     bytes_in_multi_byte_string: *mut u32,

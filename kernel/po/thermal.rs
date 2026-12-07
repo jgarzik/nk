@@ -36,7 +36,7 @@ struct ThermalRequest {
 /// # Safety
 /// `thermal_request` is null or writable; `target_device_object` is null or a
 /// live `DEVICE_OBJECT`.
-pub unsafe extern "C" fn PoCreateThermalRequest(
+pub(crate) unsafe extern "C" fn PoCreateThermalRequest(
     thermal_request: *mut *mut c_void,
     target_device_object: *mut DEVICE_OBJECT,
     _policy_device_object: *mut DEVICE_OBJECT,
@@ -89,7 +89,7 @@ pub unsafe extern "C" fn PoCreateThermalRequest(
 /// # Safety
 /// `thermal_request` is null or came from `PoCreateThermalRequest` and has not
 /// been deleted yet.
-pub unsafe extern "C" fn PoDeleteThermalRequest(thermal_request: *mut c_void) {
+pub(crate) unsafe extern "C" fn PoDeleteThermalRequest(thermal_request: *mut c_void) {
     if thermal_request.is_null() {
         return;
     }
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn PoDeleteThermalRequest(thermal_request: *mut c_void) {
 ///
 /// # Safety
 /// `thermal_request` is null or a live request from `PoCreateThermalRequest`.
-pub unsafe extern "C" fn PoGetThermalRequestSupport(
+pub(crate) unsafe extern "C" fn PoGetThermalRequestSupport(
     thermal_request: *mut c_void,
     request_type: u32,
 ) -> u8 {
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn PoGetThermalRequestSupport(
 ///
 /// # Safety
 /// `thermal_request` is null or a live request from `PoCreateThermalRequest`.
-pub unsafe extern "C" fn PoSetThermalActiveCooling(
+pub(crate) unsafe extern "C" fn PoSetThermalActiveCooling(
     thermal_request: *mut c_void,
     engaged: u8,
 ) -> NTSTATUS {
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn PoSetThermalActiveCooling(
 ///
 /// # Safety
 /// `thermal_request` is null or a live request from `PoCreateThermalRequest`.
-pub unsafe extern "C" fn PoSetThermalPassiveCooling(
+pub(crate) unsafe extern "C" fn PoSetThermalPassiveCooling(
     thermal_request: *mut c_void,
     throttle: u8,
 ) -> NTSTATUS {

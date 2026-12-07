@@ -741,7 +741,7 @@ pub(crate) fn alpc_revoke_security_context(
 /// # Safety
 /// `buffer` is null or writable for `buffer_size` bytes; `required_size` is
 /// writable when non-null.
-pub unsafe extern "C" fn AlpcInitializeMessageAttribute(
+pub(crate) unsafe extern "C" fn AlpcInitializeMessageAttribute(
     attribute_flags: u32,
     buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
     buffer_size: usize,
@@ -772,7 +772,7 @@ pub unsafe extern "C" fn AlpcInitializeMessageAttribute(
 ///
 /// # Safety
 /// `buffer` is null or points to a valid `ALPC_MESSAGE_ATTRIBUTES` header.
-pub unsafe extern "C" fn AlpcGetMessageAttribute(
+pub(crate) unsafe extern "C" fn AlpcGetMessageAttribute(
     buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
     attribute_flag: u32,
 ) -> *mut c_void {

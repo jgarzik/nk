@@ -12,7 +12,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND, STA
 
 /// What the routine fills in: 24 bytes.
 #[repr(C)]
-pub struct INTERRUPT_TARGET_INFORMATION {
+pub(crate) struct INTERRUPT_TARGET_INFORMATION {
     /// The kind of target asked about, as given.
     pub TargetType: u32,
     /// For one processor: its `PROCESSOR_NUMBER`, the group in the low
@@ -51,7 +51,7 @@ const PHYSICAL: u32 = 1;
 ///
 /// # Safety
 /// `information` points to 24 writable bytes.
-pub unsafe extern "C" fn HalGetInterruptTargetInformation(
+pub(crate) unsafe extern "C" fn HalGetInterruptTargetInformation(
     target_type: u32,
     target: u32,
     information: *mut INTERRUPT_TARGET_INFORMATION,
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn HalGetInterruptTargetInformation(
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let mut information = INTERRUPT_TARGET_INFORMATION {
         TargetType: 9,
         ProcessorNumber: 9,

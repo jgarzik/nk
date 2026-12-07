@@ -24,7 +24,7 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "hal.dma.adapter",
         "hal.dma.common-buffer",
@@ -1156,4 +1156,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

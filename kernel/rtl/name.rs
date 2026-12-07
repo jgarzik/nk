@@ -20,7 +20,7 @@ use nk_ntabi::io::UNICODE_STRING;
 /// # Safety
 /// `expression` and `name` point to counted strings; `upcase_table` is
 /// null or points to 65536 units.
-pub unsafe extern "C" fn FsRtlIsNameInExpression(
+pub(crate) unsafe extern "C" fn FsRtlIsNameInExpression(
     expression: *const UNICODE_STRING,
     name: *const UNICODE_STRING,
     ignore_case: u8,
@@ -49,5 +49,5 @@ static LEGAL: [u8; 128] = nk_rtl::legal::LEGAL_ANSI_CHARACTERS;
 /// `FsRtlLegalAnsiCharacterArray` (`ntifs.h`): for each character below
 /// 0x80, the file systems in whose names it is legal and whether it is
 /// a wildcard.
-pub static FsRtlLegalAnsiCharacterArray: crate::export::Variable<&'static [u8; 128]> =
+pub(crate) static FsRtlLegalAnsiCharacterArray: crate::export::Variable<&'static [u8; 128]> =
     crate::export::Variable::new(&LEGAL);

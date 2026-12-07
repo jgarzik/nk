@@ -28,7 +28,7 @@ use nk_mm::protect::{
 use nk_ntabi::io::{KERNEL_MODE, MDL, MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::status::{STATUS_INVALID_PAGE_PROTECTION, STATUS_NOT_MAPPED_VIEW, STATUS_SUCCESS};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "mm.io.map",
         "mm.io.refused",
@@ -481,4 +481,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

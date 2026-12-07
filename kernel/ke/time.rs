@@ -56,18 +56,18 @@ struct ClockConfig {
 static CLOCK: BootOnce<ClockConfig> = BootOnce::new();
 
 /// Physical address of the `KUSER_SHARED_DATA` frame.
-pub fn shared_data_frame() -> u64 {
+pub(crate) fn shared_data_frame() -> u64 {
     CLOCK.try_get().map_or(0, |c| c.shared_data_frame)
 }
 
 /// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
-pub fn set_time_zone_bias(bias_100ns: i64) {
+pub(crate) fn set_time_zone_bias(bias_100ns: i64) {
     publish(SHARED_TIME_ZONE_BIAS, bias_100ns as u64);
 }
 
 /// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
 /// Windows 10 19045.2006 `ntkrnlmp.pdb`).
-pub fn set_shared_active_console_id(session_id: u32) {
+pub(crate) fn set_shared_active_console_id(session_id: u32) {
     const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
     let frame = shared_data_frame();
     if frame != 0 {
@@ -83,7 +83,7 @@ pub fn set_shared_active_console_id(session_id: u32) {
 
 /// Update `KUSER_SHARED_DATA.ConsoleSessionForegroundProcessId` (offset `0x338`,
 /// verified against Windows 10 19045.2006 `ntkrnlmp.pdb`).
-pub fn set_shared_console_foreground_pid(pid: u64) {
+pub(crate) fn set_shared_console_foreground_pid(pid: u64) {
     const FOREGROUND_PID_OFFSET: usize = 0x338;
     let frame = shared_data_frame();
     if frame != 0 {
@@ -119,12 +119,12 @@ unsafe impl nk_ke::LockWrite<ClockLock> for super::spinlock::Guard<'_, ClockStat
 static BOOT_TIME: nk_ke::PeekU64<ClockLock> = nk_ke::PeekU64::new(0);
 
 /// The counter's ticks per second.
-pub fn frequency() -> u64 {
+pub(crate) fn frequency() -> u64 {
     CLOCK.try_get().map_or(0, |c| c.frequency)
 }
 
 /// Time since the kernel started, in 100 ns units, from the counter now.
-pub fn interrupt_time() -> u64 {
+pub(crate) fn interrupt_time() -> u64 {
     let Some(c) = CLOCK.try_get() else {
         return 0;
     };
@@ -133,17 +133,17 @@ pub fn interrupt_time() -> u64 {
 }
 
 /// The wall clock now: 100 ns units since 1601, UTC.
-pub fn system_time() -> u64 {
+pub(crate) fn system_time() -> u64 {
     boot_time() + interrupt_time()
 }
 
 /// The wall clock when interrupt time was zero.
-pub fn boot_time() -> u64 {
+pub(crate) fn boot_time() -> u64 {
     BOOT_TIME.peek_acquire()
 }
 
 /// Spin for at least `micros` microseconds.
-pub fn stall(micros: u64) {
+pub(crate) fn stall(micros: u64) {
     let start = arch::counter();
     let wanted = micros_to_counter(micros, frequency());
     while arch::counter().wrapping_sub(start) < wanted {
@@ -208,13 +208,13 @@ fn tick(_: u32) {
 }
 
 /// Start the clock interrupt on the processor running this code.
-pub fn start_cpu() {
+pub(crate) fn start_cpu() {
     arch::clock_start(CLOCK.get().period);
 }
 
 /// Calibrate the counter, map the shared page and start the clock
 /// interrupt on this processor.
-pub fn init(info: &BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     let frequency = arch::clock_calibrate()?;
     if !plausible_frequency(frequency) {
         return Err("the time counter's frequency is implausible");
@@ -338,7 +338,7 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
 }
 
 /// Update `KUSER_SHARED_DATA` processor counts once APs have come online.
-pub fn update_processor_count(count: usize) {
+pub(crate) fn update_processor_count(count: usize) {
     let page = SHARED_DATA as *mut u8;
     // SAFETY: the shared data page is mapped from `time::init` onward.
     unsafe {
@@ -353,7 +353,7 @@ pub fn update_processor_count(count: usize) {
 
 /// [`KeQueryTimeIncrement`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytimeincrement):
 /// the clock tick in 100 ns units.
-pub extern "C" fn KeQueryTimeIncrement() -> u32 {
+pub(crate) extern "C" fn KeQueryTimeIncrement() -> u32 {
     TIME_INCREMENT as u32
 }
 
@@ -365,7 +365,7 @@ pub extern "C" fn KeQueryTimeIncrement() -> u32 {
 /// # Safety
 /// The three are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExQueryTimerResolution(
+pub(crate) unsafe extern "C" fn ExQueryTimerResolution(
     maximum_time: *mut u32,
     minimum_time: *mut u32,
     current_time: *mut u32,
@@ -382,7 +382,7 @@ pub unsafe extern "C" fn ExQueryTimerResolution(
 /// request a timer resolution; NK runs at its fixed clock tick (`TIME_INCREMENT`)
 /// and returns that active resolution.
 #[allow(non_snake_case)]
-pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
+pub(crate) extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
     TIME_INCREMENT as u32
 }
 
@@ -419,7 +419,7 @@ pub(crate) fn set_timer_resolution(
 /// # Safety
 /// Non-null pointers are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExGetCurrentProcessorCounts(
+pub(crate) unsafe extern "C" fn ExGetCurrentProcessorCounts(
     idle_count: *mut u32,
     kernel_and_user_count: *mut u32,
     index: *mut u32,
@@ -446,7 +446,7 @@ pub unsafe extern "C" fn ExGetCurrentProcessorCounts(
 /// # Safety
 /// `cpu_usage` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn ExGetCurrentProcessorCpuUsage(cpu_usage: *mut u32) {
+pub(crate) unsafe extern "C" fn ExGetCurrentProcessorCpuUsage(cpu_usage: *mut u32) {
     if !cpu_usage.is_null() {
         // SAFETY: per the contract.
         unsafe { cpu_usage.write_unaligned(0) };
@@ -457,7 +457,7 @@ pub unsafe extern "C" fn ExGetCurrentProcessorCpuUsage(cpu_usage: *mut u32) {
 /// the time the system has been running and awake. NK never sleeps, so
 /// that is the interrupt time.
 #[allow(non_snake_case)]
-pub extern "C" fn KeQueryUnbiasedInterruptTime() -> u64 {
+pub(crate) extern "C" fn KeQueryUnbiasedInterruptTime() -> u64 {
     interrupt_time()
 }
 
@@ -468,7 +468,7 @@ pub extern "C" fn KeQueryUnbiasedInterruptTime() -> u64 {
 /// # Safety
 /// `qpc_time_stamp` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut u64) -> u64 {
+pub(crate) unsafe extern "C" fn KeQueryInterruptTimePrecise(qpc_time_stamp: *mut u64) -> u64 {
     let count = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch));
     // SAFETY: per the contract.
     unsafe { qpc_time_stamp.write_unaligned(count) };
@@ -539,7 +539,9 @@ pub(crate) fn set_system_time(
 /// # Safety
 /// `qpc_time_stamp` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(qpc_time_stamp: *mut u64) -> u64 {
+pub(crate) unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(
+    qpc_time_stamp: *mut u64,
+) -> u64 {
     // SAFETY: per the contract.
     unsafe { KeQueryInterruptTimePrecise(qpc_time_stamp) }
 }
@@ -551,7 +553,7 @@ pub unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(qpc_time_stamp: *mu
 /// # Safety
 /// `current_time` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64) {
+pub(crate) unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64) {
     // SAFETY: per the contract.
     unsafe { current_time.write_unaligned(system_time() as i64) };
 }
@@ -560,7 +562,7 @@ pub unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64) {
 ///
 /// # Safety
 /// `performance_frequency` is null or points to an `i64` to fill in.
-pub unsafe extern "C" fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64 {
+pub(crate) unsafe extern "C" fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64 {
     if !performance_frequency.is_null() {
         // SAFETY: per the contract.
         unsafe { performance_frequency.write_unaligned(frequency() as i64) };
@@ -569,7 +571,7 @@ pub unsafe extern "C" fn KeQueryPerformanceCounter(performance_frequency: *mut i
 }
 
 /// [`KeStallExecutionProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kestallexecutionprocessor).
-pub extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
+pub(crate) extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
     stall(u64::from(micro_seconds));
 }
 
@@ -577,7 +579,7 @@ pub extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
 /// the components of `mask` the shared data page says are enabled, user
 /// and supervisor, as Windows' routine reads them there.
 #[allow(non_snake_case)]
-pub extern "C" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
+pub(crate) extern "C" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
     // SAFETY: the shared data page is mapped from boot on; aligned fields.
     unsafe {
         let page = SHARED_DATA as *const u8;
@@ -601,7 +603,7 @@ pub extern "C" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
 /// `xstate_save` points to a writable caller-owned `XSTATE_SAVE` record that
 /// remains valid until [`KeRestoreExtendedProcessorState`] is called on it.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeSaveExtendedProcessorState(
+pub(crate) unsafe extern "C" fn KeSaveExtendedProcessorState(
     mask: u64,
     xstate_save: *mut XSTATE_SAVE,
 ) -> NTSTATUS {
@@ -651,7 +653,7 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
 /// `xstate_save` was filled in by a matching successful call to
 /// [`KeSaveExtendedProcessorState`] and has not yet been restored.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTATE_SAVE) {
+pub(crate) unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTATE_SAVE) {
     if xstate_save.is_null() {
         return;
     }
@@ -689,7 +691,7 @@ mod embedded_tests {
 
     /// The counter never runs backwards, and a stall lasts at least as long
     /// as asked by it. Returns the readings taken.
-    pub fn monotonic_test() -> Result<u64, &'static str> {
+    pub(crate) fn monotonic_test() -> Result<u64, &'static str> {
         let mut last = arch::counter();
         let mut readings = 0;
         let start = interrupt_time();
@@ -712,7 +714,7 @@ mod embedded_tests {
     /// The clock interrupt arrives at 64 Hz, give or take, and keeps the
     /// shared page within a tick or two of the counter. Returns the
     /// interrupts seen in a quarter of a second.
-    pub fn tick_test() -> Result<u64, &'static str> {
+    pub(crate) fn tick_test() -> Result<u64, &'static str> {
         let taken = arch::percpu().ticks();
         let page_before = shared(SHARED_INTERRUPT_TIME);
         stall(250_000);
@@ -737,7 +739,7 @@ mod embedded_tests {
 
     /// The three times in the shared page agree with one another, and the
     /// wall clock is later than 2020. Returns the tick count read.
-    pub fn shared_page_test() -> Result<u64, &'static str> {
+    pub(crate) fn shared_page_test() -> Result<u64, &'static str> {
         // Read between two ticks. The clock interrupt, on another
         // processor, writes the three one after another, so a read may find
         // some of them a tick ahead of the others, and reading one of them
@@ -812,7 +814,7 @@ mod embedded_tests {
     /// Two seconds by NK's clock, marked on the console for the test harness,
     /// which times the marks with the host's clock: an outside check that
     /// NK's second is a second.
-    pub fn host_mark_test() -> Result<u64, &'static str> {
+    pub(crate) fn host_mark_test() -> Result<u64, &'static str> {
         kprintln!("NK-CLOCK-MARK start");
         stall(2_000_000);
         kprintln!("NK-CLOCK-MARK end");
@@ -821,4 +823,4 @@ mod embedded_tests {
 }
 
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

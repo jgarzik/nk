@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 /// # Safety
 /// `target` points to 16 bytes, 16-byte aligned, valid for reads and
 /// writes.
-pub unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
+pub(crate) unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
     /// # Safety
     /// As `swap_pair`; the processor has `CMPXCHG16B`.
     #[target_feature(enable = "cmpxchg16b")]

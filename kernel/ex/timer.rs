@@ -52,7 +52,7 @@ use nk_ntabi::ke::{KDPC, KTIMER, TIMER_SYNCHRONIZATION_OBJECT};
 
 /// `EXT_CALLBACK`: a driver's routine for an expired timer: the timer
 /// and the context given to `ExAllocateTimer`.
-pub type ExtCallback = unsafe extern "C" fn(*mut ExTimer, *mut c_void);
+pub(crate) type ExtCallback = unsafe extern "C" fn(*mut ExTimer, *mut c_void);
 
 /// Pool tag of executive timers.
 const TAG: u32 = u32::from_le_bytes(*b"ExTm");
@@ -66,7 +66,7 @@ const LAST_EXPIRY: u8 = 2;
 
 /// NK's `EX_TIMER`.
 #[repr(C)]
-pub struct ExTimer {
+pub(crate) struct ExTimer {
     /// First: a driver waits on the timer's address.
     timer: KTIMER,
     /// Queued by each expiry; calls `callback`.
@@ -206,7 +206,7 @@ unsafe fn retire_later(timer: *mut ExTimer) {
 /// # Safety
 /// `callback`, if any, may be called with the timer and `context` at
 /// `DISPATCH_LEVEL` until the timer is deleted.
-pub unsafe extern "C" fn ExAllocateTimer(
+pub(crate) unsafe extern "C" fn ExAllocateTimer(
     callback: Option<ExtCallback>,
     context: *mut c_void,
     attributes: u32,
@@ -260,7 +260,7 @@ const IDLE_RESILIENT: u32 = 2;
 ///
 /// # Safety
 /// As [`ExAllocateTimer`].
-pub unsafe extern "C" fn ExAllocateTimerInternal2(
+pub(crate) unsafe extern "C" fn ExAllocateTimerInternal2(
     callback: Option<ExtCallback>,
     context: *mut c_void,
     parameters: *const c_void,
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn ExAllocateTimerInternal2(
 #[cfg(feature = "selftest")]
 /// For the self-tests: an idle-resilient timer is allocated and
 /// deleted as any timer.
-pub fn internal_test() -> Result<(), &'static str> {
+pub(crate) fn internal_test() -> Result<(), &'static str> {
     let parameters = [0u16; 2];
     // SAFETY: no callback; the timer is deleted before returning.
     unsafe {
@@ -316,7 +316,7 @@ pub fn internal_test() -> Result<(), &'static str> {
 /// # Safety
 /// `timer` came from `ExAllocateTimer` and has not been deleted with
 /// waiting.
-pub unsafe extern "C" fn ExSetTimer(
+pub(crate) unsafe extern "C" fn ExSetTimer(
     timer: *mut ExTimer,
     due_time: i64,
     period: i64,
@@ -347,7 +347,7 @@ pub unsafe extern "C" fn ExSetTimer(
 ///
 /// # Safety
 /// As `ExSetTimer`.
-pub unsafe extern "C" fn ExCancelTimer(timer: *mut ExTimer, _parameters: *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn ExCancelTimer(timer: *mut ExTimer, _parameters: *mut c_void) -> u8 {
     // SAFETY: per the contract.
     unsafe { timer::KeCancelTimer(timer.cast()) }
 }
@@ -362,7 +362,7 @@ pub unsafe extern "C" fn ExCancelTimer(timer: *mut ExTimer, _parameters: *mut c_
 /// `timer` came from `ExAllocateTimer` and is deleted once; the caller
 /// does not use it afterwards. `parameters` is null or points to
 /// initialised `EXT_DELETE_PARAMETERS`.
-pub unsafe extern "C" fn ExDeleteTimer(
+pub(crate) unsafe extern "C" fn ExDeleteTimer(
     timer: *mut ExTimer,
     cancel: u8,
     wait: u8,
@@ -510,7 +510,7 @@ mod embedded_tests {
     /// A timer's callback runs once per expiry, at `DISPATCH_LEVEL`, with
     /// the timer and its context; set and cancel say whether the timer was
     /// set. Returns the callbacks seen.
-    pub fn callback_test() -> Result<u32, &'static str> {
+    pub(crate) fn callback_test() -> Result<u32, &'static str> {
         let before = pool::usage_excluding_workers();
         CALLS.store(0, Ordering::Release);
         BAD_CALLS.store(0, Ordering::Release);
@@ -557,7 +557,7 @@ mod embedded_tests {
 
     /// A periodic timer calls back again and again until cancelled, and no
     /// more after. Returns the callbacks seen.
-    pub fn periodic_test() -> Result<u32, &'static str> {
+    pub(crate) fn periodic_test() -> Result<u32, &'static str> {
         CALLS.store(0, Ordering::Release);
         let timer = allocate(0)?;
         let result = (|| {
@@ -586,7 +586,7 @@ mod embedded_tests {
     /// A timer deleted without waiting is cancelled at once and freed by a
     /// worker; one deleted without cancelling expires once more first; and
     /// the driver is told when it asked to be. Returns the timers deleted.
-    pub fn delete_test() -> Result<u32, &'static str> {
+    pub(crate) fn delete_test() -> Result<u32, &'static str> {
         let before = pool::usage_excluding_workers();
         CALLS.store(0, Ordering::Release);
         DELETIONS.store(0, Ordering::Release);
@@ -673,7 +673,7 @@ mod embedded_tests {
 
     /// A timer's address can be waited on: by default satisfying a wait
     /// resets it, a notification timer stays signalled until set again.
-    pub fn wait_test() -> Result<(), &'static str> {
+    pub(crate) fn wait_test() -> Result<(), &'static str> {
         let before = pool::usage_excluding_workers();
         let wait_for = |timer: *mut ExTimer, timeout: i64| {
             // SAFETY: a live timer begins with a dispatcher object.
@@ -731,4 +731,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

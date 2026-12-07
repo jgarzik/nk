@@ -18,16 +18,16 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
 /// Callout 0 (`PsW32CalloutProcess`): process creation / GUI conversion / exit.
-pub const CALLOUT_PROCESS: u32 = 0;
+pub(crate) const CALLOUT_PROCESS: u32 = 0;
 /// Callout 1 (`PsW32CalloutThread`): thread GUI conversion / exit.
-pub const CALLOUT_THREAD: u32 = 1;
+pub(crate) const CALLOUT_THREAD: u32 = 1;
 /// Callout 2 (`PsW32CalloutGlobalAtomTable`): query the current window
 /// station's `RTL_ATOM_TABLE` handle (`params: *mut *mut c_void`).
-pub const CALLOUT_GLOBAL_ATOM_TABLE: u32 = 2;
+pub(crate) const CALLOUT_GLOBAL_ATOM_TABLE: u32 = 2;
 
 /// Parameter block for [`CALLOUT_PROCESS`].
 #[repr(C)]
-pub struct Win32ProcessCalloutParams {
+pub(crate) struct Win32ProcessCalloutParams {
     pub process: *mut c_void,
     pub initialize: u32,
     pub _pad: u32,
@@ -35,7 +35,7 @@ pub struct Win32ProcessCalloutParams {
 
 /// Parameter block for [`CALLOUT_THREAD`].
 #[repr(C)]
-pub struct Win32ThreadCalloutParams {
+pub(crate) struct Win32ThreadCalloutParams {
     pub thread: *mut c_void,
     /// `0` = `PsW32ThreadCalloutInitialize`, `1` = `PsW32ThreadCalloutExit`.
     pub callout_type: u32,
@@ -91,7 +91,7 @@ fn current_callout_ptr() -> *mut c_void {
 /// `routine` must be null (to clear in tests) or a valid Win32k callout
 /// (`unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> NTSTATUS`)
 /// code pointer that remains live for as long as it is registered.
-pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
+pub(crate) unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
     let addr = if routine.is_null() {
         0
     } else {
@@ -107,7 +107,7 @@ pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
 
 #[cfg(feature = "selftest")]
 /// Clear any registered Win32 callout (for kernel self-tests only).
-pub fn clear_for_test() {
+pub(crate) fn clear_for_test() {
     GLOBAL_WIN32_CALLOUT.store(0, Ordering::Release);
     super::session::clear_all_win32_callouts_for_test();
 }
@@ -118,12 +118,12 @@ pub fn clear_for_test() {
 ///
 /// # Safety
 /// `params` must match the parameter layout expected for `callout_type`.
-pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS {
     let raw = current_callout_ptr();
     if raw.is_null() {
         return STATUS_SUCCESS;
     }
-    let mut sess_slot: Option<super::session::SessionRef> =
+    let sess_slot: Option<super::session::SessionRef> =
         if crate::mm::session::is_session_address(raw.addr() as u64) {
             let Some(sess) = super::session::current_session_ref() else {
                 return STATUS_SUCCESS;
@@ -135,31 +135,9 @@ pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS
         } else {
             None
         };
-    if sess_slot.is_some() {
-        /// # Safety
-        /// `ctx` points to `sess_slot` on `invoke_callout`'s live stack frame.
-        unsafe fn drop_session_ref(ctx: *mut c_void) {
-            // SAFETY: `ctx` points to `sess_slot` on `invoke_callout`'s stack frame.
-            let slot = unsafe { &mut *ctx.cast::<Option<super::session::SessionRef>>() };
-            drop(slot.take());
-        }
-        let guard = crate::ke::seh::Guard::Undo {
-            undo: drop_session_ref,
-            context: (&raw mut sess_slot).cast(),
-        };
-        // SAFETY: `raw` is a registered `Win32CalloutFn`; `sess_slot` outlives
-        // `seh::call` and `drop_session_ref` runs on SEH unwind.
-        let st = unsafe {
-            crate::ke::seh::call(
-                raw as usize,
-                [0, callout_type as usize, params as usize, 0],
-                &guard,
-            ) as NTSTATUS
-        };
-        drop(sess_slot.take());
-        st
-    } else {
-        // SAFETY: `raw` is a registered `Win32CalloutFn` per caller contract.
+    crate::ke::seh::drop_on_unwind(sess_slot, |_| {
+        // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
+        // is owned by `drop_on_unwind` across the callout.
         unsafe {
             crate::ke::seh::call(
                 raw as usize,
@@ -167,12 +145,12 @@ pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS
                 &crate::ke::seh::Guard::Nothing,
             ) as NTSTATUS
         }
-    }
+    })
 }
 
 /// Convert the current thread (and its owning process, if not yet converted)
 /// to a GUI thread on its first Win32k shadow system call (`PsConvertToGuiThread`).
-pub fn ensure_gui_thread() -> NTSTATUS {
+pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     // Fast path: already converted.
     if !super::process::PsGetCurrentThreadWin32Thread().is_null() {
         return STATUS_SUCCESS;
@@ -248,7 +226,7 @@ pub fn ensure_gui_thread() -> NTSTATUS {
 /// Returns null if no Win32k callout is registered, if the callout lives in
 /// session space and `win32k.sys` is not mapped in the caller's session, or if
 /// the caller has no window station atom table.
-pub fn query_global_atom_table() -> *mut c_void {
+pub(crate) fn query_global_atom_table() -> *mut c_void {
     let raw = current_callout_ptr();
     if raw.is_null() {
         return core::ptr::null_mut();
@@ -276,7 +254,7 @@ pub fn query_global_atom_table() -> *mut c_void {
 ///
 /// # Safety
 /// `thread` must be a live `ETHREAD` belonging to the exiting thread.
-pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
+pub(crate) unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
     if thread.is_null() || current_callout_ptr().is_null() {
         return;
     }
@@ -294,7 +272,7 @@ pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
 }
 
 /// Invoke Win32k process-exit cleanup if `process` was converted to a Win32 process.
-pub fn on_process_exit(process: &super::process::Process) {
+pub(crate) fn on_process_exit(process: &super::process::Process) {
     if !process.has_win32_process() {
         return;
     }
@@ -441,11 +419,11 @@ unsafe fn win32_okay_to_close_common(
 
 macro_rules! win32_ob_procs {
     ($mod_name:ident, $open:expr, $okay:expr, $close:expr, $delete:expr) => {
-        pub mod $mod_name {
+        pub(crate) mod $mod_name {
             use super::*;
             /// # Safety
             /// Invoked by OB on object open.
-            pub unsafe extern "C" fn open(
+            pub(crate) unsafe extern "C" fn open(
                 open_reason: u32,
                 _access_mode: i8,
                 process: *mut c_void,
@@ -467,7 +445,7 @@ macro_rules! win32_ob_procs {
             }
             /// # Safety
             /// Invoked by OB on handle close.
-            pub unsafe extern "C" fn close(
+            pub(crate) unsafe extern "C" fn close(
                 process: *mut c_void,
                 object: *mut c_void,
                 process_handle_count: usize,
@@ -486,13 +464,13 @@ macro_rules! win32_ob_procs {
             }
             /// # Safety
             /// Invoked by OB on object deletion.
-            pub unsafe extern "C" fn delete(object: *mut c_void) {
+            pub(crate) unsafe extern "C" fn delete(object: *mut c_void) {
                 // SAFETY: forwarded from OB.
                 unsafe { win32_delete_common($delete, object) }
             }
             /// # Safety
             /// Invoked by OB before closing a handle.
-            pub unsafe extern "C" fn okay_to_close(
+            pub(crate) unsafe extern "C" fn okay_to_close(
                 process: *mut c_void,
                 object: *mut c_void,
                 handle: *mut c_void,
@@ -525,7 +503,7 @@ win32_ob_procs!(activation, 0x25, 0x26, 0x27, 0x28);
 ///
 /// # Safety
 /// Invoked by OB with valid parse pointers.
-pub unsafe extern "C" fn winsta_parse(
+pub(crate) unsafe extern "C" fn winsta_parse(
     parse_object: *mut c_void,
     object_type: *mut c_void,
     access_state: *mut c_void,

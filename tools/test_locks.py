@@ -13,8 +13,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def parse_enum_variants(text: str, enum_name: str) -> list[tuple[str, int]]:
-    """Extract `(variant_name, integer_value)` pairs from a Rust `pub enum`."""
-    m = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{(.*?)\n\}}", text, re.S)
+    """Extract `(variant_name, integer_value)` pairs from a Rust `pub` enum."""
+    m = re.search(
+        rf"pub(?:\([^)]*\))?\s+enum\s+{re.escape(enum_name)}\s*\{{(.*?)\n\}}",
+        text,
+        re.S,
+    )
     if not m:
         raise AssertionError(f"enum {enum_name} not found")
     body = m.group(1)
@@ -230,7 +234,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
         self.assertNotRegex(
             pushlock,
-            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
+            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
             "PassiveRank checks in kernel/ex/pushlock.rs must not be cfg-gated",
         )
         thread_rs = (ROOT / "kernel/ke/thread.rs").read_text(encoding="utf-8")

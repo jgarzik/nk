@@ -19,9 +19,9 @@ use nk_ke::BootOnce;
 
 /// `(vector, IRQL)` pairs the interrupt self-test uses. The IRQL of a
 /// vector is its upper four bits.
-pub const TEST_LOW: (u32, u8) = (0x51, 5);
-pub const TEST_HIGH: (u32, u8) = (0x71, 7);
-pub const TEST_STRAY: (u32, u8) = (0x61, 6);
+pub(crate) const TEST_LOW: (u32, u8) = (0x51, 5);
+pub(crate) const TEST_HIGH: (u32, u8) = (0x71, 7);
+pub(crate) const TEST_STRAY: (u32, u8) = (0x61, 6);
 
 const SPURIOUS_VECTOR: u32 = 0xFF;
 const ERROR_VECTOR: u32 = 0xFE;
@@ -133,7 +133,7 @@ fn write(reg: u32, value: u32) {
 
 /// Bring up this processor's local APIC with every source masked except
 /// the ones NK asks for, and silence the legacy controllers.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let platform = platform::get();
     // The two 8259 controllers: mask every line. Their interrupts would
     // arrive on vectors that mean something else.
@@ -171,7 +171,7 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 /// Bring up the local APIC of the processor running this code.
-pub fn init_cpu() {
+pub(super) fn init_cpu() {
     let mut base = rdmsr(MSR_APIC_BASE) | APIC_BASE_ENABLE;
     if matches!(*MODE.get(), Mode::X2Apic) {
         base |= APIC_BASE_X2APIC;
@@ -218,28 +218,28 @@ fn command(target: u32, command: u32) {
 }
 
 /// Reset the processor `target`: the first step of starting it.
-pub fn send_init(target: u32) {
+pub(super) fn send_init(target: u32) {
     command(target, ICR_INIT);
 }
 
 /// Start the processor `target` in real mode at physical page `page`.
-pub fn send_startup(target: u32, page: u32) {
+pub(super) fn send_startup(target: u32, page: u32) {
     command(target, ICR_STARTUP | page);
 }
 
 /// Interrupt the processor `target` on `vector`.
-pub fn send_interrupt(target: u32, vector: u32) {
+pub(super) fn send_interrupt(target: u32, vector: u32) {
     command(target, vector);
 }
 
 /// Send every other processor a non-maskable interrupt.
-pub fn send_nmi_to_others() {
+pub(super) fn send_nmi_to_others() {
     command(0, ICR_ALL_BUT_SELF | ICR_NMI);
 }
 
 /// Nothing to do: a vector's IRQL is its upper four bits, and a local
 /// vector needs no enabling.
-pub fn interrupt_enable(vector: u32, level: u8) {
+pub(crate) fn interrupt_enable(vector: u32, level: u8) {
     assert!(
         irql_of_vector(vector) == level,
         "vector {vector:#x} is not at IRQL {level}"
@@ -247,7 +247,7 @@ pub fn interrupt_enable(vector: u32, level: u8) {
 }
 
 /// Ask this processor's APIC to interrupt it on `vector`.
-pub fn self_interrupt(vector: u32) {
+pub(crate) fn self_interrupt(vector: u32) {
     if matches!(*MODE.get(), Mode::X2Apic) {
         wrmsr_ordered(MSR_X2APIC_SELF_IPI, u64::from(vector));
     } else {
@@ -264,7 +264,7 @@ pub fn self_interrupt(vector: u32) {
 
 /// An interrupt arrived on `vector` (32 or above, or the APC vector).
 /// Called from the trap handler with interrupts disabled.
-pub fn interrupt(vector: u32) {
+pub(super) fn interrupt(vector: u32) {
     if vector == SPURIOUS_VECTOR {
         // The APIC withdrew the interrupt; there is nothing to finish.
         return;
@@ -288,19 +288,19 @@ pub fn interrupt(vector: u32) {
 /// (such as `InterruptsOff` or a `PerCpu` exclusive borrow) whose soundness
 /// requires local interrupts to remain masked, and the IDT/APIC must be
 /// initialized.
-pub unsafe fn enable_interrupts() {
+pub(crate) unsafe fn enable_interrupts() {
     // SAFETY: per caller contract; not `nomem` so `sti` acts as a compiler barrier.
     unsafe { core::arch::asm!("sti", options(nostack)) };
 }
 
-pub fn disable_interrupts() {
+pub(crate) fn disable_interrupts() {
     // SAFETY: masks interrupts. Not `nomem`: acts as compiler barrier so
     // critical-section accesses stay inside the masked region.
     unsafe { core::arch::asm!("cli", options(nostack)) };
 }
 
 /// Whether interrupts are enabled on this processor.
-pub fn interrupts_enabled() -> bool {
+pub(crate) fn interrupts_enabled() -> bool {
     let flags: u64;
     // SAFETY: reads RFLAGS through the stack.
     unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem)) };
@@ -327,25 +327,25 @@ pub(in crate::arch) fn interrupts_restore_raw(were_on: bool) {
 
 /// Start the timer counting down from its maximum, with its interrupt
 /// masked: the first half of measuring its rate.
-pub fn timer_count_down() {
+pub(super) fn timer_count_down() {
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_TIMER_INITIAL, u32::MAX);
 }
 
 /// How far the timer has counted since `timer_count_down`.
-pub fn timer_elapsed() -> u32 {
+pub(super) fn timer_elapsed() -> u32 {
     u32::MAX - read(REG_TIMER_CURRENT)
 }
 
 /// Record the timer's measured rate, in counts per second.
-pub fn set_timer_rate(hz: u64) {
+pub(super) fn set_timer_rate(hz: u64) {
     TIMER_HZ.init(hz);
 }
 
 /// Interrupt on `vector` every `period` ticks of a counter that runs at
 /// `frequency` ticks per second.
-pub fn timer_periodic(vector: u32, period: u64, frequency: u64) {
+pub(super) fn timer_periodic(vector: u32, period: u64, frequency: u64) {
     let counts = timer_counts(period, *TIMER_HZ.get(), frequency);
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_LVT_TIMER, LVT_PERIODIC | vector);

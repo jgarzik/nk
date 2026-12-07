@@ -28,43 +28,43 @@ use nk_bootinfo::BootInfo;
 use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_ntabi::status::*;
 
-pub static READ: Group = Group {
+pub(super) static READ: Group = Group {
     names: &["ntfs.load", "ntfs.read"],
     run: run_read,
     manual: true,
 };
 
-pub static WRITE: Group = Group {
+pub(super) static WRITE: Group = Group {
     names: &["ntfs.write"],
     run: run_write,
     manual: true,
 };
 
-pub static RECOVERY: Group = Group {
+pub(super) static RECOVERY: Group = Group {
     names: &["ntfs.recovery"],
     run: run_recovery,
     manual: true,
 };
 
-pub static PAGEFILE: Group = Group {
+pub(super) static PAGEFILE: Group = Group {
     names: &["ntfs.pagefile"],
     run: run_pagefile,
     manual: true,
 };
 
-pub static CRASH_SEED: Group = Group {
+pub(super) static CRASH_SEED: Group = Group {
     names: &["ntfs.crash_seed"],
     run: run_crash_seed,
     manual: true,
 };
 
-pub static CRASH_REPLAY: Group = Group {
+pub(super) static CRASH_REPLAY: Group = Group {
     names: &["ntfs.crash_replay"],
     run: run_crash_replay,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &READ,
     &WRITE,
     &RECOVERY,

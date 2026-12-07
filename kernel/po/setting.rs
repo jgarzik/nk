@@ -100,7 +100,7 @@ unsafe extern "C" fn tell(_: *mut c_void) {
 /// `setting` is readable; `callback` is a routine of the type Windows
 /// documents, callable until the registration is taken back; `handle`
 /// is null or writable.
-pub unsafe extern "C" fn PoRegisterPowerSettingCallback(
+pub(crate) unsafe extern "C" fn PoRegisterPowerSettingCallback(
     _device: *mut DEVICE_OBJECT,
     setting: *const GUID,
     callback: *mut c_void,
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn PoRegisterPowerSettingCallback(
 /// itself, the registration goes when the callback returns. A handle
 /// that names no registration, or one already being taken back, is
 /// refused with `STATUS_INVALID_PARAMETER`.
-pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTATUS {
     let returned = crate::ob::object::Opaque::<KEVENT>::zeroed();
     // SAFETY: a local nothing waits on yet.
     unsafe {
@@ -187,7 +187,7 @@ pub(super) struct Coalescing {
 ///
 /// # Safety
 /// `handle` is writable.
-pub unsafe extern "C" fn PoRegisterCoalescingCallback(
+pub(crate) unsafe extern "C" fn PoRegisterCoalescingCallback(
     callback: *mut c_void,
     client_owns_disk: u8,
     handle: *mut *mut c_void,
@@ -218,7 +218,7 @@ pub unsafe extern "C" fn PoRegisterCoalescingCallback(
 /// `PoUnregisterCoalescingCallback` (declared in the WDK's headers, not
 /// documented): take a coalescing registration back. A handle that names none is a
 /// driver's error, which Windows does not check for: it is reported.
-pub extern "C" fn PoUnregisterCoalescingCallback(handle: *mut c_void) {
+pub(crate) extern "C" fn PoUnregisterCoalescingCallback(handle: *mut c_void) {
     let known = {
         let mut power = POWER.lock();
         let at = power
@@ -243,7 +243,7 @@ pub extern "C" fn PoUnregisterCoalescingCallback(handle: *mut c_void) {
 /// For the self-tests: how many registrations there are for power
 /// settings, and the coalescing registration `handle` names: its
 /// routine, whether its client owns the disk, and its context.
-pub fn test_state(handle: *mut c_void) -> (usize, Option<(usize, bool, usize)>) {
+pub(crate) fn test_state(handle: *mut c_void) -> (usize, Option<(usize, bool, usize)>) {
     let power = POWER.lock();
     (
         power.settings.len(),

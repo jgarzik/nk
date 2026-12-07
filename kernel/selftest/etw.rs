@@ -38,7 +38,7 @@ use nk_ntabi::ke::{
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["ke.bugcheck.register", "ke.bugcheck.order"],
     run,
     manual: false,
@@ -202,7 +202,7 @@ fn order() -> Result<(), &'static str> {
 }
 
 /// `KeBugCheckEx` must stop the system with its code and parameters.
-pub static BUGCHECK_EX: Group = Group {
+pub(super) static BUGCHECK_EX: Group = Group {
     names: &["neg.bugcheck-ex"],
     run: bugcheck_ex,
     manual: true,
@@ -216,7 +216,7 @@ fn bugcheck_ex(_: &mut Report, _: &BootInfo) {
 /// A stop must call the callbacks registered for the reasons Windows
 /// calls without a crash dump, newest first and triage callbacks in
 /// their own order, show them the stop, and call no others.
-pub static BUGCHECK_CALLBACK: Group = Group {
+pub(super) static BUGCHECK_CALLBACK: Group = Group {
     names: &["neg.bugcheck-callback"],
     run: bugcheck_callback,
     manual: true,
@@ -357,7 +357,7 @@ fn bugcheck_callback(r: &mut Report, _: &BootInfo) {
 
 // ---- questions about the system -------------------------------------------
 
-pub static SYSTEM: Group = Group {
+pub(super) static SYSTEM: Group = Group {
     names: &[
         "ex.sysinfo.basic",
         "ex.sysinfo.debugger",
@@ -905,7 +905,7 @@ fn live_dump() -> Result<(), &'static str> {
 
 // ---- trace providers --------------------------------------------------------
 
-pub static PROVIDERS: Group = Group {
+pub(super) static PROVIDERS: Group = Group {
     names: &[
         "etw.register",
         "etw.refused",
@@ -1222,7 +1222,7 @@ fn table_full() -> Result<(), &'static str> {
 
 /// Unregistering a provider twice must stop the system: the handle is
 /// no registration any more.
-pub static UNREGISTER_TWICE: Group = Group {
+pub(super) static UNREGISTER_TWICE: Group = Group {
     names: &["neg.etw-unregister-twice"],
     run: unregister_twice,
     manual: true,
@@ -1246,7 +1246,7 @@ fn unregister_twice(r: &mut Report, _: &BootInfo) {
 
 // ---- classic providers and trace sessions ----------------------------------
 
-pub static CLASSIC: Group = Group {
+pub(super) static CLASSIC: Group = Group {
     names: &[
         "etw.lookup",
         "etw.classic",
@@ -1474,7 +1474,7 @@ fn trace_information() -> Result<(), &'static str> {
 
 // ---- WMI registration -------------------------------------------------------
 
-pub static WMI: Group = Group {
+pub(super) static WMI: Group = Group {
     names: &[
         "wmi.register",
         "wmi.refused",
@@ -2068,7 +2068,7 @@ fn wmi_event() -> Result<(), &'static str> {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &PROVIDERS,
     &CLASSIC,
     &WMI,

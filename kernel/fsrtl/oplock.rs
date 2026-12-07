@@ -634,7 +634,7 @@ unsafe fn get_object<'a>(
 ///
 /// # Safety
 /// `oplock` is null or points to the file system's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlInitializeOplock(oplock: *mut *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlInitializeOplock(oplock: *mut *mut c_void) {
     if !oplock.is_null() {
         // SAFETY: per caller contract.
         unsafe { oplock.write_unaligned(core::ptr::null_mut()) };
@@ -646,7 +646,7 @@ pub unsafe extern "C" fn FsRtlInitializeOplock(oplock: *mut *mut c_void) {
 ///
 /// # Safety
 /// `oplock` points to the file system's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
     if oplock.is_null() {
         return;
     }
@@ -720,7 +720,7 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live FSCTL IRP.
-pub unsafe extern "C" fn FsRtlOplockFsctrl(
+pub(crate) unsafe extern "C" fn FsRtlOplockFsctrl(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     open_count: u32,
@@ -734,7 +734,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrl(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live FSCTL IRP.
-pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
+pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     open_count: u32,
@@ -1346,7 +1346,7 @@ unsafe fn check_or_break_impl(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live IRP.
-pub unsafe extern "C" fn FsRtlCheckOplock(
+pub(crate) unsafe extern "C" fn FsRtlCheckOplock(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     context: *mut c_void,
@@ -1374,7 +1374,7 @@ pub unsafe extern "C" fn FsRtlCheckOplock(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live IRP.
-pub unsafe extern "C" fn FsRtlCheckOplockEx(
+pub(crate) unsafe extern "C" fn FsRtlCheckOplockEx(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     flags: u32,
@@ -1405,7 +1405,7 @@ pub unsafe extern "C" fn FsRtlCheckOplockEx(
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live IRP.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlCheckOplockEx2(
+pub(crate) unsafe extern "C" fn FsRtlCheckOplockEx2(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     flags: u32,
@@ -1442,7 +1442,7 @@ pub unsafe extern "C" fn FsRtlCheckOplockEx2(
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is null or a live IRP.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlCheckUpperOplock(
+pub(crate) unsafe extern "C" fn FsRtlCheckUpperOplock(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     _new_lower_oplock_state: u32,
@@ -1462,7 +1462,7 @@ pub unsafe extern "C" fn FsRtlCheckUpperOplock(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is a live IRP.
-pub unsafe extern "C" fn FsRtlUpperOplockFsctrl(
+pub(crate) unsafe extern "C" fn FsRtlUpperOplockFsctrl(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     open_count: u32,
@@ -1478,7 +1478,7 @@ pub unsafe extern "C" fn FsRtlUpperOplockFsctrl(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is null or a live IRP.
-pub unsafe extern "C" fn FsRtlOplockBreakH(
+pub(crate) unsafe extern "C" fn FsRtlOplockBreakH(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     flags: u32,
@@ -1507,7 +1507,7 @@ pub unsafe extern "C" fn FsRtlOplockBreakH(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is null or a live IRP.
-pub unsafe extern "C" fn FsRtlOplockBreakToNone(
+pub(crate) unsafe extern "C" fn FsRtlOplockBreakToNone(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     context: *mut c_void,
@@ -1535,7 +1535,7 @@ pub unsafe extern "C" fn FsRtlOplockBreakToNone(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is null or a live IRP.
-pub unsafe extern "C" fn FsRtlOplockBreakToNoneEx(
+pub(crate) unsafe extern "C" fn FsRtlOplockBreakToNoneEx(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     flags: u32,
@@ -1564,7 +1564,7 @@ pub unsafe extern "C" fn FsRtlOplockBreakToNoneEx(
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlOplockIsFastIoPossible(oplock: *const *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlOplockIsFastIoPossible(oplock: *const *mut c_void) -> u8 {
     let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
     match unsafe { get_object(&g, oplock) } {
@@ -1577,7 +1577,7 @@ pub unsafe extern "C" fn FsRtlOplockIsFastIoPossible(oplock: *const *mut c_void)
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlCurrentOplock(oplock: *const *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlCurrentOplock(oplock: *const *mut c_void) -> u8 {
     let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
     match unsafe { get_object(&g, oplock) } {
@@ -1590,7 +1590,7 @@ pub unsafe extern "C" fn FsRtlCurrentOplock(oplock: *const *mut c_void) -> u8 {
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlCurrentBatchOplock(oplock: *const *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlCurrentBatchOplock(oplock: *const *mut c_void) -> u8 {
     let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
     match unsafe { get_object(&g, oplock) } {
@@ -1603,7 +1603,7 @@ pub unsafe extern "C" fn FsRtlCurrentBatchOplock(oplock: *const *mut c_void) -> 
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
     let g = OPLOCK_LOCK.lock();
     // SAFETY: holding `OPLOCK_LOCK`.
     match unsafe { get_object(&g, oplock) } {
@@ -1618,7 +1618,7 @@ pub unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field.
-pub unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
+pub(crate) unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     oplock: *const *mut c_void,
 ) -> *mut c_void {
     let g = OPLOCK_LOCK.lock();
@@ -1643,7 +1643,7 @@ pub unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
 ///
 /// # Safety
 /// `irp` is an `IRP_MJ_FILE_SYSTEM_CONTROL` IRP at its current stack location.
-pub unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) -> u8 {
     if irp_ptr.is_null() {
         return 0;
     }
@@ -1673,7 +1673,7 @@ pub unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) -> u8 {
 ///
 /// # Safety
 /// `fo1` and `fo2` are null or live `FILE_OBJECT` pointers.
-pub unsafe extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8 {
     if fo1.is_null() || fo2.is_null() {
         return 0;
     }

@@ -41,6 +41,6 @@ pub(crate) fn query_license_value(
 
 /// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is
 /// cached (`FALSE` on NK).
-pub extern "C" fn ExQueryFastCacheDevLicense() -> u8 {
+pub(crate) extern "C" fn ExQueryFastCacheDevLicense() -> u8 {
     0
 }

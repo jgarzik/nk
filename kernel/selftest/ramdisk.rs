@@ -10,7 +10,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{FILE_OPEN, FILE_READ_DATA};
 use nk_ntabi::status::STATUS_SUCCESS;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["ramdisk.load"],
     run,
     manual: true,
@@ -298,4 +298,4 @@ fn run(r: &mut Report, _boot: &BootInfo) {
     r.check("ramdisk.load", ramdisk_and_wim);
 }
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

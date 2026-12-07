@@ -22,7 +22,7 @@ use nk_ntabi::status::*;
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
-pub unsafe fn query_information_object(
+pub(crate) unsafe fn query_information_object(
     file: *mut FILE_OBJECT,
     class: u32,
     output: &mut [u8],
@@ -57,7 +57,7 @@ pub unsafe fn query_information_object(
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
-pub unsafe fn set_information_object(
+pub(crate) unsafe fn set_information_object(
     file: *mut FILE_OBJECT,
     class: u32,
     input: &[u8],
@@ -93,7 +93,7 @@ pub(super) fn set_information_kernel(
 ///
 /// # Safety
 /// For `KernelMode`, `input` must be valid for its length until return.
-pub unsafe fn set_information_as(
+pub(crate) unsafe fn set_information_as(
     handle: u64,
     class: u32,
     input: Buffer,
@@ -226,7 +226,7 @@ pub unsafe fn set_information_as(
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
 /// sends), using the caller's scoped [`UserOutBuf`].
-pub fn query_volume_information_as(
+pub(crate) fn query_volume_information_as(
     handle: u64,
     class: u32,
     mut output: UserOutBuf<'_>,
@@ -297,7 +297,7 @@ pub fn query_volume_information_as(
 /// `file_object` is a live `FILE_OBJECT`; `file_information` is writable for
 /// `length` bytes; `returned_length` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoQueryFileInformation(
+pub(crate) unsafe extern "C" fn IoQueryFileInformation(
     file_object: *mut FILE_OBJECT,
     file_information_class: u32,
     length: u32,
@@ -352,7 +352,7 @@ pub unsafe extern "C" fn IoQueryFileInformation(
 /// `file_object` is a live `FILE_OBJECT`; `file_information` is readable for
 /// `length` bytes.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoSetInformation(
+pub(crate) unsafe extern "C" fn IoSetInformation(
     file_object: *mut FILE_OBJECT,
     file_information_class: u32,
     length: u32,
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn IoSetInformation(
 
 /// Shared `FILE_FULL_EA_INFORMATION` buffer validation used by both
 /// `IoCheckEaBufferValidity` and `NtCreateFile` / `NtSetEaFile`.
-pub fn validate_ea_buffer(
+pub(crate) fn validate_ea_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
 ) -> Result<(), (NTSTATUS, usize)> {
     nk_io::ea::validate_full_ea_list(buf).map_err(|off| (STATUS_EA_LIST_INCONSISTENT, off))
@@ -401,7 +401,7 @@ pub fn validate_ea_buffer(
 
 /// Shared `FILE_QUOTA_INFORMATION` buffer validation used by both
 /// `IoCheckQuotaBufferValidity` and `NtSetQuotaInformationFile`.
-pub fn validate_quota_buffer(
+pub(crate) fn validate_quota_buffer(
     buf: &(impl nk_pod::ByteSource + ?Sized),
     aligned_8: bool,
 ) -> Result<(), (NTSTATUS, usize)> {
@@ -419,7 +419,7 @@ pub fn validate_quota_buffer(
 /// `ea_buffer` is readable for `ea_length` bytes when non-null; `error_offset`
 /// is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCheckEaBufferValidity(
+pub(crate) unsafe extern "C" fn IoCheckEaBufferValidity(
     ea_buffer: *const u8,
     ea_length: u32,
     error_offset: *mut u32,
@@ -460,7 +460,7 @@ pub unsafe extern "C" fn IoCheckEaBufferValidity(
 /// `quota_buffer` is readable for `quota_length` bytes when non-null;
 /// `error_offset` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
+pub(crate) unsafe extern "C" fn IoCheckQuotaBufferValidity(
     quota_buffer: *const u8,
     quota_length: u32,
     error_offset: *mut u32,
@@ -503,7 +503,7 @@ pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
 }
 
 /// Set volume information (`IRP_MJ_SET_VOLUME_INFORMATION`).
-pub fn set_volume_information_as(
+pub(crate) fn set_volume_information_as(
     handle: u64,
     class: u32,
     input: UserInBuf<'_>,
@@ -533,7 +533,7 @@ pub fn set_volume_information_as(
 
 /// Query extended attributes (`IRP_MJ_QUERY_EA`).
 #[allow(clippy::too_many_arguments)]
-pub fn query_ea_as(
+pub(crate) fn query_ea_as(
     handle: u64,
     output: UserOutBuf<'_>,
     return_single_entry: bool,
@@ -588,7 +588,11 @@ pub fn query_ea_as(
 
 /// Set extended attributes (`IRP_MJ_SET_EA`) using an already-captured and
 /// validated EA buffer (avoiding user-mode TOCTOU).
-pub fn set_ea_captured(handle: u64, data: &[u8], rq: &Requestor<'_>) -> Result<IoResult, IoError> {
+pub(crate) fn set_ea_captured(
+    handle: u64,
+    data: &[u8],
+    rq: &Requestor<'_>,
+) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
@@ -614,7 +618,7 @@ pub fn set_ea_captured(handle: u64, data: &[u8], rq: &Requestor<'_>) -> Result<I
 
 /// Query quota information (`IRP_MJ_QUERY_QUOTA`).
 #[allow(clippy::too_many_arguments)]
-pub fn query_quota_as(
+pub(crate) fn query_quota_as(
     handle: u64,
     output: UserOutBuf<'_>,
     return_single_entry: bool,
@@ -666,7 +670,7 @@ pub fn query_quota_as(
 
 /// Set quota information (`IRP_MJ_SET_QUOTA`) using an already-captured and
 /// validated quota buffer (avoiding user-mode TOCTOU).
-pub fn set_quota_captured(
+pub(crate) fn set_quota_captured(
     handle: u64,
     data: &[u8],
     rq: &Requestor<'_>,
@@ -698,7 +702,7 @@ pub fn set_quota_captured(
 /// # Safety
 /// For `KernelMode`, `output` must be valid for its length until return.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn query_directory_as(
+pub(crate) unsafe fn query_directory_as(
     handle: u64,
     class: u32,
     file_name: Option<&[u16]>,
@@ -775,7 +779,7 @@ pub(super) fn query_information_kernel(
 ///
 /// # Safety
 /// For `KernelMode`, `output` must be valid for its length until return.
-pub unsafe fn query_information_as(
+pub(crate) unsafe fn query_information_as(
     handle: u64,
     class: u32,
     output: Buffer,

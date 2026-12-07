@@ -85,7 +85,7 @@ impl Drop for ActiveShadowGuard {
 /// Release any in-flight [`ShadowTable`] pins held by the exiting thread so
 /// [`KeRemoveSystemServiceTable`] cannot hang if a Win32k service terminates
 /// the thread mid-callout. Lock-free and zero-allocation.
-pub fn on_thread_exit() {
+pub(crate) fn on_thread_exit() {
     crate::ke::thread::drain_shadow_pins(|raw, session_raw| {
         // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
         let table =
@@ -119,7 +119,7 @@ pub(crate) fn drain_session_tables(tables: &PushLock<[Option<Arc<ShadowTable>>; 
 /// Field drop order is load-bearing: `table` MUST drop before `_session` so
 /// releasing the last `SessionRef` (which runs `drain_session_tables`) cannot
 /// self-deadlock on our own `Arc<ShadowTable>`.
-pub struct ShadowCall {
+pub(crate) struct ShadowCall {
     table: Arc<ShadowTable>,
     entry: ShadowEntry,
     _session: Option<crate::ps::session::SessionRef>,
@@ -128,7 +128,7 @@ pub struct ShadowCall {
 impl ShadowCall {
     /// Number of 8-byte stack arguments beyond the 4 register arguments.
     #[inline]
-    pub fn stack_args(&self) -> u8 {
+    pub(crate) fn stack_args(&self) -> u8 {
         self.entry.stack_args
     }
 
@@ -143,7 +143,7 @@ impl ShadowCall {
     /// # Safety
     /// Must be called from Ring 3 syscall dispatch with `PreviousMode == UserMode`
     /// and `args` populated for at least `4 + self.stack_args()` slots.
-    pub unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
+    pub(crate) unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
         let ShadowCall {
             table,
             entry,
@@ -185,8 +185,10 @@ impl ShadowCall {
             stack_args: usize,
             args: *const [usize; MAX_SYSCALL_ARGS],
         ) -> usize {
-            // SAFETY: per caller contract above.
-            unsafe { call_win32_service(handler, stack_args as u8, &*args) }
+            // SAFETY: `args` points to a live `[usize; MAX_SYSCALL_ARGS]` array.
+            let args_ref = unsafe { &*args };
+            // SAFETY: `handler` is a valid Win32k service entry with `stack_args <= MAX_STACK_ARGS`.
+            unsafe { call_win32_service(handler, stack_args as u8, args_ref) }
         }
         let ret = crate::ke::seh::system_service(|| {
             let conv = crate::ps::win32::ensure_gui_thread();
@@ -223,7 +225,7 @@ impl ShadowCall {
 /// # Safety
 /// `base` must point to `limit` readable `u32` entries and `number` to `limit`
 /// readable `u8` argument-byte entries.
-pub unsafe extern "C" fn KeAddSystemServiceTable(
+pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
     base: *const u32,
     _count: *const u32,
     limit: u32,
@@ -253,10 +255,10 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
         return 0;
     };
     for i in 0..(limit as usize) {
-        // SAFETY: caller guarantees `base` has `limit` entries and `number` has `limit` bytes.
-        let raw = unsafe { base.add(i).read() };
-        // SAFETY: as above.
-        let arg_bytes = unsafe { number.add(i).read() };
+        // SAFETY: caller guarantees `base` has `limit` entries.
+        let raw = unsafe { base.wrapping_add(i).read() };
+        // SAFETY: caller guarantees `number` has `limit` bytes.
+        let arg_bytes = unsafe { number.wrapping_add(i).read() };
         let stack_args = arg_bytes / 4;
         if stack_args > MAX_STACK_ARGS {
             return 0;
@@ -293,7 +295,7 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
 /// neither the table nor its owning image can be reclaimed while a handler is
 /// still executing. Returns `1` (`TRUE`) if a table was removed, `0` (`FALSE`)
 /// otherwise.
-pub extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
+pub(crate) extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
     let Some(slot) = slot_idx(index) else {
         return 0;
     };
@@ -317,7 +319,7 @@ pub extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
 
 /// Resolve Win32k shadow syscall `nr` (`0x1000..`) once, returning a
 /// [`ShadowCall`] that pins the snapshot from argument capture through return.
-pub fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
+pub(crate) fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
     let cur = crate::ps::session::current_session_ref();
     let (table, from_session0) = if let Some(ref sess) = cur {
         if let Some(own) = sess.shadow_tables.read()[0].clone() {
@@ -369,231 +371,52 @@ unsafe fn call_win32_service(
     a: &[usize; MAX_SYSCALL_ARGS],
 ) -> usize {
     let p = core::ptr::with_exposed_provenance::<()>(handler);
-    // SAFETY: Windows x64 C ABI passes args 0..4 in RCX, RDX, R8, R9 and
-    // args 4..4+stack_args on the stack. Passing 4 register args when a
-    // routine takes fewer is ABI-safe (caller-saved registers).
-    unsafe {
-        match stack_args {
-            0 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3])
-            }
-            1 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4])
-            }
-            2 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5])
-            }
-            3 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6])
-            }
-            4 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
-            }
-            5 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
-            }
-            6 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
-            }
-            7 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10],
-                )
-            }
-            8 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                )
-            }
-            9 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12],
-                )
-            }
-            10 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13],
-                )
-            }
-            11 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14],
-                )
-            }
-            12 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14], a[15],
-                )
-            }
-            _ => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14], a[15], a[16],
-                )
-            }
+    macro_rules! invoke {
+        ($($idx:expr => $ty:ty),+ $(,)?) => {{
+            // SAFETY: `p` is a valid Win32k `extern "C"` handler expecting this arity.
+            let f: unsafe extern "C" fn($($ty),+) -> usize = unsafe { core::mem::transmute(p) };
+            // SAFETY: Windows x64 C ABI passes args 0..4 in RCX, RDX, R8, R9 and
+            // args 4..4+stack_args on the stack. Passing 4 register args when a
+            // routine takes fewer is ABI-safe (caller-saved registers).
+            unsafe { f($(a[$idx]),+) }
+        }};
+    }
+    match stack_args {
+        0 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize),
+        1 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize),
+        2 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize),
+        3 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize)
+        }
+        4 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize)
+        }
+        5 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize)
+        }
+        6 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize)
+        }
+        7 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize)
+        }
+        8 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize)
+        }
+        9 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize)
+        }
+        10 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize)
+        }
+        11 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize)
+        }
+        12 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize, 15 => usize)
+        }
+        _ => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize, 15 => usize, 16 => usize)
         }
     }
 }

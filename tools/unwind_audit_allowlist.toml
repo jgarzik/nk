@@ -5,20 +5,4 @@
 # only shrinks.
 
 direct_callers = [
-    "cm::table::query_table",
-    "io::driver::load",
-    "io::driver::load_or_reinit_extended_service",
-    "ke::dpc::KeGenericCallDpc",
-    "ldr::commit_pending",
-    "ldr::rollback_transaction::<alloc::vec::into_iter::IntoIter<ldr::PendingInit>>",
-    "pnp::engine::add_drivers",
-    "pnp::notify::deliver",
-    "ps::notify::dispatch_process",
-    "ps::notify::dispatch_thread",
-    "ps::notify::notify_image_load",
-    "ps::silo::PsStartSiloMonitor",
-    "ps::silo::PsUnregisterSiloMonitor",
-    "ps::win32::invoke_callout",
-    "rtl::heap::RtlAllocateHeap",
-    "svc::nt_raw::NtUnloadDriver",
 ]

@@ -9,22 +9,22 @@
 use nk_bootinfo::{BootInfo, Serial};
 use nk_mm::pt::{self, MairError};
 
-pub const NAME: &str = "aarch64";
-pub const MACHINE: u16 = nk_pe::MACHINE_ARM64;
+pub(crate) const NAME: &str = "aarch64";
+pub(crate) const MACHINE: u16 = nk_pe::MACHINE_ARM64;
 
-pub type PtArch = pt::Aarch64;
+pub(crate) type PtArch = pt::Aarch64;
 
 /// QEMU `virt` PL011, used only if firmware has no SPCR table.
-pub const DEFAULT_SERIAL: Serial = Serial::new(Serial::MMIO_PL011, 0x0900_0000);
+pub(crate) const DEFAULT_SERIAL: Serial = Serial::new(Serial::MMIO_PL011, 0x0900_0000);
 
 /// How far the direct map reaches: all of RAM. Devices on the `virt`
 /// machine sit below RAM, so they are covered too.
-pub fn map_top(ram_top: u64) -> u64 {
+pub(crate) fn map_top(ram_top: u64) -> u64 {
     ram_top
 }
-pub const NEEDS_IDENTITY_MAP: bool = false;
+pub(crate) const NEEDS_IDENTITY_MAP: bool = false;
 
-pub fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
+pub(crate) fn pt_arch(info: &mut BootInfo) -> Result<PtArch, &'static str> {
     let raw_el: u64;
     // SAFETY: reading `CurrentEL` has no side effects.
     unsafe {
@@ -79,7 +79,7 @@ const SPSR_EL1H_MASKED: u64 = 0x3C5;
 /// Boot services must have been exited. `root` must map `entry` executable
 /// and `stack` writable in the high half; `info` is passed to the kernel as
 /// its only argument.
-pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
+pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
     let raw_el: u64;
     // SAFETY: reading `CurrentEL` has no side effects.
     unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) raw_el) };
@@ -167,7 +167,7 @@ pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
 
 /// Write `s` directly to the identity-mapped PL011 UART without UEFI boot
 /// services (used by the loader's panic handler after `ExitBootServices`).
-pub fn panic_uart_write(serial: Serial, s: &str) {
+pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
     if serial.kind != Serial::MMIO_PL011 || serial.base == 0 {
         return;
     }
@@ -195,7 +195,7 @@ pub fn panic_uart_write(serial: Serial, s: &str) {
 }
 
 /// The virtual counter (`CNTVCT_EL0`), in place of a cycle counter.
-pub fn cycles() -> u64 {
+pub(crate) fn cycles() -> u64 {
     let count: u64;
     // SAFETY: reading the virtual counter has no side effects.
     unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) count) };
@@ -205,7 +205,7 @@ pub fn cycles() -> u64 {
 /// The processor's random number generator, as winload draws it on
 /// x86-64. NK's arm64 loader draws none (`doc/BOOT.md`, Boot entropy),
 /// and the source is reported not present.
-pub fn draw_random<'a>(
+pub(crate) fn draw_random<'a>(
     _seed: &'a mut [u8],
     _rdrand: &'a mut [u8],
 ) -> Result<Option<&'a [u8]>, &'static str> {

@@ -26,13 +26,13 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::KEYBOARD_INPUT_DATA;
 use nk_ntabi::status::{STATUS_CANCELLED, STATUS_SUCCESS};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["usb.boot", "usb.hotplug"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// `GUID_DEVINTERFACE_KEYBOARD` = `{884b96c3-56ef-11d1-bc8c-00a0c91405dd}`.
 const GUID_DEVINTERFACE_KEYBOARD: [u8; 16] = [

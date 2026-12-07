@@ -20,7 +20,7 @@ use nk_ntabi::disk::*;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "disk.io.requestor",
         "disk.io.answers",
@@ -32,7 +32,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE` (`wdm.h`): the disk is opened
 /// by several threads at once.
@@ -41,7 +41,7 @@ const SHARE_READ_WRITE: u32 = 0x3;
 /// Whether the proof makes the transfers at and across the disk's
 /// end, which a disk refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Beyond {
+pub(super) enum Beyond {
     Probe,
     /// Not on Microsoft's disk: with no partition manager on its stack
     /// such a transfer reaches the controller, which fails it, and
@@ -53,7 +53,7 @@ pub enum Beyond {
 
 /// What the proof did.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Counts {
+pub(super) struct Counts {
     /// The disk's size in sectors.
     pub sectors: u64,
     pub reads: u32,
@@ -683,7 +683,7 @@ fn concurrent(name: &str, disk: &mut Disk, facts: &Facts) -> Result<(), &'static
 /// disk does not make refused; do all of it at once from several
 /// threads; flush; and read the write range and its surroundings once
 /// more. Only the write range is written.
-pub fn disk_io(name: &str, beyond: Beyond) -> Result<Counts, &'static str> {
+pub(super) fn disk_io(name: &str, beyond: Beyond) -> Result<Counts, &'static str> {
     let mut disk = Disk::open(name)?;
     let facts = properties(name, &disk)?;
     originals(&mut disk, &facts)?;

@@ -23,7 +23,7 @@ const FILE_VALID_PIPE_OPTION_FLAGS: u32 = 0x32;
 
 /// What is opened.
 #[derive(Clone, Copy)]
-pub enum Kind {
+pub(crate) enum Kind {
     /// A file or device (`NtCreateFile`): `IRP_MJ_CREATE`.
     File,
     /// An instance of a named pipe (`NtCreateNamedPipeFile`):
@@ -36,7 +36,7 @@ pub enum Kind {
 }
 
 /// An open, as the system services take it.
-pub struct OpenRequest<'a> {
+pub(crate) struct OpenRequest<'a> {
     /// A path in the object namespace; relative to `root` if there is
     /// one.
     pub name: &'a str,
@@ -54,7 +54,7 @@ impl<'a> OpenRequest<'a> {
     /// Open what `name` leads to, as the oracle's runner does on
     /// Windows for a plain `open` step: for reading and writing,
     /// synchronously, shared with nobody, and only if it exists.
-    pub const fn new(name: &'a str) -> Self {
+    pub(crate) const fn new(name: &'a str) -> Self {
         Self {
             name,
             root: None,
@@ -155,7 +155,7 @@ pub(crate) struct OpenPacket<'a> {
 /// Called by `ob::open_by_name_with_state` with a live `DEVICE_OBJECT` in
 /// `parse_object`, valid `UNICODE_STRING`s, optional `ACCESS_STATE`, optional
 /// [`OpenPacket`] in `context`, and a writable `*mut *mut c_void` in `object`.
-pub unsafe extern "C" fn parse_device(
+pub(crate) unsafe extern "C" fn parse_device(
     parse_object: *mut c_void,
     object_type: *mut c_void,
     access_state: *mut c_void,
@@ -636,7 +636,7 @@ pub unsafe extern "C" fn parse_device(
 /// Called by `ob::open_by_name_with_state` with a live `FILE_OBJECT` in
 /// `parse_object`, valid `UNICODE_STRING`s, optional `OpenPacket` in `context`,
 /// and a writable `*mut *mut c_void` in `object`.
-pub unsafe extern "C" fn parse_file(
+pub(crate) unsafe extern "C" fn parse_file(
     parse_object: *mut c_void,
     object_type: *mut c_void,
     access_state: *mut c_void,
@@ -830,7 +830,7 @@ unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NT
 /// a raw `u64` handle or caller-chosen access mask. When created on behalf of
 /// `UserMode`, every I/O method also checks the required access right against
 /// the handle's granted access mask before dispatching an IRP.
-pub struct KernelFile {
+pub(crate) struct KernelFile {
     handle: u64,
     /// When `Some(granted)`, every I/O method enforces `granted` against the
     /// operation's required access mask (`None` only for `KernelMode` callers).
@@ -843,7 +843,10 @@ pub struct KernelFile {
 impl KernelFile {
     /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
     /// install the resulting `FILE_OBJECT` in the private kernel handle table.
-    pub fn open(request: &OpenRequest<'_>, rq: &Requestor<'_>) -> Result<(Self, usize), NTSTATUS> {
+    pub(crate) fn open(
+        request: &OpenRequest<'_>,
+        rq: &Requestor<'_>,
+    ) -> Result<(Self, usize), NTSTATUS> {
         let name: Vec<u16> = request.name.encode_utf16().collect();
         Self::open_wide(request, &name, &Extra::default(), rq)
             .map(|(kf, result)| (kf, result.information))
@@ -851,7 +854,7 @@ impl KernelFile {
 
     /// As [`KernelFile::open`], using the explicit UTF-16 `name` and `extra`
     /// parameters while forcing installation into the private kernel handle table.
-    pub fn open_wide(
+    pub(crate) fn open_wide(
         request: &OpenRequest<'_>,
         name: &[u16],
         extra: &Extra,
@@ -886,37 +889,41 @@ impl KernelFile {
     }
 
     /// Read up to `buffer.len()` bytes at byte `offset` of this kernel-owned file.
-    pub fn read_at(&self, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn read_at(&self, offset: i64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
         self.check_needs(super::Needs::All(FILE_READ_DATA))?;
         super::read_at_kernel(self.handle, offset, buffer)
     }
 
     /// Write `buffer` at byte `offset` of this kernel-owned file.
-    pub fn write_at(&self, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn write_at(&self, offset: i64, buffer: &[u8]) -> Result<IoResult, IoError> {
         self.check_needs(super::Needs::Write)?;
         super::write_at_kernel(self.handle, offset, buffer)
     }
 
     /// Flush buffered writes on this kernel-owned file.
-    pub fn flush(&self) -> Result<IoResult, IoError> {
+    pub(crate) fn flush(&self) -> Result<IoResult, IoError> {
         self.check_needs(super::Needs::Write)?;
         super::flush_kernel(self.handle)
     }
 
     /// Set file information `class` from `input` on this kernel-owned file.
-    pub fn set_information(&self, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn set_information(&self, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
         self.check_needs(super::Needs::All(super::set_file_info_access(class)))?;
         super::set_information_kernel(self.handle, class, input)
     }
 
     /// Query file information `class` into `output` on this kernel-owned file.
-    pub fn query_information(&self, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
+    pub(crate) fn query_information(
+        &self,
+        class: u32,
+        output: &mut [u8],
+    ) -> Result<IoResult, IoError> {
         self.check_needs(super::Needs::All(super::query_file_info_access(class)))?;
         super::query_information_kernel(self.handle, class, output)
     }
 
     /// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to this kernel-owned file.
-    pub fn device_control(
+    pub(crate) fn device_control(
         &self,
         code: u32,
         input: &[u8],
@@ -927,7 +934,7 @@ impl KernelFile {
     }
 
     /// Take an owned [`ObRef<FILE_OBJECT>`] to this kernel-owned file.
-    pub fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
+    pub(crate) fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
         // SAFETY: `self.handle` is a private kernel handle owned by `KernelFile`.
         let rq = unsafe { Requestor::kernel() };
         handle::lookup::<FILE_OBJECT, handle::NoAccess>(
@@ -941,7 +948,7 @@ impl KernelFile {
     /// private kernel handle, preserving its handle-table-minted granted mask
     /// for `UserMode` access enforcement and setting `FO_HANDLE_CREATED` so
     /// teardown cannot issue a duplicate `IRP_MJ_CLEANUP`.
-    pub fn from_granted<R: handle::Right<FILE_OBJECT>>(
+    pub(crate) fn from_granted<R: handle::Right<FILE_OBJECT>>(
         granted: &handle::Granted<FILE_OBJECT, R>,
         rq: &Requestor<'_>,
     ) -> Result<Self, NTSTATUS> {
@@ -965,7 +972,7 @@ impl Drop for KernelFile {
 /// Extra create parameters carried by `NtCreateFile` / `IoCreateFileEx`
 /// beyond [`OpenRequest`].
 #[derive(Default)]
-pub struct Extra {
+pub(crate) struct Extra {
     /// `Parameters.Create.FileAttributes`.
     pub file_attributes: u16,
     /// `Irp->Overlay.AllocationSize`.
@@ -1002,7 +1009,7 @@ pub struct Extra {
 /// redirections.
 ///
 /// Returns the referenced `ObRef`, granted access mask, and `IoResult`.
-pub fn open_object_as(
+pub(crate) fn open_object_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
@@ -1098,7 +1105,7 @@ pub fn open_object_as(
 /// `FILE_OBJECT` drop with `FO_HANDLE_CREATED` unset so `file::deleted` issues
 /// `IRP_MJ_CLEANUP` and `IRP_MJ_CLOSE` cleanly once.
 #[must_use = "publish a PendingFileHandle or drop it explicitly to cancel"]
-pub struct PendingFileHandle {
+pub(crate) struct PendingFileHandle {
     pending: handle::PendingHandle,
     file_ob: ObRef<FILE_OBJECT>,
 }
@@ -1118,12 +1125,12 @@ impl PendingFileHandle {
 
     /// Numeric handle value that will become live when [`Self::publish`] runs.
     #[inline]
-    pub fn handle(&self) -> nk_ntabi::ob::Handle {
+    pub(crate) fn handle(&self) -> nk_ntabi::ob::Handle {
         self.pending.handle()
     }
 
     /// Mark `FO_HANDLE_CREATED` and atomically publish the reserved handle.
-    pub fn publish(self) -> Result<(u64, u32), NTSTATUS> {
+    pub(crate) fn publish(self) -> Result<(u64, u32), NTSTATUS> {
         let file = self.file_ob.as_ptr();
         let mut prev_flags = 0u32;
         let mut marked = false;
@@ -1151,7 +1158,7 @@ impl PendingFileHandle {
 /// Reserve a handle to a file opened with `name` and `extra` without
 /// publishing it yet so callers can copy out both the handle and
 /// `IO_STATUS_BLOCK` before committing.
-pub fn open_pending_as(
+pub(crate) fn open_pending_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
@@ -1255,7 +1262,7 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
 ///
 /// # Safety
 /// `object` is a file object the caller holds a reference to.
-pub unsafe extern "C" fn handle_closed(
+pub(crate) unsafe extern "C" fn handle_closed(
     _process: *mut c_void,
     object: *mut c_void,
     process_handle_count: usize,
@@ -1293,7 +1300,7 @@ pub unsafe extern "C" fn handle_closed(
 ///
 /// # Safety
 /// `object` is a file object nothing refers to any more.
-pub unsafe extern "C" fn deleted(object: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.
@@ -1365,7 +1372,7 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
 /// `file_object` is a live `FILE_OBJECT`; `new_file_name` is readable for
 /// `new_file_name_length` bytes when non-zero.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoReplaceFileObjectName(
+pub(crate) unsafe extern "C" fn IoReplaceFileObjectName(
     file_object: *mut FILE_OBJECT,
     new_file_name: *const u16,
     new_file_name_length: u16,
@@ -1445,7 +1452,7 @@ unsafe fn send_direct_close_irp(
 /// # Safety
 /// `device_object` and `file_object` are live objects. Called at `PASSIVE_LEVEL`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCancelFileOpen(
+pub(crate) unsafe extern "C" fn IoCancelFileOpen(
     device_object: *mut DEVICE_OBJECT,
     file_object: *mut FILE_OBJECT,
 ) {
@@ -1482,7 +1489,7 @@ pub unsafe extern "C" fn IoCancelFileOpen(
 /// # Safety
 /// `name` is a counted string and the two last arguments are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoGetDeviceObjectPointer(
+pub(crate) unsafe extern "C" fn IoGetDeviceObjectPointer(
     name: *const UNICODE_STRING,
     desired_access: u32,
     file_object: *mut *mut FILE_OBJECT,
@@ -1534,7 +1541,7 @@ pub unsafe extern "C" fn IoGetDeviceObjectPointer(
 /// # Safety
 /// `irp` is a live IRP; `ecp_list` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoGetIrpExtraCreateParameter(
+pub(crate) unsafe extern "C" fn IoGetIrpExtraCreateParameter(
     irp: *mut IRP,
     ecp_list: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -1557,7 +1564,7 @@ pub unsafe extern "C" fn IoGetIrpExtraCreateParameter(
 /// # Safety
 /// `source` and `target` are live `FILE_OBJECT`s.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCopyDeviceObjectHint(
+pub(crate) unsafe extern "C" fn IoCopyDeviceObjectHint(
     source: *mut FILE_OBJECT,
     target: *mut FILE_OBJECT,
 ) -> NTSTATUS {

@@ -76,7 +76,10 @@ unsafe fn on_key(
 /// # Safety
 /// `path` is a key handle if `relative_to` says so, and else null or a
 /// terminated string.
-pub unsafe extern "C" fn RtlCheckRegistryKey(relative_to: u32, path: *const u16) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlCheckRegistryKey(
+    relative_to: u32,
+    path: *const u16,
+) -> NTSTATUS {
     if by_handle(relative_to) {
         return STATUS_SUCCESS;
     }
@@ -90,7 +93,10 @@ pub unsafe extern "C" fn RtlCheckRegistryKey(relative_to: u32, path: *const u16)
 ///
 /// # Safety
 /// As [`RtlCheckRegistryKey`].
-pub unsafe extern "C" fn RtlCreateRegistryKey(relative_to: u32, path: *const u16) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlCreateRegistryKey(
+    relative_to: u32,
+    path: *const u16,
+) -> NTSTATUS {
     if by_handle(relative_to) {
         return STATUS_SUCCESS;
     }
@@ -105,7 +111,7 @@ pub unsafe extern "C" fn RtlCreateRegistryKey(relative_to: u32, path: *const u16
 /// # Safety
 /// As [`RtlCheckRegistryKey`]; `value_name` is null or a terminated
 /// string; `value_data` is readable for `value_length` bytes.
-pub unsafe extern "C" fn RtlWriteRegistryValue(
+pub(crate) unsafe extern "C" fn RtlWriteRegistryValue(
     relative_to: u32,
     path: *const u16,
     value_name: *const u16,
@@ -161,7 +167,7 @@ pub unsafe extern "C" fn RtlWriteRegistryValue(
 /// # Safety
 /// As [`RtlCheckRegistryKey`]; `value_name` is null or a terminated
 /// string.
-pub unsafe extern "C" fn RtlDeleteRegistryValue(
+pub(crate) unsafe extern "C" fn RtlDeleteRegistryValue(
     relative_to: u32,
     path: *const u16,
     value_name: *const u16,

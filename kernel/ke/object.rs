@@ -33,7 +33,7 @@ unsafe fn type_byte<'a>(object: *mut DISPATCHER_HEADER) -> &'a AtomicU8 {
 /// # Safety
 /// `object` points to a live dispatcher object.
 #[inline]
-pub unsafe fn read_signal(object: *const DISPATCHER_HEADER) -> i32 {
+pub(crate) unsafe fn read_signal(object: *const DISPATCHER_HEADER) -> i32 {
     // SAFETY: per the contract; `SignalState` is `AtomicI32`, pairing with
     // `Ordering::Release` updates under `ObjectLock`.
     unsafe { (*object).SignalState.load(Ordering::Acquire) }
@@ -42,7 +42,7 @@ pub unsafe fn read_signal(object: *const DISPATCHER_HEADER) -> i32 {
 /// `KWAIT_BLOCK.WaitType`: the block is part of a wait for all.
 const WAIT_ALL: u8 = 0;
 /// `KWAIT_BLOCK.WaitType`: the block belongs to a `WaitCompletionPacket` (`ex::tp`).
-pub const WAIT_WCP: u8 = 2;
+pub(crate) const WAIT_WCP: u8 = 2;
 
 /// An object's lock, held at `DISPATCH_LEVEL`, tracked in the processor's
 /// held-lock stack at [`Rank::DispatcherObject`](super::Rank::DispatcherObject),
@@ -53,7 +53,7 @@ pub const WAIT_WCP: u8 = 2;
 ///   exclusively held by this processor until `Drop`.
 /// - `!Send` keeps release on the acquiring processor.
 #[must_use = "dropping ObjectLock immediately releases the dispatcher lock"]
-pub struct ObjectLock {
+pub(crate) struct ObjectLock {
     object: *mut DISPATCHER_HEADER,
     old_irql: u8,
     irql_depth: u8,
@@ -67,7 +67,7 @@ impl ObjectLock {
     /// # Safety
     /// `object` points to a dispatcher object that stays valid for as
     /// long as the lock is held.
-    pub unsafe fn take(object: *mut DISPATCHER_HEADER) -> Self {
+    pub(crate) unsafe fn take(object: *mut DISPATCHER_HEADER) -> Self {
         let (old_irql, irql_depth) = spinlock::enter_object_lock(object.addr());
         // SAFETY: `object` stays live for the duration of `Self`.
         let byte = unsafe { type_byte(object) };
@@ -89,7 +89,7 @@ impl ObjectLock {
     /// # Safety
     /// Same as [`take`](Self::take); the caller must acquire all objects in
     /// strictly ascending address order and release them in strict LIFO order.
-    pub unsafe fn take_sorted(object: *mut DISPATCHER_HEADER) -> Self {
+    pub(crate) unsafe fn take_sorted(object: *mut DISPATCHER_HEADER) -> Self {
         let (old_irql, prev_id, irql_depth) = spinlock::enter_object_lock_sorted(object.addr());
         // SAFETY: `object` stays live for the duration of `Self`.
         let byte = unsafe { type_byte(object) };
@@ -114,7 +114,7 @@ impl ObjectLock {
 
     /// Read this locked object's `SignalState`.
     #[inline]
-    pub fn signal_state(&self) -> i32 {
+    pub(crate) fn signal_state(&self) -> i32 {
         // SAFETY: `self.object` stays live for the duration of `self`, and
         // `self` holds `OBJECT_LOCK`.
         unsafe { (*self.object).SignalState.load(Ordering::Relaxed) }
@@ -124,7 +124,7 @@ impl ObjectLock {
     /// previous state. Uses `Ordering::Release` so lockless readers via
     /// [`read_signal`] observe prior writes.
     #[inline]
-    pub fn set_signal_state(&self, value: i32) -> i32 {
+    pub(crate) fn set_signal_state(&self, value: i32) -> i32 {
         // SAFETY: `self.object` stays live for the duration of `self`, and
         // `self` holds `OBJECT_LOCK`.
         unsafe { (*self.object).SignalState.swap(value, Ordering::Release) }
@@ -133,7 +133,7 @@ impl ObjectLock {
     /// Add `delta` to this locked object's `SignalState`, returning the
     /// previous state.
     #[inline]
-    pub fn add_signal_state(&self, delta: i32) -> i32 {
+    pub(crate) fn add_signal_state(&self, delta: i32) -> i32 {
         // SAFETY: `self.object` stays live for the duration of `self`, and
         // `self` holds `OBJECT_LOCK`.
         unsafe {
@@ -146,7 +146,7 @@ impl ObjectLock {
     /// Subtract `delta` from this locked object's `SignalState`, returning the
     /// previous state.
     #[inline]
-    pub fn sub_signal_state(&self, delta: i32) -> i32 {
+    pub(crate) fn sub_signal_state(&self, delta: i32) -> i32 {
         // SAFETY: `self.object` stays live for the duration of `self`, and
         // `self` holds `OBJECT_LOCK`.
         unsafe {
@@ -158,7 +158,7 @@ impl ObjectLock {
 
     /// Whether `self`'s wait list has no linked wait blocks.
     #[inline]
-    pub fn wait_list_empty(&self) -> bool {
+    pub(crate) fn wait_list_empty(&self) -> bool {
         // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
         unsafe {
             let head = &raw const (*self.object).WaitListHead;
@@ -168,7 +168,7 @@ impl ObjectLock {
 
     /// True if this locked object is an abandoned mutant (`MutantFlags & 1 != 0`).
     #[inline]
-    pub fn is_abandoned_mutant(&self) -> bool {
+    pub(crate) fn is_abandoned_mutant(&self) -> bool {
         // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
         self.kind() == MUTANT_OBJECT && unsafe { mutex::is_abandoned(self.object.cast()) }
     }
@@ -178,7 +178,7 @@ impl ObjectLock {
     ///
     /// # Safety
     /// `thread` points to a live `Thread`.
-    pub unsafe fn available(&self, thread: *mut thread::Thread) -> bool {
+    pub(crate) unsafe fn available(&self, thread: *mut thread::Thread) -> bool {
         let k = self.kind();
         // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
         unsafe {
@@ -202,7 +202,7 @@ impl ObjectLock {
     /// # Safety
     /// Any thread pointer inside `reason` is live, and this object is available
     /// for `reason`.
-    pub unsafe fn take_object(&self, reason: TakeReason<'_>) -> bool {
+    pub(crate) unsafe fn take_object(&self, reason: TakeReason<'_>) -> bool {
         // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
         unsafe {
             match (self.kind(), reason) {
@@ -226,7 +226,7 @@ impl ObjectLock {
     ///
     /// # Safety
     /// `block` is a wait block of a live thread or WCP, currently unlinked.
-    pub unsafe fn link(&self, block: *mut KWAIT_BLOCK) {
+    pub(crate) unsafe fn link(&self, block: *mut KWAIT_BLOCK) {
         // SAFETY: `self` holds `OBJECT_LOCK`; the list is circular through the head.
         unsafe {
             let head = &raw mut (*self.object).WaitListHead;
@@ -246,7 +246,7 @@ impl ObjectLock {
     ///
     /// # Safety
     /// `block` was linked on this object (or is already inactive).
-    pub unsafe fn unlink(&self, block: *mut KWAIT_BLOCK) {
+    pub(crate) unsafe fn unlink(&self, block: *mut KWAIT_BLOCK) {
         // SAFETY: `self` holds `OBJECT_LOCK`; any linked block's neighbours are live.
         unsafe {
             if (&raw const (*block).BlockState).read() != WAIT_BLOCK_ACTIVE {
@@ -261,7 +261,7 @@ impl ObjectLock {
 
     /// Let waiting threads take what this locked object's signal state allows,
     /// in FIFO order.
-    pub fn satisfy(&self) -> Woken {
+    pub(crate) fn satisfy(&self) -> Woken {
         let mut woken = Woken::none();
         // SAFETY: `self` holds `OBJECT_LOCK`. Every linked wait block belongs
         // to a live thread or WCP (threads unlink under `OBJECT_LOCK` before
@@ -327,7 +327,7 @@ impl ObjectLock {
     }
 
     /// Wake at most one waiting thread on this locked object (used by `KQUEUE`).
-    pub fn satisfy_one(&self) -> Woken {
+    pub(crate) fn satisfy_one(&self) -> Woken {
         let mut woken = Woken::none();
         // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live thread/WCP.
         unsafe {
@@ -357,7 +357,7 @@ impl ObjectLock {
 
     /// Claim and wake every thread waiting on this locked object with `status`
     /// (e.g. `STATUS_ABANDONED` when `KeRundownQueue` runs down a queue).
-    pub fn abandon_all(&self, status: u32) -> Woken {
+    pub(crate) fn abandon_all(&self, status: u32) -> Woken {
         let mut woken = Woken::none();
         // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live thread/WCP.
         unsafe {
@@ -406,7 +406,7 @@ impl Drop for ObjectLock {
 /// Consuming on behalf of a waiting thread requires presenting `&WaitClaim`,
 /// making "claim the wait register, then take the object" the only order that
 /// compiles.
-pub enum TakeReason<'a> {
+pub(crate) enum TakeReason<'a> {
     /// A waiting thread whose [`nk_ke::WaitRegister`] was just claimed.
     Waiter(*mut thread::Thread, &'a nk_ke::WaitClaim),
     /// A wait completion packet (`WAIT_WCP`), which has no waiting thread and
@@ -419,7 +419,7 @@ pub enum TakeReason<'a> {
 /// # Safety
 /// `object` points to writable storage for a dispatcher object nothing
 /// waits on.
-pub unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
+pub(crate) unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
     // SAFETY: caller guarantees exclusive writable storage for `object`.
     unsafe {
         let head = &raw mut (*object).WaitListHead;
@@ -433,13 +433,13 @@ pub unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
 /// Threads a waker has claimed and must make ready, plus any wait completion
 /// packets fired by the signal, once it has let go of the object.
 #[must_use = "claimed threads sleep for ever unless they are made ready"]
-pub struct Woken {
+pub(crate) struct Woken {
     threads: *mut thread::Thread,
     wcps: *mut crate::ex::tp::WaitCompletionPacket,
 }
 
 impl Woken {
-    pub const fn none() -> Self {
+    pub(crate) const fn none() -> Self {
         Self {
             threads: core::ptr::null_mut(),
             wcps: core::ptr::null_mut(),
@@ -448,13 +448,13 @@ impl Woken {
 
     /// Make claimed threads ready and fire associated wait completion packets.
     /// No object lock may be held.
-    pub fn ready(self) {
+    pub(crate) fn ready(self) {
         self.ready_with_boost(0);
     }
 
     /// As [`ready`](Self::ready), applying a Windows dynamic priority `boost`
     /// (`IO_*_INCREMENT`) to each claimed thread before making it ready.
-    pub fn ready_with_boost(self, boost: i8) {
+    pub(crate) fn ready_with_boost(self, boost: i8) {
         let mut next = self.threads;
         while !next.is_null() {
             let thread = next;

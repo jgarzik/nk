@@ -52,13 +52,13 @@ impl IoApicEntry {
 /// Exclusive owner of all I/O APIC MMIO register blocks, stored inside
 /// `hal::interrupt::STATE` so index/data register pairs are serialized by
 /// Rust's borrow checker (`&mut self`) rather than caller convention.
-pub struct LineController {
+pub(crate) struct LineController {
     entries: [Option<IoApicEntry>; MAX_IO_APICS],
     len: usize,
 }
 
 impl LineController {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: [None; MAX_IO_APICS],
             len: 0,
@@ -67,7 +67,7 @@ impl LineController {
 
     /// Discover all MADT I/O APICs, mint their [`Mmio`] capabilities, and mask
     /// every input (firmware may have left its timer or other lines routed).
-    pub fn init(&mut self) {
+    pub(crate) fn init(&mut self) {
         self.len = 0;
         for io in platform::get().controllers.io_apics() {
             if self.len >= MAX_IO_APICS {
@@ -108,7 +108,7 @@ impl LineController {
 
     /// The global system interrupts of the controller `gsi` is a line of:
     /// the first, and how many.
-    pub fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
+    pub(crate) fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
         self.entries[..self.len].iter().flatten().find_map(|io| {
             (gsi.checked_sub(io.gsi_base)? < io.inputs).then_some((io.gsi_base, io.inputs))
         })
@@ -117,7 +117,13 @@ impl LineController {
     /// Have `line` raise `vector` on processor `processor`, masked for now.
     /// `false` if no I/O APIC has that input or the processor cannot be
     /// named in a redirection register.
-    pub fn line_route(&mut self, line: Line, vector: u32, _level: u8, processor: usize) -> bool {
+    pub(crate) fn line_route(
+        &mut self,
+        line: Line,
+        vector: u32,
+        _level: u8,
+        processor: usize,
+    ) -> bool {
         let (Some((io, register)), Some(target)) = (
             self.input(line.gsi),
             redirection_target(smp::hardware_id(processor)),
@@ -134,7 +140,7 @@ impl LineController {
     }
 
     /// Unmask or mask the input `gsi`.
-    pub fn line_enable(&mut self, gsi: u32, on: bool) {
+    pub(crate) fn line_enable(&mut self, gsi: u32, on: bool) {
         if let Some((io, register)) = self.input(gsi) {
             let entry = io.read(register);
             io.write(
@@ -151,45 +157,45 @@ impl LineController {
 
 /// The line an ISA interrupt arrives on, by the MADT's interrupt source
 /// overrides.
-pub fn isa_line(irq: u8) -> Option<Line> {
+pub(crate) fn isa_line(irq: u8) -> Option<Line> {
     platform::get().controllers.isa_line(irq)
 }
 
 /// How a level-triggered line that is not an ISA interrupt signals,
 /// when all that is known of it is a resource descriptor, which does
 /// not say: active low, as PCI's interrupt lines are.
-pub fn level_line_polarity() -> nk_hal::interrupt::Polarity {
+pub(crate) fn level_line_polarity() -> nk_hal::interrupt::Polarity {
     nk_hal::interrupt::Polarity::Low
 }
 
 /// The hardware identifier of the HAL's own device, as Windows' HAL
 /// for this architecture answers it.
-pub fn hal_hardware_id() -> Option<&'static str> {
+pub(crate) fn hal_hardware_id() -> Option<&'static str> {
     Some("acpiapic")
 }
 
 /// The interrupts the HAL offers the ACPI driver's device, as runs of
 /// numbers.
-pub fn acpi_device_interrupts() -> &'static [(u32, u32)] {
+pub(crate) fn acpi_device_interrupts() -> &'static [(u32, u32)] {
     const RUNS: [(u32, u32); 2] = nk_hal::x86::acpi_device_interrupts();
     &RUNS
 }
 
 /// The address and data a device writes to interrupt `processor` on
 /// `vector`.
-pub fn interrupt_message(vector: u32, processor: usize) -> Option<(u64, u32)> {
+pub(crate) fn interrupt_message(vector: u32, processor: usize) -> Option<(u64, u32)> {
     message(vector, smp::hardware_id(processor))
 }
 
 /// Which vectors device interrupts have. A line gets any free vector;
 /// its IRQL is the vector's upper four bits.
-pub struct InterruptVectors(VectorMap);
+pub(crate) struct InterruptVectors(VectorMap);
 
 impl InterruptVectors {
     /// Devices can be given messages: the local APICs take them.
-    pub const MESSAGES: bool = true;
+    pub(crate) const MESSAGES: bool = true;
 
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(VectorMap::new())
     }
 
@@ -203,13 +209,13 @@ impl InterruptVectors {
     }
 
     /// A vector and its IRQL for the line `gsi`.
-    pub fn line(&mut self, _gsi: u32) -> Option<(u32, u8)> {
+    pub(crate) fn line(&mut self, _gsi: u32) -> Option<(u32, u8)> {
         self.taking(1)
     }
 
     /// Take `vector`, which the interrupt arbiter chose for the line
     /// `gsi`: its IRQL, or `None` if it is no free device vector.
-    pub fn claim(&mut self, vector: u32, _gsi: u32) -> Option<u8> {
+    pub(crate) fn claim(&mut self, vector: u32, _gsi: u32) -> Option<u8> {
         for (test, _) in [super::TEST_LOW, super::TEST_HIGH, super::TEST_STRAY] {
             self.0.reserve(test);
         }
@@ -218,13 +224,13 @@ impl InterruptVectors {
 
     /// `count` consecutive vectors of one IRQL for a device's messages:
     /// the first vector, and the IRQL.
-    pub fn messages(&mut self, count: u32) -> Option<(u32, u8)> {
+    pub(crate) fn messages(&mut self, count: u32) -> Option<(u32, u8)> {
         self.taking(count)
     }
 
     /// `count` consecutive device vectors without power-of-two or single-IRQL
     /// restrictions (for arbitrary MSI-X table sizes).
-    pub fn messages_contiguous(&mut self, count: u32) -> Option<(u32, u8)> {
+    pub(crate) fn messages_contiguous(&mut self, count: u32) -> Option<(u32, u8)> {
         for (vector, _) in [super::TEST_LOW, super::TEST_HIGH, super::TEST_STRAY] {
             self.0.reserve(vector);
         }
@@ -233,18 +239,18 @@ impl InterruptVectors {
     }
 
     /// Give back `count` vectors from `line` or `messages`.
-    pub fn release(&mut self, vector: u32, count: u32) {
+    pub(crate) fn release(&mut self, vector: u32, count: u32) {
         self.0.give_back(vector, count);
     }
 
     /// Whether `vector` is one a device interrupt can have.
-    pub fn is_device(vector: u32) -> bool {
+    pub(crate) fn is_device(vector: u32) -> bool {
         DEVICE_VECTORS.contains(&vector)
     }
 
     /// The IRQL of a device's interrupt on `vector`, as Windows' HAL
     /// tells drivers.
-    pub fn device_irql(vector: u32) -> u8 {
+    pub(crate) fn device_irql(vector: u32) -> u8 {
         device_irql_of_vector(vector)
     }
 }
@@ -256,7 +262,7 @@ impl InterruptVectors {
 /// The timer is put in level-triggered, one-shot mode on an I/O APIC
 /// input no ISA device has; `fire` sets its comparator a moment ahead,
 /// and it then holds its line until its status bit is written.
-pub struct TestSource {
+pub(crate) struct TestSource {
     /// The timer block's registers, mapped and automatically unmapped on drop.
     registers: IoMapping,
     timer: usize,
@@ -302,7 +308,7 @@ impl TestSource {
 
     /// The machine's event timer, if firmware describes one with a
     /// timer that can be routed to an input above the ISA interrupts.
-    pub fn find() -> Option<Self> {
+    pub(crate) fn find() -> Option<Self> {
         let address = platform::get().firmware.hpet?;
         let prot = nk_mm::protect::protection(
             nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
@@ -331,7 +337,7 @@ impl TestSource {
     }
 
     /// The line the source interrupts on.
-    pub fn line(&self) -> Line {
+    pub(crate) fn line(&self) -> Line {
         Line {
             gsi: self.gsi,
             trigger: Trigger::Level,
@@ -340,7 +346,7 @@ impl TestSource {
     }
 
     /// Make the device ask for service, very soon.
-    pub fn fire(&self) {
+    pub(crate) fn fire(&self) {
         self.put(
             self.configuration(),
             u64::from(self.gsi) << 9 | TIMER_LEVEL | TIMER_INTERRUPT,
@@ -353,14 +359,14 @@ impl TestSource {
     }
 
     /// Whether the device is asking for service.
-    pub fn asking(&self) -> bool {
+    pub(crate) fn asking(&self) -> bool {
         self.get(HPET_STATUS) & 1 << self.timer != 0
     }
 
     /// Serve the device: it stops asking. The status bit is written
     /// while the timer still names its input, which is the input the
     /// write releases.
-    pub fn quiet(&self) {
+    pub(crate) fn quiet(&self) {
         self.put(HPET_STATUS, 1 << self.timer);
         self.put(self.configuration(), u64::from(self.gsi) << 9 | TIMER_LEVEL);
     }

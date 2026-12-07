@@ -21,7 +21,7 @@ use nk_ntabi::status::*;
 const TAG_PFCTX: u32 = u32::from_le_bytes(*b"FsFc");
 
 /// `FsRtlRegisterFltMgrCalls`: accept `fltmgr.sys`'s kernel callback table.
-pub extern "C" fn FsRtlRegisterFltMgrCalls(_calls: *const c_void) {}
+pub(crate) extern "C" fn FsRtlRegisterFltMgrCalls(_calls: *const c_void) {}
 
 /// True when `header` is an advanced FCB header that supports filter contexts.
 ///
@@ -54,7 +54,7 @@ fn matches(
 /// # Safety
 /// `header` is an initialized advanced FCB header; `ctx` is a caller-allocated
 /// `FSRTL_PER_STREAM_CONTEXT`.
-pub unsafe extern "C" fn FsRtlInsertPerStreamContext(
+pub(crate) unsafe extern "C" fn FsRtlInsertPerStreamContext(
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
     ctx: *mut FSRTL_PER_STREAM_CONTEXT,
 ) -> NTSTATUS {
@@ -81,7 +81,7 @@ pub unsafe extern "C" fn FsRtlInsertPerStreamContext(
 ///
 /// # Safety
 /// `header` is an initialized advanced FCB header.
-pub unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
+pub(crate) unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
     owner_id: *mut c_void,
     instance_id: *mut c_void,
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
 ///
 /// # Safety
 /// `header` is an initialized advanced FCB header.
-pub unsafe extern "C" fn FsRtlRemovePerStreamContext(
+pub(crate) unsafe extern "C" fn FsRtlRemovePerStreamContext(
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
     owner_id: *mut c_void,
     instance_id: *mut c_void,
@@ -214,7 +214,7 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
 /// # Safety
 /// `per_file_ptr` points to the file system's `FileContextSupportPointer`
 /// slot; `ctx` is a caller-allocated `FSRTL_PER_FILE_CONTEXT`.
-pub unsafe extern "C" fn FsRtlInsertPerFileContext(
+pub(crate) unsafe extern "C" fn FsRtlInsertPerFileContext(
     per_file_ptr: *mut *mut c_void,
     ctx: *mut FSRTL_PER_FILE_CONTEXT,
 ) -> NTSTATUS {
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn FsRtlInsertPerFileContext(
 ///
 /// # Safety
 /// `per_file_ptr` is null or points to a `FileContextSupportPointer` slot.
-pub unsafe extern "C" fn FsRtlLookupPerFileContext(
+pub(crate) unsafe extern "C" fn FsRtlLookupPerFileContext(
     per_file_ptr: *mut *mut c_void,
     owner_id: *mut c_void,
     instance_id: *mut c_void,
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn FsRtlLookupPerFileContext(
 ///
 /// # Safety
 /// `per_file_ptr` is null or points to a `FileContextSupportPointer` slot.
-pub unsafe extern "C" fn FsRtlRemovePerFileContext(
+pub(crate) unsafe extern "C" fn FsRtlRemovePerFileContext(
     per_file_ptr: *mut *mut c_void,
     owner_id: *mut c_void,
     instance_id: *mut c_void,
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn FsRtlRemovePerFileContext(
 ///
 /// # Safety
 /// `per_file_ptr` points to a file system's `FileContextSupportPointer` slot.
-pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_void) {
+pub(crate) unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_void) {
     if per_file_ptr.is_null() {
         return;
     }
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
 /// # Safety
 /// `file_object` is a live `FILE_OBJECT`; `ctx` is a caller-allocated
 /// `FSRTL_PER_FILEOBJECT_CONTEXT`.
-pub unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
+pub(crate) unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
     file_object: *mut FILE_OBJECT,
     ctx: *mut FSRTL_PER_FILEOBJECT_CONTEXT,
 ) -> NTSTATUS {
@@ -397,7 +397,7 @@ pub unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
 ///
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
+pub(crate) unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
     file_object: *mut FILE_OBJECT,
     owner_id: *mut c_void,
     instance_id: *mut c_void,
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
 ///
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
+pub(crate) unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
     file_object: *mut FILE_OBJECT,
     owner_id: *mut c_void,
     instance_id: *mut c_void,

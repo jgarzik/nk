@@ -48,15 +48,15 @@ use nk_ntabi::thread::{
     ALERTED, MISC_FLAG_ALERTABLE, MISC_FLAGS, TIMER_WAIT_BLOCK, WAIT_IRQL, WAIT_MODE,
 };
 
-pub const STATUS_SUCCESS: u32 = 0;
+pub(crate) const STATUS_SUCCESS: u32 = 0;
 /// The thread was alerted: an alertable wait returns this.
-pub const STATUS_ALERTED: u32 = 0x101;
+pub(crate) const STATUS_ALERTED: u32 = 0x101;
 /// The wait's time limit passed first.
-pub const STATUS_TIMEOUT: u32 = 0x102;
+pub(crate) const STATUS_TIMEOUT: u32 = 0x102;
 /// What a wait entered at `PASSIVE_LEVEL` is ended with internally when
 /// kernel APCs are queued to its thread: it delivers them and waits
 /// again (`ke::apc`). No wait returns it.
-pub const STATUS_KERNEL_APC: u32 = 0x100;
+pub(crate) const STATUS_KERNEL_APC: u32 = 0x100;
 
 /// `WAIT_TYPE`: `WaitAll` and `WaitAny`.
 const WAIT_ALL: u8 = 0;
@@ -217,7 +217,10 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
 /// # Safety
 /// `thread` is a live thread the caller holds a reference to; `mode`
 /// is a processor mode, 0 or 1.
-pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::PreviousMode) -> bool {
+pub(crate) unsafe fn alert(
+    thread: *mut thread::Thread,
+    mode: crate::svc::capture::PreviousMode,
+) -> bool {
     let raw = mode.as_i8();
     // SAFETY: per the contract. The thread's lock covers its alert
     // state; a thread claimed asleep is made ready after the lock is
@@ -260,7 +263,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
 /// # Safety
 /// `object` is a live dispatcher object that stays valid until this
 /// returns.
-pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>) -> u32 {
+pub(crate) unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>) -> u32 {
     let blocks = thread::CurrentThread::running_any_context().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe { wait_objects(object.as_slice(), false, timeout, blocks, None) }
@@ -272,7 +275,7 @@ pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>)
 ///
 /// # Safety
 /// As [`wait`]; `wait_mode` is a processor mode, 0 or 1.
-pub unsafe fn wait_as(
+pub(crate) unsafe fn wait_as(
     object: Option<*mut DISPATCHER_HEADER>,
     timeout: Option<i64>,
     wait_mode: crate::svc::capture::PreviousMode,
@@ -303,7 +306,7 @@ pub unsafe fn wait_as(
 /// returns; no object appears twice when `all`; `blocks` has room for
 /// one wait block per object and is used by nothing else meanwhile;
 /// `alert`, if any, is a processor mode, 0 or 1.
-pub unsafe fn wait_objects(
+pub(crate) unsafe fn wait_objects(
     objects: &[*mut DISPATCHER_HEADER],
     all: bool,
     timeout: Option<i64>,
@@ -370,7 +373,7 @@ unsafe fn satisfy_wait_all(
 /// returns; no object appears twice when `all`; `blocks` has room for
 /// one wait block per object and is used by nothing else meanwhile;
 /// `wait_mode` is a processor mode, 0 or 1.
-pub unsafe fn wait_objects_as(
+pub(crate) unsafe fn wait_objects_as(
     objects: &[*mut DISPATCHER_HEADER],
     all: bool,
     timeout: Option<i64>,
@@ -597,7 +600,7 @@ unsafe fn set_wait_irql(me: *mut thread::Thread, level: u8) {
 ///
 /// # Safety
 /// `thread` is a thread being created.
-pub unsafe fn init_thread(thread: *mut thread::Thread) {
+pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
     // SAFETY: `thread` is a live `Thread` being initialized.
     unsafe {
         let th = &*thread;
@@ -645,7 +648,7 @@ pub(crate) fn yield_execution(
 /// Kind of kernel dispatcher event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum EventKind {
+pub(crate) enum EventKind {
     /// Manual-reset event (`NotificationEvent`): stays signaled until reset;
     /// wakes all waiting threads.
     Notification = 0,
@@ -680,7 +683,7 @@ unsafe fn assert_event_no_waiters(event: *mut KEVENT) {
 /// - Dropping an `Event` acquires its dispatcher `ObjectLock` and bugchecks
 ///   fail-stop if any waiter remains linked on `WaitListHead`.
 #[repr(transparent)]
-pub struct Event {
+pub(crate) struct Event {
     raw: crate::ob::object::Opaque<KEVENT>,
 }
 
@@ -691,7 +694,7 @@ impl Event {
     /// `dst` must point to writable, properly aligned storage for `Event` that
     /// is pinned at its final address for the entire lifetime of the event and
     /// has no active waiters linked.
-    pub unsafe fn init_at(dst: *mut Self, kind: EventKind, signaled: bool) {
+    pub(crate) unsafe fn init_at(dst: *mut Self, kind: EventKind, signaled: bool) {
         // SAFETY: `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>` (which
         // wraps `UnsafeCell<KEVENT>`), so `dst.cast::<KEVENT>()` points directly
         // to the `KEVENT` storage.
@@ -700,7 +703,7 @@ impl Event {
 
     /// Fallibly allocate and initialize a pinned heap `Event`, returning
     /// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
-    pub fn try_boxed(
+    pub(crate) fn try_boxed(
         kind: EventKind,
         signaled: bool,
     ) -> Result<core::pin::Pin<alloc::boxed::Box<Self>>, nk_ntabi::status::NTSTATUS> {
@@ -714,41 +717,44 @@ impl Event {
     }
 
     /// Allocate and initialize a pinned heap `Event`.
-    pub fn boxed(kind: EventKind, signaled: bool) -> core::pin::Pin<alloc::boxed::Box<Self>> {
+    pub(crate) fn boxed(
+        kind: EventKind,
+        signaled: bool,
+    ) -> core::pin::Pin<alloc::boxed::Box<Self>> {
         Self::try_boxed(kind, signaled).expect("out of kernel pool memory for ke::Event")
     }
 
     /// Signal this event with no priority boost, returning the previous state.
     #[inline]
-    pub fn set(self: core::pin::Pin<&Self>) -> i32 {
+    pub(crate) fn set(self: core::pin::Pin<&Self>) -> i32 {
         self.set_with_boost(0)
     }
 
     /// Signal this event with dynamic priority boost `increment`, returning the
     /// previous state.
     #[inline]
-    pub fn set_with_boost(self: core::pin::Pin<&Self>, increment: i32) -> i32 {
+    pub(crate) fn set_with_boost(self: core::pin::Pin<&Self>, increment: i32) -> i32 {
         // SAFETY: `self` is a pinned, initialized `Event`.
         unsafe { set_event_raw(self.raw.as_ptr(), increment) }
     }
 
     /// Reset this event to non-signaled, returning the previous state.
     #[inline]
-    pub fn reset(self: core::pin::Pin<&Self>) -> i32 {
+    pub(crate) fn reset(self: core::pin::Pin<&Self>) -> i32 {
         // SAFETY: `self` is a pinned, initialized `Event`.
         unsafe { reset_event_raw(self.raw.as_ptr()) }
     }
 
     /// Clear this event to non-signaled.
     #[inline]
-    pub fn clear(self: core::pin::Pin<&Self>) {
+    pub(crate) fn clear(self: core::pin::Pin<&Self>) {
         let _ = self.reset();
     }
 
     /// Wait for this event (non-alertable kernel-mode wait) with optional
     /// relative/absolute NT timeout.
     #[inline]
-    pub fn wait(self: core::pin::Pin<&Self>, timeout: Option<i64>) -> u32 {
+    pub(crate) fn wait(self: core::pin::Pin<&Self>, timeout: Option<i64>) -> u32 {
         // SAFETY: `self` is a pinned, initialized `Event` that stays live for
         // the duration of this borrow.
         unsafe { wait(Some(self.as_header_ptr()), timeout) }
@@ -756,7 +762,7 @@ impl Event {
 
     /// Wait for this event with explicit processor mode and alertability.
     #[inline]
-    pub fn wait_as(
+    pub(crate) fn wait_as(
         self: core::pin::Pin<&Self>,
         timeout: Option<i64>,
         wait_mode: crate::svc::capture::PreviousMode,
@@ -769,13 +775,13 @@ impl Event {
 
     /// Raw `*mut KEVENT` pointer for passing to NT ABI structures (e.g. `IRP.UserEvent`).
     #[inline(always)]
-    pub fn as_kevent_ptr(self: core::pin::Pin<&Self>) -> *mut KEVENT {
+    pub(crate) fn as_kevent_ptr(self: core::pin::Pin<&Self>) -> *mut KEVENT {
         self.raw.as_ptr()
     }
 
     /// Raw `*mut DISPATCHER_HEADER` pointer for multi-object waits.
     #[inline(always)]
-    pub fn as_header_ptr(self: core::pin::Pin<&Self>) -> *mut DISPATCHER_HEADER {
+    pub(crate) fn as_header_ptr(self: core::pin::Pin<&Self>) -> *mut DISPATCHER_HEADER {
         self.raw.as_ptr().cast()
     }
 }
@@ -794,7 +800,7 @@ impl Drop for Event {
 /// - `raw` holds an initialized `KEVENT` at this pinned address iff
 ///   `initialized` is `true`.
 /// - `Drop` verifies no waiters remain linked when `initialized` is `true`.
-pub struct EventSlot {
+pub(crate) struct EventSlot {
     raw: crate::ob::object::Opaque<KEVENT>,
     initialized: bool,
 }
@@ -807,7 +813,7 @@ impl Default for EventSlot {
 
 impl EventSlot {
     /// Construct an uninitialized `EventSlot`.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             raw: crate::ob::object::Opaque::zeroed(),
             initialized: false,
@@ -816,7 +822,7 @@ impl EventSlot {
 
     /// Initialize this pinned slot in place and return a `Pin<&Event>` view.
     /// Panics (bugchecks in kernel) if initialized more than once.
-    pub fn init(
+    pub(crate) fn init(
         self: core::pin::Pin<&mut Self>,
         kind: EventKind,
         signaled: bool,
@@ -854,7 +860,7 @@ impl Drop for EventSlot {
 ///   reaches `READY` (`BootOnce::get_or_init`).
 /// - Because `'static` or `Pin<&Self>` is required for initialization, `raw`
 ///   can never move after its `WaitListHead` is initialized.
-pub struct StaticEvent {
+pub(crate) struct StaticEvent {
     raw: crate::ob::object::Opaque<KEVENT>,
     init: nk_ke::BootOnce<()>,
 }
@@ -867,7 +873,7 @@ impl Default for StaticEvent {
 
 impl StaticEvent {
     /// Construct an uninitialized `StaticEvent`.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             raw: crate::ob::object::Opaque::zeroed(),
             init: nk_ke::BootOnce::new(),
@@ -875,7 +881,11 @@ impl StaticEvent {
     }
 
     /// Initialize a `'static` event exactly once, bugchecking if called twice.
-    pub fn init(&'static self, kind: EventKind, signaled: bool) -> core::pin::Pin<&'static Event> {
+    pub(crate) fn init(
+        &'static self,
+        kind: EventKind,
+        signaled: bool,
+    ) -> core::pin::Pin<&'static Event> {
         let mut ran = false;
         self.init.get_or_init(|| {
             ran = true;
@@ -889,7 +899,7 @@ impl StaticEvent {
 
     /// Lazily initialize a `'static` event on first use and return its
     /// `Pin<&'static Event>` handle (safe under concurrent first callers).
-    pub fn get_or_init(
+    pub(crate) fn get_or_init(
         &'static self,
         kind: EventKind,
         signaled: bool,
@@ -905,7 +915,7 @@ impl StaticEvent {
     /// Borrow an already-initialized `'static` event, or `None` if [`init`](Self::init)
     /// has not yet completed.
     #[inline]
-    pub fn try_get(&'static self) -> Option<core::pin::Pin<&'static Event>> {
+    pub(crate) fn try_get(&'static self) -> Option<core::pin::Pin<&'static Event>> {
         self.init.try_get()?;
         // SAFETY: `BootOnce::try_get()` proved initialization completed with
         // `Acquire` synchronization and `'static` storage is pinned.
@@ -915,7 +925,7 @@ impl StaticEvent {
     /// Borrow an already-initialized `'static` event, bugchecking if called
     /// before [`init`](Self::init).
     #[inline]
-    pub fn get(&'static self) -> core::pin::Pin<&'static Event> {
+    pub(crate) fn get(&'static self) -> core::pin::Pin<&'static Event> {
         self.try_get()
             .expect("ke::StaticEvent::get called before init")
     }
@@ -935,7 +945,7 @@ impl Drop for StaticEvent {
 /// # Safety
 /// `event` must point to writable, properly aligned storage for a `KEVENT` with
 /// no active waiters linked.
-pub unsafe fn init_event_raw(event: *mut KEVENT, kind: EventKind, signaled: bool) {
+pub(crate) unsafe fn init_event_raw(event: *mut KEVENT, kind: EventKind, signaled: bool) {
     // SAFETY: caller guarantees `event` points to writable `KEVENT` storage with no active waiters.
     unsafe {
         let header = &raw mut (*event).Header;
@@ -961,7 +971,7 @@ pub unsafe fn init_event_raw(event: *mut KEVENT, kind: EventKind, signaled: bool
 ///
 /// # Safety
 /// `event` must point to a live, initialized `KEVENT`.
-pub unsafe fn set_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
+pub(crate) unsafe fn set_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     let (previous, woken) = unsafe {
         let lock = ObjectLock::take(&raw mut (*event).Header);
@@ -977,7 +987,7 @@ pub unsafe fn set_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
 ///
 /// # Safety
 /// `event` must point to a live, initialized `KEVENT`.
-pub unsafe fn pulse_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
+pub(crate) unsafe fn pulse_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     let (previous, woken) = unsafe {
         let lock = ObjectLock::take(&raw mut (*event).Header);
@@ -995,7 +1005,7 @@ pub unsafe fn pulse_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
 ///
 /// # Safety
 /// `event` must point to a live, initialized `KEVENT`.
-pub unsafe fn reset_event_raw(event: *mut KEVENT) -> i32 {
+pub(crate) unsafe fn reset_event_raw(event: *mut KEVENT) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { ObjectLock::take(&raw mut (*event).Header) }.set_signal_state(0)
 }
@@ -1004,7 +1014,7 @@ pub unsafe fn reset_event_raw(event: *mut KEVENT) -> i32 {
 ///
 /// # Safety
 /// `event` must point to a live, initialized `KEVENT`.
-pub unsafe fn clear_event_raw(event: *mut KEVENT) {
+pub(crate) unsafe fn clear_event_raw(event: *mut KEVENT) {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     let _ = unsafe { reset_event_raw(event) };
 }
@@ -1013,7 +1023,7 @@ pub unsafe fn clear_event_raw(event: *mut KEVENT) {
 ///
 /// # Safety
 /// `event` must point to a live, initialized `KEVENT`.
-pub unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
+pub(crate) unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { object::read_signal(&raw const (*event).Header) }
 }
@@ -1026,7 +1036,7 @@ pub unsafe fn read_state_event_raw(event: *mut KEVENT) -> i32 {
 #[deprecated(
     note = "use ke::Event / EventSlot / StaticEvent for NK events or ke::wait::init_event_raw for driver KEVENT pointers"
 )]
-pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
+pub(crate) unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state: u8) {
     let kind = if kind == 0 {
         EventKind::Notification
     } else {
@@ -1045,7 +1055,7 @@ pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state:
 #[deprecated(
     note = "use ke::Event::set / set_with_boost for NK events or ke::wait::set_event_raw for driver KEVENT pointers"
 )]
-pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
+pub(crate) unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { set_event_raw(event, increment) }
 }
@@ -1057,7 +1067,7 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
 #[deprecated(note = "use ke::wait::pulse_event_raw for driver/OB KEVENT pointers")]
-pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
+pub(crate) unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { pulse_event_raw(event, increment) }
 }
@@ -1070,7 +1080,7 @@ pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, increment: i32, _wait:
 #[deprecated(
     note = "use ke::Event::reset for NK events or ke::wait::reset_event_raw for driver KEVENT pointers"
 )]
-pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
+pub(crate) unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { reset_event_raw(event) }
 }
@@ -1083,7 +1093,7 @@ pub unsafe extern "C" fn KeResetEvent(event: *mut KEVENT) -> i32 {
 #[deprecated(
     note = "use ke::Event::clear for NK events or ke::wait::clear_event_raw for driver KEVENT pointers"
 )]
-pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
+pub(crate) unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { clear_event_raw(event) };
 }
@@ -1095,7 +1105,7 @@ pub unsafe extern "C" fn KeClearEvent(event: *mut KEVENT) {
 #[deprecated(
     note = "use ke::Event::is_signaled for NK events or ke::wait::read_state_event_raw for driver KEVENT pointers"
 )]
-pub unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
+pub(crate) unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
     // SAFETY: caller guarantees `event` points to a live, initialized `KEVENT`.
     unsafe { read_state_event_raw(event) }
 }
@@ -1104,7 +1114,11 @@ pub unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
 ///
 /// # Safety
 /// `semaphore` points to writable storage for a `KSEMAPHORE`.
-pub unsafe extern "C" fn KeInitializeSemaphore(semaphore: *mut KSEMAPHORE, count: i32, limit: i32) {
+pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
+    semaphore: *mut KSEMAPHORE,
+    count: i32,
+    limit: i32,
+) {
     // SAFETY: per the contract.
     unsafe {
         let header = &raw mut (*semaphore).Header;
@@ -1125,7 +1139,7 @@ pub unsafe extern "C" fn KeInitializeSemaphore(semaphore: *mut KSEMAPHORE, count
 ///
 /// # Safety
 /// `semaphore` is a live, initialised `KSEMAPHORE`.
-pub unsafe extern "C" fn KeReleaseSemaphore(
+pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
     semaphore: *mut KSEMAPHORE,
     _increment: i32,
     adjustment: i32,
@@ -1159,7 +1173,7 @@ pub unsafe extern "C" fn KeReleaseSemaphore(
 ///
 /// # Safety
 /// `semaphore` is a live, initialized `KSEMAPHORE`.
-pub unsafe fn try_release_semaphore(
+pub(crate) unsafe fn try_release_semaphore(
     semaphore: *mut KSEMAPHORE,
     adjustment: i32,
 ) -> Result<i32, nk_ntabi::status::NTSTATUS> {
@@ -1188,7 +1202,7 @@ pub unsafe fn try_release_semaphore(
 ///
 /// # Safety
 /// `semaphore` is a live, initialised `KSEMAPHORE`.
-pub unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32 {
+pub(crate) unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32 {
     // SAFETY: per the contract.
     unsafe { object::read_signal(&raw const (*semaphore).Header) }
 }
@@ -1204,7 +1218,7 @@ pub unsafe extern "C" fn KeReadStateSemaphore(semaphore: *mut KSEMAPHORE) -> i32
 #[deprecated(
     note = "NT export shim; interior code must call `ke::wait::wait` or `ke::wait::wait_as`"
 )]
-pub unsafe extern "C" fn KeWaitForSingleObject(
+pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
     object: *mut c_void,
     _wait_reason: u32,
     wait_mode: i8,
@@ -1232,7 +1246,7 @@ pub unsafe extern "C" fn KeWaitForSingleObject(
 /// `object` points to `count` pointers to live dispatcher objects that
 /// stay valid until this returns; `timeout` is null or points to a due
 /// time; `wait_block_array` is null or has room for `count` wait blocks.
-pub unsafe extern "C" fn KeWaitForMultipleObjects(
+pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
     count: u32,
     object: *const *mut c_void,
     wait_type: u32,
@@ -1277,7 +1291,7 @@ pub unsafe extern "C" fn KeWaitForMultipleObjects(
 ///
 /// # Safety
 /// `interval` points to a due time.
-pub unsafe extern "C" fn KeDelayExecutionThread(
+pub(crate) unsafe extern "C" fn KeDelayExecutionThread(
     wait_mode: i8,
     alertable: u8,
     interval: *const i64,
@@ -1367,7 +1381,7 @@ mod embedded_tests {
 
     /// Setting a notification event wakes every waiter and leaves it
     /// signalled until reset. Returns the threads woken.
-    pub fn notification_test() -> Result<u32, &'static str> {
+    pub(crate) fn notification_test() -> Result<u32, &'static str> {
         let before = thread::count();
         init_event(&EVENT, false, false);
         WOKE.store(0, Ordering::Relaxed);
@@ -1407,7 +1421,7 @@ mod embedded_tests {
     /// Each setting of a synchronization event lets exactly one waiter
     /// through; with none waiting it stays set for the next. Returns the
     /// settings made.
-    pub fn synchronization_test() -> Result<u32, &'static str> {
+    pub(crate) fn synchronization_test() -> Result<u32, &'static str> {
         let before = thread::count();
         init_event(&EVENT, true, false);
         WOKE.store(0, Ordering::Relaxed);
@@ -1442,7 +1456,7 @@ mod embedded_tests {
     /// no time at all it does not block, even at DISPATCH_LEVEL; and a wait
     /// that is satisfied in time leaves no timer behind to disturb the
     /// next. Returns the limits tried.
-    pub fn timeout_test() -> Result<u32, &'static str> {
+    pub(crate) fn timeout_test() -> Result<u32, &'static str> {
         fn set_soon(_: usize) {
             delay_ms(5);
             set(&EVENT);
@@ -1529,7 +1543,7 @@ mod embedded_tests {
     /// What is released to a semaphore is taken exactly once, by however
     /// many threads, and the count never passes its limit. Returns the
     /// units passed through.
-    pub fn semaphore_test() -> Result<u64, &'static str> {
+    pub(crate) fn semaphore_test() -> Result<u64, &'static str> {
         fn taker(_: usize) {
             loop {
                 // SAFETY: a static, initialised semaphore.
@@ -1598,7 +1612,7 @@ mod embedded_tests {
     /// Two threads on different processors hand a turn back and forth
     /// through two events; every hand-over arrives. Returns the round
     /// trips.
-    pub fn ping_pong_test() -> Result<u64, &'static str> {
+    pub(crate) fn ping_pong_test() -> Result<u64, &'static str> {
         fn partner(_: usize) {
             loop {
                 wait_event(&EVENT, None);
@@ -1644,7 +1658,7 @@ mod embedded_tests {
     /// time limit. Every setting that found the event unsignalled is taken
     /// by exactly one wait, or is still there at the end. Returns those
     /// settings.
-    pub fn race_test() -> Result<u64, &'static str> {
+    pub(crate) fn race_test() -> Result<u64, &'static str> {
         fn taker(_: usize) {
             while !STOP.load(Ordering::Acquire) {
                 if wait_event(&EVENT, Some(1)) == STATUS_SUCCESS {
@@ -1711,7 +1725,7 @@ mod embedded_tests {
     /// the alert for its next alertable wait, which it ends before the
     /// object or the time is looked at; waits that are not alertable never
     /// see one. Returns the waits made.
-    pub fn alert_test() -> Result<u32, &'static str> {
+    pub(crate) fn alert_test() -> Result<u32, &'static str> {
         use crate::ob::{handle, object};
         use crate::svc::zw::ZwAlertThread;
         use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
@@ -1998,7 +2012,7 @@ mod embedded_tests {
     /// limit, on every processor: each alert that took ends exactly one
     /// wait, and no setting of the event is lost to one. Returns the
     /// alerts that took.
-    pub fn alert_race_test() -> Result<u64, &'static str> {
+    pub(crate) fn alert_race_test() -> Result<u64, &'static str> {
         use crate::ob::object;
         static ALERTS: AtomicU64 = AtomicU64::new(0);
         static SIGNALS: AtomicU64 = AtomicU64::new(0);
@@ -2081,7 +2095,7 @@ mod embedded_tests {
     }
 
     /// A delay lasts at least as long as asked. Returns the delays tried.
-    pub fn delay_test() -> Result<u32, &'static str> {
+    pub(crate) fn delay_test() -> Result<u32, &'static str> {
         let delays = [1, 20, 33];
         for &ms in &delays {
             let asked = time::interrupt_time();
@@ -2102,7 +2116,7 @@ mod embedded_tests {
     }
 
     /// A wait that must block, at DISPATCH_LEVEL. The system must stop.
-    pub fn blocked_at_dispatch_test() {
+    pub(crate) fn blocked_at_dispatch_test() {
         init_event(&EVENT, true, false);
         let _old = irql::raise(irql::DISPATCH_LEVEL);
         wait_event(&EVENT, None);
@@ -2111,7 +2125,7 @@ mod embedded_tests {
     /// A wait that must block, in a DPC routine. The system must stop. With
     /// `lowered` the routine first lowers the IRQL, so the wait is allowed
     /// to begin: then the thread switch itself must stop the system.
-    pub fn blocked_in_dpc_test(lowered: bool) {
+    pub(crate) fn blocked_in_dpc_test(lowered: bool) {
         /// # Safety
         /// Called as a DPC routine; it dereferences none of its arguments.
         unsafe extern "C" fn routine(
@@ -2199,7 +2213,7 @@ mod embedded_tests {
 
     /// A wait for any of several objects reports the first that is
     /// signalled, in the order given, and takes only that one.
-    pub fn any_test() -> Result<(), &'static str> {
+    pub(crate) fn any_test() -> Result<(), &'static str> {
         init_events();
         if wait_events(3, false, Some(0)) != STATUS_TIMEOUT {
             return Err("a wait for any of three unsignalled events did not time out");
@@ -2238,7 +2252,7 @@ mod embedded_tests {
     }
 
     /// A wait for all of several objects takes all of them or none.
-    pub fn all_test() -> Result<(), &'static str> {
+    pub(crate) fn all_test() -> Result<(), &'static str> {
         init_events();
         set_event(2);
         if (wait_events(3, true, Some(0)), states()) != (STATUS_TIMEOUT, 0b100) {
@@ -2314,7 +2328,7 @@ mod embedded_tests {
     /// thread sets one; a wait for all only when all four have been set,
     /// one after another; and a wait for all that runs out of time leaves
     /// what was set. Returns the waits made.
-    pub fn blocking_many_test() -> Result<u32, &'static str> {
+    pub(crate) fn blocking_many_test() -> Result<u32, &'static str> {
         /// Set `count` events from `first` up, 15 ms apart.
         fn setter(packed: usize) {
             let (first, count) = (packed >> 8, packed & 0xFF);
@@ -2360,7 +2374,7 @@ mod embedded_tests {
     /// third sets the events. A wait for all takes one setting of each or
     /// neither: at the end every setting that found its event unsignalled
     /// is accounted for, per event. Returns the waits that succeeded.
-    pub fn all_race_test() -> Result<u64, &'static str> {
+    pub(crate) fn all_race_test() -> Result<u64, &'static str> {
         fn taker(_: usize) {
             while !STOP.load(Ordering::Acquire) {
                 if wait_events(2, true, Some(1)) == STATUS_SUCCESS {
@@ -2404,4 +2418,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

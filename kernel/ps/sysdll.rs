@@ -27,7 +27,7 @@ use nk_pe::{DIR_EXPORT, Pe};
 
 /// Resolved export RVAs inside `ntdll.dll`.
 #[derive(Clone, Copy)]
-pub struct NtdllExports {
+pub(crate) struct NtdllExports {
     pub preferred_base: u64,
     pub image_size: u64,
     pub ldr_initialize_thunk: u32,
@@ -40,7 +40,7 @@ pub struct NtdllExports {
 
 /// Per-process mapped addresses of `ntdll.dll`, NLS tables, and API-Set v6 map.
 #[derive(Clone, Copy)]
-pub struct MappedSysDll {
+pub(crate) struct MappedSysDll {
     pub ntdll_base: u64,
     pub ntdll_size: u64,
     pub ldr_initialize_thunk: u64,
@@ -194,7 +194,7 @@ fn discover_volumes() -> Vec<String> {
 /// and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the
 /// volume matching `BootInfo::system_partition` and falling back to the first
 /// volume containing `\Windows\System32\ntdll.dll`.
-pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
+pub(crate) fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
     let sysroot = wide("\\SystemRoot");
     if ob::lookup(None, &sysroot).is_ok() {
         return Ok(());
@@ -323,7 +323,7 @@ fn parse_ntdll_exports(bytes: &[u8]) -> Result<NtdllExports, NTSTATUS> {
 }
 
 /// Ensure `ntdll.dll`, NLS, and API-Set v6 sections are loaded and cached.
-pub fn ensure_loaded() -> Result<(), NTSTATUS> {
+pub(crate) fn ensure_loaded() -> Result<(), NTSTATUS> {
     if SYSDLL.read().is_some() {
         return Ok(());
     }
@@ -381,7 +381,9 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
 
 /// Map `ntdll.dll`, the read-only NLS tables, and the API-Set v6 schema into
 /// `process`, and patch `ntdll!LdrSystemDllInitBlock` in `process`'s address space.
-pub fn map_into_process(process: &super::process::Process) -> Result<MappedSysDll, NTSTATUS> {
+pub(crate) fn map_into_process(
+    process: &super::process::Process,
+) -> Result<MappedSysDll, NTSTATUS> {
     ensure_loaded()?;
     let space = process.space().ok_or(STATUS_INVALID_PARAMETER)?;
 
@@ -527,7 +529,9 @@ fn map_cached_nls_file(
 }
 
 /// Map `\SystemRoot\System32\locale.nls` read-only into `process`.
-pub fn map_locale_nls_into(process: &super::process::Process) -> Result<(u64, usize), NTSTATUS> {
+pub(crate) fn map_locale_nls_into(
+    process: &super::process::Process,
+) -> Result<(u64, usize), NTSTATUS> {
     map_cached_nls_file(
         process,
         &LOCALE_NLS,
@@ -536,7 +540,7 @@ pub fn map_locale_nls_into(process: &super::process::Process) -> Result<(u64, us
 }
 
 /// Map a requested NLS section (`nls_type`, `code_page`) read-only into `process`.
-pub fn map_nls_section_into(
+pub(crate) fn map_nls_section_into(
     process: &super::process::Process,
     nls_type: u32,
     code_page: u32,

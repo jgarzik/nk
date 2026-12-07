@@ -65,7 +65,7 @@ fn attached() -> *mut *mut c_void {
 ///
 /// # Safety
 /// `silo` is null (host silo) or a valid silo pointer per the WDK contract.
-pub unsafe extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void {
     // SAFETY: a pointer-aligned field of the running thread's block,
     // which only the thread itself reads and writes.
     unsafe { attached().replace(silo) }
@@ -77,7 +77,7 @@ pub unsafe extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut 
 /// # Safety
 /// `previous` is the exact token returned by the matching
 /// [`PsAttachSiloToCurrentThread`] call on this thread.
-pub unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
+pub(crate) unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     unsafe { attached().write(previous) };
 }
@@ -104,7 +104,7 @@ fn process_server_silo(routine: &str) -> *mut c_void {
 /// the silo the calling thread is attached to, or else the silo of its
 /// process's job. The System process is in no job, so that is the host
 /// silo: null.
-pub extern "C" fn PsGetCurrentSilo() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     let silo = unsafe { attached().read() };
     if silo.addr() != THREAD_NOT_ATTACHED {
@@ -121,7 +121,7 @@ pub extern "C" fn PsGetCurrentSilo() -> *mut c_void {
 /// none for a thread attached to the host silo. Windows also answers
 /// null from an interrupt or a DPC routine, where the thread is
 /// anybody's; that is the answer here in any case.
-pub extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
+pub(crate) extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     let silo = unsafe { attached().read() };
     if silo.addr() == THREAD_NOT_ATTACHED {
@@ -135,12 +135,12 @@ pub extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
 
 /// [`PsIsHostSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psishostsilo):
 /// the host silo is the null one.
-pub extern "C" fn PsIsHostSilo(silo: *mut c_void) -> u8 {
+pub(crate) extern "C" fn PsIsHostSilo(silo: *mut c_void) -> u8 {
     u8::from(silo.is_null())
 }
 
 /// `PsGetSiloIdentifier`: numeric identifier of `silo` (0 for the host silo).
-pub extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
+pub(crate) extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
     if !silo.is_null() {
         no_such_silo("PsGetSiloIdentifier", silo);
     }
@@ -149,7 +149,7 @@ pub extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
 
 /// `PsGetEffectiveServerSilo`: return the server silo governing `silo`
 /// (`rdbss.sys`). NK has only the host silo (`null`).
-pub extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
+pub(crate) extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
     if !silo.is_null() {
         no_such_silo("PsGetEffectiveServerSilo", silo);
     }
@@ -158,7 +158,9 @@ pub extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
 
 /// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
 /// `_thread` is unused because NK has only the host silo (`null`).
-pub extern "C" fn PsGetThreadServerSilo(_thread: *mut crate::ke::thread::Thread) -> *mut c_void {
+pub(crate) extern "C" fn PsGetThreadServerSilo(
+    _thread: *mut crate::ke::thread::Thread,
+) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -167,7 +169,7 @@ static HOST_CONTAINER_ID: [u8; 16] = [0; 16];
 
 /// `PsGetSiloContainerId`: return the container GUID of `silo` (`hvsocket.sys`;
 /// the host silo's container GUID is all zeros).
-pub extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
+pub(crate) extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
     if !silo.is_null() {
         no_such_silo("PsGetSiloContainerId", silo);
     }
@@ -182,7 +184,7 @@ pub extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
 ///
 /// # Safety
 /// `job` is null or a live OB-managed object; `silo` is null or writable.
-pub unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) -> NTSTATUS {
     if job.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -203,14 +205,14 @@ pub unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) 
 ///
 /// # Safety
 /// `job` is null or a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobSessionId(job: *mut super::job::Job) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetJobSessionId(job: *mut super::job::Job) -> u32 {
     // SAFETY: per the contract.
     unsafe { super::job::PsGetJobSessionId(job) }
 }
 
 /// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
 /// silo).
-pub extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
+pub(crate) extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -220,7 +222,7 @@ static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, object::ObRef<object:
 
 /// Remove all properties attached to `object_addr` when the object is deleted,
 /// releasing the OB reference held on each stored property value.
-pub fn clear_properties(object_addr: usize) {
+pub(crate) fn clear_properties(object_addr: usize) {
     loop {
         let removed = {
             let mut props = PROPERTIES.lock();
@@ -286,7 +288,7 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
 
 /// `PsGetJobProperty`: retrieve a property previously attached to `job` under
 /// `key`, or null if absent.
-pub extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut c_void {
+pub(crate) extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut c_void {
     get_property(job.addr(), key.addr())
 }
 
@@ -294,7 +296,7 @@ pub extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut
 ///
 /// # Safety
 /// `value` is null or a live OB-managed object that the caller holds a reference to.
-pub unsafe extern "C" fn PsSetJobProperty(
+pub(crate) unsafe extern "C" fn PsSetJobProperty(
     job: *mut c_void,
     key: *const c_void,
     value: *mut c_void,
@@ -305,7 +307,7 @@ pub unsafe extern "C" fn PsSetJobProperty(
 
 /// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
 /// under `key`, or null if absent.
-pub extern "C" fn PsGetThreadProperty(
+pub(crate) extern "C" fn PsGetThreadProperty(
     thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     flags: u32,
@@ -321,7 +323,7 @@ pub extern "C" fn PsGetThreadProperty(
 ///
 /// # Safety
 /// `value` is null or a live OB-managed object that the caller holds a reference to.
-pub unsafe extern "C" fn PsSetThreadProperty(
+pub(crate) unsafe extern "C" fn PsSetThreadProperty(
     thread: *mut crate::ke::thread::Thread,
     key: *const c_void,
     value: *mut c_void,
@@ -342,7 +344,7 @@ struct ContextRecord {
 }
 
 /// How much room that takes.
-pub const CONTEXT_RECORD: usize = size_of::<ContextRecord>();
+pub(crate) const CONTEXT_RECORD: usize = size_of::<ContextRecord>();
 
 /// Whether `body` is a silo context.
 ///
@@ -360,7 +362,7 @@ unsafe fn is_context(body: *mut u8) -> bool {
 ///
 /// # Safety
 /// `body` is a silo context nothing refers to any more.
-pub unsafe extern "C" fn context_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn context_deleted(body: *mut c_void) {
     // SAFETY: per the contract: the record `PsCreateSiloContext` wrote.
     // The routine is the driver's, given for exactly this call. An
     // exception it lets out owes nothing: the context is then left
@@ -386,7 +388,7 @@ pub unsafe extern "C" fn context_deleted(body: *mut c_void) {
 /// # Safety
 /// `context` points to room for a pointer; `cleanup` is null or a
 /// routine that may be called with the context.
-pub unsafe extern "C" fn PsCreateSiloContext(
+pub(crate) unsafe extern "C" fn PsCreateSiloContext(
     silo: *mut c_void,
     size: u32,
     pool_type: u32,
@@ -420,7 +422,7 @@ pub unsafe extern "C" fn PsCreateSiloContext(
 ///
 /// # Safety
 /// `context` is a silo context the caller holds a reference to.
-pub unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
+pub(crate) unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
     // SAFETY: per the contract.
     unsafe { object::dereference(context.cast()) };
 }
@@ -430,7 +432,7 @@ pub unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
 ///
 /// # Safety
 /// `context` is a silo context the caller holds a reference to.
-pub unsafe extern "C" fn PsReferenceSiloContext(context: *mut c_void) {
+pub(crate) unsafe extern "C" fn PsReferenceSiloContext(context: *mut c_void) {
     // SAFETY: per the contract.
     unsafe { object::reference(context.cast()) };
 }
@@ -460,7 +462,10 @@ static HOST: SpinLock<Host> = SpinLock::new(
 ///
 /// # Safety
 /// `slot` points to room for a 32-bit number.
-pub unsafe extern "C" fn PsAllocSiloContextSlot(_reserved: usize, slot: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsAllocSiloContextSlot(
+    _reserved: usize,
+    slot: *mut u32,
+) -> NTSTATUS {
     let allocated = HOST.lock().slots.allocate();
     match allocated {
         Some(number) => {
@@ -477,7 +482,7 @@ pub unsafe extern "C" fn PsAllocSiloContextSlot(_reserved: usize, slot: *mut u32
 /// that is not an allocated slot. What the host silo holds in the slot
 /// stays there, as on Windows, where only silos that are jobs are
 /// looked at: a driver empties its slots first.
-pub extern "C" fn PsFreeSiloContextSlot(slot: u32) -> NTSTATUS {
+pub(crate) extern "C" fn PsFreeSiloContextSlot(slot: u32) -> NTSTATUS {
     if HOST.lock().slots.free(slot) {
         STATUS_SUCCESS
     } else {
@@ -500,7 +505,7 @@ pub extern "C" fn PsFreeSiloContextSlot(slot: u32) -> NTSTATUS {
 ///
 /// # Safety
 /// `context` is an object the caller holds a reference to.
-pub unsafe extern "C" fn PsInsertPermanentSiloContext(
+pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
     silo: *mut c_void,
     slot: u32,
     context: *mut c_void,
@@ -560,7 +565,7 @@ pub unsafe extern "C" fn PsInsertPermanentSiloContext(
 ///
 /// # Safety
 /// `context` points to room for a pointer.
-pub unsafe extern "C" fn PsGetPermanentSiloContext(
+pub(crate) unsafe extern "C" fn PsGetPermanentSiloContext(
     silo: *mut c_void,
     slot: u32,
     context: *mut *mut c_void,
@@ -601,38 +606,20 @@ struct Monitor {
 static MONITORS: RankedMutex = RankedMutex::new_uninit(PassiveRank::SiloMonitors);
 
 /// Make the monitors' mutex. Once, before the first driver.
-pub fn init() {
+pub(crate) fn init() {
     // SAFETY: static storage for a mutex nothing has yet.
     unsafe { MONITORS.init() };
 }
 
-/// Release the monitors' mutex when an exception unwinds a monitor callback.
+/// Call a monitor's callback for the host silo while the caller holds
+/// `MONITORS` covered by `seh::drop_on_unwind`.
 ///
 /// # Safety
-/// The calling thread holds `MONITORS` and `ctx` encodes the unwound guard's
-/// `entered_rank` flag (`0` = false, non-zero = true).
-unsafe fn unlock_monitors_unwind(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe { MONITORS.unlock_for_unwind(!ctx.is_null()) };
-}
-
-/// Call a monitor's callback for the host silo, with the monitors'
-/// mutex held.
-///
-/// # Safety
-/// `routine` is the driver's callback; the calling thread holds `MONITORS`
-/// via `guard`.
-unsafe fn call_monitor(
-    routine: usize,
-    guard: &crate::ex::pushlock::RankedMutexGuard<'_>,
-) -> NTSTATUS {
-    let guard = Guard::UndoGuards {
-        undo: unlock_monitors_unwind,
-        context: core::ptr::without_provenance_mut(usize::from(guard.entered_rank())),
-        thread_guards: 1,
-    };
-    // SAFETY: per the contract; the host silo is the null argument.
-    unsafe { seh::call(routine, [0, 0, 0, 0], &guard) as NTSTATUS }
+/// `routine` is the driver's callback; `MONITORS` is held and SEH-covered.
+unsafe fn call_monitor(routine: usize) -> NTSTATUS {
+    // SAFETY: per the contract; the host silo is the null argument, and
+    // `MONITORS` is covered by the enclosing `seh::drop_on_unwind`.
+    unsafe { seh::call(routine, [0, 0, 0, 0], &Guard::Nothing) as NTSTATUS }
 }
 
 /// [`PsRegisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psregistersilomonitor):
@@ -648,7 +635,7 @@ unsafe fn call_monitor(
 /// # Safety
 /// `registration` points to a `SILO_MONITOR_REGISTRATION`; `monitor`
 /// points to room for a pointer.
-pub unsafe extern "C" fn PsRegisterSiloMonitor(
+pub(crate) unsafe extern "C" fn PsRegisterSiloMonitor(
     registration: *const SILO_MONITOR_REGISTRATION,
     monitor: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -705,7 +692,7 @@ pub unsafe extern "C" fn PsRegisterSiloMonitor(
 ///
 /// # Safety
 /// `monitor` came from [`PsRegisterSiloMonitor`].
-pub unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void) -> u32 {
     // SAFETY: per the contract; the slot is written once.
     unsafe { (&raw const (*monitor.cast::<Monitor>()).slot).read() }
 }
@@ -724,42 +711,41 @@ pub unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void) -> u3
 /// # Safety
 /// `monitor` came from [`PsRegisterSiloMonitor`]; the caller is at
 /// `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
     let monitor = monitor.cast::<Monitor>();
-    let guard = MONITORS.lock();
-    // SAFETY: per the contract; the monitor is NK's own memory, and its
-    // state belongs to the mutex. The callbacks are the driver's, given
-    // to be called for a silo; nothing of the monitor is borrowed
-    // across them.
-    let status = unsafe {
-        let Monitor {
-            started,
-            monitor_host,
-            create,
-            terminate,
-            ..
-        } = monitor.read();
-        if started || create == 0 {
-            STATUS_SUCCESS
-        } else {
-            let created = if monitor_host {
-                call_monitor(create, &guard)
-            } else {
-                STATUS_SUCCESS
-            };
-            if created >= 0 {
-                (&raw mut (*monitor).started).write(true);
+    seh::drop_on_unwind(MONITORS.lock(), |_guard| {
+        // SAFETY: per the contract; the monitor is NK's own memory, and its
+        // state belongs to the mutex. The callbacks are the driver's, given
+        // to be called for a silo; nothing of the monitor is borrowed
+        // across them.
+        unsafe {
+            let Monitor {
+                started,
+                monitor_host,
+                create,
+                terminate,
+                ..
+            } = monitor.read();
+            if started || create == 0 {
                 STATUS_SUCCESS
             } else {
-                if terminate != 0 {
-                    call_monitor(terminate, &guard);
+                let created = if monitor_host {
+                    call_monitor(create)
+                } else {
+                    STATUS_SUCCESS
+                };
+                if created >= 0 {
+                    (&raw mut (*monitor).started).write(true);
+                    STATUS_SUCCESS
+                } else {
+                    if terminate != 0 {
+                        call_monitor(terminate);
+                    }
+                    created
                 }
-                created
             }
         }
-    };
-    drop(guard);
-    status
+    })
 }
 
 /// [`PsUnregisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psunregistersilomonitor):
@@ -771,27 +757,27 @@ pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
 /// # Safety
 /// `monitor` came from [`PsRegisterSiloMonitor`] and is not used
 /// again; the caller is at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
+pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     let monitor = monitor.cast::<Monitor>();
-    let guard = MONITORS.lock();
-    // SAFETY: per the contract, as in `PsStartSiloMonitor`.
-    let (monitor_host, slot) = unsafe {
-        let Monitor {
-            started,
-            monitor_host,
-            slot,
-            terminate,
-            ..
-        } = monitor.read();
-        if started {
-            (&raw mut (*monitor).started).write(false);
-            if terminate != 0 && monitor_host {
-                call_monitor(terminate, &guard);
+    let (monitor_host, slot) = seh::drop_on_unwind(MONITORS.lock(), |_guard| {
+        // SAFETY: per the contract, as in `PsStartSiloMonitor`.
+        unsafe {
+            let Monitor {
+                started,
+                monitor_host,
+                slot,
+                terminate,
+                ..
+            } = monitor.read();
+            if started {
+                (&raw mut (*monitor).started).write(false);
+                if terminate != 0 && monitor_host {
+                    call_monitor(terminate);
+                }
             }
+            (monitor_host, slot)
         }
-        (monitor_host, slot)
-    };
-    drop(guard);
+    });
     if monitor_host {
         let held = core::mem::replace(
             &mut HOST.lock().contexts[slot as usize],
@@ -814,7 +800,7 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
 /// return the `IO_DRIVER_CREATE_CONTEXT` silo parameters attached to
 /// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
 /// attached, so this returns null.
-pub extern "C" fn IoGetSiloParameters(
+pub(crate) extern "C" fn IoGetSiloParameters(
     _file_object: *mut nk_ntabi::io::FILE_OBJECT,
 ) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
@@ -904,7 +890,7 @@ mod embedded_tests {
     /// the host, spelled null; threads attach to it and detach; contexts
     /// are objects that are cleaned up with their last reference; slots
     /// are handed out and taken back. Returns the calls made.
-    pub fn self_test() -> Result<u32, &'static str> {
+    pub(crate) fn self_test() -> Result<u32, &'static str> {
         static PEER_STARTED_WITH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
         fn peer(_: usize) {
             // SAFETY: null attaches to the host silo and `previous` is restored immediately.
@@ -1110,7 +1096,7 @@ mod embedded_tests {
     /// (the host silo is announced then and there), a context kept in its
     /// slot, unregistered (the host silo's end is announced and the
     /// context cleaned up). Returns the calls made.
-    pub fn monitor_test() -> Result<u32, &'static str> {
+    pub(crate) fn monitor_test() -> Result<u32, &'static str> {
         let host = core::ptr::null_mut::<c_void>();
         let component: [u16; 2] = [0x4E, 0x4B];
         let name = nk_ntabi::io::UNICODE_STRING {
@@ -1278,7 +1264,7 @@ mod embedded_tests {
     /// Monitors, slots and contexts from threads on every processor at
     /// once: every start is announced once and every context cleaned up
     /// once, and nothing is left. Returns the monitors that lived.
-    pub fn smp_test() -> Result<u32, &'static str> {
+    pub(crate) fn smp_test() -> Result<u32, &'static str> {
         const ROUNDS: u32 = 200;
         static FAILED: AtomicU32 = AtomicU32::new(0);
         fn body(_: usize) {
@@ -1337,4 +1323,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -84,7 +84,7 @@ impl Locked {
 /// RAII guard for a scoped [`ERESOURCE`] acquisition (`ExAcquireResource*Lite`
 /// / `ExReleaseResourceLite`).
 #[must_use = "dropping the guard immediately releases the resource"]
-pub struct ResourceGuard {
+pub(crate) struct ResourceGuard {
     resource: *mut ERESOURCE,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -96,7 +96,7 @@ impl ResourceGuard {
     /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
     /// caller is in a critical region or at `APC_LEVEL`.
     #[inline]
-    pub unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+    pub(crate) unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
@@ -114,7 +114,7 @@ impl ResourceGuard {
     /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
     /// caller is in a critical region or at `APC_LEVEL`.
     #[inline]
-    pub unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+    pub(crate) unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
@@ -423,7 +423,7 @@ fn not_owned(resource: *mut ERESOURCE, thread: usize) -> ! {
 /// # Safety
 /// `resource` points to writable storage for an `ERESOURCE` nothing
 /// else is using.
-pub unsafe extern "C" fn ExInitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExInitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
     // SAFETY: per the contract. All zero is a resource nobody owns,
     // with no table and a free spin lock.
     unsafe {
@@ -443,7 +443,7 @@ pub unsafe extern "C" fn ExInitializeResourceLite(resource: *mut ERESOURCE) -> N
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE` that no thread owns
 /// or waits for.
-pub unsafe extern "C" fn ExReinitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExReinitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         let _lock = Locked::take(resource);
@@ -460,7 +460,7 @@ pub unsafe extern "C" fn ExReinitializeResourceLite(resource: *mut ERESOURCE) ->
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE` that no thread owns,
 /// waits for or will use again.
-pub unsafe extern "C" fn ExDeleteResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExDeleteResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
         let table = {
@@ -479,7 +479,10 @@ pub unsafe extern "C" fn ExDeleteResourceLite(resource: *mut ERESOURCE) -> NTSTA
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE` that stays valid
 /// until this returns; with `wait` the caller is below `DISPATCH_LEVEL`.
-pub unsafe extern "C" fn ExAcquireResourceExclusiveLite(resource: *mut ERESOURCE, wait: u8) -> u8 {
+pub(crate) unsafe extern "C" fn ExAcquireResourceExclusiveLite(
+    resource: *mut ERESOURCE,
+    wait: u8,
+) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { acquire(resource, wait != 0, None) })
 }
@@ -488,7 +491,10 @@ pub unsafe extern "C" fn ExAcquireResourceExclusiveLite(resource: *mut ERESOURCE
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExAcquireResourceSharedLite(resource: *mut ERESOURCE, wait: u8) -> u8 {
+pub(crate) unsafe extern "C" fn ExAcquireResourceSharedLite(
+    resource: *mut ERESOURCE,
+    wait: u8,
+) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::Plain)) })
 }
@@ -499,7 +505,7 @@ pub unsafe extern "C" fn ExAcquireResourceSharedLite(resource: *mut ERESOURCE, w
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
+pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
     crate::ke::mutex::enter_critical_region();
@@ -514,7 +520,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
+pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
     crate::ke::mutex::enter_critical_region();
@@ -528,7 +534,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
+pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
     resource: *mut ERESOURCE,
 ) -> *mut core::ffi::c_void {
     crate::ke::mutex::enter_critical_region();
@@ -542,7 +548,7 @@ pub unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE` owned by the caller.
-pub unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
+pub(crate) unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
     unsafe { ExReleaseResourceLite(resource) };
     crate::ke::mutex::leave_critical_region();
@@ -552,7 +558,10 @@ pub unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut 
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExAcquireSharedStarveExclusive(resource: *mut ERESOURCE, wait: u8) -> u8 {
+pub(crate) unsafe extern "C" fn ExAcquireSharedStarveExclusive(
+    resource: *mut ERESOURCE,
+    wait: u8,
+) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::StarveExclusive)) })
 }
@@ -561,7 +570,10 @@ pub unsafe extern "C" fn ExAcquireSharedStarveExclusive(resource: *mut ERESOURCE
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
-pub unsafe extern "C" fn ExAcquireSharedWaitForExclusive(resource: *mut ERESOURCE, wait: u8) -> u8 {
+pub(crate) unsafe extern "C" fn ExAcquireSharedWaitForExclusive(
+    resource: *mut ERESOURCE,
+    wait: u8,
+) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::WaitForExclusive)) })
 }
@@ -572,7 +584,10 @@ pub unsafe extern "C" fn ExAcquireSharedWaitForExclusive(resource: *mut ERESOURC
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExReleaseResourceForThreadLite(resource: *mut ERESOURCE, thread: usize) {
+pub(crate) unsafe extern "C" fn ExReleaseResourceForThreadLite(
+    resource: *mut ERESOURCE,
+    thread: usize,
+) {
     // SAFETY: per the contract.
     unsafe {
         let waiters = {
@@ -597,7 +612,7 @@ pub unsafe extern "C" fn ExReleaseResourceForThreadLite(resource: *mut ERESOURCE
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, owner: usize) {
+pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, owner: usize) {
     // SAFETY: per the contract.
     unsafe {
         let me = thread::current() as usize;
@@ -621,7 +636,7 @@ pub unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, own
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExSetResourceOwnerPointerEx(
+pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointerEx(
     resource: *mut ERESOURCE,
     owner: usize,
     _flags: u32,
@@ -634,7 +649,7 @@ pub unsafe extern "C" fn ExSetResourceOwnerPointerEx(
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
+pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
     unsafe { ExReleaseResourceForThreadLite(resource, thread::current() as usize) }
 }
@@ -645,7 +660,7 @@ pub unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE) {
+pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE) {
     let me = thread::current() as usize;
     // SAFETY: per the contract.
     unsafe {
@@ -667,7 +682,7 @@ pub unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExIsResourceAcquiredExclusiveLite(resource: *mut ERESOURCE) -> u8 {
+pub(crate) unsafe extern "C" fn ExIsResourceAcquiredExclusiveLite(resource: *mut ERESOURCE) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let _lock = Locked::take(resource);
@@ -680,7 +695,7 @@ pub unsafe extern "C" fn ExIsResourceAcquiredExclusiveLite(resource: *mut ERESOU
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExIsResourceAcquiredSharedLite(resource: *mut ERESOURCE) -> u32 {
+pub(crate) unsafe extern "C" fn ExIsResourceAcquiredSharedLite(resource: *mut ERESOURCE) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let _lock = Locked::take(resource);
@@ -692,7 +707,7 @@ pub unsafe extern "C" fn ExIsResourceAcquiredSharedLite(resource: *mut ERESOURCE
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOURCE) -> u32 {
+pub(crate) unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOURCE) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let _lock = Locked::take(resource);
@@ -704,7 +719,7 @@ pub unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOURCE) -> 
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-pub unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32 {
+pub(crate) unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let _lock = Locked::take(resource);
@@ -717,7 +732,7 @@ pub unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32
 ///
 /// # Safety
 /// `resource` points to uninitialized or deleted `ERESOURCE` storage.
-pub unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
     // SAFETY: per the contract.
     let st = unsafe { ExInitializeResourceLite(resource) };
     if st == STATUS_SUCCESS {
@@ -734,7 +749,7 @@ pub unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> N
 ///
 /// # Safety
 /// `resource` points to an initialized fast `ERESOURCE`.
-pub unsafe extern "C" fn ExDeleteFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExDeleteFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { ExDeleteResourceLite(resource) }
 }
@@ -743,7 +758,7 @@ pub unsafe extern "C" fn ExDeleteFastResource(resource: *mut ERESOURCE) -> NTSTA
 ///
 /// # Safety
 /// `owner_entry` points to 72 writable bytes.
-pub unsafe extern "C" fn ExInitializeFastOwnerEntry(owner_entry: *mut u8) {
+pub(crate) unsafe extern "C" fn ExInitializeFastOwnerEntry(owner_entry: *mut u8) {
     if !owner_entry.is_null() {
         // SAFETY: per the contract (`sizeof(_FAST_OWNER_ENTRY) == 72`).
         unsafe { core::ptr::write_bytes(owner_entry, 0, 72) };
@@ -755,7 +770,7 @@ pub unsafe extern "C" fn ExInitializeFastOwnerEntry(owner_entry: *mut u8) {
 /// # Safety
 /// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
 /// to a caller-supplied `_FAST_OWNER_ENTRY`.
-pub unsafe extern "C" fn ExAcquireFastResourceExclusive(
+pub(crate) unsafe extern "C" fn ExAcquireFastResourceExclusive(
     resource: *mut ERESOURCE,
     _owner_entry: *mut u8,
     wait: u8,
@@ -769,7 +784,7 @@ pub unsafe extern "C" fn ExAcquireFastResourceExclusive(
 /// # Safety
 /// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
 /// to a caller-supplied `_FAST_OWNER_ENTRY`.
-pub unsafe extern "C" fn ExAcquireFastResourceShared(
+pub(crate) unsafe extern "C" fn ExAcquireFastResourceShared(
     resource: *mut ERESOURCE,
     _owner_entry: *mut u8,
     wait: u8,
@@ -782,7 +797,10 @@ pub unsafe extern "C" fn ExAcquireFastResourceShared(
 ///
 /// # Safety
 /// `resource` points to an initialized fast `ERESOURCE` held by the caller.
-pub unsafe extern "C" fn ExReleaseFastResource(resource: *mut ERESOURCE, _owner_entry: *mut u8) {
+pub(crate) unsafe extern "C" fn ExReleaseFastResource(
+    resource: *mut ERESOURCE,
+    _owner_entry: *mut u8,
+) {
     // SAFETY: per the contract.
     unsafe { ExReleaseResourceLite(resource) }
 }
@@ -979,7 +997,7 @@ mod embedded_tests {
     /// often: exclusive access is recursive and takes shared requests as
     /// more of the same; shared access is recursive and does not become
     /// exclusive. Returns the acquisitions made.
-    pub fn recursion_test() -> Result<u32, &'static str> {
+    pub(crate) fn recursion_test() -> Result<u32, &'static str> {
         let before = pool::usage_excluding_workers();
         if fresh() != STATUS_SUCCESS || held() != (false, 0, 0) || waiters() != (0, 0) {
             return Err("a new resource is not free");
@@ -1061,7 +1079,7 @@ mod embedded_tests {
 
     /// A thread waits for shared access behind an exclusive owner, is
     /// counted, and owns the resource when the owner lets go.
-    pub fn hand_over_test() -> Result<(), &'static str> {
+    pub(crate) fn hand_over_test() -> Result<(), &'static str> {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
@@ -1109,7 +1127,7 @@ mod embedded_tests {
     /// still gets the resource again; a newcomer does not, unless it asks
     /// to starve the waiter; and the waiter owns the resource when the
     /// owner has let go as often as it acquired.
-    pub fn starve_test() -> Result<(), &'static str> {
+    pub(crate) fn starve_test() -> Result<(), &'static str> {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
@@ -1186,7 +1204,7 @@ mod embedded_tests {
     /// More threads share the resource than its first owner table has room
     /// for: the table grows, every owner is still an owner afterwards, and
     /// deleting the resource frees the table. Returns the table's entries.
-    pub fn table_test() -> Result<u32, &'static str> {
+    pub(crate) fn table_test() -> Result<u32, &'static str> {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
@@ -1297,7 +1315,7 @@ mod embedded_tests {
     /// Threads acquire the resource every way at once: a writer is alone
     /// inside, readers see no write, nobody is left asleep, and nobody is
     /// left an owner. Returns the writes.
-    pub fn contention_test() -> Result<u64, &'static str> {
+    pub(crate) fn contention_test() -> Result<u64, &'static str> {
         let pool_before = pool::usage_excluding_workers();
         fresh();
         for counter in [&WRITERS, &READERS, &CLASHES] {
@@ -1320,4 +1338,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

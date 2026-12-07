@@ -23,39 +23,39 @@ use nk_mm::pt::{MapError, Prot};
 /// Windows' `MmUserProbeAddress`: the first address beyond the user
 /// range. The same value on both architectures; either's low half is
 /// larger.
-pub const USER_PROBE_ADDRESS: u64 = 0x7FFF_FFFF_0000;
+pub(crate) const USER_PROBE_ADDRESS: u64 = 0x7FFF_FFFF_0000;
 /// The lowest address of the user range.
-pub const LOWEST_USER_ADDRESS: u64 = 0x1_0000;
+pub(crate) const LOWEST_USER_ADDRESS: u64 = 0x1_0000;
 
 /// `MmUserProbeAddress`: the first address beyond the user range, which
 /// a driver's in-line probes compare with.
 #[allow(non_upper_case_globals)]
-pub static MmUserProbeAddress: crate::export::Variable<u64> =
+pub(crate) static MmUserProbeAddress: crate::export::Variable<u64> =
     crate::export::Variable::new(USER_PROBE_ADDRESS);
 
 /// `MmHighestUserAddress`: the last byte of the user range, as Windows
 /// x64 has it: the 64 KiB below `MmUserProbeAddress` are never part of
 /// the range.
 #[allow(non_upper_case_globals)]
-pub static MmHighestUserAddress: crate::export::Variable<u64> =
+pub(crate) static MmHighestUserAddress: crate::export::Variable<u64> =
     crate::export::Variable::new(USER_PROBE_ADDRESS - 0x1_0001);
 
 /// `MmBadPointer`: a pointer value guaranteed to cause an access violation if
 /// dereferenced (in the permanently unmapped lowest 64 KiB guard region).
 #[allow(non_upper_case_globals)]
-pub static MmBadPointer: crate::export::Variable<u64> = crate::export::Variable::new(0x1000);
+pub(crate) static MmBadPointer: crate::export::Variable<u64> = crate::export::Variable::new(0x1000);
 
 /// Lowest canonical kernel-space virtual address on x86-64 and aarch64.
-pub const SYSTEM_RANGE_START: u64 = 0xFFFF_8000_0000_0000;
+pub(crate) const SYSTEM_RANGE_START: u64 = 0xFFFF_8000_0000_0000;
 
 /// `MmSystemRangeStart`: lowest virtual address of kernel/system space.
 #[allow(non_upper_case_globals)]
-pub static MmSystemRangeStart: crate::export::Variable<u64> =
+pub(crate) static MmSystemRangeStart: crate::export::Variable<u64> =
     crate::export::Variable::new(SYSTEM_RANGE_START);
 
 #[cfg(feature = "selftest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserError {
+pub(crate) enum UserError {
     /// Not whole pages inside the user range.
     BadRange,
     /// The range touches memory firmware's runtime services use.
@@ -96,7 +96,7 @@ fn check(va: u64, pages: usize) -> Result<(), UserError> {
 
 #[cfg(feature = "selftest")]
 /// Map `pages` zeroed pages at `va`. On failure nothing is left mapped.
-pub fn map_pages(va: u64, pages: usize) -> Result<(), UserError> {
+pub(crate) fn map_pages(va: u64, pages: usize) -> Result<(), UserError> {
     check(va, pages)?;
     for page in 0..pages {
         let at = va + (page * PAGE_SIZE) as u64;
@@ -125,7 +125,7 @@ pub fn map_pages(va: u64, pages: usize) -> Result<(), UserError> {
 /// their frames. Every processor drops the translations before the
 /// frames can be used again. A range `map_pages` would have refused is a
 /// kernel bug: what is mapped there is not this module's to free.
-pub fn unmap_pages(va: u64, pages: usize) {
+pub(crate) fn unmap_pages(va: u64, pages: usize) {
     assert!(
         check(va, pages).is_ok(),
         "unmap of {pages} pages at {va:#x}: not a user range"
@@ -149,7 +149,7 @@ fn release(va: u64, pages: usize) {
 /// The frame behind the page that holds `va`, an address in the user
 /// range, if one is mapped there. A page of firmware's is not a user
 /// page.
-pub fn frame_of(va: u64) -> Option<u64> {
+pub(crate) fn frame_of(va: u64) -> Option<u64> {
     let page = va & !(PAGE_SIZE as u64 - 1);
     if !(LOWEST_USER_ADDRESS..USER_PROBE_ADDRESS).contains(&va) {
         return None;
@@ -195,27 +195,27 @@ fn in_range(address: usize, len: usize) -> bool {
 /// - When constructed in the System process address space, `[addr, addr + len)`
 ///   does not overlap any firmware runtime region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserRange {
+pub(crate) struct UserRange {
     addr: usize,
     len: usize,
 }
 
 impl UserRange {
     /// Validate `[addr, addr + len)` lies inside the user address range.
-    pub fn new(addr: usize, len: usize) -> Option<Self> {
+    pub(crate) fn new(addr: usize, len: usize) -> Option<Self> {
         in_range(addr, len).then_some(Self { addr, len })
     }
 
     /// Construct a [`UserRange`] for a kernel-allocated user-space region
     /// (TEB, PEB, user stack, or mapped section), validating the range.
-    pub fn from_allocation(va: u64, len: usize) -> Option<Self> {
+    pub(crate) fn from_allocation(va: u64, len: usize) -> Option<Self> {
         usize::try_from(va)
             .ok()
             .and_then(|addr| Self::new(addr, len))
     }
 
     /// Return a validated sub-range `[offset..offset + sub_len)` within `self`.
-    pub fn subrange(self, offset: usize, sub_len: usize) -> Option<Self> {
+    pub(crate) fn subrange(self, offset: usize, sub_len: usize) -> Option<Self> {
         let end = offset.checked_add(sub_len)?;
         if end > self.len {
             return None;
@@ -228,13 +228,13 @@ impl UserRange {
 
     /// Start virtual address of this validated user range.
     #[inline]
-    pub const fn start(self) -> usize {
+    pub(crate) const fn start(self) -> usize {
         self.addr
     }
 
     /// Byte length of this validated user range.
     #[inline]
-    pub const fn len(self) -> usize {
+    pub(crate) const fn len(self) -> usize {
         self.len
     }
 
@@ -250,7 +250,7 @@ impl UserRange {
 /// # Invariants
 /// `self.range` is a valid [`UserRange`] of length `size_of::<T>()`.
 #[derive(Debug)]
-pub struct UserPtr<T> {
+pub(crate) struct UserPtr<T> {
     range: UserRange,
     _marker: core::marker::PhantomData<*mut T>,
 }
@@ -265,7 +265,7 @@ impl<T> Copy for UserPtr<T> {}
 
 impl<T> UserPtr<T> {
     /// Validate `[addr, addr + size_of::<T>())` lies in the user address range.
-    pub fn new(addr: usize) -> Option<Self> {
+    pub(crate) fn new(addr: usize) -> Option<Self> {
         let range = UserRange::new(addr, core::mem::size_of::<T>())?;
         Some(Self {
             range,
@@ -274,7 +274,7 @@ impl<T> UserPtr<T> {
     }
 
     /// Validate a `u64` virtual address for `T` in the user address range.
-    pub fn from_u64(va: u64) -> Option<Self> {
+    pub(crate) fn from_u64(va: u64) -> Option<Self> {
         usize::try_from(va).ok().and_then(Self::new)
     }
 }
@@ -301,7 +301,7 @@ fn probe_one_byte(page_r: UserRange) -> Result<(), Fault> {
 
 /// Read and write back one byte of every page of `range`: what Windows'
 /// `ProbeForWrite` does. `Err` is the first fault.
-pub fn probe_range(range: UserRange) -> Result<(), Fault> {
+pub(crate) fn probe_range(range: UserRange) -> Result<(), Fault> {
     if range.len == 0 {
         return Ok(());
     }
@@ -317,13 +317,13 @@ pub fn probe_range(range: UserRange) -> Result<(), Fault> {
 /// Where a copy met memory that is not there, and what it was doing:
 /// `ke::seh::ACCESS_READ` or `ACCESS_WRITE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fault {
+pub(crate) struct Fault {
     pub address: u64,
     pub access: u64,
 }
 
 /// Fault-protected copy from a validated [`UserRange`] into a kernel byte slice.
-pub fn copy_from_user(dst: &mut [u8], src: UserRange) -> Result<(), Fault> {
+pub(crate) fn copy_from_user(dst: &mut [u8], src: UserRange) -> Result<(), Fault> {
     if dst.len() != src.len {
         return Err(Fault {
             address: src.addr as u64,
@@ -335,7 +335,7 @@ pub fn copy_from_user(dst: &mut [u8], src: UserRange) -> Result<(), Fault> {
 }
 
 /// Fault-protected copy from a kernel byte slice into a validated [`UserRange`].
-pub fn copy_to_user(dst: UserRange, src: &[u8]) -> Result<(), Fault> {
+pub(crate) fn copy_to_user(dst: UserRange, src: &[u8]) -> Result<(), Fault> {
     if dst.len != src.len() {
         return Err(Fault {
             address: dst.addr as u64,
@@ -351,7 +351,7 @@ pub fn copy_to_user(dst: UserRange, src: &[u8]) -> Result<(), Fault> {
 ///
 /// # Safety
 /// `dst` must be writable kernel memory for `src.len` bytes.
-pub unsafe fn copy_from_user_raw(dst: *mut u8, src: UserRange) -> Result<(), Fault> {
+pub(crate) unsafe fn copy_from_user_raw(dst: *mut u8, src: UserRange) -> Result<(), Fault> {
     if src.len == 0 {
         return Ok(());
     }
@@ -366,7 +366,7 @@ pub unsafe fn copy_from_user_raw(dst: *mut u8, src: UserRange) -> Result<(), Fau
 /// # Safety
 /// `src` must be readable kernel memory for `dst.len` bytes with no
 /// uninitialized padding bytes exposed to user mode.
-pub unsafe fn copy_to_user_raw(dst: UserRange, src: *const u8) -> Result<(), Fault> {
+pub(crate) unsafe fn copy_to_user_raw(dst: UserRange, src: *const u8) -> Result<(), Fault> {
     if dst.len == 0 {
         return Ok(());
     }
@@ -378,7 +378,7 @@ pub unsafe fn copy_to_user_raw(dst: UserRange, src: *const u8) -> Result<(), Fau
 
 /// Fault-protected read of a [`FromBytes`](crate::svc::pod::FromBytes) value
 /// from a validated [`UserPtr<T>`].
-pub fn read_pod_user<T: crate::svc::pod::FromBytes>(src: UserPtr<T>) -> Result<T, Fault> {
+pub(crate) fn read_pod_user<T: crate::svc::pod::FromBytes>(src: UserPtr<T>) -> Result<T, Fault> {
     let mut slot = core::mem::MaybeUninit::<T>::uninit();
     // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes;
     // `copy_from_user_raw` initializes every byte before `assume_init`.
@@ -389,7 +389,7 @@ pub fn read_pod_user<T: crate::svc::pod::FromBytes>(src: UserPtr<T>) -> Result<T
 
 /// Fault-protected write of a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes)
 /// value to a validated [`UserPtr<T>`].
-pub fn write_pod_user<T: crate::svc::pod::IntoBytes>(
+pub(crate) fn write_pod_user<T: crate::svc::pod::IntoBytes>(
     dst: UserPtr<T>,
     value: &T,
 ) -> Result<(), Fault> {
@@ -399,7 +399,7 @@ pub fn write_pod_user<T: crate::svc::pod::IntoBytes>(
 /// Validated, 16-byte-aligned reservation carved downward from a user-mode
 /// stack pointer, used to push APC, exception, and callback frames safely.
 #[derive(Debug, Clone, Copy)]
-pub struct UserStackWriter {
+pub(crate) struct UserStackWriter {
     range: UserRange,
 }
 
@@ -407,7 +407,7 @@ impl UserStackWriter {
     /// Reserve `bytes` (rounded up to a 16-byte boundary) below `current_sp`,
     /// align the resulting stack pointer down to 16 bytes, and validate that
     /// `[new_sp, new_sp + aligned_bytes)` lies inside the user address range.
-    pub fn reserve(current_sp: u64, bytes: usize) -> Option<Self> {
+    pub(crate) fn reserve(current_sp: u64, bytes: usize) -> Option<Self> {
         let aligned = bytes.checked_add(15)? & !15;
         if aligned == 0 {
             return None;
@@ -419,14 +419,14 @@ impl UserStackWriter {
 
     /// The 16-byte-aligned base address (`new_sp`) of this reserved frame.
     #[inline]
-    pub const fn new_sp(&self) -> u64 {
+    pub(crate) const fn new_sp(&self) -> u64 {
         self.range.addr as u64
     }
 
     /// Touch every page of `[new_sp, new_sp + len)` in strict top-down order so
     /// any `PAGE_GUARD` user-stack expansion fires descending from the active
     /// stack tip (without touching `current_sp` itself).
-    pub fn probe_top_down(&self) -> Result<(), Fault> {
+    pub(crate) fn probe_top_down(&self) -> Result<(), Fault> {
         let base = self.range.addr as u64;
         let top_page = (base + self.range.len as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         let bot_page = base & !(PAGE_SIZE as u64 - 1);
@@ -452,7 +452,7 @@ impl UserStackWriter {
 
     /// Write a padding-free [`IntoBytes`](crate::svc::pod::IntoBytes) value at
     /// `offset` within the reserved user stack frame.
-    pub fn write_pod<T: crate::svc::pod::IntoBytes>(
+    pub(crate) fn write_pod<T: crate::svc::pod::IntoBytes>(
         &self,
         offset: usize,
         value: &T,
@@ -473,7 +473,12 @@ impl UserStackWriter {
     /// # Safety
     /// `src` must be readable kernel memory for `len` bytes with no
     /// uninitialized padding bytes exposed to user mode.
-    pub unsafe fn write_raw(&self, offset: usize, src: *const u8, len: usize) -> Result<(), Fault> {
+    pub(crate) unsafe fn write_raw(
+        &self,
+        offset: usize,
+        src: *const u8,
+        len: usize,
+    ) -> Result<(), Fault> {
         if len == 0 {
             return Ok(());
         }
@@ -502,7 +507,7 @@ mod embedded_tests {
     /// Pages map at both ends of the range, start zeroed, hold what is
     /// written through them, and are the frames the tables name; unmapped,
     /// the tables name nothing and the frames are back.
-    pub fn map_test() -> Result<(), &'static str> {
+    pub(crate) fn map_test() -> Result<(), &'static str> {
         // Page tables for the two places stay; make them before counting.
         for va in [LOW, HIGH] {
             map_pages(va, 2).map_err(|_| "cannot map user pages")?;
@@ -554,7 +559,7 @@ mod embedded_tests {
 
     /// Ranges outside the user range, ranges that touch firmware's memory
     /// and pages already mapped are refused, and a refusal maps nothing.
-    pub fn refuse_test() -> Result<(), &'static str> {
+    pub(crate) fn refuse_test() -> Result<(), &'static str> {
         let page = PAGE_SIZE as u64;
         let bad = [
             (0, 1),
@@ -625,7 +630,7 @@ mod embedded_tests {
 
     /// A user page is every processor's: another one reads what this one
     /// wrote. Returns the processor that read.
-    pub fn other_cpu_test() -> Result<usize, &'static str> {
+    pub(crate) fn other_cpu_test() -> Result<usize, &'static str> {
         const VALUE: u64 = 0x0123_4567_89AB_CDEF;
         map_pages(HIGH, 1).map_err(|_| "cannot map a user page")?;
         // SAFETY: the page was just mapped read-write and is this test's.
@@ -642,7 +647,7 @@ mod embedded_tests {
 
     /// A copy to or from memory that is not there fails, saying where and
     /// how, without disturbing the system; between mapped pages it copies.
-    pub fn copy_test() -> Result<(), &'static str> {
+    pub(crate) fn copy_test() -> Result<(), &'static str> {
         use crate::ke::seh::{ACCESS_READ, ACCESS_WRITE};
         let page = PAGE_SIZE as u64;
         map_pages(HIGH, 1).map_err(|_| "cannot map a user page")?;
@@ -711,4 +716,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

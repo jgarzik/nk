@@ -11,13 +11,13 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["disk.raw.direct", "disk.raw.named", "disk.raw.mount"],
     run,
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// `FILE_READ_ATTRIBUTES`: access a direct device open may ask for.
 const FILE_READ_ATTRIBUTES: u32 = 0x80;

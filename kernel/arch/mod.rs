@@ -9,7 +9,7 @@ mod imp;
 #[path = "aarch64/mod.rs"]
 mod imp;
 
-pub use imp::*;
+pub(crate) use imp::*;
 
 #[cfg(target_arch = "x86_64")]
 type IrqState = bool;
@@ -24,7 +24,7 @@ type IrqState = u64;
 /// can never forge an unmasking flag or re-enable interrupts inside a region
 /// that entered with interrupts already disabled.
 #[must_use = "discarding IrqMask leaves local interrupts masked"]
-pub struct IrqMask {
+pub(crate) struct IrqMask {
     saved: IrqState,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -33,7 +33,7 @@ pub struct IrqMask {
 /// holding the prior enable state for [`interrupts_restore`] or
 /// [`wait_for_interrupt`].
 #[inline]
-pub fn interrupts_off() -> IrqMask {
+pub(crate) fn interrupts_off() -> IrqMask {
     IrqMask {
         saved: imp::interrupts_off_raw(),
         _not_send: core::marker::PhantomData,
@@ -42,7 +42,7 @@ pub fn interrupts_off() -> IrqMask {
 
 /// Restore the local interrupt mask state witnessed by `mask`.
 #[inline]
-pub fn interrupts_restore(mask: IrqMask) {
+pub(crate) fn interrupts_restore(mask: IrqMask) {
     imp::interrupts_restore_raw(mask.saved);
 }
 
@@ -51,7 +51,7 @@ pub fn interrupts_restore(mask: IrqMask) {
 /// masked before [`interrupts_off`], leaves them masked and returns without
 /// unmasking.
 #[inline]
-pub fn wait_for_interrupt(mask: IrqMask) {
+pub(crate) fn wait_for_interrupt(mask: IrqMask) {
     imp::wait_for_interrupt_raw(mask.saved);
 }
 
@@ -59,7 +59,7 @@ pub fn wait_for_interrupt(mask: IrqMask) {
 /// dropped. `!Send` so interrupts are always restored on the same
 /// processor in LIFO order.
 #[must_use = "dropping InterruptsOff immediately restores the prior interrupt state"]
-pub struct InterruptsOff {
+pub(crate) struct InterruptsOff {
     saved: IrqState,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -67,7 +67,7 @@ pub struct InterruptsOff {
 impl InterruptsOff {
     /// Mask local processor interrupts and save the previous enable state.
     #[inline]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             saved: imp::interrupts_off_raw(),
             _not_send: core::marker::PhantomData,
@@ -91,7 +91,7 @@ impl Drop for InterruptsOff {
 /// bit directly from its captured `CONTEXT`.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct SmapSaved(u8);
+pub(crate) struct SmapSaved(u8);
 
 impl SmapSaved {
     const WAS_OPEN: u8 = 1 << 0;
@@ -128,7 +128,7 @@ impl SmapSaved {
 /// arbitrary integer to [`switch_address_space`], [`copy_kernel_half`], or
 /// [`set_session_pdpt`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PageTableRoot(u64);
+pub(crate) struct PageTableRoot(u64);
 
 impl PageTableRoot {
     /// Mint a root capability from an architecture-verified non-zero,
@@ -147,7 +147,7 @@ impl PageTableRoot {
 
     /// Physical address of the root page-table frame (page-aligned, non-zero).
     #[inline]
-    pub const fn pa(self) -> u64 {
+    pub(crate) const fn pa(self) -> u64 {
         self.0
     }
 }

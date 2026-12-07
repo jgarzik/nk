@@ -200,7 +200,7 @@ struct JobInner {
 
 /// Body of a `JOB_TYPE` object (`EJOB`).
 #[repr(C)]
-pub struct Job {
+pub(crate) struct Job {
     /// Signaled when the job is terminated (`NotificationEvent`). First field
     /// so `NtWaitForSingleObject` can wait on a job handle.
     ready: object::Opaque<KEVENT>,
@@ -326,7 +326,7 @@ impl Job {
 ///
 /// # Safety
 /// `object` is a live `Job`.
-pub unsafe extern "C" fn closing(
+pub(crate) unsafe extern "C" fn closing(
     _process: *mut c_void,
     object: *mut c_void,
     _process_handle_count: usize,
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn closing(
 ///
 /// # Safety
 /// `body` is a live `Job` with zero remaining references.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: exclusive access during object deletion.
     unsafe {
         crate::ps::silo::clear_properties(body.addr());
@@ -364,7 +364,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 ///
 /// # Safety
 /// `job` is a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESOURCE {
+pub(crate) unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESOURCE {
     if job.is_null() {
         return core::ptr::null_mut();
     }
@@ -376,7 +376,7 @@ pub unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESO
 ///
 /// # Safety
 /// `job` is a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut Job) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut Job) -> u32 {
     if job.is_null() {
         return 0;
     }
@@ -388,7 +388,7 @@ pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut Job) -> u32 {
 ///
 /// # Safety
 /// `job` is null or a live `Job` (`EJOB`).
-pub unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
+pub(crate) unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
     if job.is_null() {
         return u32::MAX;
     }
@@ -400,7 +400,7 @@ pub unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
 ///
 /// # Safety
 /// `process1` and `process2` are null or live `EPROCESS` pointers.
-pub unsafe extern "C" fn PsGetProcessCommonJob(
+pub(crate) unsafe extern "C" fn PsGetProcessCommonJob(
     process1: *mut super::process::Process,
     process2: *mut super::process::Process,
 ) -> *mut Job {
@@ -430,7 +430,7 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usiz
 
 /// Assign `proc` (`EPROCESS`) to `job` (`Job`). Used by both
 /// `NtAssignProcessToJobObject` and `NtCreateUserProcess` (`PS_ATTRIBUTE_JOB_LIST`).
-pub fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Process>) -> NTSTATUS {
+pub(crate) fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Process>) -> NTSTATUS {
     if proc.is_terminating() {
         return STATUS_PROCESS_IS_TERMINATING;
     }
@@ -484,7 +484,7 @@ pub fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Process>) -
 
 /// Notify a process's job (if any) that `proc` is exiting and release
 /// `EPROCESS.Job`'s reference.
-pub fn on_process_exit(proc: &super::process::Process) {
+pub(crate) fn on_process_exit(proc: &super::process::Process) {
     let Some(job) = proc.take_job() else {
         return;
     };

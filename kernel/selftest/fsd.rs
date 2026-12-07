@@ -24,7 +24,7 @@ use nk_ntabi::thread as thread_layout;
 
 const TAG: u32 = u32::from_le_bytes(*b"Test");
 
-pub static REQUESTOR: Group = Group {
+pub(super) static REQUESTOR: Group = Group {
     names: &["io.requestor-process", "io.file-generic-mapping"],
     run: requestor,
     manual: false,
@@ -274,7 +274,7 @@ fn file_generic_mapping() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub static STREAM_CONTEXTS: Group = Group {
+pub(super) static STREAM_CONTEXTS: Group = Group {
     names: &["fsrtl.teardown-stream-contexts"],
     run: |r, _| match stream_contexts() {
         Ok(freed) => r.ok_with(STREAM_CONTEXTS.names[0], format_args!("{freed} contexts")),
@@ -611,7 +611,7 @@ fn stream_contexts() -> Result<u32, &'static str> {
     Ok(total)
 }
 
-pub static DRIVER_PAGING: Group = Group {
+pub(super) static DRIVER_PAGING: Group = Group {
     names: &["mm.driver-paging"],
     run: |r, _| r.check(DRIVER_PAGING.names[0], driver_paging),
     manual: false,
@@ -697,7 +697,7 @@ fn driver_paging() -> Result<(), &'static str> {
 /// A stream whose list of contexts does not link back must stop the
 /// system, as the pinned kernel's check of the links does (a fast
 /// fail), before anything is unlinked through it.
-pub static BROKEN_LIST: Group = Group {
+pub(super) static BROKEN_LIST: Group = Group {
     names: &["neg.stream-context-list"],
     run: broken_list,
     manual: true,
@@ -727,4 +727,4 @@ fn broken_list(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&REQUESTOR, &STREAM_CONTEXTS, &DRIVER_PAGING, &BROKEN_LIST];
+pub(super) static GROUPS: &[&Group] = &[&REQUESTOR, &STREAM_CONTEXTS, &DRIVER_PAGING, &BROKEN_LIST];

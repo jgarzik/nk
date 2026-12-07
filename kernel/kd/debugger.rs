@@ -29,7 +29,7 @@ static POWER_HANDLERS: SpinLock<Handlers> = SpinLock::new(Rank::TableLeaf, Handl
 /// # Safety
 /// `old_irql` points to room for an IRQL; the caller is at or below
 /// `DISPATCH_LEVEL` and does not hold the lock.
-pub unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
+pub(crate) unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
     // SAFETY: the lock's word, initialised free; the caller's place
     // for the IRQL.
     unsafe {
@@ -45,7 +45,7 @@ pub unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
 /// # Safety
 /// The caller holds the lock, taken with `KdAcquireDebuggerLock`, which
 /// gave it `old_irql`.
-pub unsafe extern "C" fn KdReleaseDebuggerLock(old_irql: u8) {
+pub(crate) unsafe extern "C" fn KdReleaseDebuggerLock(old_irql: u8) {
     // SAFETY: per the contract.
     unsafe { kspin::KeReleaseSpinLock(core::ptr::from_ref(&DEBUGGER_LOCK).cast_mut(), old_irql) };
 }
@@ -53,13 +53,13 @@ pub unsafe extern "C" fn KdReleaseDebuggerLock(old_irql: u8) {
 /// [`KdDisableDebugger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kddisabledebugger):
 /// turn the debugger off. There is none to turn off:
 /// `STATUS_DEBUGGER_INACTIVE`.
-pub extern "C" fn KdDisableDebugger() -> NTSTATUS {
+pub(crate) extern "C" fn KdDisableDebugger() -> NTSTATUS {
     STATUS_DEBUGGER_INACTIVE
 }
 
 /// [`KdEnableDebugger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kdenabledebugger):
 /// turn the debugger back on. There is none: `STATUS_DEBUGGER_INACTIVE`.
-pub extern "C" fn KdEnableDebugger() -> NTSTATUS {
+pub(crate) extern "C" fn KdEnableDebugger() -> NTSTATUS {
     STATUS_DEBUGGER_INACTIVE
 }
 
@@ -71,7 +71,7 @@ pub extern "C" fn KdEnableDebugger() -> NTSTATUS {
 ///
 /// # Safety
 /// `handle` points to room for a pointer.
-pub unsafe extern "C" fn KdRegisterPowerHandler(
+pub(crate) unsafe extern "C" fn KdRegisterPowerHandler(
     routine: *mut c_void,
     context: *mut c_void,
     handle: *mut *mut c_void,
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn KdRegisterPowerHandler(
 
 /// `KdDeregisterPowerHandler` (undocumented): take back a registration.
 /// `STATUS_NOT_FOUND` for a handle that names none.
-pub extern "C" fn KdDeregisterPowerHandler(handle: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn KdDeregisterPowerHandler(handle: *mut c_void) -> NTSTATUS {
     match POWER_HANDLERS.lock().deregister(handle.addr()) {
         Some(_) => STATUS_SUCCESS,
         None => STATUS_NOT_FOUND,
@@ -104,7 +104,7 @@ pub extern "C" fn KdDeregisterPowerHandler(handle: *mut c_void) -> NTSTATUS {
 /// is entering or leaving a power state, so that it moves its
 /// transport and calls the registered routines. With a debugger never
 /// set up Windows' routine succeeds at once, calling none.
-pub extern "C" fn KdPowerTransitionEx(_state: u32, _reinitialize: u8) -> NTSTATUS {
+pub(crate) extern "C" fn KdPowerTransitionEx(_state: u32, _reinitialize: u8) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
@@ -112,20 +112,20 @@ pub extern "C" fn KdPowerTransitionEx(_state: u32, _reinitialize: u8) -> NTSTATU
 /// execute a breakpoint trap instruction. With no debugger attached this
 /// raises `STATUS_BREAKPOINT` through SEH (stopping the system if unhandled),
 /// or resumes past the instruction when `debug=on` is set.
-pub extern "C" fn DbgBreakPoint() {
+pub(crate) extern "C" fn DbgBreakPoint() {
     crate::arch::driver_breakpoint();
 }
 
 /// [`DbgBreakPointWithStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgbreakpointwithstatus):
 /// execute a breakpoint trap carrying a status code.
-pub extern "C" fn DbgBreakPointWithStatus(_status: u32) {
+pub(crate) extern "C" fn DbgBreakPointWithStatus(_status: u32) {
     crate::arch::driver_breakpoint();
 }
 
 /// [`KdRefreshDebuggerNotPresent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kdrefreshdebuggernotpresent):
 /// refresh and return `KdDebuggerNotPresent`. NK speaks no Windows kernel
 /// debugger protocol, so this always returns true (`1`).
-pub extern "C" fn KdRefreshDebuggerNotPresent() -> u8 {
+pub(crate) extern "C" fn KdRefreshDebuggerNotPresent() -> u8 {
     super::variables::KdDebuggerNotPresent
         .0
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -135,7 +135,7 @@ pub extern "C" fn KdRefreshDebuggerNotPresent() -> u8 {
 /// query or update kernel debugger state (`i8042prt.sys`). NK has no active
 /// kernel debugger transport, so this honestly reports
 /// `STATUS_DEBUGGER_INACTIVE`.
-pub extern "C" fn KdChangeOption(
+pub(crate) extern "C" fn KdChangeOption(
     _option: u32,
     _in_buffer_bytes: u32,
     _in_buffer: *mut c_void,
@@ -149,6 +149,6 @@ pub extern "C" fn KdChangeOption(
 /// [`KdPollBreakIn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kdpollbreakin):
 /// check whether the kernel debugger has requested a break-in (`vmbus.sys`).
 /// Always returns `0` (`FALSE`) while no kernel debugger transport is active.
-pub extern "C" fn KdPollBreakIn() -> u8 {
+pub(crate) extern "C" fn KdPollBreakIn() -> u8 {
     0
 }

@@ -86,7 +86,7 @@ fn leave_shared(word: &AtomicU32) {
 /// # Safety
 /// `lock` points to an initialised `EX_SPIN_LOCK`; the caller is at
 /// `DISPATCH_LEVEL` or above.
-pub unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
+pub(crate) unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
     enter_shared(unsafe { word(lock) });
 }
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_SPIN_LO
 ///
 /// # Safety
 /// The caller holds `lock` shared.
-pub unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
+pub(crate) unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
     leave_shared(unsafe { word(lock) });
 }
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut EX_SPIN_
 ///
 /// # Safety
 /// As [`ExAcquireSpinLockSharedAtDpcLevel`].
-pub unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
+pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
     enter_exclusive(unsafe { word(lock) });
 }
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut EX_SPIN
 ///
 /// # Safety
 /// The caller holds `lock` exclusive.
-pub unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
+pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
     unsafe { word(lock) }.store(0, Ordering::Release);
 }
@@ -125,7 +125,9 @@ pub unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SP
 ///
 /// # Safety
 /// `lock` points to a live `EX_SPIN_LOCK` held shared by the caller.
-pub unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> u32 {
+pub(crate) unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(
+    lock: *mut EX_SPIN_LOCK,
+) -> u32 {
     if lock.is_null() {
         return 0;
     }
@@ -154,7 +156,7 @@ pub unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(lock: *mut EX_SPIN_
 ///
 /// # Safety
 /// `lock` points to an initialised `EX_SPIN_LOCK`.
-pub unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIRQL {
+pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIRQL {
     let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
     enter_shared(unsafe { word(lock) });
@@ -165,7 +167,7 @@ pub unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIR
 ///
 /// # Safety
 /// The caller holds `lock` shared, taken with the routine above.
-pub unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
+pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
     // SAFETY: per the contract.
     leave_shared(unsafe { word(lock) });
     kspin::KeLowerIrql(old_irql);
@@ -177,7 +179,7 @@ pub unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_ir
 ///
 /// # Safety
 /// `lock` points to an initialised `EX_SPIN_LOCK`.
-pub unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> KIRQL {
+pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> KIRQL {
     let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
     enter_exclusive(unsafe { word(lock) });
@@ -188,7 +190,10 @@ pub unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> 
 ///
 /// # Safety
 /// The caller holds `lock` exclusive, taken with the routine above.
-pub unsafe extern "C" fn ExReleaseSpinLockExclusive(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
+pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
+    lock: *mut EX_SPIN_LOCK,
+    old_irql: KIRQL,
+) {
     // SAFETY: per the contract.
     unsafe { word(lock) }.store(0, Ordering::Release);
     kspin::KeLowerIrql(old_irql);
@@ -217,7 +222,7 @@ unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R
 /// # Safety
 /// `head` is an initialised list guarded by `lock`, and `entry` is
 /// writable and on no list.
-pub unsafe extern "C" fn ExInterlockedInsertHeadList(
+pub(crate) unsafe extern "C" fn ExInterlockedInsertHeadList(
     head: *mut LIST_ENTRY,
     entry: *mut LIST_ENTRY,
     lock: *mut KSPIN_LOCK,
@@ -247,7 +252,7 @@ pub unsafe extern "C" fn ExInterlockedInsertHeadList(
 ///
 /// # Safety
 /// As [`ExInterlockedInsertHeadList`].
-pub unsafe extern "C" fn ExInterlockedInsertTailList(
+pub(crate) unsafe extern "C" fn ExInterlockedInsertTailList(
     head: *mut LIST_ENTRY,
     entry: *mut LIST_ENTRY,
     lock: *mut KSPIN_LOCK,
@@ -276,7 +281,7 @@ pub unsafe extern "C" fn ExInterlockedInsertTailList(
 ///
 /// # Safety
 /// `head` is an initialised list guarded by `lock`.
-pub unsafe extern "C" fn ExInterlockedRemoveHeadList(
+pub(crate) unsafe extern "C" fn ExInterlockedRemoveHeadList(
     head: *mut LIST_ENTRY,
     lock: *mut KSPIN_LOCK,
 ) -> *mut LIST_ENTRY {
@@ -302,7 +307,7 @@ pub unsafe extern "C" fn ExInterlockedRemoveHeadList(
 /// # Safety
 /// `head` is a singly linked list guarded by `lock`, and `entry` is
 /// writable and on no list.
-pub unsafe extern "C" fn ExInterlockedPushEntryList(
+pub(crate) unsafe extern "C" fn ExInterlockedPushEntryList(
     head: *mut SINGLE_LIST_ENTRY,
     entry: *mut SINGLE_LIST_ENTRY,
     lock: *mut KSPIN_LOCK,
@@ -323,7 +328,7 @@ pub unsafe extern "C" fn ExInterlockedPushEntryList(
 ///
 /// # Safety
 /// `head` is a singly linked list guarded by `lock`.
-pub unsafe extern "C" fn ExInterlockedPopEntryList(
+pub(crate) unsafe extern "C" fn ExInterlockedPopEntryList(
     head: *mut SINGLE_LIST_ENTRY,
     lock: *mut KSPIN_LOCK,
 ) -> *mut SINGLE_LIST_ENTRY {
@@ -344,7 +349,7 @@ pub unsafe extern "C" fn ExInterlockedPopEntryList(
 ///
 /// # Safety
 /// `addend` is readable/writable and guarded by `lock`.
-pub unsafe extern "C" fn ExInterlockedAddUlong(
+pub(crate) unsafe extern "C" fn ExInterlockedAddUlong(
     addend: *mut u32,
     increment: u32,
     lock: *mut KSPIN_LOCK,
@@ -364,7 +369,7 @@ pub unsafe extern "C" fn ExInterlockedAddUlong(
 ///
 /// # Safety
 /// `addend` is readable/writable and guarded by `lock`.
-pub unsafe extern "C" fn ExInterlockedAddLargeInteger(
+pub(crate) unsafe extern "C" fn ExInterlockedAddLargeInteger(
     addend: *mut i64,
     increment: i64,
     lock: *mut KSPIN_LOCK,
@@ -383,7 +388,7 @@ pub unsafe extern "C" fn ExInterlockedAddLargeInteger(
 /// The word of a reader/writer spin lock as readers and a writer come
 /// and go, with the IRQL the routines leave; and the lists guarded by a
 /// spin lock, the sequenced list's first entry among them.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
     let mut lock: EX_SPIN_LOCK = EX_SPIN_LOCK::new(0);
     let word = &raw mut lock;

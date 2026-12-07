@@ -71,7 +71,7 @@ struct LuidKey(u64);
 
 /// Active logon session tracked by the Security Reference Monitor.
 #[derive(Debug, Clone)]
-pub struct LogonSession {
+pub(crate) struct LogonSession {
     pub ref_count: u32,
     pub notify_on_terminate: bool,
 }
@@ -138,12 +138,12 @@ static LSA_CLIENT_PORT: BootOnce<usize> = BootOnce::new();
 
 /// Convert a [`LUID`] to its packed 64-bit key.
 #[inline]
-pub const fn luid_key(luid: LUID) -> u64 {
+pub(crate) const fn luid_key(luid: LUID) -> u64 {
     ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
 }
 
 /// Register a logon session in the RM table (idempotent for existing LUIDs).
-pub fn create_logon_session(luid: LUID) -> NTSTATUS {
+pub(crate) fn create_logon_session(luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
     let mut table = LOGON_SESSIONS.lock();
     table
@@ -160,7 +160,7 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// Remove a logon session from the RM table, decrementing its reference count
 /// and invoking any registered termination callbacks when the last reference
 /// drops and the session was marked for notification.
-pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
+pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
     let callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
         let mut table = LOGON_SESSIONS.lock();
@@ -223,7 +223,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
 /// # Safety
 /// `logon_id` must be null or point to a readable `LUID`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
+pub(crate) unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
     logon_id: *const LUID,
 ) -> NTSTATUS {
     if logon_id.is_null() {
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
 /// `callback` must be a valid `PSE_LOGON_SESSION_TERMINATED_ROUTINE_EX`
 /// function pointer valid for `context` until unregistered.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
+pub(crate) unsafe extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
     callback: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {
@@ -264,7 +264,7 @@ pub unsafe extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
 /// [`SeUnregisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seunregisterlogonsessionterminatedroutineex):
 /// unregister a previously registered logon-session termination callback (`mrxsmb.sys`).
 #[allow(non_snake_case)]
-pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
+pub(crate) extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
     callback: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {
@@ -292,7 +292,7 @@ pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
 /// Initialize the Security Reference Monitor Phase 1 namespace objects
 /// (`\SECURITY`, `\SECURITY\LSA_AUTHENTICATION_INITIALIZED`,
 /// `\SeRmCommandPort`) and start the RM command server thread.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     // Seed the well-known SYSTEM logon session (`0x3e7`) that `PsInitialSystemProcess`
     // and boot tokens already carry.
     let _ = create_logon_session(LUID {
@@ -320,14 +320,16 @@ pub fn init() -> Result<(), &'static str> {
         &ev_leaf,
     )
     .ok_or("no memory for LSA_AUTHENTICATION_INITIALIZED event")?;
-    // SAFETY: fresh zeroed `KEVENT`; initialize as unsignaled NotificationEvent (0).
+    // SAFETY: `ev_body` is a freshly allocated, zeroed `KEVENT` object body.
     unsafe {
         crate::ke::wait::init_event_raw(ev_body.cast(), crate::ke::EventKind::Notification, false);
-        if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
-            let _ = ob::security::set(ev_body, &sd);
-        }
-        object::set_permanent(ev_body, true);
     }
+    if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
+        // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
+        let _ = unsafe { ob::security::set(ev_body, &sd) };
+    }
+    // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
+    unsafe { object::set_permanent(ev_body, true) };
     // SAFETY: `ev_body` is a live permanent `EVENT_TYPE` object.
     if unsafe { ob::insert(&ev_name, ev_body) } != STATUS_SUCCESS {
         // SAFETY: failed to insert; drop creation reference.

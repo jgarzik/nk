@@ -13,26 +13,26 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::disk::*;
 use nk_ntabi::status::*;
 
-pub static PARTMGR_GROUP: Group = Group {
+pub(super) static PARTMGR_GROUP: Group = Group {
     names: &["vol.partmgr"],
     run: run_partmgr,
     manual: true,
 };
 
-pub static VOLUME_GROUP: Group = Group {
+pub(super) static VOLUME_GROUP: Group = Group {
     names: &["vol.volume"],
     run: run_volume,
     manual: true,
 };
 
-pub static MOUNT_GROUP: Group = Group {
+pub(super) static MOUNT_GROUP: Group = Group {
     names: &["vol.mount"],
     run: run_mount,
     manual: true,
 };
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&PARTMGR_GROUP, &VOLUME_GROUP, &MOUNT_GROUP];
+pub(super) static GROUPS: &[&Group] = &[&PARTMGR_GROUP, &VOLUME_GROUP, &MOUNT_GROUP];
 
 /// The disk, as `disk.sys` names it.
 const DISK: &str = "\\Device\\Harddisk0\\DR0";

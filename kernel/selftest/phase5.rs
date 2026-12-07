@@ -10,13 +10,13 @@ use crate::ldr;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["phase5.nvme", "phase5.serial", "phase5.usb"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const IMAGES: [&str; 18] = [
     "acpi.sys",

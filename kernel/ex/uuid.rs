@@ -43,7 +43,7 @@ static IDENTITY: SpinLock<Option<Identity>> = SpinLock::new(Rank::Uuid, None);
 ///
 /// # Safety
 /// `uuid` points to writable storage for a `GUID`.
-pub unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
     let now = uuid::timestamp(time::system_time());
     let (timestamp, sequence, node) = {
         let mut identity = IDENTITY.lock();
@@ -160,7 +160,7 @@ mod embedded_tests {
     /// Two UUIDs made one after the other: version 1, the RFC's variant, a
     /// node marked local with the status that says so, the same clock
     /// sequence and node, and the second later than the first.
-    pub fn fields_test() -> Result<(), &'static str> {
+    pub(crate) fn fields_test() -> Result<(), &'static str> {
         let (first_status, first) = create();
         let (second_status, second) = create();
         let local = RPC_NT_UUID_LOCAL_ONLY as NTSTATUS;
@@ -201,7 +201,7 @@ mod embedded_tests {
 
     /// Threads making UUIDs at once never get the same time twice. Returns
     /// the UUIDs made.
-    pub fn unique_test() -> Result<u32, &'static str> {
+    pub(crate) fn unique_test() -> Result<u32, &'static str> {
         stress::run(THREADS, maker)?;
         let mut times = [0u64; THREADS * EACH];
         for (time, slot) in times.iter_mut().zip(&TIMES) {
@@ -215,4 +215,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

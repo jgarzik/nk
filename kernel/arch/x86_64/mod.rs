@@ -2,78 +2,78 @@
 
 mod apic;
 mod atomic;
-pub mod bytes;
+pub(crate) mod bytes;
 mod chkstk;
 mod clock;
 mod cpu;
 mod ioapic;
 mod pci;
-pub mod platform;
-pub mod seh;
+pub(crate) mod platform;
+pub(crate) mod seh;
 #[cfg(feature = "selftest")]
-pub mod seh_test;
+pub(crate) mod seh_test;
 mod smp;
 mod switch;
 mod trap;
-pub mod unwind;
-pub mod user;
+pub(crate) mod unwind;
+pub(crate) mod user;
 mod variadic;
-pub mod xstate;
+pub(crate) mod xstate;
 
 #[cfg(feature = "selftest")]
-pub use xstate::self_test as xstate_self_test;
-pub use xstate::{
+pub(crate) use xstate::self_test as xstate_self_test;
+pub(crate) use xstate::{
     AREA_BUF_SIZE as XSTATE_BUF_SIZE, XSaveArea, align_area as xstate_align_area,
     area_size as xstate_area_size, enabled_mask as xstate_enabled_mask,
     init_area as xstate_init_area, restore as xstate_restore, save as xstate_save,
     write_kusd_features, write_kusd_xstate,
 };
 
-pub use atomic::swap_pair;
+pub(crate) use atomic::swap_pair;
 #[cfg(feature = "selftest")]
-pub use chkstk::chkstk_test;
-pub use chkstk::nk_chkstk;
+pub(crate) use chkstk::chkstk_test;
+pub(crate) use chkstk::nk_chkstk;
 #[cfg(feature = "selftest")]
-pub use ioapic::TestSource as InterruptTestSource;
-pub use ioapic::{
+pub(crate) use ioapic::TestSource as InterruptTestSource;
+pub(crate) use ioapic::{
     InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
     isa_line, level_line_polarity,
 };
-pub use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
+pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 
-pub use apic::{
+pub(crate) use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
     init as interrupts_init, interrupt_enable, interrupts_enabled, self_interrupt,
 };
 pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 
-pub use cpu::{
+pub(crate) use cpu::{
     current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
     set_kernel_stack, set_user_gs_base,
 };
-pub use smp::{finish as smp_finish, prepare as smp_prepare};
-pub use user::{
+pub(crate) use smp::{finish as smp_finish, prepare as smp_prepare};
+pub(crate) use user::{
     KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,
     raise_exception,
 };
 #[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its
 /// local APIC id, asked of the processor itself.
-pub fn hardware_processor() -> u64 {
+pub(crate) fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
 pub(super) use switch::wait_for_interrupt_raw;
 #[cfg(feature = "selftest")]
-pub use switch::{all_registers_survive, callee_saved_survive};
-pub use switch::{call_on_stack, context_switch, new_context};
-pub use trap::driver_breakpoint;
+pub(crate) use switch::{all_registers_survive, callee_saved_survive};
+pub(crate) use switch::{call_on_stack, context_switch, new_context};
+pub(crate) use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
-pub use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
+pub(crate) use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
 
 use nk_bootinfo::{BootInfo, Serial};
 
-pub const NAME: &str = "x86_64";
+pub(crate) const NAME: &str = "x86_64";
 
 fn outb(port: u16, value: u8) {
     // SAFETY: only called on the diagnostic UART's ports, where a byte
@@ -99,7 +99,7 @@ fn inb(port: u16) -> u8 {
 /// # Invariants
 /// - `port` is the firmware-described, scratch-probed 16550A COM port base.
 #[derive(Clone, Copy)]
-pub struct Uart {
+pub(crate) struct Uart {
     port: u16,
 }
 
@@ -109,7 +109,7 @@ impl Uart {
     /// # Safety
     /// `info` must be the verified firmware-provided [`BootInfo`] describing
     /// this machine's serial hardware (not an arbitrary caller-fabricated address).
-    pub unsafe fn new(info: &BootInfo) -> Option<Self> {
+    pub(crate) unsafe fn new(info: &BootInfo) -> Option<Self> {
         if info.serial.kind != Serial::PORT_16550
             || info.serial.base == 0
             || info.serial.base > u64::from(u16::MAX)
@@ -142,7 +142,7 @@ impl Uart {
         Some(Self { port })
     }
 
-    pub fn put(&self, byte: u8) {
+    pub(crate) fn put(&self, byte: u8) {
         const LINE_STATUS: u16 = 5;
         const TX_EMPTY: u8 = 0x20;
         const MAX_TX_SPINS: u32 = 100_000;
@@ -157,7 +157,7 @@ impl Uart {
 }
 
 /// Stop this CPU for good.
-pub fn halt() -> ! {
+pub(crate) fn halt() -> ! {
     loop {
         // SAFETY: disabling interrupts and halting on a stopped CPU; omit `nomem`
         // so prior diagnostic stores are never reordered past `cli`.
@@ -172,7 +172,7 @@ pub fn halt() -> ! {
 /// `top` must be the 16-byte-aligned top of a mapped kernel stack exclusively
 /// owned by this processor, and no live Rust frames on the old stack may need
 /// destructors to run.
-pub unsafe fn switch_stack(
+pub(crate) unsafe fn switch_stack(
     top: u64,
     entry: extern "C" fn(&'static BootInfo) -> !,
     info: &'static BootInfo,
@@ -203,39 +203,39 @@ pub unsafe fn switch_stack(
 /// `smp_prepare` must have been called, `smp_finish` must not have freed the
 /// trampoline, `cpu_prepare(number)` must have succeeded, and `stack_top` must
 /// be the top of an exclusively owned mapped stack.
-pub unsafe fn cpu_start(number: usize, stack_top: u64) -> Result<(), &'static str> {
+pub(crate) unsafe fn cpu_start(number: usize, stack_top: u64) -> Result<(), &'static str> {
     smp::start(number, smp::hardware_id(number), stack_top);
     Ok(())
 }
 
 /// `(vector, IRQL)` of the interrupt that runs a thread's kernel APCs:
 /// APC_LEVEL, on the vector Windows uses.
-pub const APC: (u32, u8) = (0x1F, 1);
+pub(crate) const APC: (u32, u8) = (0x1F, 1);
 
 /// `(vector, IRQL)` of the interrupt a processor sends itself to run its
 /// deferred procedure calls: DISPATCH_LEVEL.
-pub const DPC: (u32, u8) = (0x2F, 2);
+pub(crate) const DPC: (u32, u8) = (0x2F, 2);
 
 /// The interrupt model Windows' HAL reports to `acpi.sys`, which hands
 /// it to the firmware's `_PIC` method: the APIC.
-pub const INTERRUPT_MODEL: u32 = 1;
+pub(crate) const INTERRUPT_MODEL: u32 = 1;
 
 /// `(vector, IRQL)` of the interprocessor interrupt: Windows' IPI_LEVEL.
-pub const IPI: (u32, u8) = (0xE1, 14);
+pub(crate) const IPI: (u32, u8) = (0xE1, 14);
 
 /// Interrupt processor `number` on the interprocessor vector.
-pub fn ipi_send(number: usize) {
+pub(crate) fn ipi_send(number: usize) {
     interrupt_processor(number, IPI.0);
 }
 
 /// Interrupt processor `number` on `vector`.
-pub fn interrupt_processor(number: usize, vector: u32) {
+pub(crate) fn interrupt_processor(number: usize, vector: u32) {
     apic::send_interrupt(smp::hardware_id(number) as u32, vector);
 }
 
 /// Stop every other processor where it stands, interrupts off or not:
 /// each takes a non-maskable interrupt and halts in its handler.
-pub fn stop_others() {
+pub(crate) fn stop_others() {
     apic::send_nmi_to_others();
 }
 
@@ -245,12 +245,12 @@ pub fn stop_others() {
 ///
 /// # Safety
 /// Must be called exactly once during single-threaded early boot on CPU 0.
-pub unsafe fn cpu_init() {
+pub(crate) unsafe fn cpu_init() {
     cpu::init(0);
     trap::init(cpu::KERNEL_CODE, cpu::FAULT_IST, cpu::NMI_IST, cpu::MC_IST);
 }
 
-pub fn mm_init(_info: &BootInfo) {}
+pub(crate) fn mm_init(_info: &BootInfo) {}
 
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
@@ -267,7 +267,7 @@ static SYSTEM_CR3: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
 /// # Safety
 /// Must be called once during single-threaded boot on the System PML4 after
 /// the kernel is running in the high half on its own stack.
-pub unsafe fn low_half_init() -> Result<(), &'static str> {
+pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
     use crate::mm::map::Tables;
     use nk_bootinfo::FirmwareUse;
     use nk_mm::pt::{self, Arch, Prot, TableMem};
@@ -319,7 +319,7 @@ pub unsafe fn low_half_init() -> Result<(), &'static str> {
 
 /// Root page-table capability of the System process, or `None` before
 /// [`low_half_init`].
-pub fn kernel_address_space() -> Option<super::PageTableRoot> {
+pub(crate) fn kernel_address_space() -> Option<super::PageTableRoot> {
     SYSTEM_CR3
         .try_get()
         .copied()
@@ -328,12 +328,12 @@ pub fn kernel_address_space() -> Option<super::PageTableRoot> {
 
 /// Physical address of the System process's root page table, or `0` before
 /// [`low_half_init`] (for raw ABI fields such as `KPROCESS.DirectoryTableBase`).
-pub fn kernel_address_space_pa() -> u64 {
+pub(crate) fn kernel_address_space_pa() -> u64 {
     kernel_address_space().map_or(0, super::PageTableRoot::pa)
 }
 
 /// Root page-table capability of the active address space (`CR3`).
-pub fn current_address_space() -> super::PageTableRoot {
+pub(crate) fn current_address_space() -> super::PageTableRoot {
     super::PageTableRoot::from_arch_phys(pt_root())
 }
 
@@ -343,7 +343,7 @@ pub fn current_address_space() -> super::PageTableRoot {
 ///
 /// # Safety
 /// `root` must name a live PML4 whose high half (`256..512`) matches `SYSTEM_CR3`.
-pub unsafe fn switch_address_space(root: super::PageTableRoot) {
+pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
     if pt_root() != pa {
         // SAFETY: per caller contract.
@@ -356,7 +356,7 @@ pub unsafe fn switch_address_space(root: super::PageTableRoot) {
 ///
 /// # Safety
 /// `dst_root` must name an exclusively owned, zeroed page-table frame.
-pub unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
+pub(crate) unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
     let src_root = kernel_address_space().expect("copy_kernel_half before low_half_init");
     // SAFETY: both `src_root` and `dst_root` are live page-table frames
     // reachable through the direct map; entries 256..512 of `src_root` are
@@ -374,12 +374,12 @@ pub unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
 
 /// Whether this architecture maps per-session kernel address space into
 /// process page tables (`PML4[498]` on x86-64).
-pub const fn session_space_supported() -> bool {
+pub(crate) const fn session_space_supported() -> bool {
     true
 }
 
 /// PML4 slot dedicated to per-session kernel space (`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`).
-pub const SESSION_PML4_SLOT: usize = 498;
+pub(crate) const SESSION_PML4_SLOT: usize = 498;
 
 /// Install `pdpt` (physical address of a session's PDPT frame, or `0` to clear
 /// the slot on `SystemSessionDetach`) into PML4 slot [`SESSION_PML4_SLOT`] of
@@ -390,7 +390,7 @@ pub const SESSION_PML4_SLOT: usize = 498;
 /// # Safety
 /// `root` must name a live process PML4, and `pdpt` must be `0` or a live PDPT
 /// physical address that remains valid until detached.
-pub unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
+pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
     use nk_mm::pt::Arch;
     let pa = root.pa();
     assert!(pa != 0, "set_session_pdpt with null root");
@@ -423,7 +423,7 @@ fn flush_tlb_all_local() {
 /// Write back and invalidate all data cache lines covering mapped pages in
 /// `[base, base + length)` across all processors (`CLFLUSH` + `MFENCE`).
 /// Unmapped pages are skipped so safe callers cannot trigger a fault.
-pub fn invalidate_cache_range(base: usize, length: usize) {
+pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
     const LINE: usize = 64;
     const PAGE: usize = crate::mm::PAGE_SIZE;
     if length == 0 {
@@ -457,7 +457,7 @@ pub fn invalidate_cache_range(base: usize, length: usize) {
 }
 
 /// Write back and invalidate all processor caches on every CPU (`WBINVD` IPI).
-pub fn invalidate_all_caches() {
+pub(crate) fn invalidate_all_caches() {
     crate::ke::ipi::call_all(wbinvd_local, 0);
 }
 
@@ -468,7 +468,7 @@ fn wbinvd_local(_: usize) {
 
 /// Physical address of the root of the table tree that translates `va`:
 /// one tree holds both halves.
-pub fn pt_root_of(_va: u64) -> u64 {
+pub(crate) fn pt_root_of(_va: u64) -> u64 {
     pt_root()
 }
 
@@ -476,7 +476,7 @@ pub fn pt_root_of(_va: u64) -> u64 {
 /// processor state (the kernel compiles without SSE, while UEFI runtime code
 /// freely uses XMM/YMM) and temporarily switching CR3 to the system address
 /// space where firmware regions are identity-mapped.
-pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
+pub(crate) fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let mut fp = xstate::XSaveArea::zeroed();
     fp.save();
     let saved = current_address_space();
@@ -496,11 +496,11 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 }
 
 /// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
-pub const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0x8664, 9, 0xC3);
+pub(crate) const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0x8664, 9, 0xC3);
 
 /// Order prior stores / write-combining stores (`sfence`).
 #[inline]
-pub fn store_barrier() {
+pub(crate) fn store_barrier() {
     // SAFETY: `sfence` only orders stores without touching memory or flags.
     unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
 }
@@ -529,12 +529,12 @@ nk_sqrtf:
 );
 
 /// Page-table entry encoding for this CPU.
-pub fn pt_arch() -> nk_mm::pt::X86_64 {
+pub(crate) fn pt_arch() -> nk_mm::pt::X86_64 {
     nk_mm::pt::X86_64
 }
 
 /// Physical address of the root page table.
-pub fn pt_root() -> u64 {
+pub(crate) fn pt_root() -> u64 {
     let cr3: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
@@ -543,7 +543,7 @@ pub fn pt_root() -> u64 {
 
 /// Drop any cached translation for the page at `va`, on every processor:
 /// each has to be asked.
-pub fn flush_tlb_page(va: u64) {
+pub(crate) fn flush_tlb_page(va: u64) {
     crate::ke::ipi::call_all(flush_local, va as usize);
 }
 
@@ -553,7 +553,7 @@ const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
 
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor, with one request to each.
-pub fn flush_tlb_range(va: u64, pages: usize) {
+pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
     if pages == 0 {
         return;
     }
@@ -611,23 +611,23 @@ fn flush_local(va: usize) {
 }
 
 /// Make new mappings visible. x86 needs nothing after adding an entry.
-pub fn mapping_sync() {}
+pub(crate) fn mapping_sync() {}
 
 /// Order prior zeroing/initialization stores to a newly allocated page-table
 /// frame before writing the parent table descriptor that publishes it.
 /// x86-64 TSO guarantees store-store ordering in hardware.
 #[inline]
-pub fn page_table_publish_barrier() {}
+pub(crate) fn page_table_publish_barrier() {}
 
-pub use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
+pub(crate) use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
 
 /// Start the clock interrupt, every `period` counter ticks.
-pub fn clock_start(period: u64) {
+pub(crate) fn clock_start(period: u64) {
     clock::start(period, crate::ke::time::frequency());
 }
 
 /// The time counter: the processor's time-stamp counter.
-pub fn counter() -> u64 {
+pub(crate) fn counter() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: rdtsc reads a counter and touches no memory.
     unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
@@ -635,38 +635,38 @@ pub fn counter() -> u64 {
 }
 
 /// `PROCESSOR_ARCHITECTURE_AMD64` (9) for `SystemProcessorInformation`.
-pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+pub(crate) const PROCESSOR_ARCHITECTURE: u16 = 9;
 
 /// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
-pub const PROCESSOR_BRAND: &[u8] = b"QEMU Virtual CPU\0";
+pub(crate) const PROCESSOR_BRAND: &[u8] = b"QEMU Virtual CPU\0";
 
 /// Number of top-level page-table entries owned by a user address space
 /// (`0..256` on x86-64 because `256..512` are shared kernel PDPTs).
-pub const USER_ROOT_SLOTS: usize = 256;
+pub(crate) const USER_ROOT_SLOTS: usize = 256;
 
 /// `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) for `SystemSupportedProcessorArchitectures`.
-pub const IMAGE_FILE_MACHINE: u16 = 0x8664;
+pub(crate) const IMAGE_FILE_MACHINE: u16 = 0x8664;
 
 /// x86-64 permits in-place modification of present leaf PTEs followed by `invlpg`.
-pub const REQUIRES_BBM: bool = false;
+pub(crate) const REQUIRES_BBM: bool = false;
 
 /// Hardware Accessed bit in a 4 KiB x86-64 leaf PTE (bit 5).
-pub const PTE_ACCESSED_BIT: u64 = 1 << 5;
+pub(crate) const PTE_ACCESSED_BIT: u64 = 1 << 5;
 
 /// No-op on x86-64 (coherent instruction cache).
-pub fn flush_icache_all() {}
+pub(crate) fn flush_icache_all() {}
 
 /// Make freshly written code executable. x86 keeps instruction and data
 /// caches coherent by itself.
-pub fn sync_icache(_start: *const u8, _len: usize) {}
+pub(crate) fn sync_icache(_start: *const u8, _len: usize) {}
 
 /// Make memory hold what the data cache holds of a range, for a
 /// device that reads or writes it behind the processor's back. A
 /// device's access on this architecture goes through the caches.
-pub fn sync_dcache(_start: *const u8, _len: usize) {}
+pub(crate) fn sync_dcache(_start: *const u8, _len: usize) {}
 
 /// Read the current stack pointer for diagnostic stack scans.
-pub fn stack_pointer() -> usize {
+pub(crate) fn stack_pointer() -> usize {
     let rsp: usize;
     // SAFETY: reading RSP has no side effects.
     unsafe {
@@ -677,7 +677,7 @@ pub fn stack_pointer() -> usize {
 
 /// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from
 /// CPUID leaves 0 and 1 and the calibrated TSC frequency.
-pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
+pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
     let l0 = core::arch::x86_64::__cpuid_count(0, 0);
     let mut vendor_bytes = [0u8; 12];
     vendor_bytes[0..4].copy_from_slice(&l0.ebx.to_le_bytes());
@@ -714,23 +714,23 @@ pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) 
 
 /// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require
 /// an explicit non-cached virtual mapping alias (false on cache-coherent x86-64).
-pub const DMA_NEEDS_UNCACHED_COMMON: bool = false;
+pub(crate) const DMA_NEEDS_UNCACHED_COMMON: bool = false;
 
 /// Minimum DMA buffer alignment in bytes (1 on cache-coherent x86-64).
 #[inline]
-pub fn dma_alignment() -> u32 {
+pub(crate) fn dma_alignment() -> u32 {
     1
 }
 
 /// Architecture cache maintenance for DMA transfers over RAM (no-op on
 /// cache-coherent x86-64).
 #[inline]
-pub fn dma_cache_sync_ram(_pa: u64, _len: usize, _write_to_device: bool) {}
+pub(crate) fn dma_cache_sync_ram(_pa: u64, _len: usize, _write_to_device: bool) {}
 
 /// Arm hardware SMAP (`clac`) on entry to an NK kernel export from a driver
 /// and return the caller's saved `AC` and entry-IRQL state.
 #[inline(always)]
-pub fn smap_enter() -> super::SmapSaved {
+pub(crate) fn smap_enter() -> super::SmapSaved {
     let entered_at_dispatch = irql() >= 2;
     if !xstate::has_smap() {
         return super::SmapSaved::new(false, entered_at_dispatch);
@@ -757,7 +757,7 @@ pub fn smap_enter() -> super::SmapSaved {
 /// `DISPATCH_LEVEL`, `AC = 1` is restored when the caller entered with user
 /// access open or lowered IRQL from `>= DISPATCH_LEVEL` back below it.
 #[inline(always)]
-pub fn smap_exit(saved: super::SmapSaved) {
+pub(crate) fn smap_exit(saved: super::SmapSaved) {
     if !xstate::has_smap() {
         return;
     }

@@ -214,7 +214,7 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
 /// # Safety
 /// `mcb` is an initialised large MCB nothing else uses.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
+pub(crate) unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
     // SAFETY: per the contract; both blocks are this module's.
     unsafe {
         pool::free((*mcb).BaseMcb.Mapping.cast()).ok();
@@ -231,7 +231,7 @@ pub unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
 /// # Safety
 /// `mcb` is an initialised large MCB.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlResetLargeMcb(mcb: *mut LARGE_MCB, self_synchronized: u8) {
+pub(crate) unsafe extern "C" fn FsRtlResetLargeMcb(mcb: *mut LARGE_MCB, self_synchronized: u8) {
     // SAFETY: per the contract.
     unsafe {
         if self_synchronized != 0 {
@@ -317,7 +317,7 @@ unsafe extern "C" fn nk_fsrtl_truncate_large_mcb(
 /// # Safety
 /// `mcb` is an initialised large MCB; each output is null or writable.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlLookupLargeMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlLookupLargeMcbEntry(
     mcb: *mut LARGE_MCB,
     vbn: i64,
     lbn: *mut i64,
@@ -349,7 +349,7 @@ pub unsafe extern "C" fn FsRtlLookupLargeMcbEntry(
 /// # Safety
 /// `mcb` is an initialised large MCB; the outputs are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlLookupLastLargeMcbEntryAndIndex(
+pub(crate) unsafe extern "C" fn FsRtlLookupLastLargeMcbEntryAndIndex(
     mcb: *mut LARGE_MCB,
     vbn: *mut i64,
     lbn: *mut i64,
@@ -373,7 +373,7 @@ pub unsafe extern "C" fn FsRtlLookupLastLargeMcbEntryAndIndex(
 /// # Safety
 /// `mcb` is an initialised large MCB; the outputs are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
     mcb: *mut LARGE_MCB,
     index: u32,
     vbn: *mut i64,
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
 /// # Safety
 /// `mcb` is an initialised large MCB.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB) -> u32 {
+pub(crate) unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB) -> u32 {
     // SAFETY: per the contract.
     unsafe { locked(mcb, |pairs| pairs.len() as u32) }
 }
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB) -> u32
 /// # Safety
 /// `mcb` is a writable `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
+pub(crate) unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
     mcb: *mut BASE_MCB,
     pool_type: u32,
     flags: u16,
@@ -439,7 +439,7 @@ pub unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
 /// # Safety
 /// `mcb` is a writable `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlInitializeBaseMcb(mcb: *mut BASE_MCB, pool_type: u32) {
+pub(crate) unsafe extern "C" fn FsRtlInitializeBaseMcb(mcb: *mut BASE_MCB, pool_type: u32) {
     // SAFETY: per caller contract.
     let _ = unsafe { FsRtlInitializeBaseMcbEx(mcb, pool_type, 0) };
 }
@@ -449,7 +449,7 @@ pub unsafe extern "C" fn FsRtlInitializeBaseMcb(mcb: *mut BASE_MCB, pool_type: u
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB` with no concurrent users.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
+pub(crate) unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
     if mcb.is_null() {
         return;
     }
@@ -469,7 +469,7 @@ pub unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlResetBaseMcb(mcb: *mut BASE_MCB) {
+pub(crate) unsafe extern "C" fn FsRtlResetBaseMcb(mcb: *mut BASE_MCB) {
     if !mcb.is_null() {
         // SAFETY: per caller contract.
         unsafe { (*mcb).PairCount = 0 };
@@ -482,7 +482,7 @@ pub unsafe extern "C" fn FsRtlResetBaseMcb(mcb: *mut BASE_MCB) {
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
+pub(crate) unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
     mcb: *mut BASE_MCB,
     vbn: i64,
     lbn: i64,
@@ -510,7 +510,7 @@ pub unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlAddBaseMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlAddBaseMcbEntry(
     mcb: *mut BASE_MCB,
     vbn: i64,
     lbn: i64,
@@ -525,7 +525,11 @@ pub unsafe extern "C" fn FsRtlAddBaseMcbEntry(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(mcb: *mut BASE_MCB, vbn: i64, count: i64) -> u8 {
+pub(crate) unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(
+    mcb: *mut BASE_MCB,
+    vbn: i64,
+    count: i64,
+) -> u8 {
     if mcb.is_null() {
         return 0;
     }
@@ -542,7 +546,7 @@ pub unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(mcb: *mut BASE_MCB, vbn: i64, c
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i64) {
+pub(crate) unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i64) {
     if mcb.is_null() {
         return;
     }
@@ -559,7 +563,7 @@ pub unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i64) {
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
     mcb: *mut BASE_MCB,
     vbn: i64,
     lbn: *mut i64,
@@ -593,7 +597,7 @@ pub unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
     mcb: *mut BASE_MCB,
     vbn: *mut i64,
     lbn: *mut i64,
@@ -618,7 +622,7 @@ pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`; output pointers are writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
+pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
     mcb: *mut BASE_MCB,
     vbn: *mut i64,
     lbn: *mut i64,
@@ -647,7 +651,7 @@ pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
+pub(crate) unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
     mcb: *mut BASE_MCB,
     index: u32,
     vbn: *mut i64,
@@ -675,7 +679,7 @@ pub unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
 /// # Safety
 /// `mcb` is an initialized `BASE_MCB`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlNumberOfRunsInBaseMcb(mcb: *mut BASE_MCB) -> u32 {
+pub(crate) unsafe extern "C" fn FsRtlNumberOfRunsInBaseMcb(mcb: *mut BASE_MCB) -> u32 {
     if mcb.is_null() {
         return 0;
     }

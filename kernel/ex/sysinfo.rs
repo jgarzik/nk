@@ -1074,7 +1074,7 @@ pub(crate) fn query_system_information(
 /// # Safety
 /// `information_length` is readable and writable; `buffer` is null or
 /// writable for the length stated there.
-pub unsafe extern "C" fn RtlQueryModuleInformation(
+pub(crate) unsafe extern "C" fn RtlQueryModuleInformation(
     information_length: *mut u32,
     size_per_module: u32,
     buffer: *mut c_void,
@@ -1127,7 +1127,7 @@ pub unsafe extern "C" fn RtlQueryModuleInformation(
 ///
 /// # Safety
 /// Each pointer is null or writable.
-pub unsafe extern "C" fn PsGetVersion(
+pub(crate) unsafe extern "C" fn PsGetVersion(
     major: *mut u32,
     minor: *mut u32,
     build: *mut u32,
@@ -1158,24 +1158,24 @@ pub unsafe extern "C" fn PsGetVersion(
 
 /// [`MmIsDriverVerifying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriververifying):
 /// zero. NK has no driver verifier, so no driver is being verified.
-pub extern "C" fn MmIsDriverVerifying(_driver: *mut DRIVER_OBJECT) -> u32 {
+pub(crate) extern "C" fn MmIsDriverVerifying(_driver: *mut DRIVER_OBJECT) -> u32 {
     0
 }
 
 /// [`MmIsDriverVerifyingByAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriververifyingbyaddress):
 /// NK has no Driver Verifier, so no address is being verified.
-pub extern "C" fn MmIsDriverVerifyingByAddress(_address: *mut c_void) -> u32 {
+pub(crate) extern "C" fn MmIsDriverVerifyingByAddress(_address: *mut c_void) -> u32 {
     0
 }
 
 /// `MmIsDriverSuspectForVerifier`: NK has no Driver Verifier.
-pub extern "C" fn MmIsDriverSuspectForVerifier(_driver: *mut DRIVER_OBJECT) -> u32 {
+pub(crate) extern "C" fn MmIsDriverSuspectForVerifier(_driver: *mut DRIVER_OBJECT) -> u32 {
     0
 }
 
 /// [`MmIsThisAnNtAsSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisthisanntassystem):
 /// `FALSE` (NK reports `VER_NT_WORKSTATION`, matching `KUSER_SHARED_DATA.NtProductType = 1`).
-pub extern "C" fn MmIsThisAnNtAsSystem() -> u8 {
+pub(crate) extern "C" fn MmIsThisAnNtAsSystem() -> u8 {
     0
 }
 
@@ -1185,7 +1185,7 @@ pub extern "C" fn MmIsThisAnNtAsSystem() -> u8 {
 ///
 /// # Safety
 /// `verifier_flags` is null or writable.
-pub unsafe extern "C" fn MmIsVerifierEnabled(verifier_flags: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn MmIsVerifierEnabled(verifier_flags: *mut u32) -> NTSTATUS {
     if !verifier_flags.is_null() {
         // SAFETY: per the contract.
         unsafe { verifier_flags.write_unaligned(0) };
@@ -1196,21 +1196,21 @@ pub unsafe extern "C" fn MmIsVerifierEnabled(verifier_flags: *mut u32) -> NTSTAT
 /// [`MmAddVerifierThunks`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmaddverifierthunks):
 /// `STATUS_NOT_SUPPORTED`, Windows' answer with its verifier off: the
 /// thunks are not looked at.
-pub extern "C" fn MmAddVerifierThunks(_thunk_buffer: *mut c_void, _size: u32) -> NTSTATUS {
+pub(crate) extern "C" fn MmAddVerifierThunks(_thunk_buffer: *mut c_void, _size: u32) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }
 
 /// `ExIsSoftBoot` (exported, not documented): whether the system was
 /// started by a soft restart, with the firmware skipped. NK is always
 /// started by firmware.
-pub extern "C" fn ExIsSoftBoot() -> u8 {
+pub(crate) extern "C" fn ExIsSoftBoot() -> u8 {
     0
 }
 
 /// [`MmIsAddressValid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisaddressvalid):
 /// whether reading the address would not fault: whether it is mapped,
 /// as the processor reads its page tables. Callable at any IRQL.
-pub extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
+pub(crate) extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
     let address = virtual_address.addr() as u64;
     // An address is 48 bits, sign-extended, on both architectures: one
     // that is not names nothing, whatever a walk of the tables with its
@@ -1222,7 +1222,7 @@ pub extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
 #[cfg(feature = "selftest")]
 /// The answers of a system with no driver verifier, started by
 /// firmware; and which addresses are valid.
-pub fn answers_test() -> Result<(), &'static str> {
+pub(crate) fn answers_test() -> Result<(), &'static str> {
     let mut flags = 7u32;
     // SAFETY: a local.
     let status = unsafe { MmIsVerifierEnabled(&raw mut flags) };
@@ -1261,7 +1261,7 @@ pub fn answers_test() -> Result<(), &'static str> {
 /// The arguments are the component's name, a bugcheck code and its four
 /// parameters, two pointers and flags.
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn DbgkWerCaptureLiveKernelDump(
+pub(crate) extern "C" fn DbgkWerCaptureLiveKernelDump(
     _component: *const u16,
     _code: u32,
     _p1: usize,
@@ -1280,7 +1280,7 @@ pub extern "C" fn DbgkWerCaptureLiveKernelDump(
 
 /// `ExIsProcessorFeaturePresent`: returns `1` if `feature` is advertised in
 /// `KUSER_SHARED_DATA.ProcessorFeatures`, else `0` (imported by `cdd.dll`).
-pub extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
+pub(crate) extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
     if feature >= 64 {
         return 0;
     }

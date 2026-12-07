@@ -52,7 +52,7 @@ use nk_ntabi::ob::OBJ_PERMANENT;
 
 /// The body of a callback object.
 #[repr(C)]
-pub struct Callback {
+pub(crate) struct Callback {
     /// The registrations, oldest first (`Opaque` because mutated under [`LOCK`]).
     registrations: object::Opaque<LIST_ENTRY>,
     /// Whether more than one routine may be registered.
@@ -70,7 +70,7 @@ unsafe impl object::SafeBody for Callback {}
 
 /// One registered routine.
 #[repr(C)]
-pub struct Registration {
+pub(crate) struct Registration {
     /// First: a registration is found from its place in the list.
     links: LIST_ENTRY,
     /// The object, which the registration holds a reference to.
@@ -142,12 +142,12 @@ fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback,
 }
 
 /// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata during early boot.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     object::Kind::<Callback>::new().register_plain();
 }
 
 /// Make the callback objects Windows has from the start.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     for (slot, name) in SYSTEM_OBJECTS.iter().zip(SYSTEM) {
         let body = create_permanent(&wide(name), true)
             .map_err(|_| "cannot make the system's callback objects")?;
@@ -158,7 +158,7 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Check whether any registration on the permanent system callback objects
 /// points into `[base, end)` (driver-unload sweep).
-pub fn check_range_unused(base: u64, end: u64) -> usize {
+pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
     let _lock = LOCK.lock();
     for slot in &SYSTEM_OBJECTS {
@@ -193,7 +193,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
 /// # Safety
 /// `callback_object` is writable and `object_attributes` points to
 /// initialised `OBJECT_ATTRIBUTES`.
-pub unsafe extern "C" fn ExCreateCallback(
+pub(crate) unsafe extern "C" fn ExCreateCallback(
     callback_object: *mut *mut Callback,
     object_attributes: *const OBJECT_ATTRIBUTES,
     create: u8,
@@ -268,7 +268,7 @@ pub unsafe extern "C" fn ExCreateCallback(
 /// # Safety
 /// `callback_object` is a callback object the caller holds a reference
 /// to; the routine may be called so until it is unregistered.
-pub unsafe extern "C" fn ExRegisterCallback(
+pub(crate) unsafe extern "C" fn ExRegisterCallback(
     callback_object: *mut Callback,
     callback_function: *const c_void,
     callback_context: *mut c_void,
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn ExRegisterCallback(
 /// # Safety
 /// `callback_registration` came from `ExRegisterCallback` and is
 /// unregistered once.
-pub unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
+pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
     let registration = callback_registration;
     let mut storage = MaybeUninit::<KEVENT>::uninit();
     let event = storage.as_mut_ptr();
@@ -396,7 +396,7 @@ unsafe fn abandoned(registration: *mut c_void) {
 /// # Safety
 /// `callback_object` is null or a callback object the caller holds a
 /// reference to.
-pub unsafe extern "C" fn ExNotifyCallback(
+pub(crate) unsafe extern "C" fn ExNotifyCallback(
     callback_object: *mut Callback,
     argument1: *mut c_void,
     argument2: *mut c_void,
@@ -465,7 +465,7 @@ static TALLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 /// and the notification's arguments until unregistered; an object for
 /// one routine takes one; and the system's objects are found by name.
 /// Returns the routines called.
-pub fn self_test() -> Result<u32, &'static str> {
+pub(crate) fn self_test() -> Result<u32, &'static str> {
     use core::sync::atomic::Ordering;
     use nk_ntabi::io::UNICODE_STRING;
     let none = core::ptr::null_mut::<c_void>();

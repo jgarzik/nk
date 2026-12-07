@@ -11,7 +11,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{IO_REMOVE_LOCK, OSVERSIONINFO_SIZE, RTL_OSVERSIONINFOEXW, UNICODE_STRING};
 use nk_ntabi::status::STATUS_SUCCESS;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.remove-lock",
         "rtl.version",
@@ -515,4 +515,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

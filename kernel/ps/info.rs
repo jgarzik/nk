@@ -61,7 +61,7 @@ fn write_info_out(
 }
 
 /// [`NtTerminateProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminateprocess).
-pub fn terminate_process(
+pub(crate) fn terminate_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     exit_status: NTSTATUS,
@@ -90,7 +90,7 @@ pub fn terminate_process(
 }
 
 /// `NtGetNextProcess`: enumerate live processes in PID order.
-pub fn get_next_process(
+pub(crate) fn get_next_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
@@ -133,7 +133,7 @@ pub fn get_next_process(
 }
 
 /// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in TID order.
-pub fn get_next_thread(
+pub(crate) fn get_next_thread(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     thread_handle: nk_ntabi::ob::Handle,
@@ -187,7 +187,7 @@ pub fn get_next_thread(
 }
 
 /// [`NtQueryInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationprocess).
-pub fn query_information_process(
+pub(crate) fn query_information_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     class: u32,
@@ -422,7 +422,7 @@ pub fn query_information_process(
 }
 
 /// [`NtSetInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwsetinformationprocess).
-pub fn set_information_process(
+pub(crate) fn set_information_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     class: u32,
@@ -759,7 +759,7 @@ fn set_process_tls_information(
 }
 
 /// [`NtQueryInformationThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationthread).
-pub fn query_information_thread(
+pub(crate) fn query_information_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     class: u32,
@@ -884,7 +884,7 @@ pub fn query_information_thread(
 
 /// `NtCreateThreadEx`: create a user-mode thread in `process_handle`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_thread_ex<'s>(
+pub(crate) fn create_thread_ex<'s>(
     rq: &'s capture::Requestor<'s>,
     thread_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
     desired_access: u32,
@@ -1036,7 +1036,7 @@ pub fn create_thread_ex<'s>(
 }
 
 /// `NtResumeThread`: resume a suspended thread and optionally return its previous suspend count.
-pub fn resume_thread(
+pub(crate) fn resume_thread(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     previous_suspend_count: capture::UserOut<'_, u32>,
@@ -1048,7 +1048,7 @@ pub fn resume_thread(
 }
 
 /// `NtSuspendThread`: stub returning `STATUS_NOT_IMPLEMENTED` for active threads.
-pub fn suspend_thread(
+pub(crate) fn suspend_thread(
     _rq: &capture::Requestor<'_>,
     _thread_handle: nk_ntabi::ob::Handle,
     previous_suspend_count: capture::UserOut<'_, u32>,

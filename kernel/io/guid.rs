@@ -161,7 +161,7 @@ fn dos_name_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
 ///
 /// # Safety
 /// `volume` is a live device; `path` is writable. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoVolumeDeviceToGuidPath(
+pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
     volume: *mut DEVICE_OBJECT,
     path: *mut UNICODE_STRING,
 ) -> NTSTATUS {
@@ -206,7 +206,7 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuidPath(
 ///
 /// # Safety
 /// `volume` is a live device; `guid` is writable. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoVolumeDeviceToGuid(
+pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuid(
     volume: *mut DEVICE_OBJECT,
     guid: *mut c_void,
 ) -> NTSTATUS {
@@ -236,7 +236,7 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuid(
 ///
 /// # Safety
 /// `volume` is a live `DEVICE_OBJECT`; `dos_name` is writable. At `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn IoVolumeDeviceToDosName(
+pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     volume: *mut DEVICE_OBJECT,
     dos_name: *mut UNICODE_STRING,
 ) -> NTSTATUS {

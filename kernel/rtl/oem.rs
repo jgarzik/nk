@@ -30,7 +30,7 @@ const DEFAULT: u8 = b'?';
 /// # Safety
 /// `unicode` is writable for `max_bytes` bytes, `oem` readable for
 /// `bytes`, and `converted` is null or writable.
-pub unsafe extern "C" fn RtlOemToUnicodeN(
+pub(crate) unsafe extern "C" fn RtlOemToUnicodeN(
     unicode: *mut u16,
     max_bytes: u32,
     converted: *mut u32,
@@ -58,7 +58,7 @@ pub unsafe extern "C" fn RtlOemToUnicodeN(
 ///
 /// # Safety
 /// `string` points to a counted string.
-pub unsafe extern "C" fn RtlxOemStringToUnicodeSize(string: *const STRING) -> u32 {
+pub(crate) unsafe extern "C" fn RtlxOemStringToUnicodeSize(string: *const STRING) -> u32 {
     // SAFETY: per the contract.
     codepage::ansi_to_unicode_size(unsafe { (&raw const (*string).Length).read_unaligned() })
 }
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn RtlxOemStringToUnicodeSize(string: *const STRING) -> u3
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlOemStringToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlOemStringToUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const STRING,
     allocate: u8,
@@ -136,7 +136,7 @@ unsafe fn counted_target(
 ///
 /// # Safety
 /// As [`RtlOemStringToUnicodeString`].
-pub unsafe extern "C" fn RtlOemStringToCountedUnicodeString(
+pub(crate) unsafe extern "C" fn RtlOemStringToCountedUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const STRING,
     allocate: u8,
@@ -211,7 +211,7 @@ unsafe fn to_counted_oem(
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlUnicodeStringToCountedOemString(
+pub(crate) unsafe extern "C" fn RtlUnicodeStringToCountedOemString(
     destination: *mut STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -226,7 +226,7 @@ pub unsafe extern "C" fn RtlUnicodeStringToCountedOemString(
 ///
 /// # Safety
 /// As [`RtlUnicodeStringToCountedOemString`].
-pub unsafe extern "C" fn RtlUpcaseUnicodeStringToCountedOemString(
+pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeStringToCountedOemString(
     destination: *mut STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -300,7 +300,7 @@ unsafe fn to_oem_terminated(
 ///
 /// # Safety
 /// As [`RtlUnicodeStringToCountedOemString`].
-pub unsafe extern "C" fn RtlUnicodeStringToOemString(
+pub(crate) unsafe extern "C" fn RtlUnicodeStringToOemString(
     destination: *mut STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -314,7 +314,7 @@ pub unsafe extern "C" fn RtlUnicodeStringToOemString(
 ///
 /// # Safety
 /// As [`RtlUnicodeStringToCountedOemString`].
-pub unsafe extern "C" fn RtlUpcaseUnicodeStringToOemString(
+pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeStringToOemString(
     destination: *mut STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -329,7 +329,7 @@ pub unsafe extern "C" fn RtlUpcaseUnicodeStringToOemString(
 ///
 /// # Safety
 /// `string` is a counted string whose buffer is null or from the pool.
-pub unsafe extern "C" fn RtlFreeOemString(string: *mut STRING) {
+pub(crate) unsafe extern "C" fn RtlFreeOemString(string: *mut STRING) {
     // SAFETY: per the contract; an OEM string is an ANSI string.
     unsafe { super::string::RtlFreeAnsiString(string.cast()) }
 }
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn RtlFreeOemString(string: *mut STRING) {
 ///
 /// # Safety
 /// `source` points to a valid `UNICODE_STRING`.
-pub unsafe extern "C" fn RtlxUnicodeStringToOemSize(source: *const UNICODE_STRING) -> u32 {
+pub(crate) unsafe extern "C" fn RtlxUnicodeStringToOemSize(source: *const UNICODE_STRING) -> u32 {
     if source.is_null() {
         return 1;
     }
@@ -356,7 +356,7 @@ pub unsafe extern "C" fn RtlxUnicodeStringToOemSize(source: *const UNICODE_STRIN
 /// # Safety
 /// `oem_out` is writable for `max_oem_bytes`; `unicode_in` is readable for
 /// `unicode_bytes`; `oem_bytes_out` is null or writable.
-pub unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
+pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
     oem_out: *mut u8,
     max_oem_bytes: u32,
     oem_bytes_out: *mut u32,
@@ -388,7 +388,7 @@ pub unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
 /// # Safety
 /// `utf8_src` is readable for `utf8_bytes`; `actual_bytes` is writable;
 /// `unicode_dst` is null (size query) or writable for `unicode_max_bytes`.
-pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
+pub(crate) unsafe extern "C" fn RtlUTF8ToUnicodeN(
     unicode_dst: *mut u16,
     unicode_max_bytes: u32,
     actual_bytes: *mut u32,
@@ -511,7 +511,7 @@ pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
 /// # Safety
 /// `unicode_src` is readable for `unicode_bytes`; `actual_bytes` is writable;
 /// `utf8_dst` is null (size query) or writable for `utf8_max_bytes`.
-pub unsafe extern "C" fn RtlUnicodeToUTF8N(
+pub(crate) unsafe extern "C" fn RtlUnicodeToUTF8N(
     utf8_dst: *mut u8,
     utf8_max_bytes: u32,
     actual_bytes: *mut u32,

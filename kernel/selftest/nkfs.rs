@@ -29,14 +29,14 @@ use nk_ntabi::thread::CACHE_MANAGER_ACTIVE;
 const TAG: u32 = u32::from_le_bytes(*b"NkFs");
 const DEVICE: &str = "\\Device\\NkFs";
 /// The file's size.
-pub const FILE_BYTES: usize = 3 << 20;
+pub(super) const FILE_BYTES: usize = 3 << 20;
 /// `ETHREAD.TopLevelIrp`.
 const TOP_LEVEL_IRP: usize = 0x4C0;
 
 /// What a file system keeps per file: the header the memory and cache
 /// managers read, and the section object pointers.
 #[repr(C)]
-pub struct Fcb {
+pub(super) struct Fcb {
     pub header: FSRTL_ADVANCED_FCB_HEADER,
     pub sop: SECTION_OBJECT_POINTERS,
     /// The header's main and paging resources.
@@ -45,13 +45,13 @@ pub struct Fcb {
 }
 
 /// What byte `offset` of the file holds before anything is written.
-pub fn pattern(offset: usize) -> u8 {
+pub(super) fn pattern(offset: usize) -> u8 {
     ((offset >> 12) as u8) ^ (offset as u8) ^ 0x5A
 }
 
 /// One paging request as the file system saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Record {
+pub(super) struct Record {
     pub major: u8,
     pub flags: u32,
     pub offset: u64,
@@ -96,13 +96,13 @@ static HELD_AT_WRITE: AtomicU32 = AtomicU32::new(0);
 
 /// What the writing thread held at the last paging write, as
 /// (main resource exclusive, paging resource shared).
-pub fn held_at_write() -> (bool, bool) {
+pub(super) fn held_at_write() -> (bool, bool) {
     let held = HELD_AT_WRITE.swap(0, Ordering::AcqRel);
     (held & 1 != 0, held & 2 != 0)
 }
 
 /// The paging requests recorded since the last call, oldest first.
-pub fn take_log() -> alloc::vec::Vec<Record> {
+pub(super) fn take_log() -> alloc::vec::Vec<Record> {
     let n = LOGGED.swap(0, Ordering::AcqRel).min(LOG_ROOM);
     (0..n)
         .map(|i| {
@@ -120,12 +120,12 @@ pub fn take_log() -> alloc::vec::Vec<Record> {
 }
 
 /// Have the read that starts at `offset` fail (`None`: none).
-pub fn fail_read_at(offset: Option<u64>) {
+pub(super) fn fail_read_at(offset: Option<u64>) {
     FAIL_AT.store(offset.map_or(0, |o| o + 1), Ordering::Release);
 }
 
 /// Arm a one-shot pause on the next paging write starting at `offset`.
-pub fn arm_write_pause(offset: u64) {
+pub(super) fn arm_write_pause(offset: u64) {
     // SAFETY: static notification events initialised before arming
     // `PAUSE_WRITE_AT`.
     unsafe {
@@ -145,7 +145,7 @@ pub fn arm_write_pause(offset: u64) {
 }
 
 /// Wait until the armed paging write has entered `nkfs::transfer`.
-pub fn wait_write_paused() {
+pub(super) fn wait_write_paused() {
     // SAFETY: initialised by `arm_write_pause`.
     unsafe {
         crate::ke::wait::wait(Some(PAUSE_EVENTS.paused.get().cast()), None);
@@ -153,7 +153,7 @@ pub fn wait_write_paused() {
 }
 
 /// Release the paused paging write with `status`.
-pub fn release_write_pause(status: NTSTATUS) {
+pub(super) fn release_write_pause(status: NTSTATUS) {
     PAUSE_WRITE_AT.store(0, Ordering::Release);
     WRITE_STATUS.store(status, Ordering::Release);
     // SAFETY: initialised by `arm_write_pause`.
@@ -164,12 +164,12 @@ pub fn release_write_pause(status: NTSTATUS) {
 
 /// Fail every subsequent paging write with `status` (`STATUS_SUCCESS`
 /// clears injection).
-pub fn fail_writes_with(status: NTSTATUS) {
+pub(super) fn fail_writes_with(status: NTSTATUS) {
     FAIL_WRITE_STATUS.store(status, Ordering::Release);
 }
 
 /// The file's bytes as nkfs holds them.
-pub fn data() -> &'static [u8] {
+pub(super) fn data() -> &'static [u8] {
     // SAFETY: the buffer lives while the volume does, which outlives
     // every test that asks.
     unsafe { core::slice::from_raw_parts(DATA.load(Ordering::Acquire), FILE_BYTES) }
@@ -179,7 +179,7 @@ pub fn data() -> &'static [u8] {
 /// `cc.wait-lazy-barrier`), sharing `\Device\NkFs` with its own small
 /// backing buffer and per-file paging write fault injection.
 #[repr(C)]
-pub struct ExtraFcb {
+pub(super) struct ExtraFcb {
     pub fcb: Fcb,
     pub data: *mut u8,
     pub len: usize,
@@ -202,25 +202,25 @@ static EXTRA_CREATE_FCB: AtomicPtr<ExtraFcb> = AtomicPtr::new(core::ptr::null_mu
 
 /// Owned handle, file object, `ExtraFcb` and backing buffer for one
 /// independent cached file on `\Device\NkFs`.
-pub struct ExtraFile {
+pub(super) struct ExtraFile {
     fcb: *mut ExtraFcb,
     handle: u64,
     pub file: *mut FILE_OBJECT,
 }
 
 impl ExtraFile {
-    pub fn sop(&self) -> *mut SECTION_OBJECT_POINTERS {
+    pub(super) fn sop(&self) -> *mut SECTION_OBJECT_POINTERS {
         // SAFETY: `self.fcb` is live for the lifetime of `ExtraFile`.
         unsafe { &raw mut (*self.fcb).fcb.sop }
     }
 
-    pub fn data(&self) -> &[u8] {
+    pub(super) fn data(&self) -> &[u8] {
         // SAFETY: `data` is live for `len` bytes until `Drop`.
         unsafe { core::slice::from_raw_parts((*self.fcb).data, (*self.fcb).len) }
     }
 
     /// Fill the backing buffer with the deterministic `pattern(i)` bytes.
-    pub fn fill_pattern(&self) {
+    pub(super) fn fill_pattern(&self) {
         // SAFETY: `data` is live for `len` bytes and caller owns `ExtraFile`.
         unsafe {
             let slice = core::slice::from_raw_parts_mut((*self.fcb).data, (*self.fcb).len);
@@ -232,7 +232,7 @@ impl ExtraFile {
 
     /// Configure paging write failure injection on this file.
     /// `count == u32::MAX` fails persistently; `count == 0` disables.
-    pub fn set_write_fail(&self, count: u32, status: NTSTATUS, from_offset: u64) {
+    pub(super) fn set_write_fail(&self, count: u32, status: NTSTATUS, from_offset: u64) {
         // SAFETY: `self.fcb` is live.
         unsafe {
             (*self.fcb)
@@ -243,17 +243,17 @@ impl ExtraFile {
         }
     }
 
-    pub fn write_attempts(&self) -> u32 {
+    pub(super) fn write_attempts(&self) -> u32 {
         // SAFETY: `self.fcb` is live.
         unsafe { (*self.fcb).write_attempts.load(Ordering::Acquire) }
     }
 
-    pub fn failed_range_attempts(&self) -> u32 {
+    pub(super) fn failed_range_attempts(&self) -> u32 {
         // SAFETY: `self.fcb` is live.
         unsafe { (*self.fcb).failed_range_attempts.load(Ordering::Acquire) }
     }
 
-    pub fn write_successes(&self) -> u32 {
+    pub(super) fn write_successes(&self) -> u32 {
         // SAFETY: `self.fcb` is live.
         unsafe { (*self.fcb).write_successes.load(Ordering::Acquire) }
     }
@@ -514,7 +514,7 @@ unsafe fn transfer_extra(
 }
 
 /// The volume: its driver, device and file, while a test runs.
-pub struct Volume {
+pub(super) struct Volume {
     driver: *mut DRIVER_OBJECT,
     device: *mut DEVICE_OBJECT,
     handle: u64,
@@ -525,7 +525,7 @@ pub struct Volume {
 impl Volume {
     /// Make the driver, the device and the file (contents
     /// [`pattern`]), and open it.
-    pub fn new() -> Result<Self, &'static str> {
+    pub(super) fn new() -> Result<Self, &'static str> {
         let data = pool::alloc(FILE_BYTES, TAG);
         let fcb = pool::alloc_zeroed(size_of::<Fcb>(), TAG).cast::<Fcb>();
         let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
@@ -636,7 +636,7 @@ impl Volume {
     /// Open the file again: another file object for the same file, its
     /// handle and a reference, for the caller to give up with
     /// [`close_another`].
-    pub fn open_another(&self) -> Result<(u64, *mut FILE_OBJECT), &'static str> {
+    pub(super) fn open_another(&self) -> Result<(u64, *mut FILE_OBJECT), &'static str> {
         let handle = file::open(&OpenRequest::new(DEVICE))
             .map_err(|_| "the nkfs file did not open again")?
             .0;
@@ -661,7 +661,7 @@ impl Volume {
 
     /// Open a separate independent file backed by its own `ExtraFcb` and
     /// `size`-byte pool buffer.
-    pub fn open_extra_file(&self, size: usize) -> Result<ExtraFile, &'static str> {
+    pub(super) fn open_extra_file(&self, size: usize) -> Result<ExtraFile, &'static str> {
         let data = pool::alloc_zeroed(size, TAG);
         let extra = pool::alloc_zeroed(size_of::<ExtraFcb>(), TAG).cast::<ExtraFcb>();
         if data.is_null() || extra.is_null() {
@@ -741,23 +741,23 @@ impl Volume {
     }
 
     /// The file's FCB.
-    pub fn fcb(&self) -> *mut Fcb {
+    pub(super) fn fcb(&self) -> *mut Fcb {
         FCB.load(Ordering::Acquire)
     }
 
     /// Give the driver a fast-I/O dispatch table.
-    pub fn set_fast_io(&self, table: *mut FAST_IO_DISPATCH) {
+    pub(super) fn set_fast_io(&self, table: *mut FAST_IO_DISPATCH) {
         // SAFETY: the test's own driver object.
         unsafe { (*self.driver).FastIoDispatch = table.cast() };
     }
 
     /// Owned reference to the volume's open `FILE_OBJECT`.
-    pub fn file_ref(&self) -> &object::ObRef<FILE_OBJECT> {
+    pub(super) fn file_ref(&self) -> &object::ObRef<FILE_OBJECT> {
         self.file_ref.as_ref().expect("live Volume owns file_ref")
     }
 
     /// The file's section object pointers.
-    pub fn sop(&self) -> crate::mm::section::Sop {
+    pub(super) fn sop(&self) -> crate::mm::section::Sop {
         // SAFETY: the file is open; nkfs set a live non-null pointer at create.
         unsafe {
             crate::mm::section::Sop::from_driver((*self.file).SectionObjectPointer.cast())
@@ -767,7 +767,7 @@ impl Volume {
 }
 
 /// Give up what [`Volume::open_another`] gave.
-pub fn close_another(handle: u64, file: *mut FILE_OBJECT) {
+pub(super) fn close_another(handle: u64, file: *mut FILE_OBJECT) {
     // SAFETY: the reference `open_another` took.
     unsafe { object::dereference(file.cast()) };
     file::close(handle);
@@ -805,13 +805,13 @@ impl Drop for Volume {
 
 /// Device path for the 80 MiB synthetic tag-verified backing file used by `user.lowmem`.
 #[allow(dead_code)]
-pub const LARGE_DEVICE: &str = "\\Device\\NkFsLarge";
+pub(super) const LARGE_DEVICE: &str = "\\Device\\NkFsLarge";
 /// Logical size of `\Device\NkFsLarge` (80 MiB = 20,480 pages), backed by only
 /// 80 KiB of per-page tags so a 96 MiB QEMU VM can map views strictly larger than RAM.
 #[allow(dead_code)]
-pub const LARGE_PAGES: usize = 20 * 1024;
+pub(super) const LARGE_PAGES: usize = 20 * 1024;
 #[allow(dead_code)]
-pub const LARGE_BYTES: usize = LARGE_PAGES * crate::mm::PAGE_SIZE;
+pub(super) const LARGE_BYTES: usize = LARGE_PAGES * crate::mm::PAGE_SIZE;
 
 #[allow(dead_code)]
 struct LargeState {
@@ -830,7 +830,7 @@ static LARGE_STATE: AtomicPtr<LargeState> = AtomicPtr::new(core::ptr::null_mut()
 /// its tag is `tag`.
 #[allow(dead_code)]
 #[inline]
-pub const fn large_word(page_idx: usize, word_idx: usize, tag: u32) -> u64 {
+pub(super) const fn large_word(page_idx: usize, word_idx: usize, tag: u32) -> u64 {
     ((tag as u64) << 32) | ((page_idx as u64) << 12) | (word_idx as u64)
 }
 
@@ -950,7 +950,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
 
 /// Owned `\Device\NkFsLarge` synthetic 80 MiB volume for `user.lowmem`.
 #[allow(dead_code)]
-pub struct LargeVolume {
+pub(super) struct LargeVolume {
     driver: *mut DRIVER_OBJECT,
     device: *mut DEVICE_OBJECT,
     state: *mut LargeState,
@@ -959,7 +959,7 @@ pub struct LargeVolume {
 #[allow(dead_code)]
 impl LargeVolume {
     /// Mount `\Device\NkFsLarge` (64 MiB logical file, 64 KiB tag store).
-    pub fn mount() -> Result<Self, &'static str> {
+    pub(super) fn mount() -> Result<Self, &'static str> {
         let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
         let driver = pool::alloc_zeroed(drv_size, TAG).cast::<DRIVER_OBJECT>();
         if driver.is_null() {
@@ -1040,7 +1040,7 @@ impl LargeVolume {
     }
 
     /// Section object pointers for `\Device\NkFsLarge`.
-    pub fn sop(&self) -> crate::mm::section::Sop {
+    pub(super) fn sop(&self) -> crate::mm::section::Sop {
         // SAFETY: `self.state` is live until `Drop`.
         unsafe {
             crate::mm::section::Sop::from_driver(&raw mut (*self.state).fcb.sop)
@@ -1049,7 +1049,7 @@ impl LargeVolume {
     }
 
     /// Return `(paging_reads, paging_writes, pages_written, corruptions)`.
-    pub fn stats(&self) -> (u64, u64, u64, u64) {
+    pub(super) fn stats(&self) -> (u64, u64, u64, u64) {
         // SAFETY: `self.state` is live until `Drop`.
         unsafe {
             let st = &*self.state;

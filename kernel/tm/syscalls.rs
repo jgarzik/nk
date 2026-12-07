@@ -120,7 +120,7 @@ fn write_query_payload(
 // ---- Transaction Manager syscalls ---------------------------------------
 
 /// `NtCreateTransactionManager` (slot 199).
-pub fn create_transaction_manager(
+pub(crate) fn create_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -143,7 +143,7 @@ pub fn create_transaction_manager(
 }
 
 /// `NtOpenTransactionManager` (slot 305).
-pub fn open_transaction_manager(
+pub(crate) fn open_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -164,7 +164,7 @@ pub fn open_transaction_manager(
 }
 
 /// `NtQueryInformationTransactionManager` (slot 334).
-pub fn query_information_transaction_manager(
+pub(crate) fn query_information_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: Handle,
     info_class: u32,
@@ -208,7 +208,7 @@ pub fn query_information_transaction_manager(
 }
 
 /// `NtSetInformationTransactionManager` (slot 413).
-pub fn set_information_transaction_manager(
+pub(crate) fn set_information_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: Handle,
     info_class: u32,
@@ -234,7 +234,7 @@ pub(crate) fn recover_transaction_manager(rq: &Requestor<'_>, tm_handle: Handle)
 }
 
 /// `NtRollforwardTransactionManager` (slot 385).
-pub fn rollforward_transaction_manager(
+pub(crate) fn rollforward_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -252,7 +252,7 @@ pub fn rollforward_transaction_manager(
 
 /// `NtRenameTransactionManager` (slot 371): log-file rename requires persistent
 /// CLFS log storage.
-pub fn rename_transaction_manager(
+pub(crate) fn rename_transaction_manager(
     _rq: &Requestor<'_>,
     log_file_name: UserIn<'_, UNICODE_STRING>,
     existing_tm_guid: UserIn<'_, GUID>,
@@ -266,7 +266,7 @@ pub fn rename_transaction_manager(
 
 /// `NtCreateResourceManager` (slot 189).
 #[allow(clippy::too_many_arguments)]
-pub fn create_resource_manager(
+pub(crate) fn create_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -285,7 +285,7 @@ pub fn create_resource_manager(
 }
 
 /// `NtOpenResourceManager` (slot 298).
-pub fn open_resource_manager(
+pub(crate) fn open_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -305,7 +305,7 @@ pub fn open_resource_manager(
 }
 
 /// `NtQueryInformationResourceManager` (slot 332).
-pub fn query_information_resource_manager(
+pub(crate) fn query_information_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: Handle,
     info_class: u32,
@@ -337,7 +337,7 @@ pub fn query_information_resource_manager(
 }
 
 /// `NtSetInformationResourceManager` (slot 409).
-pub fn set_information_resource_manager(
+pub(crate) fn set_information_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: Handle,
     info_class: u32,
@@ -360,7 +360,7 @@ pub(crate) fn recover_resource_manager(rq: &Requestor<'_>, rm_handle: Handle) ->
 
 /// `NtGetNotificationResourceManager` (slot 250).
 #[allow(clippy::too_many_arguments)]
-pub fn get_notification_resource_manager(
+pub(crate) fn get_notification_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: Handle,
     mut transaction_notification: UserOutBuf<'_>,
@@ -465,7 +465,7 @@ pub fn get_notification_resource_manager(
 
 /// `NtCreateTransaction` (slot 198).
 #[allow(clippy::too_many_arguments)]
-pub fn create_transaction(
+pub(crate) fn create_transaction(
     rq: &Requestor<'_>,
     tx_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -506,7 +506,7 @@ pub fn create_transaction(
 }
 
 /// `NtOpenTransaction` (slot 304).
-pub fn open_transaction(
+pub(crate) fn open_transaction(
     rq: &Requestor<'_>,
     tx_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -581,7 +581,7 @@ pub(crate) fn rollback_transaction(rq: &Requestor<'_>, tx_handle: Handle, wait: 
 
 /// `NtCreateRegistryTransaction` (slot 188): create a lightweight registry
 /// transaction backed by a KTM `Transaction` object (`NetSetupSvc.dll`).
-pub fn create_registry_transaction<'s>(
+pub(crate) fn create_registry_transaction<'s>(
     rq: &'s Requestor<'s>,
     tx_handle: UserOut<'s, Handle>,
     desired_access: u32,
@@ -611,7 +611,7 @@ pub fn create_registry_transaction<'s>(
 
 /// `NtOpenRegistryTransaction` (slot 297): open a named lightweight registry
 /// transaction.
-pub fn open_registry_transaction<'s>(
+pub(crate) fn open_registry_transaction<'s>(
     rq: &'s Requestor<'s>,
     tx_handle: UserOut<'s, Handle>,
     desired_access: u32,
@@ -648,7 +648,7 @@ pub(crate) fn rollback_registry_transaction(
 }
 
 /// `NtQueryInformationTransaction` (slot 333).
-pub fn query_information_transaction(
+pub(crate) fn query_information_transaction(
     rq: &Requestor<'_>,
     tx_handle: Handle,
     info_class: u32,
@@ -696,7 +696,7 @@ pub fn query_information_transaction(
 /// Implements `TransactionPropertiesInformation` (updating timeout and
 /// description); returns `STATUS_INVALID_INFO_CLASS` or `STATUS_NOT_IMPLEMENTED`
 /// for unsupported classes.
-pub fn set_information_transaction(
+pub(crate) fn set_information_transaction(
     rq: &Requestor<'_>,
     tx_handle: Handle,
     info_class: u32,
@@ -734,7 +734,7 @@ pub fn set_information_transaction(
 }
 
 /// `NtEnumerateTransactionObject` (slot 225).
-pub fn enumerate_transaction_object(
+pub(crate) fn enumerate_transaction_object(
     rq: &Requestor<'_>,
     root_object_handle: Handle,
     query_type: u32,
@@ -810,7 +810,7 @@ pub fn enumerate_transaction_object(
 }
 
 /// `NtFreezeTransactions` (slot 239).
-pub fn freeze_transactions_svc(
+pub(crate) fn freeze_transactions_svc(
     rq: &Requestor<'_>,
     freeze_timeout: UserIn<'_, i64>,
     thaw_timeout: UserIn<'_, i64>,
@@ -844,7 +844,7 @@ pub(crate) fn thaw_transactions(rq: &Requestor<'_>) -> NtResult {
 
 /// `NtCreateEnlistment` (slot 169).
 #[allow(clippy::too_many_arguments)]
-pub fn create_enlistment(
+pub(crate) fn create_enlistment(
     rq: &Requestor<'_>,
     en_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -875,7 +875,7 @@ pub fn create_enlistment(
 }
 
 /// `NtOpenEnlistment` (slot 284).
-pub fn open_enlistment(
+pub(crate) fn open_enlistment(
     rq: &Requestor<'_>,
     en_handle: UserOut<'_, Handle>,
     desired_access: u32,
@@ -895,7 +895,7 @@ pub fn open_enlistment(
 }
 
 /// `NtQueryInformationEnlistment` (slot 329).
-pub fn query_information_enlistment(
+pub(crate) fn query_information_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     info_class: u32,
@@ -925,7 +925,7 @@ pub fn query_information_enlistment(
 }
 
 /// `NtSetInformationEnlistment` (slot 406).
-pub fn set_information_enlistment(
+pub(crate) fn set_information_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     info_class: u32,
@@ -963,7 +963,7 @@ fn enlistment_handle_op<R: handle::Right<Enlistment>>(
 }
 
 /// `NtPrePrepareComplete` (slot 307).
-pub fn pre_prepare_complete(
+pub(crate) fn pre_prepare_complete(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -977,7 +977,7 @@ pub fn pre_prepare_complete(
 }
 
 /// `NtPrepareComplete` (slot 309).
-pub fn prepare_complete(
+pub(crate) fn prepare_complete(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -991,7 +991,7 @@ pub fn prepare_complete(
 }
 
 /// `NtCommitComplete` (slot 150).
-pub fn commit_complete(
+pub(crate) fn commit_complete(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1005,7 +1005,7 @@ pub fn commit_complete(
 }
 
 /// `NtRollbackComplete` (slot 381).
-pub fn rollback_complete(
+pub(crate) fn rollback_complete(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1019,7 +1019,7 @@ pub fn rollback_complete(
 }
 
 /// `NtRollbackEnlistment` (slot 382).
-pub fn rollback_enlistment(
+pub(crate) fn rollback_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1033,7 +1033,7 @@ pub fn rollback_enlistment(
 }
 
 /// `NtReadOnlyEnlistment` (slot 360).
-pub fn read_only_enlistment(
+pub(crate) fn read_only_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1048,7 +1048,7 @@ pub fn read_only_enlistment(
 
 /// `NtSinglePhaseReject` (slot 439): single-phase commit optimization is not
 /// implemented; validate handle and rights and report `STATUS_NOT_IMPLEMENTED`.
-pub fn single_phase_reject(
+pub(crate) fn single_phase_reject(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1059,7 +1059,7 @@ pub fn single_phase_reject(
 }
 
 /// `NtRecoverEnlistment` (slot 361).
-pub fn recover_enlistment(
+pub(crate) fn recover_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     enlistment_key: UserVa,
@@ -1071,7 +1071,7 @@ pub fn recover_enlistment(
 
 /// `NtPrePrepareEnlistment` (slot 308): superior-TM pre-prepare initiation is
 /// not implemented; validate handle and superior rights honestly.
-pub fn pre_prepare_enlistment(
+pub(crate) fn pre_prepare_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1083,7 +1083,7 @@ pub fn pre_prepare_enlistment(
 
 /// `NtPrepareEnlistment` (slot 310): superior-TM prepare initiation is not
 /// implemented; validate handle and superior rights honestly.
-pub fn prepare_enlistment(
+pub(crate) fn prepare_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,
@@ -1095,7 +1095,7 @@ pub fn prepare_enlistment(
 
 /// `NtCommitEnlistment` (slot 151): superior-TM commit initiation is not
 /// implemented; validate handle and superior rights honestly.
-pub fn commit_enlistment(
+pub(crate) fn commit_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
     tm_virtual_clock: UserIn<'_, i64>,

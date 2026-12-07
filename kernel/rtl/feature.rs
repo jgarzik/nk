@@ -20,7 +20,7 @@ const TAG: u32 = u32::from_le_bytes(*b"NkFc");
 
 /// `RtlQueryFeatureConfigurationChangeStamp` (`wdm.h`): the number of
 /// times the store has changed. Never.
-pub extern "C" fn RtlQueryFeatureConfigurationChangeStamp() -> u64 {
+pub(crate) extern "C" fn RtlQueryFeatureConfigurationChangeStamp() -> u64 {
     0
 }
 
@@ -30,7 +30,7 @@ pub extern "C" fn RtlQueryFeatureConfigurationChangeStamp() -> u64 {
 ///
 /// # Safety
 /// `change_stamp` is null or points to eight writable bytes.
-pub unsafe extern "C" fn RtlQueryFeatureConfiguration(
+pub(crate) unsafe extern "C" fn RtlQueryFeatureConfiguration(
     _feature: u32,
     _kind: u32,
     change_stamp: *mut u64,
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn RtlQueryFeatureConfiguration(
 /// # Safety
 /// `registration` points to a writable pointer; `change_stamp` is null
 /// or points to eight writable bytes.
-pub unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotification(
+pub(crate) unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotification(
     callback: *const c_void,
     _context: *mut c_void,
     change_stamp: *mut u64,
@@ -77,7 +77,7 @@ pub unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotification(
 ///
 /// # Safety
 /// `registration` is what a registration gave, not yet unregistered.
-pub unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotification(
+pub(crate) unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotification(
     registration: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -89,13 +89,13 @@ pub unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotification(
 
 /// `RtlNotifyFeatureUsage` (`wdm.h`): count a use of a feature, for
 /// Windows' telemetry. NK keeps no such counts; the report is taken.
-pub extern "C" fn RtlNotifyFeatureUsage(_report: *const c_void) -> NTSTATUS {
+pub(crate) extern "C" fn RtlNotifyFeatureUsage(_report: *const c_void) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let mut stamp = 7u64;
     // SAFETY: a local for the stamp; no configuration is written.
     let status =

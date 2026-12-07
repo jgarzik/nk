@@ -23,7 +23,7 @@ flowchart LR
     GF["make gate-fast<br/>(every commit)"] -->|"fmt · unsafe-check · clippy (x64)<br/>cargo test · unwind-check (x64) · changed x64 boots"| OK1["GATE-FAST-OK"]
     G["make gate<br/>(merged tip / x64 CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
     GARM["make gate-arm<br/>(arm64 CI)"] -->|"unsafe-check · clippy-arm · native arm64 cargo test<br/>all arm64 gate scenarios · unwind-check-arm"| OKA["GATE-ARM-OK"]
-    GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm"| OK3["GATE-FULL-OK"]
+    GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm + unwind-audit"| OK3["GATE-FULL-OK"]
 ```
 
 `tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (`.github/workflows/ci.yml`), `check-x64` builds and validates x86-64 once then fans out 4 parallel `boot-x64` shards (`--shard 1/4..4/4` at `JOBS=2`, no Rust toolchain on boot shards) while `gate-arm` runs in parallel on `ubuntu-24.04-arm`, all with cached fixtures and `NK_REQUIRE_FIXTURES=1`.

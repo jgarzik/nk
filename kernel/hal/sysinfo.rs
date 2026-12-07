@@ -73,7 +73,12 @@ const _: () = assert!(size_of::<BadIoAddress>() == 0x18);
 ///
 /// # Safety
 /// `data` points to four bytes, readable and writable.
-pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn aml_pci_ports(
+    read: u8,
+    port: u32,
+    size: u32,
+    data: *mut u32,
+) -> NTSTATUS {
     let is_read = read != 0;
     let mut value = if is_read {
         0
@@ -94,7 +99,7 @@ pub unsafe extern "C" fn aml_pci_ports(read: u8, port: u32, size: u32, data: *mu
 /// # Safety
 /// `buffer` points to `size` writable bytes; `returned` is null or
 /// points to a writable `ULONG`.
-pub unsafe extern "C" fn HalQuerySystemInformation(
+pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
     class: u32,
     size: u32,
     buffer: *mut c_void,
@@ -200,7 +205,7 @@ pub unsafe extern "C" fn HalQuerySystemInformation(
 }
 
 /// Put the routine in its slot.
-pub fn init() {
+pub(crate) fn init() {
     HalDispatchTable.provide(
         public_slot("HalQuerySystemInformation"),
         HalQuerySystemInformation as *const (),
@@ -209,7 +214,7 @@ pub fn init() {
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let mut returned = 77u32;
     // SAFETY: no buffer, of no length; a local for the length.
     let status = unsafe {

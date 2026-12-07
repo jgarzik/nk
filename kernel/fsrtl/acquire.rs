@@ -272,7 +272,7 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
 ///
 /// # Safety
 /// `file` is a live open file object at or below `APC_LEVEL`.
-pub unsafe fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
+pub(crate) unsafe fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_CC_FLUSH,
         pre: PRE_ACQUIRE_FOR_CC_FLUSH,
@@ -289,7 +289,7 @@ pub unsafe fn acquire_for_cc_flush(file: *mut FILE_OBJECT) -> NTSTATUS {
 ///
 /// # Safety
 /// `file` is a live open file object previously acquired with [`acquire_for_cc_flush`].
-pub unsafe fn release_for_cc_flush(file: *mut FILE_OBJECT) {
+pub(crate) unsafe fn release_for_cc_flush(file: *mut FILE_OBJECT) {
     const OP: Operation = Operation {
         code: FS_FILTER_RELEASE_FOR_CC_FLUSH,
         pre: PRE_RELEASE_FOR_CC_FLUSH,
@@ -304,7 +304,7 @@ pub unsafe fn release_for_cc_flush(file: *mut FILE_OBJECT) {
 
 /// What the memory manager's flush is given when the cache manager has
 /// it take the file (`MmFlushSection` asked to acquire).
-pub const CC_FLUSH: FlushAcquire = FlushAcquire {
+pub(crate) const CC_FLUSH: FlushAcquire = FlushAcquire {
     acquire: acquire_for_cc_flush,
     release: release_for_cc_flush,
 };
@@ -315,7 +315,7 @@ pub const CC_FLUSH: FlushAcquire = FlushAcquire {
 ///
 /// # Safety
 /// `file` is a live open file object at or below `APC_LEVEL`.
-pub unsafe fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
+pub(crate) unsafe fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
@@ -334,7 +334,7 @@ pub unsafe fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
 ///
 /// # Safety
 /// `file` is a live open file object at or below `APC_LEVEL`.
-pub unsafe fn acquire_for_nt_create_section(
+pub(crate) unsafe fn acquire_for_nt_create_section(
     file: *mut FILE_OBJECT,
     page_protection: u32,
 ) -> NTSTATUS {
@@ -356,7 +356,7 @@ pub unsafe fn acquire_for_nt_create_section(
 /// # Safety
 /// `file` is a live open file object previously acquired with
 /// [`acquire_file_exclusive`] or [`acquire_for_nt_create_section`].
-pub unsafe fn release_file(file: *mut FILE_OBJECT) {
+pub(crate) unsafe fn release_file(file: *mut FILE_OBJECT) {
     const OP: Operation = Operation {
         code: FS_FILTER_RELEASE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_RELEASE_FOR_SECTION_SYNCHRONIZATION,
@@ -375,7 +375,7 @@ pub unsafe fn release_file(file: *mut FILE_OBJECT) {
 ///
 /// # Safety
 /// `file` is a live open file object at or below `APC_LEVEL`.
-pub unsafe fn acquire_for_mod_write(
+pub(crate) unsafe fn acquire_for_mod_write(
     file: *mut FILE_OBJECT,
     ending_offset: i64,
 ) -> Result<*mut nk_ntabi::ex::ERESOURCE, NTSTATUS> {
@@ -496,7 +496,7 @@ pub unsafe fn acquire_for_mod_write(
 /// # Safety
 /// `file` is live and matches the preceding [`acquire_for_mod_write`];
 /// `resource` is the pointer returned by that call.
-pub unsafe fn release_for_mod_write(
+pub(crate) unsafe fn release_for_mod_write(
     file: *mut FILE_OBJECT,
     resource: *mut nk_ntabi::ex::ERESOURCE,
 ) {

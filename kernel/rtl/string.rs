@@ -75,7 +75,7 @@ impl<'a> Wide<'a> {
 ///
 /// # Safety
 /// Both blocks are readable for `length` bytes.
-pub unsafe extern "C" fn RtlCompareMemory(
+pub(crate) unsafe extern "C" fn RtlCompareMemory(
     a: *const c_void,
     b: *const c_void,
     length: usize,
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn RtlCompareMemory(
 ///
 /// # Safety
 /// Both point to counted strings.
-pub unsafe extern "C" fn RtlPrefixUnicodeString(
+pub(crate) unsafe extern "C" fn RtlPrefixUnicodeString(
     prefix: *const UNICODE_STRING,
     string: *const UNICODE_STRING,
     ignore_case: u8,
@@ -107,12 +107,12 @@ pub unsafe extern "C" fn RtlPrefixUnicodeString(
 }
 
 /// [`RtlUpcaseUnicodeChar`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlupcaseunicodechar).
-pub extern "C" fn RtlUpcaseUnicodeChar(character: u16) -> u16 {
+pub(crate) extern "C" fn RtlUpcaseUnicodeChar(character: u16) -> u16 {
     nk_rtl::upcase_char(character)
 }
 
 /// BMP 1-to-1 lowercase conversion (`RtlDowncaseUnicodeChar`).
-pub extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
+pub(crate) extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
     let Some(ch) = char::from_u32(u32::from(character)) else {
         return character;
     };
@@ -133,7 +133,7 @@ pub extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
 /// # Safety
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlDowncaseUnicodeString(
+pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -176,7 +176,7 @@ pub unsafe extern "C" fn RtlDowncaseUnicodeString(
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlUpcaseUnicodeString(
+pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -218,7 +218,7 @@ pub unsafe extern "C" fn RtlUpcaseUnicodeString(
 /// # Safety
 /// `unicode` is writable for `max_bytes` bytes, `multibyte` readable for
 /// `bytes`, and `converted` is null or writable.
-pub unsafe extern "C" fn RtlMultiByteToUnicodeN(
+pub(crate) unsafe extern "C" fn RtlMultiByteToUnicodeN(
     unicode: *mut u16,
     max_bytes: u32,
     converted: *mut u32,
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn RtlMultiByteToUnicodeN(
 /// # Safety
 /// `multibyte` is writable for `max_bytes` bytes, `unicode` readable for
 /// `bytes`, and `converted` is null or writable.
-pub unsafe extern "C" fn RtlUnicodeToMultiByteN(
+pub(crate) unsafe extern "C" fn RtlUnicodeToMultiByteN(
     multibyte: *mut u8,
     max_bytes: u32,
     converted: *mut u32,
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn RtlUnicodeToMultiByteN(
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlUnicodeStringToAnsiString(
+pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
     destination: *mut ANSI_STRING,
     source: *const UNICODE_STRING,
     allocate: u8,
@@ -331,7 +331,7 @@ pub unsafe extern "C" fn RtlUnicodeStringToAnsiString(
 ///
 /// # Safety
 /// `string` is a counted string whose buffer is null or from the pool.
-pub unsafe extern "C" fn RtlFreeAnsiString(string: *mut ANSI_STRING) {
+pub(crate) unsafe extern "C" fn RtlFreeAnsiString(string: *mut ANSI_STRING) {
     // SAFETY: per the contract.
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
@@ -379,7 +379,7 @@ pub(crate) unsafe fn allocated(string: *mut UNICODE_STRING, text: &[u16]) -> NTS
 ///
 /// # Safety
 /// `guid` points to a GUID and `string` is writable.
-pub unsafe extern "C" fn RtlStringFromGUID(
+pub(crate) unsafe extern "C" fn RtlStringFromGUID(
     guid: *const GUID,
     string: *mut UNICODE_STRING,
 ) -> NTSTATUS {

@@ -30,22 +30,33 @@ use nk_mm::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
 use nk_ntabi::status::*;
 
 /// A view's size.
-pub const VIEW_BYTES: usize = SUBSECTION_BYTES as usize;
+pub(crate) const VIEW_BYTES: usize = SUBSECTION_BYTES as usize;
 /// The region, and how many slots it holds: 4 GiB of views.
 const BASE: u64 = 0xFFFF_F980_0000_0000;
 const MAX_SLOTS: usize = 16384;
 /// Slots per table of 4 KiB entries (2 MiB).
 const SLOTS_PER_TABLE: usize = 8;
 
-/// One slot of reserved system-cache address space, 256 KiB aligned
-/// and sized: its address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheSlot(pub usize);
+/// One uniquely owned slot of reserved system-cache address space, 256 KiB
+/// aligned and sized. Non-`Copy` with a private address so slots cannot be
+/// forged or concurrently mapped/unmapped by two owners.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CacheSlot {
+    va: usize,
+}
+
+impl CacheSlot {
+    /// Base virtual address of this reserved system-cache slot.
+    #[inline]
+    pub(crate) const fn va(&self) -> usize {
+        self.va
+    }
+}
 
 /// `MmCheckCachedPageStates`' modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Resident {
+pub(crate) enum Resident {
     /// Make every page valid, reading what is in the file only.
     FaultIn = 0,
     /// The caller overwrites the range: a page wholly inside it that is
@@ -67,7 +78,7 @@ static OWNER: [PeekPtr<Subsection, PfnLock>; MAX_SLOTS] =
     [const { PeekPtr::new(core::ptr::null_mut()) }; MAX_SLOTS];
 
 /// Whether `va` is in a reserved slot.
-pub fn is_cache_va(va: u64) -> bool {
+pub(crate) fn is_cache_va(va: u64) -> bool {
     va >= BASE && va < BASE + (NEXT_SLOT.load(Ordering::Acquire) * VIEW_BYTES) as u64
 }
 
@@ -107,7 +118,7 @@ pub(super) fn valid_entry(pfn: u64) -> u64 {
 /// `MmReserveViewInSystemCache`, `count` times, once, as the cache
 /// manager reserves its views when it starts: the slots, each with its
 /// page table made.
-pub fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTATUS> {
+pub(crate) fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTATUS> {
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(count)
@@ -123,7 +134,9 @@ pub fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTATUS> {
             let pa = map::leaf_table(va).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
             table.store(pa, Ordering::Release);
         }
-        slots.push(CacheSlot(BASE as usize + slot * VIEW_BYTES));
+        slots.push(CacheSlot {
+            va: BASE as usize + slot * VIEW_BYTES,
+        });
     }
     NEXT_SLOT.store(first + count, Ordering::Release);
     Ok(slots)
@@ -132,13 +145,13 @@ pub fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTATUS> {
 /// `MmMapViewInSystemCache`: map the `size` bytes (at most 256 KiB) of
 /// the section at `offset` (a multiple of 256 KiB, inside the section)
 /// in `slot`. The entries point at the prototype PTEs; nothing is read.
-pub fn map_cache_view(
+pub(crate) fn map_cache_view(
     s: &SectionRef,
-    slot: CacheSlot,
+    slot: &mut CacheSlot,
     offset: u64,
     size: u32,
 ) -> Result<(), NTSTATUS> {
-    let va = slot.0 as u64;
+    let va = slot.va as u64;
     if !is_cache_va(va) || va % VIEW_BYTES as u64 != 0 {
         crate::kd::bugcheck(format_args!("mm: {va:#x} is no system-cache slot"));
     }
@@ -202,8 +215,8 @@ fn map_entries(g: &mut Guard, ss: &Subsection, va: u64, pages: usize) {
 /// Each valid entry's dirty bit goes to its page's PFN entry; a page
 /// nothing else holds goes onto standby (at the head with
 /// `front_of_list`, to be reused first) or modified.
-pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
-    let va = slot.0 as u64;
+pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_list: bool) {
+    let va = slot.va as u64;
     let a = arch::pt_arch();
     let mut old = [0u64; SUBSECTION_PAGES];
     let mut dirty = 0usize;
@@ -301,7 +314,7 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
 /// view, valid. `Ok(false)` only with [`Resident::NoIo`]: a page needs a
 /// read, and nothing was waited for. `Err` is the status of a read that
 /// failed, for the cache manager to raise.
-pub fn make_resident(va: usize, len: usize, mode: Resident) -> Result<bool, NTSTATUS> {
+pub(crate) fn make_resident(va: usize, len: usize, mode: Resident) -> Result<bool, NTSTATUS> {
     let raw_end = va.checked_add(len).ok_or(STATUS_INVALID_PARAMETER)?;
     let end = raw_end
         .checked_next_multiple_of(PAGE_SIZE)
@@ -347,7 +360,7 @@ fn resolve(va: u64, mode: Mode) -> Result<Got, NTSTATUS> {
 /// resolve there (not a view's page, a user-mode access, an execution,
 /// a protection fault on a valid entry: `pte::view_fault`); else the
 /// page made valid, or the status of the read that failed.
-pub fn fault(va: u64, access: pte::Access, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+pub(crate) fn fault(va: u64, access: pte::Access, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     if !is_cache_va(va) {
         return None;
     }
@@ -373,7 +386,7 @@ pub fn fault(va: u64, access: pte::Access, user_mode: bool) -> Option<Result<(),
 /// The frame behind `va`, a page of a mapped view, made valid and
 /// locked for I/O (`MmProbeAndLockPages`): the frame stays in memory
 /// until [`unlock_page`].
-pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
     loop {
         resolve(va & !(PAGE_SIZE as u64 - 1), Mode::FaultIn)?;
         let mut g = pfn::lock();
@@ -403,7 +416,7 @@ pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
 /// `frame` must name a currently resident frame whose mapping cannot be torn
 /// down concurrently without synchronization, and every call on a prototype
 /// frame must be paired with [`unlock_page`].
-pub unsafe fn lock_if_prototype(frame: u64) {
+pub(crate) unsafe fn lock_if_prototype(frame: u64) {
     let mut g = pfn::lock();
     let e = {
         let db = &mut pfn::frames(&mut g).db;
@@ -438,7 +451,7 @@ pub unsafe fn lock_if_prototype(frame: u64) {
 /// If `frame` is a managed `PROTOTYPE` section page, the caller must own one
 /// live pin from [`lock_page`] or [`lock_if_prototype`], and must not unlock
 /// the same pin twice.
-pub unsafe fn unlock_page(frame: u64) -> bool {
+pub(crate) unsafe fn unlock_page(frame: u64) -> bool {
     let mut g = pfn::lock();
     let e = {
         let db = &pfn::frames(&mut g).db;
@@ -474,7 +487,7 @@ pub unsafe fn unlock_page(frame: u64) -> bool {
 ///
 /// # Safety
 /// `src` is readable for `len` bytes, or is in the user range.
-pub unsafe fn copy_to_cached_page(
+pub(crate) unsafe fn copy_to_cached_page(
     va: usize,
     src: *const u8,
     offset_in_page: u32,
@@ -507,7 +520,7 @@ pub unsafe fn copy_to_cached_page(
 #[cfg(feature = "selftest")]
 /// `MmHardFaultBytesRequired`: how many of the `len` bytes at `va`, in a
 /// mapped view, are in pages that only the file holds.
-pub fn hard_fault_bytes(va: usize, len: usize) -> usize {
+pub(crate) fn hard_fault_bytes(va: usize, len: usize) -> usize {
     let (start, end) = (
         va & !(PAGE_SIZE - 1),
         (va + len).next_multiple_of(PAGE_SIZE),
@@ -533,7 +546,7 @@ pub fn hard_fault_bytes(va: usize, len: usize) -> usize {
 /// `va`, in a mapped view, are modified: their PFN entries say so, and
 /// the next flush writes them. Returns `true` if at least one valid page
 /// was marked modified.
-pub fn set_range_modified(va: usize, len: usize) -> bool {
+pub(crate) fn set_range_modified(va: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
@@ -565,7 +578,7 @@ pub fn set_range_modified(va: usize, len: usize) -> bool {
 /// Mark every resident/transition PFN in `[offset, offset + len)` of `sop`'s
 /// data section as `MODIFIED` directly via its `ControlArea` prototype PTEs
 /// (fallback when a dirty BCB's VACB has already been unmapped before flush).
-pub fn set_section_range_modified(sop: section::Sop, offset: u64, len: usize) -> bool {
+pub(crate) fn set_section_range_modified(sop: section::Sop, offset: u64, len: usize) -> bool {
     if len == 0 {
         return false;
     }
@@ -629,7 +642,10 @@ pub fn set_section_range_modified(sop: section::Sop, offset: u64, len: usize) ->
 /// mark currently valid pages in `[address, address + length)` as modified in
 /// the PFN database so the next flush writes them back to disk.
 #[allow(non_snake_case)]
-pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, length: usize) -> u8 {
+pub(crate) extern "C" fn MmSetAddressRangeModified(
+    address: *mut core::ffi::c_void,
+    length: usize,
+) -> u8 {
     if address.is_null() || length == 0 {
         return 0;
     }
@@ -678,13 +694,13 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
 }
 
 /// A read-ahead's result (`MmPrefetchForCacheManager`).
-pub struct Prefetch(NTSTATUS);
+pub(crate) struct Prefetch(NTSTATUS);
 
 /// `MmPrefetchForCacheManager`: read the pages of the `len` bytes of `s`
 /// at `offset` that only the file holds into memory, onto standby, for a
 /// later view to find. NK reads them before returning; the result is
 /// what [`wait_prefetch`] gives.
-pub fn prefetch_for_cc(
+pub(crate) fn prefetch_for_cc(
     s: &SectionRef,
     offset: u64,
     len: u32,
@@ -714,7 +730,7 @@ pub fn prefetch_for_cc(
 }
 
 /// `MmWaitForCacheManagerPrefetch`: the read-ahead's status.
-pub fn wait_prefetch(p: Prefetch) -> NTSTATUS {
+pub(crate) fn wait_prefetch(p: Prefetch) -> NTSTATUS {
     p.0
 }
 
@@ -739,7 +755,7 @@ struct ReadList {
 /// `lists` holds `count` pointers to read lists whose files are live.
 /// Called at `PASSIVE_LEVEL`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const u8) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const u8) -> NTSTATUS {
     for i in 0..count as usize {
         // SAFETY: `lists` holds `count` valid read-list pointers per caller contract.
         let list = unsafe { lists.add(i).read() };

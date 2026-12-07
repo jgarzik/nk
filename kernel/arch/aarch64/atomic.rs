@@ -9,7 +9,7 @@
 /// # Safety
 /// `target` points to 16 bytes, 16-byte aligned, valid for reads and
 /// writes.
-pub unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
+pub(crate) unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
     let swapped: u64;
     // SAFETY: per the contract; the sequence touches only the 16 bytes
     // and the registers named.

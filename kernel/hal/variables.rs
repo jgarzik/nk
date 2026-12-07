@@ -181,7 +181,7 @@ unsafe fn set(
 /// `name` is a terminated string; `vendor_guid` is readable;
 /// `value_length` is readable and writable, and `value` writable for
 /// as many bytes as it says; `attributes` is null or writable.
-pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
+pub(crate) unsafe extern "C" fn NtGetEnvironmentVariableEx(
     name: *const u16,
     vendor_guid: *const Guid,
     value: *mut c_void,
@@ -317,7 +317,7 @@ pub(crate) fn set_system_environment_value(
 ///
 /// # Safety
 /// The three pointers are writable.
-pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
+pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     attributes: u32,
     maximum_storage: *mut u64,
     remaining_storage: *mut u64,
@@ -406,7 +406,7 @@ impl Variables for Firmware {
 /// # Safety
 /// `buffer_length` is readable and writable, and `buffer` readable
 /// and writable for as many bytes as it says.
-pub unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
+pub(crate) unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
     information_class: u32,
     buffer: *mut u8,
     buffer_length: *mut u32,
@@ -454,7 +454,7 @@ pub unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
 /// # Safety
 /// `name` is a terminated string; `vendor_guid` is readable; `value`
 /// is readable for `value_length` bytes.
-pub unsafe extern "C" fn HalSetEnvironmentVariableEx(
+pub(crate) unsafe extern "C" fn HalSetEnvironmentVariableEx(
     name: *const u16,
     vendor_guid: *const Guid,
     value: *const c_void,
@@ -494,7 +494,7 @@ mod embedded_tests {
     /// A variable of the test's own is written, read, found in both
     /// kinds of enumeration and deleted, through the four exports, on the
     /// machine's real firmware. Returns the calls made.
-    pub fn test() -> Result<u32, &'static str> {
+    pub(crate) fn test() -> Result<u32, &'static str> {
         static GUID: Guid = *b"NK-test-variable";
         const VALUE: [u8; 5] = [0x4E, 0x4B, 1, 2, 3];
         const ALL: u32 = 7;
@@ -674,4 +674,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

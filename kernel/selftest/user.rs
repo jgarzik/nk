@@ -23,7 +23,7 @@ fn user_write_pod<T: crate::svc::pod::IntoBytes>(
     crate::mm::user::write_pod_user(ptr, val)
 }
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "user.stub",
         "user.vm",
@@ -36,79 +36,79 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static NKT: Group = Group {
+pub(super) static NKT: Group = Group {
     names: &["user.nkt"],
     run: run_nkt,
     manual: true,
 };
 
-pub static SYSCALL_STORM: Group = Group {
+pub(super) static SYSCALL_STORM: Group = Group {
     names: &["user.syscall-storm"],
     run: run_syscall_storm,
     manual: true,
 };
 
-pub static AUTOCHK_CLEAN: Group = Group {
+pub(super) static AUTOCHK_CLEAN: Group = Group {
     names: &["user.autochk.clean"],
     run: run_autochk_clean,
     manual: true,
 };
 
-pub static AUTOCHK_DIRTY: Group = Group {
+pub(super) static AUTOCHK_DIRTY: Group = Group {
     names: &["user.autochk.dirty"],
     run: run_autochk_dirty,
     manual: true,
 };
 
-pub static SVC_TRAP: Group = Group {
+pub(super) static SVC_TRAP: Group = Group {
     names: &["user.svc_trap"],
     run: run_svc_trap,
     manual: true,
 };
 
-pub static LOWMEM: Group = Group {
+pub(super) static LOWMEM: Group = Group {
     names: &["user.lowmem"],
     run: run_lowmem,
     manual: true,
 };
 
-pub static SMSS: Group = Group {
+pub(super) static SMSS: Group = Group {
     names: &["user.smss"],
     run: run_smss,
     manual: true,
 };
 
-pub static WIN32_CMD: Group = Group {
+pub(super) static WIN32_CMD: Group = Group {
     names: &["user.win32.cmd"],
     run: run_win32_cmd,
     manual: true,
 };
 
-pub static NET_WINSOCK: Group = Group {
+pub(super) static NET_WINSOCK: Group = Group {
     names: &["user.net.winsock"],
     run: run_net_winsock,
     manual: true,
 };
 
-pub static NET_STAGE4: Group = Group {
+pub(super) static NET_STAGE4: Group = Group {
     names: &["user.net.stage4"],
     run: run_net_stage4,
     manual: true,
 };
 
-pub static WIN32_GUI: Group = Group {
+pub(super) static WIN32_GUI: Group = Group {
     names: &["user.win32.gui"],
     run: run_win32_gui,
     manual: true,
 };
 
-pub static WIN32_CONSOLE: Group = Group {
+pub(super) static WIN32_CONSOLE: Group = Group {
     names: &["user.win32.console"],
     run: run_win32_console,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
     &SYSCALL_STORM,
@@ -1024,7 +1024,7 @@ nk_user_stub_cb_end:
         }
     }
 
-    pub fn run() -> Result<(), &'static str> {
+    pub(super) fn run() -> Result<(), &'static str> {
         let proc_ref = process::create_minimal(b"stub.exe", process::system_ref(), false)
             .map_err(|_| "failed to create stub user process")?;
         let proc = proc_ref.as_ptr();
@@ -1037,9 +1037,13 @@ nk_user_stub_cb_end:
             mm::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
         );
         let (code_pa, data_pa) = (code_frame.0, data_frame.0);
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated frames owned by
+        // `code_frame`/`data_frame` and unmapped before those drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
+        };
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
             return Err("failed to map user stub pages");
@@ -1430,7 +1434,7 @@ nk_user_stub_cb_end:
         res
     }
 
-    pub fn run_vm() -> Result<(), &'static str> {
+    pub(super) fn run_vm() -> Result<(), &'static str> {
         use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
         use crate::svc::zw;
         use core::ffi::c_void;
@@ -2163,7 +2167,7 @@ nk_user_stub_cb_end:
         img
     }
 
-    pub fn run_section() -> Result<(), &'static str> {
+    pub(super) fn run_section() -> Result<(), &'static str> {
         use crate::svc::zw;
         use core::ffi::c_void;
         use nk_mm::protect::*;
@@ -2455,7 +2459,11 @@ nk_user_stub_cb_end:
         )
         .map_err(|_| "PendingView uncontested map failed")?;
         drop(pending_uncontested);
-        if space.lock().vads.get(TARGET_VA).is_some() {
+        if space
+            .lock()
+            .vad_containing(TARGET_VA)
+            .is_some_and(|v| v.start == TARGET_VA)
+        {
             space.destroy();
             return Err("dropping uncommitted PendingView did not roll back uncontested view");
         }
@@ -2498,9 +2506,8 @@ nk_user_stub_cb_end:
         drop(pending_a);
         let survived = space
             .lock()
-            .vads
-            .get(TARGET_VA)
-            .is_some_and(|v| v.generation == gen_b);
+            .vad_containing(TARGET_VA)
+            .is_some_and(|v| v.start == TARGET_VA && v.generation == gen_b);
         space.destroy();
         if !survived {
             return Err("PendingView rollback unmapped replacement view at same VA");
@@ -2509,7 +2516,7 @@ nk_user_stub_cb_end:
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn run_session() -> Result<(), &'static str> {
+    pub(super) fn run_session() -> Result<(), &'static str> {
         use crate::mm::session::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
             SESSION_VIEW_BASE,
@@ -2785,7 +2792,7 @@ nk_user_stub_cb_end:
         res
     }
 
-    pub fn run_callback() -> Result<(), &'static str> {
+    pub(super) fn run_callback() -> Result<(), &'static str> {
         use crate::ps::win32::{
             self, CALLOUT_PROCESS, CALLOUT_THREAD, PsEstablishWin32Callouts,
             Win32ProcessCalloutParams, Win32ThreadCalloutParams,
@@ -3057,29 +3064,31 @@ nk_user_stub_cb_end:
             win32::clear_for_test();
             return Err("cbtest process has no AddressSpace");
         };
-        let Some(code_pa) = mm::alloc_frames(1) else {
+        let Some(code_frame) = mm::OwnedFrame::alloc() else {
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("OOM allocating cbtest code frame");
         };
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
+        let Some(data_frame) = mm::OwnedFrame::alloc() else {
+            drop(code_frame);
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
             return Err("OOM allocating cbtest data frame");
         };
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated, page-aligned
+        // frames owned by `code_frame`/`data_frame` and unmapped before drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
+        };
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
+            drop(code_frame);
+            drop(data_frame);
             drop(proc_ref);
             let _ = KeRemoveSystemServiceTable(1);
             win32::clear_for_test();
@@ -3163,10 +3172,8 @@ nk_user_stub_cb_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         // Dropping `proc_ref` invokes `ps::process::deleted` -> `win32::on_process_exit`!
         drop(proc_ref);
 
@@ -3201,7 +3208,7 @@ nk_user_stub_cb_end:
     /// - `MEM_COMMIT` on non-reserve mapped view fails (`STATUS_CONFLICTING_ADDRESSES`)
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
-    pub fn run_mm_hardening() -> Result<(), &'static str> {
+    pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
         use crate::mm::view::MmCreateSection;
         use crate::svc::zw;
         use core::ffi::c_void;
@@ -5019,19 +5026,21 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
         r.fail("user.svc_trap", format_args!("no AddressSpace"));
         return;
     };
-    let (Some(code_pa), Some(stack_pa)) = (mm::alloc_frames(1), mm::alloc_frames(1)) else {
+    let (Some(code_frame), Some(stack_frame)) = (mm::OwnedFrame::alloc(), mm::OwnedFrame::alloc())
+    else {
         r.fail("user.svc_trap", format_args!("out of memory"));
         return;
     };
-    if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-        || space.map_page(STACK_VA, stack_pa, Prot::USER_RW).is_err()
-    {
+    let (code_pa, stack_pa) = (code_frame.pa(), stack_frame.pa());
+    // SAFETY: `code_pa` and `stack_pa` are freshly allocated, page-aligned
+    // frames owned by `code_frame`/`stack_frame` and unmapped before drop.
+    let mapped = unsafe {
+        space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+            && space.map_page(STACK_VA, stack_pa, Prot::USER_RW).is_ok()
+    };
+    if !mapped {
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(STACK_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(stack_pa, 1) };
         r.fail("user.svc_trap", format_args!("map_page failed"));
         return;
     }
@@ -5053,10 +5062,6 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     else {
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(STACK_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(stack_pa, 1) };
         r.fail("user.svc_trap", format_args!("create_unstarted failed"));
         return;
     };
@@ -5076,10 +5081,8 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     };
     let _ = space.unmap_page(CODE_VA);
     let _ = space.unmap_page(STACK_VA);
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(code_pa, 1) };
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(stack_pa, 1) };
+    drop(code_frame);
+    drop(stack_frame);
     drop(proc_ref);
 
     if ring3_status != STATUS_NOT_IMPLEMENTED {

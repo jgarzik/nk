@@ -151,7 +151,7 @@ impl<'a> Nodes for Driver<'a> {
 ///
 /// # Safety
 /// `table` is writable for a `UNICODE_PREFIX_TABLE`.
-pub unsafe extern "C" fn RtlInitializeUnicodePrefix(table: *mut UNICODE_PREFIX_TABLE) {
+pub(crate) unsafe extern "C" fn RtlInitializeUnicodePrefix(table: *mut UNICODE_PREFIX_TABLE) {
     // SAFETY: per the contract; an empty table links no entry.
     prefix::initialize(&mut unsafe { Driver::of(table) });
 }
@@ -164,7 +164,7 @@ pub unsafe extern "C" fn RtlInitializeUnicodePrefix(table: *mut UNICODE_PREFIX_T
 /// `table` is an initialised table whose entries, and their names, are
 /// valid; `entry` is writable and not in a table; `name` and `entry`
 /// stay valid until the entry is removed.
-pub unsafe extern "C" fn RtlInsertUnicodePrefix(
+pub(crate) unsafe extern "C" fn RtlInsertUnicodePrefix(
     table: *mut UNICODE_PREFIX_TABLE,
     name: *const UNICODE_STRING,
     entry: *mut UNICODE_PREFIX_TABLE_ENTRY,
@@ -183,7 +183,7 @@ pub unsafe extern "C" fn RtlInsertUnicodePrefix(
 /// # Safety
 /// `table` is an initialised table whose entries, and their names, are
 /// valid; `full_name` points to a counted string.
-pub unsafe extern "C" fn RtlFindUnicodePrefix(
+pub(crate) unsafe extern "C" fn RtlFindUnicodePrefix(
     table: *mut UNICODE_PREFIX_TABLE,
     full_name: *const UNICODE_STRING,
     case_insensitive_index: u32,
@@ -200,7 +200,7 @@ pub unsafe extern "C" fn RtlFindUnicodePrefix(
 /// # Safety
 /// `table` is an initialised table whose entries, and their names, are
 /// valid, and `entry` is one of them.
-pub unsafe extern "C" fn RtlRemoveUnicodePrefix(
+pub(crate) unsafe extern "C" fn RtlRemoveUnicodePrefix(
     table: *mut UNICODE_PREFIX_TABLE,
     entry: *mut UNICODE_PREFIX_TABLE_ENTRY,
 ) {
@@ -213,7 +213,7 @@ pub unsafe extern "C" fn RtlRemoveUnicodePrefix(
 ///
 /// # Safety
 /// `table` is an initialized `UNICODE_PREFIX_TABLE` whose entries remain valid.
-pub unsafe extern "C" fn RtlNextUnicodePrefix(
+pub(crate) unsafe extern "C" fn RtlNextUnicodePrefix(
     table: *mut UNICODE_PREFIX_TABLE,
     restart: u8,
 ) -> *mut UNICODE_PREFIX_TABLE_ENTRY {

@@ -30,7 +30,7 @@ fn read_bias_minutes(name: &str) -> Option<i32> {
 
 /// Load the configured time-zone bias from the registry and publish it to
 /// `KUSER_SHARED_DATA.TimeZoneBias`.
-pub fn init() {
+pub(crate) fn init() {
     let minutes = read_bias_minutes("ActiveTimeBias")
         .or_else(|| read_bias_minutes("Bias"))
         .unwrap_or(0);
@@ -47,7 +47,7 @@ pub fn init() {
 ///
 /// # Safety
 /// `system` is readable and `local` writable.
-pub unsafe extern "C" fn ExSystemTimeToLocalTime(system: *const i64, local: *mut i64) {
+pub(crate) unsafe extern "C" fn ExSystemTimeToLocalTime(system: *const i64, local: *mut i64) {
     let bias = BIAS_100NS.try_get().copied().unwrap_or(0);
     // SAFETY: per the contract.
     unsafe {
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn ExSystemTimeToLocalTime(system: *const i64, local: *mut
 ///
 /// # Safety
 /// `local` is readable and `system` writable.
-pub unsafe extern "C" fn ExLocalTimeToSystemTime(local: *const i64, system: *mut i64) {
+pub(crate) unsafe extern "C" fn ExLocalTimeToSystemTime(local: *const i64, system: *mut i64) {
     let bias = BIAS_100NS.try_get().copied().unwrap_or(0);
     // SAFETY: per the contract.
     unsafe {

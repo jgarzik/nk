@@ -64,7 +64,7 @@ pub(crate) fn initiate_power_action(
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     // What `acpi.sys` passes, but for one value out of range each.
     for (action, state, flags) in [
         (8, 4, 0x4100_0004),

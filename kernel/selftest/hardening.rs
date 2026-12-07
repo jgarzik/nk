@@ -10,13 +10,13 @@
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["user.hardening"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 #[cfg(not(target_arch = "x86_64"))]
 fn run(r: &mut Report, _info: &BootInfo) {
@@ -184,7 +184,7 @@ mod x64 {
 
     /// 1. Finding 1 + Cut #6: PreviousMode enforcement on security, registry,
     ///    object directory, impersonation, and process/thread open.
-    pub fn check_previous_mode_and_sd() -> Result<(), &'static str> {
+    pub(super) fn check_previous_mode_and_sd() -> Result<(), &'static str> {
         with_attached_proc(b"h-sec.exe", |_proc| -> Result<(), &'static str> {
             let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
             // Create a user-process event handle with only SYNCHRONIZE (no WRITE_DAC).
@@ -410,7 +410,7 @@ mod x64 {
     ///    UserMode access denial, validate-before-alloc, OOM injection,
     ///    aggregate bounce-buffer budget cap, single-IRP buffered message
     ///    preservation, append offset, async event signaling, and FileModeInformation.
-    pub fn check_file_io_and_buffers() -> Result<(), &'static str> {
+    pub(super) fn check_file_io_and_buffers() -> Result<(), &'static str> {
         // 2a. Aggregate system-buffer budget accounting check.
         if irp::system_buffer_bytes_in_flight() != 0 {
             return Err("system_buffer_bytes_in_flight was non-zero before test");
@@ -1531,7 +1531,7 @@ mod x64 {
     }
 
     /// 3. Finding 5 + Finding 7 (sparse PagefileBacking + bounded ProcessMitigationPolicy).
-    pub fn check_section_access_and_sparse() -> Result<(), &'static str> {
+    pub(super) fn check_section_access_and_sparse() -> Result<(), &'static str> {
         let vol = nkfs::Volume::new()?;
         let res = with_attached_proc(b"h-sec2.exe", |_proc| -> Result<(), &'static str> {
             let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
@@ -1704,7 +1704,7 @@ mod x64 {
     }
 
     /// 4. Finding 8: checked arithmetic across VM/section/process/thread syscalls.
-    pub fn check_arithmetic_overflows() -> Result<(), &'static str> {
+    pub(super) fn check_arithmetic_overflows() -> Result<(), &'static str> {
         with_attached_proc(b"h-ovf.exe", |_proc| -> Result<(), &'static str> {
             let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
             let sh_slot = user_page.cast::<nk_ntabi::ob::Handle>();
@@ -2031,26 +2031,23 @@ nk_harden_ss_end:
 
     /// 5. Finding 4 + Finding 6 + Cut #3: Ring 3 `NtContinue` bad Rip/Rsp,
     ///    IDT DPL=3 gates (`int3`, `int 0x29`), `#DB`, `#XM`, and `#SS`.
-    pub fn check_ring3_ntcontinue_and_traps() -> Result<(), &'static str> {
+    pub(super) fn check_ring3_ntcontinue_and_traps() -> Result<(), &'static str> {
         let proc_ref = process::create_minimal(b"h-trap.exe", process::system_ref(), false)
             .map_err(|_| "failed to create trap test process")?;
         let proc = proc_ref.as_ptr();
         let space = proc_ref.space().ok_or("no AddressSpace")?;
-        let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
-        let Some(data_pa) = mm::alloc_frames(1) else {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            return Err("OOM data_pa");
+        let code_frame = mm::OwnedFrame::alloc().ok_or("OOM code_pa")?;
+        let data_frame = mm::OwnedFrame::alloc().ok_or("OOM data_pa")?;
+        let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
+        // SAFETY: `code_pa` and `data_pa` are freshly allocated, page-aligned
+        // frames owned by `code_frame`/`data_frame` and unmapped before drop.
+        let mapped = unsafe {
+            space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_ok()
+                && space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_ok()
         };
-        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
-            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
-        {
+        if !mapped {
             let _ = space.unmap_page(CODE_VA);
             let _ = space.unmap_page(DATA_VA);
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(code_pa, 1) };
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(data_pa, 1) };
             return Err("failed to map trap test pages");
         }
 
@@ -2201,17 +2198,15 @@ nk_harden_ss_end:
 
         let _ = space.unmap_page(CODE_VA);
         let _ = space.unmap_page(DATA_VA);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(code_pa, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(data_pa, 1) };
+        drop(code_frame);
+        drop(data_frame);
         drop(proc_ref);
         res
     }
 
     /// 6. Finding 9: `MmProbeAndLockPages` pins user frame across `MEM_RELEASE`
     ///    until `MmUnlockPages`, with zero frame leaks.
-    pub fn check_pfn_pinning_mdl() -> Result<(), &'static str> {
+    pub(super) fn check_pfn_pinning_mdl() -> Result<(), &'static str> {
         with_attached_proc(b"h-pin.exe", |_proc| -> Result<(), &'static str> {
             let va = alloc_user_buf(mm::PAGE_SIZE)?;
             let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
@@ -2289,7 +2284,7 @@ nk_harden_ss_end:
 
     /// 7. Finding 10: hardware Dirty bit on `share_write` data-file view survives
     ///    `NtProtectVirtualMemory(..., PAGE_READONLY)` and `PAGE_NOACCESS`.
-    pub fn check_dirty_bit_across_protect() -> Result<(), &'static str> {
+    pub(super) fn check_dirty_bit_across_protect() -> Result<(), &'static str> {
         let vol = nkfs::Volume::new()?;
         let res = with_attached_proc(b"h-dirty.exe", |_proc| -> Result<(), &'static str> {
             let mut fh = nk_ntabi::ob::Handle::NULL;
@@ -2444,7 +2439,7 @@ nk_harden_ss_end:
     }
 
     /// 8. Finding 3 + Cut #1 + Cut #2: concurrent fault-vs-unmap stress test.
-    pub fn check_concurrent_fault_vs_unmap() -> Result<(), &'static str> {
+    pub(super) fn check_concurrent_fault_vs_unmap() -> Result<(), &'static str> {
         let vol = nkfs::Volume::new()?;
         let proc_ref = process::create_minimal(b"h-race.exe", process::system_ref(), false)
             .map_err(|_| "failed to create race process")?;
@@ -2587,7 +2582,7 @@ nk_harden_ss_end:
 
     /// 9. Cut #5: kernel-mode `mm::user::copy` touching a user stack guard page
     ///    transparently grows the stack and advances `TEB.StackLimit`.
-    pub fn check_kernel_guard_page_stack_growth() -> Result<(), &'static str> {
+    pub(super) fn check_kernel_guard_page_stack_growth() -> Result<(), &'static str> {
         with_attached_proc(b"h-guard.exe", |_proc| -> Result<(), &'static str> {
             let cur = (-1isize) as *mut c_void;
             // Reserve 8 pages for a fake user stack (pages 0..8).
@@ -2718,7 +2713,7 @@ nk_harden_ss_end:
     /// 10. Cut #4 + Cut #7 + Cut #8: exact-slot handle inheritance, multi-thread
     ///     `NtTerminateProcess(NULL)` + immediate handle-table close, and
     ///     persisted `NtSetInformationProcess` / `NtSetInformationThread`.
-    pub fn check_multithread_terminate_and_handles() -> Result<(), &'static str> {
+    pub(super) fn check_multithread_terminate_and_handles() -> Result<(), &'static str> {
         // 10a. Cut #7: exact-slot handle inheritance!
         let parent_ref = process::create_minimal(b"h-par.exe", process::system_ref(), false)
             .map_err(|_| "failed to create parent process")?;
@@ -3058,7 +3053,7 @@ nk_harden_ss_end:
     /// 11. ALPC hardening: overflowing section size, cross-port section view,
     ///     forged sender MessageId, section handle rights, handle-transfer
     ///     access cap & null-attribute release, and disconnect wakeup.
-    pub fn check_alpc_hardening() -> Result<(), &'static str> {
+    pub(super) fn check_alpc_hardening() -> Result<(), &'static str> {
         use nk_ntabi::alpc::*;
 
         // 1. Create two unrelated anonymous connection ports A and B.
@@ -3536,7 +3531,7 @@ nk_harden_ss_end:
     /// 12. Registry hive hardening: `SeRestorePrivilege` on `NtLoadKey2`/`NtUnloadKey2`,
     ///     `SeBackupPrivilege` + `FILE_WRITE_DATA` on `NtSaveKey`, exact mount-root
     ///     check on `NtUnloadKey2`, and live `NtAdjustPrivilegesToken` toggling.
-    pub fn check_registry_hardening() -> Result<(), &'static str> {
+    pub(super) fn check_registry_hardening() -> Result<(), &'static str> {
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES};
         use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
 
@@ -3934,7 +3929,7 @@ nk_harden_ss_end:
     ///       `TOKEN_ADJUST_SESSIONID`.
     ///     - `NtCreateUserProcess` enforces `PROCESS_CREATE_PROCESS`,
     ///       `TOKEN_ASSIGN_PRIMARY`, and `JOB_OBJECT_ASSIGN_PROCESS`.
-    pub fn check_process_job_session_hardening() -> Result<(), &'static str> {
+    pub(super) fn check_process_job_session_hardening() -> Result<(), &'static str> {
         with_attached_proc(b"pjs-hard", |parent_proc| {
             let ubuf = alloc_user_buf(4096)?;
 
@@ -4324,7 +4319,7 @@ nk_harden_ss_end:
     ///     visibility in `NtPrivilegeCheck`, `PsImpersonateClient` zero ref leak,
     ///     `NtAllocateLocallyUniqueId` unified LUID space, and `PsGetCurrentSilo` in
     ///     a regular job.
-    pub fn check_ring3_security_boundary() -> Result<(), &'static str> {
+    pub(super) fn check_ring3_security_boundary() -> Result<(), &'static str> {
         use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
         with_attached_proc(b"h-secb.exe", |proc| -> Result<(), &'static str> {
             let ubuf = alloc_user_buf(mm::PAGE_SIZE)?;
@@ -6442,7 +6437,7 @@ nk_harden_ss_end:
     /// Regression checks for system-space demand-fault idempotency, >64-page
     /// system-view rollback frame accounting, and partial `MEM_DECOMMIT` in a
     /// lazily committed private VAD.
-    pub fn check_system_view_and_decommit() -> Result<(), &'static str> {
+    pub(super) fn check_system_view_and_decommit() -> Result<(), &'static str> {
         use nk_ntabi::mm::SEC_RESERVE;
 
         // 1. Concurrent/repeat `fault_system_view` on an already-mapped page

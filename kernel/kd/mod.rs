@@ -1,9 +1,9 @@
 //! Diagnostics: the multi-sink console hub (UART + GOP framebuffer) and the panic path.
 
-pub mod console;
-pub mod debugger;
-pub mod fbcon;
-pub mod variables;
+pub(crate) mod console;
+pub(crate) mod debugger;
+pub(crate) mod fbcon;
+pub(crate) mod variables;
 
 use crate::arch::{self, Uart};
 use crate::ke::{Rank, SpinLock};
@@ -38,11 +38,11 @@ static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
 static STRICT_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether unimplemented user-mode SSDT calls should bugcheck for bring-up.
-pub fn strict_svc() -> bool {
+pub(crate) fn strict_svc() -> bool {
     STRICT_SVC.load(Ordering::Relaxed)
 }
 
-pub fn console_init(info: &BootInfo) {
+pub(crate) fn console_init(info: &BootInfo) {
     // SAFETY: `info` is the verified firmware-provided `BootInfo` from `nk_entry`.
     if let Some(uart) = unsafe { Uart::new(info) } {
         PANIC_UART.init(uart);
@@ -78,7 +78,7 @@ pub fn console_init(info: &BootInfo) {
 static DBGPRINT_USER: AtomicBool = AtomicBool::new(false);
 
 /// Whether user-mode `DbgPrintEx` is unconditionally enabled.
-pub fn dbgprint_user() -> bool {
+pub(crate) fn dbgprint_user() -> bool {
     DBGPRINT_USER.load(Ordering::Relaxed)
 }
 
@@ -89,7 +89,7 @@ static TRACE_MISS: AtomicBool = AtomicBool::new(false);
 
 /// Whether missing files/keys/ports/info-classes are logged.
 #[allow(dead_code)]
-pub fn trace_miss() -> bool {
+pub(crate) fn trace_miss() -> bool {
     TRACE_MISS.load(Ordering::Relaxed)
 }
 
@@ -100,7 +100,7 @@ static TRACE_SVC: AtomicBool = AtomicBool::new(false);
 
 /// Whether Ring 3 system calls are logged.
 #[allow(dead_code)]
-pub fn trace_svc() -> bool {
+pub(crate) fn trace_svc() -> bool {
     TRACE_SVC.load(Ordering::Relaxed)
 }
 
@@ -111,7 +111,7 @@ pub fn trace_svc() -> bool {
 static TRACE_MOUNT: AtomicBool = AtomicBool::new(false);
 
 /// Whether the mount path is logged.
-pub fn trace_mount() -> bool {
+pub(crate) fn trace_mount() -> bool {
     TRACE_MOUNT.load(Ordering::Relaxed)
 }
 
@@ -123,7 +123,7 @@ pub fn trace_mount() -> bool {
 static TRACE_REGISTRY: AtomicBool = AtomicBool::new(false);
 
 /// Whether registry lookups are logged.
-pub fn trace_registry() -> bool {
+pub(crate) fn trace_registry() -> bool {
     TRACE_REGISTRY.load(Ordering::Relaxed)
 }
 
@@ -135,7 +135,7 @@ pub fn trace_registry() -> bool {
 static TRACE_MM: AtomicBool = AtomicBool::new(false);
 
 /// Whether the memory manager's work on files is logged.
-pub fn trace_mm() -> bool {
+pub(crate) fn trace_mm() -> bool {
     TRACE_MM.load(Ordering::Relaxed)
 }
 
@@ -146,7 +146,7 @@ pub fn trace_mm() -> bool {
 static TRACE_CC: AtomicBool = AtomicBool::new(false);
 
 /// Whether the cache manager's work is logged.
-pub fn trace_cc() -> bool {
+pub(crate) fn trace_cc() -> bool {
     TRACE_CC.load(Ordering::Relaxed)
 }
 
@@ -160,13 +160,13 @@ static DEBUGGER: AtomicBool = AtomicBool::new(false);
 static EXPECTED_BREAKPOINT: AtomicBool = AtomicBool::new(false);
 
 /// Whether a debugger that says go is taken to be attached.
-pub fn debugger_attached() -> bool {
+pub(crate) fn debugger_attached() -> bool {
     DEBUGGER.load(Ordering::Relaxed)
 }
 
 #[cfg(feature = "selftest")]
 /// Say that the breakpoint about to be executed is the kernel's own.
-pub fn expect_breakpoint(expected: bool) {
+pub(crate) fn expect_breakpoint(expected: bool) {
     EXPECTED_BREAKPOINT.store(expected, Ordering::Relaxed);
 }
 
@@ -178,7 +178,7 @@ pub fn expect_breakpoint(expected: bool) {
 /// NK's stands for one that always says go. With no debugger the
 /// breakpoint is an exception like any other, for the code's own
 /// handlers, and stops the system if none takes it.
-pub fn breakpoint(address: u64) -> bool {
+pub(crate) fn breakpoint(address: u64) -> bool {
     if EXPECTED_BREAKPOINT.load(Ordering::Relaxed) {
         return true;
     }
@@ -195,7 +195,7 @@ pub fn breakpoint(address: u64) -> bool {
 /// `mm::map` is available. Auto-enables when no boot UART is present, or when
 /// `fbcon=on` is requested; also attaches in bugcheck-only mode when
 /// `bugcheck=halt` is set (unless `fbcon=off`).
-pub fn init_framebuffer() {
+pub(crate) fn init_framebuffer() {
     let mode = fbcon::Mode::from_u8(FBCON_MODE.load(Ordering::Relaxed));
     if mode == fbcon::Mode::Off {
         CONSOLE.lock().close_early_log();
@@ -257,7 +257,7 @@ pub fn init_framebuffer() {
 
 /// Synchronously notify attached console sinks that a display driver claimed
 /// (`owned == true`) or released (`owned == false`) the boot framebuffer.
-pub fn on_display_ownership_change(owned: bool) {
+pub(crate) fn on_display_ownership_change(owned: bool) {
     CONSOLE.lock().on_display_ownership_change(owned);
 }
 
@@ -266,7 +266,7 @@ pub(crate) fn fb_stats() -> Option<(u64, u64)> {
     CONSOLE.lock().fb_stats()
 }
 
-pub fn print(args: fmt::Arguments<'_>) {
+pub(crate) fn print(args: fmt::Arguments<'_>) {
     // What the stopping processor prints, a driver's bugcheck callback
     // included, goes out whoever held the console — using `force_lock` only
     // once all other online CPUs are confirmed stopped.
@@ -283,7 +283,7 @@ pub fn print(args: fmt::Arguments<'_>) {
 
 /// Emit high-volume machine-parsed lines (`NK-EXPORT` / `NK-SVC`) to the UART
 /// sink only, avoiding flooding the GOP framebuffer at `HIGH_LEVEL`.
-pub fn print_serial(args: fmt::Arguments<'_>) {
+pub(crate) fn print_serial(args: fmt::Arguments<'_>) {
     if peers_settled_here() {
         // SAFETY: `peers_settled_here()` proves this CPU is the sole stopping
         // processor and every other online CPU has acknowledged stop.
@@ -351,7 +351,7 @@ static STOPPER: AtomicU32 = AtomicU32::new(0);
 static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Called by a non-stopping processor just before halting during system stop.
-pub fn note_stopped() {
+pub(crate) fn note_stopped() {
     let cpu = crate::ke::pcr::current_processor();
     if cpu < 64 {
         STOPPED_MASK.fetch_or(1u64 << cpu, Ordering::Release);
@@ -367,21 +367,21 @@ fn stopping_here() -> bool {
 /// Whether this processor is the sole stopping processor AND every other online
 /// processor has acknowledged stop in [`STOPPED_MASK`]. Only when this returns
 /// `true` may fatal paths call `force_lock()` (`CONSOLE`, `MODULES`, `RECORDS`).
-pub fn peers_settled_here() -> bool {
+pub(crate) fn peers_settled_here() -> bool {
     let expected = (crate::ke::pcr::current_processor() + 1) | PEERS_SETTLED_BIT;
     STOPPER.load(Ordering::Acquire) == expected
 }
 
 /// Stop the system on an unrecoverable error: print `BUGCHECK: <why>` in
 /// a form the boot test recognises, then power off.
-pub fn bugcheck(why: fmt::Arguments<'_>) -> ! {
+pub(crate) fn bugcheck(why: fmt::Arguments<'_>) -> ! {
     stop(None, why)
 }
 
 /// Stop the system with a Windows bugcheck code and its four
 /// parameters, which `KiBugCheckData` then holds for the drivers'
 /// bugcheck callbacks.
-pub fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
+pub(crate) fn bugcheck_with(data: [usize; 5], why: fmt::Arguments<'_>) -> ! {
     stop(Some(data), why)
 }
 
@@ -473,7 +473,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// current stack page with `prefix` (for `trace=miss` diagnostics).
 #[allow(dead_code)]
-pub fn dump_stack_trace(prefix: &str) {
+pub(crate) fn dump_stack_trace(prefix: &str) {
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;
     let end = start.saturating_add(1024);
@@ -543,14 +543,14 @@ unsafe fn dump_fatal_stack() {
 }
 
 /// Whether the system is being stopped.
-pub fn stopping() -> bool {
+pub(crate) fn stopping() -> bool {
     STOPPER.load(Ordering::Acquire) != 0
 }
 
 /// Report that a driver broke a rule Windows itself does not enforce.
 /// The driver carries on, as it would on Windows; the test harness fails
 /// any boot that prints one of these.
-pub fn verify(what: fmt::Arguments<'_>) {
+pub(crate) fn verify(what: fmt::Arguments<'_>) {
     print(format_args!("\nNK-VERIFY {what}\n"));
 }
 
@@ -561,7 +561,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 /// Halt after a fatal error when even power-off is unavailable.
-pub fn halt() -> ! {
+pub(crate) fn halt() -> ! {
     arch::halt()
 }
 

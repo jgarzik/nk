@@ -43,7 +43,7 @@ fn validate_raw<T>(ptr: *const T, len: usize) -> Option<NonNull<T>> {
 ///   memory remains mapped and readable for `'a`.
 /// - When `len == 0`, `ptr` is a dangling non-null pointer and is never read.
 /// - `T: FromBytes` guarantees every copied bit pattern is a valid `T`.
-pub struct ForeignSlice<'a, T: FromBytes> {
+pub(crate) struct ForeignSlice<'a, T: FromBytes> {
     ptr: NonNull<T>,
     len: usize,
     _lifetime: PhantomData<&'a ()>,
@@ -61,7 +61,7 @@ impl<T: FromBytes> Copy for ForeignSlice<'_, T> {}
 impl<'a, T: FromBytes> ForeignSlice<'a, T> {
     /// An empty foreign view.
     #[inline]
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             ptr: NonNull::dangling(),
             len: 0,
@@ -79,7 +79,7 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
     /// When `len > 0`, `ptr` must remain mapped and readable for
     /// `len * size_of::<T>()` bytes for the entire lifetime `'a`.
     #[inline]
-    pub unsafe fn from_raw(ptr: *const T, len: usize) -> Option<Self> {
+    pub(crate) unsafe fn from_raw(ptr: *const T, len: usize) -> Option<Self> {
         let ptr = validate_raw(ptr, len)?;
         Some(Self {
             ptr,
@@ -90,26 +90,26 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
 
     /// Number of elements in the view.
     #[inline]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
     /// Read the element at `index` by unaligned raw load, or `None` if out of bounds.
     #[inline]
-    pub fn get(&self, index: usize) -> Option<T> {
+    pub(crate) fn get(&self, index: usize) -> Option<T> {
         if index >= self.len {
             return None;
         }
         // SAFETY: `index < self.len`, `self.ptr` is valid for `self.len`
         // elements for `'a`, `read_unaligned` needs no alignment, and
         // `T: FromBytes` accepts all bit patterns.
-        Some(unsafe { self.ptr.as_ptr().add(index).read_unaligned() })
+        Some(unsafe { self.ptr.as_ptr().wrapping_add(index).read_unaligned() })
     }
 
     /// Copy `dst.len()` elements starting at element `offset` into `dst` via
     /// [`bytes::copy`]. Returns `false` if out of bounds.
     #[inline]
-    pub fn copy_elements_at(&self, offset: usize, dst: &mut [T]) -> bool {
+    pub(crate) fn copy_elements_at(&self, offset: usize, dst: &mut [T]) -> bool {
         let Some(end) = offset.checked_add(dst.len()) else {
             return false;
         };
@@ -120,22 +120,19 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
             return true;
         }
         let byte_len = core::mem::size_of_val(dst);
+        let src = self.ptr.as_ptr().wrapping_add(offset).cast::<u8>();
         // SAFETY: `offset + dst.len() <= self.len`, `self.ptr` is readable for
         // `self.len` elements for `'a`, `dst` is a disjoint Rust slice, and
         // `T: FromBytes` accepts any copied bit pattern.
         unsafe {
-            bytes::copy(
-                dst.as_mut_ptr().cast::<u8>(),
-                self.ptr.as_ptr().add(offset).cast::<u8>(),
-                byte_len,
-            );
+            bytes::copy(dst.as_mut_ptr().cast::<u8>(), src, byte_len);
         }
         true
     }
 
     /// Copy the entire view into a newly allocated kernel `Vec<T>`, returning
     /// `None` if pool allocation fails.
-    pub fn try_to_vec(&self) -> Option<Vec<T>> {
+    pub(crate) fn try_to_vec(&self) -> Option<Vec<T>> {
         let mut out = Vec::new();
         if self.len == 0 {
             return Some(out);
@@ -151,14 +148,15 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
                 self.ptr.as_ptr().cast::<u8>(),
                 byte_len,
             );
-            out.set_len(self.len);
         }
+        // SAFETY: all `self.len` elements were initialized by `bytes::copy` above.
+        unsafe { out.set_len(self.len) };
         Some(out)
     }
 
     /// Iterate owned `T` copies from this view.
     #[inline]
-    pub fn iter(&self) -> ForeignIter<'_, 'a, T> {
+    pub(crate) fn iter(&self) -> ForeignIter<'_, 'a, T> {
         ForeignIter {
             slice: *self,
             front: 0,
@@ -172,7 +170,7 @@ impl ForeignSlice<'_, u8> {
     /// Count leading matching bytes (`0..=min(self.len(), other.len())`) via
     /// [`bytes::compare`].
     #[inline]
-    pub fn compare_bytes(&self, other: ForeignSlice<'_, u8>) -> usize {
+    pub(crate) fn compare_bytes(&self, other: ForeignSlice<'_, u8>) -> usize {
         let len = self.len.min(other.len);
         if len == 0 {
             return 0;
@@ -183,7 +181,7 @@ impl ForeignSlice<'_, u8> {
 
     /// Exact byte-for-byte equality against another foreign byte view.
     #[inline]
-    pub fn eq_foreign(&self, other: ForeignSlice<'_, u8>) -> bool {
+    pub(crate) fn eq_foreign(&self, other: ForeignSlice<'_, u8>) -> bool {
         self.len == other.len && self.compare_bytes(other) == self.len
     }
 }
@@ -215,19 +213,14 @@ impl ByteSource for ForeignSlice<'_, u8> {
         if expected.is_empty() {
             return true;
         }
+        let src = self.ptr.as_ptr().wrapping_add(offset);
         // SAFETY: `offset + expected.len() <= self.len` and both ranges are readable.
-        unsafe {
-            bytes::compare(
-                self.ptr.as_ptr().add(offset),
-                expected.as_ptr(),
-                expected.len(),
-            ) == expected.len()
-        }
+        unsafe { bytes::compare(src, expected.as_ptr(), expected.len()) == expected.len() }
     }
 }
 
 /// Iterator yielding owned `T` copies from a [`ForeignSlice`].
-pub struct ForeignIter<'b, 'a, T: FromBytes> {
+pub(crate) struct ForeignIter<'b, 'a, T: FromBytes> {
     slice: ForeignSlice<'a, T>,
     front: usize,
     back: usize,
@@ -277,7 +270,7 @@ impl<T: FromBytes> DoubleEndedIterator for ForeignIter<'_, '_, T> {
 /// - When `len == 0`, `ptr` is a dangling non-null pointer and is never accessed.
 /// - `T: Pod` guarantees every bit pattern is valid to read and zero padding
 ///   bytes leak on write.
-pub struct ForeignSliceMut<'a, T: Pod> {
+pub(crate) struct ForeignSliceMut<'a, T: Pod> {
     ptr: NonNull<T>,
     len: usize,
     _lifetime: PhantomData<&'a mut ()>,
@@ -294,7 +287,7 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
     /// When `len > 0`, `ptr` must remain mapped, readable, and writable for
     /// `len * size_of::<T>()` bytes for the entire lifetime `'a`.
     #[inline]
-    pub unsafe fn from_raw(ptr: *mut T, len: usize) -> Option<Self> {
+    pub(crate) unsafe fn from_raw(ptr: *mut T, len: usize) -> Option<Self> {
         let ptr = validate_raw(ptr.cast_const(), len)?;
         Some(Self {
             ptr,
@@ -305,7 +298,7 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
 
     /// Borrow a read-only view over the same foreign range.
     #[inline]
-    pub const fn as_readonly(&self) -> ForeignSlice<'_, T> {
+    pub(crate) const fn as_readonly(&self) -> ForeignSlice<'_, T> {
         ForeignSlice {
             ptr: self.ptr,
             len: self.len,
@@ -316,7 +309,7 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
     /// Copy `src` into `self` starting at element `offset` via [`bytes::copy`].
     /// Returns `false` if out of bounds.
     #[inline]
-    pub fn copy_from_at(&mut self, offset: usize, src: &[T]) -> bool {
+    pub(crate) fn copy_from_at(&mut self, offset: usize, src: &[T]) -> bool {
         let Some(end) = offset.checked_add(src.len()) else {
             return false;
         };
@@ -327,15 +320,12 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
             return true;
         }
         let byte_len = core::mem::size_of_val(src);
+        let dst = self.ptr.as_ptr().wrapping_add(offset).cast::<u8>();
         // SAFETY: `offset + src.len() <= self.len`, `self.ptr` is writable for
         // `self.len` elements, `src` is a disjoint Rust slice, and `T: Pod`
         // has no uninitialized padding bytes.
         unsafe {
-            bytes::copy(
-                self.ptr.as_ptr().add(offset).cast::<u8>(),
-                src.as_ptr().cast::<u8>(),
-                byte_len,
-            );
+            bytes::copy(dst, src.as_ptr().cast::<u8>(), byte_len);
         }
         true
     }
@@ -385,8 +375,9 @@ impl ByteSink for ForeignSliceMut<'_, u8> {
         if len == 0 {
             return true;
         }
+        let dst = self.ptr.as_ptr().wrapping_add(offset);
         // SAFETY: `offset + len <= self.len` and `self.ptr` is writable for `self.len` bytes.
-        unsafe { bytes::fill(self.ptr.as_ptr().add(offset), byte, len) };
+        unsafe { bytes::fill(dst, byte, len) };
         true
     }
 }

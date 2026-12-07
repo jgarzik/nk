@@ -19,7 +19,7 @@ use nk_mm::vad::VadKind;
 use nk_ntabi::status::nt_error;
 
 /// Low-water threshold (`free + standby` frames) that triggers active trimming.
-pub const LOW_WATER_FRAMES: u64 = 512; // 2 MiB
+pub(crate) const LOW_WATER_FRAMES: u64 = 512; // 2 MiB
 /// High-water threshold (`free + standby` frames) for background aging.
 const HIGH_WATER_FRAMES: u64 = 1024; // 4 MiB
 /// Priority 16 (`LOW_REALTIME_PRIORITY`), matching Windows' balance set manager.
@@ -56,7 +56,7 @@ static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 static TRIMMED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Start the working-set trimmer system thread. Called once during boot.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
@@ -72,7 +72,7 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Total user mapped pages demoted back to `Prototype` by the trimmer.
 #[allow(dead_code)]
-pub fn trimmed_pages() -> u64 {
+pub(crate) fn trimmed_pages() -> u64 {
     TRIMMED_PAGES.load(Ordering::Acquire)
 }
 
@@ -88,8 +88,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     }
     let mut trimmed = 0usize;
     let mut dirtied_any = false;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    let mut tlb = super::TlbBatch::new();
     let mut batch = [EvictEntry {
         ca: None,
         page_idx: 0,
@@ -100,15 +99,9 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
 
     let flush_batch = |batch: &[EvictEntry<'_>],
                        batch_len: &mut usize,
-                       flush_lo: &mut u64,
-                       flush_hi: &mut u64,
+                       tlb: &mut super::TlbBatch,
                        dirtied_any: &mut bool| {
-        if *flush_hi > *flush_lo {
-            let pages = ((*flush_hi - *flush_lo) / PAGE_SIZE as u64) as usize;
-            arch::flush_tlb_range(*flush_lo, pages);
-            *flush_lo = u64::MAX;
-            *flush_hi = 0;
-        }
+        tlb.flush();
         // TLB entries are now shot down across all CPUs; safe to move frames
         // to Standby/Modified/ModifiedNoWrite without risking stale-TLB writes.
         for entry in &batch[..*batch_len] {
@@ -120,7 +113,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         *batch_len = 0;
     };
 
-    for vad in inner.vads.iter() {
+    for vad in inner.vad_iter() {
         if trimmed >= target_pages {
             break;
         }
@@ -152,8 +145,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
             }
             if !force_hot && try_age_pte(&inner, va, pte) {
                 // Two-hand clock aging: atomically cleared Accessed bit.
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
                 return true;
             }
             let pa = arch_pt.addr(pte);
@@ -179,8 +171,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                 let old = slot.swap(proto, Ordering::AcqRel);
                 let dirty = track_dirty && arch_pt.dirty(old);
                 let old_pa = arch_pt.addr(old);
-                flush_lo = flush_lo.min(va);
-                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                tlb.note_page(va);
                 batch[batch_len] = EvictEntry {
                     ca: Some(ca),
                     page_idx: (offset + (va - vad_copy.start)) / PAGE_SIZE as u64,
@@ -190,25 +181,14 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                 batch_len += 1;
                 trimmed += 1;
                 if batch_len == batch.len() {
-                    flush_batch(
-                        &batch,
-                        &mut batch_len,
-                        &mut flush_lo,
-                        &mut flush_hi,
-                        &mut dirtied_any,
-                    );
+                    flush_batch(&batch, &mut batch_len, &mut tlb, &mut dirtied_any);
                 }
             }
             trimmed < target_pages
         });
     }
-    flush_batch(
-        &batch,
-        &mut batch_len,
-        &mut flush_lo,
-        &mut flush_hi,
-        &mut dirtied_any,
-    );
+    flush_batch(&batch, &mut batch_len, &mut tlb, &mut dirtied_any);
+    drop(tlb);
     drop(inner);
 
     if trimmed > 0 {
@@ -239,7 +219,7 @@ struct SwapCandidate {
 ///    `Transition` entry, install `UserSwPte::Pagefile`, unpin, and free the
 ///    frame; otherwise release the unused swap slot and unpin (preserving any
 ///    concurrent fault/write or deferred free).
-pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> usize {
+pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> usize {
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
@@ -260,12 +240,11 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                 if inner.torn_down {
                     break;
                 }
-                let mut flush_lo = u64::MAX;
-                let mut flush_hi = 0u64;
+                let mut tlb = super::TlbBatch::new();
                 let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
                 let mut n_dirty_ww = 0usize;
 
-                for vad in inner.vads.iter() {
+                for vad in inner.vad_iter() {
                     if ncands >= want {
                         break;
                     }
@@ -284,8 +263,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                         let pte = slot.load(Ordering::Relaxed);
                         if arch_pt.present(pte) && !inner.is_page_locked(va) {
                             if !force_hot && try_age_pte(&inner, va, pte) {
-                                flush_lo = flush_lo.min(va);
-                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                tlb.note_page(va);
                             } else {
                                 let pa = arch_pt.addr(pte);
                                 let pfn = pa / PAGE_SIZE as u64;
@@ -303,8 +281,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                                         dirty_ww[n_dirty_ww] = (vad_start, va);
                                         n_dirty_ww += 1;
                                     }
-                                    flush_lo = flush_lo.min(va);
-                                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                    tlb.note_page(va);
                                     cands[ncands] = Some(SwapCandidate {
                                         va,
                                         pin,
@@ -325,12 +302,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                 for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {
                     inner.record_write_watch(vad_start, va);
                 }
-                if flush_hi > flush_lo {
-                    arch::flush_tlb_range(
-                        flush_lo,
-                        ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                    );
-                }
+                drop(tlb);
             }
 
             if ncands == 0 {
@@ -414,7 +386,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
 /// sitting on `Location::ModifiedNoWrite` to an active disk paging file
 /// (`Proto::Transition(pfn)` -> `Proto::Pagefile { pf_index, page_offset }`),
 /// freeing their physical frames back to the allocator (`M-10`).
-pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
+pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
@@ -580,7 +552,7 @@ pub fn swap_out_pagefile_sections(target_pages: usize) -> usize {
 /// Sweep all live user processes (mapped views, anonymous private pages, and
 /// unmapped pagefile sections when a paging file is active) and inactive
 /// system-cache views.
-pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
+pub(crate) fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
     let mut total_trimmed = 0usize;
     let mut any_dirty = false;
     cid::for_each_user_process(|proc_ref| {
@@ -624,7 +596,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
 /// Called at `PASSIVE_LEVEL` (with no locks held) before faulting in a new page
 /// when `free + standby` drops below `min_free`: trims mapped views, wakes the
 /// mapped-page writer, and waits briefly for cleaned pages to land on `Standby`.
-pub fn ensure_free_frames(min_free: u64) {
+pub(crate) fn ensure_free_frames(min_free: u64) {
     if pfn::free_plus_standby() >= min_free {
         return;
     }

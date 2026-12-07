@@ -23,7 +23,7 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.pend-dpc",
         "io.pend-timer",
@@ -375,7 +375,7 @@ fn cancel_race(opened: u64) -> Result<u32, &'static str> {
 /// A driver that claims to have returned more than the requestor has
 /// room for must stop the system: the bytes cannot be delivered, and
 /// handing over only some would pass a broken driver off as working.
-pub static OVERSTATED: Group = Group {
+pub(super) static OVERSTATED: Group = Group {
     names: &["neg.information-overstated"],
     run: overstated,
     manual: true,
@@ -775,4 +775,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &OVERSTATED];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &OVERSTATED];

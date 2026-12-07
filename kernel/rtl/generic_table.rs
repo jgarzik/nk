@@ -120,7 +120,7 @@ fn header_from_list(list: *mut LIST_ENTRY) -> *mut EntryHeader {
 ///
 /// # Safety
 /// `table` points to writable `RTL_GENERIC_TABLE` storage.
-pub unsafe extern "C" fn RtlInitializeGenericTable(
+pub(crate) unsafe extern "C" fn RtlInitializeGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     compare: Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, *mut c_void, *mut c_void) -> u32>,
     allocate: Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, u32) -> *mut c_void>,
@@ -179,7 +179,7 @@ unsafe fn find_node(table: *mut RTL_GENERIC_TABLE, buffer: *mut c_void) -> Searc
 ///
 /// # Safety
 /// `table` is initialized; `buffer` is readable for `buffer_size` bytes; `new_element` is null or writable.
-pub unsafe extern "C" fn RtlInsertElementGenericTable(
+pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     buffer: *mut c_void,
     buffer_size: u32,
@@ -240,7 +240,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
-pub unsafe extern "C" fn RtlLookupElementGenericTable(
+pub(crate) unsafe extern "C" fn RtlLookupElementGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     buffer: *mut c_void,
 ) -> *mut c_void {
@@ -262,7 +262,7 @@ pub unsafe extern "C" fn RtlLookupElementGenericTable(
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
-pub unsafe extern "C" fn RtlDeleteElementGenericTable(
+pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     buffer: *mut c_void,
 ) -> u8 {
@@ -299,7 +299,9 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTable(
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
-pub unsafe extern "C" fn RtlNumberGenericTableElements(table: *mut RTL_GENERIC_TABLE) -> u32 {
+pub(crate) unsafe extern "C" fn RtlNumberGenericTableElements(
+    table: *mut RTL_GENERIC_TABLE,
+) -> u32 {
     if table.is_null() {
         return 0;
     }
@@ -312,7 +314,7 @@ pub unsafe extern "C" fn RtlNumberGenericTableElements(table: *mut RTL_GENERIC_T
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
-pub unsafe extern "C" fn RtlGetElementGenericTable(
+pub(crate) unsafe extern "C" fn RtlGetElementGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     i: u32,
 ) -> *mut c_void {
@@ -346,7 +348,7 @@ pub unsafe extern "C" fn RtlGetElementGenericTable(
 ///
 /// # Safety
 /// `table` is initialized.
-pub unsafe extern "C" fn RtlEnumerateGenericTable(
+pub(crate) unsafe extern "C" fn RtlEnumerateGenericTable(
     table: *mut RTL_GENERIC_TABLE,
     restart: u8,
 ) -> *mut c_void {
@@ -375,7 +377,7 @@ pub unsafe extern "C" fn RtlEnumerateGenericTable(
 ///
 /// # Safety
 /// `table` is initialized; `restart_key` is writable.
-pub unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
+pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
     table: *mut RTL_GENERIC_TABLE,
     restart_key: *mut *mut c_void,
 ) -> *mut c_void {
@@ -413,7 +415,7 @@ const TABLE_INSERT_AS_RIGHT: u32 = 3;
 ///
 /// # Safety
 /// `table` is initialized; `node_or_parent` and `search_result` are writable.
-pub unsafe extern "C" fn RtlLookupElementGenericTableFull(
+pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFull(
     table: *mut RTL_GENERIC_TABLE,
     buffer: *mut c_void,
     node_or_parent: *mut *mut c_void,
@@ -473,7 +475,7 @@ pub unsafe extern "C" fn RtlLookupElementGenericTableFull(
 /// # Safety
 /// `table` is initialized; `node_or_parent` and `search_result` came from a
 /// matching `RtlLookupElementGenericTableFull` call.
-pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
+pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
     table: *mut RTL_GENERIC_TABLE,
     buffer: *mut c_void,
     buffer_size: u32,

@@ -708,7 +708,7 @@ static DRIVERS_HIVE_LOADED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
 /// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
 /// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
 /// USB xHCI, e1000) before user mode starts.
-pub fn load_drivers_hive() {
+pub(crate) fn load_drivers_hive() {
     if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
         return;
     }

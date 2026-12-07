@@ -22,7 +22,7 @@ use nk_bootinfo::fbcon::{
 
 /// Command-line policy for the GOP framebuffer console (`fbcon=on|off`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// Enable normal boot output automatically when no UART is present; also
     /// render bugchecks when `bugcheck=halt` is requested.
     Auto = 0,
@@ -33,7 +33,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn parse(opt: Option<&str>) -> Self {
+    pub(crate) fn parse(opt: Option<&str>) -> Self {
         match opt {
             Some("on") => Self::On,
             Some("off") => Self::Off,
@@ -41,7 +41,7 @@ impl Mode {
         }
     }
 
-    pub fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::On,
             2 => Self::Off,
@@ -76,7 +76,7 @@ impl PixelSink for VramSink<'_> {
 }
 
 /// GOP framebuffer [`ConsoleSink`] owned by `kd::CONSOLE`.
-pub struct FbSink {
+pub(crate) struct FbSink {
     mapping: IoMapping,
     total_pixels: usize,
     fb: Framebuffer,
@@ -100,7 +100,7 @@ pub struct FbSink {
 impl FbSink {
     /// Compute the visible scanline region size (`stride * height * 4` bytes)
     /// for a validated GOP framebuffer, or `None` if geometry is invalid.
-    pub fn visible_bytes(fb: Framebuffer) -> Option<usize> {
+    pub(crate) fn visible_bytes(fb: Framebuffer) -> Option<usize> {
         if (fb.phys & 3) != 0 {
             return None;
         }
@@ -115,7 +115,7 @@ impl FbSink {
 
     /// Build a GOP framebuffer console over an already-mapped WC [`IoMapping`]
     /// covering [`Self::visible_bytes`] and allocate its RAM shadow grid.
-    pub fn create(
+    pub(crate) fn create(
         fb: Framebuffer,
         mapping: IoMapping,
         normal_enabled: bool,
@@ -149,15 +149,15 @@ impl FbSink {
         })
     }
 
-    pub const fn cols(&self) -> usize {
+    pub(crate) const fn cols(&self) -> usize {
         self.con.cols()
     }
 
-    pub const fn rows(&self) -> usize {
+    pub(crate) const fn rows(&self) -> usize {
         self.con.rows()
     }
 
-    pub const fn mapped_info(&self) -> (usize, usize) {
+    pub(crate) const fn mapped_info(&self) -> (usize, usize) {
         (self.mapping.mmio().base_addr(), self.total_pixels)
     }
 

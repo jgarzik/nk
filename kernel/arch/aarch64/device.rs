@@ -35,24 +35,24 @@ fn is_line(intid: u32) -> bool {
 
 /// Lock-owned GICv3 distributor capability for SPI line routing, stored inside
 /// `hal::interrupt::STATE`.
-pub struct LineController {
+pub(crate) struct LineController {
     distributor: Option<(Mmio<'static>, u32)>,
 }
 
 impl LineController {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { distributor: None }
     }
 
     /// Capture the GICv3 distributor [`Mmio`] initialized by `gic::init`.
-    pub fn init(&mut self) {
+    pub(crate) fn init(&mut self) {
         self.distributor = Some((gic::distributor(), gic::lines()));
     }
 
     /// The global system interrupts of the controller `gsi` is a line of:
     /// the first, and how many. The distributor's shared peripheral
     /// interrupts.
-    pub fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
+    pub(crate) fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
         let (_, lines) = self.distributor?;
         (SPI_BASE..lines)
             .contains(&gsi)
@@ -63,7 +63,13 @@ impl LineController {
     /// disabled for now. `false` if the distributor has no such interrupt,
     /// or the line is active low, which the GIC cannot be told: a board
     /// inverts such a line before the GIC sees it.
-    pub fn line_route(&mut self, line: Line, _vector: u32, level: u8, processor: usize) -> bool {
+    pub(crate) fn line_route(
+        &mut self,
+        line: Line,
+        _vector: u32,
+        level: u8,
+        processor: usize,
+    ) -> bool {
         let Some((distributor, lines)) = self.distributor else {
             return false;
         };
@@ -97,7 +103,7 @@ impl LineController {
     }
 
     /// Enable or disable the line `gsi`.
-    pub fn line_enable(&mut self, gsi: u32, on: bool) {
+    pub(crate) fn line_enable(&mut self, gsi: u32, on: bool) {
         let Some((distributor, lines)) = self.distributor else {
             return;
         };
@@ -118,80 +124,80 @@ impl LineController {
 }
 
 /// ISA interrupts: arm64 has none.
-pub fn isa_line(_irq: u8) -> Option<Line> {
+pub(crate) fn isa_line(_irq: u8) -> Option<Line> {
     None
 }
 
 /// How a level-triggered line signals when all that is known of it is
 /// a resource descriptor: active high, the only kind the GIC takes.
-pub fn level_line_polarity() -> nk_hal::interrupt::Polarity {
+pub(crate) fn level_line_polarity() -> nk_hal::interrupt::Polarity {
     nk_hal::interrupt::Polarity::High
 }
 
 /// The hardware identifier of the HAL's own device: what Windows' arm64
 /// HAL answers is not known to NK (no arm64 kernel is pinned), so the
 /// device has none.
-pub fn hal_hardware_id() -> Option<&'static str> {
+pub(crate) fn hal_hardware_id() -> Option<&'static str> {
     None
 }
 
 /// The interrupts the HAL offers the ACPI driver's device: none, until
 /// the rule of Windows' arm64 HAL is known.
-pub fn acpi_device_interrupts() -> &'static [(u32, u32)] {
+pub(crate) fn acpi_device_interrupts() -> &'static [(u32, u32)] {
     &[]
 }
 
 /// The message a device writes to interrupt a processor: there is none
 /// to give without an interrupt translation service.
-pub fn interrupt_message(_vector: u32, _processor: usize) -> Option<(u64, u32)> {
+pub(crate) fn interrupt_message(_vector: u32, _processor: usize) -> Option<(u64, u32)> {
     None
 }
 
 /// Which vectors device interrupts have: a line's is its interrupt id,
 /// so there is nothing to keep.
-pub struct InterruptVectors;
+pub(crate) struct InterruptVectors;
 
 impl InterruptVectors {
     /// Devices cannot be given messages: NK drives no ITS.
-    pub const MESSAGES: bool = false;
+    pub(crate) const MESSAGES: bool = false;
 
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self
     }
 
     /// The vector and IRQL of the line `gsi`.
-    pub fn line(&mut self, gsi: u32) -> Option<(u32, u8)> {
+    pub(crate) fn line(&mut self, gsi: u32) -> Option<(u32, u8)> {
         is_line(gsi).then(|| (gsi, spi_level(gsi)))
     }
 
     /// Take `vector`, which the interrupt arbiter chose for the line
     /// `gsi`: its IRQL, or `None` unless it is the line's own id, the
     /// only vector a line can have here.
-    pub fn claim(&mut self, vector: u32, gsi: u32) -> Option<u8> {
+    pub(crate) fn claim(&mut self, vector: u32, gsi: u32) -> Option<u8> {
         (vector == gsi && is_line(gsi)).then(|| spi_level(gsi))
     }
 
     /// Vectors for a device's messages: none.
-    pub fn messages(&mut self, _count: u32) -> Option<(u32, u8)> {
+    pub(crate) fn messages(&mut self, _count: u32) -> Option<(u32, u8)> {
         None
     }
 
     /// Arbitrary contiguous message vectors: none without ITS.
-    pub fn messages_contiguous(&mut self, _count: u32) -> Option<(u32, u8)> {
+    pub(crate) fn messages_contiguous(&mut self, _count: u32) -> Option<(u32, u8)> {
         None
     }
 
     /// Nothing was taken.
-    pub fn release(&mut self, _vector: u32, _count: u32) {}
+    pub(crate) fn release(&mut self, _vector: u32, _count: u32) {}
 
     /// Whether `vector` is one a device interrupt can have.
-    pub fn is_device(vector: u32) -> bool {
+    pub(crate) fn is_device(vector: u32) -> bool {
         is_line(vector)
     }
 
     /// The IRQL of a device's interrupt on `vector`: the level its
     /// interrupt id has.
-    pub fn device_irql(vector: u32) -> u8 {
+    pub(crate) fn device_irql(vector: u32) -> u8 {
         spi_level(vector)
     }
 }
@@ -202,7 +208,7 @@ impl InterruptVectors {
 /// queue has room and the interrupt is unmasked, so unmasking it is
 /// asking, and masking it is being served. The console itself never
 /// unmasks it.
-pub struct TestSource {
+pub(crate) struct TestSource {
     /// The UART's registers, mapped and automatically unmapped on drop.
     registers: IoMapping,
     gsi: u32,
@@ -230,7 +236,7 @@ impl TestSource {
     }
 
     /// The console UART, if firmware describes it with its interrupt.
-    pub fn find() -> Option<Self> {
+    pub(crate) fn find() -> Option<Self> {
         let (address, gsi) = platform::get().firmware.console?;
         let prot = nk_mm::protect::protection(
             nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
@@ -248,7 +254,7 @@ impl TestSource {
     }
 
     /// The line the source interrupts on.
-    pub fn line(&self) -> Line {
+    pub(crate) fn line(&self) -> Line {
         Line {
             gsi: self.gsi,
             trigger: Trigger::Level,
@@ -257,17 +263,17 @@ impl TestSource {
     }
 
     /// Make the device ask for service.
-    pub fn fire(&self) {
+    pub(crate) fn fire(&self) {
         self.put(UART_MASK, UART_TRANSMIT);
     }
 
     /// Whether the device is asking for service.
-    pub fn asking(&self) -> bool {
+    pub(crate) fn asking(&self) -> bool {
         self.get(UART_MASKED_STATUS) & UART_TRANSMIT != 0
     }
 
     /// Serve the device: it stops asking.
-    pub fn quiet(&self) {
+    pub(crate) fn quiet(&self) {
         self.put(UART_MASK, 0);
     }
 }

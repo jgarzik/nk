@@ -168,7 +168,7 @@ pub(super) fn closed(body: *mut c_void) {
 /// # Safety
 /// `callback` is a valid callable routine; `hive_name` is a readable
 /// `UNICODE_STRING`; `handle_out` is writable.
-pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
+pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
     callback: Option<unsafe extern "C" fn(*mut c_void)>,
     context: *mut c_void,
     hive_name: *const nk_ntabi::io::UNICODE_STRING,
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
 /// # Safety
 /// `handle` is null or was returned by
 /// `CmRegisterMachineHiveLoadedNotification` and has not been unregistered.
-pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: per the contract.
         let freed = unsafe { pool::free(handle.cast()) };
@@ -433,6 +433,6 @@ pub(crate) fn notify_change_key(
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: how many watches there are.
-pub fn watches() -> usize {
+pub(crate) fn watches() -> usize {
     WATCHES.lock().count()
 }

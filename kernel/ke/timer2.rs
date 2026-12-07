@@ -87,7 +87,7 @@ unsafe extern "C" fn expired(
 /// # Safety
 /// `timer` is writable; `callback` is null or may be called so until
 /// the timer is cancelled for good.
-pub unsafe extern "C" fn KeInitializeTimer2(
+pub(crate) unsafe extern "C" fn KeInitializeTimer2(
     timer: *mut KTIMER2,
     callback: *mut c_void,
     context: *mut c_void,
@@ -117,7 +117,7 @@ pub unsafe extern "C" fn KeInitializeTimer2(
 /// # Safety
 /// `timer` was set up by `KeInitializeTimer2` and stays valid while it
 /// can fire.
-pub unsafe extern "C" fn KeSetTimer2(
+pub(crate) unsafe extern "C" fn KeSetTimer2(
     timer: *mut KTIMER2,
     due_time: i64,
     period: i64,
@@ -148,7 +148,10 @@ pub unsafe extern "C" fn KeSetTimer2(
 ///
 /// # Safety
 /// `timer` was set up by `KeInitializeTimer2`.
-pub unsafe extern "C" fn KeCancelTimer2(timer: *mut KTIMER2, _parameters: *mut c_void) -> u8 {
+pub(crate) unsafe extern "C" fn KeCancelTimer2(
+    timer: *mut KTIMER2,
+    _parameters: *mut c_void,
+) -> u8 {
     // SAFETY: per the contract.
     unsafe { timer::KeCancelTimer(timer.cast()) }
 }
@@ -157,7 +160,7 @@ pub unsafe extern "C" fn KeCancelTimer2(timer: *mut KTIMER2, _parameters: *mut c
 /// A timer in a driver's storage calls its callback with the timer and
 /// its context, once and periodically, and a cancelled one does not.
 /// Returns the callbacks counted.
-pub fn self_test() -> Result<u32, &'static str> {
+pub(crate) fn self_test() -> Result<u32, &'static str> {
     use crate::ke::{time, wait};
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     static CALLS: AtomicU32 = AtomicU32::new(0);

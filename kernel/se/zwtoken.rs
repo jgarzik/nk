@@ -81,7 +81,7 @@ pub(super) fn open(
 
 /// [`ZwOpenProcessTokenEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenprocesstokenex):
 /// a handle to the primary token of the process a handle names.
-pub fn open_process_token_ex(
+pub(crate) fn open_process_token_ex(
     rq: &Requestor<'_>,
     process_handle: Handle,
     desired_access: u32,
@@ -105,7 +105,7 @@ pub fn open_process_token_ex(
 /// [`ZwDuplicateToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicatetoken):
 /// a new token that is a copy of the one a handle names, of the type
 /// asked, and a handle to it.
-pub fn duplicate_token(
+pub(crate) fn duplicate_token(
     rq: &Requestor<'_>,
     existing_handle: Handle,
     desired_access: u32,
@@ -155,7 +155,7 @@ pub fn duplicate_token(
 /// [`ZwQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwqueryinformationtoken):
 /// what the token a handle names answers for `class`, in the caller's
 /// buffer (`nk_se::information::token_information_buffer`).
-pub fn query_information_token(
+pub(crate) fn query_information_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
     class: u32,
@@ -205,7 +205,7 @@ pub fn query_information_token(
 
 /// `NtQuerySecurityAttributesToken`: NK does not attach security attributes
 /// to tokens.
-pub fn query_security_attributes_token(
+pub(crate) fn query_security_attributes_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
     attributes: UserInBuf<'_>,
@@ -231,7 +231,7 @@ pub fn query_security_attributes_token(
 }
 
 /// `NtOpenProcessToken`: open the primary token of `process_handle`.
-pub fn open_process_token(
+pub(crate) fn open_process_token(
     rq: &Requestor<'_>,
     process_handle: Handle,
     desired_access: u32,
@@ -241,7 +241,7 @@ pub fn open_process_token(
 }
 
 /// `NtOpenThreadToken`: open the impersonation token of `thread_handle`.
-pub fn open_thread_token(
+pub(crate) fn open_thread_token(
     rq: &Requestor<'_>,
     thread_handle: Handle,
     desired_access: u32,
@@ -259,7 +259,7 @@ pub fn open_thread_token(
 }
 
 /// `NtAdjustPrivilegesToken`: enable or disable privileges held by `token_handle`.
-pub fn adjust_privileges_token(
+pub(crate) fn adjust_privileges_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
     disable_all_privileges: u8,
@@ -324,7 +324,7 @@ pub fn adjust_privileges_token(
 }
 
 /// `NtSetInformationToken`: update mutable token fields.
-pub fn set_information_token(
+pub(crate) fn set_information_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
     token_information_class: u32,
@@ -443,7 +443,7 @@ pub fn set_information_token(
 }
 
 /// `NtCompareTokens`: compare two tokens for security equivalence.
-pub fn compare_tokens(
+pub(crate) fn compare_tokens(
     rq: &Requestor<'_>,
     first_token_handle: Handle,
     second_token_handle: Handle,
@@ -469,7 +469,7 @@ pub fn compare_tokens(
 
 /// `NtPrivilegeCheck`: check whether `client_token` holds the privileges
 /// requested in `required_privileges` and write `1`/`0` to `result`.
-pub fn privilege_check(
+pub(crate) fn privilege_check(
     rq: &Requestor<'_>,
     client_token: Handle,
     required_privileges: UserCountedInOut<'_, PrivilegeSetSpec>,
@@ -509,7 +509,7 @@ pub fn privilege_check(
 }
 
 /// `NtFilterToken`: create a filtered duplicate of `existing_token_handle`.
-pub fn filter_token(
+pub(crate) fn filter_token(
     rq: &Requestor<'_>,
     existing_token_handle: Handle,
     flags: u32,
@@ -535,7 +535,7 @@ pub fn filter_token(
 
 /// `NtCreateToken`: create a new primary or impersonation access token.
 #[allow(clippy::too_many_arguments)]
-pub fn create_token<'s>(
+pub(crate) fn create_token<'s>(
     rq: &'s Requestor<'s>,
     token_handle: UserOut<'s, Handle>,
     desired_access: u32,
@@ -575,7 +575,7 @@ pub fn create_token<'s>(
 
 /// `NtCreateTokenEx`: extended token creation (`lsasrv.dll`).
 #[allow(clippy::too_many_arguments)]
-pub fn create_token_ex<'s>(
+pub(crate) fn create_token_ex<'s>(
     rq: &'s Requestor<'s>,
     token_handle: UserOut<'s, Handle>,
     desired_access: u32,
@@ -768,7 +768,7 @@ pub fn create_token_ex<'s>(
 /// `NtCreateLowBoxToken`: create a LowBox / AppContainer duplicate of
 /// `existing_token_handle`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_low_box_token(
+pub(crate) fn create_low_box_token(
     rq: &Requestor<'_>,
     token_handle: UserOut<'_, Handle>,
     existing_token_handle: Handle,
@@ -840,7 +840,7 @@ pub fn create_low_box_token(
 }
 
 /// `NtAdjustGroupsToken`: enable/disable non-mandatory groups in `token_handle`.
-pub fn adjust_groups_token(
+pub(crate) fn adjust_groups_token(
     rq: &Requestor<'_>,
     token_handle: Handle,
     reset_to_default: u8,
@@ -913,7 +913,7 @@ pub fn adjust_groups_token(
 
 /// `NtGetCachedSigningLevel`: NK does not maintain a code-integrity signing
 /// level EA cache; validate the file handle and report `STATUS_NOT_SUPPORTED`.
-pub fn get_cached_signing_level(
+pub(crate) fn get_cached_signing_level(
     rq: &Requestor<'_>,
     file: Handle,
     flags: UserOut<'_, u32>,
@@ -933,7 +933,7 @@ pub fn get_cached_signing_level(
 
 /// `NtSetCachedSigningLevel`: NK does not maintain a code-integrity signing
 /// level cache; report `STATUS_NOT_SUPPORTED` per contract.
-pub fn set_cached_signing_level(
+pub(crate) fn set_cached_signing_level(
     _rq: &Requestor<'_>,
     _flags: u32,
     _input_signing_level: u8,
@@ -947,7 +947,7 @@ pub fn set_cached_signing_level(
 
 /// `NtCompareSigningLevels`: compare two signing levels (`STATUS_SUCCESS` when
 /// `first >= second`, else `STATUS_INVALID_IMAGE_HASH`).
-pub fn compare_signing_levels(_rq: &Requestor<'_>, first: u8, second: u8) -> NtResult {
+pub(crate) fn compare_signing_levels(_rq: &Requestor<'_>, first: u8, second: u8) -> NtResult {
     if first >= second {
         Ok(NtSuccess::SUCCESS)
     } else {

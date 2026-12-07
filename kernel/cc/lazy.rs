@@ -60,12 +60,12 @@ struct DirtyLimits {
 
 static LIMITS: BootOnce<DirtyLimits> = BootOnce::new();
 
-pub fn threshold() -> u64 {
+pub(crate) fn threshold() -> u64 {
     LIMITS.try_get().map_or(0, |l| l.threshold)
 }
 
 /// What a worker does with an item.
-pub enum Work {
+pub(crate) enum Work {
     WriteBehind(ScmRef),
     ReadAhead {
         scm: ScmRef,
@@ -76,7 +76,7 @@ pub enum Work {
 }
 
 /// An item of the queue, from the pool.
-pub struct Entry {
+pub(crate) struct Entry {
     next: *mut Entry,
     work: Work,
 }
@@ -185,7 +185,7 @@ struct DrainWaiter {
 }
 
 /// The queue and the scan's state, under [`DIRTY`].
-pub struct Queue {
+pub(crate) struct Queue {
     head: *mut Entry,
     tail: *mut Entry,
     /// Waiters waiting for the next scan to finish before joining
@@ -230,7 +230,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             head: core::ptr::null_mut(),
             tail: core::ptr::null_mut(),
@@ -312,7 +312,7 @@ static STATICS: Statics = Statics {
 /// Start the lazy writer: thresholds, timer and executive work-item
 /// slots. Runs on `ex::work`'s critical work queue, so no threads of
 /// its own are created.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let (threshold, target) = pages::thresholds(crate::mm::physical_memory().0);
     LIMITS.init(DirtyLimits { threshold, target });
     let limit = (2 + crate::ke::smp::online_count() / 4).min(MAX_WORKERS);
@@ -418,7 +418,7 @@ fn sync_timer() {
 }
 
 /// `CcScheduleLazyWriteScan`: a scan in 3 s, unless one is active.
-pub fn schedule_scan() {
+pub(crate) fn schedule_scan() {
     let need_sync = {
         let mut d = DIRTY.lock();
         if !d.queue.scan_active {
@@ -445,7 +445,7 @@ unsafe extern "C" fn scan_dpc(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *
 }
 
 /// Queue `work`; returns `Err(work)` if the pool has no room for it.
-pub fn post(work: Work) -> Result<(), Work> {
+pub(crate) fn post(work: Work) -> Result<(), Work> {
     let entry = WorkEntry::new(work)?;
     DIRTY.lock().queue.push(entry);
     wake();
@@ -1036,7 +1036,7 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
-pub unsafe fn schedule_read_ahead(
+pub(crate) unsafe fn schedule_read_ahead(
     file: *mut FILE_OBJECT,
     scm: &Scm,
     before: nk_cc::readahead::History,
@@ -1072,7 +1072,7 @@ pub unsafe fn schedule_read_ahead(
 /// [`CcWaitForCurrentLazyWriterActivity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccwaitforcurrentlazywriteractivity):
 /// run a scan now and wait until its work and everything queued before
 /// is done. NK's scan here writes every dirty page.
-pub extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
+pub(crate) extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
     crate::ke::irql::expect_passive("CcWaitForCurrentLazyWriterActivity");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
@@ -1109,7 +1109,7 @@ pub extern "C" fn CcWaitForCurrentLazyWriterActivity() -> NTSTATUS {
 /// successive batches without waiting on `IDLE_DELAY`, bounding
 /// no-progress retries per map, preserving dirty bits on unsuccessful
 /// writeback, and emitting lost-delayed-write and summary diagnostics.
-pub fn drain_dirty_for_shutdown() -> DrainSummary {
+pub(crate) fn drain_dirty_for_shutdown() -> DrainSummary {
     crate::ke::irql::expect_passive("shutdown_flush");
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
@@ -1173,7 +1173,7 @@ pub fn drain_dirty_for_shutdown() -> DrainSummary {
 /// What the I/O manager's shutdown calls once every file system has had
 /// its shutdown request: drain all dirty cache maps across as many
 /// bounded batches as needed without waiting on the lazy-writer timer.
-pub fn shutdown_flush() {
+pub(crate) fn shutdown_flush() {
     crate::mm::writer::flush_all();
     let _ = drain_dirty_for_shutdown();
 }

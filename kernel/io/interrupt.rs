@@ -43,7 +43,7 @@ const TAG: u32 = u32::from_le_bytes(*b"IntM");
 
 /// One translated interrupt of a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Resource {
+pub(crate) struct Resource {
     pub translated: Translated,
     /// A message-signalled interrupt (`CM_RESOURCE_INTERRUPT_MESSAGE`):
     /// `translated` is then one message's vector.
@@ -60,7 +60,7 @@ static DEVICES: SpinLock<Vec<(usize, Vec<Resource>)>> = SpinLock::new(Rank::Tabl
 /// Record the translated interrupts of the device `device`, replacing
 /// any recorded before. Called by the Plug and Play manager when it
 /// gives a device its resources. `false` if there is no memory.
-pub fn assign(device: *mut DEVICE_OBJECT, resources: &[Resource]) -> bool {
+pub(crate) fn assign(device: *mut DEVICE_OBJECT, resources: &[Resource]) -> bool {
     let mut own = Vec::new();
     if own.try_reserve_exact(resources.len()).is_err() {
         return false;
@@ -76,7 +76,7 @@ pub fn assign(device: *mut DEVICE_OBJECT, resources: &[Resource]) -> bool {
 }
 
 /// Forget the interrupts of `device`: it has stopped.
-pub fn withdraw(device: *mut DEVICE_OBJECT) {
+pub(crate) fn withdraw(device: *mut DEVICE_OBJECT) {
     let mut devices = DEVICES.lock();
     devices.retain(|(d, _)| *d != device as usize);
     if devices.is_empty() {
@@ -88,7 +88,7 @@ pub fn withdraw(device: *mut DEVICE_OBJECT) {
 /// Return the translated message-signalled interrupt resources currently
 /// assigned to `device` by the PnP manager.
 #[cfg(feature = "selftest")]
-pub fn device_messages(device: *mut DEVICE_OBJECT) -> Vec<Resource> {
+pub(crate) fn device_messages(device: *mut DEVICE_OBJECT) -> Vec<Resource> {
     of(device, true)
 }
 
@@ -310,7 +310,7 @@ unsafe fn stated_line(device: *mut DEVICE_OBJECT) -> Option<(u32, KIRQL)> {
 /// placed now: its vector and IRQL. A value left from before the
 /// device's interrupts were withdrawn names a vector no line has any
 /// more, and states nothing.
-pub fn stated_line_in(data: &[u8]) -> Option<(u32, KIRQL)> {
+pub(crate) fn stated_line_in(data: &[u8]) -> Option<(u32, KIRQL)> {
     const HEADER: usize = 8;
     let count = u32::from_le_bytes(*data.first_chunk::<4>()?) as usize;
     let entries = data
@@ -391,7 +391,7 @@ unsafe fn connect_first_line(
 /// `interrupt_object` is writable; `service_routine`, `service_context` and
 /// optional `spin_lock` remain valid until [`IoDisconnectInterrupt`].
 #[allow(clippy::too_many_arguments, reason = "Windows WDM ABI")]
-pub unsafe extern "C" fn IoConnectInterrupt(
+pub(crate) unsafe extern "C" fn IoConnectInterrupt(
     interrupt_object: *mut *mut KINTERRUPT,
     service_routine: Option<KSERVICE_ROUTINE>,
     service_context: *mut c_void,
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn IoConnectInterrupt(
 /// # Safety
 /// `interrupt_object` came from `IoConnectInterrupt` and has not yet been
 /// disconnected.
-pub unsafe extern "C" fn IoDisconnectInterrupt(interrupt_object: *mut KINTERRUPT) {
+pub(crate) unsafe extern "C" fn IoDisconnectInterrupt(interrupt_object: *mut KINTERRUPT) {
     irql::expect_passive("IoDisconnectInterrupt");
     // SAFETY: per the contract.
     unsafe { kinterrupt::disconnect(interrupt_object) };
@@ -453,7 +453,7 @@ pub unsafe extern "C" fn IoDisconnectInterrupt(interrupt_object: *mut KINTERRUPT
 /// # Safety
 /// `parameters` points to the caller's
 /// `IO_CONNECT_INTERRUPT_PARAMETERS`, whose pointers are valid.
-pub unsafe extern "C" fn IoConnectInterruptEx(
+pub(crate) unsafe extern "C" fn IoConnectInterruptEx(
     parameters: *mut IO_CONNECT_INTERRUPT_PARAMETERS,
 ) -> NTSTATUS {
     irql::expect_passive("IoConnectInterruptEx");
@@ -559,7 +559,7 @@ unsafe fn connection(
 ///
 /// # Safety
 /// `parameters` names a live connection, not used afterwards.
-pub unsafe extern "C" fn IoDisconnectInterruptEx(
+pub(crate) unsafe extern "C" fn IoDisconnectInterruptEx(
     parameters: *mut IO_DISCONNECT_INTERRUPT_PARAMETERS,
 ) {
     irql::expect_passive("IoDisconnectInterruptEx");
@@ -587,7 +587,7 @@ pub unsafe extern "C" fn IoDisconnectInterruptEx(
 ///
 /// # Safety
 /// `parameters` names a live connection.
-pub unsafe extern "C" fn IoReportInterruptInactive(
+pub(crate) unsafe extern "C" fn IoReportInterruptInactive(
     parameters: *mut IO_REPORT_INTERRUPT_ACTIVE_STATE_PARAMETERS,
 ) {
     // SAFETY: per the contract.
@@ -605,7 +605,7 @@ pub unsafe extern "C" fn IoReportInterruptInactive(
 ///
 /// # Safety
 /// `parameters` names a live connection.
-pub unsafe extern "C" fn IoReportInterruptActive(
+pub(crate) unsafe extern "C" fn IoReportInterruptActive(
     parameters: *mut IO_REPORT_INTERRUPT_ACTIVE_STATE_PARAMETERS,
 ) {
     // SAFETY: per the contract.

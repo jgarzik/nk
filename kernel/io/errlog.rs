@@ -38,7 +38,7 @@ static OUTSTANDING: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Safety
 /// `io_object` is null or a live device or driver object.
-pub unsafe extern "C" fn IoAllocateErrorLogEntry(
+pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     io_object: *mut c_void,
     entry_size: u8,
 ) -> *mut c_void {
@@ -115,7 +115,7 @@ unsafe fn text(name: UNICODE_STRING) -> String {
 /// # Safety
 /// `packet` came from `IoAllocateErrorLogEntry` and has not been
 /// written.
-pub unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
+pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
     // SAFETY: per the contract; the header check turns a pointer that
     // is no packet into a named stop.
     unsafe {
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
 /// # Safety
 /// `packet` is null or came from `IoAllocateErrorLogEntry` and has not been
 /// written or freed.
-pub unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
+pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
     if packet.is_null() {
         return;
     }

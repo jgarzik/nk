@@ -8,22 +8,22 @@
 
 #![allow(non_snake_case)]
 
-pub mod acquire;
-pub mod context;
-pub mod device;
-pub mod ecp;
-pub mod eof;
-pub mod fastio;
-pub mod filter;
-pub mod lock;
-pub mod mcb;
-pub mod name;
-pub mod notify;
-pub mod oplock;
-pub mod overflow;
-pub mod status;
-pub mod tunnel;
-pub mod volume;
+pub(crate) mod acquire;
+pub(crate) mod context;
+pub(crate) mod device;
+pub(crate) mod ecp;
+pub(crate) mod eof;
+pub(crate) mod fastio;
+pub(crate) mod filter;
+pub(crate) mod lock;
+pub(crate) mod mcb;
+pub(crate) mod name;
+pub(crate) mod notify;
+pub(crate) mod oplock;
+pub(crate) mod overflow;
+pub(crate) mod status;
+pub(crate) mod tunnel;
+pub(crate) mod volume;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nk_fsrtl::tunnel::Limits;
@@ -41,7 +41,7 @@ const FILE_SYSTEM: &str = "Machine\\System\\CurrentControlSet\\Control\\FileSyst
 /// registry, as `FsRtlInitSystem` does: `Win95TruncatedExtensions`,
 /// whose first four bytes, whatever the value's type, turn safe
 /// extensions off when they are not zero.
-pub fn init() {
+pub(crate) fn init() {
     if value("Win95TruncatedExtensions").is_some_and(|v| v != 0) {
         SAFE_EXTENSIONS.store(false, Ordering::Relaxed);
     }
@@ -70,7 +70,7 @@ static TUNNEL_ENTRIES: AtomicU32 = AtomicU32::new(256);
 static TUNNEL_AGE: AtomicU32 = AtomicU32::new(15);
 
 /// The tunnel caches' limits.
-pub fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits::from_registry(
         TUNNEL_AGE.load(Ordering::Relaxed),
         TUNNEL_ENTRIES.load(Ordering::Relaxed),
@@ -78,7 +78,7 @@ pub fn limits() -> Limits {
 }
 
 /// [`SAFE_EXTENSIONS`].
-pub fn safe_extensions() -> bool {
+pub(crate) fn safe_extensions() -> bool {
     SAFE_EXTENSIONS.load(Ordering::Relaxed)
 }
 
@@ -149,7 +149,9 @@ unsafe fn unlock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
 /// `header` is the header of a stream's control block, initialised as
 /// `FsRtlSetupAdvancedHeader` does, that no other thread is using; the
 /// caller is at or below `APC_LEVEL`.
-pub unsafe extern "C" fn FsRtlTeardownPerStreamContexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
+pub(crate) unsafe extern "C" fn FsRtlTeardownPerStreamContexts(
+    header: *mut FSRTL_ADVANCED_FCB_HEADER,
+) {
     // SAFETY: per the contract; the driver's memory is read and written
     // field by field, never borrowed.
     unsafe {
@@ -197,7 +199,9 @@ pub unsafe extern "C" fn FsRtlTeardownPerStreamContexts(header: *mut FSRTL_ADVAN
 ///
 /// # Safety
 /// `file` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn FsRtlIsSystemPagingFile(file: *const nk_ntabi::io::FILE_OBJECT) -> u32 {
+pub(crate) unsafe extern "C" fn FsRtlIsSystemPagingFile(
+    file: *const nk_ntabi::io::FILE_OBJECT,
+) -> u32 {
     // SAFETY: per caller contract.
     u32::from(unsafe { crate::mm::pagefile::is_paging_file(file.cast_mut()) })
 }
@@ -220,7 +224,7 @@ const IOCTL_STORAGE_GET_NESTING: u32 = 0x002D_1190;
 /// # Safety
 /// `device` is a live device object; `level` is writable and `flags`
 /// writable or null. Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
+pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
     device: *mut nk_ntabi::io::DEVICE_OBJECT,
     level: *mut u32,
     flags: *mut u32,
@@ -312,7 +316,7 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
 
 /// [`FsRtlQueryMaximumVirtualDiskNestingLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlquerymaximumvirtualdisknestinglevel):
 /// maximum nested virtual-disk depth permitted by Windows (default 2).
-pub extern "C" fn FsRtlQueryMaximumVirtualDiskNestingLevel() -> u32 {
+pub(crate) extern "C" fn FsRtlQueryMaximumVirtualDiskNestingLevel() -> u32 {
     2
 }
 
@@ -320,7 +324,7 @@ pub extern "C" fn FsRtlQueryMaximumVirtualDiskNestingLevel() -> u32 {
 ///
 /// # Safety
 /// `object` is a dispatcher object; `timeout` is null or readable.
-pub unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
+pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
     object: *mut core::ffi::c_void,
     timeout: *const i64,
     _irp: *mut nk_ntabi::io::IRP,
@@ -339,7 +343,7 @@ pub unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
 /// # Safety
 /// `objects` points to `count` dispatcher objects; `timeout` and `wait_blocks`
 /// satisfy `KeWaitForMultipleObjects`.
-pub unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
+pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
     count: u32,
     objects: *const *mut core::ffi::c_void,
     wait_type: u32,
@@ -367,23 +371,25 @@ pub unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
 ///
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn FsRtlIsPagingFile(file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u32 {
+pub(crate) unsafe extern "C" fn FsRtlIsPagingFile(
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
+) -> u32 {
     // SAFETY: per caller contract.
     u32::from(unsafe { crate::mm::pagefile::is_paging_file(file_object) })
 }
 
 /// `FsRtlIsMobileOS`: NK is not Windows Mobile / Phone OS.
-pub extern "C" fn FsRtlIsMobileOS() -> u8 {
+pub(crate) extern "C" fn FsRtlIsMobileOS() -> u8 {
     0
 }
 
 /// [`FsRtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisnonemptydirectoryreparsepointallowed).
-pub extern "C" fn FsRtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
+pub(crate) extern "C" fn FsRtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
     u8::from((reparse_tag & (1 << 28)) != 0 || reparse_tag == 0x8000_0018)
 }
 
 /// `FsRtlSetDriverBacking`: report driver backing flags accepted.
-pub extern "C" fn FsRtlSetDriverBacking(
+pub(crate) extern "C" fn FsRtlSetDriverBacking(
     driver: *mut nk_ntabi::io::DRIVER_OBJECT,
     _flags: u32,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -399,7 +405,7 @@ pub extern "C" fn FsRtlSetDriverBacking(
 /// # Safety
 /// Pointer parameters must be valid per WDK contract.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
+pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     section_handle: *mut *mut core::ffi::c_void,
     section_object: *mut *mut crate::mm::section::Section,
     section_file_size: *mut i64,
@@ -480,7 +486,7 @@ pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
 ///
 /// # Safety
 /// `reparse_buffer` is readable for `buffer_length` bytes.
-pub unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
+pub(crate) unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
     buffer_length: u32,
     reparse_buffer: *const u8,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -567,7 +573,7 @@ pub unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
 ///
 /// # Safety
 /// `current_file` (optional) and `new_file` are live `FILE_OBJECT` pointers.
-pub unsafe extern "C" fn FsRtlChangeBackingFileObject(
+pub(crate) unsafe extern "C" fn FsRtlChangeBackingFileObject(
     _current_file: *mut nk_ntabi::io::FILE_OBJECT,
     new_file: *mut nk_ntabi::io::FILE_OBJECT,
     change_backing_type: u32,
@@ -584,7 +590,7 @@ pub unsafe extern "C" fn FsRtlChangeBackingFileObject(
 ///
 /// # Safety
 /// `volume_handle` is writable.
-pub unsafe extern "C" fn FsRtlHeatInit(
+pub(crate) unsafe extern "C" fn FsRtlHeatInit(
     volume_handle: *mut *mut core::ffi::c_void,
     _volume_device: *mut nk_ntabi::io::DEVICE_OBJECT,
     _volume_name: *const nk_ntabi::io::UNICODE_STRING,
@@ -606,7 +612,7 @@ pub unsafe extern "C" fn FsRtlHeatInit(
 ///
 /// # Safety
 /// `volume_handle` came from [`FsRtlHeatInit`]; `irp` is a live IRP.
-pub unsafe extern "C" fn FsRtlHeatLogIo(
+pub(crate) unsafe extern "C" fn FsRtlHeatLogIo(
     volume_handle: *mut core::ffi::c_void,
     irp_ptr: *mut nk_ntabi::io::IRP,
     _flags: u32,
@@ -643,7 +649,7 @@ pub unsafe extern "C" fn FsRtlHeatLogIo(
 ///
 /// # Safety
 /// `volume_handle` is null or came from [`FsRtlHeatInit`].
-pub unsafe extern "C" fn FsRtlHeatUninit(
+pub(crate) unsafe extern "C" fn FsRtlHeatUninit(
     _unused: *mut core::ffi::c_void,
     volume_handle: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
@@ -657,7 +663,7 @@ pub unsafe extern "C" fn FsRtlHeatUninit(
 }
 
 /// `FsRtlIsExtentDangling`: false (`0`) for non-tiered volumes.
-pub extern "C" fn FsRtlIsExtentDangling(
+pub(crate) extern "C" fn FsRtlIsExtentDangling(
     _volume_handle: *mut core::ffi::c_void,
     _lcn: i64,
     _length: i64,
@@ -667,7 +673,7 @@ pub extern "C" fn FsRtlIsExtentDangling(
 
 /// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
 /// (or null for kernel/system processes without a user PEB).
-pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
+pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
     let Some(cp) = crate::ps::process::CurrentProcess::get() else {
         return core::ptr::null_mut();
     };
@@ -689,12 +695,12 @@ pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_
 }
 
 /// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.
-pub extern "C" fn FsRtlIs32BitProcess(_process: *mut crate::ps::process::Process) -> u8 {
+pub(crate) extern "C" fn FsRtlIs32BitProcess(_process: *mut crate::ps::process::Process) -> u8 {
     0
 }
 
 /// `FsRtlSendModernAppTermination`: NK runs no modern/UWP apps.
-pub extern "C" fn FsRtlSendModernAppTermination(
+pub(crate) extern "C" fn FsRtlSendModernAppTermination(
     sid: *const core::ffi::c_void,
     sid_length: u32,
     _reason: u32,
@@ -707,13 +713,13 @@ pub extern "C" fn FsRtlSendModernAppTermination(
 
 #[cfg(feature = "selftest")]
 /// Returns whether `mup.sys` has registered its UNC callback table.
-pub fn mup_calls_registered() -> bool {
+pub(crate) fn mup_calls_registered() -> bool {
     crate::testhooks::mup_calls_registered()
 }
 
 /// `FsRtlRegisterMupCalls`: register the Multiple UNC Provider dispatch table
 /// (`mup.sys`).
-pub extern "C" fn FsRtlRegisterMupCalls(
+pub(crate) extern "C" fn FsRtlRegisterMupCalls(
     mup_calls: *const core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if mup_calls.is_null() {
@@ -742,7 +748,7 @@ struct UncReg {
 /// # Safety
 /// `device_name`, `device_object`, and `mup_handle` satisfy the kernel-mode contract.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
+pub(crate) unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
     device_name: *const nk_ntabi::io::UNICODE_STRING,
     device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _provider_info: *const core::ffi::c_void,
@@ -791,7 +797,7 @@ pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
 /// # Safety
 /// `handle` is null or a handle previously returned by `FsRtlRegisterUncProviderEx2`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_void) {
     if !handle.is_null() {
         // SAFETY: `handle` came from `Box::into_raw` in `FsRtlRegisterUncProviderEx2`.
         let reg = unsafe { alloc::boxed::Box::from_raw(handle.cast::<UncReg>()) };
@@ -811,7 +817,7 @@ pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_vo
 /// `_device_object`, `_section_object_pointer`, and `_flags` are unused beyond
 /// reporting `status`.
 #[allow(non_snake_case)]
-pub extern "C" fn FsRtlLogCcFlushError(
+pub(crate) extern "C" fn FsRtlLogCcFlushError(
     _file_name: *const nk_ntabi::io::UNICODE_STRING,
     _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
     _section_object_pointer: *const nk_ntabi::io::SECTION_OBJECT_POINTERS,

@@ -9,7 +9,7 @@ use nk_ntabi::em::{EM_CALLBACK_REGISTRATION, EM_ENTRY_REGISTRATION};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["em.providers", "em.no-rules"],
     run,
     manual: false,
@@ -160,4 +160,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

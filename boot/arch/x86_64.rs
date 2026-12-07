@@ -7,24 +7,24 @@
 use nk_bootinfo::{BootInfo, Serial};
 use nk_mm::pt;
 
-pub const NAME: &str = "x86_64";
-pub const MACHINE: u16 = nk_pe::MACHINE_AMD64;
+pub(crate) const NAME: &str = "x86_64";
+pub(crate) const MACHINE: u16 = nk_pe::MACHINE_AMD64;
 
-pub type PtArch = pt::X86_64;
+pub(crate) type PtArch = pt::X86_64;
 
 /// COM1. QEMU's x86 machines publish no SPCR table, so this is the default.
-pub const DEFAULT_SERIAL: Serial = Serial::new(Serial::PORT_16550, 0x3F8);
+pub(crate) const DEFAULT_SERIAL: Serial = Serial::new(Serial::PORT_16550, 0x3F8);
 
 /// How far the maps reach. Device registers (local APIC, I/O APIC, flash)
 /// live below 4 GiB whatever the amount of RAM, so always at least that.
-pub fn map_top(ram_top: u64) -> u64 {
+pub(crate) fn map_top(ram_top: u64) -> u64 {
     ram_top.max(4 << 30)
 }
 
 /// The loader's code keeps running from the identity map until the jump.
-pub const NEEDS_IDENTITY_MAP: bool = true;
+pub(crate) const NEEDS_IDENTITY_MAP: bool = true;
 
-pub fn pt_arch(_info: &mut BootInfo) -> Result<PtArch, &'static str> {
+pub(crate) fn pt_arch(_info: &mut BootInfo) -> Result<PtArch, &'static str> {
     Ok(pt::X86_64)
 }
 
@@ -34,7 +34,7 @@ pub fn pt_arch(_info: &mut BootInfo) -> Result<PtArch, &'static str> {
 /// Boot services must have been exited. `root` must map the currently
 /// executing code at its present address, `entry` executable, and `stack`
 /// writable; `info` is passed to the kernel as its only argument.
-pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
+pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
     // SAFETY: per the contract above. EFER.NXE must be set before loading
     // tables that use the NX bit, and CR0.WP makes read-only mappings bind
     // the kernel too. The stack is left as a `call` would leave it:
@@ -64,7 +64,7 @@ pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
 
 /// Write `s` directly to the 16550 UART without UEFI boot services (used by
 /// the loader's panic handler if a panic occurs after `ExitBootServices`).
-pub fn panic_uart_write(serial: Serial, s: &str) {
+pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
     if serial.kind != Serial::PORT_16550 || serial.base == 0 || serial.base > u64::from(u16::MAX) {
         return;
     }
@@ -107,7 +107,7 @@ pub fn panic_uart_write(serial: Serial, s: &str) {
 }
 
 /// The cycle counter (`RDTSC`), as winload reads its performance counter.
-pub fn cycles() -> u64 {
+pub(crate) fn cycles() -> u64 {
     // SAFETY: RDTSC only reads a counter, which firmware leaves readable.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
@@ -142,7 +142,7 @@ fn draw_word(seed: bool, tries: u32) -> Option<u64> {
 /// winload draws the processor's entropy, and give the bytes drawn;
 /// `Ok(None)` without either instruction. A generator that never
 /// answers is an error: winload stops the boot then (`SymCryptFatal`).
-pub fn draw_random<'a>(
+pub(crate) fn draw_random<'a>(
     seed: &'a mut [u8],
     rdrand: &'a mut [u8],
 ) -> Result<Option<&'a [u8]>, &'static str> {

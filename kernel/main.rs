@@ -17,7 +17,9 @@ mod cc;
 mod cm;
 mod etw;
 mod ex;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 pub(crate) mod foreign;
 mod fsrtl;
 mod hal;
@@ -25,16 +27,19 @@ mod io;
 mod ke;
 mod ldr;
 mod mm;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod ob;
 mod pnp;
 mod po;
 mod ps;
 mod rt;
 mod rtl;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod se;
 #[cfg(feature = "selftest")]
 #[allow(clippy::disallowed_methods)]
 mod selftest;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod svc;
 #[cfg(feature = "selftest")]
 mod test;
@@ -111,7 +116,7 @@ mod test {
     //! Minimal boot-abort helper when built without `selftest`.
     use core::fmt;
 
-    pub fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
+    pub(crate) fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
         crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }

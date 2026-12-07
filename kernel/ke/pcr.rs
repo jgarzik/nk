@@ -5,13 +5,13 @@ use nk_ntabi::pcr::NATIVE as PCR;
 
 /// The current thread object, found the way a driver's inlined
 /// `KeGetCurrentThread()` finds it.
-pub fn current_thread() -> *mut u8 {
+pub(crate) fn current_thread() -> *mut u8 {
     arch::current_thread()
 }
 
 /// The index of the processor running this code, read from where the
 /// WDK's inlined `KeGetCurrentProcessorIndex()` reads it.
-pub fn current_processor() -> u32 {
+pub(crate) fn current_processor() -> u32 {
     // SAFETY: as in `current_thread`; the field is an aligned `u32`.
     unsafe { arch::pcr().add(PCR.number).cast::<u32>().read() }
 }
@@ -19,7 +19,7 @@ pub fn current_processor() -> u32 {
 #[cfg(feature = "selftest")]
 /// Check the PCR fields a driver reads in line: self pointer, PRCB,
 /// thread, processor number.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     let pcr = arch::pcr();
     if pcr.is_null() || !(pcr as usize).is_multiple_of(4096) {
         return Err("PCR self pointer is null or unaligned");

@@ -57,7 +57,7 @@ fn runs(range: Option<(u64, u32)>, size: u64) -> impl Iterator<Item = (usize, us
 /// mapped), or when a page in the range is under I/O. A page a
 /// system-cache view maps is taken out of the view first. True if the
 /// file has no data section.
-pub fn purge_section(sop: Sop, range: Option<(u64, u32)>, require_no_views: bool) -> bool {
+pub(crate) fn purge_section(sop: Sop, range: Option<(u64, u32)>, require_no_views: bool) -> bool {
     let purged = {
         let mut g = pfn::lock();
         let ca_ptr = section::control_area(&g, sop).map(|ca| {
@@ -178,7 +178,7 @@ const TAG_FLUSH: u32 = u32::from_le_bytes(*b"MmFl");
 /// the cache manager passes FsRtl's routines when `MmFlushSection` is
 /// asked to acquire the file.
 #[derive(Clone, Copy)]
-pub struct FlushAcquire {
+pub(crate) struct FlushAcquire {
     pub acquire: unsafe fn(*mut FILE_OBJECT) -> NTSTATUS,
     pub release: unsafe fn(*mut FILE_OBJECT),
 }
@@ -191,7 +191,7 @@ type WriteMdl = PoolBox<PagingMdl<WRITE_CLUSTER>>;
 /// `acquire`, the file is acquired around them. `Information` is the
 /// bytes written; `Status` the first failure, or success. A file with no
 /// data section has nothing to write.
-pub fn flush_section(
+pub(crate) fn flush_section(
     sop: Sop,
     range: Option<(u64, u32)>,
     acquire: Option<FlushAcquire>,
@@ -402,8 +402,9 @@ fn gather(
 ) -> Gathered {
     let mut frames = [0u64; WRITE_CLUSTER];
     let mut nframes = 0usize;
-    let mut flush_lo = u64::MAX;
-    let mut flush_hi = 0u64;
+    // Declared before `pfn::lock()` so LIFO drop always releases `pfn::lock()`
+    // before issuing the cross-CPU TLB shootdown on every exit path.
+    let mut tlb = super::TlbBatch::new();
     let a = arch::pt_arch();
     let mut g = pfn::lock();
     let ss = ss_hold.as_ref();
@@ -419,8 +420,7 @@ fn gather(
                     let e = entry.load(Ordering::Acquire);
                     if a.present(e) && a.dirty(e) {
                         entry.store(a.clean(e), Ordering::Release);
-                        flush_lo = flush_lo.min(va);
-                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        tlb.note_page(va);
                         pfn::frames(&mut g).db.mark_modified(frame);
                     }
                 }
@@ -448,13 +448,6 @@ fn gather(
                         );
                     }
                     FLUSH_WAITERS.set(&mut g, core::ptr::from_mut(waiter));
-                    drop(g);
-                    if flush_lo < flush_hi {
-                        arch::flush_tlb_range(
-                            flush_lo,
-                            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                        );
-                    }
                     return Gathered::Busy(j);
                 }
                 break;
@@ -476,12 +469,7 @@ fn gather(
         j += 1;
     }
     drop(g);
-    if flush_lo < flush_hi {
-        arch::flush_tlb_range(
-            flush_lo,
-            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-        );
-    }
+    drop(tlb);
     if nframes == 0 {
         Gathered::Clean
     } else {
@@ -561,7 +549,7 @@ fn write(
 /// is being made or deleted, while a page is locked (unless only the cache
 /// manager writes it); true with no user reference; else only for a size at
 /// or beyond the section's end.
-pub fn can_file_be_truncated(sop: Sop, new_size: Option<u64>) -> bool {
+pub(crate) fn can_file_be_truncated(sop: Sop, new_size: Option<u64>) -> bool {
     let g = pfn::lock();
     if let Some(ica) = section::image_control_area(&g, sop)
         && (ica.mapped_views.read(&g) != 0 || ica.section_refs.read(&g) != 0)
@@ -578,7 +566,7 @@ pub fn can_file_be_truncated(sop: Sop, new_size: Option<u64>) -> bool {
 /// `sop` is a file's section object pointers; `new_size` null or
 /// readable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmCanFileBeTruncated(
+pub(crate) unsafe extern "C" fn MmCanFileBeTruncated(
     sop: *mut SECTION_OBJECT_POINTERS,
     new_size: *const i64,
 ) -> u8 {
@@ -600,7 +588,7 @@ pub unsafe extern "C" fn MmCanFileBeTruncated(
 /// # Safety
 /// `sop` is a file's section object pointers.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmFlushImageSection(
+pub(crate) unsafe extern "C" fn MmFlushImageSection(
     sop: *mut SECTION_OBJECT_POINTERS,
     flush_type: u32,
 ) -> u8 {
@@ -652,7 +640,7 @@ pub unsafe extern "C" fn MmFlushImageSection(
 /// # Safety
 /// `sop` is a file's section object pointers.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmForceSectionClosed(
+pub(crate) unsafe extern "C" fn MmForceSectionClosed(
     sop: *mut SECTION_OBJECT_POINTERS,
     _delay_close: u8,
 ) -> u8 {
@@ -704,7 +692,7 @@ pub unsafe extern "C" fn MmForceSectionClosed(
 /// # Safety
 /// `sop` is a file's section object pointers.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmForceSectionClosedEx(
+pub(crate) unsafe extern "C" fn MmForceSectionClosedEx(
     sop: *mut SECTION_OBJECT_POINTERS,
     _flags: u32,
 ) -> u8 {
@@ -718,7 +706,7 @@ pub unsafe extern "C" fn MmForceSectionClosedEx(
 /// # Safety
 /// `sop` is a file's section object pointers.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
+pub(crate) unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
     sop: *mut SECTION_OBJECT_POINTERS,
 ) -> u32 {
     // SAFETY: per the contract.
@@ -732,14 +720,14 @@ pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
 #[cfg(feature = "selftest")]
 /// `MmOnlySystemCacheViewsPresent`: whether every view of the data
 /// section is the system cache's.
-pub fn only_system_cache_views(sop: Sop) -> bool {
+pub(crate) fn only_system_cache_views(sop: Sop) -> bool {
     let g = pfn::lock();
     section::control_area(&g, sop)
         .is_none_or(|ca| ca.mapped_views.read(&g) == ca.cache_views.read(&g))
 }
 
 /// Frames the allocator can hand out now: free, or on standby.
-pub fn available_pages() -> usize {
+pub(crate) fn available_pages() -> usize {
     let [free, standby, _, _] = pfn::counts();
     (free + standby) as usize
 }
@@ -747,7 +735,7 @@ pub fn available_pages() -> usize {
 #[cfg(feature = "selftest")]
 /// Where the page at an offset of a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilePage {
+pub(crate) enum FilePage {
     /// In the file only.
     Absent,
     /// In memory: its frame, where it is, whether it is modified, and
@@ -763,7 +751,7 @@ pub enum FilePage {
 #[cfg(feature = "selftest")]
 /// The page at `offset` of the file's data section, for tests and
 /// traces.
-pub fn page_of_file(sop: Sop, offset: u64) -> FilePage {
+pub(crate) fn page_of_file(sop: Sop, offset: u64) -> FilePage {
     let mut g = pfn::lock();
     let proto_raw = {
         let Some(ca) = section::control_area(&g, sop) else {
@@ -793,7 +781,7 @@ pub fn page_of_file(sop: Sop, offset: u64) -> FilePage {
 /// [`MmQuerySystemSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmquerysystemsize):
 /// `MmLargeSystem`, as the pinned kernel answers whatever the memory.
 #[allow(non_snake_case)]
-pub extern "C" fn MmQuerySystemSize() -> u32 {
+pub(crate) extern "C" fn MmQuerySystemSize() -> u32 {
     2
 }
 
@@ -805,7 +793,7 @@ pub extern "C" fn MmQuerySystemSize() -> u32 {
 /// # Safety
 /// `mdl` is a live MDL.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn MmMdlPageContentsState(mdl: *mut MDL, state: u32) -> u32 {
+pub(crate) unsafe extern "C" fn MmMdlPageContentsState(mdl: *mut MDL, state: u32) -> u32 {
     const CONTENTS: i16 = 0x4000;
     // SAFETY: per the contract.
     unsafe {

@@ -149,7 +149,10 @@ fn signal_events(events: &[ObRef<KEVENT>]) {
 /// Return the system-scoped volatile WNF state name associated with a 16-byte
 /// power-setting GUID (`NtPowerInformation(PowerSettingNotificationName)`),
 /// capping user-mode allocations so unprivileged callers cannot exhaust global WNF.
-pub fn get_or_create_power_setting_state(key: [u8; 16], is_user: bool) -> Result<u64, NTSTATUS> {
+pub(crate) fn get_or_create_power_setting_state(
+    key: [u8; 16],
+    is_user: bool,
+) -> Result<u64, NTSTATUS> {
     const MAX_POWER_SETTING_STATES: usize = 128;
     let mut g = WNF_TABLE.lock();
     if let Some(existing) = g.states.iter().find(|s| s.key == Some(key)) {
@@ -261,7 +264,7 @@ fn can_modify_state(s: &DynWnfState, pid: u64, privileged: bool, listed_write_ok
 /// Reclaim process-scoped and temporary dynamic WNF states, user subscriptions,
 /// and the process notification event when `pid` exits, without allocating on
 /// the teardown path.
-pub fn on_process_exit(pid: u64) {
+pub(crate) fn on_process_exit(pid: u64) {
     // 1. Remove exiting process's subscriptions and drop its process events
     //    one at a time outside `WNF_TABLE.lock()`.
     {
@@ -432,7 +435,7 @@ pub(crate) fn query_wnf_state_data(
 ///
 /// # Safety
 /// `subscription` is writable; `state_name` points to a state name.
-pub unsafe extern "C" fn ExSubscribeWnfStateChange(
+pub(crate) unsafe extern "C" fn ExSubscribeWnfStateChange(
     subscription: *mut *mut c_void,
     state_name: *const u64,
     _delivery_option: u32,
@@ -475,7 +478,7 @@ pub unsafe extern "C" fn ExSubscribeWnfStateChange(
 /// # Safety
 /// `subscription` is null or a live handle returned by
 /// [`ExSubscribeWnfStateChange`] that has not already been unsubscribed.
-pub unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) {
+pub(crate) unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) {
     if subscription.is_null() {
         return;
     }
@@ -503,7 +506,7 @@ pub unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c_void) 
 /// # Safety
 /// `subscription` came from `ExSubscribeWnfStateChange`; optional out pointers
 /// are writable.
-pub unsafe extern "C" fn ExQueryWnfStateData(
+pub(crate) unsafe extern "C" fn ExQueryWnfStateData(
     subscription: *mut c_void,
     change_stamp: *mut u32,
     _output_buffer: *mut c_void,

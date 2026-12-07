@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
 /// One host.
-pub struct Host {
+pub(crate) struct Host {
     id: u16,
     version: u16,
     functions: u16,
@@ -52,7 +52,7 @@ impl Host {
 }
 
 /// `pcw.sys`'s host.
-pub static PCW: Host = Host::new(1, 1, 5, Some(super::pcw::host_notification));
+pub(crate) static PCW: Host = Host::new(1, 1, 5, Some(super::pcw::host_notification));
 /// `ksecdd.sys`'s, `cng.sys`'s, and `tcpip.sys`'s hosts.
 static AUTHORIZATION: Host = Host::new(2, 1, 6, None);
 static CRYPTOGRAPHY: Host = Host::new(3, 1, 0x24, None);
@@ -101,7 +101,7 @@ struct Registration {
 /// RAII guard holding run-down protection on a registered extension [`Host`]'s
 /// routine table. Dropping the guard releases the protection.
 #[must_use = "dropping ExtensionTable immediately releases rundown protection"]
-pub struct ExtensionTable<'h> {
+pub(crate) struct ExtensionTable<'h> {
     host: &'h Host,
     ptr: *const *const c_void,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -109,7 +109,7 @@ pub struct ExtensionTable<'h> {
 
 impl ExtensionTable<'_> {
     /// Raw pointer to the registered routine table (valid while `self` is held).
-    pub fn ptr(&self) -> *const *const c_void {
+    pub(crate) fn ptr(&self) -> *const *const c_void {
         self.ptr
     }
 }
@@ -127,7 +127,7 @@ impl Drop for ExtensionTable<'_> {
 
 /// The table registered with `host`, under an RAII run-down protection guard
 /// ([`ExtensionTable`]); `None` with no table (`ExGetExtensionTable`).
-pub fn table(host: &Host) -> Option<ExtensionTable<'_>> {
+pub(crate) fn table(host: &Host) -> Option<ExtensionTable<'_>> {
     // SAFETY: the host's protection, which lives for ever.
     if unsafe {
         super::rundown::ExAcquireRundownProtection(core::ptr::from_ref(&host.rundown).cast_mut())
@@ -155,7 +155,7 @@ pub fn table(host: &Host) -> Option<ExtensionTable<'_>> {
 /// # Safety
 /// `extension` is writable; `registration` points to a registration
 /// whose table holds its count of routines.
-pub unsafe extern "C" fn ExRegisterExtension(
+pub(crate) unsafe extern "C" fn ExRegisterExtension(
     extension: *mut *const Host,
     version: u32,
     registration: *const c_void,
@@ -232,7 +232,7 @@ pub unsafe extern "C" fn ExRegisterExtension(
 ///
 /// # Safety
 /// `extension` is a handle `ExRegisterExtension` gave.
-pub unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
+pub(crate) unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
     let Some(&host) = HOSTS.iter().find(|&&h| core::ptr::eq(h, extension)) else {
         crate::kd::bugcheck(format_args!(
             "ExUnregisterExtension: {extension:p} is not a registered extension host"

@@ -8,9 +8,9 @@
 
 use crate::arch;
 use nk_ke::Violation;
-pub use nk_ntabi::pcr::{DISPATCH_LEVEL, HIGH_LEVEL, PASSIVE_LEVEL};
+pub(crate) use nk_ntabi::pcr::{DISPATCH_LEVEL, HIGH_LEVEL, PASSIVE_LEVEL};
 
-pub fn current() -> u8 {
+pub(crate) fn current() -> u8 {
     arch::irql()
 }
 
@@ -58,7 +58,7 @@ pub(super) fn cpu_stack_depth() -> u8 {
 ///   `apc_irql_stack` (so CPU migration at `APC_LEVEL` remains valid) and
 ///   count as thread-affine live guards.
 #[must_use = "dropping Raised immediately restores the prior IRQL"]
-pub struct Raised {
+pub(crate) struct Raised {
     token: u16,
     per_cpu: bool,
     held_depth: u8,
@@ -66,7 +66,7 @@ pub struct Raised {
 }
 
 /// Raise IRQL to `level` and return a LIFO-checked [`Raised`] guard.
-pub fn raise_to(level: u8) -> Raised {
+pub(crate) fn raise_to(level: u8) -> Raised {
     if level >= DISPATCH_LEVEL {
         let res = {
             let irq = arch::InterruptsOff::new();
@@ -147,7 +147,7 @@ pub fn raise_to(level: u8) -> Raised {
 /// Raise to `level` (bugchecks if `level < current()`), run `f`, and restore
 /// the prior IRQL.
 #[inline]
-pub fn at<R>(level: u8, f: impl FnOnce() -> R) -> R {
+pub(crate) fn at<R>(level: u8, f: impl FnOnce() -> R) -> R {
     let _guard = raise_to(level);
     f()
 }
@@ -196,7 +196,7 @@ impl Drop for Raised {
 
 /// Stop the system over a broken IRQL or locking rule, with the Windows
 /// bugcheck code where Windows has one for it.
-pub fn violation(v: Violation) -> ! {
+pub(crate) fn violation(v: Violation) -> ! {
     match v {
         Violation::RaiseBelow { current, new } => crate::kd::bugcheck(format_args!(
             "0x00000009 IRQL_NOT_GREATER_OR_EQUAL: raise from {current} to {new}"
@@ -217,7 +217,7 @@ pub fn violation(v: Violation) -> ! {
 /// Driver entry points and most kernel services run at PASSIVE_LEVEL.
 /// Calling one with the IRQL raised (a lock still held, say) is a kernel
 /// bug that a driver would only show much later, if at all.
-pub fn expect_passive(what: &str) {
+pub(crate) fn expect_passive(what: &str) {
     let level = current();
     if level != PASSIVE_LEVEL {
         crate::kd::bugcheck(format_args!(
@@ -227,18 +227,18 @@ pub fn expect_passive(what: &str) {
 }
 
 #[cfg(feature = "selftest")]
-pub mod testing {
+pub(crate) mod testing {
     use super::*;
 
     /// Negative-test hook exercising `irql::lower` directly (kept private to
     /// `crate::ke` outside `selftest`).
-    pub fn lower_for_neg_test(level: u8) {
+    pub(crate) fn lower_for_neg_test(level: u8) {
         lower(level);
     }
 
     /// Raising and lowering move the level and report where it was; taking
     /// locks moves it too, nests in rank order, and leaves nothing held.
-    pub fn self_test() -> Result<(), &'static str> {
+    pub(crate) fn self_test() -> Result<(), &'static str> {
         use crate::ke::{Rank, SpinLock};
         static OUTER: SpinLock<u32> = SpinLock::new(Rank::Pool, 1);
         static INNER: SpinLock<u32> = SpinLock::new(Rank::Pfn, 2);

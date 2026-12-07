@@ -20,14 +20,14 @@
 #![allow(non_snake_case)]
 
 mod helper;
-pub mod hive;
-pub mod notify;
+pub(crate) mod hive;
+pub(crate) mod notify;
 mod table;
 
-pub use helper::{
+pub(crate) use helper::{
     RtlCheckRegistryKey, RtlCreateRegistryKey, RtlDeleteRegistryValue, RtlWriteRegistryValue,
 };
-pub use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
+pub(crate) use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 
 use crate::ex::pushlock::PushLock;
 use crate::ob::object::ObRef;
@@ -50,7 +50,7 @@ use nk_ntabi::status::*;
 
 /// Register `KEY_TYPE`'s delete, parse, query-name, and security procedures
 /// with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent key creation.
     unsafe {
         object::Kind::<KeyBody>::new().register(object::TypeProcedures {
@@ -652,11 +652,11 @@ struct BootPolicy {
 
 static BOOT_POLICY: nk_ke::BootOnce<BootPolicy> = nk_ke::BootOnce::new();
 
-pub fn is_winpe() -> bool {
+pub(crate) fn is_winpe() -> bool {
     BOOT_POLICY.try_get().is_some_and(|p| p.winpe)
 }
 
-pub fn ob_case_insensitive() -> bool {
+pub(crate) fn ob_case_insensitive() -> bool {
     BOOT_POLICY.try_get().is_some_and(|p| p.ob_case_insensitive)
 }
 
@@ -664,7 +664,7 @@ pub fn ob_case_insensitive() -> bool {
 /// the loader read, where it read one (`doc/BOOT.md`), and name its
 /// root `\Registry`. A hive or an overlay that cannot be used fails
 /// the boot.
-pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
+pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let winpe = info.is_winpe();
     let file = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE);
@@ -741,7 +741,7 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
 #[cfg(feature = "selftest")]
 /// The pool memory the registry holds, as `(blocks, bytes)`: it keeps
 /// what drivers write to it, which a leak check must not count as lost.
-pub fn storage() -> (usize, usize) {
+pub(crate) fn storage() -> (usize, usize) {
     HIVE.read().storage()
 }
 
@@ -757,7 +757,7 @@ fn status(error: Error) -> NTSTATUS {
 /// Body of a `KEY_TYPE` kernel object: the registry key's index written once at
 /// creation plus per-object handle tags (`KeySetHandleTagsInformation`).
 #[repr(C)]
-pub struct KeyBody {
+pub(crate) struct KeyBody {
     index: usize,
     handle_tags: crate::ke::SpinLock<u32>,
 }
@@ -1136,7 +1136,7 @@ unsafe extern "C" fn closed(body: *mut c_void) {
 /// Give the key at `path` (from the registry's root; its parent
 /// exists) the `values`, each a name, a type and data, creating the key
 /// if it is not there. For the kernel's own use.
-pub fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
+pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
     let path: Vec<u16> = path.encode_utf16().collect();
     let now = now();
     let mut hive = HIVE.lock();
@@ -1183,7 +1183,7 @@ fn new_key_seen(hive: &Hive, key: KeyId) -> notify::Met {
 
 /// The type and data of the value `name` of the key at `path` (from
 /// the registry's root). For the kernel's own use.
-pub fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
+pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
     let path: Vec<u16> = path.encode_utf16().collect();
     let name: Vec<u16> = name.encode_utf16().collect();
     let hive = HIVE.read();
@@ -1197,7 +1197,7 @@ pub fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
 /// Open (or create when `create` is true) a registry key at full NT path
 /// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
 /// caller's handle table using the current thread's `PreviousMode`.
-pub fn open_for_caller(
+pub(crate) fn open_for_caller(
     rq: &Requestor<'_>,
     full_path: &str,
     desired_access: u32,
@@ -1217,13 +1217,13 @@ pub fn open_for_caller(
 /// The driver services the current control set starts at boot, in the
 /// order they start (`nk_cm::services::boot_start`): each one's name
 /// and its `ErrorControl`. For the kernel's own use.
-pub fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
+pub(crate) fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
     boot_start_for(&[0, 1])
 }
 
 /// As [`boot_start`], restricted to a single `Start` value (`0` = boot-start,
 /// `1` = system-start).
-pub fn boot_start_phase(start: u32) -> Result<Vec<(String, u32)>, &'static str> {
+pub(crate) fn boot_start_phase(start: u32) -> Result<Vec<(String, u32)>, &'static str> {
     boot_start_for(&[start])
 }
 
@@ -1259,7 +1259,7 @@ fn boot_start_for(starts: &[u32]) -> Result<Vec<(String, u32)>, &'static str> {
 /// How many handles are open to the key at `path` (from the
 /// registry's root), a query table at work counting as one; `None` if
 /// there is no such key. For the tests.
-pub fn open_count(path: &str) -> Option<u32> {
+pub(crate) fn open_count(path: &str) -> Option<u32> {
     let path = wide(path);
     let hive = HIVE.read();
     let root = hive.root_id()?;
@@ -1269,7 +1269,7 @@ pub fn open_count(path: &str) -> Option<u32> {
 
 /// Whether there is a key at `path` (from the registry's root). For
 /// the kernel's own use.
-pub fn exists(path: &str) -> bool {
+pub(crate) fn exists(path: &str) -> bool {
     let path = wide(path);
     let hive = HIVE.read();
     hive.root_id()
@@ -1279,7 +1279,7 @@ pub fn exists(path: &str) -> bool {
 /// As [`write`], making every key of `path` that is not there, not
 /// only the last: an instance path is several keys deep, and the first
 /// device of a kind brings all of them. For the kernel's own use.
-pub fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
+pub(crate) fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
     for (at, _) in path.match_indices('\\') {
         if at > 0 && path.as_bytes()[at - 1] != b'\\' {
             write(&path[..at], &[])?;
@@ -1291,7 +1291,7 @@ pub fn write_path(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTA
 /// The names of the subkeys of the key at `path` (from the registry's
 /// root), in the order Windows enumerates them; none if there is no
 /// such key. For the kernel's own use.
-pub fn subkeys(path: &str) -> Vec<String> {
+pub(crate) fn subkeys(path: &str) -> Vec<String> {
     let path = wide(path);
     let hive = HIVE.read();
     let Some(key) = hive.root_id().and_then(|root| hive.open(root, &path).ok()) else {
@@ -1309,12 +1309,12 @@ pub fn subkeys(path: &str) -> Vec<String> {
 }
 
 /// A value: its name, type and data.
-pub type Value = (String, u32, Vec<u8>);
+pub(crate) type Value = (String, u32, Vec<u8>);
 
 /// The values of the key at `path` (from the registry's root), in the
 /// order they were first set; none if there is no such key. For the
 /// kernel's own use.
-pub fn values(path: &str) -> Vec<Value> {
+pub(crate) fn values(path: &str) -> Vec<Value> {
     let path = wide(path);
     let hive = HIVE.read();
     let Some(key) = hive.root_id().and_then(|root| hive.open(root, &path).ok()) else {
@@ -1338,7 +1338,7 @@ pub fn values(path: &str) -> Vec<Value> {
 /// is not there: values of the same name are replaced, others stay.
 /// For the kernel's own use: what installing a device copies from the
 /// driver database into the device's key.
-pub fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
+pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
     let found = values(from);
     let list: Vec<(&str, u32, &[u8])> = found
         .iter()
@@ -1357,7 +1357,7 @@ pub fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
 /// Delete the key at `path` (from the registry's root) and everything
 /// below it. A key that is not there is not an error. Watches on the parent
 /// key are notified (`CHANGE_NAME`). For the kernel's own use.
-pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
+pub(crate) fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
     for child in subkeys(path) {
         delete_tree(&alloc::format!("{path}\\{child}"))?;
     }
@@ -1395,7 +1395,7 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
 /// Delete the value `name` of the key at `path` (from the registry's
 /// root). Neither a missing key nor a missing value is an error. Watches on
 /// the key are notified (`CHANGE_LAST_SET`). For the kernel's own use.
-pub fn delete_value(path: &str, name: &str) {
+pub(crate) fn delete_value(path: &str, name: &str) {
     let path = wide(path);
     let name = wide(name);
     let now = now();
@@ -2408,7 +2408,7 @@ mod embedded_tests {
     /// A hive file that needs its log, or whose base block is damaged, or
     /// that is cut short, is refused whole; `file`, the hive the loader
     /// read, is accepted as it is.
-    pub fn refused_test(file: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn refused_test(file: &[u8]) -> Result<(), &'static str> {
         let mut copy = Vec::new();
         copy.try_reserve_exact(file.len())
             .map_err(|_| "no memory")?;
@@ -2448,7 +2448,7 @@ mod embedded_tests {
     /// An overlay with a line that cannot be read is refused whole, and an
     /// overlay is carried out before the control set is chosen: one that
     /// sets `Select\Current` decides what `CurrentControlSet` leads to.
-    pub fn overlay_test() -> Result<(), &'static str> {
+    pub(crate) fn overlay_test() -> Result<(), &'static str> {
         if overlay(b"key Select\nvalue Current dword\n").is_ok() {
             return Err("an overlay with a value that has no data was not refused");
         }
@@ -2499,4 +2499,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -41,7 +41,7 @@ const SYSTEM_LANGUAGE: u16 = LANG_EN_US;
 /// # Safety
 /// `message_entry` is writable; the image at `dll_handle` stays loaded
 /// for the call.
-pub unsafe extern "C" fn RtlFindMessage(
+pub(crate) unsafe extern "C" fn RtlFindMessage(
     dll_handle: *mut c_void,
     message_table_id: u32,
     message_language_id: u32,
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn RtlFindMessage(
 ///
 /// # Safety
 /// `dll_base` is a loaded image base; `routine_name` is a NUL-terminated ASCII C string.
-pub unsafe extern "C" fn RtlFindExportedRoutineByName(
+pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
     dll_base: *mut c_void,
     routine_name: *const u8,
 ) -> *mut c_void {
@@ -146,7 +146,7 @@ pub unsafe extern "C" fn RtlFindExportedRoutineByName(
 /// `dll_handle` is a loaded image base; `resource_buffer` and `resource_length`
 /// are writable when non-null.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn LdrResFindResource(
+pub(crate) unsafe extern "C" fn LdrResFindResource(
     dll_handle: *mut c_void,
     type_: usize,
     name: usize,
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn LdrResFindResource(
 /// # Safety
 /// Output pointers are null or writable per NT ABI.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn LdrResFindResourceDirectory(
+pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     dll_handle: *mut c_void,
     type_: usize,
     name: usize,
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn LdrResFindResourceDirectory(
 ///
 /// # Safety
 /// `base` is null or points to a readable PE image header.
-pub unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_void {
     if base.is_null() {
         return core::ptr::null_mut();
     }
@@ -302,7 +302,7 @@ pub unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_void {
 ///
 /// # Safety
 /// `base` points to a readable PE image; `size` is writable.
-pub unsafe extern "C" fn RtlImageDirectoryEntryToData(
+pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     base: *mut c_void,
     mapped_as_image: u8,
     directory_entry: u16,
@@ -372,7 +372,7 @@ pub unsafe extern "C" fn RtlImageDirectoryEntryToData(
 /// # Safety
 /// `file_name` is a counted string whose buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlPcToFileName(
+pub(crate) unsafe extern "C" fn RtlPcToFileName(
     pc_value: *const c_void,
     file_name: *mut UNICODE_STRING,
 ) -> NTSTATUS {
@@ -466,7 +466,7 @@ mod embedded_tests {
     /// `RtlFindMessage` on an image of the test's own, entered in the
     /// table of loaded images as a driver's is; and on what is no image.
     /// Returns the messages asked for.
-    pub fn find_message_test() -> Result<u32, &'static str> {
+    pub(crate) fn find_message_test() -> Result<u32, &'static str> {
         use crate::mm::map;
         let (image, [one, two, eins]) = message_image();
         let pages = image.len().div_ceil(crate::mm::PAGE_SIZE);
@@ -536,7 +536,7 @@ mod embedded_tests {
 
     /// `RtlPcToFileName`: the kernel's own code is in `ntoskrnl.exe`; a
     /// short buffer takes what it holds; no image, no name.
-    pub fn pc_to_file_name_test() -> Result<(), &'static str> {
+    pub(crate) fn pc_to_file_name_test() -> Result<(), &'static str> {
         let name_of = |pc: u64, room: usize| {
             let mut buffer = [0xFFFFu16; 16];
             let mut name = UNICODE_STRING {
@@ -576,4 +576,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

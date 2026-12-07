@@ -29,7 +29,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.mount.queue",
         "io.mount.block",
@@ -46,7 +46,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const TAG: u32 = u32::from_le_bytes(*b"NkFm");
 const DISK: &str = "\\Device\\NkTestVol";
@@ -56,7 +56,7 @@ const FILE: &str = "\\Device\\NkTestVol\\a";
 const FILE_DEVICE_DISK: u32 = 0x07;
 
 /// What byte `offset` of the test disk holds.
-pub fn pattern(offset: u64) -> u8 {
+pub(super) fn pattern(offset: u64) -> u8 {
     (offset as u8) ^ ((offset >> 9) as u8) ^ 0xA5
 }
 

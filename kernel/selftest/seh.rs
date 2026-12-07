@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::{KDEFERRED_ROUTINE, KDPC};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["seh.walk.thread", "seh.walk.dpc", "seh.walk.interrupt"],
     run,
     manual: false,
@@ -294,4 +294,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

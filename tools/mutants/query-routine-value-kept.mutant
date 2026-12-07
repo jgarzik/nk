@@ -3,5 +3,4 @@
 scenario: aarch64
 fails: cm.table.routine
 file: kernel/cm/table.rs
-replace:                 let lent = unsafe { core::mem::replace(&mut (*run).lent, core::ptr::null_mut()) };
-with:                 let lent: *mut u8 = core::ptr::null_mut();
+remove:                 run.0.borrow_mut().free_lent();

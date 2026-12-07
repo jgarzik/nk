@@ -28,12 +28,12 @@ use nk_ntabi::ke::{
 /// address its import is bound to. Zero until the system stops with a
 /// Windows code and parameters.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KiBugCheckData words published by stopping CPU for driver callbacks
-pub static KiBugCheckData: crate::export::Variable<[AtomicUsize; 5]> =
+pub(crate) static KiBugCheckData: crate::export::Variable<[AtomicUsize; 5]> =
     crate::export::Variable::new([const { AtomicUsize::new(0) }; 5]);
 
 /// Note the code and parameters of the stop that has begun. Called by
 /// the one processor that stops the system.
-pub fn record(data: [usize; 5]) {
+pub(crate) fn record(data: [usize; 5]) {
     for (word, value) in KiBugCheckData.0.iter().zip(data) {
         word.store(value, Ordering::Relaxed);
     }
@@ -41,7 +41,7 @@ pub fn record(data: [usize; 5]) {
 
 /// [`KeBugCheckEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kebugcheckex):
 /// stop the system, with a code and four parameters.
-pub extern "C" fn KeBugCheckEx(code: u32, p1: usize, p2: usize, p3: usize, p4: usize) -> ! {
+pub(crate) extern "C" fn KeBugCheckEx(code: u32, p1: usize, p2: usize, p3: usize, p4: usize) -> ! {
     let parameters = [p1, p2, p3, p4];
     kd::bugcheck_with(
         [code as usize, p1, p2, p3, p4],
@@ -51,7 +51,7 @@ pub extern "C" fn KeBugCheckEx(code: u32, p1: usize, p2: usize, p3: usize, p4: u
 
 /// [`KeBugCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kebugcheck):
 /// stop the system with a code and no parameters.
-pub extern "C" fn KeBugCheck(code: u32) -> ! {
+pub(crate) extern "C" fn KeBugCheck(code: u32) -> ! {
     KeBugCheckEx(code, 0, 0, 0, 0)
 }
 
@@ -107,7 +107,7 @@ unsafe fn head(head: &Head) -> *mut LIST_ENTRY {
 /// # Safety
 /// `record` is a callback record that stays valid, with `component`,
 /// until it is taken back.
-pub unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
+pub(crate) unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
     record: *mut KBUGCHECK_REASON_CALLBACK_RECORD,
     routine: Option<KBUGCHECK_REASON_CALLBACK_ROUTINE>,
     reason: u32,
@@ -162,7 +162,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
 ///
 /// # Safety
 /// `record` is a callback record.
-pub unsafe extern "C" fn KeDeregisterBugCheckReasonCallback(
+pub(crate) unsafe extern "C" fn KeDeregisterBugCheckReasonCallback(
     record: *mut KBUGCHECK_REASON_CALLBACK_RECORD,
 ) -> u8 {
     let _records = RECORDS.lock();
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn KeDeregisterBugCheckReasonCallback(
 /// # Safety
 /// `record` stays valid until deregistered; `buffer` and `component` remain
 /// valid while registered.
-pub unsafe extern "C" fn KeRegisterBugCheckCallback(
+pub(crate) unsafe extern "C" fn KeRegisterBugCheckCallback(
     record: *mut KBUGCHECK_CALLBACK_RECORD,
     routine: Option<KBUGCHECK_CALLBACK_ROUTINE>,
     buffer: *mut c_void,
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckCallback(
 ///
 /// # Safety
 /// `record` is a callback record.
-pub unsafe extern "C" fn KeDeregisterBugCheckCallback(
+pub(crate) unsafe extern "C" fn KeDeregisterBugCheckCallback(
     record: *mut KBUGCHECK_CALLBACK_RECORD,
 ) -> u8 {
     if record.is_null() {
@@ -349,7 +349,7 @@ unsafe fn call_plain() {
 /// # Safety
 /// Called once, by the processor that stops the system, with every
 /// other processor stopped, at `HIGH_LEVEL`.
-pub unsafe fn run_callbacks() {
+pub(crate) unsafe fn run_callbacks() {
     // SAFETY: per the contract.
     unsafe {
         call_plain();

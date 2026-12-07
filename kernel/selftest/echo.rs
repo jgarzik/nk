@@ -15,13 +15,13 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::status::STATUS_SUCCESS;
 use nk_pnp::ids;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["echo.load", "echo.io"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// `GUID_DEVINTERFACE_ECHO` from `Windows-driver-samples/general/echo/kmdf/driver/AutoSync/public.h`:
 /// `{CDC35B6E-0BE4-4936-BF5F-5537380A7C1A}`.

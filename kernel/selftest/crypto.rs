@@ -12,13 +12,13 @@ use crate::ldr;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["crypto.boot"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 fn exists(name: &str) -> bool {
     let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();

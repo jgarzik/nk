@@ -112,7 +112,7 @@ fn event_guid_and_sync(event: u32) -> Option<([u8; 16], bool)> {
 /// # Safety
 /// `file` is an open file object on the volume; `event_notification` is null or
 /// points to a valid `TARGET_DEVICE_CUSTOM_NOTIFICATION`. Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
+pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
     file: *mut FILE_OBJECT,
     event: u32,
     event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
@@ -158,14 +158,17 @@ pub unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
 ///
 /// # Safety
 /// `file` is an open file object on the volume; called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlNotifyVolumeEvent(file: *mut FILE_OBJECT, event: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEvent(
+    file: *mut FILE_OBJECT,
+    event: u32,
+) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { FsRtlNotifyVolumeEventEx(file, event, core::ptr::null_mut()) }
 }
 
 /// [`FsRtlDismountComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldismountcomplete):
 /// notify filter manager that a volume dismount completed (no `FltMgr` on NK).
-pub extern "C" fn FsRtlDismountComplete(
+pub(crate) extern "C" fn FsRtlDismountComplete(
     _device_object: *mut DEVICE_OBJECT,
     _status: NTSTATUS,
 ) -> NTSTATUS {

@@ -21,13 +21,13 @@ mod lpc;
 mod msg;
 mod port;
 
-pub use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
+pub(crate) use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
 pub(crate) use attr::{
     alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
     alpc_create_security_context, alpc_delete_port_section, alpc_delete_resource_reserve,
     alpc_delete_section_view, alpc_delete_security_context, alpc_revoke_security_context,
 };
-pub use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
+pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
 pub(crate) use lpc::{
     accept_connect_port, complete_connect_port, connect_port, create_port, create_waitable_port,
     listen_port, reply_port, reply_wait_receive_port, reply_wait_receive_port_ex,
@@ -38,7 +38,7 @@ pub(crate) use msg::{
     alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
     alpc_query_information_message, alpc_send_wait_receive_port, send_wait_receive_kernel,
 };
-pub use port::notify_thread_terminated;
+pub(crate) use port::notify_thread_terminated;
 pub(crate) use port::{
     accept_kernel_connect, alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex,
     alpc_create_port, alpc_disconnect_port, alpc_query_information, alpc_set_information,
@@ -153,7 +153,7 @@ impl WaiterEvent {
 
 /// Body of an `ALPC_PORT_TYPE` ("ALPC Port") object.
 #[repr(C)]
-pub struct AlpcPort {
+pub(crate) struct AlpcPort {
     /// Signaled whenever the port's inbox is non-empty (`NotificationEvent`).
     /// Must remain the first field so `NtWaitForSingleObject` can wait on it.
     pub(super) ready: object::Opaque<KEVENT>,
@@ -512,7 +512,7 @@ pub(super) fn record_delivered_sender(
 /// leak checks).
 #[cfg(feature = "selftest")]
 #[allow(dead_code, reason = "used by user-hardening selftest")]
-pub fn delivered_sender_count() -> usize {
+pub(crate) fn delivered_sender_count() -> usize {
     DELIVERED_SENDERS.read().entries.len()
 }
 
@@ -901,7 +901,7 @@ pub(super) fn alloc_port_object(
 }
 
 /// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent ALPC port creation.
     unsafe {
         object::Kind::<AlpcPort>::new().register(object::TypeProcedures {
@@ -917,7 +917,7 @@ pub fn register_object_types() {
 ///
 /// # Safety
 /// `body` is a live `AlpcPort` with zero remaining references.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let p = body.cast::<AlpcPort>();
     // SAFETY: exclusive access during object deletion; take `creator_token`
     // here so it drops cleanly below outside `STATE.lock()`.

@@ -32,15 +32,15 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KSPIN_LOCK};
 use nk_ntabi::status::*;
 
-pub const NAME: &str = "\\Device\\NkTestDisk";
+pub(super) const NAME: &str = "\\Device\\NkTestDisk";
 
 /// The disk's size: 8 MiB, which has the write range and one whole
 /// cylinder of the geometry a disk is given.
-pub const SIZE: usize = 8 << 20;
+pub(super) const SIZE: usize = 8 << 20;
 
 /// What the disk says of itself: a disk in memory, on an adapter that
 /// takes a megabyte at a time from a buffer aligned to four bytes.
-pub const IDENTITY: Identity<'static> = Identity {
+pub(super) const IDENTITY: Identity<'static> = Identity {
     vendor: "NK",
     product: "TEST DISK",
     revision: "1",
@@ -57,7 +57,7 @@ const TAG: u32 = u32::from_le_bytes(*b"NkTD");
 /// A way for the disk to go wrong, at the sector [`Fault::at`] names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Fault {
+pub(super) enum Fault {
     None = 0,
     /// A write that has the sector succeeds without storing it.
     LostWrite,
@@ -75,7 +75,7 @@ static FAULT_SECTOR: AtomicU64 = AtomicU64::new(0);
 
 impl Fault {
     /// Have the disk go wrong this way at `sector` from now on.
-    pub fn at(self, sector: u64) {
+    pub(super) fn at(self, sector: u64) {
         FAULT_SECTOR.store(sector, Ordering::Release);
         FAULT.store(self as u32, Ordering::Release);
     }
@@ -92,7 +92,7 @@ impl Fault {
 /// What the driver saw of the last read or write sent to it, for the
 /// test of the requestor: how its buffer arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Seen {
+pub(super) struct Seen {
     pub major: u8,
     pub offset: i64,
     pub length: u32,
@@ -122,7 +122,7 @@ static FLUSHES: AtomicUsize = AtomicUsize::new(0);
 static CONTROLS: AtomicUsize = AtomicUsize::new(0);
 
 /// The last read or write the driver was sent.
-pub fn seen() -> Seen {
+pub(super) fn seen() -> Seen {
     let mdl = SEEN_MDL.load(Ordering::Acquire);
     Seen {
         major: SEEN_MAJOR.load(Ordering::Acquire) as u8,
@@ -137,7 +137,7 @@ pub fn seen() -> Seen {
 
 /// How many transfers, flushes and control requests the driver has
 /// been sent.
-pub fn requests() -> (usize, usize, usize) {
+pub(super) fn requests() -> (usize, usize, usize) {
     (
         TRANSFERS.load(Ordering::Acquire),
         FLUSHES.load(Ordering::Acquire),
@@ -448,7 +448,7 @@ unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> 
 }
 
 /// The test disk: its driver and its device, there while this lives.
-pub struct TestDisk {
+pub(super) struct TestDisk {
     driver: *mut DRIVER_OBJECT,
     device: *mut DEVICE_OBJECT,
     store: *mut u8,
@@ -457,7 +457,7 @@ pub struct TestDisk {
 impl TestDisk {
     /// Make the driver and the disk, every sector holding the original
     /// pattern, with nothing wrong with it.
-    pub fn new() -> Result<Self, &'static str> {
+    pub(super) fn new() -> Result<Self, &'static str> {
         let store = pool::alloc(SIZE, TAG);
         if store.is_null() {
             return Err("no memory for the test disk");
@@ -526,7 +526,7 @@ impl TestDisk {
     /// holds the image after a boot: every sector of the write range
     /// the written pattern if `written`, every other its original one.
     /// Returns the sectors compared, or the first word that differs.
-    pub fn image(&self, written: bool) -> Result<u64, Mismatch> {
+    pub(super) fn image(&self, written: bool) -> Result<u64, Mismatch> {
         // SAFETY: the disk's bytes are the lock's: nothing writes them
         // while they are read here.
         unsafe {

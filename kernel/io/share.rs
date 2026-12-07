@@ -83,7 +83,7 @@ unsafe fn set_fields(file: *mut FILE_OBJECT, open: &Open) {
 ///
 /// # Safety
 /// `file` is a live file object and `counts` a live `SHARE_ACCESS`.
-pub unsafe extern "C" fn IoCheckShareAccess(
+pub(crate) unsafe extern "C" fn IoCheckShareAccess(
     access: u32,
     share_mode: u32,
     file: *mut FILE_OBJECT,
@@ -114,7 +114,7 @@ pub unsafe extern "C" fn IoCheckShareAccess(
 ///
 /// # Safety
 /// As [`IoCheckShareAccess`].
-pub unsafe extern "C" fn IoSetShareAccess(
+pub(crate) unsafe extern "C" fn IoSetShareAccess(
     access: u32,
     share_mode: u32,
     file: *mut FILE_OBJECT,
@@ -137,7 +137,10 @@ pub unsafe extern "C" fn IoSetShareAccess(
 ///
 /// # Safety
 /// As [`IoCheckShareAccess`].
-pub unsafe extern "C" fn IoUpdateShareAccess(file: *mut FILE_OBJECT, counts: *mut SHARE_ACCESS) {
+pub(crate) unsafe extern "C" fn IoUpdateShareAccess(
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+) {
     // SAFETY: per the contract.
     unsafe {
         let open = open_of(file);
@@ -154,7 +157,10 @@ pub unsafe extern "C" fn IoUpdateShareAccess(file: *mut FILE_OBJECT, counts: *mu
 ///
 /// # Safety
 /// As [`IoCheckShareAccess`].
-pub unsafe extern "C" fn IoRemoveShareAccess(file: *mut FILE_OBJECT, counts: *mut SHARE_ACCESS) {
+pub(crate) unsafe extern "C" fn IoRemoveShareAccess(
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+) {
     // SAFETY: per the contract.
     unsafe {
         let open = open_of(file);
@@ -198,7 +204,7 @@ unsafe fn write_link(link: *mut LINK_SHARE_ACCESS, l: LinkCounts) {
 ///
 /// # Safety
 /// `file` and `counts` are live; `link_counts` is null or live.
-pub unsafe extern "C" fn IoCheckLinkShareAccess(
+pub(crate) unsafe extern "C" fn IoCheckLinkShareAccess(
     access: u32,
     share_mode: u32,
     file: *mut FILE_OBJECT,
@@ -252,7 +258,7 @@ pub unsafe extern "C" fn IoCheckLinkShareAccess(
 ///
 /// # Safety
 /// `file` and `counts` are live; `link_counts` is null or live.
-pub unsafe extern "C" fn IoSetLinkShareAccess(
+pub(crate) unsafe extern "C" fn IoSetLinkShareAccess(
     access: u32,
     share_mode: u32,
     file: *mut FILE_OBJECT,
@@ -289,7 +295,7 @@ pub unsafe extern "C" fn IoSetLinkShareAccess(
 ///
 /// # Safety
 /// `file` is live; `counts` and `link_counts` are null or live.
-pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
+pub(crate) unsafe extern "C" fn IoUpdateLinkShareAccessEx(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
     link_counts: *mut LINK_SHARE_ACCESS,
@@ -318,7 +324,7 @@ pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
 ///
 /// # Safety
 /// `file` is live; `counts` and `link_counts` are null or live.
-pub unsafe extern "C" fn IoRemoveLinkShareAccessEx(
+pub(crate) unsafe extern "C" fn IoRemoveLinkShareAccessEx(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
     link_counts: *mut LINK_SHARE_ACCESS,

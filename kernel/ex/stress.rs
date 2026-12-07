@@ -6,14 +6,14 @@
 use crate::ke::{thread, time, wait};
 
 /// Sleep for about a millisecond.
-pub fn nap() {
+pub(super) fn nap() {
     // SAFETY: no object is involved.
     unsafe { wait::wait(None, Some(-10_000)) };
 }
 
 /// Wait until `ready` says so, looking every millisecond, for at most
 /// `ms` milliseconds. Returns whether it did.
-pub fn until(ms: u64, ready: impl Fn() -> bool) -> bool {
+pub(super) fn until(ms: u64, ready: impl Fn() -> bool) -> bool {
     let deadline = time::interrupt_time() + ms * 10_000;
     while !ready() {
         if time::interrupt_time() > deadline {
@@ -27,12 +27,12 @@ pub fn until(ms: u64, ready: impl Fn() -> bool) -> bool {
 /// How long one thread is given to be let in to what another has just
 /// let go, or to end: thousands of times what it takes, since an
 /// emulated machine on a busy host is slow, and slow is not wrong.
-pub const PROMPT_MS: u64 = 10_000;
+pub(super) const PROMPT_MS: u64 = 10_000;
 
 /// Sleep until only `threads` threads exist, however long that takes:
 /// [`thread::settle`], asleep between looks so that threads of any
 /// priority get the processor.
-pub fn ended(threads: u32) {
+pub(super) fn ended(threads: u32) {
     while thread::count() != threads {
         nap();
     }
@@ -40,7 +40,7 @@ pub fn ended(threads: u32) {
 
 /// Run `count` threads, the `n`th calling `entry(n)`, and wait for all
 /// of them to end: those that could be made, if not all could.
-pub fn run(count: usize, entry: thread::Entry) -> Result<(), &'static str> {
+pub(super) fn run(count: usize, entry: thread::Entry) -> Result<(), &'static str> {
     let before = thread::count();
     let made = (0..count).try_for_each(|index| {
         thread::create(entry, index, thread::NORMAL_PRIORITY, thread::ANYWHERE).map(|_| ())

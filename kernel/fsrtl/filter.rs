@@ -24,7 +24,7 @@ const TAG: u32 = u32::from_le_bytes(*b"FSmg");
 /// `driver` is null or a driver object; `callbacks` is null or an
 /// `FS_FILTER_CALLBACKS` whose first `ULONG` gives its size.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn FsRtlRegisterFileSystemFilterCallbacks(
+pub(crate) unsafe extern "C" fn FsRtlRegisterFileSystemFilterCallbacks(
     driver: *mut DRIVER_OBJECT,
     callbacks: *const u32,
 ) -> NTSTATUS {

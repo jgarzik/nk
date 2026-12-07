@@ -21,7 +21,7 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::{KDPC, KTIMER};
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.user.access",
         "io.user.firmware-buffer",
@@ -957,7 +957,7 @@ fn closed_at_once() -> Result<u32, &'static str> {
 /// not completed breaks the driver's contract, and the driver may still
 /// hold the IRP, which points at the opener's stack. The system stops,
 /// naming the routine.
-pub static CREATE_NOT_COMPLETED: Group = Group {
+pub(super) static CREATE_NOT_COMPLETED: Group = Group {
     names: &["neg.create-not-completed"],
     run: create_not_completed,
     manual: true,
@@ -993,4 +993,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &CREATE_NOT_COMPLETED];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &CREATE_NOT_COMPLETED];

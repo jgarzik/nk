@@ -32,7 +32,7 @@ use nk_ob::handles::Attributes;
 
 /// Register wait-completion-packet, Timer2, and worker-factory delete
 /// procedures with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     use object::TypeProcedures;
     // SAFETY: called once during single-threaded early boot before concurrent object creation.
     unsafe {
@@ -70,7 +70,7 @@ struct WcpPayload {
 
 /// Body of a `WAIT_COMPLETION_PACKET_TYPE` object.
 #[repr(C)]
-pub struct WaitCompletionPacket {
+pub(crate) struct WaitCompletionPacket {
     wait_block: object::Opaque<KWAIT_BLOCK>,
     // ATOMIC(protocol(Lock-Free Publication and Claims)): intrusive wait-completion wake list handoff
     wake_link: AtomicPtr<WaitCompletionPacket>,
@@ -102,7 +102,10 @@ unsafe impl object::SafeBody for WaitCompletionPacket {}
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was just unlinked by `satisfy`.
-pub unsafe fn set_wcp_wake_link(wcp: *mut WaitCompletionPacket, next: *mut WaitCompletionPacket) {
+pub(crate) unsafe fn set_wcp_wake_link(
+    wcp: *mut WaitCompletionPacket,
+    next: *mut WaitCompletionPacket,
+) {
     // SAFETY: per the contract.
     unsafe {
         (*wcp).wake_link.store(next, Ordering::Relaxed);
@@ -113,7 +116,9 @@ pub unsafe fn set_wcp_wake_link(wcp: *mut WaitCompletionPacket, next: *mut WaitC
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` owned by `Woken`.
-pub unsafe fn take_wcp_wake_link(wcp: *mut WaitCompletionPacket) -> *mut WaitCompletionPacket {
+pub(crate) unsafe fn take_wcp_wake_link(
+    wcp: *mut WaitCompletionPacket,
+) -> *mut WaitCompletionPacket {
     // SAFETY: per the contract.
     unsafe {
         (*wcp)
@@ -128,7 +133,7 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut WaitCompletionPacket) -> *mut WaitCom
 ///
 /// # Safety
 /// `wcp` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
-pub unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
+pub(crate) unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
     // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion`)
     // so final deletion never runs while holding a Band 1 spinlock.
     // SAFETY: per the contract.
@@ -165,7 +170,7 @@ pub unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
 ///
 /// # Safety
 /// `body` is a `WaitCompletionPacket` with zero remaining references.
-pub unsafe extern "C" fn wcp_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn wcp_deleted(body: *mut c_void) {
     // SAFETY: per the contract; no active link can exist while refcount is 0.
     unsafe {
         core::ptr::drop_in_place(body.cast::<WaitCompletionPacket>());
@@ -412,7 +417,7 @@ pub(crate) fn cancel_wait_completion_packet(
 
 /// Body of a `TIMER_TYPE` object: starts with `KTIMER2` -> `KTIMER` -> `DISPATCHER_HEADER`.
 #[repr(C)]
-pub struct UserTimer2 {
+pub(crate) struct UserTimer2 {
     timer: object::Opaque<KTIMER2>,
 }
 
@@ -453,7 +458,7 @@ impl UserTimer2 {
 ///
 /// # Safety
 /// `body` is a `UserTimer2` with zero remaining references.
-pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
     // SAFETY: `UserTimer2` starts with `Timer2` -> `KTIMER` initialized with a
     // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
     // nothing can re-arm it.
@@ -880,7 +885,7 @@ impl WorkerFactoryState {
 }
 
 /// Body of a `WORKER_FACTORY_TYPE` object.
-pub struct WorkerFactory {
+pub(crate) struct WorkerFactory {
     iocp: ObRef<completion::IoCompletion>,
     process: ObRef<crate::ps::process::Process>,
     start_routine: u64,
@@ -922,7 +927,7 @@ unsafe impl object::SafeBody for WorkerFactory {}
 ///
 /// # Safety
 /// `body` is a `WorkerFactory` with zero remaining references.
-pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     // SAFETY: per the contract; `iocp` is still alive until `drop_in_place`.
     unsafe {
         let wf = &*body.cast::<WorkerFactory>();
@@ -1050,7 +1055,7 @@ fn maybe_spawn_worker_for_backlog(wf: &ObRef<WorkerFactory>) {
 ///
 /// # Safety
 /// `thread` is the exiting running `Thread`.
-pub unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
+pub(crate) unsafe fn on_thread_exit(thread: *mut crate::ke::thread::Thread) {
     // SAFETY: `thread` is the running thread; pairs with `bind_worker_factory`
     // under `Thread`'s `ObjectLock`.
     let Some(wf_ref) = (unsafe { (*thread).take_worker_factory_on_exit() }) else {
@@ -1103,7 +1108,7 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
 /// bound to a `WorkerFactory` (`ExpWorkerFactoryCheckCreate`). If no worker is
 /// currently waiting or starting, spawns one (directly at `PASSIVE_LEVEL`, or
 /// via `ExQueueWorkItem` when called at `DISPATCH_LEVEL`).
-pub fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
+pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
     enum Action {
         None,
         SpawnNow,

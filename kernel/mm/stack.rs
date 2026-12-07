@@ -13,7 +13,7 @@ use super::{OwnedFrame, PAGE_SIZE, free_frames, map};
 use nk_bootinfo::KERNEL_STACK_SIZE;
 use nk_mm::pt::Prot;
 
-pub const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
+pub(crate) const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
 
 /// Read-only bounds snapshot of a mapped kernel stack: `[base, top)`.
 ///
@@ -21,14 +21,14 @@ pub const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
 /// descriptors can inspect `[base, top)` without duplicating ownership of the
 /// underlying allocation. Freeing requires the non-`Copy` [`KernelStack`] owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StackBounds {
+pub(crate) struct StackBounds {
     pub base: u64,
     pub top: u64,
 }
 
 impl StackBounds {
     /// Empty sentinel bounds `(0, 0)` (used for unpopulated slots).
-    pub const EMPTY: Self = Self { base: 0, top: 0 };
+    pub(crate) const EMPTY: Self = Self { base: 0, top: 0 };
 }
 
 /// Uniquely owned, non-`Copy` mapped kernel stack `[base, top)` with a
@@ -38,7 +38,7 @@ impl StackBounds {
 /// `KernelStack` by value, while permanent boot/per-CPU stacks explicitly
 /// transfer lifetime via [`KernelStack::leak`].
 #[derive(Debug)]
-pub struct KernelStack {
+pub(crate) struct KernelStack {
     base: core::num::NonZeroU64,
     top: u64,
 }
@@ -46,19 +46,19 @@ pub struct KernelStack {
 impl KernelStack {
     /// Lowest mapped virtual address of this stack (guard lies directly below).
     #[inline]
-    pub const fn base(&self) -> u64 {
+    pub(crate) const fn base(&self) -> u64 {
         self.base.get()
     }
 
     /// One past the highest mapped virtual address of this stack (16-byte aligned).
     #[inline]
-    pub const fn top(&self) -> u64 {
+    pub(crate) const fn top(&self) -> u64 {
         self.top
     }
 
     /// Read-only `[base, top)` bounds snapshot.
     #[inline]
-    pub const fn bounds(&self) -> StackBounds {
+    pub(crate) const fn bounds(&self) -> StackBounds {
         StackBounds {
             base: self.base.get(),
             top: self.top,
@@ -68,21 +68,21 @@ impl KernelStack {
     /// Permanently hand off ownership of a boot/per-CPU/DPC stack that lives
     /// for the rest of the machine's lifetime, returning its bounds.
     #[inline]
-    pub const fn leak(self) -> StackBounds {
+    pub(crate) const fn leak(self) -> StackBounds {
         self.bounds()
     }
 }
 
 /// Allocate and map a stack of default size (`KERNEL_STACK_SIZE`). `None` if
 /// memory or address space ran out; nothing is left allocated in that case.
-pub fn alloc() -> Option<KernelStack> {
+pub(crate) fn alloc() -> Option<KernelStack> {
     alloc_sized(KERNEL_STACK_SIZE as usize)
 }
 
 /// Allocate and map a kernel stack of at least `bytes` (rounded up to page
 /// multiples, at least `KERNEL_STACK_SIZE`) with a `KERNEL_STACK_SIZE` unmapped
 /// overflow guard directly beneath `base`.
-pub fn alloc_sized(bytes: usize) -> Option<KernelStack> {
+pub(crate) fn alloc_sized(bytes: usize) -> Option<KernelStack> {
     let stack_pages = bytes.div_ceil(PAGE_SIZE).max(STACK_PAGES);
     let total_pages = STACK_PAGES + stack_pages;
     let low = map::alloc_va_aligned(total_pages, 2 * KERNEL_STACK_SIZE)?;
@@ -137,7 +137,7 @@ unsafe fn release(stack: KernelStack, mapped_pages: usize) {
 ///
 /// # Safety
 /// Nothing may be running on or referencing `stack`.
-pub unsafe fn free(stack: KernelStack) {
+pub(crate) unsafe fn free(stack: KernelStack) {
     let stack_pages = ((stack.top() - stack.base()) as usize) / PAGE_SIZE;
     // SAFETY: per the contract.
     unsafe { release(stack, stack_pages) };
@@ -146,14 +146,14 @@ pub unsafe fn free(stack: KernelStack) {
 #[allow(dead_code)]
 /// Whether `address` is in the unmapped stretch below the stack whose
 /// lowest address is `base`: where an overflowing stack lands.
-pub fn is_overflow(base: u64, address: u64) -> bool {
+pub(crate) fn is_overflow(base: u64, address: u64) -> bool {
     nk_bootinfo::below_stack(base, address)
 }
 
 #[cfg(feature = "selftest")]
 /// A stack has the documented shape, holds data, is unmapped below, and
 /// gives everything back when freed.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     let frames = super::free_frame_count();
     let stack = alloc().ok_or("cannot allocate a stack")?;
     let second = alloc().ok_or("cannot allocate a second stack")?;

@@ -35,7 +35,7 @@ unsafe fn text(string: *const UNICODE_STRING) -> String {
 /// # Safety
 /// `id` points to a counted string; `device` is null or a live device
 /// object.
-pub unsafe extern "C" fn IoResolveDependency(
+pub(crate) unsafe extern "C" fn IoResolveDependency(
     id: *const UNICODE_STRING,
     device: *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
@@ -64,7 +64,7 @@ pub unsafe extern "C" fn IoResolveDependency(
 /// # Safety
 /// `dependent` is null or a live device object; `id` is null or points
 /// to a counted string.
-pub unsafe extern "C" fn IoReserveDependency(
+pub(crate) unsafe extern "C" fn IoReserveDependency(
     dependent: *mut DEVICE_OBJECT,
     id: *const UNICODE_STRING,
     flags: u32,
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn IoReserveDependency(
 ///
 /// # Safety
 /// Both are null or live device objects.
-pub unsafe extern "C" fn IoSetDependency(
+pub(crate) unsafe extern "C" fn IoSetDependency(
     dependent: *mut DEVICE_OBJECT,
     provider: *mut DEVICE_OBJECT,
     flags: u32,
@@ -114,7 +114,7 @@ pub unsafe extern "C" fn IoSetDependency(
 
 /// Whether the device `pdo` waits for a device it depends on: one that
 /// no device has been bound to yet, or one that is not started.
-pub fn blocked(pdo: usize) -> bool {
+pub(crate) fn blocked(pdo: usize) -> bool {
     let providers = DEPENDENCIES.lock().providers(pdo);
     providers.into_iter().any(|provider| match provider {
         None => true,
@@ -123,7 +123,7 @@ pub fn blocked(pdo: usize) -> bool {
 }
 
 /// The device `pdo` is gone.
-pub fn forget(pdo: usize) {
+pub(crate) fn forget(pdo: usize) {
     DEPENDENCIES.lock().forget(pdo);
 }
 
@@ -132,7 +132,7 @@ pub fn forget(pdo: usize) {
 ///
 /// # Safety
 /// Both arguments are null or live `DEVICE_OBJECT` pointers.
-pub unsafe extern "C" fn IoDuplicateDependency(
+pub(crate) unsafe extern "C" fn IoDuplicateDependency(
     source: *mut DEVICE_OBJECT,
     target: *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
@@ -154,7 +154,7 @@ pub unsafe extern "C" fn IoDuplicateDependency(
 ///
 /// # Safety
 /// Both arguments are null or live `DEVICE_OBJECT` pointers.
-pub unsafe extern "C" fn IoTestDependency(
+pub(crate) unsafe extern "C" fn IoTestDependency(
     dependent: *mut DEVICE_OBJECT,
     provider: *mut DEVICE_OBJECT,
     flags: u32,

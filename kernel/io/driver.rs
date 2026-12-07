@@ -24,7 +24,7 @@ const DRIVER_EXT_MAGIC: u64 = 0x4E4B_4452_5645_5854; // "NKDRVEXT"
 /// so the image stays mapped until the final OB reference on `DRIVER_OBJECT`
 /// drops (e.g. after all pending-delete `DEVICE_OBJECT`s and open `FILE_OBJECT`s
 /// finish `IRP_MJ_CLOSE`).
-pub struct NkDriverExt {
+pub(crate) struct NkDriverExt {
     magic: u64,
     image: UnsafeCell<Option<Image>>,
 }
@@ -34,7 +34,7 @@ pub struct NkDriverExt {
 unsafe impl Sync for NkDriverExt {}
 
 /// Aligned byte size of [`NkDriverExt`] registered as `DRIVER_TYPE`'s `own_front`.
-pub const DRIVER_EXT_FRONT: usize = size_of::<NkDriverExt>().next_multiple_of(16);
+pub(crate) const DRIVER_EXT_FRONT: usize = size_of::<NkDriverExt>().next_multiple_of(16);
 
 /// Attach `image` to `body`'s [`NkDriverExt`] prefix so `driver::deleted` owns
 /// unloading it when the final OB reference drops.
@@ -95,7 +95,7 @@ struct Record {
 static DRIVERS: SpinLock<Vec<Record>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 #[derive(Debug)]
-pub enum DriverError {
+pub(crate) enum DriverError {
     Load(LoadError),
     NoMemory,
     /// The driver object could not be named `\Driver\<service>`.
@@ -160,7 +160,7 @@ fn alloc_driver_name_strings(
 }
 
 /// The running driver of the service `name`, if it is running.
-pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
+pub(crate) fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
     DRIVERS
         .lock()
         .iter()
@@ -176,7 +176,7 @@ pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
 
 /// Load a demand-started driver service (e.g. `condrv.sys` via
 /// `NtSetSystemInformation(132 /* SystemConsoleInformation */)`).
-pub fn load_demand_service(
+pub(crate) fn load_demand_service(
     service_name: &str,
     path: &str,
     rq: &crate::svc::capture::Requestor<'_>,
@@ -226,7 +226,7 @@ static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> =
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`.
 #[inline]
-pub unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
+pub(crate) unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
     // SAFETY: per the contract; `DRIVER_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*driver)
@@ -240,7 +240,7 @@ pub unsafe fn set_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT`.
 #[inline]
-pub unsafe fn clear_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
+pub(crate) unsafe fn clear_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
     // SAFETY: per the contract; `DRIVER_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*driver)
@@ -253,7 +253,7 @@ pub unsafe fn clear_driver_flags(driver: *mut DRIVER_OBJECT, bits: u32) {
 /// or re-invoke its `DriverEntry` in the caller's session context if it is
 /// already loaded (as Windows does when `smss.exe` initializes Session 1+ with
 /// `\SystemRoot\System32\win32k.sys`).
-pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
+pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     let leaf = path.rsplit('\\').next().unwrap_or(path);
     if leaf.is_empty() {
         return STATUS_INVALID_PARAMETER;
@@ -290,10 +290,10 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` and `reg`
         // live through the SEH-guarded call.
         let status = unsafe {
-            seh::call(
+            seh::call_base(
                 entry_addr as usize,
                 [obj.as_ptr().addr(), (&raw mut reg).addr(), 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
+                Unhandled::SystemThread,
             ) as u32 as NTSTATUS
         };
         if !nt_success(status)
@@ -363,10 +363,10 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
 
     // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call.
     let status = unsafe {
-        seh::call(
+        seh::call_base(
             entry_addr as usize,
             [object.addr(), (&raw mut reg).addr(), 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
+            Unhandled::SystemThread,
         ) as u32 as NTSTATUS
     };
     if nt_success(status) {
@@ -549,10 +549,10 @@ pub(super) fn load(
         // too when a driver started the service (`ZwLoadDriver`):
         // Windows would search that driver's frames for a handler, NK
         // stops the system.
-        seh::call(
+        seh::call_base(
             entry_addr,
             [object.addr(), (&raw mut registry).addr(), 0, 0],
-            &Guard::Base(Unhandled::SystemThread),
+            Unhandled::SystemThread,
         ) as u32 as NTSTATUS
     };
     if !nt_success(status) {
@@ -611,7 +611,7 @@ pub(super) fn load(
 /// It has no image and no service key; `setup` gives it its dispatch
 /// routines and its `AddDevice`, as an entry point would. Found by its
 /// name like any running driver ([`running`]).
-pub fn builtin(
+pub(crate) fn builtin(
     name: &str,
     setup: impl FnOnce(*mut DRIVER_OBJECT),
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
@@ -620,7 +620,7 @@ pub fn builtin(
 
 /// [`builtin`] for a driver object in the directory `prefix` names:
 /// `\FileSystem\` for the kernel's own file system (`io::raw`).
-pub fn builtin_in(
+pub(crate) fn builtin_in(
     prefix: &str,
     name: &str,
     setup: impl FnOnce(*mut DRIVER_OBJECT),
@@ -691,7 +691,7 @@ static ANON_DRIVER_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 /// `driver_name` is null or a readable `UNICODE_STRING`; `initialization_function`
 /// is a valid `DRIVER_INITIALIZE` function pointer.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateDriver(
+pub(crate) unsafe extern "C" fn IoCreateDriver(
     driver_name: *const UNICODE_STRING,
     initialization_function: Option<DRIVER_INITIALIZE>,
 ) -> NTSTATUS {
@@ -838,7 +838,7 @@ pub unsafe extern "C" fn IoCreateDriver(
 /// # Safety
 /// `driver_object` is a live `DRIVER_OBJECT` whose devices have been deleted.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoDeleteDriver(driver_object: *mut DRIVER_OBJECT) {
+pub(crate) unsafe extern "C" fn IoDeleteDriver(driver_object: *mut DRIVER_OBJECT) {
     if driver_object.is_null() {
         return;
     }
@@ -861,7 +861,7 @@ pub unsafe extern "C" fn IoDeleteDriver(driver_object: *mut DRIVER_OBJECT) {
 #[cfg(feature = "selftest")]
 /// Take a driver made by [`builtin`] away again. Its devices are gone:
 /// the caller deleted them.
-pub fn remove_builtin(object: *mut DRIVER_OBJECT) {
+pub(crate) fn remove_builtin(object: *mut DRIVER_OBJECT) {
     let record = {
         let mut drivers = DRIVERS.lock();
         let Some(index) = drivers
@@ -981,9 +981,9 @@ pub(super) fn unload(mut claim: UnloadClaim) -> Result<(), &'static str> {
     // pending reinit registrations so they neither run after unload nor pin
     // `object`.
     let leftover = unsafe {
-        let _ = claim
-            .routine
-            .call((object,), &Guard::Base(Unhandled::SystemThread));
+        if let Some(addr) = claim.routine.addr() {
+            let _ = seh::call_base(addr, [object.addr(), 0, 0, 0], Unhandled::SystemThread);
+        }
         drain_reinitialize(object);
         !(*object).DeviceObject.is_null()
     };
@@ -1120,7 +1120,7 @@ const DRIVER_REGKEY_SHARED_PERSISTENT_STATE: u32 = 2;
 /// # Safety
 /// `driver_object` is a live driver object; `driver_reg_key` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoOpenDriverRegistryKey(
+pub(crate) unsafe extern "C" fn IoOpenDriverRegistryKey(
     driver_object: *mut DRIVER_OBJECT,
     reg_key_type: u32,
     desired_access: u32,
@@ -1175,7 +1175,7 @@ pub unsafe extern "C" fn IoOpenDriverRegistryKey(
 /// `driver_object` is a live driver object; `full_path_information` is
 /// writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoQueryFullDriverPath(
+pub(crate) unsafe extern "C" fn IoQueryFullDriverPath(
     driver_object: *mut DRIVER_OBJECT,
     full_path_information: *mut UNICODE_STRING,
 ) -> NTSTATUS {
@@ -1239,7 +1239,7 @@ pub unsafe extern "C" fn IoQueryFullDriverPath(
 /// `driver` is a live driver object with its extension; `extension` is
 /// writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoAllocateDriverObjectExtension(
+pub(crate) unsafe extern "C" fn IoAllocateDriverObjectExtension(
     driver: *mut DRIVER_OBJECT,
     id: *mut c_void,
     size: u32,
@@ -1287,7 +1287,7 @@ pub unsafe extern "C" fn IoAllocateDriverObjectExtension(
 /// # Safety
 /// `driver` is a live driver object with its extension.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoGetDriverObjectExtension(
+pub(crate) unsafe extern "C" fn IoGetDriverObjectExtension(
     driver: *mut DRIVER_OBJECT,
     id: *mut c_void,
 ) -> *mut c_void {
@@ -1315,7 +1315,7 @@ pub unsafe extern "C" fn IoGetDriverObjectExtension(
 ///
 /// # Safety
 /// `body` is a driver object nothing refers to any more.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; each block came from
     // `IoAllocateDriverObjectExtension`, `alloc_driver_name_strings`, or
     // `attach_image`. A driver object made without an extension or image has
@@ -1385,7 +1385,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 
 impl DriverError {
     /// The status Windows' `ZwLoadDriver` gives for it.
-    pub fn status(&self) -> NTSTATUS {
+    pub(crate) fn status(&self) -> NTSTATUS {
         match self {
             Self::Load(error) => error.status(),
             Self::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
@@ -1487,7 +1487,7 @@ unsafe fn register_reinitialize(
 /// `driver` is a live driver object; `routine` is a
 /// `DRIVER_REINITIALIZE` routine of that driver.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoRegisterBootDriverReinitialization(
+pub(crate) unsafe extern "C" fn IoRegisterBootDriverReinitialization(
     driver: *mut DRIVER_OBJECT,
     routine: usize,
     context: usize,
@@ -1505,7 +1505,7 @@ pub unsafe extern "C" fn IoRegisterBootDriverReinitialization(
 /// `driver` is a live driver object; `routine` is a
 /// `DRIVER_REINITIALIZE` routine of that driver.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoRegisterDriverReinitialization(
+pub(crate) unsafe extern "C" fn IoRegisterDriverReinitialization(
     driver: *mut DRIVER_OBJECT,
     routine: usize,
     context: usize,
@@ -1601,7 +1601,7 @@ fn check_reinitialize_range(base: u64, end: u64) -> usize {
 /// Call the routines boot drivers registered for reinitialisation, in
 /// the order registered, those registered meanwhile included, and close
 /// the queue.
-pub fn reinitialize_boot_drivers() {
+pub(crate) fn reinitialize_boot_drivers() {
     loop {
         let next = {
             let mut queues = REINITIALIZE.lock();
@@ -1624,7 +1624,7 @@ pub fn reinitialize_boot_drivers() {
 /// the system has finished starting. A routine registered while the
 /// queue is being called waits for the next point (NK's choice: the
 /// documentation promises only "later").
-pub fn reinitialize_drivers() {
+pub(crate) fn reinitialize_drivers() {
     let due = core::mem::take(&mut REINITIALIZE.lock().later);
     for entry in due {
         // SAFETY: out of the queue.

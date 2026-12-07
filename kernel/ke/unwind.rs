@@ -42,7 +42,7 @@ const MAX_FRAMES: usize = 4096;
 
 /// One frame of a walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Frame {
+pub(crate) struct Frame {
     /// Where the frame resumes: a return address, or the instruction an
     /// interrupt stopped at.
     pub pc: u64,
@@ -57,7 +57,7 @@ pub struct Frame {
 
 /// Why a walk stopped before the end of the stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WalkError {
+pub(crate) enum WalkError {
     /// A program counter that is in no loaded image.
     NoImage { pc: u64 },
     /// Code that is waiting for a call to return and has no unwind
@@ -115,7 +115,7 @@ pub(super) fn stacks() -> Stacks {
 
 /// The stack `address` is on, if code on this processor can be
 /// running on it right now.
-pub fn stack_holding(address: u64) -> Option<StackBounds> {
+pub(crate) fn stack_holding(address: u64) -> Option<StackBounds> {
     stacks()
         .into_iter()
         .flatten()
@@ -148,7 +148,7 @@ pub(super) unsafe fn read_slot(stacks: &Stacks, address: u64) -> Option<u64> {
 /// `start` is a capture, or the registers of code an interrupt stopped
 /// (`interrupted`); the frames it describes must still be live: call
 /// this from the function that captured, or from one it calls.
-pub fn walk(
+pub(crate) fn walk(
     start: &Regs,
     interrupted: bool,
     mut visit: impl FnMut(&Frame),
@@ -212,7 +212,7 @@ pub fn walk(
 /// `back_trace_hash` is null or writable.
 #[allow(non_snake_case)]
 #[inline(never)]
-pub unsafe extern "C" fn RtlCaptureStackBackTrace(
+pub(crate) unsafe extern "C" fn RtlCaptureStackBackTrace(
     frames_to_skip: u32,
     frames_to_capture: u32,
     back_trace: *mut *mut core::ffi::c_void,
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn RtlCaptureStackBackTrace(
 /// that serialises a minidump header for live kernel dump telemetry. NK writes
 /// no crash dumps, so this returns 0 bytes captured.
 #[allow(non_snake_case, clippy::too_many_arguments)]
-pub extern "C" fn KeCapturePersistentThreadState(
+pub(crate) extern "C" fn KeCapturePersistentThreadState(
     _context: *mut core::ffi::c_void,
     _thread: *mut crate::ke::thread::Thread,
     _bugcheck_code: u32,

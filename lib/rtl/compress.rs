@@ -5,8 +5,8 @@
 //! `RtlGetCompressionWorkSpaceSize`, `RtlCompressBuffer`,
 //! `RtlDecompressBuffer{,Ex,Ex2}`, and `RtlDecompressFragment{,Ex}` exports.
 
-use alloc::vec;
 use alloc::vec::Vec;
+use nk_pod::{ByteSink, ByteSource};
 
 /// No compression.
 pub const COMPRESSION_FORMAT_NONE: u16 = 0x0000;
@@ -91,6 +91,21 @@ pub fn compress_buffer(
     dst: &mut [u8],
     chunk_size: u32,
 ) -> Result<CompressOutcome, CompressError> {
+    compress_buffer_io(format_and_engine, src, dst, chunk_size)
+}
+
+/// Compress `src` into `dst` directly over index-based [`ByteSource`] /
+/// [`ByteSink`] views (zero staging copies for foreign kernel buffers).
+pub fn compress_buffer_io<S, D>(
+    format_and_engine: u16,
+    src: &S,
+    dst: &mut D,
+    chunk_size: u32,
+) -> Result<CompressOutcome, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     let format = format_and_engine & COMPRESSION_FORMAT_MASK;
     let engine = format_and_engine & COMPRESSION_ENGINE_MASK;
     if format < COMPRESSION_FORMAT_LZNT1 {
@@ -130,6 +145,22 @@ pub fn decompress_buffer(
     dst: &mut [u8],
     chunk_size: u32,
 ) -> Result<usize, CompressError> {
+    decompress_buffer_io(format, src, dst, chunk_size)
+}
+
+/// Decompress `src` into `dst` directly over index-based [`ByteSource`] /
+/// [`ByteSink`] views with zero heap allocation (matching Windows paging-read
+/// semantics).
+pub fn decompress_buffer_io<S, D>(
+    format: u16,
+    src: &S,
+    dst: &mut D,
+    chunk_size: u32,
+) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     let fmt = format & COMPRESSION_FORMAT_MASK;
     if fmt < COMPRESSION_FORMAT_LZNT1 {
         return Err(CompressError::InvalidParameter);
@@ -154,6 +185,22 @@ pub fn decompress_fragment(
     fragment_offset: u32,
     chunk_size: u32,
 ) -> Result<usize, CompressError> {
+    decompress_fragment_io(format, src, dst, fragment_offset, chunk_size)
+}
+
+/// Decompress a sub-range starting at `fragment_offset` directly over
+/// index-based [`ByteSource`] / [`ByteSink`] views.
+pub fn decompress_fragment_io<S, D>(
+    format: u16,
+    src: &S,
+    dst: &mut D,
+    fragment_offset: u32,
+    chunk_size: u32,
+) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     let fmt = format & COMPRESSION_FORMAT_MASK;
     if fmt < COMPRESSION_FORMAT_LZNT1 {
         return Err(CompressError::InvalidParameter);
@@ -176,7 +223,7 @@ pub fn decompress_fragment(
             }
             const MAX_FRAGMENT_DECOMPRESS: usize = 64 * 1024 * 1024;
             let need = frag_off
-                .checked_add(dst.len())
+                .checked_add(dst.cap())
                 .ok_or(CompressError::InvalidParameter)?;
             if need > MAX_FRAGMENT_DECOMPRESS {
                 return Err(CompressError::InsufficientResources);
@@ -186,17 +233,21 @@ pub fn decompress_fragment(
                 .map_err(|_| CompressError::InsufficientResources)?;
             full.resize(need, 0);
             let produced = match fmt {
-                COMPRESSION_FORMAT_XPRESS => xpress_lz_decompress_inner(src, &mut full, true)?,
+                COMPRESSION_FORMAT_XPRESS => {
+                    xpress_lz_decompress_inner(src, full.as_mut_slice(), true)?
+                }
                 COMPRESSION_FORMAT_XPRESS_HUFF => {
-                    xpress_huff_decompress_inner(src, &mut full, true)?
+                    xpress_huff_decompress_inner(src, full.as_mut_slice(), true)?
                 }
                 _ => unreachable!(),
             };
             if frag_off >= produced {
                 return Ok(0);
             }
-            let copy = (produced - frag_off).min(dst.len());
-            dst[..copy].copy_from_slice(&full[frag_off..frag_off + copy]);
+            let copy = (produced - frag_off).min(dst.cap());
+            if !dst.put_at(0, &full[frag_off..frag_off + copy]) {
+                return Err(CompressError::BadBuffer);
+            }
             Ok(copy)
         }
         _ => Err(CompressError::UnsupportedCompression),
@@ -323,51 +374,68 @@ fn lznt1_compress_chunk(chunk: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(out_pos)
 }
 
-fn lznt1_compress(
-    src: &[u8],
-    dst: &mut [u8],
+fn lznt1_compress<S, D>(
+    src: &S,
+    dst: &mut D,
     chunk_size: usize,
-) -> Result<CompressOutcome, CompressError> {
-    if src.is_empty() {
+) -> Result<CompressOutcome, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSink + ?Sized,
+{
+    let src_len = src.len();
+    if src_len == 0 {
         return Ok(CompressOutcome {
             written: 0,
             all_zeros: false,
         });
     }
-    let all_zeros = src.iter().all(|&b| b == 0);
+    let mut all_zeros = true;
     let mut dst_pos = 0usize;
+    let mut in_pos = 0usize;
+    let mut chunk_buf = [0u8; DEFAULT_CHUNK_SIZE];
     let mut tmp = [0u8; DEFAULT_CHUNK_SIZE];
 
-    for chunk in src.chunks(chunk_size) {
-        let compressed = lznt1_compress_chunk(chunk, &mut tmp[..chunk.len().saturating_sub(1)]);
+    while in_pos < src_len {
+        let take = (src_len - in_pos).min(chunk_size);
+        let chunk = &mut chunk_buf[..take];
+        if !src.copy_at(in_pos, chunk) {
+            return Err(CompressError::BadBuffer);
+        }
+        in_pos += take;
+        if all_zeros && chunk.iter().any(|&b| b != 0) {
+            all_zeros = false;
+        }
+        let compressed = lznt1_compress_chunk(chunk, &mut tmp[..take.saturating_sub(1)]);
         if let Some(clen) = compressed
             && clen > 0
-            && clen < chunk.len()
+            && clen < take
         {
-            if dst_pos + 2 + clen > dst.len() {
+            if dst_pos + 2 + clen > dst.cap() {
                 return Err(CompressError::BufferTooSmall);
             }
             let header: u16 = 0xB000 | ((clen - 1) as u16);
-            dst[dst_pos..dst_pos + 2].copy_from_slice(&header.to_le_bytes());
-            dst[dst_pos + 2..dst_pos + 2 + clen].copy_from_slice(&tmp[..clen]);
+            if !dst.put_u16_le(dst_pos, header) || !dst.put_at(dst_pos + 2, &tmp[..clen]) {
+                return Err(CompressError::BufferTooSmall);
+            }
             dst_pos += 2 + clen;
         } else {
             // Uncompressed chunk.
-            if dst_pos + 2 + chunk.len() > dst.len() {
+            if dst_pos + 2 + take > dst.cap() {
                 return Err(CompressError::BufferTooSmall);
             }
-            let header: u16 = 0x3000 | ((chunk.len() - 1) as u16);
-            dst[dst_pos..dst_pos + 2].copy_from_slice(&header.to_le_bytes());
-            dst[dst_pos + 2..dst_pos + 2 + chunk.len()].copy_from_slice(chunk);
-            dst_pos += 2 + chunk.len();
+            let header: u16 = 0x3000 | ((take - 1) as u16);
+            if !dst.put_u16_le(dst_pos, header) || !dst.put_at(dst_pos + 2, chunk) {
+                return Err(CompressError::BufferTooSmall);
+            }
+            dst_pos += 2 + take;
         }
     }
 
     // Trailing 0x0000 terminator when space permits (not counted in written size,
     // matching Windows RtlCompressBuffer for NTFS cluster-padded compression units).
-    if dst_pos + 2 <= dst.len() {
-        dst[dst_pos] = 0;
-        dst[dst_pos + 1] = 0;
+    if dst_pos + 2 <= dst.cap() {
+        let _ = dst.put_u16_le(dst_pos, 0);
     }
 
     Ok(CompressOutcome {
@@ -431,12 +499,20 @@ fn lznt1_decompress_chunk(
     Ok(out_pos)
 }
 
-fn lznt1_decompress(src: &[u8], dst: &mut [u8], chunk_size: usize) -> Result<usize, CompressError> {
+fn lznt1_decompress<S, D>(src: &S, dst: &mut D, chunk_size: usize) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSink + ?Sized,
+{
     let mut in_pos = 0usize;
     let mut out_pos = 0usize;
+    let src_len = src.len();
+    let dst_cap = dst.cap();
+    let mut payload_buf = [0u8; DEFAULT_CHUNK_SIZE];
+    let mut out_buf = [0u8; DEFAULT_CHUNK_SIZE];
 
-    while in_pos + 2 <= src.len() {
-        let header = u16::from_le_bytes([src[in_pos], src[in_pos + 1]]);
+    while in_pos + 2 <= src_len {
+        let header = src.get_u16_le(in_pos).ok_or(CompressError::BadBuffer)?;
         in_pos += 2;
         if header == 0 {
             break;
@@ -447,33 +523,47 @@ fn lznt1_decompress(src: &[u8], dst: &mut [u8], chunk_size: usize) -> Result<usi
         }
         let is_compressed = (header & 0x8000) != 0;
         let payload_len = ((header & 0x0FFF) as usize) + 1;
-        if in_pos + payload_len > src.len() {
+        if in_pos + payload_len > src_len {
             return Err(CompressError::BadBuffer);
         }
-        let payload = &src[in_pos..in_pos + payload_len];
+        let payload = &mut payload_buf[..payload_len];
+        if !src.copy_at(in_pos, payload) {
+            return Err(CompressError::BadBuffer);
+        }
         in_pos += payload_len;
 
+        let room = (dst_cap - out_pos).min(chunk_size);
         let produced =
-            lznt1_decompress_chunk(payload, is_compressed, &mut dst[out_pos..], chunk_size)?;
+            lznt1_decompress_chunk(payload, is_compressed, &mut out_buf[..room], chunk_size)?;
+        if !dst.put_at(out_pos, &out_buf[..produced]) {
+            return Err(CompressError::BadBuffer);
+        }
         out_pos += produced;
     }
 
     Ok(out_pos)
 }
 
-fn lznt1_decompress_fragment(
-    src: &[u8],
-    dst: &mut [u8],
+fn lznt1_decompress_fragment<S, D>(
+    src: &S,
+    dst: &mut D,
     frag_off: usize,
     chunk_size: usize,
-) -> Result<usize, CompressError> {
+) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSink + ?Sized,
+{
     let mut in_pos = 0usize;
     let mut logical_pos = 0usize;
     let mut written = 0usize;
+    let src_len = src.len();
+    let dst_cap = dst.cap();
+    let mut payload_buf = [0u8; DEFAULT_CHUNK_SIZE];
     let mut scratch = [0u8; DEFAULT_CHUNK_SIZE];
 
-    while in_pos + 2 <= src.len() && written < dst.len() {
-        let header = u16::from_le_bytes([src[in_pos], src[in_pos + 1]]);
+    while in_pos + 2 <= src_len && written < dst_cap {
+        let header = src.get_u16_le(in_pos).ok_or(CompressError::BadBuffer)?;
         in_pos += 2;
         if header == 0 {
             break;
@@ -484,10 +574,13 @@ fn lznt1_decompress_fragment(
         }
         let is_compressed = (header & 0x8000) != 0;
         let payload_len = ((header & 0x0FFF) as usize) + 1;
-        if in_pos + payload_len > src.len() {
+        if in_pos + payload_len > src_len {
             return Err(CompressError::BadBuffer);
         }
-        let payload = &src[in_pos..in_pos + payload_len];
+        let payload = &mut payload_buf[..payload_len];
+        if !src.copy_at(in_pos, payload) {
+            return Err(CompressError::BadBuffer);
+        }
         in_pos += payload_len;
 
         let produced = lznt1_decompress_chunk(
@@ -500,9 +593,10 @@ fn lznt1_decompress_fragment(
         if chunk_end > frag_off {
             let start_in_chunk = frag_off.saturating_sub(logical_pos);
             let avail = produced - start_in_chunk;
-            let take = avail.min(dst.len() - written);
-            dst[written..written + take]
-                .copy_from_slice(&scratch[start_in_chunk..start_in_chunk + take]);
+            let take = avail.min(dst_cap - written);
+            if !dst.put_at(written, &scratch[start_in_chunk..start_in_chunk + take]) {
+                return Err(CompressError::BadBuffer);
+            }
             written += take;
         }
         logical_pos = chunk_end;
@@ -515,11 +609,16 @@ fn lznt1_decompress_fragment(
 // XPRESS Plain LZ77 (MS-XCA section 2.3 / 2.4)
 // ---------------------------------------------------------------------------
 
-fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError> {
+fn xpress_lz_compress<S, D>(src: &S, dst: &mut D) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     let n = src.len();
     if n == 0 {
         return Ok(0);
     }
+    let dst_cap = dst.cap();
     let mut head = [u32::MAX; 4096];
     let mut pos = 0usize;
     let mut out_pos = 0usize;
@@ -532,11 +631,13 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
     macro_rules! ensure_indicator {
         () => {
             if indicator_bits == 0 {
-                if out_pos + 4 > dst.len() {
+                if out_pos + 4 > dst_cap {
                     return Err(CompressError::BufferTooSmall);
                 }
                 indicator_pos = out_pos;
-                dst[out_pos..out_pos + 4].fill(0);
+                if !dst.put_u32_le(out_pos, 0) {
+                    return Err(CompressError::BufferTooSmall);
+                }
                 out_pos += 4;
                 indicator = 0;
                 indicator_bits = 32;
@@ -548,8 +649,8 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
         ($bit:expr) => {
             indicator = (indicator << 1) | ($bit & 1);
             indicator_bits -= 1;
-            if indicator_bits == 0 {
-                dst[indicator_pos..indicator_pos + 4].copy_from_slice(&indicator.to_le_bytes());
+            if indicator_bits == 0 && !dst.put_u32_le(indicator_pos, indicator) {
+                return Err(CompressError::BufferTooSmall);
             }
         };
     }
@@ -560,7 +661,10 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
         let mut best_len = 0usize;
         let mut best_off = 0usize;
         if pos > 0 && pos + 3 <= n {
-            let h = hash3(src[pos], src[pos + 1], src[pos + 2]) & 4095;
+            let b0 = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+            let b1 = src.get_u8(pos + 1).ok_or(CompressError::BadBuffer)?;
+            let b2 = src.get_u8(pos + 2).ok_or(CompressError::BadBuffer)?;
+            let h = hash3(b0, b1, b2) & 4095;
             let prev = head[h];
             head[h] = pos as u32;
             let max_off = pos.min(8192);
@@ -573,7 +677,7 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
                     continue;
                 }
                 let mut mlen = 0usize;
-                while mlen < max_len && src[cand + mlen] == src[pos + mlen] {
+                while mlen < max_len && src.get_u8(cand + mlen) == src.get_u8(pos + mlen) {
                     mlen += 1;
                 }
                 if mlen >= 3 && mlen > best_len {
@@ -582,7 +686,10 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
                 }
             }
         } else if pos + 3 <= n {
-            let h = hash3(src[pos], src[pos + 1], src[pos + 2]) & 4095;
+            let b0 = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+            let b1 = src.get_u8(pos + 1).ok_or(CompressError::BadBuffer)?;
+            let b2 = src.get_u8(pos + 2).ok_or(CompressError::BadBuffer)?;
+            let h = hash3(b0, b1, b2) & 4095;
             head[h] = pos as u32;
         }
 
@@ -591,50 +698,61 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
             let len_minus_3 = best_len - 3;
             let low_len = len_minus_3.min(7) as u16;
             let tok: u16 = (((best_off - 1) as u16) << 3) | low_len;
-            if out_pos + 2 > dst.len() {
+            if out_pos + 2 > dst_cap {
                 return Err(CompressError::BufferTooSmall);
             }
-            dst[out_pos..out_pos + 2].copy_from_slice(&tok.to_le_bytes());
+            if !dst.put_u16_le(out_pos, tok) {
+                return Err(CompressError::BufferTooSmall);
+            }
             out_pos += 2;
 
             if len_minus_3 >= 7 {
                 let rem = len_minus_3 - 7;
                 let nib = rem.min(15) as u8;
                 if let Some(np) = nibble_pos.take() {
-                    dst[np] |= nib << 4;
-                } else {
-                    if out_pos >= dst.len() {
+                    let prev = dst.get_u8(np).ok_or(CompressError::BufferTooSmall)?;
+                    if !dst.put_u8(np, prev | (nib << 4)) {
                         return Err(CompressError::BufferTooSmall);
                     }
-                    dst[out_pos] = nib;
+                } else {
+                    if out_pos >= dst_cap {
+                        return Err(CompressError::BufferTooSmall);
+                    }
+                    if !dst.put_u8(out_pos, nib) {
+                        return Err(CompressError::BufferTooSmall);
+                    }
                     nibble_pos = Some(out_pos);
                     out_pos += 1;
                 }
                 if rem >= 15 {
                     let rem2 = rem - 15;
                     if rem2 < 255 {
-                        if out_pos >= dst.len() {
+                        if out_pos >= dst_cap {
                             return Err(CompressError::BufferTooSmall);
                         }
-                        dst[out_pos] = rem2 as u8;
+                        if !dst.put_u8(out_pos, rem2 as u8) {
+                            return Err(CompressError::BufferTooSmall);
+                        }
                         out_pos += 1;
                     } else if len_minus_3 <= u16::MAX as usize {
-                        if out_pos + 3 > dst.len() {
+                        if out_pos + 3 > dst_cap {
                             return Err(CompressError::BufferTooSmall);
                         }
-                        dst[out_pos] = 255;
-                        dst[out_pos + 1..out_pos + 3]
-                            .copy_from_slice(&(len_minus_3 as u16).to_le_bytes());
+                        if !dst.put_u8(out_pos, 255)
+                            || !dst.put_u16_le(out_pos + 1, len_minus_3 as u16)
+                        {
+                            return Err(CompressError::BufferTooSmall);
+                        }
                         out_pos += 3;
                     } else {
-                        if out_pos + 7 > dst.len() {
+                        if out_pos + 7 > dst_cap {
                             return Err(CompressError::BufferTooSmall);
                         }
-                        dst[out_pos] = 255;
-                        dst[out_pos + 1] = 0;
-                        dst[out_pos + 2] = 0;
-                        dst[out_pos + 3..out_pos + 7]
-                            .copy_from_slice(&(len_minus_3 as u32).to_le_bytes());
+                        if !dst.put_at(out_pos, &[255, 0, 0])
+                            || !dst.put_u32_le(out_pos + 3, len_minus_3 as u32)
+                        {
+                            return Err(CompressError::BufferTooSmall);
+                        }
                         out_pos += 7;
                     }
                 }
@@ -642,10 +760,13 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
             pos += best_len;
         } else {
             push_bit!(0);
-            if out_pos >= dst.len() {
+            if out_pos >= dst_cap {
                 return Err(CompressError::BufferTooSmall);
             }
-            dst[out_pos] = src[pos];
+            let b = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+            if !dst.put_u8(out_pos, b) {
+                return Err(CompressError::BufferTooSmall);
+            }
             out_pos += 1;
             pos += 1;
         }
@@ -653,22 +774,34 @@ fn xpress_lz_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError
 
     if indicator_bits > 0 {
         indicator <<= indicator_bits;
-        dst[indicator_pos..indicator_pos + 4].copy_from_slice(&indicator.to_le_bytes());
+        if !dst.put_u32_le(indicator_pos, indicator) {
+            return Err(CompressError::BufferTooSmall);
+        }
     }
 
     Ok(out_pos)
 }
 
-fn xpress_lz_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError> {
+fn xpress_lz_decompress<S, D>(src: &S, dst: &mut D) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     xpress_lz_decompress_inner(src, dst, false)
 }
 
-fn xpress_lz_decompress_inner(
-    src: &[u8],
-    dst: &mut [u8],
+fn xpress_lz_decompress_inner<S, D>(
+    src: &S,
+    dst: &mut D,
     allow_prefix: bool,
-) -> Result<usize, CompressError> {
-    if src.is_empty() || (allow_prefix && dst.is_empty()) {
+) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
+    let src_len = src.len();
+    let dst_cap = dst.cap();
+    if src_len == 0 || (allow_prefix && dst_cap == 0) {
         return Ok(0);
     }
     let mut in_pos = 0usize;
@@ -677,20 +810,12 @@ fn xpress_lz_decompress_inner(
     let mut bits_left = 0u32;
     let mut saved_nibble: Option<u8> = None;
 
-    while in_pos < src.len() {
-        if allow_prefix && out_pos >= dst.len() {
+    while in_pos < src_len {
+        if allow_prefix && out_pos >= dst_cap {
             break;
         }
         if bits_left == 0 {
-            if in_pos + 4 > src.len() {
-                return Err(CompressError::BadBuffer);
-            }
-            indicator = u32::from_le_bytes([
-                src[in_pos],
-                src[in_pos + 1],
-                src[in_pos + 2],
-                src[in_pos + 3],
-            ]);
+            indicator = src.get_u32_le(in_pos).ok_or(CompressError::BadBuffer)?;
             in_pos += 4;
             bits_left = 32;
         }
@@ -699,24 +824,21 @@ fn xpress_lz_decompress_inner(
         bits_left -= 1;
 
         if !is_match {
-            let Some(&b) = src.get(in_pos) else {
-                return Err(CompressError::BadBuffer);
-            };
-            if out_pos >= dst.len() {
+            let b = src.get_u8(in_pos).ok_or(CompressError::BadBuffer)?;
+            if out_pos >= dst_cap {
                 return if allow_prefix {
                     Ok(out_pos)
                 } else {
                     Err(CompressError::BadBuffer)
                 };
             }
-            dst[out_pos] = b;
+            if !dst.put_u8(out_pos, b) {
+                return Err(CompressError::BadBuffer);
+            }
             in_pos += 1;
             out_pos += 1;
         } else {
-            if in_pos + 2 > src.len() {
-                return Err(CompressError::BadBuffer);
-            }
-            let tok = u16::from_le_bytes([src[in_pos], src[in_pos + 1]]);
+            let tok = src.get_u16_le(in_pos).ok_or(CompressError::BadBuffer)?;
             in_pos += 2;
             let offset = ((tok >> 3) as usize) + 1;
             let mut length = (tok & 7) as usize;
@@ -724,36 +846,20 @@ fn xpress_lz_decompress_inner(
                 let nib = if let Some(hi) = saved_nibble.take() {
                     hi
                 } else {
-                    if in_pos >= src.len() {
-                        return Err(CompressError::BadBuffer);
-                    }
-                    let b = src[in_pos];
+                    let b = src.get_u8(in_pos).ok_or(CompressError::BadBuffer)?;
                     in_pos += 1;
                     saved_nibble = Some(b >> 4);
                     b & 0x0F
                 };
                 if nib == 15 {
-                    if in_pos >= src.len() {
-                        return Err(CompressError::BadBuffer);
-                    }
-                    let b = src[in_pos];
+                    let b = src.get_u8(in_pos).ok_or(CompressError::BadBuffer)?;
                     in_pos += 1;
                     if b == 255 {
-                        if in_pos + 2 > src.len() {
-                            return Err(CompressError::BadBuffer);
-                        }
-                        let mut full = u16::from_le_bytes([src[in_pos], src[in_pos + 1]]) as usize;
+                        let mut full =
+                            usize::from(src.get_u16_le(in_pos).ok_or(CompressError::BadBuffer)?);
                         in_pos += 2;
                         if full == 0 {
-                            if in_pos + 4 > src.len() {
-                                return Err(CompressError::BadBuffer);
-                            }
-                            full = u32::from_le_bytes([
-                                src[in_pos],
-                                src[in_pos + 1],
-                                src[in_pos + 2],
-                                src[in_pos + 3],
-                            ]) as usize;
+                            full = src.get_u32_le(in_pos).ok_or(CompressError::BadBuffer)? as usize;
                             in_pos += 4;
                         }
                         if full < 22 {
@@ -772,18 +878,23 @@ fn xpress_lz_decompress_inner(
                 return Err(CompressError::BadBuffer);
             }
             let copy = if allow_prefix {
-                length.min(dst.len() - out_pos)
+                length.min(dst_cap - out_pos)
             } else {
-                if length > dst.len() - out_pos {
+                if length > dst_cap - out_pos {
                     return Err(CompressError::BadBuffer);
                 }
                 length
             };
             for _ in 0..copy {
-                dst[out_pos] = dst[out_pos - offset];
+                let b = dst
+                    .get_u8(out_pos - offset)
+                    .ok_or(CompressError::BadBuffer)?;
+                if !dst.put_u8(out_pos, b) {
+                    return Err(CompressError::BadBuffer);
+                }
                 out_pos += 1;
             }
-            if allow_prefix && out_pos >= dst.len() {
+            if allow_prefix && out_pos >= dst_cap {
                 break;
             }
         }
@@ -800,8 +911,8 @@ const HUFF_SYMBOLS: usize = 512;
 const HUFF_MAX_BITS: usize = 15;
 const HUFF_CHUNK_SIZE: usize = 65536;
 
-struct HuffBitReader<'a> {
-    src: &'a [u8],
+struct HuffBitReader<'a, S: ByteSource + ?Sized> {
+    src: &'a S,
     pos: usize,
     reg: u32,
     extra: i32,
@@ -811,13 +922,10 @@ struct HuffBitReader<'a> {
     available_bits: i32,
 }
 
-impl<'a> HuffBitReader<'a> {
-    fn new(src: &'a [u8], start: usize) -> Result<Self, CompressError> {
-        if start + 4 > src.len() {
-            return Err(CompressError::BadBuffer);
-        }
-        let w0 = u32::from(u16::from_le_bytes([src[start], src[start + 1]]));
-        let w1 = u32::from(u16::from_le_bytes([src[start + 2], src[start + 3]]));
+impl<'a, S: ByteSource + ?Sized> HuffBitReader<'a, S> {
+    fn new(src: &'a S, start: usize) -> Result<Self, CompressError> {
+        let w0 = u32::from(src.get_u16_le(start).ok_or(CompressError::BadBuffer)?);
+        let w1 = u32::from(src.get_u16_le(start + 2).ok_or(CompressError::BadBuffer)?);
         Ok(Self {
             src,
             pos: start + 4,
@@ -848,16 +956,18 @@ impl<'a> HuffBitReader<'a> {
         self.extra -= bits as i32;
         self.available_bits -= bits as i32;
         if self.extra < 0 {
-            if self.pos + 2 <= self.src.len() {
-                let w = u32::from(u16::from_le_bytes([
-                    self.src[self.pos],
-                    self.src[self.pos + 1],
-                ]));
+            let src_len = self.src.len();
+            if self.pos + 2 <= src_len {
+                let w = u32::from(
+                    self.src
+                        .get_u16_le(self.pos)
+                        .ok_or(CompressError::BadBuffer)?,
+                );
                 self.pos += 2;
                 self.reg |= w << (-self.extra);
                 self.available_bits += 16;
-            } else if self.pos < self.src.len() {
-                let w = u32::from(self.src[self.pos]);
+            } else if self.pos < src_len {
+                let w = u32::from(self.src.get_u8(self.pos).ok_or(CompressError::BadBuffer)?);
                 self.pos += 1;
                 self.reg |= w << (-self.extra);
                 self.available_bits += 8;
@@ -869,35 +979,27 @@ impl<'a> HuffBitReader<'a> {
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, CompressError> {
-        if self.pos >= self.src.len() {
-            return Err(CompressError::BadBuffer);
-        }
-        let b = self.src[self.pos];
+        let b = self.src.get_u8(self.pos).ok_or(CompressError::BadBuffer)?;
         self.pos += 1;
         Ok(b)
     }
 
     #[inline]
     fn read_u16(&mut self) -> Result<u16, CompressError> {
-        if self.pos + 2 > self.src.len() {
-            return Err(CompressError::BadBuffer);
-        }
-        let v = u16::from_le_bytes([self.src[self.pos], self.src[self.pos + 1]]);
+        let v = self
+            .src
+            .get_u16_le(self.pos)
+            .ok_or(CompressError::BadBuffer)?;
         self.pos += 2;
         Ok(v)
     }
 
     #[inline]
     fn read_u32(&mut self) -> Result<u32, CompressError> {
-        if self.pos + 4 > self.src.len() {
-            return Err(CompressError::BadBuffer);
-        }
-        let v = u32::from_le_bytes([
-            self.src[self.pos],
-            self.src[self.pos + 1],
-            self.src[self.pos + 2],
-            self.src[self.pos + 3],
-        ]);
+        let v = self
+            .src
+            .get_u32_le(self.pos)
+            .ok_or(CompressError::BadBuffer)?;
         self.pos += 4;
         Ok(v)
     }
@@ -967,7 +1069,10 @@ impl HuffDecodeTable {
         })
     }
 
-    fn decode(&self, reader: &mut HuffBitReader<'_>) -> Result<u16, CompressError> {
+    fn decode<S: ByteSource + ?Sized>(
+        &self,
+        reader: &mut HuffBitReader<'_, S>,
+    ) -> Result<u16, CompressError> {
         let top15 = reader.peek(15);
         for bits in 1..=HUFF_MAX_BITS {
             let cnt = u32::from(self.count[bits]);
@@ -986,31 +1091,39 @@ impl HuffDecodeTable {
     }
 }
 
-fn xpress_huff_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError> {
+fn xpress_huff_decompress<S, D>(src: &S, dst: &mut D) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
     xpress_huff_decompress_inner(src, dst, false)
 }
 
-fn xpress_huff_decompress_inner(
-    src: &[u8],
-    dst: &mut [u8],
+fn xpress_huff_decompress_inner<S, D>(
+    src: &S,
+    dst: &mut D,
     allow_prefix: bool,
-) -> Result<usize, CompressError> {
-    if src.is_empty() || (allow_prefix && dst.is_empty()) {
+) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSource + ByteSink + ?Sized,
+{
+    let src_len = src.len();
+    let dst_cap = dst.cap();
+    if src_len == 0 || (allow_prefix && dst_cap == 0) {
         return Ok(0);
     }
     let mut in_pos = 0usize;
     let mut out_pos = 0usize;
 
-    while in_pos < src.len() {
-        if in_pos + 256 > src.len() {
+    while in_pos < src_len {
+        let mut header = [0u8; 256];
+        if !src.copy_at(in_pos, &mut header) {
             return Err(CompressError::BadBuffer);
         }
-        let header: &[u8; 256] = src[in_pos..in_pos + 256]
-            .try_into()
-            .map_err(|_| CompressError::BadBuffer)?;
-        let table = HuffDecodeTable::from_header(header)?;
+        let table = HuffDecodeTable::from_header(&header)?;
         let mut reader = HuffBitReader::new(src, in_pos + 256)?;
-        let chunk_end = (out_pos + HUFF_CHUNK_SIZE).min(dst.len());
+        let chunk_end = (out_pos + HUFF_CHUNK_SIZE).min(dst_cap);
 
         loop {
             let sym = table.decode(&mut reader)?;
@@ -1022,20 +1135,22 @@ fn xpress_huff_decompress_inner(
                         Err(CompressError::BadBuffer)
                     };
                 }
-                dst[out_pos] = sym as u8;
+                if !dst.put_u8(out_pos, sym as u8) {
+                    return Err(CompressError::BadBuffer);
+                }
                 out_pos += 1;
                 if out_pos == chunk_end {
                     break;
                 }
             } else {
                 let code = (sym - 256) as usize;
-                if code == 0 && out_pos == dst.len() {
+                if code == 0 && out_pos == dst_cap {
                     // Explicit EOF symbol 256.
                     break;
                 }
                 let off_bits = (code >> 4) as u32;
                 let mut length = code & 0x0F;
-                if code == 0 && reader.pos >= src.len() && reader.reg == 0 {
+                if code == 0 && reader.pos >= src_len && reader.reg == 0 {
                     // Explicit EOF symbol 256 at end of stream.
                     break;
                 }
@@ -1062,15 +1177,20 @@ fn xpress_huff_decompress_inner(
                     return Err(CompressError::BadBuffer);
                 }
                 let copy = if allow_prefix {
-                    length.min(dst.len() - out_pos)
+                    length.min(dst_cap - out_pos)
                 } else {
-                    if out_pos + length > dst.len() {
+                    if out_pos + length > dst_cap {
                         return Err(CompressError::BadBuffer);
                     }
                     length
                 };
                 for _ in 0..copy {
-                    dst[out_pos] = dst[out_pos - offset];
+                    let b = dst
+                        .get_u8(out_pos - offset)
+                        .ok_or(CompressError::BadBuffer)?;
+                    if !dst.put_u8(out_pos, b) {
+                        return Err(CompressError::BadBuffer);
+                    }
                     out_pos += 1;
                 }
                 if out_pos == chunk_end {
@@ -1079,7 +1199,7 @@ fn xpress_huff_decompress_inner(
             }
         }
         in_pos = reader.pos;
-        if out_pos == dst.len() {
+        if out_pos == dst_cap {
             break;
         }
     }
@@ -1087,35 +1207,41 @@ fn xpress_huff_decompress_inner(
     Ok(out_pos)
 }
 
-/// Bit writer matching MS-XCA's two-slot 16-bit LE bit buffer.
-struct HuffBitWriter {
-    buf: Vec<u8>,
+/// Bit writer matching MS-XCA's two-slot 16-bit LE bit buffer, streaming
+/// directly into a [`ByteSink`] with zero heap allocation.
+struct HuffBitWriter<'a, D: ByteSink + ?Sized> {
+    dst: &'a mut D,
+    pos: usize,
     reg: u32,
     bits: u32,
     slot0: usize,
     slot1: usize,
 }
 
-impl HuffBitWriter {
-    fn new(header: &[u8; 256]) -> Self {
-        let mut buf = Vec::with_capacity(512);
-        buf.extend_from_slice(header);
-        let slot0 = buf.len();
-        buf.extend_from_slice(&[0, 0]);
-        let slot1 = buf.len();
-        buf.extend_from_slice(&[0, 0]);
-        Self {
-            buf,
+impl<'a, D: ByteSink + ?Sized> HuffBitWriter<'a, D> {
+    fn new(dst: &'a mut D, start: usize, header: &[u8; 256]) -> Result<Self, CompressError> {
+        if start + 260 > dst.cap() {
+            return Err(CompressError::BufferTooSmall);
+        }
+        if !dst.put_at(start, header)
+            || !dst.put_u16_le(start + 256, 0)
+            || !dst.put_u16_le(start + 258, 0)
+        {
+            return Err(CompressError::BufferTooSmall);
+        }
+        Ok(Self {
+            dst,
+            pos: start + 260,
             reg: 0,
             bits: 0,
-            slot0,
-            slot1,
-        }
+            slot0: start + 256,
+            slot1: start + 258,
+        })
     }
 
-    fn write_bits(&mut self, val: u32, count: u32) {
+    fn write_bits(&mut self, val: u32, count: u32) -> Result<(), CompressError> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         // Per MS-XCA section 2.2.4, the decoder refills a 16-bit word only
         // when `extra < 0` (on the 17th bit, not the 16th). Flush a full
@@ -1123,10 +1249,15 @@ impl HuffBitWriter {
         // raw length bytes sit at the exact offset the decoder reads.
         if self.bits == 16 {
             let word = (self.reg & 0xFFFF) as u16;
-            self.buf[self.slot0..self.slot0 + 2].copy_from_slice(&word.to_le_bytes());
+            if !self.dst.put_u16_le(self.slot0, word) {
+                return Err(CompressError::BufferTooSmall);
+            }
             self.slot0 = self.slot1;
-            self.slot1 = self.buf.len();
-            self.buf.extend_from_slice(&[0, 0]);
+            self.slot1 = self.pos;
+            if !self.dst.put_u16_le(self.pos, 0) {
+                return Err(CompressError::BufferTooSmall);
+            }
+            self.pos += 2;
             self.bits = 0;
             self.reg = 0;
         }
@@ -1135,50 +1266,80 @@ impl HuffBitWriter {
         if self.bits > 16 {
             self.bits -= 16;
             let word = ((self.reg >> self.bits) & 0xFFFF) as u16;
-            self.buf[self.slot0..self.slot0 + 2].copy_from_slice(&word.to_le_bytes());
+            if !self.dst.put_u16_le(self.slot0, word) {
+                return Err(CompressError::BufferTooSmall);
+            }
             self.slot0 = self.slot1;
-            self.slot1 = self.buf.len();
-            self.buf.extend_from_slice(&[0, 0]);
+            self.slot1 = self.pos;
+            if !self.dst.put_u16_le(self.pos, 0) {
+                return Err(CompressError::BufferTooSmall);
+            }
+            self.pos += 2;
         }
+        Ok(())
     }
 
-    fn write_u8(&mut self, b: u8) {
-        self.buf.push(b);
+    fn write_u8(&mut self, b: u8) -> Result<(), CompressError> {
+        if !self.dst.put_u8(self.pos, b) {
+            return Err(CompressError::BufferTooSmall);
+        }
+        self.pos += 1;
+        Ok(())
     }
 
-    fn write_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+    fn write_u16(&mut self, v: u16) -> Result<(), CompressError> {
+        if !self.dst.put_u16_le(self.pos, v) {
+            return Err(CompressError::BufferTooSmall);
+        }
+        self.pos += 2;
+        Ok(())
     }
 
-    fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+    fn write_u32(&mut self, v: u32) -> Result<(), CompressError> {
+        if !self.dst.put_u32_le(self.pos, v) {
+            return Err(CompressError::BufferTooSmall);
+        }
+        self.pos += 4;
+        Ok(())
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(self) -> Result<usize, CompressError> {
         let word = if self.bits > 0 {
             ((self.reg << (16 - self.bits)) & 0xFFFF) as u16
         } else {
             0
         };
-        self.buf[self.slot0..self.slot0 + 2].copy_from_slice(&word.to_le_bytes());
-        self.buf[self.slot1..self.slot1 + 2].copy_from_slice(&0u16.to_le_bytes());
-        self.buf
+        if !self.dst.put_u16_le(self.slot0, word) || !self.dst.put_u16_le(self.slot1, 0) {
+            return Err(CompressError::BufferTooSmall);
+        }
+        Ok(self.pos)
     }
 }
 
-/// Build length-limited (<= 15 bits) canonical Huffman code lengths for `freqs`.
-fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> [u8; HUFF_SYMBOLS] {
-    let mut active: Vec<(u32, usize)> = freqs
-        .iter()
-        .enumerate()
-        .filter_map(|(sym, &f)| (f > 0).then_some((f, sym)))
-        .collect();
-    if active.is_empty() {
+/// Build length-limited (<= 15 bits) canonical Huffman code lengths for `freqs`
+/// using fallible workspace allocation.
+fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> Result<[u8; HUFF_SYMBOLS], CompressError> {
+    let mut active_count = 0usize;
+    for &f in freqs {
+        if f > 0 {
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
         // Fallback: symbol 256 (EOF) + symbol 0 each get length 1.
         let mut lens = [0u8; HUFF_SYMBOLS];
         lens[0] = 1;
         lens[256] = 1;
-        return lens;
+        return Ok(lens);
+    }
+    let mut active: Vec<(u32, usize)> = Vec::new();
+    active
+        .try_reserve_exact(active_count)
+        .map_err(|_| CompressError::InsufficientResources)?;
+    for (sym, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            active.push((f, sym));
+        }
     }
     if active.len() == 1 {
         let mut lens = [0u8; HUFF_SYMBOLS];
@@ -1186,7 +1347,7 @@ fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> [u8; HUFF_SYMBOLS] {
         let other = if only == 0 { 256 } else { 0 };
         lens[only] = 1;
         lens[other] = 1;
-        return lens;
+        return Ok(lens);
     }
 
     // Standard Huffman tree using sorted nodes, then clamp to <= 15 bits via
@@ -1195,8 +1356,13 @@ fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> [u8; HUFF_SYMBOLS] {
         left: usize,
         right: usize,
     }
-    let mut nodes: Vec<Node> = Vec::with_capacity(active.len() * 2);
-    let mut heap: Vec<(u64, usize)> = Vec::with_capacity(active.len());
+    let mut nodes: Vec<Node> = Vec::new();
+    nodes
+        .try_reserve_exact(active.len() * 2)
+        .map_err(|_| CompressError::InsufficientResources)?;
+    let mut heap: Vec<(u64, usize)> = Vec::new();
+    heap.try_reserve_exact(active.len())
+        .map_err(|_| CompressError::InsufficientResources)?;
     for &(f, sym) in &active {
         let id = nodes.len();
         nodes.push(Node {
@@ -1219,7 +1385,11 @@ fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> [u8; HUFF_SYMBOLS] {
 
     let mut lens = [0u8; HUFF_SYMBOLS];
     let root = heap[0].1;
-    let mut stack = vec![(root, 0u8)];
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+    stack
+        .try_reserve_exact(nodes.len())
+        .map_err(|_| CompressError::InsufficientResources)?;
+    stack.push((root, 0u8));
     let mut over = false;
     while let Some((id, depth)) = stack.pop() {
         let node = &nodes[id];
@@ -1272,7 +1442,7 @@ fn build_huff_lengths(freqs: &[u32; HUFF_SYMBOLS]) -> [u8; HUFF_SYMBOLS] {
         }
     }
 
-    lens
+    Ok(lens)
 }
 
 fn build_canonical_codes(lengths: &[u8; HUFF_SYMBOLS]) -> [u16; HUFF_SYMBOLS] {
@@ -1304,20 +1474,28 @@ enum HuffToken {
     Match { off: usize, len: usize },
 }
 
-fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressError> {
-    if src.is_empty() {
+fn xpress_huff_compress<S, D>(src: &S, dst: &mut D) -> Result<usize, CompressError>
+where
+    S: ByteSource + ?Sized,
+    D: ByteSink + ?Sized,
+{
+    let src_len = src.len();
+    if src_len == 0 {
         return Ok(0);
     }
     let mut out_pos = 0usize;
     let mut base = 0usize;
 
-    while base < src.len() {
-        let end = (base + HUFF_CHUNK_SIZE).min(src.len());
-        let is_last = end == src.len();
+    while base < src_len {
+        let end = (base + HUFF_CHUNK_SIZE).min(src_len);
+        let is_last = end == src_len;
 
         // Pass 1: LZ77 tokenize chunk + count symbol frequencies.
         let mut head = [u32::MAX; 4096];
-        let mut tokens: Vec<HuffToken> = Vec::with_capacity(end - base);
+        let mut tokens: Vec<HuffToken> = Vec::new();
+        tokens
+            .try_reserve_exact(end - base)
+            .map_err(|_| CompressError::InsufficientResources)?;
         let mut freqs = [0u32; HUFF_SYMBOLS];
         let mut pos = base;
 
@@ -1325,7 +1503,10 @@ fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressErr
             let mut best_len = 0usize;
             let mut best_off = 0usize;
             if pos > base && pos + 3 <= end {
-                let h = hash3(src[pos], src[pos + 1], src[pos + 2]) & 4095;
+                let b0 = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+                let b1 = src.get_u8(pos + 1).ok_or(CompressError::BadBuffer)?;
+                let b2 = src.get_u8(pos + 2).ok_or(CompressError::BadBuffer)?;
+                let h = hash3(b0, b1, b2) & 4095;
                 let prev = head[h];
                 head[h] = pos as u32;
                 let max_off = pos.min(65535);
@@ -1341,7 +1522,7 @@ fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressErr
                         continue;
                     }
                     let mut mlen = 0usize;
-                    while mlen < max_len && src[cand + mlen] == src[pos + mlen] {
+                    while mlen < max_len && src.get_u8(cand + mlen) == src.get_u8(pos + mlen) {
                         mlen += 1;
                     }
                     if mlen >= 3 && mlen > best_len {
@@ -1350,7 +1531,10 @@ fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressErr
                     }
                 }
             } else if pos + 3 <= end {
-                let h = hash3(src[pos], src[pos + 1], src[pos + 2]) & 4095;
+                let b0 = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+                let b1 = src.get_u8(pos + 1).ok_or(CompressError::BadBuffer)?;
+                let b2 = src.get_u8(pos + 2).ok_or(CompressError::BadBuffer)?;
+                let h = hash3(b0, b1, b2) & 4095;
                 head[h] = pos as u32;
             }
 
@@ -1365,8 +1549,9 @@ fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressErr
                 });
                 pos += best_len;
             } else {
-                freqs[src[pos] as usize] += 1;
-                tokens.push(HuffToken::Lit(src[pos]));
+                let b = src.get_u8(pos).ok_or(CompressError::BadBuffer)?;
+                freqs[b as usize] += 1;
+                tokens.push(HuffToken::Lit(b));
                 pos += 1;
             }
         }
@@ -1374,57 +1559,52 @@ fn xpress_huff_compress(src: &[u8], dst: &mut [u8]) -> Result<usize, CompressErr
             freqs[256] += 1;
         }
 
-        // Pass 2: Build canonical Huffman table & encode chunk.
-        let lengths = build_huff_lengths(&freqs);
+        // Pass 2: Build canonical Huffman table & stream chunk directly to `dst`.
+        let lengths = build_huff_lengths(&freqs)?;
         let codes = build_canonical_codes(&lengths);
         let mut header = [0u8; 256];
         for (i, byte) in header.iter_mut().enumerate() {
             *byte = (lengths[2 * i] & 0x0F) | ((lengths[2 * i + 1] & 0x0F) << 4);
         }
 
-        let mut writer = HuffBitWriter::new(&header);
+        let mut writer = HuffBitWriter::new(dst, out_pos, &header)?;
         for tok in tokens {
             match tok {
                 HuffToken::Lit(b) => {
                     let sym = b as usize;
-                    writer.write_bits(u32::from(codes[sym]), u32::from(lengths[sym]));
+                    writer.write_bits(u32::from(codes[sym]), u32::from(lengths[sym]))?;
                 }
                 HuffToken::Match { off, len } => {
                     let off_bits = usize::BITS - 1 - off.leading_zeros();
                     let len_minus_3 = len - 3;
                     let len_code = len_minus_3.min(15);
                     let sym = 256 + (((off_bits as usize) << 4) | len_code);
-                    writer.write_bits(u32::from(codes[sym]), u32::from(lengths[sym]));
+                    writer.write_bits(u32::from(codes[sym]), u32::from(lengths[sym]))?;
                     if off_bits > 0 {
                         let extra = (off as u32) & ((1u32 << off_bits) - 1);
-                        writer.write_bits(extra, off_bits);
+                        writer.write_bits(extra, off_bits)?;
                     }
                     if len_minus_3 >= 15 {
                         let rem = len_minus_3 - 15;
                         if rem < 255 {
-                            writer.write_u8(rem as u8);
+                            writer.write_u8(rem as u8)?;
                         } else if len_minus_3 <= u16::MAX as usize {
-                            writer.write_u8(255);
-                            writer.write_u16(len_minus_3 as u16);
+                            writer.write_u8(255)?;
+                            writer.write_u16(len_minus_3 as u16)?;
                         } else {
-                            writer.write_u8(255);
-                            writer.write_u16(0);
-                            writer.write_u32(len_minus_3 as u32);
+                            writer.write_u8(255)?;
+                            writer.write_u16(0)?;
+                            writer.write_u32(len_minus_3 as u32)?;
                         }
                     }
                 }
             }
         }
         if is_last {
-            writer.write_bits(u32::from(codes[256]), u32::from(lengths[256]));
+            writer.write_bits(u32::from(codes[256]), u32::from(lengths[256]))?;
         }
 
-        let encoded = writer.finish();
-        if out_pos + encoded.len() > dst.len() {
-            return Err(CompressError::BufferTooSmall);
-        }
-        dst[out_pos..out_pos + encoded.len()].copy_from_slice(&encoded);
-        out_pos += encoded.len();
+        out_pos = writer.finish()?;
         base = end;
     }
 
@@ -1440,6 +1620,66 @@ fn hash3(a: u8, b: u8, c: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+
+    /// Custom non-slice `ByteSource` / `ByteSink` test double exercising the
+    /// streaming `*_io` entry points used by `ForeignSlice` / `ForeignSliceMut`.
+    struct MockForeign(Vec<u8>);
+
+    impl ByteSource for MockForeign {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn get_u8(&self, offset: usize) -> Option<u8> {
+            self.0.get(offset).copied()
+        }
+    }
+
+    impl ByteSink for MockForeign {
+        fn cap(&self) -> usize {
+            self.0.len()
+        }
+        fn put_at(&mut self, offset: usize, src: &[u8]) -> bool {
+            let Some(end) = offset.checked_add(src.len()) else {
+                return false;
+            };
+            let Some(dst) = self.0.get_mut(offset..end) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
+            true
+        }
+    }
+
+    #[test]
+    fn streaming_io_round_trip_all_formats() {
+        let mut payload = Vec::new();
+        for i in 0..8192usize {
+            payload.push(if i % 7 == 0 {
+                (i as u8).wrapping_mul(19)
+            } else {
+                b"NTFS_STREAMING_COMPRESS_IO_TEST!"[i & 31]
+            });
+        }
+        let src = MockForeign(payload.clone());
+        for fmt in [
+            COMPRESSION_FORMAT_LZNT1,
+            COMPRESSION_FORMAT_XPRESS,
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+        ] {
+            let mut comp = MockForeign(vec![0u8; payload.len() * 2 + 1024]);
+            let outcome = compress_buffer_io(fmt, &src, &mut comp, 4096).unwrap();
+            comp.0.truncate(outcome.written);
+            let mut out = MockForeign(vec![0xCCu8; payload.len()]);
+            let got = decompress_buffer_io(fmt, &comp, &mut out, 4096).unwrap();
+            assert_eq!(got, payload.len());
+            assert_eq!(out.0, payload);
+            let mut frag = MockForeign(vec![0xDDu8; 512]);
+            let fgot = decompress_fragment_io(fmt, &comp, &mut frag, 300, 4096).unwrap();
+            assert_eq!(fgot, 512);
+            assert_eq!(&frag.0[..], &payload[300..812]);
+        }
+    }
 
     fn round_trip_all(data: &[u8]) {
         for fmt in [
@@ -1503,7 +1743,8 @@ mod tests {
 
         // Multi-chunk repetitive text (> 64 KiB for XPRESS Huffman multi-chunk).
         let pattern = b"NTFS $DATA compressed run test 0123456789 ABCDEF\n";
-        let mut big = Vec::with_capacity(70_000);
+        let mut big = Vec::new();
+        big.try_reserve_exact(70_000).unwrap();
         while big.len() < 70_000 {
             big.extend_from_slice(pattern);
         }
@@ -1512,7 +1753,8 @@ mod tests {
 
     #[test]
     fn lznt1_zero_padded_tail_and_fragments() {
-        let mut data = Vec::with_capacity(12_000);
+        let mut data = Vec::new();
+        data.try_reserve_exact(12_000).unwrap();
         for i in 0..12_000usize {
             data.push(((i / 17) ^ (i % 7)) as u8);
         }
@@ -1926,19 +2168,19 @@ mod tests {
     #[test]
     fn xpress_huff_edge_cases_kraft_repair_and_32bit_len() {
         // build_huff_lengths with 0 and 1 active symbols.
-        let empty = build_huff_lengths(&[0u32; HUFF_SYMBOLS]);
+        let empty = build_huff_lengths(&[0u32; HUFF_SYMBOLS]).unwrap();
         assert_eq!(empty[0], 1);
         assert_eq!(empty[256], 1);
 
         let mut single0 = [0u32; HUFF_SYMBOLS];
         single0[0] = 5;
-        let l0 = build_huff_lengths(&single0);
+        let l0 = build_huff_lengths(&single0).unwrap();
         assert_eq!(l0[0], 1);
         assert_eq!(l0[256], 1);
 
         let mut single_a = [0u32; HUFF_SYMBOLS];
         single_a[b'A' as usize] = 5;
-        let la = build_huff_lengths(&single_a);
+        let la = build_huff_lengths(&single_a).unwrap();
         assert_eq!(la[b'A' as usize], 1);
         assert_eq!(la[0], 1);
 
@@ -1952,7 +2194,7 @@ mod tests {
             f0 = f1;
             f1 = next;
         }
-        let clamped = build_huff_lengths(&fib_freqs);
+        let clamped = build_huff_lengths(&fib_freqs).unwrap();
         let kraft: u32 = clamped
             .iter()
             .filter(|&&b| b > 0)
@@ -2010,16 +2252,25 @@ mod tests {
             *byte = (lens[2 * i] & 0x0F) | ((lens[2 * i + 1] & 0x0F) << 4);
         }
 
+        let make_stream = |build: &dyn Fn(&mut HuffBitWriter<'_, [u8]>)| -> Vec<u8> {
+            let mut buf = vec![0u8; 512];
+            let mut w = HuffBitWriter::new(buf.as_mut_slice(), 0, &hdr).unwrap();
+            build(&mut w);
+            let len = w.finish().unwrap();
+            buf.truncate(len);
+            buf
+        };
+
         // Encode literal 'a' + 32-bit extended match (len_minus_3 = 20 => 23 bytes) + EOF.
-        let mut w = HuffBitWriter::new(&hdr);
-        w.write_bits(0, 0); // no-op coverage
-        w.write_bits(u32::from(codes[b'a' as usize]), 2);
-        w.write_bits(u32::from(codes[256 + 15]), 1);
-        w.write_u8(255);
-        w.write_u16(0);
-        w.write_u32(20);
-        w.write_bits(u32::from(codes[256]), 2);
-        let wire_u32 = w.finish();
+        let wire_u32 = make_stream(&|w| {
+            w.write_bits(0, 0).unwrap(); // no-op coverage
+            w.write_bits(u32::from(codes[b'a' as usize]), 2).unwrap();
+            w.write_bits(u32::from(codes[256 + 15]), 1).unwrap();
+            w.write_u8(255).unwrap();
+            w.write_u16(0).unwrap();
+            w.write_u32(20).unwrap();
+            w.write_bits(u32::from(codes[256]), 2).unwrap();
+        });
         assert_eq!(
             decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &wire_u32, &mut out, 4096),
             Ok(24)
@@ -2039,13 +2290,13 @@ mod tests {
         );
 
         // Invalid u32 extended length (< 15) -> BadBuffer.
-        let mut w_bad_len = HuffBitWriter::new(&hdr);
-        w_bad_len.write_bits(u32::from(codes[b'a' as usize]), 2);
-        w_bad_len.write_bits(u32::from(codes[256 + 15]), 1);
-        w_bad_len.write_u8(255);
-        w_bad_len.write_u16(0);
-        w_bad_len.write_u32(5);
-        let bad_len_wire = w_bad_len.finish();
+        let bad_len_wire = make_stream(&|w| {
+            w.write_bits(u32::from(codes[b'a' as usize]), 2).unwrap();
+            w.write_bits(u32::from(codes[256 + 15]), 1).unwrap();
+            w.write_u8(255).unwrap();
+            w.write_u16(0).unwrap();
+            w.write_u32(5).unwrap();
+        });
         assert_eq!(
             decompress_buffer(
                 COMPRESSION_FORMAT_XPRESS_HUFF,
@@ -2057,10 +2308,10 @@ mod tests {
         );
 
         // Truncated u8, u16, u32 extended lengths -> BadBuffer.
-        let mut w_trunc = HuffBitWriter::new(&hdr);
-        w_trunc.write_bits(u32::from(codes[b'a' as usize]), 2);
-        w_trunc.write_bits(u32::from(codes[256 + 15]), 1);
-        let trunc_u8 = w_trunc.finish();
+        let trunc_u8 = make_stream(&|w| {
+            w.write_bits(u32::from(codes[b'a' as usize]), 2).unwrap();
+            w.write_bits(u32::from(codes[256 + 15]), 1).unwrap();
+        });
         assert_eq!(
             decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &trunc_u8, &mut out, 4096),
             Err(CompressError::BadBuffer)
@@ -2079,10 +2330,10 @@ mod tests {
         );
 
         // Match before start of output (offset > out_pos) -> BadBuffer.
-        let mut w_bad_off = HuffBitWriter::new(&hdr);
-        w_bad_off.write_bits(u32::from(codes[256 + 15]), 1);
-        w_bad_off.write_u8(0);
-        let bad_off_wire = w_bad_off.finish();
+        let bad_off_wire = make_stream(&|w| {
+            w.write_bits(u32::from(codes[256 + 15]), 1).unwrap();
+            w.write_u8(0).unwrap();
+        });
         assert_eq!(
             decompress_buffer(
                 COMPRESSION_FORMAT_XPRESS_HUFF,
@@ -2100,12 +2351,12 @@ mod tests {
         );
 
         // Odd-length bitstream refill (triggers the 1-byte tail branch in HuffBitReader::consume).
-        let mut w_odd = HuffBitWriter::new(&hdr);
-        for _ in 0..10 {
-            w_odd.write_bits(u32::from(codes[b'a' as usize]), 2);
-        }
-        w_odd.write_bits(u32::from(codes[256]), 2);
-        let mut odd_wire = w_odd.finish();
+        let mut odd_wire = make_stream(&|w| {
+            for _ in 0..10 {
+                w.write_bits(u32::from(codes[b'a' as usize]), 2).unwrap();
+            }
+            w.write_bits(u32::from(codes[256]), 2).unwrap();
+        });
         // Truncate final trailing zero padding byte so bitstream has odd length after header+4.
         odd_wire.pop();
         let mut odd_out = [0u8; 16];
@@ -2159,7 +2410,8 @@ mod tests {
         hdr[0x41 / 2] |= 1 << 4;
         // Symbol 0x42 (even): low nibble of hdr[0x42 / 2]
         hdr[0x42 / 2] |= 1;
-        let mut src = Vec::with_capacity(260);
+        let mut src = Vec::new();
+        src.try_reserve_exact(260).unwrap();
         src.extend_from_slice(&hdr);
         src.extend_from_slice(&[0u8; 4]);
         let mut out = [0u8; 64];
@@ -2199,7 +2451,8 @@ mod tests {
 
     #[test]
     fn decoders_survive_truncation_single_byte_corruption_and_prng_sweep() {
-        let mut plain_rep = Vec::with_capacity(512);
+        let mut plain_rep = Vec::new();
+        plain_rep.try_reserve_exact(512).unwrap();
         for i in 0..512usize {
             plain_rep.push(if i % 5 == 0 {
                 (i as u8).wrapping_mul(31)
@@ -2265,7 +2518,8 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(512).unwrap();
         for iter in 0..12_000usize {
             let chunk = if (iter & 1) == 0 { 4096 } else { 512 };
             buf.clear();

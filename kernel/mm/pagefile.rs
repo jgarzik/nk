@@ -23,7 +23,7 @@ const SL_OPEN_PAGING_FILE: u8 = 0x02;
 /// `FSRTL_FLAG2_IS_PAGING_FILE`: FCB header `Flags2` mark for paging files.
 const FSRTL_FLAG2_IS_PAGING_FILE: u8 = 0x04;
 /// Maximum contiguous pages written per paging-file cluster IRP.
-pub const SWAP_WRITE_CLUSTER: usize = 16;
+pub(crate) const SWAP_WRITE_CLUSTER: usize = 16;
 
 const FILE_OVERWRITE_IF: u32 = 5;
 const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
@@ -46,7 +46,7 @@ struct ActivePagefile {
 }
 
 /// Snapshot of one active paging file for `SystemPageFileInformation` (class 18).
-pub struct PagefileInfo {
+pub(crate) struct PagefileInfo {
     pub total_pages: u32,
     pub used_pages: u32,
     pub peak_used_pages: u32,
@@ -74,18 +74,18 @@ static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
 static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
 
 /// Fast lock-free check whether at least one paging file is active.
-pub fn has_pagefile() -> bool {
+pub(crate) fn has_pagefile() -> bool {
     TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire) != 0
 }
 
 /// Lock-free total page capacity across all active OS paging files (in 4 KiB pages).
-pub fn total_pages() -> u64 {
+pub(crate) fn total_pages() -> u64 {
     TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire)
 }
 
 /// Swap counters for tests and diagnostics: `(pages_swapped_out, pages_swapped_in)`.
 #[allow(dead_code)]
-pub fn swap_counts() -> (u64, u64) {
+pub(crate) fn swap_counts() -> (u64, u64) {
     (
         PAGES_SWAPPED_OUT.load(Ordering::Acquire),
         PAGES_SWAPPED_IN.load(Ordering::Acquire),
@@ -94,13 +94,13 @@ pub fn swap_counts() -> (u64, u64) {
 
 /// Current slot-pool statistics across all active paging files.
 #[allow(dead_code)]
-pub fn stats() -> PagefileStats {
+pub(crate) fn stats() -> PagefileStats {
     PAGEFILES.read().pool.stats()
 }
 
 /// Per-file usage statistics and NT paths for all active paging files
 /// (`NtQuerySystemInformation(SystemPageFileInformation)`).
-pub fn query_info() -> alloc::vec::Vec<PagefileInfo> {
+pub(crate) fn query_info() -> alloc::vec::Vec<PagefileInfo> {
     let state = PAGEFILES.read();
     let mut out = alloc::vec::Vec::new();
     for (idx, slot) in state.files.iter().enumerate() {
@@ -119,7 +119,7 @@ pub fn query_info() -> alloc::vec::Vec<PagefileInfo> {
 /// Verify `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile` both recognize the
 /// first active paging file's `FILE_OBJECT` (used by `fat.pagefile` selftest).
 #[allow(dead_code)]
-pub fn verify_fsrtl_recognized() -> bool {
+pub(crate) fn verify_fsrtl_recognized() -> bool {
     let Some(file_ref) = ref_pagefile_object(0) else {
         return false;
     };
@@ -138,7 +138,7 @@ pub fn verify_fsrtl_recognized() -> bool {
 ///
 /// # Safety
 /// `file_obj` is null or a live `FILE_OBJECT`.
-pub unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
+pub(crate) unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
     if file_obj.is_null() || !has_pagefile() {
         return false;
     }
@@ -166,7 +166,12 @@ pub unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
 
 /// Create and activate a disk-backed paging file at NT path `name` with size
 /// `[min_bytes, max_bytes]` (rounded up to 4 KiB pages).
-pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority: u32) -> NTSTATUS {
+pub(crate) fn create_paging_file(
+    name: &[u16],
+    min_bytes: u64,
+    max_bytes: u64,
+    priority: u32,
+) -> NTSTATUS {
     if name.is_empty() || min_bytes < (2 * PAGE_SIZE as u64) || max_bytes < min_bytes {
         return STATUS_INVALID_PARAMETER;
     }
@@ -249,7 +254,7 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
 
 /// Allocate a contiguous run of `1..=max_count` swap slots:
 /// `(pf_index, first_page_offset, count)`.
-pub fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
+pub(crate) fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
     if !has_pagefile() {
         return None;
     }
@@ -258,7 +263,7 @@ pub fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
 
 /// Pin a swap slot for the duration of an in-flight disk page-in read so
 /// concurrent decommit or swap-out cannot recycle it before PTE validation.
-pub fn pin_slot(pf_index: u8, page_offset: u32) -> bool {
+pub(crate) fn pin_slot(pf_index: u8, page_offset: u32) -> bool {
     if !has_pagefile() {
         return false;
     }
@@ -266,7 +271,7 @@ pub fn pin_slot(pf_index: u8, page_offset: u32) -> bool {
 }
 
 /// Release an in-flight pin acquired via [`pin_slot`].
-pub fn unpin_slot(pf_index: u8, page_offset: u32) {
+pub(crate) fn unpin_slot(pf_index: u8, page_offset: u32) {
     if !has_pagefile() {
         return;
     }
@@ -274,7 +279,7 @@ pub fn unpin_slot(pf_index: u8, page_offset: u32) {
 }
 
 /// Free one swap slot previously allocated by [`alloc_cluster`].
-pub fn free_slot(pf_index: u8, page_offset: u32) {
+pub(crate) fn free_slot(pf_index: u8, page_offset: u32) {
     if !has_pagefile() {
         return;
     }
@@ -291,7 +296,7 @@ fn ref_pagefile_object(pf_index: u8) -> Option<ObRef<FILE_OBJECT>> {
 /// Write a contiguous cluster of physical frames (`pfns`, length `1..=SWAP_WRITE_CLUSTER`)
 /// to paging file `pf_index` starting at 4 KiB page `start_page` via synchronous
 /// `IRP_PAGING_IO | IRP_NOCACHE`.
-pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
+pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
     if pfns.is_empty() || pfns.len() > SWAP_WRITE_CLUSTER || start_page == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -342,7 +347,7 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
 
 /// Demand-read a single 4 KiB page from paging file `pf_index` at `page_offset`
 /// into physical frame `pa` via synchronous `IRP_PAGING_IO | IRP_NOCACHE`.
-pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
+pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
     if page_offset == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -391,7 +396,7 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
 
 /// Close all idle paging files (for clean shutdown / test teardown).
 #[allow(dead_code)]
-pub fn close_idle_pagefiles() {
+pub(crate) fn close_idle_pagefiles() {
     let mut to_close = alloc::vec::Vec::new();
     {
         let mut state = PAGEFILES.lock();

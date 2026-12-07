@@ -22,7 +22,7 @@ use nk_ntabi::seh::arm64::CONTEXT_FULL;
 /// reach only so far and step by 16 bytes: `sp` and `elr` are a pair at
 /// a multiple of 16, and the low halves of v8-v15 lie below offset 512.
 #[repr(C)]
-pub struct Frame {
+pub(crate) struct Frame {
     pub x: [u64; 31],
     pub spsr: u64,
     pub q: [[u64; 2]; 32],
@@ -76,7 +76,7 @@ const BRK_FAST_FAIL: u64 = 0xF003;
 
 #[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
-pub fn breakpoints() -> u32 {
+pub(crate) fn breakpoints() -> u32 {
     crate::testhooks::breakpoints()
 }
 
@@ -689,7 +689,7 @@ struct FpBlock {
 /// code it interrupts, even when the handler (as a driver's code may)
 /// overwrites every one the calling convention lets it; and the handler
 /// must run with the kernel's own FPCR, not the interrupted code's.
-pub fn fp_trap_test() -> Result<(), &'static str> {
+pub(crate) fn fp_trap_test() -> Result<(), &'static str> {
     let mut load = FpBlock {
         q: [[0; 2]; 32],
         // Round toward zero (RMode = 0b11): a value no kernel code sets,
@@ -1041,7 +1041,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
 }
 
 /// Install the vector table.
-pub fn init() {
+pub(super) fn init() {
     // SAFETY: `nk_vectors` is the aligned table defined above; every entry
     // saves state and reaches `trap_handler`.
     unsafe {
@@ -1051,7 +1051,7 @@ pub fn init() {
 
 #[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
-pub fn breakpoint() {
+pub(crate) fn breakpoint() {
     crate::kd::expect_breakpoint(true);
     // SAFETY: `brk` traps to the handler above, which resumes after it.
     unsafe { core::arch::asm!("brk #0xf000", options(nomem, nostack)) };
@@ -1060,7 +1060,7 @@ pub fn breakpoint() {
 
 /// Execute a breakpoint instruction the way a driver's `DbgBreakPoint`
 /// does: unannounced.
-pub fn driver_breakpoint() {
+pub(crate) fn driver_breakpoint() {
     // SAFETY: `brk` traps to the handler above.
     unsafe { core::arch::asm!("brk #0xf000", options(nomem, nostack)) };
 }

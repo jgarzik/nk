@@ -13,13 +13,13 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
 use nk_pnp::resources::{ResourceList, TYPE_PORT};
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["serial.load", "serial.io"],
     run,
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const PORTS_CLASS: &str = "{4d36e978-e325-11ce-bfc1-08002be10318}";
 

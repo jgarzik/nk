@@ -249,7 +249,8 @@ class ArchitectureFitnessTests(unittest.TestCase):
             for m in re.finditer(r"export!\s*\(\s*Implemented\s*,\s*([^)]+)\)", text):
                 impl_exports.add(m.group(1).strip().split("::")[-1])
         fn_pat = re.compile(
-            r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', re.S
+            r'pub(?:\([^)]*\))?\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)',
+            re.S,
         )
         ignored = 0
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
@@ -281,7 +282,9 @@ class ArchitectureFitnessTests(unittest.TestCase):
 
     def test_no_zw_calls_inside_nt_syscalls(self) -> None:
         """`Nt*` syscall handlers must not call `Zw*` wrappers (prevents PreviousMode escalation)."""
-        fn_re = re.compile(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(Nt[A-Za-z0-9_]+)\s*\(')
+        fn_re = re.compile(
+            r'pub(?:\([^)]*\))?\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(Nt[A-Za-z0-9_]+)\s*\('
+        )
         offenders: list[str] = []
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
             rel = path.relative_to(ROOT).as_posix()

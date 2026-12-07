@@ -15,14 +15,14 @@ use nk_rtl::crt;
 ///
 /// # Safety
 /// Both strings are NUL-terminated.
-pub unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
+pub(crate) unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
     // SAFETY: per the contract.
     unsafe { crt::stricmp(characters(a), characters(b)) }
 }
 
 /// C++ pure virtual function call handler (`_purecall`): bugchecks the kernel,
 /// matching Windows `ntoskrnl.exe`.
-pub extern "C" fn _purecall() -> i32 {
+pub(crate) extern "C" fn _purecall() -> i32 {
     crate::kd::bugcheck(format_args!("_purecall: pure virtual function called"));
 }
 
@@ -30,7 +30,7 @@ pub extern "C" fn _purecall() -> i32 {
 ///
 /// # Safety
 /// Both strings are NUL-terminated.
-pub unsafe extern "C" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
+pub(crate) unsafe extern "C" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
     // SAFETY: per the contract.
     unsafe { crt::wcsicmp(characters(a), characters(b)) }
 }
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
 ///
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
-pub unsafe extern "C" fn strncmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+pub(crate) unsafe extern "C" fn strncmp(a: *const u8, b: *const u8, count: usize) -> i32 {
     // SAFETY: per the contract; neither string is read past `count`.
     unsafe { crt::strncmp(characters(a), characters(b), count) }
 }
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn strncmp(a: *const u8, b: *const u8, count: usize) -> i3
 ///
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
-pub unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32 {
+pub(crate) unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32 {
     // SAFETY: per the contract; neither string is read past `count`.
     unsafe { crt::strncmp(characters(a), characters(b), count) }
 }
@@ -61,7 +61,7 @@ pub unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> 
 ///
 /// # Safety
 /// `string` is NUL-terminated.
-pub unsafe extern "C" fn strrchr(string: *const u8, character: i32) -> *mut u8 {
+pub(crate) unsafe extern "C" fn strrchr(string: *const u8, character: i32) -> *mut u8 {
     // SAFETY: per the contract.
     match crt::strrchr(unsafe { characters(string) }, u16::from(character as u8)) {
         Some(at) => string.wrapping_add(at).cast_mut(),
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn strrchr(string: *const u8, character: i32) -> *mut u8 {
 ///
 /// # Safety
 /// Both strings are NUL-terminated.
-pub unsafe extern "C" fn wcsstr(haystack: *const u16, needle: *const u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn wcsstr(haystack: *const u16, needle: *const u16) -> *mut u16 {
     // SAFETY: per the contract: the search asks for no character past a
     // terminator.
     let unit = |string: *const u16| move |at: usize| unsafe { string.add(at).read_unaligned() };
@@ -100,7 +100,7 @@ unsafe fn at(string: *const u8) -> impl Fn(usize) -> u8 {
 ///
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
-pub unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+pub(crate) unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
     // SAFETY: per the contract; neither string is read past `count`.
     unsafe { crt::strnicmp(characters(a), characters(b), count) }
 }
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> 
 ///
 /// # Safety
 /// `string` is NUL-terminated.
-pub unsafe extern "C" fn strchr(string: *const u8, character: i32) -> *mut u8 {
+pub(crate) unsafe extern "C" fn strchr(string: *const u8, character: i32) -> *mut u8 {
     // SAFETY: per the contract.
     match crt::strchr(unsafe { characters(string) }, character as u8) {
         Some(at) => string.wrapping_add(at).cast_mut(),
@@ -124,7 +124,7 @@ pub unsafe extern "C" fn strchr(string: *const u8, character: i32) -> *mut u8 {
 ///
 /// # Safety
 /// Both strings are NUL-terminated.
-pub unsafe extern "C" fn strstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
+pub(crate) unsafe extern "C" fn strstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
     // SAFETY: per the contract: the search asks for no character past a
     // terminator.
     let unit = |string: *const u8| move |at: usize| u16::from(unsafe { string.add(at).read() });
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn strstr(haystack: *const u8, needle: *const u8) -> *mut 
 ///
 /// # Safety
 /// `string` is NUL-terminated or at least `max` characters long.
-pub unsafe extern "C" fn strnlen(string: *const u8, max: usize) -> usize {
+pub(crate) unsafe extern "C" fn strnlen(string: *const u8, max: usize) -> usize {
     if string.is_null() {
         return 0;
     }
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn strnlen(string: *const u8, max: usize) -> usize {
 
 /// [`isspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l),
 /// in the C locale.
-pub extern "C" fn isspace(character: i32) -> i32 {
+pub(crate) extern "C" fn isspace(character: i32) -> i32 {
     crt::isspace(character)
 }
 
@@ -157,7 +157,7 @@ pub extern "C" fn isspace(character: i32) -> i32 {
 ///
 /// # Safety
 /// `string` is NUL-terminated and writable.
-pub unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
+pub(crate) unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
     let mut at = string;
     // SAFETY: per the contract, up to the terminator.
     unsafe {
@@ -177,7 +177,7 @@ pub unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
 static SEED: AtomicU32 = AtomicU32::new(1);
 
 /// [`rand`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/rand).
-pub extern "C" fn rand() -> i32 {
+pub(crate) extern "C" fn rand() -> i32 {
     let before = SEED
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |seed| {
             Some(crt::rand(seed).0)
@@ -191,7 +191,7 @@ pub extern "C" fn rand() -> i32 {
 ///
 /// # Safety
 /// `string` is NUL-terminated; `end` is null or writable.
-pub unsafe extern "C" fn _strtoui64(string: *const u8, end: *mut *mut u8, base: i32) -> u64 {
+pub(crate) unsafe extern "C" fn _strtoui64(string: *const u8, end: *mut *mut u8, base: i32) -> u64 {
     // SAFETY: per the contract.
     unsafe {
         let (value, after) = crt::strtoui64(at(string), base);
@@ -209,7 +209,7 @@ pub unsafe extern "C" fn _strtoui64(string: *const u8, end: *mut *mut u8, base: 
 /// # Safety
 /// `destination` is null or writable for `size` characters; `source` is
 /// null, NUL-terminated or at least `count` characters long.
-pub unsafe extern "C" fn strncpy_s(
+pub(crate) unsafe extern "C" fn strncpy_s(
     destination: *mut u8,
     size: usize,
     source: *const u8,
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn strncpy_s(
 /// `string` is null or NUL-terminated and writable; `delimiters` is
 /// NUL-terminated; `context` is writable and, when `string` is null,
 /// holds what an earlier call left there.
-pub unsafe extern "C" fn strtok_s(
+pub(crate) unsafe extern "C" fn strtok_s(
     string: *mut u8,
     delimiters: *const u8,
     context: *mut *mut u8,
@@ -260,7 +260,7 @@ pub unsafe extern "C" fn strtok_s(
 /// # Safety
 /// `destination` is null or writable for `size` `u16` units; `source` is null or
 /// readable up to its NUL or `count` units.
-pub unsafe extern "C" fn wcsncpy_s(
+pub(crate) unsafe extern "C" fn wcsncpy_s(
     destination: *mut u16,
     size: usize,
     source: *const u16,
@@ -311,7 +311,11 @@ pub unsafe extern "C" fn wcsncpy_s(
 /// # Safety
 /// `destination` is writable for `size` `u16` units and NUL-terminated; `source`
 /// is NUL-terminated.
-pub unsafe extern "C" fn wcscat_s(destination: *mut u16, size: usize, source: *const u16) -> i32 {
+pub(crate) unsafe extern "C" fn wcscat_s(
+    destination: *mut u16,
+    size: usize,
+    source: *const u16,
+) -> i32 {
     const EINVAL: i32 = 22;
     const ERANGE: i32 = 34;
     if destination.is_null() || size == 0 {
@@ -353,7 +357,7 @@ pub unsafe extern "C" fn wcscat_s(destination: *mut u16, size: usize, source: *c
 ///
 /// # Safety
 /// Both strings are NUL-terminated.
-pub unsafe extern "C" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
+pub(crate) unsafe extern "C" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
     // SAFETY: per the contract; neither is read past its terminator.
     unsafe { crt::strncmp(characters(a), characters(b), usize::MAX) }
 }
@@ -364,7 +368,7 @@ pub unsafe extern "C" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
 ///
 /// # Safety
 /// `string` is NUL-terminated.
-pub unsafe extern "C" fn wcsrchr(string: *const u16, character: u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn wcsrchr(string: *const u16, character: u16) -> *mut u16 {
     // SAFETY: per the contract.
     match crt::strrchr(unsafe { characters(string) }, character) {
         Some(at) => string.wrapping_add(at).cast_mut(),
@@ -380,7 +384,11 @@ pub unsafe extern "C" fn wcsrchr(string: *const u16, character: u16) -> *mut u16
 /// # Safety
 /// `destination` is null or writable for `size` characters; `source` is
 /// null or NUL-terminated.
-pub unsafe extern "C" fn strcpy_s(destination: *mut u8, size: usize, source: *const u8) -> i32 {
+pub(crate) unsafe extern "C" fn strcpy_s(
+    destination: *mut u8,
+    size: usize,
+    source: *const u8,
+) -> i32 {
     // SAFETY: per the contract: the rule writes below `size`.
     let write = (!destination.is_null())
         .then_some(move |index: usize, c: u8| unsafe { destination.add(index).write(c) });
@@ -393,7 +401,11 @@ pub unsafe extern "C" fn strcpy_s(destination: *mut u8, size: usize, source: *co
 ///
 /// # Safety
 /// As [`strcpy_s`], in characters of two bytes.
-pub unsafe extern "C" fn wcscpy_s(destination: *mut u16, size: usize, source: *const u16) -> i32 {
+pub(crate) unsafe extern "C" fn wcscpy_s(
+    destination: *mut u16,
+    size: usize,
+    source: *const u16,
+) -> i32 {
     // SAFETY: per the contract: the rule writes below `size`.
     let write = (!destination.is_null()).then_some(move |index: usize, c: u16| unsafe {
         destination.add(index).write_unaligned(c)
@@ -406,7 +418,11 @@ pub unsafe extern "C" fn wcscpy_s(destination: *mut u16, size: usize, source: *c
 
 /// [`RtlPrefetchMemoryNonTemporal`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlprefetchmemorynontemporal):
 /// architectural cache-prefetch hint with no observable side effects.
-pub extern "C" fn RtlPrefetchMemoryNonTemporal(_source: *const core::ffi::c_void, _length: usize) {}
+pub(crate) extern "C" fn RtlPrefetchMemoryNonTemporal(
+    _source: *const core::ffi::c_void,
+    _length: usize,
+) {
+}
 
 /// Swap `width` bytes between non-overlapping pointers `a` and `b`.
 ///
@@ -433,7 +449,7 @@ unsafe fn swap_bytes(a: *mut u8, b: *mut u8, width: usize) {
 /// # Safety
 /// `base` points to `num` elements of `width` bytes; `compare` compares any
 /// two elements safely.
-pub unsafe extern "C" fn qsort(
+pub(crate) unsafe extern "C" fn qsort(
     base: *mut core::ffi::c_void,
     num: usize,
     width: usize,
@@ -489,7 +505,7 @@ pub unsafe extern "C" fn qsort(
 ///
 /// # Safety
 /// `key` and `base` are valid for `compare` over `num` elements of `width` bytes.
-pub unsafe extern "C" fn bsearch(
+pub(crate) unsafe extern "C" fn bsearch(
     key: *const core::ffi::c_void,
     base: *const core::ffi::c_void,
     num: usize,
@@ -526,7 +542,7 @@ pub unsafe extern "C" fn bsearch(
 /// # Safety
 /// `base` points to `num` elements of `width` bytes; `compare` compares any
 /// two elements safely with `context`.
-pub unsafe extern "C" fn qsort_s(
+pub(crate) unsafe extern "C" fn qsort_s(
     base: *mut core::ffi::c_void,
     num: usize,
     width: usize,
@@ -594,7 +610,7 @@ pub unsafe extern "C" fn qsort_s(
 ///
 /// # Safety
 /// `key` and `base` are valid for `compare` over `num` elements of `width` bytes.
-pub unsafe extern "C" fn bsearch_s(
+pub(crate) unsafe extern "C" fn bsearch_s(
     key: *const core::ffi::c_void,
     base: *const core::ffi::c_void,
     num: usize,
@@ -638,7 +654,7 @@ pub unsafe extern "C" fn bsearch_s(
 ///
 /// # Safety
 /// `a` and `b` are NUL-terminated byte strings.
-pub unsafe extern "C" fn strcmp(mut a: *const u8, mut b: *const u8) -> i32 {
+pub(crate) unsafe extern "C" fn strcmp(mut a: *const u8, mut b: *const u8) -> i32 {
     loop {
         // SAFETY: per the contract.
         let (x, y) = unsafe { (a.read(), b.read()) };
@@ -658,7 +674,7 @@ pub unsafe extern "C" fn strcmp(mut a: *const u8, mut b: *const u8) -> i32 {
 ///
 /// # Safety
 /// `s` is readable up to the first NUL or `maxlen` units.
-pub unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
+pub(crate) unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
     if s.is_null() {
         return 0;
     }
@@ -671,7 +687,7 @@ pub unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
 ///
 /// # Safety
 /// `s` is null or NUL-terminated UTF-16.
-pub unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
+pub(crate) unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
     if s.is_null() {
         return 0;
     }
@@ -714,7 +730,7 @@ pub unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
 
 /// [`towlower`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tolower-tolower-towlower-tolower-l-towlower-l):
 /// convert an uppercase wide character to lowercase in the C locale.
-pub extern "C" fn towlower(c: u16) -> u16 {
+pub(crate) extern "C" fn towlower(c: u16) -> u16 {
     if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
         c + 32
     } else {
@@ -724,7 +740,7 @@ pub extern "C" fn towlower(c: u16) -> u16 {
 
 /// [`towupper`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/toupper-toupper-towupper-toupper-l-towupper-l):
 /// convert a lowercase wide character to uppercase in the C locale.
-pub extern "C" fn towupper(c: u16) -> u16 {
+pub(crate) extern "C" fn towupper(c: u16) -> u16 {
     if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
         c - 32
     } else {
@@ -737,7 +753,7 @@ pub extern "C" fn towupper(c: u16) -> u16 {
 ///
 /// # Safety
 /// `s` is null or points to a writable NUL-terminated UTF-16 string.
-pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
     if s.is_null() {
         return s;
     }
@@ -761,7 +777,7 @@ pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
 ///
 /// # Safety
 /// `s` is null or points to a writable NUL-terminated UTF-16 string.
-pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
+pub(crate) unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
     if s.is_null() {
         return s;
     }
@@ -782,12 +798,12 @@ pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
 
 // IEEE-754 `nk_sqrt` / `nk_sqrtf` assembly symbols are defined in `kernel/arch/`.
 unsafe extern "C" {
-    pub fn nk_sqrt();
-    pub fn nk_sqrtf();
+    pub(crate) fn nk_sqrt();
+    pub(crate) fn nk_sqrtf();
 }
 
 /// `iswdigit`: nonzero if `c` is an ASCII decimal digit `'0'..='9'`.
-pub extern "C" fn iswdigit(c: u16) -> i32 {
+pub(crate) extern "C" fn iswdigit(c: u16) -> i32 {
     i32::from((u16::from(b'0')..=u16::from(b'9')).contains(&c))
 }
 
@@ -795,7 +811,7 @@ pub extern "C" fn iswdigit(c: u16) -> i32 {
 ///
 /// # Safety
 /// `s` and `reject` are NUL-terminated UTF-16 strings.
-pub unsafe extern "C" fn wcscspn(s: *const u16, reject: *const u16) -> usize {
+pub(crate) unsafe extern "C" fn wcscspn(s: *const u16, reject: *const u16) -> usize {
     if s.is_null() {
         return 0;
     }
@@ -828,7 +844,7 @@ pub unsafe extern "C" fn wcscspn(s: *const u16, reject: *const u16) -> usize {
 ///
 /// # Safety
 /// `s` and `accept` are NUL-terminated UTF-16 strings.
-pub unsafe extern "C" fn wcsspn(s: *const u16, accept: *const u16) -> usize {
+pub(crate) unsafe extern "C" fn wcsspn(s: *const u16, accept: *const u16) -> usize {
     if s.is_null() || accept.is_null() {
         return 0;
     }
@@ -864,7 +880,7 @@ pub unsafe extern "C" fn wcsspn(s: *const u16, accept: *const u16) -> usize {
 ///
 /// # Safety
 /// `s` is NUL-terminated; `end` is null or writable.
-pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i32) -> u32 {
+pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i32) -> u32 {
     if s.is_null() {
         return 0;
     }
@@ -964,7 +980,7 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i3
 }
 
 /// `isprint`: non-zero if `c` is a printable ASCII character (`0x20..=0x7E`).
-pub extern "C" fn isprint(c: i32) -> i32 {
+pub(crate) extern "C" fn isprint(c: i32) -> i32 {
     i32::from((0x20..=0x7E).contains(&c))
 }
 
@@ -973,7 +989,7 @@ pub extern "C" fn isprint(c: i32) -> i32 {
 ///
 /// # Safety
 /// `s` is null or points to a NUL-terminated ASCII byte string.
-pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
+pub(crate) unsafe extern "C" fn atol(s: *const u8) -> i32 {
     if s.is_null() {
         return 0;
     }
@@ -991,13 +1007,13 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
 ///
 /// # Safety
 /// `s` is null or points to a NUL-terminated ASCII byte string.
-pub unsafe extern "C" fn atoi(s: *const u8) -> i32 {
+pub(crate) unsafe extern "C" fn atoi(s: *const u8) -> i32 {
     // SAFETY: identical 32-bit signed integer conversion on LLP64 Windows.
     unsafe { atol(s) }
 }
 
 /// `tolower`: lowercase an ASCII character (`'A'..='Z'`).
-pub extern "C" fn tolower(c: i32) -> i32 {
+pub(crate) extern "C" fn tolower(c: i32) -> i32 {
     if (i32::from(b'A')..=i32::from(b'Z')).contains(&c) {
         c + 32
     } else {
@@ -1006,7 +1022,7 @@ pub extern "C" fn tolower(c: i32) -> i32 {
 }
 
 /// `toupper`: uppercase an ASCII character (`'a'..='z'`).
-pub extern "C" fn toupper(c: i32) -> i32 {
+pub(crate) extern "C" fn toupper(c: i32) -> i32 {
     if (i32::from(b'a')..=i32::from(b'z')).contains(&c) {
         c - 32
     } else {
@@ -1020,7 +1036,7 @@ pub extern "C" fn toupper(c: i32) -> i32 {
 ///
 /// # Safety
 /// `buf` is null or writable for `size` bytes.
-pub unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
+pub(crate) unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
     const EINVAL: i32 = 22;
     const ERANGE: i32 = 34;
     if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
@@ -1068,7 +1084,12 @@ pub unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i
 ///
 /// # Safety
 /// `buf` is null or writable for `size` `u16` code units.
-pub unsafe extern "C" fn _i64tow_s(value: i64, buf: *mut u16, size: usize, radix: i32) -> i32 {
+pub(crate) unsafe extern "C" fn _i64tow_s(
+    value: i64,
+    buf: *mut u16,
+    size: usize,
+    radix: i32,
+) -> i32 {
     const EINVAL: i32 = 22;
     const ERANGE: i32 = 34;
     if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
@@ -1118,7 +1139,11 @@ pub unsafe extern "C" fn _i64tow_s(value: i64, buf: *mut u16, size: usize, radix
 /// # Safety
 /// `destination` is writable for `count` bytes; `source` is NUL-terminated or
 /// readable for `count` bytes, and does not overlap `destination`.
-pub unsafe extern "C" fn strncpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+pub(crate) unsafe extern "C" fn strncpy(
+    destination: *mut u8,
+    source: *const u8,
+    count: usize,
+) -> *mut u8 {
     let mut i = 0usize;
     // SAFETY: per caller contract.
     unsafe {
@@ -1145,7 +1170,11 @@ pub unsafe extern "C" fn strncpy(destination: *mut u8, source: *const u8, count:
 /// # Safety
 /// `destination` is NUL-terminated with room for `count + 1` appended bytes;
 /// `source` is NUL-terminated or readable for `count` bytes.
-pub unsafe extern "C" fn strncat(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+pub(crate) unsafe extern "C" fn strncat(
+    destination: *mut u8,
+    source: *const u8,
+    count: usize,
+) -> *mut u8 {
     // SAFETY: per caller contract.
     unsafe {
         let mut end = destination;
@@ -1172,7 +1201,7 @@ pub unsafe extern "C" fn strncat(destination: *mut u8, source: *const u8, count:
 /// # Safety
 /// `destination` is writable for `count` `u16` units; `source` is NUL-terminated
 /// or readable for `count` `u16` units.
-pub unsafe extern "C" fn wcsncpy(
+pub(crate) unsafe extern "C" fn wcsncpy(
     destination: *mut u16,
     source: *const u16,
     count: usize,
@@ -1201,7 +1230,7 @@ pub unsafe extern "C" fn wcsncpy(
 ///
 /// # Safety
 /// `buf` is readable for `count` bytes (when `count > 0`).
-pub unsafe extern "C" fn memchr(
+pub(crate) unsafe extern "C" fn memchr(
     buf: *const core::ffi::c_void,
     character: i32,
     count: usize,
@@ -1225,7 +1254,7 @@ pub unsafe extern "C" fn memchr(
 /// # Safety
 /// `dest` is null or writable for `dest_size` bytes; `src` is null or readable
 /// for `count` bytes and does not overlap `dest`.
-pub unsafe extern "C" fn memcpy_s(
+pub(crate) unsafe extern "C" fn memcpy_s(
     dest: *mut core::ffi::c_void,
     dest_size: usize,
     src: *const core::ffi::c_void,

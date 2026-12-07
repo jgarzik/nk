@@ -18,7 +18,7 @@ use nk_ntabi::io::{
 };
 use nk_ntabi::status::*;
 
-pub static GROUPS: &[&Group] = &[&CC];
+pub(super) static GROUPS: &[&Group] = &[&CC];
 
 static CC: Group = Group {
     names: &[

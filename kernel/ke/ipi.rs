@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use nk_ntabi::ke::KIPI_BROADCAST_WORKER;
 
 /// What a call runs on each processor.
-pub type Routine = fn(argument: usize);
+pub(crate) type Routine = fn(argument: usize);
 
 /// Witness token held while broadcasting an interprocessor call; serializes
 /// writes to [`ROUTINE`], [`ARGUMENT`], and [`PENDING`].
@@ -51,7 +51,7 @@ fn interrupt(_: u32) {
 }
 
 /// Take the interprocessor interrupt. Before any other processor starts.
-pub fn init() {
+pub(crate) fn init() {
     let (vector, level) = arch::IPI;
     super::interrupt::register(vector, level, interrupt);
 }
@@ -96,14 +96,14 @@ impl IpiCaller {
 /// Run `routine(argument)` on each running processor in the mask
 /// `processors`, this one included if it is named, and return when all
 /// have finished.
-pub fn call(processors: u64, routine: Routine, argument: usize) {
+pub(crate) fn call(processors: u64, routine: Routine, argument: usize) {
     // SAFETY: `routine` is a safe `fn(usize)`.
     unsafe { CALL.lock().run(processors, routine, argument) };
 }
 
 /// Run `routine(data)` on each running processor in `processors`, borrowing
 /// `data: &T` cleanly across the synchronous IPI barrier until all targets finish.
-pub fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
+pub(crate) fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
     struct RefCall<'a, T> {
         data: &'a T,
         routine: fn(&T),
@@ -128,13 +128,13 @@ pub fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
 /// Run `routine(argument)` on every running processor.
 // Called from arch/x86_64 TLB/cache broadcast and selftests; unused on aarch64 OS builds.
 #[allow(dead_code)]
-pub fn call_all(routine: Routine, argument: usize) {
+pub(crate) fn call_all(routine: Routine, argument: usize) {
     call(u64::MAX, routine, argument);
 }
 
 #[cfg(feature = "selftest")]
 /// Run `routine(argument)` on processor `number`.
-pub fn call_on(number: usize, routine: Routine, argument: usize) {
+pub(crate) fn call_on(number: usize, routine: Routine, argument: usize) {
     call(1 << number, routine, argument);
 }
 
@@ -206,7 +206,7 @@ fn broadcast(packet: &Broadcast) {
 /// # Safety
 /// `function` may be called with `context` on every processor.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn KeIpiGenericCall(
+pub(crate) unsafe extern "C" fn KeIpiGenericCall(
     function: KIPI_BROADCAST_WORKER,
     context: usize,
 ) -> usize {
@@ -286,7 +286,7 @@ mod embedded_tests {
     /// A call to all reaches every processor once, at the interprocessor
     /// IRQL, and each finds its own PCR with its own number in it. Returns
     /// the number of processors.
-    pub fn each_test() -> Result<usize, &'static str> {
+    pub(crate) fn each_test() -> Result<usize, &'static str> {
         let cpus = smp::online_count();
         reset();
         call_all(record_pcr, 0);
@@ -310,7 +310,7 @@ mod embedded_tests {
 
     /// Many calls, each to one processor: every one arrives, none twice,
     /// none elsewhere. Returns the calls made.
-    pub fn count_test() -> Result<u64, &'static str> {
+    pub(crate) fn count_test() -> Result<u64, &'static str> {
         const ROUNDS: u64 = 500;
         let cpus = smp::online_count();
         reset();
@@ -331,7 +331,7 @@ mod embedded_tests {
 
     /// The time counter, read on each processor in turn, never runs
     /// backwards from one to the next. Returns the readings taken.
-    pub fn counter_test() -> Result<u64, &'static str> {
+    pub(crate) fn counter_test() -> Result<u64, &'static str> {
         let cpus = smp::online_count();
         let mut last = arch::counter();
         for round in 0..200 * cpus {
@@ -348,7 +348,7 @@ mod embedded_tests {
 
     /// After a page is unmapped and another mapped in its place, no
     /// processor still sees the old one. Returns the processors checked.
-    pub fn tlb_test() -> Result<usize, &'static str> {
+    pub(crate) fn tlb_test() -> Result<usize, &'static str> {
         use crate::mm::{self, map};
         use nk_mm::pt::Prot;
         const OLD: u64 = 0x1111_1111_1111_1111;
@@ -422,7 +422,7 @@ mod embedded_tests {
     /// on the caller's; and begins it nowhere before every processor has
     /// been interrupted: one that holds the interrupt off holds all of
     /// them. Returns the processors.
-    pub fn generic_call_test() -> Result<usize, &'static str> {
+    pub(crate) fn generic_call_test() -> Result<usize, &'static str> {
         use super::super::thread;
         fn hold(_: usize) {
             let old = irql::raise(arch::IPI.1);
@@ -482,7 +482,7 @@ mod embedded_tests {
     /// written in two halves (xAPIC), an interrupt between the writes would
     /// clobber the destination and deliver the interrupt to the wrong
     /// processor. Returns how many interrupts were sent under fire.
-    pub fn interrupted_test() -> Result<u64, &'static str> {
+    pub(crate) fn interrupted_test() -> Result<u64, &'static str> {
         use super::super::{interrupt, thread};
         use core::sync::atomic::AtomicBool;
 
@@ -619,7 +619,7 @@ mod embedded_tests {
 
     /// Processor 1 takes an interprocessor call and never returns from it,
     /// interrupts off. The caller must give up and stop the system.
-    pub fn stuck_test() {
+    pub(crate) fn stuck_test() {
         fn stick(_: usize) {
             arch::disable_interrupts();
             loop {
@@ -630,4 +630,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

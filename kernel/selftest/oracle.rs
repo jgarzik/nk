@@ -393,7 +393,7 @@ fn check(r: &mut Report, name: &str, driver: &str, script: &str, windows: &str) 
     }
 }
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "oracle.null",
         "oracle.sioctl",
@@ -625,7 +625,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 /// boot, and the boot's scenario names the bugcheck.
 macro_rules! fatal {
     ($group:ident, $run:ident, $name:literal) => {
-        pub static $group: Group = Group {
+        pub(super) static $group: Group = Group {
             names: &[concat!("oracle.nkc-seh-fatal-", $name)],
             run: $run,
             manual: true,
@@ -653,7 +653,7 @@ fatal!(FATAL_THREAD, fatal_thread, "thread");
 /// raises while the thread that queued it is inside a `__try`, which is
 /// not offered the exception; Windows stops. Run alone: it ends the
 /// boot.
-pub static CROSS_DPC: Group = Group {
+pub(super) static CROSS_DPC: Group = Group {
     names: &["oracle.nkc-cross-dpc"],
     run: cross_dpc,
     manual: true,
@@ -672,7 +672,7 @@ fn cross_dpc(r: &mut Report, _: &BootInfo) {
 /// Microsoft's event sample, as on Windows booted with no debugger: its
 /// first act is a breakpoint, which stops the system. Run alone: it
 /// ends the boot.
-pub static EVENT: Group = Group {
+pub(super) static EVENT: Group = Group {
     names: &["oracle.event"],
     run: event,
     manual: true,
@@ -691,7 +691,7 @@ fn event(r: &mut Report, _: &BootInfo) {
 /// Microsoft's event sample with a debugger attached that says go at
 /// its breakpoint: the driver runs. Needs `debug=on`, so it has a boot
 /// of its own.
-pub static EVENT_DEBUG: Group = Group {
+pub(super) static EVENT_DEBUG: Group = Group {
     names: &["oracle.event-debug"],
     run: event_debug,
     manual: true,
@@ -708,7 +708,7 @@ fn event_debug(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &GROUP,
     &EVENT,
     &EVENT_DEBUG,

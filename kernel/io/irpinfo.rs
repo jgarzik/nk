@@ -21,7 +21,7 @@ use nk_ntabi::thread::{DEVICE_TO_VERIFY, IO_BOOST_COUNT};
 /// # Safety
 /// `irp` is a live IRP whose thread, if it names one, is a live
 /// thread.
-pub unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
+pub(crate) unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract; the thread's field is read through its
     // pointer.
     unsafe {
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
 ///
 /// # Safety
 /// `irp` is a live IRP.
-pub unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
+pub(crate) unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract.
     paging_io_priority(unsafe { DrvIrp::from_driver(irp) }.flags())
 }
@@ -59,7 +59,7 @@ pub unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
 /// # Safety
 /// `irp` and `file` are null or live; `thread` is null or a thread
 /// object; `info` is a writable `IO_PRIORITY_INFO`.
-pub unsafe extern "C" fn IoRetrievePriorityInfo(
+pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
     irp: *mut IRP,
     file: *mut FILE_OBJECT,
     thread: *mut crate::ke::thread::Thread,
@@ -143,7 +143,7 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
 ///
 /// # Safety
 /// As [`irp::IoGetRequestorProcess`].
-pub unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
+pub(crate) unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     unsafe {
         let process = irp::IoGetRequestorProcess(irp);
@@ -162,7 +162,9 @@ pub unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
 ///
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
-pub unsafe extern "C" fn IoGetInitiatorProcess(_file_object: *mut FILE_OBJECT) -> *mut c_void {
+pub(crate) unsafe extern "C" fn IoGetInitiatorProcess(
+    _file_object: *mut FILE_OBJECT,
+) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -175,7 +177,10 @@ pub unsafe extern "C" fn IoGetInitiatorProcess(_file_object: *mut FILE_OBJECT) -
 ///
 /// # Safety
 /// `irp` is a live IRP; `session_id` is writable.
-pub unsafe extern "C" fn IoGetRequestorSessionId(irp: *mut IRP, session_id: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoGetRequestorSessionId(
+    irp: *mut IRP,
+    session_id: *mut u32,
+) -> NTSTATUS {
     if irp.is_null() || session_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -197,7 +202,7 @@ pub unsafe extern "C" fn IoGetRequestorSessionId(irp: *mut IRP, session_id: *mut
 /// keep a packaged/app process awake while I/O is in flight. NK runs no
 /// packaged processes, so this succeeds without modifying process state
 /// (as on Windows for system and desktop processes).
-pub extern "C" fn IoIncrementKeepAliveCount(
+pub(crate) extern "C" fn IoIncrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
     _process: *mut crate::ps::process::Process,
 ) -> NTSTATUS {
@@ -206,7 +211,7 @@ pub extern "C" fn IoIncrementKeepAliveCount(
 
 /// [`IoDecrementKeepAliveCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iodecrementkeepalivecount):
 /// counterpart of [`IoIncrementKeepAliveCount`].
-pub extern "C" fn IoDecrementKeepAliveCount(
+pub(crate) extern "C" fn IoDecrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
     _process: *mut crate::ps::process::Process,
 ) -> NTSTATUS {
@@ -218,7 +223,7 @@ pub extern "C" fn IoDecrementKeepAliveCount(
 /// a driver must then read as 32-bit ones. Windows answers by the
 /// requestor's process (the caller's, with no IRP) having a WOW64
 /// side. NK runs no 32-bit code and no process has one: no.
-pub extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
+pub(crate) extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
     0
 }
 
@@ -229,7 +234,7 @@ pub extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
 ///
 /// # Safety
 /// Both pointers are writable.
-pub unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mut usize) {
+pub(crate) unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mut usize) {
     let here = 0u8;
     let (low, high) = crate::ke::unwind::stack_holding((&raw const here).addr() as u64)
         .map_or((0, 0), |stack| (stack.base as usize, stack.top as usize));
@@ -243,7 +248,7 @@ pub unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mu
 /// [`IoWithinStackLimits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowithinstacklimits):
 /// whether `[region_start, region_start + region_size)` lies inside the
 /// current stack's bounds.
-pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u32 {
+pub(crate) extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u32 {
     let mut low = 0usize;
     let mut high = 0usize;
     // SAFETY: local output slots.
@@ -256,7 +261,7 @@ pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -
 
 /// [`IoGetSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsilo):
 /// return the silo associated with `file_object` (always null = host silo).
-pub extern "C" fn IoGetSilo(_file_object: *mut FILE_OBJECT) -> *mut c_void {
+pub(crate) extern "C" fn IoGetSilo(_file_object: *mut FILE_OBJECT) -> *mut c_void {
     core::ptr::null_mut()
 }
 
@@ -266,7 +271,7 @@ pub extern "C" fn IoGetSilo(_file_object: *mut FILE_OBJECT) -> *mut c_void {
 ///
 /// # Safety
 /// `file_object` must be null or a live `FILE_OBJECT` referenced by the caller.
-pub unsafe extern "C" fn IoGetTransactionParameterBlock(
+pub(crate) unsafe extern "C" fn IoGetTransactionParameterBlock(
     file_object: *mut FILE_OBJECT,
 ) -> *mut c_void {
     // SAFETY: per the contract.
@@ -278,7 +283,7 @@ pub unsafe extern "C" fn IoGetTransactionParameterBlock(
 ///
 /// # Safety
 /// `irp` is a live IRP owned by the caller.
-pub unsafe extern "C" fn IoSetIoPriorityHint(irp: *mut IRP, hint: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoSetIoPriorityHint(irp: *mut IRP, hint: u32) -> NTSTATUS {
     if irp.is_null() || hint >= 5 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -290,7 +295,7 @@ pub unsafe extern "C" fn IoSetIoPriorityHint(irp: *mut IRP, hint: u32) -> NTSTAT
 }
 
 /// [`IoSetIoPriorityHintIntoFileObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhintintofileobject).
-pub extern "C" fn IoSetIoPriorityHintIntoFileObject(
+pub(crate) extern "C" fn IoSetIoPriorityHintIntoFileObject(
     file_object: *mut FILE_OBJECT,
     hint: u32,
 ) -> NTSTATUS {
@@ -304,7 +309,7 @@ pub extern "C" fn IoSetIoPriorityHintIntoFileObject(
 ///
 /// # Safety
 /// `thread` is a live `ETHREAD`.
-pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
+pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
     thread: *mut crate::ke::thread::Thread,
     hint: u32,
 ) -> NTSTATUS {
@@ -334,7 +339,7 @@ pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
 /// # Safety
 /// `input` and `output` are null or point to 16-byte `IO_PRIORITY_INFO`
 /// structs; `thread` is null or a live `ETHREAD`.
-pub unsafe extern "C" fn IoApplyPriorityInfoThread(
+pub(crate) unsafe extern "C" fn IoApplyPriorityInfoThread(
     input: *const u32,
     output: *mut u32,
     thread: *mut crate::ke::thread::Thread,
@@ -380,7 +385,10 @@ pub unsafe extern "C" fn IoApplyPriorityInfoThread(
 /// # Safety
 /// `irp` is a live IRP whose thread, if it names one, is a live
 /// thread.
-pub unsafe extern "C" fn IoSetHardErrorOrVerifyDevice(irp: *mut IRP, device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe extern "C" fn IoSetHardErrorOrVerifyDevice(
+    irp: *mut IRP,
+    device: *mut DEVICE_OBJECT,
+) {
     // SAFETY: per the contract; the thread's field is written through
     // its pointer.
     unsafe {
@@ -404,7 +412,7 @@ pub unsafe extern "C" fn IoSetHardErrorOrVerifyDevice(irp: *mut IRP, device: *mu
 ///
 /// # Safety
 /// `irp` is a live IRP with a valid current stack location.
-pub unsafe extern "C" fn IoValidateDeviceIoControlAccess(
+pub(crate) unsafe extern "C" fn IoValidateDeviceIoControlAccess(
     irp: *mut IRP,
     required_access: u32,
 ) -> NTSTATUS {
@@ -448,7 +456,7 @@ pub unsafe extern "C" fn IoValidateDeviceIoControlAccess(
 ///
 /// # Safety
 /// `information` points to an `IO_ATTRIBUTION_INFORMATION`.
-pub unsafe extern "C" fn IoRecordIoAttribution(
+pub(crate) unsafe extern "C" fn IoRecordIoAttribution(
     _handle: *mut c_void,
     information: *const u32,
 ) -> NTSTATUS {
@@ -466,7 +474,7 @@ pub unsafe extern "C" fn IoRecordIoAttribution(
 /// # Safety
 /// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`;
 /// `trust_level` is writable.
-pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
+pub(crate) unsafe extern "C" fn IoComputeRedirectionTrustLevel(
     _irp: *mut IRP,
     access_mode: i8,
     subject_context: *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
@@ -507,7 +515,7 @@ pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
 ///
 /// # Safety
 /// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
-pub unsafe extern "C" fn IoCheckRedirectionTrustLevel(
+pub(crate) unsafe extern "C" fn IoCheckRedirectionTrustLevel(
     trust_level: u32,
     access_mode: i8,
     _subject_context: *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
@@ -526,7 +534,7 @@ pub unsafe extern "C" fn IoCheckRedirectionTrustLevel(
 ///
 /// # Safety
 /// `irp`, if non-null, is a live IRP owned by the caller.
-pub unsafe extern "C" fn IoRaiseHardError(
+pub(crate) unsafe extern "C" fn IoRaiseHardError(
     irp: *mut IRP,
     _vpb: *mut VPB,
     real_device: *mut DEVICE_OBJECT,
@@ -554,7 +562,7 @@ pub unsafe extern "C" fn IoRaiseHardError(
 ///
 /// # Safety
 /// `string` is null or a valid `UNICODE_STRING`.
-pub unsafe extern "C" fn IoRaiseInformationalHardError(
+pub(crate) unsafe extern "C" fn IoRaiseInformationalHardError(
     error_status: NTSTATUS,
     _string: *const UNICODE_STRING,
     _thread: *mut crate::ke::thread::Thread,
@@ -575,7 +583,7 @@ mod embedded_tests {
     /// What drivers ask about a request, of IRPs the test makes: the
     /// priority in the flags, the requestor's process id, the stack, the
     /// device to verify. Returns the answers checked.
-    pub fn test() -> Result<u32, &'static str> {
+    pub(crate) fn test() -> Result<u32, &'static str> {
         use crate::ke::thread;
         let request = irp::alloc(1);
         if request.is_null() {
@@ -753,4 +761,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

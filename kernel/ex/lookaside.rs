@@ -124,7 +124,7 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
 /// # Safety
 /// `list` points to writable storage for the list; `allocate` and
 /// `free`, where given, are callable as their types say.
-pub unsafe extern "C" fn ExInitializePagedLookasideList(
+pub(crate) unsafe extern "C" fn ExInitializePagedLookasideList(
     list: *mut PAGED_LOOKASIDE_LIST,
     allocate: Option<ALLOCATE_FUNCTION>,
     free: Option<FREE_FUNCTION>,
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn ExInitializePagedLookasideList(
 ///
 /// # Safety
 /// As `ExInitializePagedLookasideList`.
-pub unsafe extern "C" fn ExInitializeNPagedLookasideList(
+pub(crate) unsafe extern "C" fn ExInitializeNPagedLookasideList(
     list: *mut NPAGED_LOOKASIDE_LIST,
     allocate: Option<ALLOCATE_FUNCTION>,
     free: Option<FREE_FUNCTION>,
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn ExInitializeNPagedLookasideList(
 /// # Safety
 /// `list` was initialised by `ExInitializePagedLookasideList` and no
 /// thread uses it any more.
-pub unsafe extern "C" fn ExDeletePagedLookasideList(list: *mut PAGED_LOOKASIDE_LIST) {
+pub(crate) unsafe extern "C" fn ExDeletePagedLookasideList(list: *mut PAGED_LOOKASIDE_LIST) {
     // SAFETY: per the contract.
     unsafe { delete(&raw mut (*list).L) }
 }
@@ -183,7 +183,7 @@ pub unsafe extern "C" fn ExDeletePagedLookasideList(list: *mut PAGED_LOOKASIDE_L
 /// # Safety
 /// `list` was initialised by `ExInitializeNPagedLookasideList` and no
 /// thread uses it any more.
-pub unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LOOKASIDE_LIST) {
+pub(crate) unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LOOKASIDE_LIST) {
     // SAFETY: per the contract.
     unsafe { delete(&raw mut (*list).L) }
 }
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LOOKASIDE
 /// # Safety
 /// As `ExInitializePagedLookasideList`; the routines, where given, take
 /// the arguments above.
-pub unsafe extern "C" fn ExInitializeLookasideListEx(
+pub(crate) unsafe extern "C" fn ExInitializeLookasideListEx(
     list: *mut LOOKASIDE_LIST_EX,
     allocate: *const c_void,
     free: *const c_void,
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn ExInitializeLookasideListEx(
 /// # Safety
 /// `list` was initialised by `ExInitializeLookasideListEx` and no thread
 /// uses it any more.
-pub unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
+pub(crate) unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
     use seh::DriverCall;
     type FreeEx = unsafe extern "C" fn(*mut c_void, *mut LOOKASIDE_LIST_EX);
     // SAFETY: per the contract. `LOOKASIDE_LIST_EX::L.Free` holds a 2-argument
@@ -377,7 +377,7 @@ mod embedded_tests {
 
     /// Initialising writes the fields the driver's in-line code reads, from
     /// the arguments, and routines to call even where the driver gave none.
-    pub fn fields_test() -> Result<(), &'static str> {
+    pub(crate) fn fields_test() -> Result<(), &'static str> {
         // SAFETY: static storage, initialised before it is read, used by
         // this thread alone; a list that keeps nothing needs no deleting,
         // and is deleted all the same.
@@ -421,7 +421,7 @@ mod embedded_tests {
     /// routines: a freed block is kept and handed out again, up to `Depth`
     /// blocks, and deleting the list gives the pool every block back.
     /// Returns the blocks the list kept at its fullest.
-    pub fn cache_test() -> Result<u16, &'static str> {
+    pub(crate) fn cache_test() -> Result<u16, &'static str> {
         let before = pool::usage();
         // SAFETY: static storage, initialised first, used by this thread
         // alone; every block is freed to the list it came from.
@@ -497,7 +497,7 @@ mod embedded_tests {
     /// A list with routines of the driver's own: a miss calls its allocate
     /// routine with the list's type, size and tag, and deleting the list
     /// calls its free routine for each block kept. Returns the calls made.
-    pub fn routines_test() -> Result<u32, &'static str> {
+    pub(crate) fn routines_test() -> Result<u32, &'static str> {
         let before = pool::usage();
         ALLOCATED.store(0, Ordering::Release);
         FREED.store(0, Ordering::Release);
@@ -543,4 +543,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

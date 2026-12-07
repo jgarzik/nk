@@ -89,7 +89,7 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
 }
 
 /// `PCC_ASYNC_COPY_READ_COMPLETION_CALLBACK`.
-pub type AsyncCopyReadCompletion =
+pub(crate) type AsyncCopyReadCompletion =
     unsafe extern "C" fn(context: *mut core::ffi::c_void, iosb: *const IO_STATUS_BLOCK);
 
 /// [`CcAsyncCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccasynccopyread):
@@ -99,7 +99,7 @@ pub type AsyncCopyReadCompletion =
 /// # Safety
 /// Pointer parameters must be valid per WDK contract.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn CcAsyncCopyRead(
+pub(crate) unsafe extern "C" fn CcAsyncCopyRead(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
@@ -149,7 +149,7 @@ pub unsafe extern "C" fn CcAsyncCopyRead(
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
-pub unsafe extern "C" fn CcCopyWriteWontFlush(
+pub(crate) unsafe extern "C" fn CcCopyWriteWontFlush(
     file: *mut FILE_OBJECT,
     _offset: *const i64,
     length: u32,
@@ -190,7 +190,7 @@ impl CopyBuf {
 /// # Safety
 /// `file` is a cached file object; `buffer` the caller's, `length`
 /// bytes.
-pub unsafe fn copy_read(
+pub(crate) unsafe fn copy_read(
     file: *mut FILE_OBJECT,
     offset: u64,
     length: u32,
@@ -284,7 +284,7 @@ unsafe fn valid_data_length(file: *mut FILE_OBJECT) -> u64 {
 ///
 /// # Safety
 /// As [`copy_read`], the buffer readable.
-pub unsafe fn copy_write(
+pub(crate) unsafe fn copy_write(
     file: *mut FILE_OBJECT,
     offset: u64,
     length: u32,

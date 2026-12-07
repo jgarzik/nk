@@ -17,12 +17,12 @@ fn main() {
 
     let tsv = fs::read_to_string(&tsv_path).expect("read kernel/svc/services.tsv");
     let mut out = String::new();
-    out.push_str("pub struct StormSvc {\n");
-    out.push_str("    pub nr: u32,\n");
-    out.push_str("    pub name: &'static str,\n");
-    out.push_str("    pub stack_args: u8,\n");
+    out.push_str("struct StormSvc {\n");
+    out.push_str("    nr: u32,\n");
+    out.push_str("    name: &'static str,\n");
+    out.push_str("    stack_args: u8,\n");
     out.push_str("}\n\n");
-    out.push_str("pub const STORM_SERVICES: &[StormSvc] = &[\n");
+    out.push_str("const STORM_SERVICES: &[StormSvc] = &[\n");
     for line in tsv.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

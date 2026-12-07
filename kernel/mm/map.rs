@@ -17,7 +17,7 @@ use nk_mm::space::{self, Space};
 
 #[cfg(feature = "selftest")]
 /// Frames this module holds as page tables.
-pub fn table_frames() -> u64 {
+pub(crate) fn table_frames() -> u64 {
     crate::testhooks::table_frames()
 }
 
@@ -27,7 +27,7 @@ const REGION_END: u64 = 0xFFFF_F900_0000_0000;
 
 /// True if `va` falls within the dynamic kernel mapping region.
 #[inline]
-pub fn is_dynamic_va(va: u64) -> bool {
+pub(crate) fn is_dynamic_va(va: u64) -> bool {
     (REGION_BASE..REGION_END).contains(&va)
 }
 
@@ -36,7 +36,7 @@ static NEXT_VA: SpinLock<Space> =
     SpinLock::new(Rank::AddressSpace, Space::new(REGION_BASE, REGION_END));
 
 /// Page tables, edited through the direct map.
-pub struct Tables;
+pub(crate) struct Tables;
 
 impl TableMem for Tables {
     fn alloc_table(&mut self) -> Option<u64> {
@@ -76,7 +76,7 @@ static RESERVED: SpinLock<Vec<(u64, usize, u32)>> =
     SpinLock::new(Rank::MappingsReserved, Vec::new());
 
 /// Reserve `pages` pages of kernel VA for `MmMapLockedPagesWithReservedMapping`.
-pub fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
+pub(crate) fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
     let va = alloc_va(pages)?;
     let recorded = {
         let mut reserved = RESERVED.lock();
@@ -95,7 +95,7 @@ pub fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
 }
 
 /// Number of pages reserved at `va` with `tag`, or `None`.
-pub fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
+pub(crate) fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
     RESERVED
         .lock()
         .iter()
@@ -104,7 +104,7 @@ pub fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
 }
 
 /// True if `va` is the base of a range reserved via [`alloc_reserved`].
-pub fn is_reserved(va: u64) -> bool {
+pub(crate) fn is_reserved(va: u64) -> bool {
     RESERVED.lock().iter().any(|&(start, _, _)| start == va)
 }
 
@@ -112,7 +112,7 @@ pub fn is_reserved(va: u64) -> bool {
 ///
 /// # Safety
 /// No code or driver holds pointers into the reserved range.
-pub unsafe fn free_reserved(va: u64, tag: u32) {
+pub(crate) unsafe fn free_reserved(va: u64, tag: u32) {
     let found = {
         let mut reserved = RESERVED.lock();
         let pos = reserved
@@ -142,7 +142,7 @@ const ROOM: usize = 512;
 /// Give the record of handed-out ranges its room, once, at boot before
 /// any test measures the pool: it then grows only when more than
 /// [`ROOM`] ranges are live at once.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     LIVE.lock()
         .try_reserve_exact(ROOM)
         .map_err(|_| "no memory for the record of mapped kernel address space")
@@ -150,13 +150,97 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Reserve `pages` pages of kernel address space. A gap page follows each
 /// reservation, so running off the end of one mapping faults.
-pub fn alloc_va(pages: usize) -> Option<u64> {
+pub(crate) fn alloc_va(pages: usize) -> Option<u64> {
     alloc_va_aligned(pages, PAGE_SIZE as u64)
+}
+
+/// Uniquely owned dynamic kernel virtual-address reservation and any pages
+/// mapped inside it.
+///
+/// Automatically unmaps all mapped pages (with TLB shootdown) and returns the
+/// VA range to [`free_va`] on [`Drop`] unless ownership is explicitly
+/// transferred to a C-ABI owner via [`Self::into_raw`].
+#[must_use = "dropping a KernelMapping immediately unmaps and frees its VA range"]
+pub(crate) struct KernelMapping {
+    va: u64,
+    pages: usize,
+    mapped_pages: usize,
+}
+
+impl KernelMapping {
+    /// Reserve `pages` unmapped pages of dynamic kernel virtual address space.
+    pub(crate) fn reserve(pages: usize) -> Option<Self> {
+        let va = alloc_va(pages)?;
+        Some(Self {
+            va,
+            pages,
+            mapped_pages: 0,
+        })
+    }
+
+    /// Reserve `pages` pages and map them contiguously to `pa..pa + pages * PAGE_SIZE`
+    /// with protection `prot`. Automatically frees the VA reservation on mapping failure.
+    pub(crate) fn map_contiguous(pa: u64, pages: usize, prot: Prot) -> Option<Self> {
+        let mut mapping = Self::reserve(pages)?;
+        mapping.map_all(pa, prot).ok()?;
+        Some(mapping)
+    }
+
+    /// Base virtual address of this reservation.
+    #[inline]
+    pub(crate) const fn va(&self) -> u64 {
+        self.va
+    }
+
+    /// Map all `self.pages` contiguously to `pa` with protection `prot`.
+    ///
+    /// Marks all `self.pages` potentially mapped before calling [`map`] so if
+    /// `pt::map_range` fails mid-range (e.g. `MapError::NoMemory`), [`Drop`]
+    /// still unmaps any partially installed PTEs (`unmap` skips absent entries)
+    /// before releasing the VA reservation.
+    pub(crate) fn map_all(&mut self, pa: u64, prot: Prot) -> Result<(), MapError> {
+        self.mapped_pages = self.pages;
+        map(self.va, pa, self.pages, prot)
+    }
+
+    /// Map single page `index` (`index < self.pages`) to physical frame `pa`
+    /// with protection `prot`.
+    pub(crate) fn map_page(&mut self, index: usize, pa: u64, prot: Prot) -> Result<(), MapError> {
+        assert!(
+            index < self.pages,
+            "KernelMapping::map_page index {index} out of bounds ({} pages)",
+            self.pages
+        );
+        map(self.va + (index * PAGE_SIZE) as u64, pa, 1, prot)?;
+        self.mapped_pages = self.mapped_pages.max(index + 1);
+        Ok(())
+    }
+
+    /// Disarm the RAII guard and return the base virtual address to a caller
+    /// taking explicit ownership (e.g. a C-ABI handle or pool-managed object).
+    #[inline]
+    pub(crate) fn into_raw(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.va
+    }
+}
+
+impl Drop for KernelMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self` uniquely owns this dynamic kernel VA reservation and
+        // no live references remain once `self` is dropped.
+        unsafe {
+            if self.mapped_pages > 0 {
+                unmap(self.va, self.mapped_pages);
+            }
+            free_va(self.va, self.pages);
+        }
+    }
 }
 
 /// As `alloc_va`, at an address that is a multiple of `align` bytes (a
 /// power of two, at least a page).
-pub fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
+pub(crate) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
     let va = NEXT_VA.lock().take(pages, align)?;
     let recorded = {
         let mut live = LIVE.lock();
@@ -179,7 +263,7 @@ pub fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
 /// system PTEs it is given back were not allocated: `SYSTEM_PTE_MISUSE`
 /// with 0x302, the address and the count. (Windows' fourth parameter
 /// is a position in its allocation bitmap, which NK does not have.)
-pub fn check_held(va: u64, pages: usize) {
+pub(crate) fn check_held(va: u64, pages: usize) {
     if space::holder(&LIVE.lock(), va, pages).is_none() {
         crate::ke::bugcheck::KeBugCheckEx(0xDA, 0x302, va as usize, pages, 0);
     }
@@ -194,7 +278,7 @@ pub fn check_held(va: u64, pages: usize) {
 ///
 /// # Safety
 /// Nothing is mapped in the pages any more, and nothing refers to them.
-pub unsafe fn free_va(va: u64, pages: usize) {
+pub(crate) unsafe fn free_va(va: u64, pages: usize) {
     let outcome = {
         let mut live = LIVE.lock();
         match space::holder(&live, va, pages) {
@@ -224,7 +308,7 @@ pub unsafe fn free_va(va: u64, pages: usize) {
 }
 
 /// Map `pages` pages at `va` to the physical range starting at `pa`.
-pub fn map(va: u64, pa: u64, pages: usize, prot: Prot) -> Result<(), MapError> {
+pub(crate) fn map(va: u64, pa: u64, pages: usize, prot: Prot) -> Result<(), MapError> {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
     pt::map_range(
@@ -246,7 +330,7 @@ pub fn map(va: u64, pa: u64, pages: usize, prot: Prot) -> Result<(), MapError> {
 /// return that address. A stretch that begins and ends on 2 MiB
 /// boundaries is mapped in 2 MiB blocks, which [`unmap`] does not take
 /// apart: this is for what the kernel keeps for its whole life.
-pub fn map_device_for_good(pa: u64, bytes: u64) -> Option<u64> {
+pub(crate) fn map_device_for_good(pa: u64, bytes: u64) -> Option<u64> {
     const BLOCK: u64 = 2 << 20;
     let large = (pa | bytes).is_multiple_of(BLOCK);
     let align = if large { BLOCK } else { PAGE_SIZE as u64 };
@@ -277,7 +361,7 @@ pub fn map_device_for_good(pa: u64, bytes: u64) -> Option<u64> {
 /// # Safety
 /// Nothing still uses the pages: no reference into them, and no driver
 /// that holds them.
-pub unsafe fn unmap(va: u64, pages: usize) {
+pub(crate) unsafe fn unmap(va: u64, pages: usize) {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
     let mut first_unmapped: Option<usize> = None;
@@ -304,7 +388,7 @@ pub unsafe fn unmap(va: u64, pages: usize) {
 /// # Safety
 /// `va..va + pages * PAGE_SIZE` must be a valid system mapping owned by the
 /// caller, and no live Rust reference may point into it across the remap.
-pub unsafe fn remap(
+pub(crate) unsafe fn remap(
     va: u64,
     pages: usize,
     frame: impl Fn(usize) -> u64,
@@ -343,7 +427,7 @@ pub unsafe fn remap(
 /// `va`, made if it is not there: for a region whose entries the memory
 /// manager then writes itself, without this lock (`mm::cache`). Tables
 /// are never freed.
-pub fn leaf_table(va: u64) -> Result<u64, MapError> {
+pub(crate) fn leaf_table(va: u64) -> Result<u64, MapError> {
     let _guard = NEXT_VA.lock();
     pt::leaf_table(&mut Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
 }
@@ -353,7 +437,7 @@ pub fn leaf_table(va: u64) -> Result<u64, MapError> {
 /// reading the page tables as the processor reads them. Tables are
 /// never freed, so the walk is over tables whatever is being mapped or
 /// unmapped meanwhile; its answer is then the old one or the new.
-pub fn physical(va: u64) -> Option<u64> {
+pub(crate) fn physical(va: u64) -> Option<u64> {
     let direct = phys_to_virt(0) as u64;
     if (direct..direct + super::direct_map_bytes()).contains(&va) {
         return Some(va - direct);
@@ -362,13 +446,13 @@ pub fn physical(va: u64) -> Option<u64> {
 }
 
 /// The physical address `va` maps to in the kernel address space.
-pub fn translate(va: u64) -> Option<u64> {
+pub(crate) fn translate(va: u64) -> Option<u64> {
     lookup(va).map(|(pa, _)| pa)
 }
 
 /// The physical address `va` maps to in the kernel address space, and
 /// whether the mapping may be written.
-pub fn lookup(va: u64) -> Option<(u64, bool)> {
+pub(crate) fn lookup(va: u64) -> Option<(u64, bool)> {
     let _guard = NEXT_VA.lock();
     pt::lookup(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
 }
@@ -376,7 +460,7 @@ pub fn lookup(va: u64) -> Option<(u64, bool)> {
 /// The memory caching attribute of the direct-map entry covering physical
 /// address `pa`, if mapped.
 #[cfg(feature = "selftest")]
-pub fn direct_cache(pa: u64) -> Option<pt::Cache> {
+pub(crate) fn direct_cache(pa: u64) -> Option<pt::Cache> {
     let va = phys_to_virt(pa & !(PAGE_SIZE as u64 - 1)) as u64;
     let _guard = NEXT_VA.lock();
     pt::lookup_cache(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
@@ -407,7 +491,7 @@ pub(super) fn set_direct_cache_pfn(pfn: u64, cache: pt::Cache) -> Result<bool, M
 /// The low half holds firmware's runtime regions, each at its physical
 /// address, and neither address zero nor ordinary memory. Returns the
 /// number of regions.
-pub fn low_half_test() -> Result<usize, &'static str> {
+pub(crate) fn low_half_test() -> Result<usize, &'static str> {
     if translate(0).is_some() {
         return Err("address zero is mapped");
     }
@@ -435,7 +519,7 @@ pub fn low_half_test() -> Result<usize, &'static str> {
 #[cfg(feature = "selftest")]
 /// Map a frame at a fresh address, see the same bytes through both views,
 /// unmap, and confirm the translation is gone.
-pub fn self_test() -> Result<(), &'static str> {
+pub(crate) fn self_test() -> Result<(), &'static str> {
     let pa = alloc_frames(2).ok_or("no frames")?;
     let va = alloc_va(2).ok_or("no address space")?;
     map(va, pa, 2, Prot::RW).map_err(|_| "map failed")?;

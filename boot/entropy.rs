@@ -48,7 +48,7 @@ fn frequency(boot: &efi::Boot) -> u64 {
 
 /// Gather every source in winload's order and make the block, in pages
 /// of its own; its physical address.
-pub fn gather(
+pub(crate) fn gather(
     boot: &efi::Boot,
     hive: Option<&[u8]>,
     acpi_oem0: Option<&[u8]>,

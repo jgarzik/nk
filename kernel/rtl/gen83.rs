@@ -18,7 +18,7 @@ use nk_rtl::gen83;
 /// # Safety
 /// `name` points to a counted string; `context` is writable; `short` is a
 /// counted string whose buffer holds twelve characters.
-pub unsafe extern "C" fn RtlGenerate8dot3Name(
+pub(crate) unsafe extern "C" fn RtlGenerate8dot3Name(
     name: *const UNICODE_STRING,
     allow_extended: u8,
     context: *mut GENERATE_NAME_CONTEXT,

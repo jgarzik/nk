@@ -15,24 +15,24 @@ use nk_ntabi::pcr::NATIVE as PCR;
 
 const PCR_SIZE: usize = PCR.size;
 
-pub const KERNEL_CODE: u16 = 0x10;
+pub(super) const KERNEL_CODE: u16 = 0x10;
 const KERNEL_DATA: u16 = 0x18;
 /// Ring 3 32-bit compatibility code selector (required for `IA32_STAR`).
-pub const USER_CODE32: u16 = 0x23;
+pub(super) const USER_CODE32: u16 = 0x23;
 /// Ring 3 data/stack selector (`SS` on `sysretq` and `iretq`).
-pub const USER_DATA: u16 = 0x2B;
+pub(super) const USER_DATA: u16 = 0x2B;
 /// Ring 3 64-bit code selector (`CS` on `sysretq` and `iretq`).
-pub const USER_CODE64: u16 = 0x33;
+pub(super) const USER_CODE64: u16 = 0x33;
 const TSS_SELECTOR: u16 = 0x40;
 /// Ring 3 TEB/data selector (matches Windows x64 `0x53`).
-pub const USER_TEB: u16 = 0x53;
+pub(super) const USER_TEB: u16 = 0x53;
 /// Interrupt-stack-table slot for `#DF` (vector 8).
-pub const FAULT_IST: u8 = 1;
+pub(super) const FAULT_IST: u8 = 1;
 /// Separate interrupt-stack-table slot for NMI (vector 2) so a stop NMI
 /// during `#DF` reporting cannot overwrite `#DF` stack frames.
-pub const NMI_IST: u8 = 2;
+pub(super) const NMI_IST: u8 = 2;
 /// Separate interrupt-stack-table slot for `#MC` (vector 18).
-pub const MC_IST: u8 = 3;
+pub(super) const MC_IST: u8 = 3;
 const FAULT_STACK_SIZE: usize = 0x4000;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_PAT: u32 = 0x0000_0277;
@@ -54,7 +54,7 @@ const SFMASK_VALUE: u64 = 0x0004_4700;
 
 /// Operand of `lgdt`/`lidt`.
 #[repr(C, packed)]
-pub struct TablePointer {
+pub(super) struct TablePointer {
     pub limit: u16,
     pub base: u64,
 }
@@ -103,9 +103,11 @@ struct Private {
 }
 
 /// Byte offset from `gs:[0]` (`CpuArea.pcr`) to `Private.kernel_rsp0`.
-pub const GS_KERNEL_RSP0: usize = offset_of!(CpuArea, private) + offset_of!(Private, kernel_rsp0);
+pub(super) const GS_KERNEL_RSP0: usize =
+    offset_of!(CpuArea, private) + offset_of!(Private, kernel_rsp0);
 /// Byte offset from `gs:[0]` (`CpuArea.pcr`) to `Private.user_rsp_scratch`.
-pub const GS_USER_RSP: usize = offset_of!(CpuArea, private) + offset_of!(Private, user_rsp_scratch);
+pub(super) const GS_USER_RSP: usize =
+    offset_of!(CpuArea, private) + offset_of!(Private, user_rsp_scratch);
 
 struct Shared(UnsafeCell<CpuArea>);
 
@@ -145,7 +147,7 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 
 /// Allocate and record the area of processor `number`, which is about to
 /// be started. `false` if memory ran out.
-pub fn prepare(number: usize) -> bool {
+pub(crate) fn prepare(number: usize) -> bool {
     let pages = size_of::<CpuArea>().div_ceil(mm::PAGE_SIZE);
     let Some(frames) = mm::alloc_frames(pages) else {
         return false;
@@ -169,7 +171,7 @@ pub fn prepare(number: usize) -> bool {
 
 /// The generic kernel's state for processor `number`, if it has been
 /// prepared.
-pub fn percpu_of(number: usize) -> Option<&'static PerCpu> {
+pub(crate) fn percpu_of(number: usize) -> Option<&'static PerCpu> {
     let area = AREAS.get(number)?.load(Ordering::Acquire);
     // SAFETY: a recorded area lives forever, and `generic` is only ever
     // accessed through shared references.
@@ -179,7 +181,7 @@ pub fn percpu_of(number: usize) -> Option<&'static PerCpu> {
 /// Load this CPU's GDT, TSS and PCR, and record that it is processor
 /// `number`. Processor 0 uses the static area; any other must have been
 /// `prepare`d.
-pub fn init(number: u32) {
+pub(super) fn init(number: u32) {
     let area = if number == 0 {
         AREAS[0].store(BOOT_CPU.0.get(), Ordering::Release);
         BOOT_CPU.0.get()
@@ -334,7 +336,7 @@ pub fn init(number: u32) {
 }
 
 /// This CPU's PCR, read back through GS the way a driver would find it.
-pub fn pcr() -> *mut u8 {
+pub(crate) fn pcr() -> *mut u8 {
     let pcr: u64;
     // SAFETY: GS points at the PCR once `init` has run; this loads its
     // self pointer.
@@ -347,7 +349,7 @@ pub fn pcr() -> *mut u8 {
 /// The thread running on this processor, loaded from the PCR in one
 /// instruction, as a driver's in-line `KeGetCurrentThread()` does: the
 /// thread cannot be moved between finding the PCR and reading it.
-pub fn current_thread() -> *mut u8 {
+pub(crate) fn current_thread() -> *mut u8 {
     let thread: u64;
     // SAFETY: GS points at this processor's PCR once `init` has run.
     unsafe {
@@ -371,7 +373,7 @@ fn private() -> &'static Private {
 /// # Safety
 /// `bounds` must describe a mapped, 16-byte-aligned kernel stack exclusively
 /// owned by the running thread on this processor.
-pub unsafe fn set_kernel_stack(bounds: crate::mm::stack::StackBounds) {
+pub(crate) unsafe fn set_kernel_stack(bounds: crate::mm::stack::StackBounds) {
     let priv_ = private();
     priv_.stack_base.store(bounds.base, Ordering::Relaxed);
     priv_.kernel_rsp0.store(bounds.top, Ordering::Relaxed);
@@ -387,7 +389,7 @@ pub unsafe fn set_kernel_stack(bounds: crate::mm::stack::StackBounds) {
 /// by `swapgs` on return to Ring 3 (points to the user thread's `TEB`), and
 /// mirror it into `KPCR.Used_Self` (`gs:[0x30]`), which `win32k*.sys` reads
 /// via inlined `NtCurrentTeb()`.
-pub fn set_user_gs_base(base: u64) {
+pub(crate) fn set_user_gs_base(base: u64) {
     // Disable interrupts so the thread cannot migrate between writing
     // `IA32_KERNEL_GS_BASE` and updating this processor's `KPCR.Used_Self`.
     let _irq = crate::arch::InterruptsOff::new();
@@ -401,23 +403,23 @@ pub fn set_user_gs_base(base: u64) {
 
 /// Read the current user-mode GS base (`IA32_KERNEL_GS_BASE`).
 #[allow(dead_code)]
-pub fn user_gs_base() -> u64 {
+pub(super) fn user_gs_base() -> u64 {
     super::apic::rdmsr(MSR_KERNEL_GS_BASE)
 }
 
 /// Lowest address of the current kernel stack, or 0 if not recorded.
-pub fn kernel_stack() -> u64 {
+pub(super) fn kernel_stack() -> u64 {
     private().stack_base.load(Ordering::Relaxed)
 }
 
 /// The generic kernel's state for this processor.
-pub fn percpu() -> &'static PerCpu {
+pub(crate) fn percpu() -> &'static PerCpu {
     &private().generic
 }
 
 /// The current IRQL. On x86-64 it is register CR8, the task priority,
 /// which is where code built with the WDK reads it.
-pub fn irql() -> u8 {
+pub(crate) fn irql() -> u8 {
     let level: u64;
     // SAFETY: reading CR8 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr8", out(reg) level, options(nomem, nostack)) };
@@ -435,7 +437,7 @@ pub fn irql() -> u8 {
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
 /// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
 /// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
-pub unsafe fn set_irql(level: u8) {
+pub(crate) unsafe fn set_irql(level: u8) {
     // SAFETY: CR8 only holds the task priority; any value up to 15 is
     // valid.
     unsafe { core::arch::asm!("mov cr8, {}", in(reg) u64::from(level), options(nostack)) };

@@ -13,13 +13,13 @@ use nk_ke::{Held, IrqlStack, OwnerCell, OwnerWitness};
 
 /// Owner witness tag for cells touched exclusively on the currently executing
 /// processor with local interrupts masked.
-pub struct ThisCpu;
+pub(crate) struct ThisCpu;
 
 // SAFETY: `arch::InterruptsOff` masks local interrupts on the current CPU and
 // is `!Send`, preventing preemption, migration, and re-entrant ISR/DPC access.
 unsafe impl OwnerWitness<ThisCpu> for arch::InterruptsOff {}
 
-pub struct PerCpu {
+pub(crate) struct PerCpu {
     /// The spin locks this processor holds.
     held: UnsafeCell<Held>,
     /// LIFO stack of `DISPATCH_LEVEL`+ `ke::irql::Raised` guards held on this
@@ -54,7 +54,7 @@ pub struct PerCpu {
 unsafe impl Sync for PerCpu {}
 
 impl PerCpu {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             held: UnsafeCell::new(Held::new()),
             irql_stack: UnsafeCell::new(IrqlStack::new()),
@@ -71,38 +71,38 @@ impl PerCpu {
 
     /// Clock interrupts this processor has taken. Any processor may ask.
     #[cfg(feature = "selftest")]
-    pub fn ticks(&self) -> u64 {
+    pub(crate) fn ticks(&self) -> u64 {
         self.ticks.load(Ordering::Relaxed)
     }
 
     /// This processor's queue of deferred procedure calls.
-    pub fn dpcs(&self) -> &Queue {
+    pub(crate) fn dpcs(&self) -> &Queue {
         &self.dpcs
     }
 
     /// This processor's dispatcher state.
-    pub fn dispatcher(&self) -> &Dispatcher {
+    pub(crate) fn dispatcher(&self) -> &Dispatcher {
         &self.dispatcher
     }
 
     /// This processor's interrupt-timing state.
-    pub fn entropy(&self) -> &Timing {
+    pub(crate) fn entropy(&self) -> &Timing {
         &self.entropy
     }
 
     /// This processor's table of pending timers.
-    pub fn timers(&self) -> &Table {
+    pub(crate) fn timers(&self) -> &Table {
         &self.timers
     }
 
     /// Count a clock interrupt on this processor.
-    pub fn tick(&self) {
+    pub(crate) fn tick(&self) {
         self.ticks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Depth of the held-spinlock stack on the current processor.
     #[inline]
-    pub fn held_depth(_irq: &arch::InterruptsOff) -> usize {
+    pub(crate) fn held_depth(_irq: &arch::InterruptsOff) -> usize {
         // SAFETY: interrupts are masked on this processor, and `arch::percpu()`
         // always refers to the current processor with no re-entrant callback.
         unsafe { (*arch::percpu().held.get()).depth() }
@@ -110,7 +110,7 @@ impl PerCpu {
 
     /// Record acquiring spinlock `id` at `rank` on the current processor.
     #[inline]
-    pub fn held_acquire(
+    pub(crate) fn held_acquire(
         _irq: &arch::InterruptsOff,
         id: usize,
         rank: u8,
@@ -121,14 +121,17 @@ impl PerCpu {
 
     /// Record releasing spinlock `id` on the current processor.
     #[inline]
-    pub fn held_release(_irq: &arch::InterruptsOff, id: usize) -> Result<(), nk_ke::Violation> {
+    pub(crate) fn held_release(
+        _irq: &arch::InterruptsOff,
+        id: usize,
+    ) -> Result<(), nk_ke::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().held.get()).release(id) }
     }
 
     /// Record acquiring an address-sorted `WaitAll` dispatcher lock `id` at `rank`.
     #[inline]
-    pub fn held_acquire_same_sorted(
+    pub(crate) fn held_acquire_same_sorted(
         _irq: &arch::InterruptsOff,
         id: usize,
         rank: u8,
@@ -139,7 +142,7 @@ impl PerCpu {
 
     /// Record releasing an address-sorted `WaitAll` dispatcher lock `id`.
     #[inline]
-    pub fn held_release_same_sorted(
+    pub(crate) fn held_release_same_sorted(
         _irq: &arch::InterruptsOff,
         id: usize,
         prev_id: usize,
@@ -150,21 +153,21 @@ impl PerCpu {
 
     /// Depth of the `DISPATCH_LEVEL`+ raised-IRQL guard stack on the current processor.
     #[inline]
-    pub fn irql_depth(_irq: &arch::InterruptsOff) -> usize {
+    pub(crate) fn irql_depth(_irq: &arch::InterruptsOff) -> usize {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().irql_stack.get()).depth() }
     }
 
     /// Push `old` onto the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
     #[inline]
-    pub fn irql_push(_irq: &arch::InterruptsOff, old: u8) -> Result<u16, nk_ke::Violation> {
+    pub(crate) fn irql_push(_irq: &arch::InterruptsOff, old: u8) -> Result<u16, nk_ke::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().irql_stack.get()).push(old) }
     }
 
     /// Pop `token` from the current processor's `DISPATCH_LEVEL`+ IRQL guard stack.
     #[inline]
-    pub fn irql_pop(_irq: &arch::InterruptsOff, token: u16) -> Result<u8, nk_ke::Violation> {
+    pub(crate) fn irql_pop(_irq: &arch::InterruptsOff, token: u16) -> Result<u8, nk_ke::Violation> {
         // SAFETY: interrupts are masked on the current processor; non-reentrant.
         unsafe { (*arch::percpu().irql_stack.get()).pop(token) }
     }
@@ -172,7 +175,7 @@ impl PerCpu {
     /// Record entry into an NK Rust RAII spinlock guard on the current processor
     /// using an already-held `InterruptsOff` witness.
     #[inline]
-    pub fn spin_guard_enter_masked(irq: &arch::InterruptsOff) {
+    pub(crate) fn spin_guard_enter_masked(irq: &arch::InterruptsOff) {
         arch::percpu().nk_spin_guards.update(irq, |n| n + 1);
     }
 
@@ -184,7 +187,7 @@ impl PerCpu {
     /// nk_spin_guards` holds on this CPU even when an SEH unwind drops the
     /// guard and lowers IRQL below `DISPATCH_LEVEL`.
     #[inline]
-    pub fn spin_guard_leave_masked(irq: &arch::InterruptsOff) {
+    pub(crate) fn spin_guard_leave_masked(irq: &arch::InterruptsOff) {
         let cpu = arch::percpu();
         let prev = cpu.nk_spin_guards.get(irq);
         debug_assert!(prev > 0, "PerCpu::nk_spin_guards underflow");
@@ -195,14 +198,14 @@ impl PerCpu {
 
     /// Current count of live NK Rust RAII spinlock guards on the current processor.
     #[inline]
-    pub fn spin_guard_depth() -> u32 {
+    pub(crate) fn spin_guard_depth() -> u32 {
         let irq = arch::InterruptsOff::new();
         arch::percpu().nk_spin_guards.get(&irq)
     }
 
     /// Current SEH-covered spinlock guard baseline on the current processor.
     #[inline]
-    pub fn spin_guard_covered() -> u32 {
+    pub(crate) fn spin_guard_covered() -> u32 {
         let irq = arch::InterruptsOff::new();
         arch::percpu().nk_spin_covered.get(&irq)
     }
@@ -210,7 +213,7 @@ impl PerCpu {
     /// Replace the SEH-covered spinlock guard baseline on the current processor,
     /// returning the previous value.
     #[inline]
-    pub fn swap_spin_guard_covered(val: u32) -> u32 {
+    pub(crate) fn swap_spin_guard_covered(val: u32) -> u32 {
         let irq = arch::InterruptsOff::new();
         arch::percpu().nk_spin_covered.replace(&irq, val)
     }
@@ -218,7 +221,7 @@ impl PerCpu {
     /// Interrupt-time timestamp when the DPC currently executing on this CPU
     /// began, or `0` when no DPC is active.
     #[inline]
-    pub fn dpc_running_since() -> u64 {
+    pub(crate) fn dpc_running_since() -> u64 {
         let irq = arch::InterruptsOff::new();
         arch::percpu().dpc_running_since.get(&irq)
     }
@@ -226,7 +229,7 @@ impl PerCpu {
     /// Record the start timestamp (or `0` on completion) of the DPC executing
     /// on this CPU.
     #[inline]
-    pub fn set_dpc_running_since(since: u64) {
+    pub(crate) fn set_dpc_running_since(since: u64) {
         let irq = arch::InterruptsOff::new();
         arch::percpu().dpc_running_since.set(&irq, since);
     }

@@ -216,14 +216,61 @@ impl VadTree {
         vad.contains(va).then_some(vad)
     }
 
-    /// Mutable lookup of the VAD containing `va`, if any.
-    pub fn find_containing_mut(&mut self, va: u64) -> Option<&mut Vad> {
-        let idx = self
-            .nodes
-            .partition_point(|v| v.start <= va)
-            .checked_sub(1)?;
+    /// Mark the VAD containing `va` as lazily whole-committed with `protect`
+    /// and `committed_pages` without exposing structural bounds or kind to
+    /// arbitrary mutation.
+    pub fn commit_whole(&mut self, va: u64, protect: u32, committed_pages: u64) -> bool {
+        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+            return false;
+        };
         let vad = &mut self.nodes[idx];
-        vad.contains(va).then_some(vad)
+        if !vad.contains(va) {
+            return false;
+        }
+        vad.default_committed = true;
+        vad.protect = protect;
+        vad.committed_pages = committed_pages;
+        true
+    }
+
+    /// Mark the VAD containing `va` as fully decommitted (reserved only).
+    pub fn decommit_whole(&mut self, va: u64) -> bool {
+        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+            return false;
+        };
+        let vad = &mut self.nodes[idx];
+        if !vad.contains(va) {
+            return false;
+        }
+        vad.default_committed = false;
+        vad.committed_pages = 0;
+        true
+    }
+
+    /// Increment `committed_pages` on the VAD containing `va` by `delta`.
+    pub fn add_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+            return false;
+        };
+        let vad = &mut self.nodes[idx];
+        if !vad.contains(va) {
+            return false;
+        }
+        vad.committed_pages = vad.committed_pages.saturating_add(delta);
+        true
+    }
+
+    /// Decrement `committed_pages` on the VAD containing `va` by `delta`.
+    pub fn sub_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        let Some(idx) = self.nodes.partition_point(|v| v.start <= va).checked_sub(1) else {
+            return false;
+        };
+        let vad = &mut self.nodes[idx];
+        if !vad.contains(va) {
+            return false;
+        }
+        vad.committed_pages = vad.committed_pages.saturating_sub(delta);
+        true
     }
 
     /// Find the VAD starting strictly at `base`.
@@ -722,7 +769,7 @@ mod tests {
         assert!(sr(PAGE_WRITECOPY).allows_protect(PAGE_READONLY));
         assert!(!sr(PAGE_WRITECOPY).allows_protect(PAGE_NOACCESS));
 
-        // Tree helpers: is_empty, get, find_containing_mut, overlaps(empty), iter, drain_all.
+        // Tree helpers: is_empty, get, named mutators, overlaps(empty), iter, drain_all.
         let mut tree = VadTree::new();
         assert!(tree.is_empty());
         assert!(tree.overlaps(0x20_0000, 0x20_0000));
@@ -730,8 +777,23 @@ mod tests {
         assert!(!tree.is_empty());
         assert_eq!(tree.get(0x10_0000), Some(&Vad { generation: 1, ..v }));
         assert_eq!(tree.get(0x10_1000), None);
-        tree.find_containing_mut(0x10_2000).unwrap().committed_pages = 2;
+        assert!(tree.add_committed_pages(0x10_2000, 2));
         assert_eq!(tree.get(0x10_0000).unwrap().committed_pages, 2);
+        assert!(tree.sub_committed_pages(0x10_2000, 1));
+        assert_eq!(tree.get(0x10_0000).unwrap().committed_pages, 1);
+        assert!(tree.commit_whole(0x10_2000, PAGE_READONLY, 4));
+        let whole = tree.get(0x10_0000).unwrap();
+        assert!(whole.default_committed);
+        assert_eq!(whole.protect, PAGE_READONLY);
+        assert_eq!(whole.committed_pages, 4);
+        assert!(tree.decommit_whole(0x10_2000));
+        let decommitted = tree.get(0x10_0000).unwrap();
+        assert!(!decommitted.default_committed);
+        assert_eq!(decommitted.committed_pages, 0);
+        assert!(!tree.add_committed_pages(0x90_0000, 1));
+        assert!(!tree.sub_committed_pages(0x90_0000, 1));
+        assert!(!tree.commit_whole(0x90_0000, PAGE_READONLY, 1));
+        assert!(!tree.decommit_whole(0x90_0000));
         assert_eq!(tree.iter().count(), 1);
         let drained = tree.drain_all();
         assert_eq!(drained.len(), 1);

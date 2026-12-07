@@ -31,9 +31,9 @@ mod info;
 mod parse;
 mod request;
 
-pub use info::*;
-pub use parse::*;
-pub use request::*;
+pub(crate) use info::*;
+pub(crate) use parse::*;
+pub(crate) use request::*;
 
 use super::device;
 use crate::ke;
@@ -48,13 +48,13 @@ use nk_ntabi::status::*;
 
 /// What a request came back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IoResult {
+pub(crate) struct IoResult {
     pub status: NTSTATUS,
     pub information: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoError {
+pub(crate) enum IoError {
     NoMemory,
     /// The handle does not name an open file, or (for user mode) was
     /// not granted the access the request needs: the status says which.
@@ -78,7 +78,7 @@ pub enum IoError {
 impl IoError {
     /// Canonical conversion of an I/O manager error to an `NTSTATUS`.
     /// Never turns a `StatusMismatch` or `NotCompleted` into a success status.
-    pub fn status(self) -> NTSTATUS {
+    pub(crate) fn status(self) -> NTSTATUS {
         match self {
             Self::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
             Self::Handle(s) | Self::Refused(s) => s,
@@ -104,7 +104,7 @@ impl IoError {
 ///
 /// # Safety
 /// `file` must be an open file object.
-pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
+pub(crate) unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     // Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
     // subsequent requests route directly to the hinted device (bypassing
     // filters attached above it).
@@ -131,7 +131,7 @@ pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
-pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
+pub(crate) unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
     // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*file)
@@ -145,7 +145,7 @@ pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) -> u32 {
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
-pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
+pub(crate) unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
     // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     unsafe {
         (*file)
@@ -159,7 +159,7 @@ pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 #[inline]
-pub unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
+pub(crate) unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
     // SAFETY: per the contract; `FILE_OBJECT.Flags` is `AtomicU32`.
     let flags = unsafe { &(*file).Flags };
     flags
@@ -177,7 +177,7 @@ pub unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
 /// look up/remove contexts and read `TxnParameters` during close, and address
 /// reuse can never inherit stale side-table state.
 #[repr(C)]
-pub struct NkFileExt {
+pub(crate) struct NkFileExt {
     magic: u64,
     /// Counted OB reference to `DeviceObjectHint` (`IoCreateFileEx` /
     /// `IoCreateFileSpecifyDeviceObjectHint` / `IoCopyDeviceObjectHint`).
@@ -205,7 +205,7 @@ pub struct NkFileExt {
 unsafe impl Sync for NkFileExt {}
 
 /// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
-pub const FILE_EXT_FRONT: usize = size_of::<NkFileExt>().next_multiple_of(16);
+pub(crate) const FILE_EXT_FRONT: usize = size_of::<NkFileExt>().next_multiple_of(16);
 
 impl NkFileExt {
     fn new() -> Self {
@@ -248,7 +248,7 @@ pub(super) fn alloc_file_object() -> Option<*mut u8> {
 /// Return the [`NkFileExt`] prefix of a referenced `FILE_OBJECT`, tied to the
 /// lifetime of the caller's [`ObRef`](object::ObRef).
 #[allow(dead_code)]
-pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
+pub(crate) fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
     // SAFETY: `file` holds a live reference keeping the `FILE_OBJECT` and its
     // `NkFileExt` prefix alive for the borrow's lifetime.
     unsafe { ext_raw(file.as_ptr()) }
@@ -261,7 +261,7 @@ pub fn ext(file: &object::ObRef<FILE_OBJECT>) -> Option<&NkFileExt> {
 /// # Safety
 /// The caller must hold a reference keeping `file` alive (and not in final
 /// `deleted` teardown) for the entire lifetime `'a`.
-pub unsafe fn ext_raw<'a>(file: *mut FILE_OBJECT) -> Option<&'a NkFileExt> {
+pub(crate) unsafe fn ext_raw<'a>(file: *mut FILE_OBJECT) -> Option<&'a NkFileExt> {
     // SAFETY: `own_record_if_type` verifies via `pool::info` / header tag before dereferencing.
     let ptr =
         unsafe { object::own_record_if_type(file.cast(), &object::FILE_TYPE)? }.cast::<NkFileExt>();
@@ -274,7 +274,7 @@ pub unsafe fn ext_raw<'a>(file: *mut FILE_OBJECT) -> Option<&'a NkFileExt> {
 ///
 /// # Safety
 /// `file` must be null or a live `FILE_OBJECT` for the duration of this call.
-pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
+pub(crate) unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
     // SAFETY: per the contract.
     let Some(ext) = (unsafe { ext_raw(file) }) else {
         return core::ptr::null_mut();
@@ -291,11 +291,11 @@ pub unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
 
 crate::define_right!(FILE_OBJECT =>
     /// `FILE_READ_DATA` access right for [`crate::ob::handle::lookup`].
-    pub struct FileReadData = FILE_READ_DATA;
+    pub(crate) struct FileReadData = FILE_READ_DATA;
     /// `FILE_WRITE_DATA` access right for [`crate::ob::handle::lookup`].
-    pub struct FileWriteData = FILE_WRITE_DATA;
+    pub(crate) struct FileWriteData = FILE_WRITE_DATA;
     /// `FILE_EXECUTE` access right for [`crate::ob::handle::lookup`].
-    pub struct FileExecute = 0x0020;
+    pub(crate) struct FileExecute = 0x0020;
 );
 
 /// What a request made for user mode needs its handle to have been
@@ -303,7 +303,7 @@ crate::define_right!(FILE_OBJECT =>
 /// asks. Kernel mode's handle is asked for nothing.
 /// Access rights required on a file handle for a request.
 #[derive(Clone, Copy)]
-pub enum Needs {
+pub(crate) enum Needs {
     /// Every right of the mask: `FILE_READ_DATA` to read, and for a
     /// control request what its code says (`ctl_access`).
     All(u32),
@@ -370,7 +370,7 @@ pub(super) const fn set_volume_info_access(class: u32) -> u32 {
 }
 
 /// Access requirements for a read/write transfer.
-pub fn transfer_needs(major: u8) -> Needs {
+pub(crate) fn transfer_needs(major: u8) -> Needs {
     if major == IRP_MJ_READ {
         Needs::All(FILE_READ_DATA)
     } else {
@@ -379,13 +379,13 @@ pub fn transfer_needs(major: u8) -> Needs {
 }
 
 /// Access requirements for a device or file-system control code.
-pub fn control_needs(code: u32) -> Needs {
+pub(crate) fn control_needs(code: u32) -> Needs {
     Needs::All(ctl_access(code))
 }
 
 /// Resolve `handle` once into a referenced `FILE_OBJECT` (`ObRef`) and its
 /// granted access mask, checking `needs` for `UserMode` callers.
-pub fn reference_file_for_io(
+pub(crate) fn reference_file_for_io(
     handle: u64,
     rq: &Requestor<'_>,
     needs: Needs,
@@ -435,14 +435,14 @@ pub(super) fn file_for(
 /// requestor chose to say, and is used only through checks and
 /// `mm::user::copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Buffer {
+pub(crate) struct Buffer {
     pub(super) ptr: *mut u8,
     pub(super) len: usize,
 }
 
 impl Buffer {
     /// No buffer: a null pointer and no length.
-    pub const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         ptr: core::ptr::null_mut(),
         len: 0,
     };
@@ -560,7 +560,7 @@ pub(super) unsafe fn copy_in(
 ///   of `self`.
 /// - `(*file).Busy` is `1` (held by the current thread) until `Drop`.
 #[must_use = "dropping FileObjectLock immediately releases FILE_OBJECT.Busy"]
-pub struct FileObjectLock {
+pub(crate) struct FileObjectLock {
     file: *mut FILE_OBJECT,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -576,7 +576,10 @@ impl FileObjectLock {
     /// # Safety
     /// `file` is a live `FILE_OBJECT` that stays alive until the returned guard
     /// is dropped.
-    pub unsafe fn acquire(file: *mut FILE_OBJECT, mode: PreviousMode) -> Result<Self, NTSTATUS> {
+    pub(crate) unsafe fn acquire(
+        file: *mut FILE_OBJECT,
+        mode: PreviousMode,
+    ) -> Result<Self, NTSTATUS> {
         use core::sync::atomic::Ordering;
         // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
         unsafe {
@@ -725,7 +728,7 @@ unsafe fn create_stream_file_object(
 /// `file`, if not null, is an open file object; else `device` is a live
 /// device. At `PASSIVE_LEVEL`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateStreamFileObject(
+pub(crate) unsafe extern "C" fn IoCreateStreamFileObject(
     file: *mut FILE_OBJECT,
     device: *mut DEVICE_OBJECT,
 ) -> *mut FILE_OBJECT {
@@ -740,7 +743,7 @@ pub unsafe extern "C" fn IoCreateStreamFileObject(
 /// # Safety
 /// As [`IoCreateStreamFileObject`]; `file_handle` is null or writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateStreamFileObjectEx(
+pub(crate) unsafe extern "C" fn IoCreateStreamFileObjectEx(
     file: *mut FILE_OBJECT,
     device: *mut DEVICE_OBJECT,
     file_handle: *mut *mut c_void,
@@ -756,7 +759,7 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectEx(
 /// # Safety
 /// As [`IoCreateStreamFileObject`].
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
+pub(crate) unsafe extern "C" fn IoCreateStreamFileObjectLite(
     file: *mut FILE_OBJECT,
     device: *mut DEVICE_OBJECT,
 ) -> *mut FILE_OBJECT {
@@ -767,7 +770,7 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
 /// Read an entire file from the NT namespace using `rq` for object
 /// namespace and file-system/device DACL enforcement, keeping the
 /// internal handle strictly kernel-only so user mode cannot close or hijack it.
-pub fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
+pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {
@@ -809,7 +812,9 @@ pub fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTS
 /// # Safety
 /// `file_object` is null or a live `FILE_OBJECT`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_OBJECT) -> u8 {
+pub(crate) unsafe extern "C" fn IoIsFileObjectIgnoringSharing(
+    file_object: *const FILE_OBJECT,
+) -> u8 {
     if file_object.is_null() {
         return 0;
     }
@@ -831,7 +836,10 @@ pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_
 /// # Safety
 /// `file_object` is null or a live writable `FILE_OBJECT`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoSetFileOrigin(file_object: *mut FILE_OBJECT, remote: u8) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoSetFileOrigin(
+    file_object: *mut FILE_OBJECT,
+    remote: u8,
+) -> NTSTATUS {
     if file_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }

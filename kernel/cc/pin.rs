@@ -53,7 +53,7 @@ const NO_VACB: usize = usize::MAX;
 /// A buffer control block. `node_type` comes first, as the handle tests
 /// read it there.
 #[repr(C)]
-pub struct Bcb {
+pub(crate) struct Bcb {
     node_type: u16,
     /// Under [`DIRTY`].
     pub(super) dirty: PeekBool<CcDirtyLock>,
@@ -84,7 +84,7 @@ impl Bcb {
         self.resource.get()
     }
 
-    pub fn is_dirty(&self) -> bool {
+    pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.peek_acquire()
     }
 
@@ -103,7 +103,7 @@ impl Bcb {
     }
 
     /// Its address while pinned: where its first byte is mapped.
-    pub fn base(&self) -> usize {
+    pub(crate) fn base(&self) -> usize {
         self.base_address.load(Ordering::Acquire)
     }
 }
@@ -206,7 +206,7 @@ fn pin_multi_view(
     let page = PAGE_SIZE as u64;
     let first_page_off = offset & !(page - 1);
     let total_pages = (end.div_ceil(page) - first_page_off / page) as usize;
-    let Some(va_base_u64) = map::alloc_va(total_pages) else {
+    let Some(mut mapping) = map::KernelMapping::reserve(total_pages) else {
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res) };
@@ -223,8 +223,7 @@ fn pin_multi_view(
                 ok = false;
                 break;
             };
-            let dst = va_base_u64 + (mapped * PAGE_SIZE) as u64;
-            if map::map(dst, pa, 1, Prot::RW).is_err() {
+            if mapping.map_page(mapped, pa, Prot::RW).is_err() {
                 ok = false;
                 break;
             }
@@ -236,18 +235,14 @@ fn pin_multi_view(
         }
     }
     if !ok || mapped != total_pages {
-        if mapped > 0 {
-            // SAFETY: temporary VA range owned exclusively by us.
-            unsafe { map::unmap(va_base_u64, mapped) };
-        }
-        // SAFETY: as above.
-        unsafe { map::free_va(va_base_u64, total_pages) };
+        drop(mapping);
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let va_base_u64 = mapping.va();
     let holds_resource = slices.iter().any(|&(_, _, _, took_res)| took_res);
     let bcbs: Vec<(*mut Bcb, AtomicBool)> = slices
         .into_iter()
@@ -267,17 +262,14 @@ fn pin_multi_view(
         TAG_BCB,
     );
     if obcb.is_null() {
-        // SAFETY: temporary VA range owned exclusively by us.
-        unsafe {
-            map::unmap(va_base_u64, total_pages);
-            map::free_va(va_base_u64, total_pages);
-        }
+        drop(mapping);
         for (b, took_res) in bcbs {
             // SAFETY: `b` was just pinned by us.
             unsafe { unpin(b, took_res.into_inner()) };
         }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let _ = mapping.into_raw();
     // SAFETY: `obcb` was just allocated exclusively for us and is not yet published.
     unsafe { (*obcb).bcbs = bcbs };
     let buf_va = va_base_u64 as usize + (offset as usize & (PAGE_SIZE - 1));
@@ -1086,7 +1078,7 @@ fn restore_dirty_lsns(b: &Bcb, oldest_lsn: i64, newest_lsn: i64) {
 /// Mark `b` clean, take its pages off the counts, and atomically return
 /// `(was_dirty, oldest_lsn, newest_lsn)` under `DIRTY` so flushing paths
 /// cannot race or lose a concurrent LSN update before clearing.
-pub fn set_clean(b: &Bcb) -> (bool, i64, i64) {
+pub(crate) fn set_clean(b: &Bcb) -> (bool, i64, i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
     let mut d = DIRTY.lock();
@@ -1107,7 +1099,7 @@ pub fn set_clean(b: &Bcb) -> (bool, i64, i64) {
 ///
 /// # Safety
 /// `bcb` is a handle from a pin (`Bcb` or `Obcb`); `lsn` null or readable.
-pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64) {
+pub(crate) unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64) {
     // SAFETY: per caller contract.
     let lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
     // SAFETY: per caller contract.
@@ -1135,7 +1127,7 @@ pub unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *const i64)
 ///
 /// # Safety
 /// `bcb` is a handle from `CcMapData` or a pin, not given back yet.
-pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
+pub(crate) unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
         Handle::Mapped(address) => {
@@ -1175,7 +1167,7 @@ pub unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
 ///
 /// # Safety
 /// `bcb` is a live mapped or pinned BCB handle.
-pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
         Handle::Mapped(address) => match vacb::dup_mapped_handle(address) {
@@ -1238,7 +1230,7 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
 ///
 /// # Safety
 /// `bcb` is a pinned BCB (`Bcb` or `Obcb`).
-pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
+pub(crate) unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {
@@ -1318,7 +1310,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
 ///
 /// # Safety
 /// `bcb` is a repinned BCB (`Bcb` or `Obcb`); `iosb` writable.
-pub unsafe extern "C" fn CcUnpinRepinnedBcb(
+pub(crate) unsafe extern "C" fn CcUnpinRepinnedBcb(
     bcb: *mut c_void,
     write_through: u8,
     iosb: *mut IO_STATUS_BLOCK,
@@ -1382,7 +1374,7 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
 ///
 /// # Safety
 /// `bcb` is a pinned BCB (`Bcb` or `Obcb`).
-pub unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_OBJECT {
+pub(crate) unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_OBJECT {
     // SAFETY: per caller contract.
     match unsafe { kind(bcb.addr()) } {
         Handle::Bcb => {
@@ -1404,7 +1396,7 @@ pub unsafe extern "C" fn CcGetFileObjectFromBcb(bcb: *mut c_void) -> *mut FILE_O
 }
 
 /// Free every BCB of a map being deleted. None may be pinned or dirty.
-pub fn delete_bcbs(scm: &Scm) {
+pub(crate) fn delete_bcbs(scm: &Scm) {
     let bcbs = scm.with_bcbs(|bcbs, _| core::mem::take(bcbs));
     for bcb_nn in bcbs {
         let bcb = bcb_nn.as_ptr();
@@ -1425,7 +1417,7 @@ pub fn delete_bcbs(scm: &Scm) {
 /// A run of dirty BCBs taken for writing: its range and its BCBs, each
 /// held by one more pin (and its resource, where the stream uses it)
 /// until [`finish_run`].
-pub struct DirtyRun {
+pub(crate) struct DirtyRun {
     pub offset: u64,
     pub length: u32,
     pub max_lsn: i64,
@@ -1439,7 +1431,7 @@ pub struct DirtyRun {
 /// as modified. `on_take` runs under the BCB mutex once the run is
 /// chosen, so the caller can publish the in-flight range before another
 /// flush can observe the BCBs clean.
-pub fn take_dirty_run(
+pub(crate) fn take_dirty_run(
     scm: &Scm,
     from: u64,
     end: u64,
@@ -1507,7 +1499,7 @@ pub fn take_dirty_run(
 /// `CcReleaseByteRangeFromWrite` for pins: the run's write is over;
 /// after a failure that is not fatal its BCBs are dirty again, with their
 /// pre-flush LSNs restored.
-pub fn finish_run(run: DirtyRun, redirty: bool) {
+pub(crate) fn finish_run(run: DirtyRun, redirty: bool) {
     for (ptr, takes, oldest_lsn, newest_lsn) in run.bcbs {
         if redirty {
             // SAFETY: held by the run's pin; borrow ends before `unpin`.
@@ -1520,13 +1512,13 @@ pub fn finish_run(run: DirtyRun, redirty: bool) {
 
 /// Forget the dirt of the BCBs of `scm` that reach `from` or beyond (a
 /// file cut or purged there): they are clean, and those nobody pins go.
-pub fn discard_from(scm: &Scm, from: u64) {
+pub(crate) fn discard_from(scm: &Scm, from: u64) {
     discard_range(scm, from, u64::MAX);
 }
 
 /// Forget the dirt of every BCB of `scm` overlapping `[from, to)`: they are
 /// marked clean, and those nobody currently pins are freed.
-pub fn discard_range(scm: &Scm, from: u64, to: u64) {
+pub(crate) fn discard_range(scm: &Scm, from: u64, to: u64) {
     if from >= to {
         return;
     }

@@ -66,7 +66,7 @@ unsafe fn swap(header: *mut SLIST_HEADER, old: Header, new: Header) -> bool {
 /// # Safety
 /// `header` points to writable, 16-byte aligned storage for a header
 /// nothing else is using.
-pub unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
+pub(crate) unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
     // SAFETY: per the contract.
     unsafe {
         header.write(SLIST_HEADER {
@@ -81,7 +81,7 @@ pub unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
 ///
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`.
-pub unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> u16 {
+pub(crate) unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> u16 {
     // SAFETY: per the contract.
     slist::depth(unsafe { load(header) })
 }
@@ -91,7 +91,7 @@ pub unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> u16 {
 ///
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`.
-pub unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
+pub(crate) unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
     // SAFETY: per the contract.
     match slist::first(unsafe { load(header) }) {
         Some(first) => core::ptr::with_exposed_provenance_mut(first as usize),
@@ -107,7 +107,7 @@ pub unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIS
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`; `entry` to an entry on no
 /// list, which stays valid while it is on this one.
-pub unsafe extern "C" fn ExpInterlockedPushEntrySList(
+pub(crate) unsafe extern "C" fn ExpInterlockedPushEntrySList(
     header: *mut SLIST_HEADER,
     entry: *mut SLIST_ENTRY,
 ) -> *mut SLIST_ENTRY {
@@ -142,7 +142,7 @@ pub unsafe extern "C" fn ExpInterlockedPushEntrySList(
 /// # Safety
 /// `header` points to a live `SLIST_HEADER` whose entries, while
 /// listed, are valid, and whose popped entries stay mapped.
-pub unsafe extern "C" fn ExpInterlockedPopEntrySList(
+pub(crate) unsafe extern "C" fn ExpInterlockedPopEntrySList(
     header: *mut SLIST_HEADER,
 ) -> *mut SLIST_ENTRY {
     loop {
@@ -172,7 +172,9 @@ pub unsafe extern "C" fn ExpInterlockedPopEntrySList(
 ///
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`.
-pub unsafe extern "C" fn ExpInterlockedFlushSList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
+pub(crate) unsafe extern "C" fn ExpInterlockedFlushSList(
+    header: *mut SLIST_HEADER,
+) -> *mut SLIST_ENTRY {
     loop {
         // SAFETY: per the contract.
         unsafe {
@@ -253,7 +255,7 @@ mod embedded_tests {
 
     /// The 16-byte swap happens only when both quadwords are as expected,
     /// and then writes both.
-    pub fn swap_test() -> Result<(), &'static str> {
+    pub(crate) fn swap_test() -> Result<(), &'static str> {
         let old = Header {
             alignment: 0x1111_2222_3333_4444,
             region: 0x5555_6666_7777_8880,
@@ -295,7 +297,7 @@ mod embedded_tests {
     /// Push, pop and flush, single-handed: last in is first out, and the
     /// header counts as Windows' does. Returns the header's low half at the
     /// end.
-    pub fn order_test() -> Result<u32, &'static str> {
+    pub(crate) fn order_test() -> Result<u32, &'static str> {
         fresh();
         let list = LIST.ptr();
         // SAFETY: the static header and store, used by this thread alone.
@@ -396,7 +398,7 @@ mod embedded_tests {
     /// Threads pop, flush and push the same few entries at once: none is
     /// lost, none is on the list twice, and every taking is accounted for.
     /// Returns the takings.
-    pub fn contention_test() -> Result<u32, &'static str> {
+    pub(crate) fn contention_test() -> Result<u32, &'static str> {
         fresh();
         POPS.store(0, Ordering::Release);
         let list = LIST.ptr();
@@ -434,4 +436,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

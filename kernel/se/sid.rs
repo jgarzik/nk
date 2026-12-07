@@ -19,8 +19,14 @@ const TAG: u32 = u32::from_le_bytes(*b"SeSi");
 /// # Safety
 /// `sid` is null or its first two bytes are readable.
 unsafe fn valid(sid: PSID) -> bool {
-    // SAFETY: per the contract.
-    !sid.is_null() && unsafe { nk_se::sid::valid_header(sid.read(), sid.add(1).read()) }
+    if sid.is_null() {
+        return false;
+    }
+    // SAFETY: per the contract, the first two bytes of `sid` are readable.
+    let rev = unsafe { sid.read() };
+    // SAFETY: second header byte of a non-null SID pointer is readable.
+    let sub_count = unsafe { sid.wrapping_add(1).read() };
+    nk_se::sid::valid_header(rev, sub_count)
 }
 
 /// A copy of the SID at `sid`, and its length; `None` if it is not a
@@ -29,26 +35,23 @@ unsafe fn valid(sid: PSID) -> bool {
 /// # Safety
 /// `sid` is null or points to a SID.
 unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
-    // SAFETY: per the contract; a valid SID is at most `SID_MAX_SIZE`
-    // bytes, all readable.
-    unsafe {
-        if !valid(sid) {
-            return None;
-        }
-        let length = super::sid_length(sid);
-        let mut bytes = [0u8; SID_MAX_SIZE];
-        for (at, byte) in bytes[..length].iter_mut().enumerate() {
-            *byte = sid.add(at).read();
-        }
-        Some((bytes, length))
+    // SAFETY: per the contract; `sid` is null or its first two bytes are readable.
+    if !unsafe { valid(sid) } {
+        return None;
     }
+    // SAFETY: `valid(sid)` confirmed `sid` points to a valid SID header.
+    let length = unsafe { super::sid_length(sid) };
+    let mut bytes = [0u8; SID_MAX_SIZE];
+    // SAFETY: a valid SID is readable for `length <= SID_MAX_SIZE` bytes; `bytes` is local.
+    unsafe { core::ptr::copy_nonoverlapping(sid, bytes.as_mut_ptr(), length) };
+    Some((bytes, length))
 }
 
 /// [`RtlValidSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlvalidsid).
 ///
 /// # Safety
 /// `sid` is null or its first two bytes are readable.
-pub unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
+pub(crate) unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { valid(sid) })
 }
@@ -57,10 +60,10 @@ pub unsafe extern "C" fn RtlValidSid(sid: PSID) -> u8 {
 ///
 /// # Safety
 /// Both point to SIDs.
-pub unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
+pub(crate) unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
     // SAFETY: per the contract: the comparison reads neither SID past
     // the length its own header gives it.
-    let byte = |sid: PSID| move |at: usize| unsafe { sid.add(at).read() };
+    let byte = |sid: PSID| move |at: usize| unsafe { sid.wrapping_add(at).read() };
     u8::from(nk_se::sid::equal(byte(a), byte(b)))
 }
 
@@ -69,21 +72,24 @@ pub unsafe extern "C" fn RtlEqualSid(a: PSID, b: PSID) -> u8 {
 /// # Safety
 /// `source` points to a SID; `destination` is writable for `length`
 /// bytes.
-pub unsafe extern "C" fn RtlCopySid(length: u32, destination: *mut u8, source: PSID) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let needed = super::sid_length(source);
-        if (length as usize) < needed {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        // The two may overlap, as with `RtlMoveMemory`.
-        core::ptr::copy(source, destination, needed);
+pub(crate) unsafe extern "C" fn RtlCopySid(
+    length: u32,
+    destination: *mut u8,
+    source: PSID,
+) -> NTSTATUS {
+    // SAFETY: caller guarantees `source` points to a valid SID.
+    let needed = unsafe { super::sid_length(source) };
+    if (length as usize) < needed {
+        return STATUS_BUFFER_TOO_SMALL;
     }
+    // The two may overlap, as with `RtlMoveMemory`.
+    // SAFETY: `source` is readable and `destination` is writable for `needed <= length` bytes.
+    unsafe { core::ptr::copy(source, destination, needed) };
     STATUS_SUCCESS
 }
 
 /// [`RtlLengthRequiredSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtllengthrequiredsid).
-pub extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
+pub(crate) extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
     (nk_se::sid_length(0) as u32).wrapping_add(sub_authorities.wrapping_mul(4))
 }
 
@@ -92,7 +98,7 @@ pub extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
 ///
 /// # Safety
 /// `sid` is writable for eight bytes; `authority` points to six.
-pub unsafe extern "C" fn RtlInitializeSid(
+pub(crate) unsafe extern "C" fn RtlInitializeSid(
     sid: *mut u8,
     authority: *const u8,
     sub_authorities: u8,
@@ -100,21 +106,19 @@ pub unsafe extern "C" fn RtlInitializeSid(
     if usize::from(sub_authorities) > nk_se::SID_MAX_SUB_AUTHORITIES {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        sid.write(nk_se::SID_REVISION);
-        sid.add(1).write(sub_authorities);
-        for at in 0..6 {
-            sid.add(2 + at).write(authority.add(at).read());
-        }
-    }
+    // SAFETY: caller guarantees `sid` is writable for 8 bytes.
+    unsafe { sid.write(nk_se::SID_REVISION) };
+    // SAFETY: caller guarantees `sid` is writable for 8 bytes.
+    unsafe { sid.wrapping_add(1).write(sub_authorities) };
+    // SAFETY: caller guarantees `sid + 2..8` is writable and `authority` is readable for 6 bytes.
+    unsafe { core::ptr::copy(authority, sid.wrapping_add(2), 6) };
     STATUS_SUCCESS
 }
 
 unsafe extern "C" {
     /// [`RtlInitializeSidEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializesidex):
     /// variadic entry initializing a SID and `sub_authorities` `u32` sub-authority values.
-    pub fn nk_variadic_RtlInitializeSidEx(
+    pub(crate) fn nk_variadic_RtlInitializeSidEx(
         sid: *mut u8,
         authority: *const u8,
         sub_authorities: u8,
@@ -127,23 +131,30 @@ unsafe extern "C" {
 #[inline(never)]
 unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
     // SAFETY: `nk_variadic` lays out all arguments as contiguous `u64` slots.
-    unsafe {
-        let sid = args.read() as *mut u8;
-        let authority = args.add(1).read() as *const u8;
-        let count = args.add(2).read() as u8;
-        if sid.is_null() || authority.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let st = RtlInitializeSid(sid, authority, count);
-        if st != STATUS_SUCCESS {
-            return st;
-        }
-        for i in 0..usize::from(count) {
-            let val = args.add(3 + i).read() as u32;
-            sid.add(8 + i * 4).cast::<u32>().write_unaligned(val);
-        }
-        STATUS_SUCCESS
+    let sid = unsafe { args.read() } as *mut u8;
+    // SAFETY: `nk_variadic` provides argument slot 1 (`authority`).
+    let authority = unsafe { args.wrapping_add(1).read() } as *const u8;
+    // SAFETY: `nk_variadic` provides argument slot 2 (`sub_authorities`).
+    let count = unsafe { args.wrapping_add(2).read() } as u8;
+    if sid.is_null() || authority.is_null() {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: caller guarantees `sid` and `authority` meet `RtlInitializeSid`'s contract.
+    let st = unsafe { RtlInitializeSid(sid, authority, count) };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    for i in 0..usize::from(count) {
+        // SAFETY: `nk_variadic` provides `count` variadic sub-authority slots starting at index 3.
+        let val = unsafe { args.wrapping_add(3 + i).read() } as u32;
+        // SAFETY: caller guarantees `sid` has space for `count` 32-bit sub-authorities after the 8-byte header.
+        unsafe {
+            sid.wrapping_add(8 + i * 4)
+                .cast::<u32>()
+                .write_unaligned(val)
+        };
+    }
+    STATUS_SUCCESS
 }
 
 /// Rust target for `nk_variadic_RtlInitializeSidEx`.
@@ -162,7 +173,7 @@ unsafe extern "C" fn nk_rtl_initialize_sid_ex(args: *const u64) -> NTSTATUS {
 ///
 /// # Safety
 /// `string_sid` points to a NUL-terminated UTF-16 string; `sid` is writable.
-pub unsafe extern "C" fn SeConvertStringSidToSid(
+pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
     string_sid: *const u16,
     sid: *mut PSID,
 ) -> NTSTATUS {
@@ -173,7 +184,7 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
     let mut i = 0usize;
     while i < 512 {
         // SAFETY: NUL-terminated UTF-16 input per caller contract.
-        let u = unsafe { string_sid.add(i).read_unaligned() };
+        let u = unsafe { string_sid.wrapping_add(i).read_unaligned() };
         if u == 0 {
             break;
         }
@@ -190,11 +201,10 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
     if raw.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: fresh pool allocation of `bytes.len()` bytes; `sid` is writable.
-    unsafe {
-        raw.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        sid.write_unaligned(raw);
-    }
+    // SAFETY: `raw` is a fresh pool allocation of `bytes.len()` bytes.
+    unsafe { raw.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    // SAFETY: caller guarantees `sid` is writable.
+    unsafe { sid.write_unaligned(raw) };
     STATUS_SUCCESS
 }
 
@@ -204,7 +214,7 @@ pub unsafe extern "C" fn SeConvertStringSidToSid(
 ///
 /// # Safety
 /// `capability_sid` points to a valid SID; `has_capability` is writable.
-pub unsafe extern "C" fn RtlCheckTokenCapability(
+pub(crate) unsafe extern "C" fn RtlCheckTokenCapability(
     token_handle: nk_ntabi::ob::Handle,
     capability_sid: PSID,
     has_capability: *mut u8,
@@ -241,7 +251,7 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
 ///
 /// # Safety
 /// `token` is null or a valid `DriverToken`; `linked_token` is writable.
-pub unsafe extern "C" fn SeGetLinkedToken(
+pub(crate) unsafe extern "C" fn SeGetLinkedToken(
     token: *mut super::token::DriverToken,
     linked_token: *mut *mut super::token::TokenBody,
 ) -> NTSTATUS {
@@ -264,7 +274,7 @@ pub unsafe extern "C" fn SeGetLinkedToken(
 
 /// [`RtlSubAuthoritySid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritysid):
 /// where sub-authority `index` of a SID is.
-pub extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
+pub(crate) extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
     sid.wrapping_add(nk_se::sid_length(index as usize))
         .cast_mut()
         .cast()
@@ -272,7 +282,7 @@ pub extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {
 
 /// [`RtlSubAuthorityCountSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritycountsid):
 /// where a SID's count of sub-authorities is.
-pub extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
+pub(crate) extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
     sid.wrapping_add(1).cast_mut()
 }
 
@@ -283,44 +293,60 @@ pub extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
 /// # Safety
 /// `sid` points to a SID; `text` is writable and, unless a buffer is to
 /// be allocated, its buffer has `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlConvertSidToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlConvertSidToUnicodeString(
     text: *mut UNICODE_STRING,
     sid: PSID,
     allocate: u8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `sid` points to a readable SID.
+    let Some((bytes, length)) = (unsafe { copy(sid) }) else {
+        return STATUS_INVALID_SID;
+    };
+    let sid = &bytes[..length];
+    let mut subs = [0u32; nk_se::SID_MAX_SUB_AUTHORITIES];
+    let count = usize::from(sid[1]);
+    for (slot, sub) in subs.iter_mut().zip(nk_se::sid::sub_authorities(sid)) {
+        *slot = sub;
+    }
+    let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
+    let Some(chars) = nk_rtl::string::sid_text(
+        sid[0],
+        &nk_se::sid::authority(sid),
+        &subs[..count],
+        &mut out,
+    ) else {
+        return STATUS_INVALID_SID;
+    };
+    if allocate != 0 {
+        // SAFETY: caller guarantees `text` is writable.
+        return unsafe { string::allocated(text, &out[..chars]) };
+    }
+    // The text and its terminator must fit.
+    let (stored, needed) = nk_rtl::init_unicode_lengths(chars);
+    // SAFETY: caller guarantees `text` is a readable `UNICODE_STRING`.
+    let max_len = unsafe {
+        text.wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
+            .cast::<u16>()
+            .read_unaligned()
+    };
+    if max_len < needed {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    // SAFETY: caller guarantees `text` is a readable `UNICODE_STRING`.
+    let to = unsafe {
+        text.wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
+            .cast::<*mut u16>()
+            .read_unaligned()
+    };
+    for (at, &unit) in out[..chars].iter().chain(&[0]).enumerate() {
+        // SAFETY: `max_len >= needed` covers `chars + 1` UTF-16 code units in `to`.
+        unsafe { to.wrapping_add(at).write_unaligned(unit) };
+    }
+    // SAFETY: caller guarantees `text` is writable.
     unsafe {
-        let Some((bytes, length)) = copy(sid) else {
-            return STATUS_INVALID_SID;
-        };
-        let sid = &bytes[..length];
-        let mut subs = [0u32; nk_se::SID_MAX_SUB_AUTHORITIES];
-        let count = usize::from(sid[1]);
-        for (slot, sub) in subs.iter_mut().zip(nk_se::sid::sub_authorities(sid)) {
-            *slot = sub;
-        }
-        let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
-        let Some(chars) = nk_rtl::string::sid_text(
-            sid[0],
-            &nk_se::sid::authority(sid),
-            &subs[..count],
-            &mut out,
-        ) else {
-            return STATUS_INVALID_SID;
-        };
-        if allocate != 0 {
-            return string::allocated(text, &out[..chars]);
-        }
-        // The text and its terminator must fit.
-        let (stored, needed) = nk_rtl::init_unicode_lengths(chars);
-        if (&raw const (*text).MaximumLength).read_unaligned() < needed {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        let to = (&raw const (*text).Buffer).read_unaligned();
-        for (at, &unit) in out[..chars].iter().chain(&[0]).enumerate() {
-            to.add(at).write_unaligned(unit);
-        }
-        (&raw mut (*text).Length).write_unaligned(stored);
+        text.wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, Length))
+            .cast::<u16>()
+            .write_unaligned(stored);
     }
     STATUS_SUCCESS
 }
@@ -333,18 +359,17 @@ pub unsafe extern "C" fn RtlConvertSidToUnicodeString(
 ///
 /// # Safety
 /// `sid` is null or points to a SID; `kind` is writable.
-pub unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some((bytes, length)) = copy(sid) else {
-            return STATUS_INVALID_SID;
-        };
-        let found = nk_se::sid::app_container_sid_type(&bytes[..length]);
-        kind.write_unaligned(found as u32);
-        match found {
-            AppContainerSidType::Child | AppContainerSidType::Parent => STATUS_SUCCESS,
-            _ => STATUS_NOT_APPCONTAINER,
-        }
+pub(crate) unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) -> NTSTATUS {
+    // SAFETY: caller guarantees `sid` is null or points to a readable SID.
+    let Some((bytes, length)) = (unsafe { copy(sid) }) else {
+        return STATUS_INVALID_SID;
+    };
+    let found = nk_se::sid::app_container_sid_type(&bytes[..length]);
+    // SAFETY: caller guarantees `kind` is writable.
+    unsafe { kind.write_unaligned(found as u32) };
+    match found {
+        AppContainerSidType::Child | AppContainerSidType::Parent => STATUS_SUCCESS,
+        _ => STATUS_NOT_APPCONTAINER,
     }
 }
 
@@ -355,25 +380,23 @@ pub unsafe extern "C" fn RtlGetAppContainerSidType(sid: PSID, kind: *mut u32) ->
 ///
 /// # Safety
 /// `sid` is null or points to a SID; `parent` is writable.
-pub unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some((bytes, length)) = copy(sid) else {
-            return STATUS_INVALID_SID;
-        };
-        let sid = &bytes[..length];
-        let Some((bytes, length)) = nk_se::sid::app_container_parent(sid) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        let block = pool::alloc(length, TAG);
-        if block.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        for (at, &byte) in bytes[..length].iter().enumerate() {
-            block.add(at).write(byte);
-        }
-        parent.write_unaligned(block);
+pub(crate) unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) -> NTSTATUS {
+    // SAFETY: caller guarantees `sid` is null or points to a readable SID.
+    let Some((bytes, length)) = (unsafe { copy(sid) }) else {
+        return STATUS_INVALID_SID;
+    };
+    let sid = &bytes[..length];
+    let Some((bytes, length)) = nk_se::sid::app_container_parent(sid) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let block = pool::alloc(length, TAG);
+    if block.is_null() {
+        return STATUS_NO_MEMORY;
     }
+    // SAFETY: `block` is a fresh pool allocation of `length` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), block, length) };
+    // SAFETY: caller guarantees `parent` is writable.
+    unsafe { parent.write_unaligned(block) };
     STATUS_SUCCESS
 }
 
@@ -382,13 +405,17 @@ pub unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut PSID) 
 ///
 /// # Safety
 /// `acl` is writable for `length` bytes.
-pub unsafe extern "C" fn RtlCreateAcl(acl: *mut c_void, length: u32, revision: u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn RtlCreateAcl(
+    acl: *mut c_void,
+    length: u32,
+    revision: u32,
+) -> NTSTATUS {
     use nk_se::sid::NewAclError;
     match nk_se::sid::new_acl(length, revision) {
         Ok(header) => {
             for (at, &byte) in header.iter().enumerate() {
                 // SAFETY: per the contract; the header fits in `length`.
-                unsafe { acl.cast::<u8>().add(at).write(byte) };
+                unsafe { acl.cast::<u8>().wrapping_add(at).write(byte) };
             }
             STATUS_SUCCESS
         }

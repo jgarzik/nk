@@ -19,7 +19,7 @@ use nk_ntabi::whea::{
     WHEA_EVENT_LOG_ENTRY_HEADER,
 };
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "whea.device-driver-source",
         "whea.report",
@@ -440,4 +440,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

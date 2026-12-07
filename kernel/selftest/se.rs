@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
 use nk_ntabi::se::SECURITY_DESCRIPTOR;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "se.well-known",
         "se.descriptor",
@@ -627,4 +627,4 @@ fn run(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

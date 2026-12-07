@@ -121,7 +121,7 @@ static SURPRISE_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Called by `io::device::dereference` when a device's `ReferenceCount` drops
 /// to zero: if any surprise-removed device is awaiting final removal, wake the
 /// PnP engine thread to complete it. Callable at `<= DISPATCH_LEVEL`.
-pub fn device_unreferenced() {
+pub(crate) fn device_unreferenced() {
     if SURPRISE_PENDING.load(Ordering::Acquire) != 0 {
         request(Action::Look);
     }
@@ -174,7 +174,7 @@ const SYSTEM_CLAIMS_HOLDER: usize = usize::MAX;
 
 /// Make the engine's mutex, seed machine-wide RAM/MMIO resource reservations,
 /// and start the PnP engine thread. Once, before anything else here is used.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     // SAFETY: the storage of the mutex, initialised once here before any use.
     unsafe {
         ENGINE.mutex.init();
@@ -264,7 +264,7 @@ fn request(action: Action) -> bool {
 ///
 /// # Safety
 /// `pdo` is a live device object.
-pub unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract; `Pdo` holds the queued action's reference.
     let held = unsafe { Pdo::reference(pdo) };
     let _ = request(Action::Enumerate(held));
@@ -275,7 +275,7 @@ pub unsafe fn enumerate_later(pdo: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `pdo` is a live device object.
-pub unsafe fn requery_later(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn requery_later(pdo: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract; `Pdo` holds the queued action's reference.
     let held = unsafe { Pdo::reference(pdo) };
     let _ = request(Action::Requery(held));
@@ -286,7 +286,7 @@ pub unsafe fn requery_later(pdo: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `pdo` is a live `DEVICE_OBJECT`.
-pub unsafe fn eject_later(
+pub(crate) unsafe fn eject_later(
     pdo: *mut DEVICE_OBJECT,
     eject: bool,
     callback: usize,
@@ -307,7 +307,7 @@ pub unsafe fn eject_later(
 
 /// Have the engine's thread look at every device again: a dependency
 /// was stated or resolved.
-pub fn look_later() {
+pub(crate) fn look_later() {
     request(Action::Look);
 }
 
@@ -336,7 +336,7 @@ fn requery(eng: &EngineHeld, pdo: &Pdo) {
 
 /// Every boot-start driver has had its turn: from now on a driver is
 /// loaded when a device needs it.
-pub fn boot_drivers_loaded() {
+pub(crate) fn boot_drivers_loaded() {
     BOOT_DRIVERS_LOADED.try_init(()).ok();
     settle();
 }
@@ -344,7 +344,7 @@ pub fn boot_drivers_loaded() {
 /// Reset devices that could not install or load their driver before
 /// `\SystemRoot` and the `DRIVERS` hive were mounted (`problem 28`/`39`) back
 /// to `State::Identified`, then mark boot drivers loaded and settle PnP.
-pub fn retry_deferred_after_sysroot() {
+pub(crate) fn retry_deferred_after_sysroot() {
     serialised(|_eng| {
         for pdo in node::all() {
             node::with(pdo, |n| {
@@ -457,13 +457,13 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
 /// Orderly query-remove and tear down a device stack (`PiCMQueryRemove` /
 /// `CM_Query_And_Remove_SubTree`), leaving the PDO registered with
 /// `CM_PROB_WILL_BE_REMOVED` so a subsequent restart can re-stack and start it.
-pub fn query_remove_device(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
+pub(crate) fn query_remove_device(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
     serialised(|eng| query_remove_subtree_locked(eng, pdo))
 }
 
 /// Re-evaluate and start (or re-enumerate if already started) a device node
 /// after user-mode installation updates its `Enum` key (`PiCMDeviceAction`).
-pub fn restart_device(pdo: usize) {
+pub(crate) fn restart_device(pdo: usize) {
     let was_started = serialised(|eng| {
         let state = node::with(pdo, |n| {
             if n.state == State::Started {
@@ -493,7 +493,7 @@ pub fn restart_device(pdo: usize) {
 }
 
 /// The boot-start service `name` failed to initialise.
-pub fn driver_failed(name: &str) {
+pub(crate) fn driver_failed(name: &str) {
     let mut requests = REQUESTS.lock();
     if requests.failed.try_reserve(1).is_ok() {
         requests.failed.push(name.into());
@@ -511,7 +511,7 @@ fn has_failed(name: &str) -> bool {
 /// Do everything there is to do: what drivers asked for, and then
 /// whatever any device is waiting for that can now be done, until
 /// nothing moves.
-pub fn settle() {
+pub(crate) fn settle() {
     loop {
         let pending_callback = serialised(|eng| {
             loop {
@@ -1003,10 +1003,10 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
             if add.is_null() {
                 STATUS_NOT_SUPPORTED
             } else {
-                seh::call(
+                seh::call_base(
                     add as usize,
                     [driver.addr(), pdo_addr, 0, 0],
-                    &Guard::Base(Unhandled::SystemThread),
+                    Unhandled::SystemThread,
                 ) as u32 as NTSTATUS
             }
         };
@@ -1448,7 +1448,7 @@ fn translate_interrupt(
 /// Assigned resource ranges currently claimed by `pdo` in the PnP arbiter
 /// (for PCIe bridge-window verification in self-tests).
 #[cfg(feature = "selftest")]
-pub fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
+pub(crate) fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
     serialised(|eng| with_claims(eng, |claims| claims.assigned_ranges(pdo)))
 }
 
@@ -1811,7 +1811,7 @@ fn remove(eng: &EngineHeld, pdo: &Pdo, surprise: bool) {
 
 /// [`remove`], for a caller that does not hold the engine's mutex.
 #[cfg(feature = "selftest")]
-pub fn remove_now(pdo: usize, surprise: bool) {
+pub(crate) fn remove_now(pdo: usize, surprise: bool) {
     serialised(|eng| {
         if let Some(held) = node::find_pdo(pdo) {
             remove(eng, &held, surprise);
@@ -1827,7 +1827,7 @@ pub fn remove_now(pdo: usize, surprise: bool) {
 /// # Safety
 /// `pdo` was created by `root::report_detected_device` and has nothing
 /// attached above it.
-pub unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
     let delete_now = serialised(|eng| {
         if let Some(held) = node::find_pdo(pdo.addr()) {
             remove(eng, &held, false);
@@ -1846,7 +1846,7 @@ pub unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
 ///
 /// # Safety
 /// `pdo` is a live device object.
-pub unsafe fn stack_drivers(pdo: *mut DEVICE_OBJECT) -> Vec<String> {
+pub(crate) unsafe fn stack_drivers(pdo: *mut DEVICE_OBJECT) -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: per the contract. Each device of the stack is referenced
     // while its driver's name is read; the chain up is read under the

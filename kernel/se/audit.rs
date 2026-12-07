@@ -27,7 +27,7 @@ use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_INVALID_PARAMETER, 
 ///
 /// # Safety
 /// `access_state` is an access state from `SeCreateAccessState`.
-pub unsafe extern "C" fn SeOpenObjectAuditAlarm(
+pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarm(
     _object_type_name: *const UNICODE_STRING,
     _object: *mut c_void,
     _absolute_object_name: *const UNICODE_STRING,
@@ -41,17 +41,14 @@ pub unsafe extern "C" fn SeOpenObjectAuditAlarm(
     if access_mode == KERNEL_MODE {
         return;
     }
-    // SAFETY: per the contract: the state points to its auxiliary
-    // data. Both are the driver's memory, written field by field.
-    unsafe {
-        if !security_descriptor.is_null() {
-            let aux = (&raw const (*access_state).AuxData)
-                .read()
-                .cast::<AUX_ACCESS_DATA>();
-            (&raw mut (*aux).GenerateStagingEvents).write(0);
-        }
-        (&raw mut (*access_state).GenerateAudit).write(0);
+    if !security_descriptor.is_null() {
+        // SAFETY: caller guarantees `access_state` is a valid, aligned `ACCESS_STATE`.
+        let aux = unsafe { (*access_state).AuxData }.cast::<AUX_ACCESS_DATA>();
+        // SAFETY: caller guarantees `access_state.AuxData` points to writable `AUX_ACCESS_DATA`.
+        unsafe { (*aux).GenerateStagingEvents = 0 };
     }
+    // SAFETY: caller guarantees `access_state` is a valid, writable `ACCESS_STATE`.
+    unsafe { (*access_state).GenerateAudit = 0 };
 }
 
 /// `SeOpenObjectAuditAlarmWithTransaction`: transactional variant of
@@ -59,7 +56,7 @@ pub unsafe extern "C" fn SeOpenObjectAuditAlarm(
 ///
 /// # Safety
 /// Same as [`SeOpenObjectAuditAlarm`].
-pub unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
+pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
     object_type_name: *const UNICODE_STRING,
     object: *mut c_void,
     absolute_object_name: *const UNICODE_STRING,
@@ -92,7 +89,7 @@ pub unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
 ///
 /// # Safety
 /// Same as [`SeOpenObjectAuditAlarm`].
-pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarm(
+pub(crate) unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarm(
     object_type_name: *const UNICODE_STRING,
     object: *mut c_void,
     absolute_object_name: *const UNICODE_STRING,
@@ -124,7 +121,7 @@ pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarm(
 ///
 /// # Safety
 /// Same as [`SeOpenObjectAuditAlarm`].
-pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarmWithTransaction(
+pub(crate) unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarmWithTransaction(
     object_type_name: *const UNICODE_STRING,
     object: *mut c_void,
     absolute_object_name: *const UNICODE_STRING,
@@ -153,10 +150,10 @@ pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarmWithTransaction(
 }
 
 /// `SeDeleteObjectAuditAlarm`: no-op while auditing is off.
-pub extern "C" fn SeDeleteObjectAuditAlarm(_object: *mut c_void, _handle: *mut c_void) {}
+pub(crate) extern "C" fn SeDeleteObjectAuditAlarm(_object: *mut c_void, _handle: *mut c_void) {}
 
 /// `SeDeleteObjectAuditAlarmWithTransaction`: no-op while auditing is off.
-pub extern "C" fn SeDeleteObjectAuditAlarmWithTransaction(
+pub(crate) extern "C" fn SeDeleteObjectAuditAlarmWithTransaction(
     _object: *mut c_void,
     _handle: *mut c_void,
     _transaction_id: *const c_void,
@@ -164,7 +161,7 @@ pub extern "C" fn SeDeleteObjectAuditAlarmWithTransaction(
 }
 
 /// `SeAuditHardLinkCreation`: no-op while auditing is off.
-pub extern "C" fn SeAuditHardLinkCreation(
+pub(crate) extern "C" fn SeAuditHardLinkCreation(
     _file_name: *const UNICODE_STRING,
     _link_name: *const UNICODE_STRING,
     _b_success: u8,
@@ -172,7 +169,7 @@ pub extern "C" fn SeAuditHardLinkCreation(
 }
 
 /// `SeAuditHardLinkCreationWithTransaction`: no-op while auditing is off.
-pub extern "C" fn SeAuditHardLinkCreationWithTransaction(
+pub(crate) extern "C" fn SeAuditHardLinkCreationWithTransaction(
     _file_name: *const UNICODE_STRING,
     _link_name: *const UNICODE_STRING,
     _b_success: u8,
@@ -181,7 +178,7 @@ pub extern "C" fn SeAuditHardLinkCreationWithTransaction(
 }
 
 /// `SeAuditTransactionStateChange`: no-op while auditing is off.
-pub extern "C" fn SeAuditTransactionStateChange(
+pub(crate) extern "C" fn SeAuditTransactionStateChange(
     _transaction_id: *const c_void,
     _resource_manager_id: *const c_void,
     _new_transaction_state: u32,
@@ -193,7 +190,7 @@ pub extern "C" fn SeAuditTransactionStateChange(
 ///
 /// # Safety
 /// `audit_staging_events` is null or writable.
-pub unsafe extern "C" fn SeAuditingAnyFileEventsWithContextEx(
+pub(crate) unsafe extern "C" fn SeAuditingAnyFileEventsWithContextEx(
     _security_descriptor: *mut c_void,
     _subject_context: *mut c_void,
     audit_staging_events: *mut u8,
@@ -210,7 +207,7 @@ pub unsafe extern "C" fn SeAuditingAnyFileEventsWithContextEx(
 ///
 /// # Safety
 /// `audit_staging_events` is null or writable.
-pub unsafe extern "C" fn SeAuditingFileEventsWithContextEx(
+pub(crate) unsafe extern "C" fn SeAuditingFileEventsWithContextEx(
     _access_granted: u8,
     _security_descriptor: *mut c_void,
     _subject_context: *mut c_void,
@@ -224,7 +221,7 @@ pub unsafe extern "C" fn SeAuditingFileEventsWithContextEx(
 }
 
 /// `SeAuditingHardLinkEventsWithContext`: auditing is off (`0`).
-pub extern "C" fn SeAuditingHardLinkEventsWithContext(
+pub(crate) extern "C" fn SeAuditingHardLinkEventsWithContext(
     _access_granted: u8,
     _security_descriptor: *mut c_void,
     _subject_context: *mut c_void,
@@ -238,7 +235,7 @@ pub extern "C" fn SeAuditingHardLinkEventsWithContext(
 ///
 /// # Safety
 /// Same as [`SeOpenObjectAuditAlarm`].
-pub unsafe extern "C" fn SeOpenObjectAuditAlarmForNonObObject(
+pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarmForNonObObject(
     object_type_name: *const UNICODE_STRING,
     object: *mut c_void,
     absolute_object_name: *const UNICODE_STRING,
@@ -267,7 +264,7 @@ pub unsafe extern "C" fn SeOpenObjectAuditAlarmForNonObObject(
 
 /// `SeAuditFipsCryptoSelftests`: audit a FIPS cryptographic self-test outcome
 /// (`cng.sys`). No-op while auditing is off.
-pub extern "C" fn SeAuditFipsCryptoSelftests(_success: u8) {}
+pub(crate) extern "C" fn SeAuditFipsCryptoSelftests(_success: u8) {}
 
 /// [`SeSetAuditParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesetauditparameter):
 /// populate slot `index` of a caller-allocated [`SE_ADT_PARAMETER_ARRAY`] with
@@ -276,7 +273,7 @@ pub extern "C" fn SeAuditFipsCryptoSelftests(_success: u8) {}
 /// # Safety
 /// `audit_parameters` points to a writable `SE_ADT_PARAMETER_ARRAY`; `data` is
 /// null or points to a readable value matching `param_type`.
-pub unsafe extern "C" fn SeSetAuditParameter(
+pub(crate) unsafe extern "C" fn SeSetAuditParameter(
     audit_parameters: *mut SE_ADT_PARAMETER_ARRAY,
     param_type: u32,
     index: u32,
@@ -366,17 +363,33 @@ pub unsafe extern "C" fn SeSetAuditParameter(
         _ => (0, data.addr(), 0, data),
     };
 
-    // SAFETY: `audit_parameters` checked non-null and `index < SE_MAX_AUDIT_PARAMETERS`.
+    let entry_ptr = audit_parameters
+        .wrapping_byte_add(
+            core::mem::offset_of!(SE_ADT_PARAMETER_ARRAY, Parameters)
+                + (index as usize)
+                    * core::mem::size_of::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY>(),
+        )
+        .cast::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY>();
+    // SAFETY: `audit_parameters` is non-null and `index < SE_MAX_AUDIT_PARAMETERS`.
     unsafe {
-        let entry = &raw mut (*audit_parameters).Parameters[index as usize];
-        (&raw mut (*entry).Type).write_unaligned(param_type);
-        (&raw mut (*entry).Length).write_unaligned(len);
-        (&raw mut (*entry).Data).write_unaligned([d0, d1]);
-        (&raw mut (*entry).Address).write_unaligned(addr);
-        let cur = (&raw const (*audit_parameters).ParameterCount).read_unaligned();
-        if index + 1 > cur {
-            (&raw mut (*audit_parameters).ParameterCount).write_unaligned(index + 1);
-        }
+        entry_ptr.write_unaligned(nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY {
+            Type: param_type,
+            Length: len,
+            Data: [d0, d1],
+            Address: addr,
+        });
+    }
+    let count_ptr = audit_parameters
+        .wrapping_byte_add(core::mem::offset_of!(
+            SE_ADT_PARAMETER_ARRAY,
+            ParameterCount
+        ))
+        .cast::<u32>();
+    // SAFETY: `audit_parameters` is non-null and readable for `ParameterCount`.
+    let cur = unsafe { count_ptr.read_unaligned() };
+    if index + 1 > cur {
+        // SAFETY: `audit_parameters` is non-null and writable for `ParameterCount`.
+        unsafe { count_ptr.write_unaligned(index + 1) };
     }
     STATUS_SUCCESS
 }
@@ -388,7 +401,7 @@ pub unsafe extern "C" fn SeSetAuditParameter(
 ///
 /// # Safety
 /// `source_name` and `audit_parameters` are null or point to readable structs.
-pub unsafe extern "C" fn SeReportSecurityEventWithSubCategory(
+pub(crate) unsafe extern "C" fn SeReportSecurityEventWithSubCategory(
     _flags: u32,
     source_name: *const UNICODE_STRING,
     _user_sid: *const u8,
@@ -404,7 +417,7 @@ pub unsafe extern "C" fn SeReportSecurityEventWithSubCategory(
 /// [`SeAuditingFileEventsWithContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seauditingfileeventswithcontext):
 /// whether file-access audit events are being generated (`fbwf.sys`, `wimfsf.sys`).
 /// Auditing is off in NK (`0` = `FALSE`); parameters are unused while no audit policy is active.
-pub extern "C" fn SeAuditingFileEventsWithContext(
+pub(crate) extern "C" fn SeAuditingFileEventsWithContext(
     _access_granted: u8,
     _security_descriptor: *const c_void,
     _subject_security_context: *const c_void,
@@ -436,7 +449,7 @@ pub(super) fn check_audit_privilege(
 /// `NtCloseObjectAuditAlarm`: emit a close-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-pub fn close_object_audit_alarm(
+pub(crate) fn close_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
     subsystem_name: crate::svc::capture::Unsupported,
     handle_id: crate::svc::capture::UserVa,
@@ -451,7 +464,7 @@ pub fn close_object_audit_alarm(
 /// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
 /// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
 /// auditing is off.
-pub fn delete_object_audit_alarm(
+pub(crate) fn delete_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
     subsystem_name: crate::svc::capture::Unsupported,
     handle_id: crate::svc::capture::UserVa,
@@ -465,7 +478,7 @@ pub fn delete_object_audit_alarm(
 
 /// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub fn privilege_object_audit_alarm(
+pub(crate) fn privilege_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
     subsystem_name: crate::svc::capture::Unsupported,
     handle_id: crate::svc::capture::UserVa,
@@ -483,7 +496,7 @@ pub fn privilege_object_audit_alarm(
 
 /// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub fn privileged_service_audit_alarm(
+pub(crate) fn privileged_service_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
     subsystem_name: crate::svc::capture::Unsupported,
     service_name: crate::svc::capture::Unsupported,

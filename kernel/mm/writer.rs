@@ -38,7 +38,7 @@ static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT_CLUSTERS: PeekU64<PfnLock> = PeekU64::new(0);
 
 /// Start the mapped-page writer system thread. Called once during boot after `cc::init`.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     if STARTED.try_init(()).is_err() {
         return Ok(());
     }
@@ -58,7 +58,7 @@ pub fn init() -> Result<(), &'static str> {
 }
 
 /// Wake the mapped-page writer to flush pending `Location::Modified` pages.
-pub fn kick() {
+pub(crate) fn kick() {
     if let Some(ev) = EVENTS.wake.try_get() {
         ev.set();
     }
@@ -66,7 +66,7 @@ pub fn kick() {
 
 /// Wait up to `timeout_100ns` (negative relative 100ns units) for the writer to
 /// complete at least one cluster writeback.
-pub fn wait_progress(timeout_100ns: i64) {
+pub(crate) fn wait_progress(timeout_100ns: i64) {
     if let Some(ev) = EVENTS.progress.try_get() {
         ev.wait(Some(timeout_100ns));
     }
@@ -74,7 +74,7 @@ pub fn wait_progress(timeout_100ns: i64) {
 
 /// Statistics for tests/diagnostics: `(clusters_written, pages_written)`.
 #[allow(dead_code)]
-pub fn stats() -> (u64, u64) {
+pub(crate) fn stats() -> (u64, u64) {
     (
         CLUSTERS_WRITTEN.load(Ordering::Acquire),
         PAGES_WRITTEN.load(Ordering::Acquire),
@@ -82,7 +82,7 @@ pub fn stats() -> (u64, u64) {
 }
 
 /// Flush every currently `Location::Modified` frame synchronously (called at shutdown).
-pub fn flush_all() {
+pub(crate) fn flush_all() {
     if !STARTED.is_initialized() {
         return;
     }

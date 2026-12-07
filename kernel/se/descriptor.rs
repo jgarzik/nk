@@ -65,7 +65,7 @@ fn block(bytes: &[u8]) -> *mut c_void {
 /// `parent` and `explicit` are null or security descriptors whose
 /// parts are where they say; `new` is writable; `subject` is a
 /// captured subject context; `mapping` points to a mapping.
-pub unsafe extern "C" fn SeAssignSecurity(
+pub(crate) unsafe extern "C" fn SeAssignSecurity(
     parent: *mut c_void,
     explicit: *mut c_void,
     new: *mut *mut c_void,
@@ -74,38 +74,46 @@ pub unsafe extern "C" fn SeAssignSecurity(
     mapping: *const GENERIC_MAPPING,
     _pool_type: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract. The descriptors are the driver's
-    // memory: the rules run on copies.
-    unsafe {
-        new.write_unaligned(core::ptr::null_mut());
-        let (parent, explicit) = match (optional(parent), optional(explicit)) {
-            (Ok(parent), Ok(explicit)) => (parent, explicit),
-            (Err(status), _) | (_, Err(status)) => return status,
-        };
-        let Some(snap) = token::effective_body(subject).map(token::TokenBody::snapshot) else {
-            return STATUS_NO_TOKEN;
-        };
-        let assigned = assign_security(&Creation {
-            parent: parent.as_ref().map(Copies::parts).as_ref(),
-            explicit: explicit.as_ref().map(Copies::parts).as_ref(),
-            token: &snap,
-            is_directory: is_directory != 0,
-            mapping: mapping_of(mapping),
-            kernel_mode: crate::ke::thread::previous_mode().is_kernel(),
-        });
-        match assigned {
-            Ok(descriptor) => {
-                let block = block(&descriptor);
-                if block.is_null() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                new.write_unaligned(block);
-                STATUS_SUCCESS
+    // SAFETY: caller guarantees `new` is writable.
+    unsafe { new.write_unaligned(core::ptr::null_mut()) };
+    // SAFETY: caller guarantees `parent` is null or a valid security descriptor.
+    let parent = match unsafe { optional(parent) } {
+        Ok(parent) => parent,
+        Err(status) => return status,
+    };
+    // SAFETY: caller guarantees `explicit` is null or a valid security descriptor.
+    let explicit = match unsafe { optional(explicit) } {
+        Ok(explicit) => explicit,
+        Err(status) => return status,
+    };
+    // SAFETY: caller guarantees `subject` is a captured subject context.
+    let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
+    else {
+        return STATUS_NO_TOKEN;
+    };
+    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
+    let mapping = unsafe { mapping_of(mapping) };
+    let assigned = assign_security(&Creation {
+        parent: parent.as_ref().map(Copies::parts).as_ref(),
+        explicit: explicit.as_ref().map(Copies::parts).as_ref(),
+        token: &snap,
+        is_directory: is_directory != 0,
+        mapping,
+        kernel_mode: crate::ke::thread::previous_mode().is_kernel(),
+    });
+    match assigned {
+        Ok(descriptor) => {
+            let block = block(&descriptor);
+            if block.is_null() {
+                return STATUS_INSUFFICIENT_RESOURCES;
             }
-            Err(AssignError::InvalidOwner) => STATUS_INVALID_OWNER,
-            Err(AssignError::PrivilegeNotHeld) => STATUS_PRIVILEGE_NOT_HELD,
-            Err(AssignError::InvalidAcl) => STATUS_INVALID_ACL,
+            // SAFETY: caller guarantees `new` is writable.
+            unsafe { new.write_unaligned(block) };
+            STATUS_SUCCESS
         }
+        Err(AssignError::InvalidOwner) => STATUS_INVALID_OWNER,
+        Err(AssignError::PrivilegeNotHeld) => STATUS_PRIVILEGE_NOT_HELD,
+        Err(AssignError::InvalidAcl) => STATUS_INVALID_ACL,
     }
 }
 
@@ -115,15 +123,15 @@ pub unsafe extern "C" fn SeAssignSecurity(
 /// # Safety
 /// `descriptor` points to null or to a descriptor from this module
 /// that was not freed since.
-pub unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTSTATUS {
-    // SAFETY: per the contract: a pool block.
-    unsafe {
-        let block = descriptor.read_unaligned();
-        if !block.is_null() {
-            pool::ExFreePoolWithTag(block, 0);
-        }
-        descriptor.write_unaligned(core::ptr::null_mut());
+pub(crate) unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTSTATUS {
+    // SAFETY: caller guarantees `descriptor` points to a readable pointer slot.
+    let block = unsafe { descriptor.read_unaligned() };
+    if !block.is_null() {
+        // SAFETY: caller guarantees `*descriptor` was allocated by `SeAssignSecurity` and not freed.
+        unsafe { pool::ExFreePoolWithTag(block, 0) };
     }
+    // SAFETY: caller guarantees `descriptor` is writable.
+    unsafe { descriptor.write_unaligned(core::ptr::null_mut()) };
     STATUS_SUCCESS
 }
 
@@ -138,39 +146,45 @@ pub unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTS
 /// `information` and `length` point to a 32-bit value each; `out` is
 /// writable for `*length` bytes; `object` points to null or to a
 /// security descriptor whose parts are where it says.
-pub unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
+pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
     information: *const u32,
     out: *mut u8,
     length: *mut u32,
     object: *mut *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let object = match optional(object.read_unaligned()) {
-            Ok(object) => object,
-            Err(status) => return status,
-        };
-        let room = length.read_unaligned() as usize;
-        let mut answer = Vec::new();
-        if answer.try_reserve_exact(room).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
+    // SAFETY: caller guarantees `object` points to a readable descriptor pointer.
+    let raw_obj = unsafe { object.read_unaligned() };
+    // SAFETY: caller guarantees `*object` is null or a valid security descriptor.
+    let object = match unsafe { optional(raw_obj) } {
+        Ok(object) => object,
+        Err(status) => return status,
+    };
+    // SAFETY: caller guarantees `length` points to a readable `u32`.
+    let room = unsafe { length.read_unaligned() } as usize;
+    let mut answer = Vec::new();
+    if answer.try_reserve_exact(room).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    answer.resize(room, 0);
+    // SAFETY: caller guarantees `information` points to a readable `u32`.
+    let info = unsafe { information.read_unaligned() };
+    let written = query_security(
+        object.as_ref().map(Copies::parts).as_ref(),
+        info,
+        &mut answer,
+    );
+    match written {
+        Ok(used) => {
+            // SAFETY: caller guarantees `out` is writable for `*length` (`>= used`) bytes.
+            unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
+            // SAFETY: caller guarantees `length` is writable.
+            unsafe { length.write_unaligned(used as u32) };
+            STATUS_SUCCESS
         }
-        answer.resize(room, 0);
-        let written = query_security(
-            object.as_ref().map(Copies::parts).as_ref(),
-            information.read_unaligned(),
-            &mut answer,
-        );
-        match written {
-            Ok(used) => {
-                out.copy_from_nonoverlapping(answer.as_ptr(), used);
-                length.write_unaligned(used as u32);
-                STATUS_SUCCESS
-            }
-            Err(needed) => {
-                length.write_unaligned(needed as u32);
-                STATUS_BUFFER_TOO_SMALL
-            }
+        Err(needed) => {
+            // SAFETY: caller guarantees `length` is writable.
+            unsafe { length.write_unaligned(needed as u32) };
+            STATUS_BUFFER_TOO_SMALL
         }
     }
 }
@@ -192,7 +206,7 @@ pub unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
 /// security descriptor whose parts are where it says;
 /// `object_descriptor` points to null or to the object's
 /// self-relative descriptor; `mapping` points to a mapping.
-pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
+pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
     _object: *mut c_void,
     information: *const u32,
     modification: *mut c_void,
@@ -200,63 +214,68 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
     _pool_type: u32,
     mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
-    // SAFETY: per the contract. Both descriptors are the driver's
-    // memory: the rules run on copies.
-    unsafe {
-        let old = object_descriptor.read_unaligned();
-        if old.is_null() {
-            return STATUS_NO_SECURITY_ON_OBJECT;
+    // SAFETY: caller guarantees `object_descriptor` points to a readable descriptor pointer.
+    let old = unsafe { object_descriptor.read_unaligned() };
+    if old.is_null() {
+        return STATUS_NO_SECURITY_ON_OBJECT;
+    }
+    // SAFETY: caller guarantees `information` points to a readable `u32`.
+    let information = unsafe { information.read_unaligned() };
+    // SAFETY: caller guarantees `*object_descriptor` is a valid SD header; `Control` is at +2.
+    let control = unsafe {
+        old.cast::<u8>()
+            .wrapping_add(2)
+            .cast::<u16>()
+            .read_unaligned()
+    };
+    if (control & nk_se::SE_SELF_RELATIVE) == 0 {
+        return STATUS_BAD_DESCRIPTOR_FORMAT;
+    }
+    // SAFETY: caller guarantees `*object_descriptor` is a valid security descriptor.
+    let old = match unsafe { Copies::try_of_selected(old.cast(), Copies::ALL_PARTS) } {
+        Ok(c) => c,
+        Err(STATUS_INSUFFICIENT_RESOURCES) => return STATUS_INSUFFICIENT_RESOURCES,
+        Err(_) => return STATUS_BAD_DESCRIPTOR_FORMAT,
+    };
+    // SAFETY: caller guarantees `modification` is a valid security descriptor.
+    let new = match unsafe { Copies::try_of_selected(modification.cast(), information) } {
+        Ok(c) => c,
+        Err(st) => return st,
+    };
+    // The owner's validity is the caller's subject's to give.
+    if information & nk_se::OWNER_SECURITY_INFORMATION != 0
+        && let Some(owner) = new.parts().owner()
+    {
+        let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
+        if !valid {
+            return STATUS_INVALID_OWNER;
         }
-        let information = information.read_unaligned();
-        if (old.cast::<u8>().add(2).cast::<u16>().read_unaligned() & nk_se::SE_SELF_RELATIVE) == 0 {
-            return STATUS_BAD_DESCRIPTOR_FORMAT;
-        }
-        let old = match Copies::try_of_selected(old.cast(), Copies::ALL_PARTS) {
-            Ok(c) => c,
-            Err(STATUS_INSUFFICIENT_RESOURCES) => return STATUS_INSUFFICIENT_RESOURCES,
-            Err(_) => return STATUS_BAD_DESCRIPTOR_FORMAT,
-        };
-        let new = match Copies::try_of_selected(modification.cast(), information) {
-            Ok(c) => c,
-            Err(st) => return st,
-        };
-        // The owner's validity is the caller's subject's to give.
-        if information & nk_se::OWNER_SECURITY_INFORMATION != 0
-            && let Some(owner) = new.parts().owner()
-        {
-            let valid = token::snapshot_current_effective().is_some_and(|t| t.valid_owner(owner));
-            if !valid {
-                return STATUS_INVALID_OWNER;
+    }
+    let old = old.parts();
+    let mut current = Vec::new();
+    if current.try_reserve_exact(old.relative_length()).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    current.resize(old.relative_length(), 0);
+    let written = old.write_relative(&mut current);
+    debug_assert_eq!(written, Ok(current.len()));
+    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
+    let mapping = unsafe { mapping_of(mapping) };
+    match set_security(Some(&current), &new.parts(), information, &mapping) {
+        Ok(descriptor) => {
+            let block = block(&descriptor);
+            if block.is_null() {
+                return STATUS_INSUFFICIENT_RESOURCES;
             }
+            // SAFETY: caller guarantees `object_descriptor` is writable.
+            unsafe { object_descriptor.write_unaligned(block) };
+            STATUS_SUCCESS
         }
-        let old = old.parts();
-        let mut current = Vec::new();
-        if current.try_reserve_exact(old.relative_length()).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        current.resize(old.relative_length(), 0);
-        let written = old.write_relative(&mut current);
-        debug_assert_eq!(written, Ok(current.len()));
-        match set_security(
-            Some(&current),
-            &new.parts(),
-            information,
-            &mapping_of(mapping),
-        ) {
-            Ok(descriptor) => {
-                let block = block(&descriptor);
-                if block.is_null() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                object_descriptor.write_unaligned(block);
-                STATUS_SUCCESS
-            }
-            Err(SetError::NoSecurityOnObject) => STATUS_NO_SECURITY_ON_OBJECT,
-            Err(SetError::BadDescriptorFormat) => STATUS_BAD_DESCRIPTOR_FORMAT,
-            Err(SetError::InvalidOwner) => STATUS_INVALID_OWNER,
-            Err(SetError::InvalidPrimaryGroup) => STATUS_INVALID_PRIMARY_GROUP,
-            Err(SetError::InvalidAcl) => STATUS_INVALID_ACL,
-        }
+        Err(SetError::NoSecurityOnObject) => STATUS_NO_SECURITY_ON_OBJECT,
+        Err(SetError::BadDescriptorFormat) => STATUS_BAD_DESCRIPTOR_FORMAT,
+        Err(SetError::InvalidOwner) => STATUS_INVALID_OWNER,
+        Err(SetError::InvalidPrimaryGroup) => STATUS_INVALID_PRIMARY_GROUP,
+        Err(SetError::InvalidAcl) => STATUS_INVALID_ACL,
     }
 }
 
@@ -265,7 +284,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
 ///
 /// # Safety
 /// Same as [`SeSetSecurityDescriptorInfo`].
-pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
+pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
     object: *mut c_void,
     information: *const u32,
     modification: *mut c_void,
@@ -293,7 +312,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
 ///
 /// # Safety
 /// `sd` is readable for `length` bytes when non-null.
-pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
     use nk_pod::ByteSource;
     if sd.is_null() || length < 20 {
         return 0;
@@ -378,7 +397,7 @@ pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_voi
 
 /// `SeAdjustObjectSecurity`: returns `STATUS_NOT_IMPLEMENTED` (matching Windows
 /// 10 `ntoskrnl.exe` verbatim).
-pub extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
+pub(crate) extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }
 
@@ -387,7 +406,7 @@ pub extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
 ///
 /// # Safety
 /// `critical_ace_removed` is null or writable.
-pub unsafe extern "C" fn SeCheckForCriticalAceRemoval(
+pub(crate) unsafe extern "C" fn SeCheckForCriticalAceRemoval(
     _old_sd: *const c_void,
     _new_sd: *const c_void,
     _information: u32,
@@ -404,7 +423,7 @@ pub unsafe extern "C" fn SeCheckForCriticalAceRemoval(
 ///
 /// # Safety
 /// `parent_sd` and `explicit_sd` are null or valid security descriptors.
-pub unsafe extern "C" fn SeComputeAutoInheritByObjectType(
+pub(crate) unsafe extern "C" fn SeComputeAutoInheritByObjectType(
     _object_type: *const c_void,
     explicit_sd: *const c_void,
     parent_sd: *const c_void,
@@ -422,7 +441,7 @@ pub unsafe extern "C" fn SeComputeAutoInheritByObjectType(
         let control = unsafe {
             explicit_sd
                 .cast::<u8>()
-                .add(2)
+                .wrapping_add(2)
                 .cast::<u16>()
                 .read_unaligned()
         };

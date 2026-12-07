@@ -54,7 +54,7 @@ impl<'a> Narrow<'a> {
 ///
 /// # Safety
 /// `destination` is writable; `source` is null or NUL-terminated.
-pub unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: *const u8) {
+pub(crate) unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: *const u8) {
     let (length, maximum) = if source.is_null() {
         (0, 0)
     } else {
@@ -77,7 +77,10 @@ pub unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: *const 
 ///
 /// # Safety
 /// As for [`RtlInitString`].
-pub unsafe extern "C" fn RtlInitAnsiString(destination: *mut ANSI_STRING, source: *const u8) {
+pub(crate) unsafe extern "C" fn RtlInitAnsiString(
+    destination: *mut ANSI_STRING,
+    source: *const u8,
+) {
     // SAFETY: per the contract.
     unsafe { RtlInitString(destination, source) }
 }
@@ -88,7 +91,7 @@ pub unsafe extern "C" fn RtlInitAnsiString(destination: *mut ANSI_STRING, source
 ///
 /// # Safety
 /// `string` points to a counted string.
-pub unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_STRING) -> u32 {
+pub(crate) unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_STRING) -> u32 {
     // SAFETY: per the contract.
     codepage::ansi_to_unicode_size(unsafe { (&raw const (*string).Length).read_unaligned() })
 }
@@ -100,7 +103,7 @@ pub unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_STRING)
 ///
 /// # Safety
 /// `string` points to a counted `UNICODE_STRING`.
-pub unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICODE_STRING) -> u32 {
+pub(crate) unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICODE_STRING) -> u32 {
     // SAFETY: per the contract.
     u32::from(unsafe { (&raw const (*string).Length).read_unaligned() } / 2) + 1
 }
@@ -111,7 +114,7 @@ pub unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICODE_STRI
 ///
 /// # Safety
 /// `source` points to a pointer to a readable byte.
-pub unsafe extern "C" fn RtlAnsiCharToUnicodeChar(source: *mut *mut u8) -> u16 {
+pub(crate) unsafe extern "C" fn RtlAnsiCharToUnicodeChar(source: *mut *mut u8) -> u16 {
     // SAFETY: per the contract.
     unsafe {
         let at = source.read_unaligned();
@@ -175,7 +178,7 @@ pub(crate) unsafe fn from_narrow(
 /// `source` points to a counted string; `destination` is writable and,
 /// unless a buffer is to be allocated, its buffer has `MaximumLength`
 /// bytes.
-pub unsafe extern "C" fn RtlAnsiStringToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlAnsiStringToUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const ANSI_STRING,
     allocate: u8,
@@ -197,7 +200,7 @@ pub unsafe extern "C" fn RtlAnsiStringToUnicodeString(
 ///
 /// # Safety
 /// `string` is a counted string whose buffer has `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlIntegerToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlIntegerToUnicodeString(
     value: u32,
     base: u32,
     string: *mut UNICODE_STRING,
@@ -215,7 +218,7 @@ pub unsafe extern "C" fn RtlIntegerToUnicodeString(
 ///
 /// # Safety
 /// `string` points to writable storage for `length.unsigned_abs()` bytes.
-pub unsafe extern "C" fn RtlIntegerToUnicode(
+pub(crate) unsafe extern "C" fn RtlIntegerToUnicode(
     value: u32,
     base: u32,
     length: i32,
@@ -263,7 +266,7 @@ pub unsafe extern "C" fn RtlIntegerToUnicode(
 ///
 /// # Safety
 /// `string` points to a counted string and `value` is writable.
-pub unsafe extern "C" fn RtlUnicodeStringToInteger(
+pub(crate) unsafe extern "C" fn RtlUnicodeStringToInteger(
     string: *const UNICODE_STRING,
     base: u32,
     value: *mut u32,
@@ -289,7 +292,7 @@ pub unsafe extern "C" fn RtlUnicodeStringToInteger(
 /// # Safety
 /// `destination` points to a counted string whose buffer has
 /// `MaximumLength` bytes; `source` is null or NUL-terminated.
-pub unsafe extern "C" fn RtlAppendUnicodeToString(
+pub(crate) unsafe extern "C" fn RtlAppendUnicodeToString(
     destination: *mut UNICODE_STRING,
     source: *const u16,
 ) -> NTSTATUS {
@@ -332,7 +335,7 @@ pub unsafe extern "C" fn RtlAppendUnicodeToString(
 /// # Safety
 /// Both point to counted strings, and the destination's buffer has
 /// `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlAppendUnicodeStringToString(
+pub(crate) unsafe extern "C" fn RtlAppendUnicodeStringToString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
 ) -> NTSTATUS {
@@ -371,7 +374,7 @@ pub unsafe extern "C" fn RtlAppendUnicodeStringToString(
 /// # Safety
 /// `destination` is a counted string whose buffer has `MaximumLength`
 /// bytes; `source` is null or points to a counted string.
-pub unsafe extern "C" fn RtlCopyUnicodeString(
+pub(crate) unsafe extern "C" fn RtlCopyUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
 ) {
@@ -404,7 +407,7 @@ pub unsafe extern "C" fn RtlCopyUnicodeString(
 /// # Safety
 /// `source` is null or points to a counted string; `destination` is
 /// null or writable.
-pub unsafe extern "C" fn RtlDuplicateUnicodeString(
+pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
     flags: u32,
     source: *const UNICODE_STRING,
     destination: *mut UNICODE_STRING,
@@ -453,7 +456,7 @@ pub unsafe extern "C" fn RtlDuplicateUnicodeString(
 ///
 /// # Safety
 /// Both point to counted strings.
-pub unsafe extern "C" fn RtlCompareString(
+pub(crate) unsafe extern "C" fn RtlCompareString(
     a: *const STRING,
     b: *const STRING,
     ignore_case: u8,
@@ -467,7 +470,7 @@ pub unsafe extern "C" fn RtlCompareString(
 ///
 /// # Safety
 /// Both point to counted strings.
-pub unsafe extern "C" fn RtlCompareUnicodeString(
+pub(crate) unsafe extern "C" fn RtlCompareUnicodeString(
     a: *const UNICODE_STRING,
     b: *const UNICODE_STRING,
     ignore_case: u8,
@@ -481,7 +484,7 @@ pub unsafe extern "C" fn RtlCompareUnicodeString(
 ///
 /// # Safety
 /// Both point to counted strings.
-pub unsafe extern "C" fn RtlEqualUnicodeString(
+pub(crate) unsafe extern "C" fn RtlEqualUnicodeString(
     a: *const UNICODE_STRING,
     b: *const UNICODE_STRING,
     ignore_case: u8,
@@ -496,7 +499,7 @@ pub unsafe extern "C" fn RtlEqualUnicodeString(
 ///
 /// # Safety
 /// `string` points to a counted string and `guid` is writable.
-pub unsafe extern "C" fn RtlGUIDFromString(
+pub(crate) unsafe extern "C" fn RtlGUIDFromString(
     string: *const UNICODE_STRING,
     guid: *mut GUID,
 ) -> NTSTATUS {
@@ -520,7 +523,7 @@ pub unsafe extern "C" fn RtlGUIDFromString(
 ///
 /// # Safety
 /// `time` is readable and `fields` writable.
-pub unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
+pub(crate) unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
     // SAFETY: per the contract.
     unsafe {
         let [
@@ -552,7 +555,10 @@ pub unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME
 ///
 /// # Safety
 /// `time` is readable and `fields` is writable.
-pub unsafe extern "C" fn RtlTimeToElapsedTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
+pub(crate) unsafe extern "C" fn RtlTimeToElapsedTimeFields(
+    time: *const i64,
+    fields: *mut TIME_FIELDS,
+) {
     // SAFETY: per caller contract.
     unsafe {
         let [
@@ -585,7 +591,10 @@ pub unsafe extern "C" fn RtlTimeToElapsedTimeFields(time: *const i64, fields: *m
 ///
 /// # Safety
 /// `fields` is readable and `time` writable.
-pub unsafe extern "C" fn RtlTimeFieldsToTime(fields: *const TIME_FIELDS, time: *mut i64) -> u8 {
+pub(crate) unsafe extern "C" fn RtlTimeFieldsToTime(
+    fields: *const TIME_FIELDS,
+    time: *mut i64,
+) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let f = fields.read_unaligned();
@@ -613,7 +622,11 @@ pub unsafe extern "C" fn RtlTimeFieldsToTime(fields: *const TIME_FIELDS, time: *
 ///
 /// # Safety
 /// `buffer` is readable for `length` bytes.
-pub unsafe extern "C" fn RtlComputeCrc32(partial: u32, buffer: *const u8, length: u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlComputeCrc32(
+    partial: u32,
+    buffer: *const u8,
+    length: u32,
+) -> u32 {
     // SAFETY: per the contract: `at` is below `length`.
     let bytes = (0..length as usize).map(|at| unsafe { buffer.add(at).read() });
     convert::crc32(partial, bytes)
@@ -624,7 +637,7 @@ pub unsafe extern "C" fn RtlComputeCrc32(partial: u32, buffer: *const u8, length
 ///
 /// # Safety
 /// `s1` holds `len1` readable `u16`s; `s2` holds `len2` readable `u16`s.
-pub unsafe extern "C" fn RtlCompareUnicodeStrings(
+pub(crate) unsafe extern "C" fn RtlCompareUnicodeStrings(
     s1: *const u16,
     len1: usize,
     s2: *const u16,
@@ -652,7 +665,7 @@ pub unsafe extern "C" fn RtlCompareUnicodeStrings(
 ///
 /// # Safety
 /// `s1` and `s2` point to valid `STRING`s.
-pub unsafe extern "C" fn RtlEqualString(
+pub(crate) unsafe extern "C" fn RtlEqualString(
     s1: *const nk_ntabi::rtl::STRING,
     s2: *const nk_ntabi::rtl::STRING,
     case_insensitive: u8,
@@ -684,7 +697,7 @@ pub unsafe extern "C" fn RtlEqualString(
 ///
 /// # Safety
 /// `destination` is writable; `source` is null or NUL-terminated UTF-16.
-pub unsafe extern "C" fn RtlCreateUnicodeString(
+pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const u16,
 ) -> u8 {
@@ -735,7 +748,7 @@ pub unsafe extern "C" fn RtlCreateUnicodeString(
 ///
 /// # Safety
 /// `string` points to a `UNICODE_STRING` whose buffer holds `MaximumLength` bytes.
-pub unsafe extern "C" fn RtlInt64ToUnicodeString(
+pub(crate) unsafe extern "C" fn RtlInt64ToUnicodeString(
     value: u64,
     base: u32,
     string: *mut UNICODE_STRING,
@@ -766,7 +779,7 @@ pub unsafe extern "C" fn RtlInt64ToUnicodeString(
 ///
 /// # Safety
 /// `string` is NUL-terminated; `value` is writable.
-pub unsafe extern "C" fn RtlCharToInteger(
+pub(crate) unsafe extern "C" fn RtlCharToInteger(
     string: *const u8,
     base: u32,
     value: *mut u32,
@@ -801,7 +814,7 @@ pub unsafe extern "C" fn RtlCharToInteger(
 /// # Safety
 /// `name` is a valid `UNICODE_STRING`; `oem_name` and `name_contains_spaces`
 /// are null or writable.
-pub unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
+pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
     name: *const UNICODE_STRING,
     oem_name: *mut nk_ntabi::rtl::STRING,
     name_contains_spaces: *mut u8,
@@ -858,7 +871,7 @@ pub unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
 ///
 /// # Safety
 /// `time` is writable.
-pub unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, time: *mut i64) {
+pub(crate) unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, time: *mut i64) {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     const TICKS_PER_SEC: u64 = 10_000_000;
     let nt = (u64::from(elapsed_seconds) + EPOCH_DIFF_SECS) * TICKS_PER_SEC;
@@ -871,7 +884,7 @@ pub unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, time: *
 ///
 /// # Safety
 /// `system_time` is readable and `local_time` is writable.
-pub unsafe extern "C" fn RtlSystemTimeToLocalTime(
+pub(crate) unsafe extern "C" fn RtlSystemTimeToLocalTime(
     system_time: *const i64,
     local_time: *mut i64,
 ) -> NTSTATUS {
@@ -886,7 +899,7 @@ pub unsafe extern "C" fn RtlSystemTimeToLocalTime(
 ///
 /// # Safety
 /// Non-null output pointers must be writable.
-pub unsafe extern "C" fn RtlQueryPackageIdentity(
+pub(crate) unsafe extern "C" fn RtlQueryPackageIdentity(
     _token_handle: *mut core::ffi::c_void,
     _package_full_name: *mut u16,
     _package_size: *mut usize,

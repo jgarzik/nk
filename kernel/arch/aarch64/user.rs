@@ -290,7 +290,7 @@ const fn is_valid_user_va(va: u64) -> bool {
 /// The current thread must belong to a user address space with valid EL0
 /// mappings at `pc` (executable) and `sp` (writable stack), at `PASSIVE_LEVEL`
 /// with no locks held.
-pub unsafe fn enter_user_mode(pc: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
+pub(crate) unsafe fn enter_user_mode(pc: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
     let (_, stack_top) = thread::active_stack_bounds();
     let ksp_top = stack_top & !15;
     // SAFETY: per the contract; `ksp_top` is the aligned top of this thread's kernel stack.
@@ -434,7 +434,7 @@ pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
 }
 
 #[cfg(feature = "selftest")]
-pub use crate::testhooks::{
+pub(crate) use crate::testhooks::{
     observed_exception, set_exception_observer, set_test_callback_dispatcher,
 };
 
@@ -442,7 +442,7 @@ pub use crate::testhooks::{
 /// `STATUS_PRIVILEGED_INSTRUCTION`, `STATUS_BREAKPOINT`, etc.) either to the
 /// `user.stub` observer when armed, to `KiUserExceptionDispatcher`, or by
 /// terminating the process when no user dispatcher is mapped.
-pub fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]) -> u8 {
+pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]) -> u8 {
     if crate::testhooks::capture_user_observer(
         code,
         frame.elr,
@@ -504,7 +504,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
 
 /// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
 /// restore the calling thread's user-mode ARM64 `CONTEXT` and optionally test for alerts/user APCs.
-pub fn continue_thread(
+pub(crate) fn continue_thread(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     test_alert: u8,
@@ -518,7 +518,7 @@ pub fn continue_thread(
 
 /// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
 /// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-pub fn continue_ex(
+pub(crate) fn continue_ex(
     rq: &capture::Requestor<'_>,
     context_record: capture::UserIn<'_, CONTEXT>,
     continue_argument: capture::UserContinueArg<'_>,
@@ -533,7 +533,7 @@ pub fn continue_ex(
 
 /// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
 /// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
-pub fn raise_exception(
+pub(crate) fn raise_exception(
     _rq: &capture::Requestor<'_>,
     exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
     context_record: capture::UserIn<'_, CONTEXT>,
@@ -647,7 +647,7 @@ const _: () = {
 /// # Safety
 /// `input_buffer` must be readable for `input_length` bytes when `input_length > 0`;
 /// `output_buffer` and `output_length` must be valid writable kernel pointers.
-pub unsafe extern "C" fn KeUserModeCallback(
+pub(crate) unsafe extern "C" fn KeUserModeCallback(
     api_number: u32,
     input_buffer: *const c_void,
     input_length: u32,
@@ -819,7 +819,7 @@ unsafe fn pop_callback_frame_masked(me: *mut thread::Thread) -> Option<u64> {
 /// `frame.x[0]`/`frame.x[1]`, and returns `2` so `nk_trap_common` transfers
 /// directly to `nk_callback_return` after `trap_handler` returns.
 /// Otherwise notifies thread exit and calls `thread::exit()`.
-pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
+pub(crate) fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
     let me = thread::current();
     // SAFETY: called at the end of `trap_handler` for an EL0 trap; if a
     // callback frame is active we return `2` straight to `nk_trap_common`.
@@ -838,7 +838,7 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
 
 /// Mark the current process terminated with `status` and either unwind an
 /// active `KeUserModeCallback` (returning `2`) or exit the thread cleanly.
-pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
+pub(crate) fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
     // SAFETY: terminating an EL0 trap at PASSIVE_LEVEL with no masked-IRQ guard held.
     unsafe { super::enable_interrupts() };
     crate::ps::user::request_terminate_current_process(status);
@@ -856,7 +856,7 @@ pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
 ///
 /// # Safety
 /// Must only be invoked via NT system service slot 5 from EL0.
-pub unsafe extern "C" fn NtCallbackReturn(
+pub(crate) unsafe extern "C" fn NtCallbackReturn(
     output_buffer: *mut c_void,
     output_length: u32,
     status: NTSTATUS,
@@ -879,7 +879,7 @@ pub unsafe extern "C" fn NtCallbackReturn(
 ///
 /// Windows treats `__fastfail` as non-continuable and bypasses user-mode SEH,
 /// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
-pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
+pub(crate) fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
     const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
     if crate::testhooks::capture_user_observer(
         STATUS_STACK_BUFFER_OVERRUN,
@@ -920,7 +920,7 @@ const _: () = assert!(
 /// `frame` must point to the live EL0 exception `Frame` on this thread's kernel
 /// stack; takes `*mut Frame` (not `&mut`) so `KeUserModeCallback` / `NtContinue`
 /// can access `KTHREAD.TrapFrame` without violating Rust aliasing rules.
-pub unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
+pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     // SAFETY: `frame` points to the live trap `Frame` on our kernel stack.
     let (nr, user_sp, reg_args) = unsafe {
         let mut a = [0usize; 8];

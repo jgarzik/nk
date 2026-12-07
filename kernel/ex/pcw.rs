@@ -32,7 +32,7 @@ const ADD_INSTANCE: usize = 4;
 
 /// `ExpPcwHostCallback`: what the kernel does as `pcw.sys` registers
 /// (event 1) or goes. NK registers no counter sets of its own.
-pub fn host_notification(_event: u32) {}
+pub(crate) fn host_notification(_event: u32) {}
 
 /// `ExpPcwDisabledStatus`.
 ///
@@ -87,7 +87,7 @@ unsafe fn forward(index: usize, args: [usize; 4]) -> Option<NTSTATUS> {
 ///
 /// # Safety
 /// `registration` is writable and `info` a registration's description.
-pub unsafe extern "C" fn PcwRegister(
+pub(crate) unsafe extern "C" fn PcwRegister(
     registration: *mut *mut c_void,
     info: *const c_void,
 ) -> NTSTATUS {
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn PcwRegister(
 ///
 /// # Safety
 /// `registration` came from `PcwRegister` (or is null).
-pub unsafe extern "C" fn PcwUnregister(registration: *mut c_void) {
+pub(crate) unsafe extern "C" fn PcwUnregister(registration: *mut c_void) {
     if registration.is_null() {
         return;
     }
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn PcwUnregister(registration: *mut c_void) {
 ///
 /// # Safety
 /// `instance` came from `PcwCreateInstance` (or is null).
-pub unsafe extern "C" fn PcwCloseInstance(instance: *mut c_void) {
+pub(crate) unsafe extern "C" fn PcwCloseInstance(instance: *mut c_void) {
     if instance.is_null() {
         return;
     }
@@ -132,7 +132,7 @@ pub unsafe extern "C" fn PcwCloseInstance(instance: *mut c_void) {
 ///
 /// # Safety
 /// `instance` is writable; the remaining pointers match the Windows contract.
-pub unsafe extern "C" fn PcwCreateInstance(
+pub(crate) unsafe extern "C" fn PcwCreateInstance(
     instance: *mut *mut c_void,
     registration: *mut c_void,
     name: *const c_void,
@@ -171,7 +171,7 @@ pub unsafe extern "C" fn PcwCreateInstance(
 ///
 /// # Safety
 /// The arguments are what the routine takes.
-pub unsafe extern "C" fn PcwAddInstance(
+pub(crate) unsafe extern "C" fn PcwAddInstance(
     buffer: *mut c_void,
     name: *const c_void,
     id: u32,

@@ -20,7 +20,7 @@ use nk_ntabi::io::*;
 use nk_ntabi::ke::KDPC;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "io.start-io.queue",
         "io.start-io.cancel",
@@ -30,7 +30,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const NAME: &str = "\\Device\\NkStartIo";
 

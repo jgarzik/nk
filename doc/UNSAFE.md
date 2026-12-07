@@ -23,9 +23,10 @@ points to the design document that holds the mechanism.
    and derive, encodes the lifetime or ownership the invariant depends on, and
    exposes no safe conversion that lowers the type back to the raw value it
    replaced.
-   - *Enforcer:* module privacy, `tools/unsafe_audit_gate.py`
-     (`missing_invariants` and `dot_body` both locked at `0`, `ObRef::body`
-     removed), and `doc/design/objects.md`.
+   - *Enforcer:* module privacy, workspace-wide `unreachable_pub = "deny"`
+     (`Cargo.toml`), `tools/unsafe_audit_gate.py` (`missing_invariants` and
+     `dot_body` both locked at `0`, `ObRef::body` removed), and
+     `doc/design/objects.md`.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
@@ -70,8 +71,14 @@ points to the design document that holds the mechanism.
    `arch::seh::fault_copy` / `mm::user` for fault-protected Ring 3 access), or
    typed raw / `NonNull` intrusive pointers (`&raw const` / `&raw mut` /
    `Opaque<T>`). Single shared words follow the shared-word access policy
-   (atomic vs lock-guarded, never mixed).
-   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink`, `lib/ntabi` typed
+   (atomic vs lock-guarded, never mixed); the sole permitted Rust reference
+   into foreign memory is `&Atomic*` over a driver-shared ABI word (such as
+   `KSPIN_LOCK`, `EX_PUSH_LOCK`, `EX_RUNDOWN_REF`, or `RTL_RUN_ONCE`), scoped
+   at most to the enclosing export call and never stored. Export frames
+   release locks and owned heap allocations before touching caller memory.
+   - *Enforcer:* `ForeignSlice` / `ByteSource` / `ByteSink` (including
+     zero-staging streaming compression in `lib/rtl/compress.rs` and
+     `kernel/rtl/compress.rs`), `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
      PDB), `kernel/clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
      `core::mem::zeroed`, preferring `nk_pod::zeroed()` / `Opaque::zeroed()`),
@@ -96,12 +103,14 @@ points to the design document that holds the mechanism.
    and the kernel binary is prohibited by `[link.unwinding.prohibited]`. Every
    frame an exception can cross therefore owns no uncovered `Drop` resource
    across a driver call; live guards and owners must be covered by
-   `ke::seh::drop_on_unwind` or `Guard::Undo` / `Guard::UndoGuards` /
-   `Guard::Base`. Non-local transfers (`NtCallbackReturn`, thread termination)
-   defer until Rust service frames return.
+   `ke::seh::drop_on_unwind`, `Guard::Undo`, or a non-unwinding
+   `ke::seh::call_base` (`Guard::Base`). Non-local transfers (`NtCallbackReturn`,
+   thread termination) defer until Rust service frames return.
    - *Enforcer:* runtime guard-counter assertions in `kernel/ke/seh.rs` (`call`,
      `drop_on_unwind`, `raise`, `fault`) and `kernel/ke/thread.rs` (`exit`),
-     plus `doc/design/exceptions.md`.
+     compiler-derived FuncInfo audit (`make unwind-audit`, zero entries in
+     `tools/unwind_audit_allowlist.toml`, wired into `make gate-full`), plus
+     `doc/design/exceptions.md`.
 
 8. **Paired operations are scoped.** Prefer locks that own their data (such as
    `hal::interrupt::STATE` owning `arch::LineController` and `hal::pci::CONFIG`
@@ -112,6 +121,8 @@ points to the design document that holds the mechanism.
    `ke::thread::CurrentThread`, `ps::process::CurrentProcess` refusing DPC/ISR),
    capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
    `mm::stack::KernelStack`, aligned `arch::XSaveArea`, `mm::io::IoMapping`,
+   `mm::map::KernelMapping`, `mm::TlbBatch`, non-`Copy` `mm::cache::CacheSlot`,
+   `#[must_use]` `mm::space::DetachedView`, `#[must_use]` `ldr::Image`,
    `mm::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
    `se::impersonate::{Worn, SuspendedImpersonation}`, `se::token::SubjectContext`,
    `ob::security::SdRef`, `ob::ParseContext`,
@@ -127,9 +138,12 @@ points to the design document that holds the mechanism.
    arithmetic, slicing, `unwrap`/`expect`, or unbounded/infallible allocation
    (use `mm::pool::{PoolBox, PoolArc, PoolVec}` and `rt::try_*` fallible
    constructors on user-reachable paths).
-   - *Enforcer:* deterministic host corruption sweeps in `make test`, hostile
-     Ring 3 syscall storm in `make gate-full`, and boundary mutants in
-     `tools/mutants/`; `doc/TESTING.md`.
+   - *Enforcer:* `clippy.toml` `disallowed-methods` forbidding infallible
+     `Vec`/`VecDeque`/`String::with_capacity` across clean `lib/` crates
+     (`alpc`, `cc`, `cm`, `disk`, `etw`, `ex`, `hal`, `io`, `ke`, `mm`, `ob`,
+     `pe`, `pnp`, `po`, `rtl`), deterministic host corruption sweeps in
+     `make test`, hostile Ring 3 syscall storm in `make gate-full`, and
+     boundary mutants in `tools/mutants/`; `doc/TESTING.md`.
 
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
@@ -143,8 +157,9 @@ points to the design document that holds the mechanism.
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`) and `tools/unsafe_audit_gate.py`
-      (`per_the_contract_safe` locked at `0`).
+      with `check-private-items`, plus `#[deny(clippy::multiple_unsafe_ops_per_block)]`
+      on TCB modules `export`, `foreign`, `svc`, `ob`, `se`) and
+      `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
     MMIO access lives in `kernel/arch/`, `kernel/hal/`, and `kernel/mm/io.rs`

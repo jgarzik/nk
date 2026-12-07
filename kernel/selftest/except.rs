@@ -28,7 +28,7 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::ke::KDPC;
 use nk_ntabi::seh::EXCEPTION_POINTERS;
 
-pub static GROUP: Group = Group {
+pub(crate) static GROUP: Group = Group {
     names: &[
         "seh.raise",
         "seh.decline",
@@ -111,7 +111,7 @@ fn happened(expected: &[u32]) -> bool {
 ///
 /// # Safety
 /// Called by `__C_specific_handler` as a filter.
-pub unsafe extern "C" fn filter(pointers: *mut EXCEPTION_POINTERS, frame: u64) -> i32 {
+pub(crate) unsafe extern "C" fn filter(pointers: *mut EXCEPTION_POINTERS, frame: u64) -> i32 {
     // SAFETY: a filter's second argument is the frame of its function,
     // which is on the stack beneath and keeps its seed there.
     let seed = unsafe { ((frame + SEED_SLOT) as *const u64).read() };
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn filter(pointers: *mut EXCEPTION_POINTERS, frame: u64) -
 }
 
 /// The `__finally` block of `nk_seh_finally`.
-pub extern "C" fn finally(abnormal: u8, _frame: u64) {
+pub(crate) extern "C" fn finally(abnormal: u8, _frame: u64) {
     note(FINALLY | u32::from(abnormal));
 }
 
@@ -1295,7 +1295,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 
 /// An exception raised in a system thread with no handler beneath
 /// stops the system as Windows does.
-pub static THREAD: Group = Group {
+pub(crate) static THREAD: Group = Group {
     names: &["neg.seh-thread"],
     run: unhandled_in_thread,
     manual: true,
@@ -1312,7 +1312,7 @@ fn unhandled_in_thread(r: &mut Report, _: &BootInfo) {
 
 /// So does one raised while a system service is served for user mode,
 /// with that bugcheck.
-pub static SERVICE: Group = Group {
+pub(crate) static SERVICE: Group = Group {
     names: &["neg.seh-service"],
     run: unhandled_in_service,
     manual: true,
@@ -1329,7 +1329,7 @@ fn unhandled_in_service(r: &mut Report, _: &BootInfo) {
 
 /// And one raised in a DPC routine, with that one: the `__try` of the
 /// code the DPC interrupted is not asked.
-pub static DPC: Group = Group {
+pub(crate) static DPC: Group = Group {
     names: &["neg.seh-dpc"],
     run: unhandled_in_dpc,
     manual: true,
@@ -1364,7 +1364,7 @@ fn unhandled_in_dpc(r: &mut Report, _: &BootInfo) {
 /// A frame with no unwind entry between the raise and a handler cannot
 /// be crossed: the system stops and names it, however willing the
 /// handler beneath.
-pub static NO_ENTRY: Group = Group {
+pub(crate) static NO_ENTRY: Group = Group {
     names: &["neg.seh-no-entry"],
     run: no_unwind_entry,
     manual: true,
@@ -1389,7 +1389,7 @@ fn no_unwind_entry(r: &mut Report, _: &BootInfo) {
 
 /// A fault on a kernel address is no exception: the `__try` around the
 /// access is not asked, and the system stops with Windows' bugcheck.
-pub static KERNEL_FAULT: Group = Group {
+pub(crate) static KERNEL_FAULT: Group = Group {
     names: &["neg.seh-kernel-fault"],
     run: kernel_fault,
     manual: true,
@@ -1414,7 +1414,7 @@ fn kernel_fault(r: &mut Report, _: &BootInfo) {
 }
 
 /// Nor is a fault at `DISPATCH_LEVEL`, wherever the address.
-pub static FAULT_AT_DISPATCH: Group = Group {
+pub(crate) static FAULT_AT_DISPATCH: Group = Group {
     names: &["neg.seh-fault-at-dispatch"],
     run: fault_at_dispatch,
     manual: true,
@@ -1434,7 +1434,7 @@ fn fault_at_dispatch(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[
+pub(crate) static GROUPS: &[&Group] = &[
     &GROUP,
     &THREAD,
     &SERVICE,

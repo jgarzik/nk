@@ -134,7 +134,11 @@ unsafe fn of(header: *const RTL_BITMAP) -> (Driver, u32) {
 ///
 /// # Safety
 /// `header` is writable.
-pub unsafe extern "C" fn RtlInitializeBitMap(header: *mut RTL_BITMAP, buffer: *mut u32, size: u32) {
+pub(crate) unsafe extern "C" fn RtlInitializeBitMap(
+    header: *mut RTL_BITMAP,
+    buffer: *mut u32,
+    size: u32,
+) {
     // SAFETY: per the contract.
     unsafe {
         (&raw mut (*header).SizeOfBitMap).write(size);
@@ -146,7 +150,7 @@ pub unsafe extern "C" fn RtlInitializeBitMap(header: *mut RTL_BITMAP, buffer: *m
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlClearAllBits(header: *mut RTL_BITMAP) {
+pub(crate) unsafe extern "C" fn RtlClearAllBits(header: *mut RTL_BITMAP) {
     // SAFETY: per the contract.
     let (mut bits, size) = unsafe { of(header) };
     bitmap::fill(&mut bits, size, false);
@@ -156,7 +160,7 @@ pub unsafe extern "C" fn RtlClearAllBits(header: *mut RTL_BITMAP) {
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlSetAllBits(header: *mut RTL_BITMAP) {
+pub(crate) unsafe extern "C" fn RtlSetAllBits(header: *mut RTL_BITMAP) {
     // SAFETY: per the contract.
     let (mut bits, size) = unsafe { of(header) };
     bitmap::fill(&mut bits, size, true);
@@ -166,7 +170,7 @@ pub unsafe extern "C" fn RtlSetAllBits(header: *mut RTL_BITMAP) {
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has bit `index`.
-pub unsafe extern "C" fn RtlClearBit(header: *mut RTL_BITMAP, index: u32) {
+pub(crate) unsafe extern "C" fn RtlClearBit(header: *mut RTL_BITMAP, index: u32) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of(header) };
     bitmap::set_run(&mut bits, index, 1, false);
@@ -176,7 +180,7 @@ pub unsafe extern "C" fn RtlClearBit(header: *mut RTL_BITMAP, index: u32) {
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has bit `index`.
-pub unsafe extern "C" fn RtlSetBit(header: *mut RTL_BITMAP, index: u32) {
+pub(crate) unsafe extern "C" fn RtlSetBit(header: *mut RTL_BITMAP, index: u32) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of(header) };
     bitmap::set_run(&mut bits, index, 1, true);
@@ -186,7 +190,7 @@ pub unsafe extern "C" fn RtlSetBit(header: *mut RTL_BITMAP, index: u32) {
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has bit `index`.
-pub unsafe extern "C" fn RtlTestBit(header: *const RTL_BITMAP, index: u32) -> u8 {
+pub(crate) unsafe extern "C" fn RtlTestBit(header: *const RTL_BITMAP, index: u32) -> u8 {
     // SAFETY: per the contract.
     let (bits, _) = unsafe { of(header) };
     u8::from(bitmap::test(&bits, index))
@@ -196,7 +200,7 @@ pub unsafe extern "C" fn RtlTestBit(header: *const RTL_BITMAP, index: u32) -> u8
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has the run.
-pub unsafe extern "C" fn RtlClearBits(header: *mut RTL_BITMAP, start: u32, count: u32) {
+pub(crate) unsafe extern "C" fn RtlClearBits(header: *mut RTL_BITMAP, start: u32, count: u32) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of(header) };
     bitmap::set_run(&mut bits, start, count, false);
@@ -206,7 +210,7 @@ pub unsafe extern "C" fn RtlClearBits(header: *mut RTL_BITMAP, start: u32, count
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has the run.
-pub unsafe extern "C" fn RtlSetBits(header: *mut RTL_BITMAP, start: u32, count: u32) {
+pub(crate) unsafe extern "C" fn RtlSetBits(header: *mut RTL_BITMAP, start: u32, count: u32) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of(header) };
     bitmap::set_run(&mut bits, start, count, true);
@@ -216,7 +220,11 @@ pub unsafe extern "C" fn RtlSetBits(header: *mut RTL_BITMAP, start: u32, count: 
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlAreBitsClear(header: *const RTL_BITMAP, start: u32, length: u32) -> u8 {
+pub(crate) unsafe extern "C" fn RtlAreBitsClear(
+    header: *const RTL_BITMAP,
+    start: u32,
+    length: u32,
+) -> u8 {
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     u8::from(bitmap::are_clear(&bits, size, start, length))
@@ -226,7 +234,11 @@ pub unsafe extern "C" fn RtlAreBitsClear(header: *const RTL_BITMAP, start: u32, 
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlFindSetBits(header: *const RTL_BITMAP, count: u32, hint: u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlFindSetBits(
+    header: *const RTL_BITMAP,
+    count: u32,
+    hint: u32,
+) -> u32 {
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     bitmap::find_set(&bits, size, count, hint).unwrap_or(u32::MAX)
@@ -236,7 +248,11 @@ pub unsafe extern "C" fn RtlFindSetBits(header: *const RTL_BITMAP, count: u32, h
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlFindClearBits(header: *const RTL_BITMAP, count: u32, hint: u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlFindClearBits(
+    header: *const RTL_BITMAP,
+    count: u32,
+    hint: u32,
+) -> u32 {
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     bitmap::find_clear(&bits, size, count, hint).unwrap_or(u32::MAX)
@@ -248,7 +264,7 @@ pub unsafe extern "C" fn RtlFindClearBits(header: *const RTL_BITMAP, count: u32,
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlFindClearBitsAndSet(
+pub(crate) unsafe extern "C" fn RtlFindClearBitsAndSet(
     header: *mut RTL_BITMAP,
     count: u32,
     hint: u32,
@@ -276,7 +292,10 @@ unsafe fn run(start: *mut u32, (index, length): (u32, u32)) -> u32 {
 ///
 /// # Safety
 /// `header` is an initialised bitmap and `start` is writable.
-pub unsafe extern "C" fn RtlFindFirstRunClear(header: *const RTL_BITMAP, start: *mut u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlFindFirstRunClear(
+    header: *const RTL_BITMAP,
+    start: *mut u32,
+) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let (bits, size) = of(header);
@@ -288,7 +307,10 @@ pub unsafe extern "C" fn RtlFindFirstRunClear(header: *const RTL_BITMAP, start: 
 ///
 /// # Safety
 /// `header` is an initialised bitmap and `start` is writable.
-pub unsafe extern "C" fn RtlFindLongestRunClear(header: *const RTL_BITMAP, start: *mut u32) -> u32 {
+pub(crate) unsafe extern "C" fn RtlFindLongestRunClear(
+    header: *const RTL_BITMAP,
+    start: *mut u32,
+) -> u32 {
     // SAFETY: per the contract.
     unsafe {
         let (bits, size) = of(header);
@@ -300,7 +322,7 @@ pub unsafe extern "C" fn RtlFindLongestRunClear(header: *const RTL_BITMAP, start
 ///
 /// # Safety
 /// `header` is an initialised bitmap and `start` is writable.
-pub unsafe extern "C" fn RtlFindNextForwardRunClear(
+pub(crate) unsafe extern "C" fn RtlFindNextForwardRunClear(
     header: *const RTL_BITMAP,
     from: u32,
     start: *mut u32,
@@ -316,7 +338,7 @@ pub unsafe extern "C" fn RtlFindNextForwardRunClear(
 ///
 /// # Safety
 /// `header` is an initialised bitmap and `start` is writable.
-pub unsafe extern "C" fn RtlFindLastBackwardRunClear(
+pub(crate) unsafe extern "C" fn RtlFindLastBackwardRunClear(
     header: *const RTL_BITMAP,
     from: u32,
     start: *mut u32,
@@ -332,7 +354,7 @@ pub unsafe extern "C" fn RtlFindLastBackwardRunClear(
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlNumberOfClearBits(header: *const RTL_BITMAP) -> u32 {
+pub(crate) unsafe extern "C" fn RtlNumberOfClearBits(header: *const RTL_BITMAP) -> u32 {
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     size - bitmap::count_set(&bits, size)
@@ -342,24 +364,24 @@ pub unsafe extern "C" fn RtlNumberOfClearBits(header: *const RTL_BITMAP) -> u32 
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlNumberOfSetBits(header: *const RTL_BITMAP) -> u32 {
+pub(crate) unsafe extern "C" fn RtlNumberOfSetBits(header: *const RTL_BITMAP) -> u32 {
     // SAFETY: per the contract.
     let (bits, size) = unsafe { of(header) };
     bitmap::count_set(&bits, size)
 }
 
 /// [`RtlNumberOfSetBitsUlongPtr`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofsetbitsulongptr).
-pub extern "C" fn RtlNumberOfSetBitsUlongPtr(target: usize) -> u32 {
+pub(crate) extern "C" fn RtlNumberOfSetBitsUlongPtr(target: usize) -> u32 {
     target.count_ones()
 }
 
 /// [`RtlFindLeastSignificantBit`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindleastsignificantbit).
-pub extern "C" fn RtlFindLeastSignificantBit(set: u64) -> i8 {
+pub(crate) extern "C" fn RtlFindLeastSignificantBit(set: u64) -> i8 {
     bitmap::least_significant(set)
 }
 
 /// [`RtlFindMostSignificantBit`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindmostsignificantbit).
-pub extern "C" fn RtlFindMostSignificantBit(set: u64) -> i8 {
+pub(crate) extern "C" fn RtlFindMostSignificantBit(set: u64) -> i8 {
     bitmap::most_significant(set)
 }
 
@@ -369,7 +391,7 @@ pub extern "C" fn RtlFindMostSignificantBit(set: u64) -> i8 {
 ///
 /// # Safety
 /// Both are initialised bitmaps.
-pub unsafe extern "C" fn RtlCopyBitMap(
+pub(crate) unsafe extern "C" fn RtlCopyBitMap(
     source: *const RTL_BITMAP,
     destination: *const RTL_BITMAP,
     target: u32,
@@ -401,7 +423,11 @@ unsafe fn atomic<'a>(header: *const RTL_BITMAP, index: usize) -> &'a AtomicU32 {
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has the run.
-pub unsafe extern "C" fn RtlInterlockedSetBitRun(header: *mut RTL_BITMAP, start: u32, count: u32) {
+pub(crate) unsafe extern "C" fn RtlInterlockedSetBitRun(
+    header: *mut RTL_BITMAP,
+    start: u32,
+    count: u32,
+) {
     for (index, mask) in bitmap::words(start, count) {
         // SAFETY: per the contract; SeqCst full-barrier ABI required by `RtlInterlockedSetBitRun`.
         unsafe { atomic(header, index) }.fetch_or(mask, Ordering::SeqCst);
@@ -413,7 +439,7 @@ pub unsafe extern "C" fn RtlInterlockedSetBitRun(header: *mut RTL_BITMAP, start:
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has the run.
-pub unsafe extern "C" fn RtlInterlockedClearBitRun(
+pub(crate) unsafe extern "C" fn RtlInterlockedClearBitRun(
     header: *mut RTL_BITMAP,
     start: u32,
     count: u32,
@@ -433,7 +459,7 @@ pub unsafe extern "C" fn RtlInterlockedClearBitRun(
 ///
 /// # Safety
 /// `header` is an initialised bitmap that has the run.
-pub unsafe extern "C" fn RtlInterlockedSetClearRun(
+pub(crate) unsafe extern "C" fn RtlInterlockedSetClearRun(
     header: *mut RTL_BITMAP,
     start: u32,
     count: u32,
@@ -459,7 +485,7 @@ pub unsafe extern "C" fn RtlInterlockedSetClearRun(
 ///
 /// # Safety
 /// `header` is writable.
-pub unsafe extern "C" fn RtlInitializeBitMapEx(
+pub(crate) unsafe extern "C" fn RtlInitializeBitMapEx(
     header: *mut RTL_BITMAP_EX,
     buffer: *mut u64,
     size: u64,
@@ -489,7 +515,7 @@ unsafe fn of_ex(header: *const RTL_BITMAP_EX) -> (RawBits64, u64) {
 ///
 /// # Safety
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
-pub unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
+pub(crate) unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of_ex(header) };
     bitmap::clear_ex(&mut bits, bit_number);
@@ -499,7 +525,7 @@ pub unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u
 ///
 /// # Safety
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
-pub unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
+pub(crate) unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
     // SAFETY: per the contract.
     let (mut bits, _) = unsafe { of_ex(header) };
     bitmap::set_ex(&mut bits, bit_number);
@@ -509,7 +535,7 @@ pub unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64
 ///
 /// # Safety
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
-pub unsafe extern "C" fn RtlTestBitEx(header: *const RTL_BITMAP_EX, bit_number: u64) -> u8 {
+pub(crate) unsafe extern "C" fn RtlTestBitEx(header: *const RTL_BITMAP_EX, bit_number: u64) -> u8 {
     // SAFETY: per the contract.
     let (bits, _) = unsafe { of_ex(header) };
     u8::from(bitmap::test_ex(&bits, bit_number))
@@ -521,7 +547,7 @@ pub unsafe extern "C" fn RtlTestBitEx(header: *const RTL_BITMAP_EX, bit_number: 
 ///
 /// # Safety
 /// `header` is an initialised 64-bit bitmap whose buffer holds `SizeOfBitMap` bits.
-pub unsafe extern "C" fn RtlFindClearBitsAndSetEx(
+pub(crate) unsafe extern "C" fn RtlFindClearBitsAndSetEx(
     header: *mut RTL_BITMAP_EX,
     number_to_find: u64,
     hint_index: u64,
@@ -535,7 +561,7 @@ pub unsafe extern "C" fn RtlFindClearBitsAndSetEx(
 ///
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX`.
-pub unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
+pub(crate) unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
     // SAFETY: per the contract.
     let (size, buf) = unsafe {
         (
@@ -556,7 +582,7 @@ pub unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
 ///
 /// # Safety
 /// Both headers are initialised `RTL_BITMAP_EX` structures.
-pub unsafe extern "C" fn RtlCopyBitMapEx(
+pub(crate) unsafe extern "C" fn RtlCopyBitMapEx(
     source: *const RTL_BITMAP_EX,
     destination: *mut RTL_BITMAP_EX,
     target_bit: u64,
@@ -589,7 +615,7 @@ pub unsafe extern "C" fn RtlCopyBitMapEx(
 ///
 /// # Safety
 /// Both headers are initialised `RTL_BITMAP_EX` structures.
-pub unsafe extern "C" fn RtlIntersectBitMapsEx(
+pub(crate) unsafe extern "C" fn RtlIntersectBitMapsEx(
     destination: *mut RTL_BITMAP_EX,
     source: *const RTL_BITMAP_EX,
 ) {
@@ -622,7 +648,7 @@ pub unsafe extern "C" fn RtlIntersectBitMapsEx(
 ///
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX`.
-pub unsafe extern "C" fn RtlAreBitsClearEx(
+pub(crate) unsafe extern "C" fn RtlAreBitsClearEx(
     header: *const RTL_BITMAP_EX,
     starting_index: u64,
     length: u64,
@@ -648,7 +674,7 @@ pub unsafe extern "C" fn RtlAreBitsClearEx(
 ///
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX`.
-pub unsafe extern "C" fn RtlFindSetBitsEx(
+pub(crate) unsafe extern "C" fn RtlFindSetBitsEx(
     header: *const RTL_BITMAP_EX,
     number_to_find: u64,
     hint_index: u64,
@@ -671,7 +697,7 @@ pub unsafe extern "C" fn RtlFindSetBitsEx(
 
 /// One run reported by [`RtlFindClearRuns`].
 #[repr(C)]
-pub struct RTL_BITMAP_RUN {
+pub(crate) struct RTL_BITMAP_RUN {
     pub StartingIndex: u32,
     pub NumberOfBits: u32,
 }
@@ -680,7 +706,7 @@ pub struct RTL_BITMAP_RUN {
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlAreBitsSet(
+pub(crate) unsafe extern "C" fn RtlAreBitsSet(
     header: *const RTL_BITMAP,
     starting_index: u32,
     length: u32,
@@ -694,7 +720,7 @@ pub unsafe extern "C" fn RtlAreBitsSet(
 ///
 /// # Safety
 /// Both `source` and `destination` are initialised bitmaps.
-pub unsafe extern "C" fn RtlExtractBitMap(
+pub(crate) unsafe extern "C" fn RtlExtractBitMap(
     source: *const RTL_BITMAP,
     destination: *const RTL_BITMAP,
     target_index: u32,
@@ -717,7 +743,7 @@ pub unsafe extern "C" fn RtlExtractBitMap(
 /// # Safety
 /// `header` is an initialised bitmap; `run_array` is writable for
 /// `size_of_run_array` entries.
-pub unsafe extern "C" fn RtlFindClearRuns(
+pub(crate) unsafe extern "C" fn RtlFindClearRuns(
     header: *const RTL_BITMAP,
     run_array: *mut RTL_BITMAP_RUN,
     size_of_run_array: u32,
@@ -747,7 +773,7 @@ pub unsafe extern "C" fn RtlFindClearRuns(
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlNumberOfSetBitsInRange(
+pub(crate) unsafe extern "C" fn RtlNumberOfSetBitsInRange(
     header: *const RTL_BITMAP,
     starting_index: u32,
     length: u32,
@@ -761,7 +787,7 @@ pub unsafe extern "C" fn RtlNumberOfSetBitsInRange(
 ///
 /// # Safety
 /// `header` is an initialised bitmap.
-pub unsafe extern "C" fn RtlNumberOfClearBitsInRange(
+pub(crate) unsafe extern "C" fn RtlNumberOfClearBitsInRange(
     header: *const RTL_BITMAP,
     starting_index: u32,
     length: u32,

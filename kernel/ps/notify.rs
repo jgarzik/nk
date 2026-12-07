@@ -67,33 +67,36 @@ impl<T: Copy + PartialEq> NotifySlot<T> {
     }
 }
 
-/// SEH `Guard::Undo` cleanup that releases a notify slot's rundown reference
-/// and drops its `Arc` if a driver callback unwinds via an exception.
-///
-/// # Safety
-/// Cursor passed to SEH `Guard::Undo` so an exception unwinding past a notify
-/// callback releases rundown on the active slot AND all remaining snapshotted
-/// slots (`i..count`), preventing `PsRemove*NotifyRoutine` from hanging forever.
-struct DispatchCursor<T: Copy + PartialEq> {
-    snapshot: *mut [Option<Arc<NotifySlot<T>>>; SLOTS],
-    index: usize,
+/// RAII owner for a snapshot of rundown-acquired notify slots. Dropping it
+/// (either on normal return or via [`seh::drop_on_unwind`]) releases rundown
+/// protection on every un-released slot so `PsRemove*NotifyRoutine` can never
+/// hang on a leaked rundown count.
+struct AcquiredSnapshot<T: Copy + PartialEq> {
+    slots: [core::cell::Cell<Option<Arc<NotifySlot<T>>>>; SLOTS],
     count: usize,
 }
 
-/// Release rundown on all remaining snapshotted slots if a notify callback
-/// unwinds via SEH.
-///
-/// # Safety
-/// `ctx` points to a live [`DispatchCursor<T>`] on the unwinding stack frame.
-unsafe fn release_remaining_unwind<T: Copy + PartialEq>(ctx: *mut c_void) {
-    // SAFETY: per the contract.
-    let cursor = unsafe { &mut *ctx.cast::<DispatchCursor<T>>() };
-    // SAFETY: `cursor.snapshot` points to the caller's live stack array.
-    let snapshot = unsafe { &mut *cursor.snapshot };
-    for slot_opt in snapshot[cursor.index..cursor.count].iter_mut() {
-        if let Some(slot) = slot_opt.take() {
+impl<T: Copy + PartialEq> AcquiredSnapshot<T> {
+    fn item(&self, index: usize) -> Option<T> {
+        let slot = self.slots[index].take()?;
+        let item = slot.item;
+        self.slots[index].set(Some(slot));
+        Some(item)
+    }
+
+    fn release(&self, index: usize) {
+        if let Some(slot) = self.slots[index].take() {
             slot.release();
-            drop(slot);
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> Drop for AcquiredSnapshot<T> {
+    fn drop(&mut self) {
+        for slot in &mut self.slots[..self.count] {
+            if let Some(s) = slot.get_mut().take() {
+                s.release();
+            }
         }
     }
 }
@@ -172,7 +175,7 @@ fn set_process(routine: usize, flags: u32) -> NTSTATUS {
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE` function pointer that
 /// remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
     routine: *mut c_void,
     remove: u8,
 ) -> NTSTATUS {
@@ -184,7 +187,7 @@ pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
 /// that remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
     routine: *mut c_void,
     remove: u8,
 ) -> NTSTATUS {
@@ -198,7 +201,7 @@ const NOTIFY_SUBSYSTEMS: u32 = 0;
 /// # Safety
 /// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
 /// that remains mapped until unregistered with `remove != 0`.
-pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
+pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
     notify_type: u32,
     routine: *mut c_void,
     remove: u8,
@@ -215,7 +218,7 @@ pub unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
 /// # Safety
 /// `routine` must be a valid `PCREATE_THREAD_NOTIFY_ROUTINE` function pointer
 /// that remains mapped until removed via [`PsRemoveCreateThreadNotifyRoutine`].
-pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.thread.iter_mut().find(|slot| slot.is_none()) {
@@ -232,7 +235,7 @@ pub unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) ->
 }
 
 /// [`PsRemoveCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremovecreatethreadnotifyroutine).
-pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let wanted = routine.addr();
     let removed = {
         let mut tables = TABLES.lock();
@@ -258,7 +261,7 @@ static IMAGE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomic
 /// Fast lock-free check for whether any `PsSetLoadImageNotifyRoutine` callback
 /// is currently registered.
 #[inline]
-pub fn has_image_callbacks() -> bool {
+pub(crate) fn has_image_callbacks() -> bool {
     IMAGE_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
@@ -267,7 +270,7 @@ pub fn has_image_callbacks() -> bool {
 /// # Safety
 /// `routine` must be a valid `PLOAD_IMAGE_NOTIFY_ROUTINE` function pointer
 /// that remains mapped until removed via [`PsRemoveLoadImageNotifyRoutine`].
-pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.image.iter_mut().find(|slot| slot.is_none()) {
@@ -285,7 +288,7 @@ pub unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NT
 }
 
 /// [`PsRemoveLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremoveloadimagenotifyroutine).
-pub extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+pub(crate) extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
     let wanted = routine.addr();
     let removed = {
         let mut tables = TABLES.lock();
@@ -313,16 +316,17 @@ pub extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTAT
 /// on each slot while `TABLES` is held.
 fn snapshot_acquired<T: Copy + PartialEq>(
     table: &[Option<Arc<NotifySlot<T>>>; SLOTS],
-) -> ([Option<Arc<NotifySlot<T>>>; SLOTS], usize) {
-    let mut out: [Option<Arc<NotifySlot<T>>>; SLOTS] = [const { None }; SLOTS];
-    let mut n = 0usize;
+) -> AcquiredSnapshot<T> {
+    let slots: [core::cell::Cell<Option<Arc<NotifySlot<T>>>>; SLOTS] =
+        [const { core::cell::Cell::new(None) }; SLOTS];
+    let mut count = 0usize;
     for slot in table.iter().flatten() {
         if slot.acquire() {
-            out[n] = Some(Arc::clone(slot));
-            n += 1;
+            slots[count].set(Some(Arc::clone(slot)));
+            count += 1;
         }
     }
-    (out, n)
+    AcquiredSnapshot { slots, count }
 }
 
 /// Dispatch registered process-creation or process-exit notify routines at `PASSIVE_LEVEL`.
@@ -334,13 +338,13 @@ fn snapshot_acquired<T: Copy + PartialEq>(
 /// `create_info` (if `Some`) and its embedded `UNICODE_STRING` pointers are valid
 /// for the call.
 #[allow(dead_code)]
-pub unsafe fn dispatch_process(
+pub(crate) unsafe fn dispatch_process(
     process: &super::process::Process,
     parent_pid: u64,
     pid: u64,
     create_info: Option<&mut PS_CREATE_NOTIFY_INFO>,
 ) -> NTSTATUS {
-    let (mut snapshot, count) = {
+    let snapshot = {
         let tables = TABLES.lock();
         snapshot_acquired(&tables.process)
     };
@@ -349,106 +353,81 @@ pub unsafe fn dispatch_process(
         Some(info) => core::ptr::from_mut(info),
         None => core::ptr::null_mut(),
     };
-    let mut result = STATUS_SUCCESS;
-    for i in 0..count {
-        if !nt_success(result) {
-            if let Some(slot) = snapshot[i].take() {
-                slot.release();
-                drop(slot);
+    let proc_addr = process.addr();
+    seh::drop_on_unwind(snapshot, |snap| {
+        let mut result = STATUS_SUCCESS;
+        for i in 0..snap.count {
+            if !nt_success(result) {
+                snap.release(i);
+                continue;
             }
-            continue;
-        }
-        let Some(entry) = snapshot[i].as_ref().map(|s| s.item) else {
-            continue;
-        };
-        let mut cursor = DispatchCursor {
-            snapshot: &raw mut snapshot,
-            index: i,
-            count,
-        };
-        let guard = Guard::Undo {
-            undo: release_remaining_unwind::<Entry>,
-            context: (&raw mut cursor).cast(),
-        };
-        if entry.flags & EX != 0 {
-            // SAFETY: registered via `PsSetCreateProcessNotifyRoutineEx*`;
-            // rundown keeps the driver image alive through the call.
-            unsafe {
-                seh::call(
-                    entry.routine,
-                    [process.addr(), pid as usize, info_ptr.addr(), 0],
-                    &guard,
-                );
-            }
-            if let Some(slot) = snapshot[i].take() {
-                slot.release();
-                drop(slot);
-            }
-            if !info_ptr.is_null() {
-                // SAFETY: `info_ptr` came from a valid `&mut PS_CREATE_NOTIFY_INFO`.
-                let st = unsafe { (*info_ptr).CreationStatus };
-                if !nt_success(st) {
-                    result = st;
+            let Some(entry) = snap.item(i) else {
+                continue;
+            };
+            if entry.flags & EX != 0 {
+                // SAFETY: registered via `PsSetCreateProcessNotifyRoutineEx*`;
+                // rundown in `snap` keeps the driver image alive through the call.
+                unsafe {
+                    seh::call(
+                        entry.routine,
+                        [proc_addr, pid as usize, info_ptr.addr(), 0],
+                        &Guard::Nothing,
+                    );
                 }
-            }
-        } else {
-            // SAFETY: registered via `PsSetCreateProcessNotifyRoutine`;
-            // rundown keeps the driver image alive through the call.
-            unsafe {
-                seh::call(
-                    entry.routine,
-                    [parent_pid as usize, pid as usize, usize::from(creating), 0],
-                    &guard,
-                );
-            }
-            if let Some(slot) = snapshot[i].take() {
-                slot.release();
-                drop(slot);
+                snap.release(i);
+                if !info_ptr.is_null() {
+                    // SAFETY: `info_ptr` came from a valid `&mut PS_CREATE_NOTIFY_INFO`.
+                    let st = unsafe { (*info_ptr).CreationStatus };
+                    if !nt_success(st) {
+                        result = st;
+                    }
+                }
+            } else {
+                // SAFETY: registered via `PsSetCreateProcessNotifyRoutine`;
+                // rundown in `snap` keeps the driver image alive through the call.
+                unsafe {
+                    seh::call(
+                        entry.routine,
+                        [parent_pid as usize, pid as usize, usize::from(creating), 0],
+                        &Guard::Nothing,
+                    );
+                }
+                snap.release(i);
             }
         }
-    }
-    result
+        result
+    })
 }
 
 /// Dispatch registered thread-creation or thread-exit notify routines at `PASSIVE_LEVEL`.
 #[allow(dead_code)]
-pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
-    let (mut snapshot, count) = {
+pub(crate) fn dispatch_thread(pid: u64, tid: u64, create: bool) {
+    let snapshot = {
         let tables = TABLES.lock();
         snapshot_acquired(&tables.thread)
     };
-    for i in 0..count {
-        let Some(routine) = snapshot[i].as_ref().map(|s| s.item) else {
-            continue;
-        };
-        let mut cursor = DispatchCursor {
-            snapshot: &raw mut snapshot,
-            index: i,
-            count,
-        };
-        let guard = Guard::Undo {
-            undo: release_remaining_unwind::<usize>,
-            context: (&raw mut cursor).cast(),
-        };
-        // SAFETY: registered via `PsSetCreateThreadNotifyRoutine`; rundown
-        // keeps the driver image alive through the call.
-        unsafe {
-            seh::call(
-                routine,
-                [pid as usize, tid as usize, usize::from(create), 0],
-                &guard,
-            );
+    seh::drop_on_unwind(snapshot, |snap| {
+        for i in 0..snap.count {
+            let Some(routine) = snap.item(i) else {
+                continue;
+            };
+            // SAFETY: registered via `PsSetCreateThreadNotifyRoutine`; rundown
+            // in `snap` keeps the driver image alive through the call.
+            unsafe {
+                seh::call(
+                    routine,
+                    [pid as usize, tid as usize, usize::from(create), 0],
+                    &Guard::Nothing,
+                );
+            }
+            snap.release(i);
         }
-        if let Some(slot) = snapshot[i].take() {
-            slot.release();
-            drop(slot);
-        }
-    }
+    });
 }
 
 /// Check whether any registered process, thread, or image-load notify routine
 /// points into `[base, end)`. Returns the count of surviving pointers.
-pub fn check_range_unused(base: u64, end: u64) -> usize {
+pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     let in_range = |addr: usize| {
         let a = addr as u64;
         a >= base && a < end
@@ -474,7 +453,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
 }
 
 /// Parameters for [`notify_image_load`].
-pub struct ImageLoadInfo<'a> {
+pub(crate) struct ImageLoadInfo<'a> {
     pub name_utf16: &'a [u16],
     pub pid: u64,
     pub base: u64,
@@ -484,7 +463,7 @@ pub struct ImageLoadInfo<'a> {
 
 /// Safe convenience wrapper to dispatch registered load-image callbacks at
 /// `PASSIVE_LEVEL` when an image is loaded (driver or `SEC_IMAGE` view).
-pub fn notify_image_load(load: ImageLoadInfo<'_>) {
+pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     if !has_image_callbacks() {
         return;
     }
@@ -513,40 +492,30 @@ pub fn notify_image_load(load: ImageLoadInfo<'_>) {
 ///
 /// # Safety
 /// `full_image_name` (if non-null) and `image_info` are valid for the call.
-pub unsafe fn dispatch_image(
+pub(crate) unsafe fn dispatch_image(
     full_image_name: *const UNICODE_STRING,
     pid: u64,
     image_info: *const IMAGE_INFO,
 ) {
-    let (mut snapshot, count) = {
+    let snapshot = {
         let tables = TABLES.lock();
         snapshot_acquired(&tables.image)
     };
-    for i in 0..count {
-        let Some(routine) = snapshot[i].as_ref().map(|s| s.item) else {
-            continue;
-        };
-        let mut cursor = DispatchCursor {
-            snapshot: &raw mut snapshot,
-            index: i,
-            count,
-        };
-        let guard = Guard::Undo {
-            undo: release_remaining_unwind::<usize>,
-            context: (&raw mut cursor).cast(),
-        };
-        // SAFETY: registered via `PsSetLoadImageNotifyRoutine`; rundown keeps
-        // the driver image alive through the call.
-        unsafe {
-            seh::call(
-                routine,
-                [full_image_name.addr(), pid as usize, image_info.addr(), 0],
-                &guard,
-            );
+    seh::drop_on_unwind(snapshot, |snap| {
+        for i in 0..snap.count {
+            let Some(routine) = snap.item(i) else {
+                continue;
+            };
+            // SAFETY: registered via `PsSetLoadImageNotifyRoutine`; rundown in
+            // `snap` keeps the driver image alive through the call.
+            unsafe {
+                seh::call(
+                    routine,
+                    [full_image_name.addr(), pid as usize, image_info.addr(), 0],
+                    &Guard::Nothing,
+                );
+            }
+            snap.release(i);
         }
-        if let Some(slot) = snapshot[i].take() {
-            slot.release();
-            drop(slot);
-        }
-    }
+    });
 }

@@ -27,7 +27,7 @@ mod echo;
 mod em;
 mod etw;
 mod ex;
-pub mod except;
+pub(crate) mod except;
 mod exlock;
 mod expand;
 mod fat;
@@ -42,7 +42,7 @@ mod library;
 mod loader;
 mod mmio;
 mod mslib;
-pub mod mup;
+pub(crate) mod mup;
 mod mutex;
 mod neg;
 mod net_ndis;
@@ -188,7 +188,7 @@ impl Drop for UserMemory {
 
 /// Every test group, file by file. `test=` on the command line selects
 /// among them. A file lists its own groups.
-pub static GROUPS: &[&[&Group]] = &[
+pub(crate) static GROUPS: &[&[&Group]] = &[
     base::GROUPS,
     pci::GROUPS,
     mmio::GROUPS,
@@ -281,7 +281,7 @@ pub static GROUPS: &[&[&Group]] = &[
 /// around every test group, and before loading a driver and after
 /// unloading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Resources {
+pub(crate) struct Resources {
     pool_blocks: usize,
     pool_bytes: usize,
     /// The IRQL: a test that returns with it raised left a lock held or
@@ -304,7 +304,7 @@ pub struct Resources {
     providers: usize,
 }
 
-pub fn resources() -> Resources {
+pub(crate) fn resources() -> Resources {
     loop {
         let (gen_before, in_flight_before) = crate::ke::thread::uncounted_state();
         if in_flight_before != 0 {

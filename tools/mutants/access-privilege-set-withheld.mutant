@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: se.access-check.privileges
 file: kernel/se/access.rs
-replace:         if !privileges.is_null() && !used.is_empty() {
-with:         if !privileges.is_null() && used.len() > 1 {
+replace:     if !privileges.is_null() && !used.is_empty() {
+with:     if !privileges.is_null() && used.len() > 1 {

@@ -26,7 +26,7 @@ use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
 
 #[cfg(feature = "selftest")]
-pub use crate::testhooks::fail_next_allocation;
+pub(crate) use crate::testhooks::fail_next_allocation;
 
 /// Build and send one synchronous paging request.
 ///
@@ -110,7 +110,7 @@ unsafe fn send(
 ///
 /// # Safety
 /// As [`send`].
-pub unsafe fn page_read(
+pub(crate) unsafe fn page_read(
     file: *mut FILE_OBJECT,
     mdl: *mut MDL,
     offset: i64,
@@ -125,7 +125,7 @@ pub unsafe fn page_read(
 ///
 /// # Safety
 /// As [`send`].
-pub unsafe fn synchronous_page_write(
+pub(crate) unsafe fn synchronous_page_write(
     file: *mut FILE_OBJECT,
     mdl: *mut MDL,
     offset: i64,
@@ -144,7 +144,7 @@ pub unsafe fn synchronous_page_write(
 /// `file`, `mdl`, `offset`, `event`, and `iosb` must be valid for the duration
 /// of the paging read.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoPageRead(
+pub(crate) unsafe extern "C" fn IoPageRead(
     file: *mut FILE_OBJECT,
     mdl: *mut MDL,
     offset: *const i64,
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn IoPageRead(
 /// `file`, `mdl`, `offset`, `event`, and `iosb` must be valid for the duration
 /// of the paging write.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoSynchronousPageWrite(
+pub(crate) unsafe extern "C" fn IoSynchronousPageWrite(
     file: *mut FILE_OBJECT,
     mdl: *mut MDL,
     offset: *const i64,

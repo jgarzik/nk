@@ -29,7 +29,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATU
 ///
 /// # Safety
 /// `id` is writable.
-pub unsafe extern "C" fn HalGetProcessorIdByNtNumber(number: u32, id: *mut u32) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn HalGetProcessorIdByNtNumber(number: u32, id: *mut u32) -> NTSTATUS {
     let Some(cpu) = platform::get().cpus().get(number as usize) else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -47,7 +47,7 @@ pub unsafe extern "C" fn HalGetProcessorIdByNtNumber(number: u32, id: *mut u32) 
 /// `HalConvertDeviceIdtToIrql`: the IRQL a device's interrupt on
 /// `vector` runs at. On x86-64 the pinned kernel's rule; on arm64,
 /// where a vector is an interrupt id, the level NK gives that id.
-pub extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
+pub(crate) extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
     InterruptVectors::device_irql(vector)
 }
 
@@ -63,7 +63,7 @@ pub extern "C" fn HalConvertDeviceIdtToIrql(vector: u32) -> KIRQL {
 /// # Safety
 /// `request` is readable; `routing` points to the 0x60 bytes of the
 /// answer, writable.
-pub unsafe extern "C" fn HalGetMessageRoutingInfo(
+pub(crate) unsafe extern "C" fn HalGetMessageRoutingInfo(
     request: *const HAL_MESSAGE_ROUTING_REQUEST,
     routing: *mut HAL_MESSAGE_ROUTING,
 ) -> NTSTATUS {
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn HalGetMessageRoutingInfo(
 ///
 /// # Safety
 /// `caching` is null or writable.
-pub unsafe extern "C" fn HalGetMemoryCachingRequirements(
+pub(crate) unsafe extern "C" fn HalGetMemoryCachingRequirements(
     _address: u64,
     _length: usize,
     caching: *mut u32,
@@ -122,7 +122,7 @@ pub unsafe extern "C" fn HalGetMemoryCachingRequirements(
 /// device vector's IRQL is the one its translation gave; a message to
 /// one processor or to all is routed as it stands and any other target
 /// is refused; no range has a caching requirement.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let processors = smp::online_count() as u32;
     // SAFETY: every pointer is to a local.
     unsafe {

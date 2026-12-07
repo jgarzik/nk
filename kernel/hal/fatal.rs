@@ -20,7 +20,7 @@ use nk_whea::FatalSection;
 /// `source` is an error source's descriptor and `record` a whole error
 /// record: its header, the section descriptors the header counts, and
 /// the sections they place.
-pub unsafe extern "C" fn HalBugCheckSystem(
+pub(crate) unsafe extern "C" fn HalBugCheckSystem(
     source: *const WHEA_ERROR_SOURCE_DESCRIPTOR,
     record: *const WHEA_ERROR_RECORD_HEADER,
 ) -> ! {
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn HalBugCheckSystem(
 /// Stop the system as a driver does for a machine check: a record of
 /// two sections, the second a machine check's. For the test that the
 /// stop is Windows'.
-pub fn stop_test() -> ! {
+pub(crate) fn stop_test() -> ! {
     const HEADER: usize = size_of::<WHEA_ERROR_RECORD_HEADER>();
     const DESCRIPTOR: usize = size_of::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>();
     /// The machine-check section's place in the record, after a section

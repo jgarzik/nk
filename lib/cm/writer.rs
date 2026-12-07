@@ -5,34 +5,34 @@
 use crate::regf::{BASE_BLOCK, BIG_SEGMENT, checksum, lh_hash};
 
 /// No cell.
-pub const NIL: u32 = u32::MAX;
+pub(crate) const NIL: u32 = u32::MAX;
 
 /// `text` as UTF-16 bytes.
-pub fn wide(text: &str) -> Vec<u8> {
+pub(crate) fn wide(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
 /// `text` as UTF-16 units.
-pub fn w(text: &str) -> Vec<u16> {
+pub(crate) fn w(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
 /// Store the checksum of a base block that a test has changed.
-pub fn seal(file: &mut [u8]) {
+pub(crate) fn seal(file: &mut [u8]) {
     let sum = checksum(file);
     file[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
 }
 
 /// The bins of a hive being written; the first 32 bytes are the bin's
 /// header.
-pub struct Writer {
+pub(crate) struct Writer {
     pub bins: Vec<u8>,
     /// The minor version: above 3, long data are written as big data.
     pub minor: u32,
 }
 
 impl Writer {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bins: vec![0; 32],
             minor: 5,
@@ -40,7 +40,7 @@ impl Writer {
     }
 
     /// An allocated cell holding `data`.
-    pub fn cell(&mut self, data: &[u8]) -> u32 {
+    pub(crate) fn cell(&mut self, data: &[u8]) -> u32 {
         let at = self.bins.len();
         let size = (4 + data.len() + 7) & !7;
         self.bins.extend((-(size as i32)).to_le_bytes());
@@ -50,19 +50,19 @@ impl Writer {
     }
 
     /// Change four bytes of a cell's data.
-    pub fn patch(&mut self, cell: u32, field: usize, value: u32) {
+    pub(crate) fn patch(&mut self, cell: u32, field: usize, value: u32) {
         let at = cell as usize + 4 + field;
         self.bins[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     /// Change two bytes of a cell's data.
-    pub fn patch16(&mut self, cell: u32, field: usize, value: u16) {
+    pub(crate) fn patch16(&mut self, cell: u32, field: usize, value: u16) {
         let at = cell as usize + 4 + field;
         self.bins[at..at + 2].copy_from_slice(&value.to_le_bytes());
     }
 
     /// Mark a cell free.
-    pub fn free(&mut self, cell: u32) {
+    pub(crate) fn free(&mut self, cell: u32) {
         let at = cell as usize;
         let size = i32::from_le_bytes(self.bins[at..at + 4].try_into().unwrap());
         self.bins[at..at + 4].copy_from_slice(&(-size).to_le_bytes());
@@ -70,7 +70,7 @@ impl Writer {
 
     /// A key node without subkeys, values, class or security. A
     /// `compressed` name is written one byte per character.
-    pub fn key(&mut self, parent: u32, name: &str, compressed: bool) -> u32 {
+    pub(crate) fn key(&mut self, parent: u32, name: &str, compressed: bool) -> u32 {
         let mut record = vec![0u8; 0x4C];
         record[..2].copy_from_slice(b"nk");
         record[2] = if compressed { 0x20 } else { 0 };
@@ -89,7 +89,7 @@ impl Writer {
     }
 
     /// A list of kind `lf`, `lh`, `li` or `ri` naming `cells`.
-    pub fn list(&mut self, kind: &[u8; 2], cells: &[u32]) -> u32 {
+    pub(crate) fn list(&mut self, kind: &[u8; 2], cells: &[u32]) -> u32 {
         let mut record = kind.to_vec();
         record.extend((cells.len() as u16).to_le_bytes());
         for &cell in cells {
@@ -122,7 +122,7 @@ impl Writer {
     }
 
     /// Give `key` the subkeys `children`, in a list of kind `kind`.
-    pub fn subkeys(&mut self, key: u32, kind: &[u8; 2], children: &[u32]) -> u32 {
+    pub(crate) fn subkeys(&mut self, key: u32, kind: &[u8; 2], children: &[u32]) -> u32 {
         let list = self.list(kind, children);
         self.patch(key, 0x14, children.len() as u32);
         self.patch(key, 0x1C, list);
@@ -131,7 +131,7 @@ impl Writer {
 
     /// A value: data of up to four bytes in the record, longer data in a
     /// cell, and from version 1.4 data over 16344 bytes in segments.
-    pub fn value(&mut self, name: &str, compressed: bool, kind: u32, data: &[u8]) -> u32 {
+    pub(crate) fn value(&mut self, name: &str, compressed: bool, kind: u32, data: &[u8]) -> u32 {
         let (length, place) = if data.len() <= 4 {
             let mut field = [0u8; 4];
             field[..data.len()].copy_from_slice(data);
@@ -164,7 +164,7 @@ impl Writer {
     }
 
     /// Give `key` the values `values`.
-    pub fn values(&mut self, key: u32, values: &[u32]) -> u32 {
+    pub(crate) fn values(&mut self, key: u32, values: &[u32]) -> u32 {
         let list: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let list = self.cell(&list);
         self.patch(key, 0x24, values.len() as u32);
@@ -173,7 +173,7 @@ impl Writer {
     }
 
     /// Give `key` a class.
-    pub fn class(&mut self, key: u32, class: &[u8]) -> u32 {
+    pub(crate) fn class(&mut self, key: u32, class: &[u8]) -> u32 {
         let cell = self.cell(class);
         self.patch(key, 0x30, cell);
         self.patch16(key, 0x4A, class.len() as u16);
@@ -181,7 +181,7 @@ impl Writer {
     }
 
     /// Give `key` a security descriptor.
-    pub fn security(&mut self, key: u32, descriptor: &[u8]) -> u32 {
+    pub(crate) fn security(&mut self, key: u32, descriptor: &[u8]) -> u32 {
         let mut record = vec![0u8; 0x14];
         record[..2].copy_from_slice(b"sk");
         record[0x10..0x14].copy_from_slice(&(descriptor.len() as u32).to_le_bytes());
@@ -193,7 +193,7 @@ impl Writer {
 
     /// The file: a base block, then one bin holding the cells and a
     /// free cell to its end.
-    pub fn finish(mut self, root: u32) -> Vec<u8> {
+    pub(crate) fn finish(mut self, root: u32) -> Vec<u8> {
         let used = self.bins.len();
         let size = (used + 4095) & !4095;
         self.bins.resize(size, 0);
@@ -216,14 +216,14 @@ impl Writer {
     }
 
     /// Four bytes of a cell's data.
-    pub fn peek(&self, cell: u32, field: usize) -> u32 {
+    pub(crate) fn peek(&self, cell: u32, field: usize) -> u32 {
         let at = cell as usize + 4 + field;
         u32::from_le_bytes(self.bins[at..at + 4].try_into().unwrap())
     }
 }
 
 /// The cells of [`sample`] that tests change.
-pub struct Sample {
+pub(crate) struct Sample {
     pub root: u32,
     pub alpha: u32,
     pub gamma: u32,
@@ -241,7 +241,7 @@ pub struct Sample {
 }
 
 /// The 40000 bytes of the sample's big value.
-pub fn big_data() -> Vec<u8> {
+pub(crate) fn big_data() -> Vec<u8> {
     (0..40000u32).map(|i| (i % 251) as u8).collect()
 }
 
@@ -256,7 +256,7 @@ pub fn big_data() -> Vec<u8> {
 ///
 /// The root lists its subkeys in an `ri` of an `lh` (Alpha, beta) and an
 /// `lf` (Gamma).
-pub fn sample() -> (Writer, Sample) {
+pub(crate) fn sample() -> (Writer, Sample) {
     let mut hive = Writer::new();
     let root = hive.key(NIL, "ROOT", true);
     let alpha = hive.key(root, "Alpha", true);

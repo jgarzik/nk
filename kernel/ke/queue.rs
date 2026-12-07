@@ -189,7 +189,7 @@ unsafe fn pop_head(head: *mut LIST_ENTRY) -> *mut LIST_ENTRY {
 ///
 /// # Safety
 /// `queue` points to writable `KQUEUE` storage.
-pub unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32) {
+pub(crate) unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32) {
     // SAFETY: per caller contract.
     unsafe {
         (*queue).Header.Type.store(QUEUE_OBJECT, Ordering::Relaxed);
@@ -241,7 +241,7 @@ unsafe fn insert(queue: *mut KQUEUE, entry: *mut LIST_ENTRY, at_head: bool) -> i
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`; `entry` is an unlinked `LIST_ENTRY`.
-pub unsafe extern "C" fn KeInsertQueue(queue: *mut KQUEUE, entry: *mut LIST_ENTRY) -> i32 {
+pub(crate) unsafe extern "C" fn KeInsertQueue(queue: *mut KQUEUE, entry: *mut LIST_ENTRY) -> i32 {
     // SAFETY: per caller contract.
     unsafe { insert(queue, entry, false) }
 }
@@ -252,7 +252,10 @@ pub unsafe extern "C" fn KeInsertQueue(queue: *mut KQUEUE, entry: *mut LIST_ENTR
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`; `entry` is an unlinked `LIST_ENTRY`.
-pub unsafe extern "C" fn KeInsertHeadQueue(queue: *mut KQUEUE, entry: *mut LIST_ENTRY) -> i32 {
+pub(crate) unsafe extern "C" fn KeInsertHeadQueue(
+    queue: *mut KQUEUE,
+    entry: *mut LIST_ENTRY,
+) -> i32 {
     // SAFETY: per caller contract.
     unsafe { insert(queue, entry, true) }
 }
@@ -264,7 +267,7 @@ pub unsafe extern "C" fn KeInsertHeadQueue(queue: *mut KQUEUE, entry: *mut LIST_
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`; `timeout` is null or readable.
-pub unsafe extern "C" fn KeRemoveQueue(
+pub(crate) unsafe extern "C" fn KeRemoveQueue(
     queue: *mut KQUEUE,
     wait_mode: i8,
     timeout: *const i64,
@@ -382,7 +385,7 @@ pub unsafe extern "C" fn KeRemoveQueue(
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`.
-pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
+pub(crate) unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
     // SAFETY: per caller contract.
     unsafe { object::read_signal(&raw const (*queue).Header) }
 }
@@ -394,7 +397,7 @@ pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`.
-pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
+pub(crate) unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
     // SAFETY: per caller contract.
     let (first, woken) = unsafe {
         let mut attach = QUEUE_ATTACH_LOCK.lock();

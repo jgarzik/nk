@@ -32,7 +32,7 @@ use nk_pnp::ids;
 use nk_pnp::resources::*;
 
 /// The bus driver's service: its device is `ROOT\NkAhciBus\0000`.
-pub const BUS: &str = "NkAhciBus";
+pub(super) const BUS: &str = "NkAhciBus";
 
 /// The class code of an AHCI controller: mass storage, serial ATA,
 /// AHCI.
@@ -131,7 +131,7 @@ fn write32(function: Function, offset: u32, value: u32) {
 }
 
 /// The AHCI controller of PCI bus 0, if the machine has one there.
-pub fn find() -> Option<Function> {
+pub(super) fn find() -> Option<Function> {
     (0..32u8)
         .flat_map(|device| (0..8u8).map(move |function| (device, function)))
         .map(|(device, function)| Function {
@@ -227,12 +227,12 @@ impl Identity {
 /// The instance path the child gets: its device identifier, and its
 /// parent's prefix before `pci.sys`'s instance identifier, the device
 /// and function number in two hexadecimal digits.
-pub fn instance_id(function: Function) -> String {
+pub(super) fn instance_id(function: Function) -> String {
     format!("{:02X}", function.device << 3 | function.function)
 }
 
 /// The device identifier of the controller at `function`.
-pub fn device_id(function: Function) -> String {
+pub(super) fn device_id(function: Function) -> String {
     identity(function).device_id()
 }
 
@@ -309,7 +309,7 @@ fn msi_capability(function: Function) -> Option<u32> {
 /// What the function's message capability holds: whether messages are
 /// enabled, how many (as the power of two the register states), and
 /// the address and data of the first. `None` without the capability.
-pub fn message_programmed(function: Function) -> Option<(bool, u32, u64, u16)> {
+pub(super) fn message_programmed(function: Function) -> Option<(bool, u32, u64, u16)> {
     let capability = msi_capability(function)?;
     let control = read16(function, capability + 2);
     let low = u64::from(read32(function, capability + 4));
@@ -983,14 +983,14 @@ fn make(driver: *mut DRIVER_OBJECT, name: Option<&str>) -> Option<*mut DEVICE_OB
 }
 
 /// The bus: its driver and its devices, there while this is.
-pub struct Bus {
+pub(super) struct Bus {
     function: Function,
 }
 
 impl Bus {
     /// Make the bus driver, report its device, and have the manager
     /// ask it for its child: the controller at `function`.
-    pub fn new(function: Function) -> Result<Self, &'static str> {
+    pub(super) fn new(function: Function) -> Result<Self, &'static str> {
         if !DRIVER.load(Ordering::Acquire).is_null() {
             return Err("the bus is there already");
         }
@@ -1029,7 +1029,7 @@ impl Bus {
     /// and the manager is told the bus's children changed. With
     /// `refuse_start` the device refuses to be started: the test's
     /// way of failing a start below Storport.
-    pub fn plug(&self, refuse_start: bool) -> Result<(), &'static str> {
+    pub(super) fn plug(&self, refuse_start: bool) -> Result<(), &'static str> {
         if !CHILD.load(Ordering::Acquire).is_null() {
             return Err("the controller's device is there already");
         }
@@ -1056,7 +1056,7 @@ impl Bus {
 
     /// The controller goes from the bus: the manager is told, and the
     /// device is deleted when the manager removes it.
-    pub fn unplug(&self) {
+    pub(super) fn unplug(&self) {
         PRESENT.store(false, Ordering::Release);
         self.changed();
     }
@@ -1074,12 +1074,12 @@ impl Bus {
 
     /// The child's physical device object; null while the controller
     /// is off the bus.
-    pub fn child(&self) -> *mut DEVICE_OBJECT {
+    pub(super) fn child(&self) -> *mut DEVICE_OBJECT {
         CHILD.load(Ordering::Acquire)
     }
 
     /// The controller's place on the PCI bus.
-    pub fn function(&self) -> Function {
+    pub(super) fn function(&self) -> Function {
         self.function
     }
 }

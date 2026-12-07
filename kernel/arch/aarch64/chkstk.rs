@@ -33,13 +33,13 @@ nk_chkstk:
 unsafe extern "C" {
     /// `__chkstk`, entered with the size, in units of 16 bytes, in
     /// `x15`.
-    pub fn nk_chkstk();
+    pub(crate) fn nk_chkstk();
 }
 
 #[cfg(feature = "selftest")]
 /// For the self-tests: a probe of three pages returns with its
 /// argument unchanged.
-pub fn chkstk_test() -> Result<(), &'static str> {
+pub(crate) fn chkstk_test() -> Result<(), &'static str> {
     let mut size = 0x300u64;
     // SAFETY: the routine's contract: the size in x15; x16, x17 and the
     // link register are its to change. Three pages lie well within this

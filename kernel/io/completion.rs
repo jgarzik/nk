@@ -18,8 +18,8 @@ use nk_ntabi::ob::{Handle, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIB
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
-pub const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
-pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
+pub(crate) const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
+pub(crate) const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 /// `FILE_IO_COMPLETION_INFORMATION` (32 bytes): one entry returned by
 /// `NtRemoveIoCompletionEx` and `NtWaitForWorkViaWorkerFactory`.
@@ -29,7 +29,7 @@ pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 /// uninitialized padding bytes can ever be read or copied to user mode.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FileIoCompletionInformation {
+pub(crate) struct FileIoCompletionInformation {
     pub key_context: UserVa,
     pub apc_context: UserVa,
     pub status: NTSTATUS,
@@ -55,7 +55,7 @@ crate::impl_pod_struct!(FileIoCompletionInformation {
 });
 
 impl FileIoCompletionInformation {
-    pub const ZERO: Self = Self {
+    pub(crate) const ZERO: Self = Self {
         key_context: UserVa::NULL,
         apc_context: UserVa::NULL,
         status: 0,
@@ -68,7 +68,7 @@ impl FileIoCompletionInformation {
     /// Safe because every byte of `FileIoCompletionInformation` (including
     /// `_pad`) is an initialized field with no implicit padding.
     #[inline]
-    pub fn as_bytes_slice(entries: &[Self]) -> &[u8] {
+    pub(crate) fn as_bytes_slice(entries: &[Self]) -> &[u8] {
         nk_pod::as_bytes_slice(entries)
     }
 }
@@ -78,7 +78,7 @@ const IO_MINI_COMPLETION_PACKET_TYPE: u32 = 4;
 
 /// One queued completion packet.
 #[derive(Clone, Copy)]
-pub struct Packet {
+pub(crate) struct Packet {
     pub key: usize,
     pub apc_context: usize,
     pub status: NTSTATUS,
@@ -123,7 +123,7 @@ struct QueueState {
 
 /// Body of an `IO_COMPLETION_TYPE` object.
 #[repr(C)]
-pub struct IoCompletion {
+pub(crate) struct IoCompletion {
     /// Signaled whenever `queue` is non-empty (`NotificationEvent`).
     ready: object::Opaque<KEVENT>,
     queue: SpinLock<QueueState>,
@@ -141,15 +141,15 @@ unsafe impl object::TypedBody for IoCompletion {
 unsafe impl object::SafeBody for IoCompletion {}
 
 crate::define_right!(IoCompletion =>
-    pub struct IoCompletionQueryState = IO_COMPLETION_QUERY_STATE;
-    pub struct IoCompletionModifyState = IO_COMPLETION_MODIFY_STATE;
+    pub(crate) struct IoCompletionQueryState = IO_COMPLETION_QUERY_STATE;
+    pub(crate) struct IoCompletionModifyState = IO_COMPLETION_MODIFY_STATE;
 );
 
 /// `IO_COMPLETION_TYPE`'s delete procedure.
 ///
 /// # Safety
 /// `body` is a live `IoCompletion` object with zero remaining references.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
@@ -195,12 +195,12 @@ impl IoCompletion {
     /// `wf` is a live `WORKER_FACTORY_TYPE` object that calls
     /// [`Self::unbind_worker_factory`] in its delete procedure before dropping
     /// its reference to `self`.
-    pub unsafe fn bind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+    pub(crate) unsafe fn bind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
         self.queue.lock().worker_factory = wf.expose_provenance();
     }
 
     /// Unbind `wf` from `self` during `WorkerFactory` teardown.
-    pub fn unbind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
+    pub(crate) fn unbind_worker_factory(&self, wf: *mut crate::ex::tp::WorkerFactory) {
         let addr = wf.addr();
         let mut q = self.queue.lock();
         if q.worker_factory == addr {
@@ -210,7 +210,7 @@ impl IoCompletion {
 
     /// Post a completion packet onto `self` (safe at `<= DISPATCH_LEVEL`, e.g.
     /// from `NtSetIoCompletion` or `WaitCompletionPacket` firing).
-    pub fn post(
+    pub(crate) fn post(
         &self,
         key: usize,
         apc_context: usize,
@@ -267,17 +267,17 @@ impl IoCompletion {
     }
 
     /// Current queue depth of `self`.
-    pub fn depth(&self) -> u32 {
+    pub(crate) fn depth(&self) -> u32 {
         self.queue.lock().packets.len() as u32
     }
 
     /// Dispatcher header of `self`'s notification event (signaled while non-empty).
-    pub fn ready_event(&self) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
+    pub(crate) fn ready_event(&self) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
         self.ready.as_ptr().cast()
     }
 
     /// Non-blocking pop of up to `out.len()` completion packets from `self`.
-    pub fn try_pop(&self, out: &mut [FileIoCompletionInformation]) -> usize {
+    pub(crate) fn try_pop(&self, out: &mut [FileIoCompletionInformation]) -> usize {
         if out.is_empty() {
             return 0;
         }
@@ -321,7 +321,7 @@ impl IoCompletion {
     /// Dequeue up to `out.len()` completion packets from `self`, blocking until
     /// at least one packet arrives, `timeout` expires, or an alert/user APC
     /// wakes an alertable wait.
-    pub fn remove_ex(
+    pub(crate) fn remove_ex(
         &self,
         out: &mut [FileIoCompletionInformation],
         timeout: Option<i64>,
@@ -575,7 +575,7 @@ pub(crate) fn remove_io_completion_ex(
 ///
 /// # Safety
 /// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer.
-pub unsafe extern "C" fn IoSetIoCompletion(
+pub(crate) unsafe extern "C" fn IoSetIoCompletion(
     io_completion: *mut IoCompletion,
     key_context: *mut c_void,
     apc_context: *mut c_void,
@@ -607,7 +607,7 @@ pub unsafe extern "C" fn IoSetIoCompletion(
 /// # Safety
 /// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer;
 /// `mini_packet` is null or a live `IO_MINI_COMPLETION_PACKET_USER`.
-pub unsafe extern "C" fn IoSetIoCompletionEx(
+pub(crate) unsafe extern "C" fn IoSetIoCompletionEx(
     io_completion: *mut IoCompletion,
     key_context: *mut c_void,
     apc_context: *mut c_void,
@@ -656,7 +656,7 @@ pub unsafe extern "C" fn IoSetIoCompletionEx(
 /// # Safety
 /// `callback`, when `Some`, is a valid WDK mini-completion callback that may be
 /// invoked with `context` until freed.
-pub unsafe extern "C" fn IoAllocateMiniCompletionPacket(
+pub(crate) unsafe extern "C" fn IoAllocateMiniCompletionPacket(
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
 ) -> *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER {
@@ -683,7 +683,7 @@ pub unsafe extern "C" fn IoAllocateMiniCompletionPacket(
 ///
 /// # Safety
 /// `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER` storage.
-pub unsafe extern "C" fn IoInitializeMiniCompletionPacket(
+pub(crate) unsafe extern "C" fn IoInitializeMiniCompletionPacket(
     mini_packet: *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER,
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
@@ -705,7 +705,7 @@ pub unsafe extern "C" fn IoInitializeMiniCompletionPacket(
 ///
 /// # Safety
 /// `mini_packet` is null or a live `IO_MINI_COMPLETION_PACKET_USER`.
-pub unsafe extern "C" fn IoFreeMiniCompletionPacket(
+pub(crate) unsafe extern "C" fn IoFreeMiniCompletionPacket(
     mini_packet: *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER,
 ) {
     if mini_packet.is_null() {

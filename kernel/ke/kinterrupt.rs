@@ -241,7 +241,7 @@ fn service(vector: u32) {
 
 #[cfg(feature = "selftest")]
 /// Bitmask of logical processors (`1 << cpu`) on which `vector` has fired.
-pub fn delivered_cpus(vector: u32) -> u64 {
+pub(crate) fn delivered_cpus(vector: u32) -> u64 {
     CHAINS
         .get(vector as usize)
         .map_or(0, |c| c.delivered_cpus.load(Ordering::Relaxed))
@@ -249,7 +249,7 @@ pub fn delivered_cpus(vector: u32) -> u64 {
 
 #[cfg(feature = "selftest")]
 /// How many interrupts on `vector` no service routine claimed.
-pub fn unclaimed(vector: u32) -> u32 {
+pub(crate) fn unclaimed(vector: u32) -> u32 {
     CHAINS
         .get(vector as usize)
         .map_or(0, |c| c.unclaimed.load(Ordering::Relaxed))
@@ -259,7 +259,7 @@ pub fn unclaimed(vector: u32) -> u32 {
 /// How many interrupt objects are connected to `vector`, and how many
 /// times their service routines have been called between them
 /// (`DispatchCount`).
-pub fn served(vector: u32) -> (u32, u32) {
+pub(crate) fn served(vector: u32) -> (u32, u32) {
     let Some(chain) = CHAINS.get(vector as usize) else {
         return (0, 0);
     };
@@ -287,7 +287,7 @@ pub fn served(vector: u32) -> (u32, u32) {
 
 /// What a connection's service routine is.
 #[derive(Clone, Copy)]
-pub enum Routine {
+pub(crate) enum Routine {
     Line(DriverFn<KSERVICE_ROUTINE>),
     /// A message's routine and the message's number.
     Message(DriverFn<KMESSAGE_SERVICE_ROUTINE>, u32),
@@ -295,7 +295,7 @@ pub enum Routine {
 
 /// What to connect.
 #[derive(Clone, Copy)]
-pub struct Connection {
+pub(crate) struct Connection {
     pub vector: u32,
     pub irql: KIRQL,
     /// At least `irql`.
@@ -322,7 +322,7 @@ pub struct Connection {
 /// # Safety
 /// The routine, context and lock are the driver's, valid until the
 /// object is disconnected.
-pub unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTATUS> {
+pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT, NTSTATUS> {
     let info = hal::interrupt::info(connection.vector).ok_or(STATUS_INVALID_PARAMETER)?;
     if !hal::interrupt::is_device_vector(connection.vector)
         || connection.irql != info.level
@@ -416,7 +416,7 @@ unsafe fn free(interrupt: *mut KINTERRUPT) {
 ///
 /// # Safety
 /// `interrupt` is a live interrupt object from [`connect`].
-pub unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
+pub(crate) unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
     let mut connect = CONNECT.lock();
     // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
     // state changes only under `CONNECT`.
@@ -465,7 +465,7 @@ pub unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
 ///
 /// # Safety
 /// `interrupt` is a live interrupt object from [`connect`].
-pub unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
+pub(crate) unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
     let mut connect = CONNECT.lock();
     // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
     // state changes only under `CONNECT`.
@@ -500,7 +500,7 @@ pub unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
 ///
 /// # Safety
 /// `interrupt` came from [`connect`] and is not used afterwards.
-pub unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
+pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
     // SAFETY: per the contract.
     unsafe {
         deactivate(interrupt);
@@ -515,7 +515,7 @@ pub unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
 ///
 /// # Safety
 /// `interrupt` is a connected interrupt object.
-pub unsafe extern "C" fn KeAcquireInterruptSpinLock(interrupt: *mut KINTERRUPT) -> KIRQL {
+pub(crate) unsafe extern "C" fn KeAcquireInterruptSpinLock(interrupt: *mut KINTERRUPT) -> KIRQL {
     // SAFETY: per the contract.
     unsafe {
         let old = kspin::set_irql((&raw const (*interrupt).SynchronizeIrql).read(), true);
@@ -528,7 +528,10 @@ pub unsafe extern "C" fn KeAcquireInterruptSpinLock(interrupt: *mut KINTERRUPT) 
 ///
 /// # Safety
 /// The caller holds the interrupt's lock, taken with the routine above.
-pub unsafe extern "C" fn KeReleaseInterruptSpinLock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
+pub(crate) unsafe extern "C" fn KeReleaseInterruptSpinLock(
+    interrupt: *mut KINTERRUPT,
+    old_irql: KIRQL,
+) {
     // SAFETY: per the contract.
     unsafe {
         kspin::word((&raw const (*interrupt).ActualLock).read()).store(0, Ordering::Release);
@@ -562,7 +565,7 @@ unsafe fn let_go(held: *mut c_void) {
 /// # Safety
 /// `interrupt` is a connected interrupt object; the routine may be
 /// called with `context`.
-pub unsafe extern "C" fn KeSynchronizeExecution(
+pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
     interrupt: *mut KINTERRUPT,
     routine: Option<KSYNCHRONIZE_ROUTINE>,
     context: *mut c_void,
@@ -597,7 +600,7 @@ pub unsafe extern "C" fn KeSynchronizeExecution(
 /// # Safety
 /// `interrupt` is a connected interrupt object, or null; `affinity` is
 /// valid for writes, or null.
-pub unsafe extern "C" fn IoGetAffinityInterrupt(
+pub(crate) unsafe extern "C" fn IoGetAffinityInterrupt(
     interrupt: *mut KINTERRUPT,
     affinity: *mut GROUP_AFFINITY,
 ) -> NTSTATUS {

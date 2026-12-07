@@ -223,7 +223,7 @@ fn may_block_indefinitely(name: &str) -> bool {
 
 /// Run the table-driven hostile Ring 3 syscall storm and return `STATUS_SUCCESS`
 /// if all services completed without bugcheck, hang, or Ring 3 crash.
-pub fn run_syscall_storm() -> NtStatus {
+pub(crate) fn run_syscall_storm() -> NtStatus {
     let mut log = Log::new();
 
     // Allocate an 8 KiB shared RW racing buffer.

@@ -32,14 +32,14 @@ const MIN_STACK_RESERVE: u64 = 256 * 1024;
 const MIN_STACK_COMMIT: u64 = 16 * 1024;
 
 /// Maximum `PROCESS_MITIGATION_POLICY` enum index persisted per process.
-pub const MAX_MITIGATION_POLICIES: usize = 24;
+pub(crate) const MAX_MITIGATION_POLICIES: usize = 24;
 
 fn new_unsignaled_notification_event() -> Option<ObRef<nk_ntabi::ke::KEVENT>> {
     crate::ob::create_notification_event_ref()
 }
 
 /// NK's per-process user-mode state stored inside [`super::process::Process`].
-pub struct UserProcessState {
+pub(crate) struct UserProcessState {
     pub sysdll: MappedSysDll,
     pub peb_va: u64,
     pub image_base: u64,
@@ -83,7 +83,7 @@ impl UserProcessState {
     /// Minimal `UserProcessState` for selftest processes created via
     /// `process::create_minimal` (dropped automatically in `process::deleted`).
     #[cfg(feature = "selftest")]
-    pub fn minimal_for_test() -> Box<Self> {
+    pub(crate) fn minimal_for_test() -> Box<Self> {
         let thread_rundown_done =
             new_unsignaled_notification_event().expect("selftest thread_rundown_done event");
         Box::new(Self {
@@ -364,7 +364,7 @@ unsafe fn create_peb_in_attached(
 
 /// Create a user-mode process backed by the PE32+ image at `image_path`
 /// (e.g. `\SystemRoot\System32\nkt.exe`).
-pub fn create_process(
+pub(crate) fn create_process(
     image_path: &str,
     cmd_line: &str,
     parent: &super::process::Process,
@@ -396,7 +396,7 @@ pub fn create_process(
 /// Create a user-mode process with optional caller-captured
 /// `RTL_USER_PROCESS_PARAMETERS` and initial `session_id`, using `KernelMode`
 /// when opening the executable image.
-pub fn create_process_with_params(
+pub(crate) fn create_process_with_params(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
     parent: &super::process::Process,
@@ -423,7 +423,7 @@ pub fn create_process_with_params(
 /// `explicit_token` (installed BEFORE `publish_cid` so `EPROCESS.Token` is
 /// immutable once visible), returning `(process_ref, params_va)`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_process_with_params_as(
+pub(crate) fn create_process_with_params_as(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
     parent: &super::process::Process,
@@ -658,7 +658,7 @@ fn user_thread_trampoline(slot: usize) {
 /// `ntdll!RtlUserThreadStart(start_address, start_param)`, entered through
 /// `ntdll!LdrInitializeThunk(ctx_va, ntdll_base)`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_thread(
+pub(crate) fn create_thread(
     process: &super::process::Process,
     start_address: u64,
     start_param: u64,
@@ -912,7 +912,10 @@ pub fn create_thread(
 /// thread and wait for them to exit. Returns `true` if every sibling thread
 /// exited within the wait timeout, or `false` if any sibling is still running
 /// (e.g. blocked inside a kernel driver).
-pub fn terminate_other_threads(proc: &super::process::Process, exit_status: NTSTATUS) -> bool {
+pub(crate) fn terminate_other_threads(
+    proc: &super::process::Process,
+    exit_status: NTSTATUS,
+) -> bool {
     if proc.is_system() {
         return true;
     }
@@ -986,7 +989,7 @@ fn finalize_process_exit(proc: &super::process::Process) {
 /// callbacks, job/WNF/ETW hooks, and `EPROCESS` signaling) runs in the last
 /// exiting thread's context inside [`notify_thread_exit`], or directly here if
 /// `proc` has zero threads.
-pub fn mark_process_terminated(proc: &super::process::Process, exit_status: NTSTATUS) {
+pub(crate) fn mark_process_terminated(proc: &super::process::Process, exit_status: NTSTATUS) {
     if proc.is_system() {
         return;
     }
@@ -1032,7 +1035,7 @@ pub fn mark_process_terminated(proc: &super::process::Process, exit_status: NTST
 /// Mark the calling user thread's owning process terminated with `exit_status`
 /// and request clean termination of the calling thread at the syscall or trap
 /// boundary (unwinding any active `KeUserModeCallback` frames first).
-pub fn request_terminate_current_process(exit_status: NTSTATUS) {
+pub(crate) fn request_terminate_current_process(exit_status: NTSTATUS) {
     let me = thread::CurrentThread::current();
     me.request_terminate(exit_status);
     let proc_ptr = me
@@ -1063,7 +1066,7 @@ pub fn request_terminate_current_process(exit_status: NTSTATUS) {
 /// Called when a user-mode thread is terminating: decrements its owning
 /// process's active thread count, dispatches thread-exit notify, and signals
 /// the `EPROCESS` dispatcher object if it was the last thread.
-pub fn notify_thread_exit(exit_status: NTSTATUS) {
+pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     let cur = thread::CurrentThread::current();
     let me = cur.ptr();
     let proc_ptr = cur
@@ -1123,7 +1126,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
 
 /// Create a Session-0 user process with `ntdll.dll`, `PEB`, and `ApiSetMap`
 /// mapped, without starting an initial thread.
-pub fn create_suspended_process(
+pub(crate) fn create_suspended_process(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
@@ -1135,7 +1138,7 @@ pub fn create_suspended_process(
 /// Bootstrap the first user-mode process (`image_path`, `cmd_line`) after
 /// resolving `\Device\BootDevice` and `\SystemRoot` from `info`.
 /// Returns `(process_ref, initial_thread_ref)`.
-pub fn start_first(
+pub(crate) fn start_first(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
@@ -1163,7 +1166,7 @@ pub fn start_first(
 }
 
 /// Write `session_id` into `proc`'s user-mode `PEB.SessionId` (if it has one).
-pub fn update_peb_session_id(proc: &super::process::Process, session_id: u32) {
+pub(crate) fn update_peb_session_id(proc: &super::process::Process, session_id: u32) {
     let Some(peb_va) = proc.user_state().map(|s| s.peb_va) else {
         return;
     };

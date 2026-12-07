@@ -46,7 +46,7 @@ use nk_ntabi::ke::{FAST_MUTEX, KEVENT, KMUTANT};
 /// passive-lock inversions immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum PassiveRank {
+pub(crate) enum PassiveRank {
     /// PnP device-tree and driver-lifecycle engine (`pnp::engine::ENGINE`).
     PnpEngine = 1,
     /// Kernel image loader and unload serializer (`ldr::LOADER`).
@@ -231,7 +231,7 @@ const _: () = {
 /// holding `SiloMonitors(3)` or deeper must defer passive teardown to avoid
 /// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
 #[inline]
-pub fn holds_inner_passive_lock() -> bool {
+pub(crate) fn holds_inner_passive_lock() -> bool {
     crate::ke::thread::passive_ranks_max_rank() >= PassiveRank::SiloMonitors as u8
 }
 
@@ -262,7 +262,7 @@ fn is_passive_held(id: usize) -> bool {
 /// `Thread::held_passive_ranks`; recursive re-entry by the owning thread is
 /// permitted without re-entering the rank stack and only leaves the rank stack
 /// when the outermost guard drops.
-pub struct RankedMutex {
+pub(crate) struct RankedMutex {
     mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
     // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
     initialized: core::sync::atomic::AtomicBool,
@@ -274,7 +274,7 @@ unsafe impl Sync for RankedMutex {}
 
 /// RAII hold on a [`RankedMutex`].
 #[must_use = "dropping the guard immediately releases the mutex"]
-pub struct RankedMutexGuard<'a> {
+pub(crate) struct RankedMutexGuard<'a> {
     lock: &'a RankedMutex,
     entered_rank: bool,
     _not_send: core::marker::PhantomData<*mut ()>,
@@ -283,7 +283,7 @@ pub struct RankedMutexGuard<'a> {
 impl RankedMutex {
     /// Uninitialized static storage for a ranked `KMUTANT`. Caller must invoke
     /// [`Self::init`] once before the first [`Self::lock`].
-    pub const fn new_uninit(rank: PassiveRank) -> Self {
+    pub(crate) const fn new_uninit(rank: PassiveRank) -> Self {
         Self {
             mutant: UnsafeCell::new(MaybeUninit::uninit()),
             initialized: core::sync::atomic::AtomicBool::new(false),
@@ -296,7 +296,7 @@ impl RankedMutex {
     /// # Safety
     /// Must be called once during subsystem initialization before any thread
     /// calls [`Self::lock`].
-    pub unsafe fn init(&self) {
+    pub(crate) unsafe fn init(&self) {
         // SAFETY: per caller contract, single initialization before use.
         unsafe { crate::ke::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
         self.initialized.store(true, Ordering::Release);
@@ -304,7 +304,7 @@ impl RankedMutex {
 
     /// Acquire the mutex (re-entrant for the current owner), checking
     /// [`PassiveRank`] on the outermost acquisition.
-    pub fn lock(&self) -> RankedMutexGuard<'_> {
+    pub(crate) fn lock(&self) -> RankedMutexGuard<'_> {
         if !self.initialized.load(Ordering::Acquire) {
             crate::kd::bugcheck(format_args!(
                 "RankedMutex {:?} at {:p} locked before init()",
@@ -334,31 +334,6 @@ impl RankedMutex {
             _not_send: core::marker::PhantomData,
         }
     }
-
-    /// Release a hold from an SEH `Guard::Undo` unwind handler whose Rust stack
-    /// frame (and `RankedMutexGuard::drop`) is being unwound past.
-    ///
-    /// # Safety
-    /// The calling thread holds this mutex and `entered_rank` matches the
-    /// unwound [`RankedMutexGuard`]'s rank-entry flag.
-    pub unsafe fn unlock_for_unwind(&self, entered_rank: bool) {
-        crate::ke::thread::guard_leave();
-        // SAFETY: per the contract.
-        unsafe { crate::ke::mutex::KeReleaseMutex(self.mutant.get().cast(), 0) };
-        if entered_rank {
-            leave_passive_rank(self.mutant.get().addr());
-        }
-    }
-}
-
-impl RankedMutexGuard<'_> {
-    /// Whether this guard recorded the passive rank entry (true on outermost
-    /// acquisition, false on recursive re-entry). Needed when pairing with
-    /// [`RankedMutex::unlock_for_unwind`] across an SEH boundary.
-    #[inline]
-    pub fn entered_rank(&self) -> bool {
-        self.entered_rank
-    }
 }
 
 impl Drop for RankedMutexGuard<'_> {
@@ -375,7 +350,7 @@ impl Drop for RankedMutexGuard<'_> {
 /// A kernel-internal guarded mutex (`FAST_MUTEX` acquired via
 /// `KeAcquireGuardedMutex` at `APC_LEVEL`) tracked in
 /// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
-pub struct RankedGuardedMutex {
+pub(crate) struct RankedGuardedMutex {
     mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
     // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
     initialized: core::sync::atomic::AtomicBool,
@@ -392,7 +367,7 @@ unsafe impl Sync for RankedGuardedMutex {}
 /// `irql::lower` (the release order is controlled by `Drop::drop`, not field
 /// declaration order).
 #[must_use = "dropping the guard immediately releases the guarded mutex"]
-pub struct RankedGuardedMutexGuard<'a> {
+pub(crate) struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
     _mutex: core::mem::ManuallyDrop<crate::ke::mutex::FastMutexUnsafeGuard>,
     _irql: crate::ke::irql::Raised,
@@ -401,7 +376,7 @@ pub struct RankedGuardedMutexGuard<'a> {
 impl RankedGuardedMutex {
     /// Zeroed storage for a ranked guarded mutex; call [`Self::init`] before
     /// first acquisition.
-    pub const fn new_zeroed(rank: PassiveRank) -> Self {
+    pub(crate) const fn new_zeroed(rank: PassiveRank) -> Self {
         Self {
             mutex: UnsafeCell::new(MaybeUninit::zeroed()),
             initialized: core::sync::atomic::AtomicBool::new(false),
@@ -413,7 +388,7 @@ impl RankedGuardedMutex {
     ///
     /// # Safety
     /// Must be called once before any thread calls [`Self::lock`].
-    pub unsafe fn init(&self) {
+    pub(crate) unsafe fn init(&self) {
         // SAFETY: per caller contract.
         unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
         self.initialized.store(true, Ordering::Release);
@@ -423,7 +398,7 @@ impl RankedGuardedMutex {
     /// [`PassiveRank`]. Raising to `APC_LEVEL` before recording the rank and
     /// lowering after leaving the rank ensures no pending kernel APC delivers
     /// while this lock is still on `Thread::held_passive_ranks`.
-    pub fn lock(&self) -> RankedGuardedMutexGuard<'_> {
+    pub(crate) fn lock(&self) -> RankedGuardedMutexGuard<'_> {
         if !self.initialized.load(Ordering::Acquire) {
             crate::kd::bugcheck(format_args!(
                 "RankedGuardedMutex {:?} at {:p} locked before init()",
@@ -471,7 +446,7 @@ impl Drop for RankedGuardedMutexGuard<'_> {
 /// on contention, so it may only be taken at `<= APC_LEVEL` with no spin lock
 /// held. Releasing leaves the matching region. Callers holding a
 /// guarded-region `PushLock` must not wait on APC-completed I/O.
-pub struct PushLock<T> {
+pub(crate) struct PushLock<T> {
     lock: EX_PUSH_LOCK,
     rank: PassiveRank,
     value: UnsafeCell<T>,
@@ -483,21 +458,21 @@ unsafe impl<T: Send> Sync for PushLock<T> {}
 
 /// Shared (reader) guard for [`PushLock`].
 #[must_use = "dropping the guard immediately releases the push lock"]
-pub struct ReadGuard<'a, T> {
+pub(crate) struct ReadGuard<'a, T> {
     lock: &'a PushLock<T>,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 /// Exclusive (writer) guard for [`PushLock`].
 #[must_use = "dropping the guard immediately releases the push lock"]
-pub struct WriteGuard<'a, T> {
+pub(crate) struct WriteGuard<'a, T> {
     lock: &'a PushLock<T>,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> PushLock<T> {
     /// A new unlocked push lock with a mandatory passive-lock ordering rank.
-    pub const fn ranked(rank: PassiveRank, value: T) -> Self {
+    pub(crate) const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
             lock: EX_PUSH_LOCK::new(0),
             rank,
@@ -566,7 +541,7 @@ impl<T> PushLock<T> {
     }
 
     /// Acquire exclusive access (writer), entering a critical or guarded region.
-    pub fn lock(&self) -> WriteGuard<'_, T> {
+    pub(crate) fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
         self.enter_region();
         self.enter_rank();
@@ -580,7 +555,7 @@ impl<T> PushLock<T> {
     }
 
     /// Acquire shared access (reader), entering a critical or guarded region.
-    pub fn read(&self) -> ReadGuard<'_, T>
+    pub(crate) fn read(&self) -> ReadGuard<'_, T>
     where
         T: Sync,
     {
@@ -598,22 +573,8 @@ impl<T> PushLock<T> {
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
     /// safe at any IRQL, e.g., inside `Drop`).
-    pub fn get_mut(&mut self) -> &mut T {
+    pub(crate) fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
-    }
-
-    /// Release an exclusive hold from an SEH `Guard::Undo` unwind handler whose
-    /// Rust stack frame (and `WriteGuard::drop`) is being unwound past.
-    ///
-    /// # Safety
-    /// The calling thread holds an exclusive `WriteGuard` on `self` whose
-    /// `Drop` will not run because SEH is unwinding past its frame.
-    pub unsafe fn unlock_for_unwind(&self) {
-        crate::ke::thread::guard_leave();
-        // SAFETY: per the contract.
-        unsafe { release(self.lock_ptr(), pushlock::release_exclusive) };
-        self.leave_rank();
-        self.leave_region();
     }
 }
 
@@ -629,14 +590,14 @@ unsafe impl<T> nk_ke::LockGuard<T> for WriteGuard<'_, T> {
 impl<T> WriteGuard<'_, T> {
     /// Borrow a [`nk_ke::LockWitness`] proving this `PushLock<T>` instance is held.
     #[inline]
-    pub fn witness(&self) -> nk_ke::LockWitness<'_, T> {
+    pub(crate) fn witness(&self) -> nk_ke::LockWitness<'_, T> {
         nk_ke::LockWitness::from_guard(self)
     }
 
     /// Split a mutable guard into `(&mut T, LockWitness<'_, T>)` so callers
     /// can mutate the payload while passing the lock witness to weak upgrades.
     #[inline]
-    pub fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
+    pub(crate) fn split_mut(&mut self) -> (&mut T, nk_ke::LockWitness<'_, T>) {
         let id = core::ptr::from_ref(self.lock).addr();
         // SAFETY: exclusive hold prevents concurrent readers and writers for
         // the returned borrow lifetime.
@@ -911,7 +872,7 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
 /// # Safety
 /// `lock` points to a push lock, zero when it was new, that stays valid
 /// until this returns.
-pub unsafe extern "C" fn ExAcquirePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExAcquirePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { acquire(lock, Access::Exclusive) }
 }
@@ -921,7 +882,7 @@ pub unsafe extern "C" fn ExAcquirePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _
 ///
 /// # Safety
 /// As `ExAcquirePushLockExclusiveEx`.
-pub unsafe extern "C" fn ExAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { acquire(lock, Access::Shared) }
 }
@@ -931,7 +892,7 @@ pub unsafe extern "C" fn ExAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _fla
 ///
 /// # Safety
 /// `lock` points to a live push lock.
-pub unsafe extern "C" fn ExTryAcquirePushLockExclusiveEx(
+pub(crate) unsafe extern "C" fn ExTryAcquirePushLockExclusiveEx(
     lock: *mut EX_PUSH_LOCK,
     _flags: u32,
 ) -> u8 {
@@ -944,7 +905,10 @@ pub unsafe extern "C" fn ExTryAcquirePushLockExclusiveEx(
 ///
 /// # Safety
 /// `lock` points to a live push lock.
-pub unsafe extern "C" fn ExTryAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) -> u8 {
+pub(crate) unsafe extern "C" fn ExTryAcquirePushLockSharedEx(
+    lock: *mut EX_PUSH_LOCK,
+    _flags: u32,
+) -> u8 {
     // SAFETY: per the contract.
     u8::from(enter(unsafe { word(lock) }, pushlock::acquire_shared))
 }
@@ -955,7 +919,7 @@ pub unsafe extern "C" fn ExTryAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _
 ///
 /// # Safety
 /// `lock` points to a live push lock held shared by the caller.
-pub unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
+pub(crate) unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
     lock: *mut EX_PUSH_LOCK,
     _flags: u32,
 ) -> u8 {
@@ -977,7 +941,7 @@ pub unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds exclusively.
-pub unsafe extern "C" fn ExReleasePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExReleasePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release_exclusive) }
 }
@@ -986,7 +950,7 @@ pub unsafe extern "C" fn ExReleasePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds shared.
-pub unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release_shared) }
 }
@@ -995,7 +959,7 @@ pub unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _fla
 ///
 /// # Safety
 /// `lock` points to a writable `EX_PUSH_LOCK`.
-pub unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
     if !lock.is_null() {
         // SAFETY: per the contract.
         unsafe { word(lock) }.store(0, Ordering::Release);
@@ -1007,7 +971,7 @@ pub unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock.
-pub unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
     unsafe { acquire(lock, Access::Exclusive) }
 }
@@ -1017,7 +981,7 @@ pub unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds exclusively.
-pub unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release_exclusive) }
 }
@@ -1027,7 +991,7 @@ pub unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds shared.
-pub unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release_shared) }
 }
@@ -1037,7 +1001,7 @@ pub unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock.
-pub unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
     unsafe { acquire(lock, Access::Shared) }
 }
@@ -1046,7 +1010,7 @@ pub unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock held by the caller.
-pub unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
+pub(crate) unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release) }
 }
@@ -1056,7 +1020,7 @@ pub unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds.
-pub unsafe extern "C" fn ExReleasePushLockEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExReleasePushLockEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { release(lock, pushlock::release) }
 }
@@ -1087,7 +1051,7 @@ struct CacheAwarePushLock {
 
 /// [`ExAllocateCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatecacheawarepushlock):
 /// allocate and initialize a cache-aware push lock (32 per-CPU slots).
-pub extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c_void {
+pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c_void {
     let raw = crate::mm::pool::alloc_zeroed(size_of::<CacheAwarePushLock>(), TAG_CACHE_AWARE)
         .cast::<CacheAwarePushLock>();
     if raw.is_null() {
@@ -1110,7 +1074,7 @@ pub extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c
 /// # Safety
 /// `lock` is null or was returned by `ExAllocateCacheAwarePushLock` and is no
 /// longer held.
-pub unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
     if !lock.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { crate::mm::pool::free(lock.cast()) }.ok();
@@ -1122,7 +1086,7 @@ pub unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) 
 ///
 /// # Safety
 /// `lock` is a live cache-aware push lock.
-pub unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
     let ca = lock.cast::<CacheAwarePushLock>();
     // SAFETY: per the contract.
     unsafe {
@@ -1138,7 +1102,7 @@ pub unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut core::f
 ///
 /// # Safety
 /// `lock` is a live cache-aware push lock held exclusively by the caller.
-pub unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
+pub(crate) unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
     let ca = lock.cast::<CacheAwarePushLock>();
     // SAFETY: per the contract.
     unsafe {
@@ -1155,7 +1119,7 @@ pub unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut core::f
 ///
 /// # Safety
 /// `lock` is a live cache-aware push lock.
-pub unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
+pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
     lock: *mut core::ffi::c_void,
     _flags: u32,
 ) -> *mut EX_PUSH_LOCK {
@@ -1175,7 +1139,10 @@ pub unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
 /// # Safety
 /// `slot` was returned by `ExAcquireCacheAwarePushLockSharedEx` and is held
 /// shared by the caller.
-pub unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(slot: *mut EX_PUSH_LOCK, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(
+    slot: *mut EX_PUSH_LOCK,
+    _flags: u32,
+) {
     // SAFETY: per the contract.
     unsafe { release(slot, pushlock::release_shared) };
 }
@@ -1185,7 +1152,10 @@ pub unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(slot: *mut EX_PUSH_
 ///
 /// # Safety
 /// `lock` points to 16 writable bytes.
-pub unsafe extern "C" fn ExInitializeAutoExpandPushLock(lock: *mut core::ffi::c_void, flags: u32) {
+pub(crate) unsafe extern "C" fn ExInitializeAutoExpandPushLock(
+    lock: *mut core::ffi::c_void,
+    flags: u32,
+) {
     if lock.is_null() {
         return;
     }
@@ -1202,13 +1172,17 @@ pub unsafe extern "C" fn ExInitializeAutoExpandPushLock(lock: *mut core::ffi::c_
 ///
 /// # Safety
 /// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
-pub unsafe extern "C" fn ExCleanupAutoExpandPushLock(_lock: *mut core::ffi::c_void, _flags: u32) {}
+pub(crate) unsafe extern "C" fn ExCleanupAutoExpandPushLock(
+    _lock: *mut core::ffi::c_void,
+    _flags: u32,
+) {
+}
 
 /// `ExAcquireAutoExpandPushLockExclusive`: acquire `lock` exclusively.
 ///
 /// # Safety
 /// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
-pub unsafe extern "C" fn ExAcquireAutoExpandPushLockExclusive(
+pub(crate) unsafe extern "C" fn ExAcquireAutoExpandPushLockExclusive(
     lock: *mut core::ffi::c_void,
     _flags: u32,
 ) {
@@ -1220,7 +1194,7 @@ pub unsafe extern "C" fn ExAcquireAutoExpandPushLockExclusive(
 ///
 /// # Safety
 /// `lock` is held exclusively by the caller.
-pub unsafe extern "C" fn ExReleaseAutoExpandPushLockExclusive(
+pub(crate) unsafe extern "C" fn ExReleaseAutoExpandPushLockExclusive(
     lock: *mut core::ffi::c_void,
     _flags: u32,
 ) {
@@ -1233,7 +1207,7 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockExclusive(
 ///
 /// # Safety
 /// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
-pub unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
+pub(crate) unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
     lock: *mut core::ffi::c_void,
     _flags: u32,
 ) -> usize {
@@ -1247,7 +1221,7 @@ pub unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
 ///
 /// # Safety
 /// `token` was returned by `ExAcquireAutoExpandPushLockShared` and is held shared.
-pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags: u32) {
+pub(crate) unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags: u32) {
     let lock = (token & !3) as *mut EX_PUSH_LOCK;
     // SAFETY: stripping the two low tag bits recovers the `EX_PUSH_LOCK` pointer.
     unsafe { release(lock, pushlock::release_shared) };
@@ -1326,7 +1300,7 @@ unsafe fn read_addr_value(ptr: *const core::ffi::c_void, size: usize) -> u64 {
 /// `lock` is a live `EX_PUSH_LOCK`; `address` and `compare_address` are
 /// readable for `address_size` bytes; `timeout` is null or points to a
 /// readable `i64`.
-pub unsafe extern "C" fn ExBlockOnAddressPushLock(
+pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
     lock: *mut EX_PUSH_LOCK,
     address: *mut core::ffi::c_void,
     compare_address: *mut core::ffi::c_void,
@@ -1444,7 +1418,7 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
 ///
 /// # Safety
 /// `lock` is null or points to a live `EX_PUSH_LOCK`.
-pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, flags: u32) {
+pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, flags: u32) {
     if lock.is_null() {
         return;
     }
@@ -1623,7 +1597,7 @@ mod embedded_tests {
 
     /// What the word shows of each way to hold the lock, taken and let go by
     /// one thread: the sequence a driver's own code produces.
-    pub fn words_test() -> Result<(), &'static str> {
+    pub(crate) fn words_test() -> Result<(), &'static str> {
         fresh();
         enter_critical_region();
         let result = (|| {
@@ -1740,7 +1714,7 @@ mod embedded_tests {
 
     /// A waiter is woken when the holder lets go, for each pairing of
     /// exclusive and shared. Returns the pairings tried.
-    pub fn hand_over_test() -> Result<u32, &'static str> {
+    pub(crate) fn hand_over_test() -> Result<u32, &'static str> {
         let pairs = [
             (EXCLUSIVE, EXCLUSIVE),
             (SHARED, SHARED),
@@ -1756,7 +1730,7 @@ mod embedded_tests {
     /// Readers that waited behind a writer are all let in together when it
     /// lets go; and a reader does not join a reader while a writer waits.
     /// Returns the readers let in together.
-    pub fn readers_test() -> Result<u32, &'static str> {
+    pub(crate) fn readers_test() -> Result<u32, &'static str> {
         const READERS: u32 = 3;
         fresh();
         let before = thread::count();
@@ -1881,7 +1855,7 @@ mod embedded_tests {
 
     /// Threads take the lock every way at once: a writer is alone inside,
     /// readers see no write, and nobody is left asleep. Returns the writes.
-    pub fn contention_test() -> Result<u64, &'static str> {
+    pub(crate) fn contention_test() -> Result<u64, &'static str> {
         fresh();
         for counter in [&WRITERS, &READERS, &WRONG] {
             counter.store(0, Ordering::Release);
@@ -1900,4 +1874,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -15,7 +15,7 @@ use super::irql;
 use crate::arch;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-pub type Handler = fn(vector: u32);
+pub(crate) type Handler = fn(vector: u32);
 
 /// More than either architecture has: x86-64 has 256 vectors, a GIC
 /// 1020 interrupt ids.
@@ -29,27 +29,27 @@ static HANDLERS: [AtomicPtr<()>; VECTORS] =
 static STRAY: AtomicU32 = AtomicU32::new(0);
 
 /// Have `handler` run for interrupts on `vector`, at IRQL `level`.
-pub fn register(vector: u32, level: u8, handler: Handler) {
+pub(crate) fn register(vector: u32, level: u8, handler: Handler) {
     HANDLERS[vector as usize].store(handler as *mut (), Ordering::Release);
     arch::interrupt_enable(vector, level);
 }
 
 #[cfg(feature = "selftest")]
 /// Stop handling `vector`. An interrupt on it afterwards is a stray.
-pub fn unregister(vector: u32) {
+pub(crate) fn unregister(vector: u32) {
     HANDLERS[vector as usize].store(core::ptr::null_mut(), Ordering::Release);
 }
 
 #[cfg(feature = "selftest")]
 /// How many interrupts have arrived on vectors without a handler.
-pub fn strays() -> u32 {
+pub(crate) fn strays() -> u32 {
     STRAY.load(Ordering::Relaxed)
 }
 
 /// Run the handler for an interrupt the controller has delivered. Called
 /// by the architecture layer with interrupts disabled; `eoi` tells the
 /// controller the interrupt is finished.
-pub fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
+pub(crate) fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     let old = irql::current();
     // SAFETY: interrupt dispatch enters at the hardware vector's IRQL and
     // restores `old` on return after EOI; unmasking allows higher-IRQL nesting.
@@ -162,7 +162,7 @@ mod embedded_tests {
 
     /// Interrupts arrive once, at their IRQL, are held off while the IRQL is
     /// at or above theirs, nest by priority, and a stray one is survived.
-    pub fn self_test() -> Result<(), &'static str> {
+    pub(crate) fn self_test() -> Result<(), &'static str> {
         let (low, low_level) = arch::TEST_LOW;
         let (high, high_level) = arch::TEST_HIGH;
         let (stray, stray_level) = arch::TEST_STRAY;
@@ -238,4 +238,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

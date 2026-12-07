@@ -120,7 +120,7 @@ pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
 
 /// True if physical range `[start, end)` overlaps an active system I/O space
 /// mapping (`MmMapIoSpace*`, `map_device_for_good`, or the boot framebuffer).
-pub fn is_io_space_active(start: u64, end: u64) -> bool {
+pub(crate) fn is_io_space_active(start: u64, end: u64) -> bool {
     if start >= end {
         return false;
     }
@@ -148,7 +148,7 @@ fn span(address: u64, bytes: usize) -> Option<(u64, usize)> {
 /// `IO_RANGES`), TLB-shot-down across all CPUs, and cache-flushed so no
 /// conflicting write-back alias exists. Conflicting concurrent `Uncached` vs
 /// `WriteCombine` overrides on the same RAM frame are refused (`None`).
-pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mut u8> {
+pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mut u8> {
     if !protection.access {
         return None;
     }
@@ -166,7 +166,8 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         user: false,
         cache,
     };
-    let va = map::alloc_va(pages)?;
+    let mut mapping = map::KernelMapping::reserve(pages)?;
+    let va = mapping.va();
     let ram_override = (ram && cache != Cache::Cached).then_some(cache);
     let first_pfn = first / PAGE_SIZE as u64;
     let direct_va = if ram_override.is_some() {
@@ -208,7 +209,7 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         };
         if !acquired {
             (false, table.cache_overrides.take_empty())
-        } else if map::map(va, first, pages, prot).is_ok()
+        } else if mapping.map_all(first, prot).is_ok()
             && table.insert(IoRangeEntry {
                 va,
                 pa_start: first,
@@ -233,14 +234,11 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
     };
     drop(freed_overrides);
     if !ok {
-        // SAFETY: the range was just reserved/mapped and has not been exposed.
-        unsafe {
-            map::unmap(va, pages);
-            map::free_va(va, pages);
-        }
+        // `mapping` drops here, unmapping any mapped pages and freeing `va`.
         return None;
     }
-    Some((va + (pa - first)) as *mut u8)
+    let base = mapping.into_raw();
+    Some((base + (pa - first)) as *mut u8)
 }
 
 /// Undo [`map_physical`] for the `bytes` bytes mapped at `va`. Pages a
@@ -250,7 +248,7 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
 /// # Safety
 /// `va` must have been returned by [`map_physical`] for `bytes` bytes, and no
 /// live pointers or references may access `[va, va + bytes)` after this call.
-pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
+pub(crate) unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
     let Some((first, pages)) = span(va as u64, bytes) else {
         return;
     };
@@ -305,7 +303,7 @@ pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
 ///   lifetime `'a`, and aligned volatile accesses within `[0, len)` do not
 ///   violate Rust memory safety.
 #[derive(Clone, Copy)]
-pub struct Mmio<'a> {
+pub(crate) struct Mmio<'a> {
     base: usize,
     len: usize,
     _lifetime: core::marker::PhantomData<&'a ()>,
@@ -320,7 +318,7 @@ impl<'a> Mmio<'a> {
     /// `[base, base + len)` must remain mapped as device/MMIO memory for the
     /// entire lifetime `'a`, and volatile accesses within `[0, len)` must not
     /// alias Rust memory or cause memory corruption.
-    pub unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
+    pub(crate) unsafe fn new(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len == 0 {
             return None;
         }
@@ -335,19 +333,19 @@ impl<'a> Mmio<'a> {
 
     /// Virtual base address of this register block.
     #[inline]
-    pub const fn base_addr(self) -> usize {
+    pub(crate) const fn base_addr(self) -> usize {
         self.base
     }
 
     /// Length in bytes of this register block.
     #[inline]
-    pub const fn len(self) -> usize {
+    pub(crate) const fn len(self) -> usize {
         self.len
     }
 
     /// Narrow this capability to the sub-block `[offset, offset + len)`.
     #[inline]
-    pub fn subrange(self, offset: usize, len: usize) -> Option<Self> {
+    pub(crate) fn subrange(self, offset: usize, len: usize) -> Option<Self> {
         if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.len) {
             return None;
         }
@@ -391,43 +389,43 @@ impl<'a> Mmio<'a> {
     }
 
     #[inline]
-    pub fn read8(self, offset: usize) -> u8 {
+    pub(crate) fn read8(self, offset: usize) -> u8 {
         self.read::<u8>(offset)
     }
 
     #[inline]
-    pub fn write8(self, offset: usize, value: u8) {
+    pub(crate) fn write8(self, offset: usize, value: u8) {
         self.write::<u8>(offset, value)
     }
 
     #[inline]
-    pub fn read16(self, offset: usize) -> u16 {
+    pub(crate) fn read16(self, offset: usize) -> u16 {
         self.read::<u16>(offset)
     }
 
     #[inline]
-    pub fn write16(self, offset: usize, value: u16) {
+    pub(crate) fn write16(self, offset: usize, value: u16) {
         self.write::<u16>(offset, value)
     }
 
     #[inline]
-    pub fn read32(self, offset: usize) -> u32 {
+    pub(crate) fn read32(self, offset: usize) -> u32 {
         self.read::<u32>(offset)
     }
 
     #[inline]
-    pub fn write32(self, offset: usize, value: u32) {
+    pub(crate) fn write32(self, offset: usize, value: u32) {
         self.write::<u32>(offset, value)
     }
 
     #[inline]
     #[allow(dead_code)] // Used by x86-64 HPET MMIO.
-    pub fn read64(self, offset: usize) -> u64 {
+    pub(crate) fn read64(self, offset: usize) -> u64 {
         self.read::<u64>(offset)
     }
 
     #[inline]
-    pub fn write64(self, offset: usize, value: u64) {
+    pub(crate) fn write64(self, offset: usize, value: u64) {
         self.write::<u64>(offset, value)
     }
 }
@@ -439,7 +437,7 @@ impl<'a> Mmio<'a> {
 /// - `[base, base + len)` covers the live dynamic mapping returned by
 ///   `map_physical`, exclusively owned by this `IoMapping` until `Drop`.
 #[must_use = "dropping IoMapping immediately unmaps the device range"]
-pub struct IoMapping {
+pub(crate) struct IoMapping {
     base: usize,
     len: usize,
 }
@@ -454,7 +452,7 @@ impl IoMapping {
     /// # Safety
     /// `[pa, pa + bytes)` must describe a valid hardware device register or
     /// framebuffer range whose volatile accesses do not violate memory safety.
-    pub unsafe fn map_device(pa: u64, bytes: usize, protection: Protection) -> Option<Self> {
+    pub(crate) unsafe fn map_device(pa: u64, bytes: usize, protection: Protection) -> Option<Self> {
         let (first, pages) = span(pa, bytes)?;
         if super::is_ram(first, (pages * PAGE_SIZE) as u64) {
             return None;
@@ -474,7 +472,7 @@ impl IoMapping {
     /// Borrow an [`Mmio`] capability bound to `&self`'s lifetime so no copy
     /// can outlive this mapping.
     #[inline]
-    pub const fn mmio(&self) -> Mmio<'_> {
+    pub(crate) const fn mmio(&self) -> Mmio<'_> {
         Mmio {
             base: self.base,
             len: self.len,
@@ -495,7 +493,7 @@ impl Drop for IoMapping {
 /// map a range of physical addresses into system space with the given
 /// page protection. Null if the protection is not one a system mapping
 /// can have, the range is empty, or there is no memory for the mapping.
-pub extern "C" fn MmMapIoSpaceEx(
+pub(crate) extern "C" fn MmMapIoSpaceEx(
     physical_address: i64,
     number_of_bytes: usize,
     protect: u32,
@@ -508,7 +506,7 @@ pub extern "C" fn MmMapIoSpaceEx(
 /// [`MmMapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospace):
 /// map a physical range into system space with `MEMORY_CACHING_TYPE`
 /// (`0` = NonCached, `1` = Cached, `2` = WriteCombined).
-pub extern "C" fn MmMapIoSpace(
+pub(crate) extern "C" fn MmMapIoSpace(
     physical_address: i64,
     number_of_bytes: usize,
     cache_type: u32,
@@ -529,7 +527,7 @@ pub extern "C" fn MmMapIoSpace(
 /// physical range (`scmbus.sys`). NK manages cache attributes through page
 /// table mappings; `_physical_address` and `_cache_type` are ignored for valid
 /// non-zero ranges.
-pub extern "C" fn MmSetPermanentCacheAttribute(
+pub(crate) extern "C" fn MmSetPermanentCacheAttribute(
     _physical_address: i64,
     number_of_bytes: usize,
     _cache_type: u32,
@@ -547,7 +545,7 @@ pub extern "C" fn MmSetPermanentCacheAttribute(
 /// # Safety
 /// `base_address` must have come from `MmMapIoSpace`/`MmMapIoSpaceEx` for
 /// `number_of_bytes` and must not be dereferenced afterwards.
-pub unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_bytes: usize) {
+pub(crate) unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_bytes: usize) {
     // SAFETY: per caller contract.
     unsafe { unmap_physical(base_address.cast(), number_of_bytes) };
 }
@@ -555,7 +553,7 @@ pub unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_byt
 /// [`MmGetPhysicalAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicaladdress):
 /// the physical address `base_address` is mapped to; zero if it is not
 /// mapped. Callable at any IRQL: it takes no lock.
-pub extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 {
+pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 {
     map::physical(base_address as u64).unwrap_or(0) as i64
 }
 
@@ -566,7 +564,7 @@ pub extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 {
 /// the pool or the contiguous-memory routines that is the address the
 /// memory was handed out at. An address that is not RAM has no such
 /// mapping: asking for one stops the system.
-pub extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
+pub(crate) extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
     let pa = physical_address as u64;
     if !super::is_ram(pa, 1) {
         crate::kd::bugcheck(format_args!(

@@ -32,7 +32,7 @@ const IRP_CREATE_OPERATION: u32 = 0x80;
 ///
 /// # Safety
 /// `device` is a live device object. Called at `PASSIVE_LEVEL`.
-pub unsafe fn io_control(
+pub(crate) unsafe fn io_control(
     device: *mut DEVICE_OBJECT,
     code: u32,
     stack_flags: u8,
@@ -114,7 +114,7 @@ pub unsafe fn io_control(
 /// # Safety
 /// `device` is a volume's device object; `guid` is writable for 16
 /// bytes. Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlVolumeDeviceToCorrelationId(
+pub(crate) unsafe extern "C" fn FsRtlVolumeDeviceToCorrelationId(
     device: *mut DEVICE_OBJECT,
     guid: *mut [u8; 16],
 ) -> NTSTATUS {
@@ -140,7 +140,7 @@ pub unsafe extern "C" fn FsRtlVolumeDeviceToCorrelationId(
 ///
 /// # Safety
 /// `irp` is a request; `list` is writable.
-pub unsafe extern "C" fn FsRtlGetEcpListFromIrp(
+pub(crate) unsafe extern "C" fn FsRtlGetEcpListFromIrp(
     irp: *mut IRP,
     list: *mut *mut core::ffi::c_void,
 ) -> NTSTATUS {
@@ -158,14 +158,14 @@ pub unsafe extern "C" fn FsRtlGetEcpListFromIrp(
 /// Windows runs on volumes at start-up (`autochk`) have finished. User
 /// mode tells the kernel; NK runs none, so as on Windows before then,
 /// false.
-pub extern "C" fn FsRtlAreVolumeStartupApplicationsComplete() -> u8 {
+pub(crate) extern "C" fn FsRtlAreVolumeStartupApplicationsComplete() -> u8 {
     0
 }
 
 /// [`FsRtlUpdateDiskCounters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlupdatediskcounters):
 /// per-processor disk I/O byte accounting (no-op in NK; Windows exposes no
 /// reader for these counters).
-pub extern "C" fn FsRtlUpdateDiskCounters(_read: u64, _written: u64) {}
+pub(crate) extern "C" fn FsRtlUpdateDiskCounters(_read: u64, _written: u64) {}
 
 /// `FT_BALANCED_READ_MODE`: a mirrored volume reads from all its members.
 const FT_BALANCED_READ_MODE: u32 = 0x0066_001B;
@@ -177,7 +177,7 @@ const FT_BALANCED_READ_MODE: u32 = 0x0066_001B;
 ///
 /// # Safety
 /// `device` is a live device object. Called at `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlBalanceReads(device: *mut DEVICE_OBJECT) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn FsRtlBalanceReads(device: *mut DEVICE_OBJECT) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe { io_control(device, FT_BALANCED_READ_MODE, 0, &[], 0).0 }
 }
@@ -189,7 +189,7 @@ const SSINFO_FLAGS_ALIGNED: u32 = 0x0000_0003;
 
 /// Windows `FILE_FS_SECTOR_SIZE_INFORMATION` (28 bytes).
 #[repr(C)]
-pub struct FileFsSectorSizeInformation {
+pub(crate) struct FileFsSectorSizeInformation {
     pub logical_bytes_per_sector: u32,
     pub physical_bytes_per_sector_for_atomicity: u32,
     pub physical_bytes_per_sector_for_performance: u32,
@@ -207,7 +207,7 @@ pub struct FileFsSectorSizeInformation {
 ///
 /// # Safety
 /// `device` is a live device object; `sector_size_info` is writable (28 bytes).
-pub unsafe extern "C" fn FsRtlGetSectorSizeInformation(
+pub(crate) unsafe extern "C" fn FsRtlGetSectorSizeInformation(
     device: *mut DEVICE_OBJECT,
     sector_size_info: *mut FileFsSectorSizeInformation,
 ) -> NTSTATUS {

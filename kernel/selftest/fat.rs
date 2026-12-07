@@ -10,7 +10,7 @@ use nk_bootinfo::BootInfo;
 use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["fat.load", "fat.read"],
     run,
     manual: true,
@@ -18,7 +18,7 @@ pub static GROUP: Group = Group {
 
 /// Writing, a scenario of its own: the read-only one proves a mount
 /// changes nothing.
-pub static WRITE: Group = Group {
+pub(super) static WRITE: Group = Group {
     names: &["fat.write"],
     run: run_write,
     manual: true,
@@ -26,7 +26,7 @@ pub static WRITE: Group = Group {
 
 /// Writing left to the lazy writer: a scenario of its own, its image
 /// checked for what only the lazy writer and the shutdown flush write.
-pub static LAZY: Group = Group {
+pub(super) static LAZY: Group = Group {
     names: &["fat.lazy"],
     run: run_lazy,
     manual: true,
@@ -35,7 +35,7 @@ pub static LAZY: Group = Group {
 /// `fastfat.sys` booted alongside `pcw.sys`, `cng.sys` and `ksecdd.sys`,
 /// as on Windows: its reinitialisation routine initialises EFS
 /// (`\EFSInitEvent`) and it mounts and reads `C:`.
-pub static EFS: Group = Group {
+pub(super) static EFS: Group = Group {
     names: &["fat.efs"],
     run: run_efs,
     manual: true,
@@ -44,7 +44,7 @@ pub static EFS: Group = Group {
 /// Disk-backed paging file (`NtCreatePagingFile`) over live `fastfat.sys`,
 /// proving anonymous private page swap-out, RAM reclamation, demand swap-in,
 /// and `FsRtlIsPagingFile`.
-pub static PAGEFILE: Group = Group {
+pub(super) static PAGEFILE: Group = Group {
     names: &["fat.pagefile"],
     run: run_pagefile,
     manual: true,
@@ -54,7 +54,7 @@ pub static PAGEFILE: Group = Group {
 /// grant/break/ack, directory change notification (`NtNotifyChangeDirectoryFile`),
 /// blocking byte-range lock wait + unlock wakeup, stack-overflow worker threads,
 /// and `KeAllocateCalloutStackEx` + >32 KiB callout stack expansion.
-pub static FSRTL: Group = Group {
+pub(super) static FSRTL: Group = Group {
     names: &["fat.fsrtl"],
     run: run_fsrtl,
     manual: true,
@@ -64,7 +64,7 @@ pub static FSRTL: Group = Group {
 /// demand-start (`Start = 3`). First open of `C:\hello.txt` triggers
 /// `STATUS_FS_DRIVER_REQUIRED` -> `IRP_MN_LOAD_FILE_SYSTEM` -> `ZwLoadDriver`
 /// for `Fastfat`, mounting `C:` and reading `hello.txt`.
-pub static FSREC: Group = Group {
+pub(super) static FSREC: Group = Group {
     names: &["fat.fsrec"],
     run: run_fsrec,
     manual: true,
@@ -73,14 +73,14 @@ pub static FSREC: Group = Group {
 /// Live CLFS + KTM proof: boots unmodified Microsoft `clfs.sys`, `fltmgr.sys`,
 /// and `fastfat.sys`, verifies `clfs.sys` initialized, and exercises real KTM
 /// 2PC commit, vote-abort rollback, RM callbacks, and polling notifications.
-pub static CLFS_KTM: Group = Group {
+pub(super) static CLFS_KTM: Group = Group {
     names: &["fat.clfs_ktm"],
     run: run_clfs_ktm,
     manual: true,
 };
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[
+pub(super) static GROUPS: &[&Group] = &[
     &GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL, &FSREC, &CLFS_KTM,
 ];
 

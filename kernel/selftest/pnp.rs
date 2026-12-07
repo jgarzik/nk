@@ -31,7 +31,7 @@ use nk_ntabi::status::*;
 use nk_pnp::ids;
 use nk_pnp::resources::*;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "pnp.root",
         "pnp.hal-device",
@@ -53,7 +53,7 @@ pub static GROUP: Group = Group {
     manual: false,
 };
 
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 const BUS: &str = "NkPnpBus";
 const FUNCTION: &str = "NkPnpFn";

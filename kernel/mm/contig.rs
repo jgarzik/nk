@@ -21,7 +21,7 @@ const TAG: u32 = u32::from_le_bytes(*b"MmCm");
 /// `bytes` bytes of contiguous memory whose every byte has a physical
 /// address in `lowest..=highest`, not crossing a multiple of `boundary`
 /// (0: no boundary). Null if there is no such run free.
-pub fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *mut u8 {
+pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *mut u8 {
     match Within::bytes(lowest, highest, boundary, PAGE_SIZE as u64) {
         Some(within) if bytes != 0 => pool::alloc_contiguous(bytes, TAG, &within),
         _ => core::ptr::null_mut(),
@@ -33,7 +33,7 @@ pub fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *mut u8 
 /// # Safety
 /// `base` must be a live allocation from [`alloc`] that has not been freed and
 /// has no remaining live references or DMA accesses.
-pub unsafe fn free(base: *mut u8) {
+pub(crate) unsafe fn free(base: *mut u8) {
     // SAFETY: per the contract.
     if unsafe { pool::free(base) }.is_err() {
         crate::kd::bugcheck(format_args!(
@@ -46,7 +46,7 @@ pub unsafe fn free(base: *mut u8) {
 /// `protect` is `PAGE_READWRITE`, alone or with a caching modifier; an
 /// executable protection, or one that is not a protection, gets null.
 /// NK has one node: the preferred node is not looked at.
-pub extern "C" fn MmAllocateContiguousNodeMemory(
+pub(crate) extern "C" fn MmAllocateContiguousNodeMemory(
     number_of_bytes: usize,
     lowest_acceptable_address: i64,
     highest_acceptable_address: i64,
@@ -74,7 +74,7 @@ pub extern "C" fn MmAllocateContiguousNodeMemory(
 
 /// [`MmAllocateContiguousMemorySpecifyCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemoryspecifycache).
 /// A caching type that is not one gets null.
-pub extern "C" fn MmAllocateContiguousMemorySpecifyCache(
+pub(crate) extern "C" fn MmAllocateContiguousMemorySpecifyCache(
     number_of_bytes: usize,
     lowest_acceptable_address: i64,
     highest_acceptable_address: i64,
@@ -98,7 +98,7 @@ pub extern "C" fn MmAllocateContiguousMemorySpecifyCache(
 /// # Safety
 /// `base_address` was returned by `MmAllocateContiguousMemory*` and is no
 /// longer referenced by the CPU or any DMA master.
-pub unsafe extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
+pub(crate) unsafe extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
     // SAFETY: per caller contract.
     unsafe { free(base_address.cast()) };
 }
@@ -109,7 +109,7 @@ pub unsafe extern "C" fn MmFreeContiguousMemory(base_address: *mut c_void) {
 /// # Safety
 /// `base_address` was returned by `MmAllocateContiguousMemory*` and is no
 /// longer referenced by the CPU or any DMA master.
-pub unsafe extern "C" fn MmFreeContiguousMemorySpecifyCache(
+pub(crate) unsafe extern "C" fn MmFreeContiguousMemorySpecifyCache(
     base_address: *mut c_void,
     _number_of_bytes: usize,
     _cache_type: u32,
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn MmFreeContiguousMemorySpecifyCache(
 /// [`MmAllocateNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatenoncachedmemory):
 /// allocate physically contiguous whole pages mapped uncached (`Prot::DEVICE`)
 /// into dynamic kernel address space.
-pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_void {
+pub(crate) extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_void {
     if number_of_bytes == 0 {
         return core::ptr::null_mut();
     }
@@ -129,19 +129,13 @@ pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_vo
     let Some(frames) = super::OwnedFrames::alloc(pages) else {
         return core::ptr::null_mut();
     };
-    let Some(va) = super::map::alloc_va(pages) else {
+    let Some(mapping) =
+        super::map::KernelMapping::map_contiguous(frames.pa(), pages, nk_mm::pt::Prot::DEVICE)
+    else {
         return core::ptr::null_mut();
     };
-    if super::map::map(va, frames.pa(), pages, nk_mm::pt::Prot::DEVICE).is_err() {
-        // SAFETY: freshly reserved VA that failed mapping.
-        unsafe {
-            super::map::unmap(va, pages);
-            super::map::free_va(va, pages);
-        }
-        return core::ptr::null_mut();
-    }
     frames.into_pa();
-    va as *mut c_void
+    mapping.into_raw() as *mut c_void
 }
 
 /// [`MmFreeNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreenoncachedmemory):
@@ -149,7 +143,10 @@ pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_vo
 ///
 /// # Safety
 /// `base_address` and `number_of_bytes` match a live `MmAllocateNonCachedMemory` call.
-pub unsafe extern "C" fn MmFreeNonCachedMemory(base_address: *mut c_void, number_of_bytes: usize) {
+pub(crate) unsafe extern "C" fn MmFreeNonCachedMemory(
+    base_address: *mut c_void,
+    number_of_bytes: usize,
+) {
     if base_address.is_null() || number_of_bytes == 0 {
         return;
     }

@@ -93,7 +93,7 @@ fn finish_in_flight_expiry(flags: &AtomicU8) -> bool {
 }
 
 /// One processor's pending timers.
-pub struct Table {
+pub(crate) struct Table {
     buckets: SpinLock<TimerBuckets>,
     /// The earliest due time in each bucket, `u64::MAX` when empty: what
     /// the clock tick reads.
@@ -107,7 +107,7 @@ pub struct Table {
 }
 
 impl Table {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             buckets: SpinLock::new(Rank::TimerTable, TimerBuckets::new()),
             earliest: [const { AtomicU64::new(u64::MAX) }; TIMER_BUCKETS],
@@ -237,7 +237,7 @@ unsafe fn fire(timer_dpc: *mut KDPC) {
 
 /// Called from the clock tick: if a timer of this processor is due,
 /// queue the DPC that expires them.
-pub fn tick(now: u64) {
+pub(crate) fn tick(now: u64) {
     let table = arch::percpu().timers();
     let checked = table.checked.load(Ordering::Relaxed);
     if hands_to_check(checked, ticks_in(now))
@@ -327,7 +327,7 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
 ///
 /// # Safety
 /// `timer` points to a live `KTIMER`.
-pub unsafe fn pending(timer: *mut KTIMER) -> bool {
+pub(crate) unsafe fn pending(timer: *mut KTIMER) -> bool {
     // SAFETY: per the contract.
     unsafe { misc_flags(timer) }.load(Ordering::Acquire)
         & (TIMER_INSERTED | TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK)
@@ -350,7 +350,7 @@ pub unsafe fn pending(timer: *mut KTIMER) -> bool {
 ///
 /// # Safety
 /// `timer` is a live `KTIMER` with no DPC, which nothing else sets.
-pub unsafe fn cancel_and_settle(timer: *mut KTIMER) {
+pub(crate) unsafe fn cancel_and_settle(timer: *mut KTIMER) {
     // SAFETY: per the contract; `KeCancelTimer` now waits out any in-flight
     // expiry (`TIMER_EXPIRED`) before returning.
     unsafe {
@@ -364,7 +364,7 @@ pub unsafe fn cancel_and_settle(timer: *mut KTIMER) {
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
-pub unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32) {
+pub(crate) unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32) {
     let kind = if timer_type == 0 {
         TIMER_NOTIFICATION_OBJECT
     } else {
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
-pub unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
+pub(crate) unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
     // SAFETY: per the contract.
     unsafe { KeInitializeTimerEx(timer, 0) };
 }
@@ -416,7 +416,7 @@ pub unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
 /// `timer` was set up by `KeInitializeTimer` and stays valid while it is
 /// pending; `timer_dpc` is null or an initialised `KDPC` that stays valid
 /// as long as the timer can fire.
-pub unsafe extern "C" fn KeSetTimerEx(
+pub(crate) unsafe extern "C" fn KeSetTimerEx(
     timer: *mut KTIMER,
     due_time: i64,
     period: i32,
@@ -470,7 +470,7 @@ pub unsafe extern "C" fn KeSetTimerEx(
 
 /// Check whether any active timer on any online processor has a DPC routine
 /// pointing into `[base, end)` (driver-unload sweep).
-pub fn check_range_unused(base: u64, end: u64) -> usize {
+pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
     let online = super::smp::online();
     for cpu in 0..u64::BITS as usize {
@@ -508,7 +508,7 @@ pub fn check_range_unused(base: u64, end: u64) -> usize {
 ///
 /// # Safety
 /// As `KeSetTimerEx`.
-pub unsafe extern "C" fn KeSetCoalescableTimer(
+pub(crate) unsafe extern "C" fn KeSetCoalescableTimer(
     timer: *mut KTIMER,
     due_time: i64,
     period: u32,
@@ -523,7 +523,11 @@ pub unsafe extern "C" fn KeSetCoalescableTimer(
 ///
 /// # Safety
 /// As `KeSetTimerEx`.
-pub unsafe extern "C" fn KeSetTimer(timer: *mut KTIMER, due_time: i64, timer_dpc: *mut KDPC) -> u8 {
+pub(crate) unsafe extern "C" fn KeSetTimer(
+    timer: *mut KTIMER,
+    due_time: i64,
+    timer_dpc: *mut KDPC,
+) -> u8 {
     // SAFETY: per the contract.
     unsafe { KeSetTimerEx(timer, due_time, 0, timer_dpc) }
 }
@@ -536,7 +540,7 @@ pub unsafe extern "C" fn KeSetTimer(timer: *mut KTIMER, due_time: i64, timer_dpc
 ///
 /// # Safety
 /// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
-pub unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
+pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
     // SAFETY: per the contract. Checking `TIMER_EXPIRED` while holding
     // `lock(timer)` guarantees we observe any expiry that already cleared
     // `TIMER_INSERTED` (or re-armed a periodic timer) and has not yet
@@ -568,7 +572,7 @@ pub unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
 ///
 /// # Safety
 /// `timer` is a live `KTIMER`.
-pub unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
+pub(crate) unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
     // SAFETY: per the contract.
     u8::from(unsafe { object::read_signal(&raw const (*timer).Header) } != 0)
 }
@@ -663,7 +667,7 @@ mod embedded_tests {
 
     /// A timer fires once, never before its time and not long after, for a
     /// spread of delays around the tick length. Returns the delays tried.
-    pub fn never_early_test() -> Result<u32, &'static str> {
+    pub(crate) fn never_early_test() -> Result<u32, &'static str> {
         let delays = [1, 5, 15, 16, 17, 31, 47, 100];
         for &ms in &delays {
             prepare();
@@ -711,7 +715,7 @@ mod embedded_tests {
 
     /// Two timers a whole turn of the table apart share a bucket. When the
     /// first is due the second, four seconds off, must stay where it is.
-    pub fn shared_bucket_test() -> Result<(), &'static str> {
+    pub(crate) fn shared_bucket_test() -> Result<(), &'static str> {
         use nk_ke::TIMER_BUCKETS;
         let second = SECOND.0.get().cast::<KTIMER>();
         // SAFETY: the offset of the second field of the static pair.
@@ -746,7 +750,7 @@ mod embedded_tests {
 
     /// Cancelling stops a timer; setting a pending timer replaces its due
     /// time; a system time in the past, or no delay, fires at once.
-    pub fn cancel_test() -> Result<(), &'static str> {
+    pub(crate) fn cancel_test() -> Result<(), &'static str> {
         prepare();
         set(in_ms(30), 0);
         if !cancel() || cancel() {
@@ -793,7 +797,7 @@ mod embedded_tests {
 
     /// A periodic timer fires again and again, no oftener than its period
     /// allows, until cancelled. Returns the firings in half a second.
-    pub fn periodic_test() -> Result<u32, &'static str> {
+    pub(crate) fn periodic_test() -> Result<u32, &'static str> {
         prepare();
         // Period 20 ms: 25 firings in 500 ms, less what tick rounding costs.
         set(in_ms(20), 20);
@@ -823,7 +827,7 @@ mod embedded_tests {
     }
 
     /// A timer's DPC may set the timer again. Returns the firings.
-    pub fn chain_test() -> Result<u32, &'static str> {
+    pub(crate) fn chain_test() -> Result<u32, &'static str> {
         prepare();
         CHAIN.store(5, Ordering::Relaxed);
         set(in_ms(1), 0);
@@ -876,7 +880,7 @@ mod embedded_tests {
 
     /// A timer set on another processor fires there, and can be cancelled
     /// from here. Returns the processor used.
-    pub fn other_cpu_test() -> Result<u32, &'static str> {
+    pub(crate) fn other_cpu_test() -> Result<u32, &'static str> {
         let target = super::super::smp::online_count() as u32 - 1;
         prepare();
         if !set_on(target as usize, 20) {
@@ -898,7 +902,7 @@ mod embedded_tests {
     /// on another processor with a short deadline, cancel it via
     /// `KeCancelTimer`, and immediately poison its storage; verify no late
     /// expiry write corrupts the poisoned bytes.
-    pub fn cancel_race_test() -> Result<u32, &'static str> {
+    pub(crate) fn cancel_race_test() -> Result<u32, &'static str> {
         const ROUNDS: u32 = 40;
         let target = super::super::smp::online_count().saturating_sub(1);
         static RACE_ARMED: AtomicU32 = AtomicU32::new(0);
@@ -962,4 +966,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -30,7 +30,7 @@ const SERVICES: &str = "Machine\\System\\CurrentControlSet\\Services";
 /// and its table is empty, so that is the answer for every disk, as on
 /// Windows with such a loader, and no name is made.
 #[allow(non_snake_case)]
-pub extern "C" fn IoCreateArcName(_device: *mut nk_ntabi::io::DEVICE_OBJECT) -> NTSTATUS {
+pub(crate) extern "C" fn IoCreateArcName(_device: *mut nk_ntabi::io::DEVICE_OBJECT) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }
 
@@ -51,7 +51,9 @@ const BOOT_DISK_HEADER: usize = 4;
 /// # Safety
 /// `information` is writable.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn IoGetBootDiskInformationLite(information: *mut *mut u8) -> NTSTATUS {
+pub(crate) unsafe extern "C" fn IoGetBootDiskInformationLite(
+    information: *mut *mut u8,
+) -> NTSTATUS {
     if STARTED.is_initialized() {
         return STATUS_TOO_LATE;
     }
@@ -83,7 +85,7 @@ const DEMAND_START: u32 = 3;
 const ERROR_NORMAL: u32 = 1;
 
 #[derive(Debug)]
-pub enum ServiceError {
+pub(crate) enum ServiceError {
     /// The service has no key, or its `ImagePath` names no file.
     NoKey,
     /// The image the key names is not among the boot files.
@@ -100,7 +102,7 @@ impl ServiceError {
     /// reference Windows (`doc/design/image.md`, Exports): a driver that is
     /// running already, and what `LoadError::status` names. A service
     /// without a key or without its file is not found.
-    pub fn status(&self) -> NTSTATUS {
+    pub(crate) fn status(&self) -> NTSTATUS {
         match self {
             Self::NoKey | Self::NoImage(_) => STATUS_OBJECT_NAME_NOT_FOUND,
             Self::Running => STATUS_IMAGE_ALREADY_LOADED,
@@ -117,7 +119,7 @@ fn key(name: &str) -> String {
 #[cfg(feature = "selftest")]
 /// Make the key of the demand-start driver service `name`, whose image
 /// is the boot file `file`. An existing key is given the same values.
-pub fn create(name: &str, file: &str) -> Result<(), ServiceError> {
+pub(crate) fn create(name: &str, file: &str) -> Result<(), ServiceError> {
     let path: Vec<u8> = format!("\\SystemRoot\\System32\\drivers\\{file}")
         .encode_utf16()
         .chain([0])
@@ -176,19 +178,19 @@ fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
 }
 
 /// The boot file basename that is the image of the service `name`.
-pub fn image(name: &str) -> Result<String, ServiceError> {
+pub(crate) fn image(name: &str) -> Result<String, ServiceError> {
     image_spec(name).map(|(_, file)| file)
 }
 
 #[cfg(feature = "selftest")]
 /// Whether the driver of the service `name` is running.
-pub fn running(name: &str) -> bool {
+pub(crate) fn running(name: &str) -> bool {
     driver::running(name).is_some()
 }
 
 /// Start the driver of the service `name`: find its image ([`image_spec`]),
 /// load it and run its entry point.
-pub fn start(name: &str) -> Result<*mut DRIVER_OBJECT, ServiceError> {
+pub(crate) fn start(name: &str) -> Result<*mut DRIVER_OBJECT, ServiceError> {
     start_as(name, false)
 }
 
@@ -249,7 +251,7 @@ fn start_service_list(services: &[(String, u32)], boot: bool) -> Result<(), &'st
 /// `Start=1` system drivers directly from `\SystemRoot` (honoring `ImagePath`,
 /// including `DriverStore\FileRepository\...`). Legacy `\NK\drivers` images
 /// keep the single-pass boot order before any volume is mounted.
-pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
+pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     if info.is_flat() {
         let phase0 = cm::boot_start_phase(0)?;
         start_service_list(&phase0, true)?;
@@ -363,7 +365,7 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
 }
 
 /// Stop the service `name`: have its driver unload, and free it.
-pub fn stop(name: &str) -> Result<(), &'static str> {
+pub(crate) fn stop(name: &str) -> Result<(), &'static str> {
     driver::unload(driver::claim_unload(name)?)
 }
 
@@ -429,7 +431,7 @@ fn require_load_driver_privilege(rq: &Requestor<'_>) -> Result<(), NTSTATUS> {
 /// what the namespace or the registry says of it, as Windows' routine
 /// fails with the status of opening the key. A kernel-mode caller
 /// needs no privilege; a user-mode caller must hold `SeLoadDriverPrivilege`.
-pub fn load_driver(
+pub(crate) fn load_driver(
     rq: &Requestor<'_>,
     driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> NtResult {
@@ -447,7 +449,7 @@ pub fn load_driver(
 /// [`ZwUnloadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunloaddriver):
 /// unload the driver whose service key `driver_service_name` names.
 /// A user-mode caller must hold `SeLoadDriverPrivilege`.
-pub fn unload_driver(
+pub(crate) fn unload_driver(
     rq: &Requestor<'_>,
     driver_service_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
 ) -> NtResult {

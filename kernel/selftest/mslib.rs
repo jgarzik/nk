@@ -12,7 +12,7 @@ use crate::ldr::{self, TestImporter};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &["ms.wpprecorder", "ms.wmilib", "ms.msrpc"],
     run,
     manual: false,
@@ -55,7 +55,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     report(r, "ms.msrpc", "msrpc.sys");
 }
 
-pub static KDCOM: Group = Group {
+pub(super) static KDCOM: Group = Group {
     names: &["ms.kdcom"],
     run: run_kdcom,
     manual: true,
@@ -94,4 +94,4 @@ fn run_kdcom(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &KDCOM];
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &KDCOM];

@@ -58,13 +58,13 @@ use crate::arch::USER_ROOT_SLOTS;
 /// Windows' `VirtualLock` contract: repeated locks require only one unlock), while
 /// system locks (`MAP_SYSTEM`) track an explicit count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PageLockState {
+pub(crate) struct PageLockState {
     pub process: bool,
     pub system_count: u32,
 }
 
 impl PageLockState {
-    pub fn is_locked(self) -> bool {
+    pub(crate) fn is_locked(self) -> bool {
         self.process || self.system_count > 0
     }
 }
@@ -75,7 +75,7 @@ const MAX_SECURED_RANGES: usize = 4096;
 /// Pre-allocated per-VAD bitmap for `MEM_WRITE_WATCH` dirty-page tracking.
 /// Allocated once when the VAD is created so page faults and
 /// working-set trims record dirty pages in O(1) with zero heap allocation.
-pub struct WriteWatchBitmap {
+pub(crate) struct WriteWatchBitmap {
     base: u64,
     pages: usize,
     words: Vec<u64>,
@@ -83,7 +83,7 @@ pub struct WriteWatchBitmap {
 
 impl WriteWatchBitmap {
     /// Fallibly allocate a zeroed bitmap covering `[start, end)`.
-    pub fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
+    pub(crate) fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
         let pages = ((end.saturating_sub(start)) / PAGE_SIZE as u64) as usize;
         let nwords = pages.div_ceil(64);
         let mut words = crate::rt::try_vec_with_capacity::<u64>(nwords)?;
@@ -97,7 +97,7 @@ impl WriteWatchBitmap {
 
     /// Record a write to `page` (O(1), zero heap allocation).
     #[inline]
-    pub fn mark(&mut self, page: u64) {
+    pub(crate) fn mark(&mut self, page: u64) {
         if page < self.base {
             return;
         }
@@ -108,7 +108,7 @@ impl WriteWatchBitmap {
     }
 
     /// Clear recorded writes in `[start, end)` (zero heap allocation).
-    pub fn clear_range(&mut self, start: u64, end: u64) {
+    pub(crate) fn clear_range(&mut self, start: u64, end: u64) {
         let lo = start.max(self.base);
         let hi = end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
         if lo >= hi {
@@ -123,7 +123,7 @@ impl WriteWatchBitmap {
 
     /// Collect up to `limit` dirty page addresses in `[start, end)` in ascending
     /// order, optionally clearing each collected bit when `reset` is true.
-    pub fn collect(
+    pub(crate) fn collect(
         &mut self,
         start: u64,
         end: u64,
@@ -179,7 +179,7 @@ impl WriteWatchBitmap {
 
     /// Fallibly slice `[new_start, new_end)` into a fresh bitmap when partial
     /// `MEM_RELEASE` splits a `MEM_WRITE_WATCH` VAD.
-    pub fn try_slice(
+    pub(crate) fn try_slice(
         &self,
         new_start: u64,
         new_end: u64,
@@ -200,20 +200,46 @@ impl WriteWatchBitmap {
     }
 }
 
-/// A VAD detached from an [`AddressSpace`] together with its owned section
-/// reference (when `VadKind::Mapped`). Non-`Copy` so teardown
-/// ([`super::view::unmap_vad_finish`]) consumes ownership once and cannot
-/// double-dereference or use a stale section pointer.
-pub struct DetachedVad {
-    pub vad: nk_mm::vad::Vad,
-    pub section: Option<crate::ob::object::ObRef<super::section::Section>>,
+/// A mapped section view detached from an [`AddressSpace`] after its leaf PTEs
+/// have been cleared and shot down. Owns the view's counted [`Section`]
+/// reference and MUST be consumed by [`DetachedView::finish`] after releasing
+/// [`AddressSpace::lock`]; dropping it unfinished bugchecks so control-area
+/// view counts can never leak.
+#[must_use = "call DetachedView::finish after releasing AddressSpace::lock"]
+pub(crate) struct DetachedView {
+    vad: nk_mm::vad::Vad,
+    section: Option<crate::ob::object::ObRef<super::section::Section>>,
+}
+
+impl DetachedView {
+    /// Complete teardown of this detached mapped view after releasing
+    /// [`AddressSpace::lock`]: decrement `ControlArea` / `ImageControlArea`
+    /// view counts and drop the view's owned `ObRef<Section>`.
+    pub(crate) fn finish(mut self) {
+        if let Some(section) = self.section.take() {
+            super::view::finish_detached_view(self.vad, section);
+        }
+    }
+}
+
+impl Drop for DetachedView {
+    fn drop(&mut self) {
+        if self.section.is_some() {
+            crate::kd::bugcheck(format_args!(
+                "0x0000001A MEMORY_MANAGEMENT: DetachedView dropped without finish ({:#x}..{:#x})",
+                self.vad.start, self.vad.end
+            ));
+        }
+    }
 }
 
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
-pub struct AddressSpaceInner {
+pub(crate) struct AddressSpaceInner {
     /// Physical address of the owning address space's root page table (immutable).
     root: u64,
-    pub vads: VadTree,
+    /// User VAD tree; private so every structural edit maintains the
+    /// `mapped_sections` / `VadKind::Mapped` bijection.
+    vads: VadTree,
     /// Owned section references for every `VadKind::Mapped` VAD in `vads`,
     /// keyed by `vad.start`.
     mapped_sections: BTreeMap<u64, crate::ob::object::ObRef<super::section::Section>>,
@@ -237,75 +263,202 @@ pub struct AddressSpaceInner {
 
 impl AddressSpaceInner {
     /// Physical address of this address space's root page table.
-    pub fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> u64 {
         self.root
     }
 
     /// Borrow the owned [`Section`](super::section::Section) backing the mapped
     /// VAD at `vad_start`, tied to the lifetime of this lock guard.
-    pub fn section_of(&self, vad_start: u64) -> Option<&super::section::Section> {
+    pub(crate) fn section_of(&self, vad_start: u64) -> Option<&super::section::Section> {
         self.mapped_sections.get(&vad_start).map(|r| &**r)
     }
 
     /// Clone a counted reference to the [`Section`](super::section::Section)
     /// backing the mapped VAD at `vad_start` so callers can drop the lock
     /// safely before performing blocking I/O.
-    pub fn section_ref_of(
+    pub(crate) fn section_ref_of(
         &self,
         vad_start: u64,
     ) -> Option<crate::ob::object::ObRef<super::section::Section>> {
         self.mapped_sections.get(&vad_start).cloned()
     }
 
+    /// True if `vad_start` is backed by the exact same `Section` object as
+    /// `other` (pointer-identity check using [`ObRef::ptr_eq`] while both
+    /// references are alive, preventing ABA on address reuse).
+    pub(crate) fn has_same_section(
+        &self,
+        vad_start: u64,
+        other: &crate::ob::object::ObRef<super::section::Section>,
+    ) -> bool {
+        self.mapped_sections
+            .get(&vad_start)
+            .is_some_and(|cur| cur.ptr_eq(other))
+    }
+
+    /// Number of VADs currently in this address space.
+    pub(crate) fn vad_len(&self) -> usize {
+        self.vads.len()
+    }
+
+    /// Find the VAD containing `va`, if any.
+    pub(crate) fn vad_containing(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+        self.vads.find_containing(va)
+    }
+
+    /// Find the first VAD whose `start >= va`.
+    pub(crate) fn vad_next(&self, va: u64) -> Option<&nk_mm::vad::Vad> {
+        self.vads.find_next(va)
+    }
+
+    /// True if `[start, end)` overlaps any existing VAD or the reserved
+    /// `KUSER_SHARED_DATA` window.
+    pub(crate) fn vad_overlaps(&self, start: u64, end: u64) -> bool {
+        self.vads.overlaps(start, end)
+    }
+
+    /// Find a free aligned gap of `size` bytes within `[min_va, max_va]`.
+    pub(crate) fn vad_find_gap(
+        &self,
+        size: u64,
+        align: u64,
+        top_down: bool,
+        min_va: u64,
+        max_va: u64,
+    ) -> Option<u64> {
+        self.vads.find_gap(size, align, top_down, min_va, max_va)
+    }
+
+    /// Iterate over all VADs in ascending start-VA order.
+    pub(crate) fn vad_iter(&self) -> impl Iterator<Item = &nk_mm::vad::Vad> {
+        self.vads.iter()
+    }
+
+    /// Fallibly reserve space for `additional` extra VAD entries.
+    pub(crate) fn vad_try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), nk_mm::vad::VadError> {
+        self.vads.try_reserve(additional)
+    }
+
+    /// Mark the VAD containing `va` as lazily whole-committed.
+    pub(crate) fn commit_whole_vad(&mut self, va: u64, protect: u32, committed_pages: u64) -> bool {
+        self.vads.commit_whole(va, protect, committed_pages)
+    }
+
+    /// Mark the VAD containing `va` as fully decommitted (reserved only).
+    pub(crate) fn decommit_whole_vad(&mut self, va: u64) -> bool {
+        self.vads.decommit_whole(va)
+    }
+
+    /// Increment `committed_pages` on the VAD containing `va` by `delta`.
+    pub(crate) fn add_vad_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        self.vads.add_committed_pages(va, delta)
+    }
+
+    /// Decrement `committed_pages` on the VAD containing `va` by `delta`.
+    pub(crate) fn sub_vad_committed_pages(&mut self, va: u64, delta: u64) -> bool {
+        self.vads.sub_committed_pages(va, delta)
+    }
+
+    /// Insert a `VadKind::Private` VAD into this address space.
+    pub(crate) fn insert_private(
+        &mut self,
+        vad: nk_mm::vad::Vad,
+    ) -> Result<u64, nk_mm::vad::VadError> {
+        debug_assert!(matches!(vad.kind, VadKind::Private));
+        if !matches!(vad.kind, VadKind::Private) {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
+        self.vads.insert_with_gen(vad)
+    }
+
+    /// Remove a `VadKind::Private` VAD starting at `start`.
+    pub(crate) fn remove_private(&mut self, start: u64) -> Option<nk_mm::vad::Vad> {
+        if !matches!(self.vads.get(start)?.kind, VadKind::Private) {
+            return None;
+        }
+        debug_assert!(!self.mapped_sections.contains_key(&start));
+        self.vads.remove(start)
+    }
+
+    /// Split/release `[release_start, release_end)` from the `VadKind::Private`
+    /// VAD starting at `vad_start`, keeping any surviving prefix and/or suffix.
+    pub(crate) fn split_private(
+        &mut self,
+        vad_start: u64,
+        release_start: u64,
+        release_end: u64,
+        prefix_committed: u64,
+        suffix_committed: u64,
+    ) -> Result<(), nk_mm::vad::VadError> {
+        if !self
+            .vads
+            .get(vad_start)
+            .is_some_and(|v| matches!(v.kind, VadKind::Private))
+        {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
+        debug_assert!(!self.mapped_sections.contains_key(&vad_start));
+        self.vads.split_release(
+            vad_start,
+            release_start,
+            release_end,
+            prefix_committed,
+            suffix_committed,
+        )
+    }
+
     /// Insert a `VadKind::Mapped` VAD together with its owned section reference,
     /// returning the unique monotonic [`nk_mm::vad::Vad::generation`] assigned
     /// to the VAD.
-    pub fn insert_mapped_vad(
+    pub(crate) fn insert_mapped(
         &mut self,
         vad: nk_mm::vad::Vad,
         section: crate::ob::object::ObRef<super::section::Section>,
     ) -> Result<u64, nk_mm::vad::VadError> {
+        debug_assert!(matches!(vad.kind, VadKind::Mapped { .. }));
+        if !matches!(vad.kind, VadKind::Mapped { .. }) {
+            return Err(nk_mm::vad::VadError::BadRange);
+        }
         let generation = self.vads.insert_with_gen(vad)?;
         self.mapped_sections.insert(vad.start, section);
         Ok(generation)
     }
 
-    /// Remove the VAD starting at `start` along with its owned section
-    /// reference (if mapped), returning a non-`Copy` [`DetachedVad`].
-    pub fn remove_mapped_vad(&mut self, start: u64) -> Option<DetachedVad> {
+    /// Detach the `VadKind::Mapped` VAD starting at `start`, clear and flush
+    /// all of its leaf PTEs while `AddressSpace::lock` is held, and return a
+    /// `#[must_use]` [`DetachedView`] whose [`DetachedView::finish`] must be
+    /// called after dropping the lock.
+    pub(crate) fn detach_mapped(&mut self, start: u64, flush_tlb: bool) -> Option<DetachedView> {
+        if !matches!(self.vads.get(start)?.kind, VadKind::Mapped { .. }) {
+            return None;
+        }
         let vad = self.vads.remove(start)?;
-        let section = self.mapped_sections.remove(&start);
-        Some(DetachedVad { vad, section })
-    }
-
-    /// Drain every VAD and its owned section reference (if mapped) for address-
-    /// space teardown.
-    pub fn drain_all_vads(&mut self) -> Vec<DetachedVad> {
-        let vads = self.vads.drain_all();
-        let mut sections = core::mem::take(&mut self.mapped_sections);
-        vads.into_iter()
-            .map(|vad| {
-                let section = sections.remove(&vad.start);
-                DetachedVad { vad, section }
-            })
-            .collect()
+        let section = self.mapped_sections.remove(&start)?;
+        super::view::unmap_vad_ptes(self, vad, &section, flush_tlb);
+        Some(DetachedView {
+            vad,
+            section: Some(section),
+        })
     }
 
     /// Read the raw leaf PTE for low-half `va`.
-    pub fn read_pte(&self, va: u64) -> u64 {
+    pub(crate) fn read_pte(&self, va: u64) -> u64 {
         debug_assert!(va >> 63 == 0);
         read_leaf_raw(self.root, va)
     }
 
     /// Ensure all intermediate user page tables exist for low-half `va` without
     /// modifying the leaf PTE.
-    pub fn ensure_pt(&mut self, va: u64) -> Result<(), MapError> {
+    pub(crate) fn ensure_pt(&mut self, va: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
         ensure_leaf_table(self.root, va)
     }
 
     /// Write raw leaf PTE `entry` for low-half `va`.
-    pub fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
+    pub(crate) fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
         write_leaf_raw(self.root, va, entry)
     }
@@ -313,7 +466,7 @@ impl AddressSpaceInner {
     /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
     /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
     /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
+    pub(crate) fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
         debug_assert!(va >> 63 == 0);
         leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
     }
@@ -321,7 +474,7 @@ impl AddressSpaceInner {
     /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
     /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
     /// Returns the previous raw PTE if the leaf table exists.
-    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
+    pub(crate) fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
         debug_assert!(va >> 63 == 0);
         leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
     }
@@ -332,7 +485,7 @@ impl AddressSpaceInner {
     /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
     /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
     /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
-    pub fn replace_pte_bbm(&mut self, va: u64, new: u64) -> Option<(u64, bool)> {
+    pub(crate) fn replace_pte_bbm(&mut self, va: u64, new: u64) -> Option<(u64, bool)> {
         debug_assert!(va >> 63 == 0);
         let slot = leaf_atomic(self.root, va)?;
         let arch_pt = arch::pt_arch();
@@ -353,7 +506,12 @@ impl AddressSpaceInner {
     /// Visit every non-zero leaf PTE in low-half `[start, end)`, skipping
     /// absent PML4/PDPT/PD subtrees in O(1). Stops early if `f(va, slot)`
     /// returns `false`.
-    pub fn walk_ptes(&self, start: u64, end: u64, mut f: impl FnMut(u64, &AtomicU64) -> bool) {
+    pub(crate) fn walk_ptes(
+        &self,
+        start: u64,
+        end: u64,
+        mut f: impl FnMut(u64, &AtomicU64) -> bool,
+    ) {
         if self.root == 0 || start >= end {
             return;
         }
@@ -365,7 +523,7 @@ impl AddressSpaceInner {
     /// Walk every non-zero leaf PTE in low-half `[start, end)` while passing a
     /// mutable reference to the write-watch bitmap for `vad_start` (if any),
     /// enabling O(1) dirty-bit harvesting without extra allocation.
-    pub fn walk_ptes_with_write_watch(
+    pub(crate) fn walk_ptes_with_write_watch(
         &mut self,
         vad_start: u64,
         start: u64,
@@ -386,7 +544,7 @@ impl AddressSpaceInner {
 
     /// Return the first virtual address in `[start, end)` whose leaf PTE is
     /// non-zero, skipping absent page-table subtrees in O(1).
-    pub fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
+    pub(crate) fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
         let mut found = None;
         self.walk_ptes(start, end, |va, _| {
             found = Some(va);
@@ -398,7 +556,7 @@ impl AddressSpaceInner {
     /// Atomically swap every non-zero leaf PTE in low-half `[start, end)` to
     /// `0`, skipping absent subtrees in O(1), and invoke `on_old(va, old_raw)`
     /// for each non-zero entry cleared.
-    pub fn clear_range(&mut self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
+    pub(crate) fn clear_range(&mut self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
         self.walk_ptes(start, end, |va, slot| {
             let old = slot.swap(0, Ordering::AcqRel);
             if old != 0 {
@@ -412,7 +570,7 @@ impl AddressSpaceInner {
     /// (PT/PD/PDPT) touching `[start, end)`. When `flush_tlb` is true, shoots
     /// down cached paging-structure entries across CPUs BEFORE freeing detached
     /// table frames.
-    pub fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
+    pub(crate) fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
         if self.root == 0 || start >= end {
             return;
         }
@@ -428,13 +586,13 @@ impl AddressSpaceInner {
     }
 
     /// True once the process is terminating or its user mappings have been torn down.
-    pub fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.torn_down || self.terminating
     }
     /// Charge `pages` against both the system-wide commit limit and this
     /// address space's commit counter. Returns `false` if the global commit
     /// limit would be exceeded.
-    pub fn try_charge_commit(&mut self, pages: u64) -> bool {
+    pub(crate) fn try_charge_commit(&mut self, pages: u64) -> bool {
         if !super::try_charge_commit(pages) {
             return false;
         }
@@ -445,20 +603,20 @@ impl AddressSpaceInner {
         true
     }
 
-    pub fn uncharge_commit(&mut self, pages: u64) {
+    pub(crate) fn uncharge_commit(&mut self, pages: u64) {
         let actual = pages.min(self.committed_pages);
         self.committed_pages -= actual;
         super::uncharge_commit(actual);
     }
 
     /// True if any secured range overlaps `[start, end)`.
-    pub fn is_secured(&self, start: u64, end: u64) -> bool {
+    pub(crate) fn is_secured(&self, start: u64, end: u64) -> bool {
         self.secured.iter().any(|r| r.overlaps(start, end))
     }
 
     /// True if changing `[start, end)` to `new_protect` violates any overlapping
     /// `MmSecureVirtualMemory` range.
-    pub fn protect_blocked_by_secure(&self, start: u64, end: u64, new_protect: u32) -> bool {
+    pub(crate) fn protect_blocked_by_secure(&self, start: u64, end: u64, new_protect: u32) -> bool {
         self.secured
             .iter()
             .any(|r| r.overlaps(start, end) && !r.allows_protect(new_protect))
@@ -466,7 +624,7 @@ impl AddressSpaceInner {
 
     /// Register a new secured range and return its unique id, or `None` on
     /// quota/allocation failure.
-    pub fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> Option<u64> {
+    pub(crate) fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> Option<u64> {
         if self.secured.len() >= MAX_SECURED_RANGES || self.secured.try_reserve(1).is_err() {
             return None;
         }
@@ -482,7 +640,7 @@ impl AddressSpaceInner {
     }
 
     /// Remove a secured range by id.
-    pub fn remove_secure(&mut self, id: u64) -> bool {
+    pub(crate) fn remove_secure(&mut self, id: u64) -> bool {
         if let Some(pos) = self.secured.iter().position(|r| r.id == id) {
             self.secured.swap_remove(pos);
             true
@@ -492,14 +650,14 @@ impl AddressSpaceInner {
     }
 
     /// True if `page` is locked in the working set via `NtLockVirtualMemory`.
-    pub fn is_page_locked(&self, page: u64) -> bool {
+    pub(crate) fn is_page_locked(&self, page: u64) -> bool {
         self.locked_pages
             .get(&page)
             .is_some_and(|state| state.is_locked())
     }
 
     /// Drop any working-set lock records inside `[start, end)` without allocating.
-    pub fn clear_locks_in(&mut self, start: u64, end: u64) {
+    pub(crate) fn clear_locks_in(&mut self, start: u64, end: u64) {
         if self.locked_pages.is_empty() {
             return;
         }
@@ -508,7 +666,7 @@ impl AddressSpaceInner {
 
     /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at
     /// `vad_start` (O(1), zero heap allocation on page fault / trim).
-    pub fn record_write_watch(&mut self, vad_start: u64, page: u64) {
+    pub(crate) fn record_write_watch(&mut self, vad_start: u64, page: u64) {
         if let Some(bm) = self.write_watch.get_mut(&vad_start) {
             bm.mark(page);
         }
@@ -516,7 +674,7 @@ impl AddressSpaceInner {
 }
 
 /// One non-System process's page-table hierarchy and VAD tree.
-pub struct AddressSpace {
+pub(crate) struct AddressSpace {
     /// Typed root page-table capability (CR3 / TTBR0_EL1), or `None` once
     /// destroyed. Immutable while live so context switch and attach can read
     /// it lock-free at `DISPATCH_LEVEL`.
@@ -531,7 +689,7 @@ pub struct AddressSpace {
 
 /// Construct a valid user-mode 4 KiB hardware PTE, optionally setting the
 /// architecture's OS-available copy-on-write bit.
-pub fn valid_user_pte(pa: u64, prot: Prot, cow: bool) -> u64 {
+pub(crate) fn valid_user_pte(pa: u64, prot: Prot, cow: bool) -> u64 {
     let arch_pt = arch::pt_arch();
     let mut entry = arch_pt.leaf(pa, 0, prot);
     if cow {
@@ -636,7 +794,7 @@ impl AddressSpace {
     /// Allocate a fresh user address space with an empty low half, the shared
     /// kernel half, and a read-only user mapping of `KUSER_SHARED_DATA` at
     /// `0x7FFE_0000`.
-    pub fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let frame = super::OwnedFrame::alloc()?;
         let root_cap = arch::PageTableRoot::from_owned_frame(&frame);
         let root = frame.into_pa();
@@ -663,13 +821,17 @@ impl AddressSpace {
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
-        if kusd_frame != 0
-            && space
-                .map_page(nk_ntabi::ke::USER_SHARED_DATA, kusd_frame, Prot::USER_RO)
+        if kusd_frame != 0 {
+            // SAFETY: `kusd_frame` is the permanent, page-aligned physical frame
+            // backing `KUSER_SHARED_DATA` for the lifetime of the kernel, and
+            // `space` is freshly created with no existing mapping at
+            // `USER_SHARED_DATA`.
+            if unsafe { space.map_page(nk_ntabi::ke::USER_SHARED_DATA, kusd_frame, Prot::USER_RO) }
                 .is_err()
-        {
-            // Drop frees intermediate tables and `root` cleanly.
-            return None;
+            {
+                // Drop frees intermediate tables and `root` cleanly.
+                return None;
+            }
         }
         Some(space)
     }
@@ -683,7 +845,7 @@ impl AddressSpace {
     /// Every UEFI runtime firmware region mapped in the low half is
     /// pre-reserved and secured in the VAD tree so dynamic allocations never
     /// collide with firmware identity mappings.
-    pub fn for_system() -> Self {
+    pub(crate) fn for_system() -> Self {
         use nk_mm::protect::PAGE_NOACCESS;
         use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad};
 
@@ -751,33 +913,39 @@ impl AddressSpace {
     }
 
     /// Typed root page-table capability of this live address space.
-    pub fn root_cap(&self) -> arch::PageTableRoot {
+    pub(crate) fn root_cap(&self) -> arch::PageTableRoot {
         self.root.expect("AddressSpace::root_cap after destroy")
     }
 
     /// Physical address of this address space's root page table (`0` once destroyed).
-    pub fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> u64 {
         self.root.map_or(0, arch::PageTableRoot::pa)
     }
 
     /// Acquire the address-space lock exclusively for VAD + PTE updates.
-    pub fn lock(&self) -> WriteGuard<'_, AddressSpaceInner> {
+    pub(crate) fn lock(&self) -> WriteGuard<'_, AddressSpaceInner> {
         self.lock.lock()
     }
 
     /// Acquire the address-space lock shared for read-only queries.
-    pub fn read(&self) -> ReadGuard<'_, AddressSpaceInner> {
+    pub(crate) fn read(&self) -> ReadGuard<'_, AddressSpaceInner> {
         self.lock.read()
     }
 
     /// Serialize multi-phase swap-out operations on this address space.
-    pub fn lock_swap(&self) -> WriteGuard<'_, ()> {
+    pub(crate) fn lock_swap(&self) -> WriteGuard<'_, ()> {
         self.swap_lock.lock()
     }
 
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
     /// `pa` with protection `prot`.
-    pub fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    ///
+    /// # Safety
+    /// `pa` must be a valid, page-aligned physical frame whose lifetime and
+    /// ownership outlive this mapping (or is reclaimed only after unmapping and
+    /// TLB shootdown), and `va` must not alias an existing live mapping or
+    /// violate Rust aliasing guarantees in this address space.
+    pub(crate) unsafe fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::map_page on kernel address {va:#x}"
@@ -792,7 +960,7 @@ impl AddressSpace {
     /// Unmap the 4 KiB page at low-half virtual address `va`, returning its
     /// physical frame if mapped, and flush the TLB across processors.
     #[cfg(feature = "selftest")]
-    pub fn unmap_page(&self, va: u64) -> Option<u64> {
+    pub(crate) fn unmap_page(&self, va: u64) -> Option<u64> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::unmap_page on kernel address {va:#x}"
@@ -806,7 +974,7 @@ impl AddressSpace {
 
     /// Translate `va` in this address space.
     #[cfg(feature = "selftest")]
-    pub fn translate(&self, va: u64) -> Option<u64> {
+    pub(crate) fn translate(&self, va: u64) -> Option<u64> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();
         pt::translate(&UserTables, &arch_pt, self.root(), va)
@@ -816,7 +984,7 @@ impl AddressSpace {
     /// yet. Used when a sibling thread did not finish exiting before the exit
     /// wait timeout, deferring frame/page-table teardown to [`Self::destroy`]
     /// once every thread has exited and dropped its process reference.
-    pub fn mark_terminating(&self) {
+    pub(crate) fn mark_terminating(&self) {
         self.lock.lock().terminating = true;
     }
 
@@ -825,7 +993,7 @@ impl AddressSpace {
     /// (`MmCleanProcessAddressSpace`, `M-04`), leaving only `root` and the
     /// `KUSER_SHARED_DATA` mapping alive until `Drop`. Safe to call even from
     /// the exiting process's own last thread; idempotent.
-    pub fn clean_user_mappings(&self) {
+    pub(crate) fn clean_user_mappings(&self) {
         self.clean_user_mappings_inner(true);
     }
 
@@ -835,7 +1003,7 @@ impl AddressSpace {
             return;
         }
         let arch_pt = arch::pt_arch();
-        let vads = {
+        let detached_views = {
             let mut inner = self.lock.lock();
             if inner.torn_down {
                 return;
@@ -847,27 +1015,21 @@ impl AddressSpace {
             inner.locked_pages.clear();
             inner.write_watch.clear();
             inner.secured.clear();
-            let vads = inner.drain_all_vads();
+            let vads = inner.vads.drain_all();
+            let mut sections = core::mem::take(&mut inner.mapped_sections);
+            let mut detached_views = Vec::new();
+            let had_vads = !vads.is_empty();
 
-            for dv in &vads {
-                let vad = dv.vad;
+            for vad in vads {
                 match vad.kind {
                     VadKind::Private => {
                         let mut batch = [0u64; 64];
                         let mut batch_len = 0usize;
-                        let mut flush_lo = u64::MAX;
-                        let mut flush_hi = 0u64;
+                        let mut tlb = super::TlbBatch::conditional(flush_tlb);
 
                         let flush_and_free =
-                            |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-                                if flush_tlb && *hi > *lo {
-                                    arch::flush_tlb_range(
-                                        *lo,
-                                        ((*hi - *lo) / PAGE_SIZE as u64) as usize,
-                                    );
-                                    *lo = u64::MAX;
-                                    *hi = 0;
-                                }
+                            |batch: &[u64], len: &mut usize, tlb: &mut super::TlbBatch| {
+                                tlb.flush();
                                 for &pa in &batch[..*len] {
                                     // SAFETY: physical frames are unmapped and no longer referenced.
                                     unsafe { free_frames(pa, 1) };
@@ -877,8 +1039,7 @@ impl AddressSpace {
 
                         inner.clear_range(vad.start, vad.end, |va, old| {
                             let pa_opt = if arch_pt.present(old) {
-                                flush_lo = flush_lo.min(va);
-                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                tlb.note_page(va);
                                 Some(arch_pt.addr(old))
                             } else {
                                 match UserSwPte::decode(old) {
@@ -900,40 +1061,37 @@ impl AddressSpace {
                                 batch[batch_len] = pa;
                                 batch_len += 1;
                                 if batch_len == batch.len() {
-                                    flush_and_free(
-                                        &batch,
-                                        &mut batch_len,
-                                        &mut flush_lo,
-                                        &mut flush_hi,
-                                    );
+                                    flush_and_free(&batch, &mut batch_len, &mut tlb);
                                 }
                             }
                         });
-                        flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                        flush_and_free(&batch, &mut batch_len, &mut tlb);
                     }
                     VadKind::Mapped { .. } => {
-                        if let Some(ref sec) = dv.section {
-                            super::view::unmap_vad_ptes(&mut inner, vad, sec, flush_tlb);
+                        if let Some(sec) = sections.remove(&vad.start) {
+                            super::view::unmap_vad_ptes(&mut inner, vad, &sec, flush_tlb);
+                            detached_views.push(DetachedView {
+                                vad,
+                                section: Some(sec),
+                            });
                         }
                     }
                 }
             }
-            if !vads.is_empty() {
+            if had_vads {
                 inner.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
             }
-            vads
+            detached_views
         };
-        for dv in vads {
-            if matches!(dv.vad.kind, VadKind::Mapped { .. }) {
-                super::view::unmap_vad_finish(dv);
-            }
+        for view in detached_views {
+            view.finish();
         }
     }
 
     /// Free all remaining private committed frames tracked by VADs, all user
     /// intermediate page-table frames, and the root table. No processor may be
     /// executing in this address space.
-    pub fn destroy(&mut self) {
+    pub(crate) fn destroy(&mut self) {
         let Some(root_cap) = self.root else {
             return;
         };

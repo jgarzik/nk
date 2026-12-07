@@ -10,13 +10,13 @@
 
 #![allow(non_snake_case)]
 
-pub mod absent;
-pub mod action;
-pub mod fx;
-pub mod request;
-pub mod setting;
-pub mod thermal;
-pub mod umpo;
+pub(crate) mod absent;
+pub(crate) mod action;
+pub(crate) mod fx;
+pub(crate) mod request;
+pub(crate) mod setting;
+pub(crate) mod thermal;
+pub(crate) mod umpo;
 
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
@@ -127,7 +127,7 @@ unsafe fn dope(_power: &mut Power, device: *mut DEVICE_OBJECT) -> *mut Dope {
 ///
 /// # Safety
 /// `device` is a device object nothing refers to any more.
-pub unsafe fn run_down(device: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn run_down(device: *mut DEVICE_OBJECT) {
     let block = {
         let _power = POWER.lock();
         // SAFETY: per the contract; the word is read and cleared under
@@ -495,7 +495,7 @@ pub(crate) fn power_information(
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
-pub fn test() -> Result<(), &'static str> {
+pub(crate) fn test() -> Result<(), &'static str> {
     let mut platform = 0xFFu8;
     // SAFETY: a local of the size given.
     let status = unsafe {
@@ -628,7 +628,7 @@ pub fn test() -> Result<(), &'static str> {
 ///
 /// # Safety
 /// `device` is null or a live device object.
-pub unsafe fn test_drips(
+pub(crate) unsafe fn test_drips(
     set: bool,
     device: *mut DEVICE_OBJECT,
     flags: u32,

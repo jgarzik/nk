@@ -64,7 +64,7 @@ const FILE_DEVICE_CD_ROM_FILE_SYSTEM: u32 = 0x03;
 const FILE_DEVICE_TAPE_FILE_SYSTEM: u32 = 0x20;
 
 /// Make RAW's driver object. Once, at boot.
-pub fn init() -> Result<(), &'static str> {
+pub(crate) fn init() -> Result<(), &'static str> {
     let made = driver::builtin_in("\\FileSystem\\", "RAW", |object| {
         // SAFETY: the driver object being set up.
         unsafe {
@@ -129,7 +129,7 @@ pub fn init() -> Result<(), &'static str> {
 ///
 /// # Safety
 /// `volume` is a live device.
-pub unsafe fn owns(volume: *mut DEVICE_OBJECT) -> bool {
+pub(crate) unsafe fn owns(volume: *mut DEVICE_OBJECT) -> bool {
     // SAFETY: per the contract.
     unsafe { DevPtr::from_raw(volume) }.driver_object() == DRIVER.get_or_null()
 }
@@ -236,7 +236,7 @@ unsafe extern "C" fn file_system_control(
 /// # Safety
 /// `real` is a live device with the block `vpb`. Called at
 /// `PASSIVE_LEVEL`.
-pub unsafe fn mount(
+pub(crate) unsafe fn mount(
     real: *mut DEVICE_OBJECT,
     vpb: *mut VPB,
 ) -> Result<*mut DEVICE_OBJECT, NTSTATUS> {
@@ -312,7 +312,7 @@ pub unsafe fn mount(
 ///
 /// # Safety
 /// `volume` came from [`mount`] and nothing else reaches it.
-pub unsafe fn discard(volume: *mut DEVICE_OBJECT) {
+pub(crate) unsafe fn discard(volume: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
     unsafe {
         let dev = DevPtr::from_raw(volume);

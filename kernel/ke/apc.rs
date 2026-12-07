@@ -52,7 +52,7 @@ use nk_ntabi::thread::{
 
 /// Take the APC interrupt. Once, at boot; a processor started later
 /// takes it from the start.
-pub fn init() {
+pub(crate) fn init() {
     let (vector, level) = arch::APC;
     arch::interrupt_enable(vector, level);
 }
@@ -97,7 +97,7 @@ unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
 /// on return to Ring 3.
-pub fn user_pending() -> bool {
+pub(crate) fn user_pending() -> bool {
     let me = thread::current();
     if me.is_null() {
         return false;
@@ -107,7 +107,7 @@ pub fn user_pending() -> bool {
 }
 
 /// Whether the running thread's user-mode APC queue is empty.
-pub fn user_queue_empty() -> bool {
+pub(crate) fn user_queue_empty() -> bool {
     let me = thread::current();
     if me.is_null() {
         return true;
@@ -144,7 +144,7 @@ pub(super) unsafe fn claim_user_apc_wait(target: *mut thread::Thread) -> Option<
 }
 
 /// Mark user-mode APC delivery pending on the running thread.
-pub fn set_user_pending() {
+pub(crate) fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
@@ -155,7 +155,7 @@ pub fn set_user_pending() {
 /// Pop one pending user-mode APC from the running thread, invoke its
 /// `KernelRoutine` at `APC_LEVEL`, and return `(NormalRoutine, NormalContext,
 /// SystemArgument1, SystemArgument2)` if a user routine should be dispatched.
-pub fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
+pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
     let me = thread::current();
     loop {
         // SAFETY: `me` is the running thread at `PASSIVE_LEVEL`; lock serializes
@@ -231,7 +231,7 @@ unsafe fn in_progress<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe fn kernel_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
+pub(crate) unsafe fn kernel_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
     // SAFETY: per the contract: an aligned field of the thread's block.
     unsafe { AtomicI16::from_ptr(thread::object_field(thread, KERNEL_APC_DISABLE)) }
 }
@@ -248,7 +248,7 @@ unsafe fn special_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe fn special_apcs_blocked(thread: *mut thread::Thread) -> bool {
+pub(crate) unsafe fn special_apcs_blocked(thread: *mut thread::Thread) -> bool {
     // SAFETY: per the contract.
     unsafe { special_disable(thread).load(Ordering::Acquire) != 0 }
 }
@@ -326,7 +326,7 @@ fn apc_of(entry: *mut LIST_ENTRY) -> *mut KAPC {
 ///
 /// # Safety
 /// `thread` is a live thread.
-pub unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
+pub(crate) unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
     // SAFETY: per the contract.
     unsafe { thread::object_field::<u8>(thread, APC_STATE_INDEX).read() }
 }
@@ -336,7 +336,7 @@ pub unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
 ///
 /// # Safety
 /// `thread` is a thread being created, which nothing else has.
-pub unsafe fn init_thread(thread: *mut thread::Thread) {
+pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
     // SAFETY: per the contract.
     unsafe {
         for index in 0..2 {
@@ -360,7 +360,7 @@ pub unsafe fn init_thread(thread: *mut thread::Thread) {
 /// `apc` points to writable storage for a `KAPC`; `thread` is a live
 /// thread.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn KeInitializeApc(
+pub(crate) unsafe extern "C" fn KeInitializeApc(
     apc: *mut KAPC,
     target: *mut thread::Thread,
     environment: u32,
@@ -449,7 +449,7 @@ unsafe fn byte(target: *mut thread::Thread, offset: usize) -> u8 {
 /// `apc` was initialised by `KeInitializeApc` for a live thread and
 /// stays valid until it has run or been removed. At or below
 /// `DISPATCH_LEVEL`.
-pub unsafe extern "C" fn KeInsertQueueApc(
+pub(crate) unsafe extern "C" fn KeInsertQueueApc(
     apc: *mut KAPC,
     argument1: *mut c_void,
     argument2: *mut c_void,
@@ -554,7 +554,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
 /// # Safety
 /// `apc` was initialised by `KeInitializeApc` for a live thread. At or
 /// below `DISPATCH_LEVEL`.
-pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
+pub(crate) unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     // SAFETY: per the contract.
     unsafe {
         let target: *mut thread::Thread = (*apc).Thread.cast();
@@ -578,7 +578,7 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
 /// `KiDeliverApc` for kernel mode: run the running thread's kernel APCs
 /// that the rules allow now, special before normal. Called at
 /// `APC_LEVEL`, and returns there.
-pub fn deliver() {
+pub(crate) fn deliver() {
     let me = thread::current();
     // SAFETY: the running thread, live while it runs this. The APCs
     // queued to it stay valid until they have run.
@@ -666,7 +666,7 @@ unsafe fn check_delivery(me: *mut thread::Thread) {
 /// The running thread's `KernelApcDisable` went up by `by`, as it does
 /// when it leaves a critical region or releases a mutex: run what that
 /// let through.
-pub fn kernel_disable_raised(by: i16) {
+pub(crate) fn kernel_disable_raised(by: i16) {
     let me = thread::current();
     // SAFETY: the running thread.
     unsafe {
@@ -685,14 +685,14 @@ pub fn kernel_disable_raised(by: i16) {
 
 /// [`KeEnterGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keenterguardedregion):
 /// hold back every kernel APC of the running thread.
-pub extern "C" fn KeEnterGuardedRegion() {
+pub(crate) extern "C" fn KeEnterGuardedRegion() {
     // SAFETY: the running thread.
     unsafe { special_disable(thread::current()) }.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// [`KeLeaveGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keleaveguardedregion):
 /// leaving the last guarded region lets the queued kernel APCs run.
-pub extern "C" fn KeLeaveGuardedRegion() {
+pub(crate) extern "C" fn KeLeaveGuardedRegion() {
     let me = thread::current();
     // SAFETY: the running thread.
     unsafe {
@@ -708,7 +708,7 @@ pub extern "C" fn KeLeaveGuardedRegion() {
 
 /// [`KeAreAllApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled):
 /// a guarded region, interrupts off, or an IRQL of `APC_LEVEL` or above.
-pub extern "C" fn KeAreAllApcsDisabled() -> u8 {
+pub(crate) extern "C" fn KeAreAllApcsDisabled() -> u8 {
     // SAFETY: the running thread.
     let special = unsafe { special_disable(thread::current()) }.load(Ordering::Relaxed);
     u8::from(rules::all_disabled(
@@ -721,7 +721,7 @@ pub extern "C" fn KeAreAllApcsDisabled() -> u8 {
 /// The running thread is about to sleep in a wait entered at
 /// `PASSIVE_LEVEL`, its wait already begun: whether kernel APCs are
 /// pending that it must deliver first (`STATUS_KERNEL_APC`).
-pub fn interrupts_wait() -> bool {
+pub(crate) fn interrupts_wait() -> bool {
     let me = thread::current();
     // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and wait-register claim.
     fence(Ordering::SeqCst);
@@ -734,7 +734,7 @@ pub fn interrupts_wait() -> bool {
 /// The running thread has just been given a processor: if kernel APCs
 /// were queued for it meanwhile, interrupt this processor at
 /// `APC_LEVEL`; they run once the thread's IRQL is below that.
-pub fn switched_in() {
+pub(crate) fn switched_in() {
     // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and state/CPU inspection.
     fence(Ordering::SeqCst);
     // SAFETY: the running thread.
@@ -748,7 +748,7 @@ pub fn switched_in() {
 /// rundown routine, or the pool block freed), as Windows'
 /// `KeRundownApcQueues` does. A kernel APC that still cannot run stops
 /// the system, as there.
-pub fn rundown() {
+pub(crate) fn rundown() {
     let me = thread::current();
     // SAFETY: the running thread; queued APCs are valid until run down.
     unsafe {
@@ -870,7 +870,7 @@ pub(crate) fn queue_apc_thread(
 /// `PreviousMode::User`, `apc_routine` is dispatched only in Ring 3 via
 /// `KiUserApcDispatcher`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn queue_normal_apc_to_thread(
+pub(crate) unsafe fn queue_normal_apc_to_thread(
     target: *mut thread::Thread,
     apc_routine: *mut c_void,
     apc_arg1: *mut c_void,
@@ -1066,7 +1066,7 @@ mod embedded_tests {
     /// queued in; each normal one's kernel routine runs at `APC_LEVEL` and
     /// its normal routine after it at `PASSIVE_LEVEL`. Held back by a
     /// guarded region, they run as it is left.
-    pub fn order_test() -> Result<(), &'static str> {
+    pub(crate) fn order_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
         KeEnterGuardedRegion();
@@ -1094,7 +1094,7 @@ mod embedded_tests {
 
     /// A critical region holds back normal APCs but not special ones, which
     /// arrive at once; leaving it runs the normal ones.
-    pub fn critical_test() -> Result<(), &'static str> {
+    pub(crate) fn critical_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
         super::super::mutex::enter_critical_region();
@@ -1121,7 +1121,7 @@ mod embedded_tests {
     /// An APC queued to the running thread while its IRQL is `APC_LEVEL` or
     /// `DISPATCH_LEVEL` waits until the IRQL falls below `APC_LEVEL`, and
     /// runs then, however it came down.
-    pub fn irql_test() -> Result<(), &'static str> {
+    pub(crate) fn irql_test() -> Result<(), &'static str> {
         let me = thread::current();
         for level in [APC_LEVEL, irql::DISPATCH_LEVEL] {
             start(me);
@@ -1155,7 +1155,7 @@ mod embedded_tests {
     /// `PASSIVE_LEVEL`, runs a kernel APC queued to it, special or normal,
     /// and goes on waiting: the wait ends when its object is signalled, and
     /// returns what that gives.
-    pub fn wait_test() -> Result<u32, &'static str> {
+    pub(crate) fn wait_test() -> Result<u32, &'static str> {
         fn waiter(_: usize) {
             READY.store(true, Ordering::Release);
             // SAFETY: a static, initialised event.
@@ -1218,7 +1218,7 @@ mod embedded_tests {
     /// ready, at `PASSIVE_LEVEL` runs on that thread. Repeated across many
     /// starts so queuing races with the thread switching in on another
     /// processor.
-    pub fn thread_test() -> Result<(), &'static str> {
+    pub(crate) fn thread_test() -> Result<(), &'static str> {
         fn busy(_: usize) {
             while SPIN.load(Ordering::Acquire) {
                 if TRACE.load(Ordering::Acquire) != 0 {
@@ -1261,7 +1261,7 @@ mod embedded_tests {
 
     /// A queued APC taken off its queue never runs and can be taken off
     /// only once; an ending thread takes no more APCs.
-    pub fn remove_test() -> Result<(), &'static str> {
+    pub(crate) fn remove_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
         KeEnterGuardedRegion();
@@ -1284,7 +1284,7 @@ mod embedded_tests {
     /// `KeAreAllApcsDisabled` is true in a guarded region, at `APC_LEVEL` or
     /// above and with interrupts off, and only then; a critical region is
     /// not enough.
-    pub fn disabled_test() -> Result<(), &'static str> {
+    pub(crate) fn disabled_test() -> Result<(), &'static str> {
         let free = KeAreAllApcsDisabled();
         super::super::mutex::enter_critical_region();
         let critical = KeAreAllApcsDisabled();
@@ -1304,4 +1304,4 @@ mod embedded_tests {
     }
 }
 #[cfg(feature = "selftest")]
-pub use embedded_tests::*;
+pub(crate) use embedded_tests::*;

@@ -33,7 +33,7 @@ struct CpuArea {
 
 const OVERFLOW_ROOM: usize = 3 * KERNEL_STACK_SIZE as usize;
 /// Where exception entry finds `overflow_top`, from the PCR.
-pub const OVERFLOW_TOP: usize = offset_of!(CpuArea, overflow_top);
+pub(crate) const OVERFLOW_TOP: usize = offset_of!(CpuArea, overflow_top);
 
 struct Shared(UnsafeCell<CpuArea>);
 
@@ -55,10 +55,10 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
 /// executing PAN system register instructions so CPUs without PAN never trap.
 #[unsafe(no_mangle)]
 // ATOMIC(abi): read by aarch64 assembly trap/usercopy stubs
-pub static NK_PAN_ENABLED: AtomicU8 = AtomicU8::new(0);
+pub(crate) static NK_PAN_ENABLED: AtomicU8 = AtomicU8::new(0);
 
 /// Whether hardware Privileged Access Never (`PSTATE.PAN`) is active.
-pub fn has_pan() -> bool {
+pub(crate) fn has_pan() -> bool {
     NK_PAN_ENABLED.load(Ordering::Acquire) != 0
 }
 
@@ -102,7 +102,7 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 
 /// Allocate and record the area of processor `number`, which is about to
 /// be started. `false` if memory ran out.
-pub fn prepare(number: usize) -> bool {
+pub(crate) fn prepare(number: usize) -> bool {
     let pages = size_of::<CpuArea>().div_ceil(mm::PAGE_SIZE);
     let Some(frames) = mm::alloc_frames(pages) else {
         return false;
@@ -118,7 +118,7 @@ pub fn prepare(number: usize) -> bool {
 
 /// The generic kernel's state for processor `number`, if it has been
 /// prepared.
-pub fn percpu_of(number: usize) -> Option<&'static PerCpu> {
+pub(crate) fn percpu_of(number: usize) -> Option<&'static PerCpu> {
     let area = AREAS.get(number)?.load(Ordering::Acquire);
     // SAFETY: a recorded area lives forever, and `generic` is only ever
     // accessed through shared references.
@@ -128,7 +128,7 @@ pub fn percpu_of(number: usize) -> Option<&'static PerCpu> {
 /// Point x18 at this CPU's PCR and record that it is processor `number`.
 /// Processor 0 uses the static area; any other must have been
 /// `prepare`d.
-pub fn init(number: u32) {
+pub(crate) fn init(number: u32) {
     let area = if number == 0 {
         AREAS[0].store(BOOT_CPU.0.get(), Ordering::Release);
         BOOT_CPU.0.get()
@@ -167,7 +167,7 @@ pub fn init(number: u32) {
 }
 
 /// This CPU's PCR, read back through x18 the way a driver would find it.
-pub fn pcr() -> *mut u8 {
+pub(crate) fn pcr() -> *mut u8 {
     let pcr: u64;
     // SAFETY: x18 points at the PCR once `init` has run; this loads its
     // self pointer.
@@ -180,7 +180,7 @@ pub fn pcr() -> *mut u8 {
 /// The generic kernel's state for this processor (projects directly
 /// to `CpuArea.generic` without forming `&CpuArea` over mutable `pcr` or
 /// `overflow_stack` bytes).
-pub fn percpu() -> &'static PerCpu {
+pub(crate) fn percpu() -> &'static PerCpu {
     // SAFETY: `pcr()` points to this processor's forever-live `CpuArea`, and
     // `generic` (`PerCpu`) is only ever accessed via shared references.
     unsafe {
@@ -195,7 +195,7 @@ pub fn percpu() -> &'static PerCpu {
 /// instruction. A copy kept in memory would have to be found through
 /// x18 first, and a thread below DISPATCH_LEVEL can be moved to another
 /// processor between finding it and using it.
-pub fn irql() -> u8 {
+pub(crate) fn irql() -> u8 {
     super::gic::mask_level()
 }
 
@@ -208,14 +208,14 @@ pub fn irql() -> u8 {
 /// Direct calls bypass `ke::irql`'s direction and LIFO guard checks; callers
 /// must use `ke::irql::{raise_to, at, raise, lower}` unless implementing the
 /// `ke` IRQL/dispatcher/wait core or fatal bugcheck stop.
-pub unsafe fn set_irql(level: u8) {
+pub(crate) unsafe fn set_irql(level: u8) {
     super::gic::set_mask(level);
 }
 
 /// The thread running on this processor, loaded from the PCR in one
 /// instruction, as a driver's in-line `KeGetCurrentThread()` does: the
 /// thread cannot be moved between finding the PCR and reading it.
-pub fn current_thread() -> *mut u8 {
+pub(crate) fn current_thread() -> *mut u8 {
     let thread: u64;
     // SAFETY: x18 points at this processor's PCR once `init` has run.
     unsafe {

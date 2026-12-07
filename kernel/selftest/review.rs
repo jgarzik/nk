@@ -18,7 +18,7 @@ use nk_ntabi::io::{
 };
 use nk_ntabi::ke::KEVENT;
 
-pub static GROUP: Group = Group {
+pub(super) static GROUP: Group = Group {
     names: &[
         "ob.current-thread",
         "io.device-list",
@@ -5087,4 +5087,4 @@ fn hal_audit() -> Result<(), &'static str> {
 }
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUPS: &[&Group] = &[&GROUP];

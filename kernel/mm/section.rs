@@ -41,7 +41,7 @@ use nk_ntabi::status::*;
 /// operation performed through this handle (e.g. an active FFI call, an open
 /// `FILE_OBJECT`, or a live `ControlArea` / `ImageControlArea` / `Scm`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Sop(NonNull<SECTION_OBJECT_POINTERS>);
+pub(crate) struct Sop(NonNull<SECTION_OBJECT_POINTERS>);
 
 impl Sop {
     /// Validate a driver- or FFI-supplied `SECTION_OBJECT_POINTERS` pointer.
@@ -50,13 +50,13 @@ impl Sop {
     /// `ptr` must be null or point to a live `SECTION_OBJECT_POINTERS` whose
     /// lifetime covers all uses of the returned `Sop`.
     #[inline]
-    pub unsafe fn from_driver(ptr: *mut SECTION_OBJECT_POINTERS) -> Option<Self> {
+    pub(crate) unsafe fn from_driver(ptr: *mut SECTION_OBJECT_POINTERS) -> Option<Self> {
         NonNull::new(ptr).map(Self)
     }
 
     /// Raw pointer to the underlying `SECTION_OBJECT_POINTERS`.
     #[inline]
-    pub fn as_ptr(self) -> *mut SECTION_OBJECT_POINTERS {
+    pub(crate) fn as_ptr(self) -> *mut SECTION_OBJECT_POINTERS {
         self.0.as_ptr()
     }
 }
@@ -108,22 +108,22 @@ impl Drop for SubDir {
 /// # Invariants
 /// When `Some`, `0` points to a uniquely owned zeroed `TAG_SUBSECTION` block
 /// not yet published into any subsection directory.
-pub struct SpareSubsection(Option<NonNull<Subsection>>);
+pub(crate) struct SpareSubsection(Option<NonNull<Subsection>>);
 
 impl SpareSubsection {
     /// Allocate a fresh zeroed spare subsection block, or an empty holder on OOM.
-    pub fn alloc() -> Self {
+    pub(crate) fn alloc() -> Self {
         let raw = pool::alloc_zeroed(size_of::<Subsection>(), TAG_SUBSECTION).cast::<Subsection>();
         Self(NonNull::new(raw))
     }
 
     /// Empty holder with no allocated block.
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self(None)
     }
 
     /// True if a spare block is currently held.
-    pub fn is_some(&self) -> bool {
+    pub(crate) fn is_some(&self) -> bool {
         self.0.is_some()
     }
 
@@ -144,7 +144,7 @@ impl Drop for SpareSubsection {
 /// Internal trait implemented by section control-area records (`ControlArea`,
 /// `ImageControlArea`) whose lifetime is tracked by `section_refs` under
 /// `PfnLock`.
-pub trait SectionArea: Sized {
+pub(crate) trait SectionArea: Sized {
     fn release_section_ref(&self, g: &mut Guard);
 }
 
@@ -168,7 +168,7 @@ impl SectionArea for ImageControlArea {
 /// `0` points to a live `A` whose `section_refs >= 1` for the lifetime of this
 /// handle. Dropping decrements `section_refs`, queues teardown if idle, and
 /// runs [`reap`] outside `pfn::lock()`.
-pub struct AreaRef<A: SectionArea>(NonNull<A>);
+pub(crate) struct AreaRef<A: SectionArea>(NonNull<A>);
 
 // SAFETY: `ControlArea` and `ImageControlArea` fields are immutable after
 // publication or synchronized by `PfnLock`; `AreaRef` keeps the allocation
@@ -180,14 +180,14 @@ unsafe impl<A: SectionArea> Sync for AreaRef<A> {}
 impl<A: SectionArea> AreaRef<A> {
     /// Borrow the live control area.
     #[inline]
-    pub fn as_ref(&self) -> &A {
+    pub(crate) fn as_ref(&self) -> &A {
         // SAFETY: `self` owns a live `section_refs` count keeping `self.0` valid.
         unsafe { self.0.as_ref() }
     }
 
     /// Raw pointer for identity comparison.
     #[inline]
-    pub fn as_ptr(&self) -> *mut A {
+    pub(crate) fn as_ptr(&self) -> *mut A {
         self.0.as_ptr()
     }
 }
@@ -205,35 +205,35 @@ impl<A: SectionArea> Drop for AreaRef<A> {
 }
 
 /// Counted ownership handle for one `ControlArea::section_refs` reference.
-pub type CaRef = AreaRef<ControlArea>;
+pub(crate) type CaRef = AreaRef<ControlArea>;
 
 /// Counted ownership handle for one `ImageControlArea::section_refs` reference.
-pub type IcaRef = AreaRef<ImageControlArea>;
+pub(crate) type IcaRef = AreaRef<ImageControlArea>;
 
 /// Scoped pin owning one `ControlArea::flushes` increment across paging I/O.
 ///
 /// # Invariants
 /// `0` points to a live [`ControlArea`] whose `flushes >= 1` for the lifetime
 /// of this hold.
-pub struct FlushHold(NonNull<ControlArea>);
+pub(crate) struct FlushHold(NonNull<ControlArea>);
 
 impl FlushHold {
     /// Pin `ca` by incrementing `ca.flushes` under `pfn::lock()`.
-    pub fn acquire_locked(ca: &ControlArea, g: &mut Guard) -> Self {
+    pub(crate) fn acquire_locked(ca: &ControlArea, g: &mut Guard) -> Self {
         ca.flushes.update(g, |f| f + 1);
         Self(NonNull::from(ca))
     }
 
     /// Borrow the pinned `ControlArea`.
     #[inline]
-    pub fn as_ref(&self) -> &ControlArea {
+    pub(crate) fn as_ref(&self) -> &ControlArea {
         // SAFETY: `self` owns one `flushes` count keeping `self.0` valid.
         unsafe { self.0.as_ref() }
     }
 
     /// Release the hold under an already-held `pfn::lock()`. Caller must call
     /// [`reap`] after releasing `g`.
-    pub fn release_locked(self, g: &mut Guard) {
+    pub(crate) fn release_locked(self, g: &mut Guard) {
         let this = ManuallyDrop::new(self);
         // SAFETY: `this` owns one `flushes` count.
         let ca = unsafe { this.0.as_ref() };
@@ -261,17 +261,17 @@ impl Drop for FlushHold {
 /// # Invariants
 /// `0` points to a live [`Subsection`] whose `views >= 1` for the lifetime of
 /// this hold.
-pub struct SubsectionHold(NonNull<Subsection>);
+pub(crate) struct SubsectionHold(NonNull<Subsection>);
 
 impl SubsectionHold {
     /// Pin an existing subsection `ss` by incrementing `ss.views` under `pfn::lock()`.
-    pub fn from_locked(ss: &Subsection, g: &mut Guard) -> Self {
+    pub(crate) fn from_locked(ss: &Subsection, g: &mut Guard) -> Self {
         ss.views.update(g, |v| v + 1);
         Self(NonNull::from(ss))
     }
 
     /// Pin existing subsection `index` of `ca` under `pfn::lock()`, if present.
-    pub fn acquire_existing(ca: &ControlArea, g: &mut Guard, index: usize) -> Option<Self> {
+    pub(crate) fn acquire_existing(ca: &ControlArea, g: &mut Guard, index: usize) -> Option<Self> {
         let ss_ptr = ca.subsection(g, index);
         // SAFETY: a non-null subsection in `ca`'s directory is live under `g`.
         let ss = unsafe { ss_ptr.as_ref() }?;
@@ -280,7 +280,7 @@ impl SubsectionHold {
 
     /// Materialize (if needed) and pin subsection `index` of `ca` with a
     /// temporary `ss.views` hold, allocating any spare outside `pfn::lock()`.
-    pub fn acquire(ca: &CaRef, index: usize) -> Result<Self, NTSTATUS> {
+    pub(crate) fn acquire(ca: &CaRef, index: usize) -> Result<Self, NTSTATUS> {
         let mut spare = SpareSubsection::empty();
         loop {
             {
@@ -301,20 +301,20 @@ impl SubsectionHold {
 
     /// Borrow the pinned `Subsection`.
     #[inline]
-    pub fn as_ref(&self) -> &Subsection {
+    pub(crate) fn as_ref(&self) -> &Subsection {
         // SAFETY: `self` owns one `views` count keeping `self.0` valid.
         unsafe { self.0.as_ref() }
     }
 
     /// Raw pointer for diagnostics.
     #[inline]
-    pub fn as_ptr(&self) -> *mut Subsection {
+    pub(crate) fn as_ptr(&self) -> *mut Subsection {
         self.0.as_ptr()
     }
 
     /// Release the hold under an already-held `pfn::lock()`. Caller must call
     /// [`reap`] after releasing `g`.
-    pub fn release_locked(self, g: &mut Guard) {
+    pub(crate) fn release_locked(self, g: &mut Guard) {
         let this = ManuallyDrop::new(self);
         // SAFETY: `this` owns one `views` count.
         let ss = unsafe { this.0.as_ref() };
@@ -345,7 +345,7 @@ const TAG_SUBSECTION: u32 = u32::from_le_bytes(*b"MmSc");
 
 /// A run of 256 KiB of a file and its prototype PTEs.
 #[repr(C)]
-pub struct Subsection {
+pub(crate) struct Subsection {
     pub ca: *mut ControlArea,
     /// The file page its first prototype PTE describes.
     pub first_page: u64,
@@ -363,7 +363,7 @@ pub struct Subsection {
 
 /// A file's data control area.
 #[repr(C)]
-pub struct ControlArea {
+pub(crate) struct ControlArea {
     pub sop: Option<Sop>,
     /// Owned OB reference to the backing file object while the control area
     /// lives (`None` for standalone pagefile/image backing control areas).
@@ -392,7 +392,7 @@ pub struct ControlArea {
 /// `MmFlushImageSection`, `MmCanFileBeTruncated`, `MmForceSectionClosed`, and
 /// `MmPrefetchPages` observe live executable image mappings.
 #[repr(C)]
-pub struct ImageControlArea {
+pub(crate) struct ImageControlArea {
     pub sop: Sop,
     /// Owned OB reference to the backing file object (dropped in [`reap`]).
     file: ObRef<FILE_OBJECT>,
@@ -408,7 +408,7 @@ pub struct ImageControlArea {
 
 /// The body of a section object (`_SECTION`'s place).
 #[repr(C)]
-pub struct Section {
+pub(crate) struct Section {
     ca: Option<CaRef>,
     ica: Option<IcaRef>,
     size: PeekU64<PfnLock>,
@@ -421,12 +421,12 @@ unsafe impl object::TypedBody for Section {
 }
 
 crate::define_right!(Section =>
-    pub struct SectionQuery = 0x0001;
-    pub struct SectionMapWrite = 0x0002;
-    pub struct SectionMapRead = 0x0004;
-    pub struct SectionMapExecute = 0x0008;
-    pub struct SectionExtendSize = 0x0010;
-    pub struct SectionMapReadWrite = 0x0004 | 0x0002;
+    pub(crate) struct SectionQuery = 0x0001;
+    pub(crate) struct SectionMapWrite = 0x0002;
+    pub(crate) struct SectionMapRead = 0x0004;
+    pub(crate) struct SectionMapExecute = 0x0008;
+    pub(crate) struct SectionExtendSize = 0x0010;
+    pub(crate) struct SectionMapReadWrite = 0x0004 | 0x0002;
 );
 
 // SAFETY: `Section` is `Sync` and all fields are immutable after publication
@@ -464,11 +464,11 @@ impl Section {
 }
 
 /// A counted reference to a section object.
-pub struct SectionRef(ObRef<Section>);
+pub(crate) struct SectionRef(ObRef<Section>);
 
 impl SectionRef {
     /// The section's size in bytes.
-    pub fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         self.0.size.peek_acquire()
     }
 
@@ -491,12 +491,12 @@ impl Clone for SectionRef {
 impl ControlArea {
     /// Borrow the owned file reference backing this control area, if any.
     #[inline]
-    pub fn file_ref(&self) -> Option<&ObRef<FILE_OBJECT>> {
+    pub(crate) fn file_ref(&self) -> Option<&ObRef<FILE_OBJECT>> {
         self.file.as_ref()
     }
 
     /// The subsection for 256 KiB index `index`, if made.
-    pub fn subsection(&self, g: &Guard, index: usize) -> *mut Subsection {
+    pub(crate) fn subsection(&self, g: &Guard, index: usize) -> *mut Subsection {
         if index >= self.dir_len.read(g) {
             return core::ptr::null_mut();
         }
@@ -512,18 +512,18 @@ impl ControlArea {
     }
 
     /// Whether the cache manager alone writes its pages.
-    pub fn no_write(&self, g: &Guard) -> bool {
+    pub(crate) fn no_write(&self, g: &Guard) -> bool {
         self.flags.read(g) & flag::NO_MODIFIED_WRITING != 0
     }
 
     /// True if this control area backs an anonymous pagefile section
     /// (neither a data-file nor an image section).
-    pub fn is_pagefile(&self, g: &Guard) -> bool {
+    pub(crate) fn is_pagefile(&self, g: &Guard) -> bool {
         (self.flags.read(g) & (flag::FILE | flag::IMAGE)) == 0
     }
 
     /// The counts the truncate and purge rules read.
-    pub fn counts(&self, g: &Guard) -> rule::Counts {
+    pub(crate) fn counts(&self, g: &Guard) -> rule::Counts {
         rule::Counts {
             flags: self.flags.read(g),
             locked_pages: self.locked_pages.read(g),
@@ -752,7 +752,10 @@ pub(super) fn purge_backing_control_area(ca: CaRef) {
 /// Attach or create the data [`ControlArea`] on `file`'s
 /// `SECTION_OBJECT_POINTERS`, returning a counted [`CaRef`] and growing the
 /// subsection directory to at least `max_size` rounded up to pages.
-pub fn attach_data_section(file: &ObRef<FILE_OBJECT>, max_size: u64) -> Result<CaRef, NTSTATUS> {
+pub(crate) fn attach_data_section(
+    file: &ObRef<FILE_OBJECT>,
+    max_size: u64,
+) -> Result<CaRef, NTSTATUS> {
     // SAFETY: `file` owns a live `FILE_OBJECT` whose `SectionObjectPointer`
     // stays live as long as the file object.
     let sop_ptr =
@@ -819,7 +822,7 @@ pub fn attach_data_section(file: &ObRef<FILE_OBJECT>, max_size: u64) -> Result<C
 
 /// `MmCreateSection` for the cache manager (`cc`): attach `file`'s data
 /// [`ControlArea`] and wrap it in a `SECTION_TYPE` object.
-pub fn create_cache_manager_section(
+pub(crate) fn create_cache_manager_section(
     file: &ObRef<FILE_OBJECT>,
     max_size: u64,
 ) -> Result<SectionRef, NTSTATUS> {
@@ -844,7 +847,7 @@ pub fn create_cache_manager_section(
 /// A reference to the data section `file` already has, as Windows'
 /// prefetcher takes one: `None` if it has none; the section is never
 /// made here.
-pub fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<SectionRef, NTSTATUS>> {
+pub(crate) fn existing_section(file: &ObRef<FILE_OBJECT>) -> Option<Result<SectionRef, NTSTATUS>> {
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let sop_ptr =
         unsafe { (*file.as_ptr()).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
@@ -1019,7 +1022,7 @@ pub(super) fn adjust_image_view_counts(ica: &IcaRef, mapping: bool) {
 }
 
 /// Run `f` with the image control area `sop` names while holding `g` mutably.
-pub fn with_image_control_area<R>(
+pub(crate) fn with_image_control_area<R>(
     g: &mut Guard,
     sop: Sop,
     f: impl FnOnce(&mut Guard, &ImageControlArea) -> R,
@@ -1035,7 +1038,7 @@ pub fn with_image_control_area<R>(
 }
 
 /// The image control area `sop` names, under the PFN lock.
-pub fn image_control_area(_: &Guard, sop: Sop) -> Option<&ImageControlArea> {
+pub(crate) fn image_control_area(_: &Guard, sop: Sop) -> Option<&ImageControlArea> {
     // SAFETY: guarded by `pfn::PFN` for the lifetime of `Guard`; `sop` is live.
     unsafe {
         (*sop.as_ptr())
@@ -1047,7 +1050,7 @@ pub fn image_control_area(_: &Guard, sop: Sop) -> Option<&ImageControlArea> {
 
 /// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
 /// and schedule it for reaping. Returns `true` if `BEING_DELETED` is set.
-pub fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
+pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
     let idle = ica.section_refs.read(g) == 0 && ica.mapped_views.read(g) == 0;
     if ica.flags.read(g) & flag::BEING_DELETED != 0 {
         return true;
@@ -1074,7 +1077,7 @@ pub(super) fn section_size(body: &Section) -> u64 {
 
 /// Grow `ca`'s subsection directory and size to at least `new_size` rounded up
 /// to a page boundary.
-pub fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NTSTATUS> {
     let size = new_size.next_multiple_of(PAGE_SIZE as u64);
     let dir = SubDir::for_size(size).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let (final_size, unused) = {
@@ -1091,7 +1094,7 @@ pub fn extend_control_area(ca: &CaRef, new_size: u64) -> Result<u64, NTSTATUS> {
     Ok(final_size)
 }
 
-pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
     let size = new_size.next_multiple_of(PAGE_SIZE as u64);
     if size <= s.size() {
         return Ok(s.size());
@@ -1103,7 +1106,7 @@ pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
 /// `MmDisableModifiedWriteOfSection`: the page writers never write the
 /// data section's pages; only the cache manager's flushes do. False if
 /// the file has no data section.
-pub fn disable_modified_write(sop: Sop) -> bool {
+pub(crate) fn disable_modified_write(sop: Sop) -> bool {
     let mut g = pfn::lock();
     with_control_area(&mut g, sop, |g, ca| {
         ca.flags.update(g, |f| f | flag::NO_MODIFIED_WRITING);
@@ -1112,7 +1115,7 @@ pub fn disable_modified_write(sop: Sop) -> bool {
 }
 
 /// Run `f` with the control area `sop` names while holding `g` mutably.
-pub fn with_control_area<R>(
+pub(crate) fn with_control_area<R>(
     g: &mut Guard,
     sop: Sop,
     f: impl FnOnce(&mut Guard, &ControlArea) -> R,
@@ -1129,7 +1132,7 @@ pub fn with_control_area<R>(
 }
 
 /// The control area `sop` names, tied to the PFN lock lifetime `'g`.
-pub fn control_area(_: &Guard, sop: Sop) -> Option<&ControlArea> {
+pub(crate) fn control_area(_: &Guard, sop: Sop) -> Option<&ControlArea> {
     // SAFETY: `sop` is live and `pfn::PFN` keeps what `DataSectionObject`
     // names alive while the guard is held.
     unsafe {
@@ -1141,7 +1144,7 @@ pub fn control_area(_: &Guard, sop: Sop) -> Option<&ControlArea> {
 }
 
 /// Register `SECTION_TYPE`'s delete procedure with the object manager.
-pub fn register_object_types() {
+pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent section creation.
     unsafe {
         object::Kind::<Section>::new().register(object::TypeProcedures {
@@ -1155,7 +1158,7 @@ pub fn register_object_types() {
 ///
 /// # Safety
 /// `body` is a section object nothing refers to any more.
-pub unsafe extern "C" fn deleted(body: *mut c_void) {
+pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during object deletion.
     // Dropping `Section` drops `ext`, `ca: Option<CaRef>`, and `ica: Option<IcaRef>`
     // outside `pfn::lock()`, which decrements `section_refs` and reaps if idle.
@@ -1167,7 +1170,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 /// The subsection for 256 KiB index `index` of `ca`, made from `spare`
 /// if there is none (the caller allocated `spare` before taking the
 /// lock; any unused spare frees on `Drop` outside the lock).
-pub fn subsection_or<'g>(
+pub(crate) fn subsection_or<'g>(
     g: &mut Guard,
     ca: &'g ControlArea,
     index: usize,
@@ -1214,7 +1217,7 @@ pub(super) fn locate_proto(backing: nk_mm::pfn::ProtoBacking) -> (*mut Subsectio
 
 /// Note that a page of `ss` left memory, and free what that leaves
 /// unused.
-pub fn page_left(g: &mut Guard, ss: &Subsection) {
+pub(crate) fn page_left(g: &mut Guard, ss: &Subsection) {
     ss.resident.update(g, |r| r - 1);
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
@@ -1225,7 +1228,7 @@ pub fn page_left(g: &mut Guard, ss: &Subsection) {
 
 /// Put `ss` on the list to free if nothing maps it, none of its pages is in
 /// memory, and none of its pages is swapped out to a paging file.
-pub fn unused_subsection(g: &mut Guard, ss: &Subsection) {
+pub(crate) fn unused_subsection(g: &mut Guard, ss: &Subsection) {
     if ss.views.read(g) != 0 || ss.resident.read(g) != 0 || ss.swapped.read(g) != 0 {
         return;
     }
@@ -1244,7 +1247,7 @@ pub fn unused_subsection(g: &mut Guard, ss: &Subsection) {
 /// area goes on the list to free, which drops its reference to the
 /// file (and may so send the file system its close request). Returns `true`
 /// if `BEING_DELETED` is set.
-pub fn check(g: &mut Guard, ca: &ControlArea) -> bool {
+pub(crate) fn check(g: &mut Guard, ca: &ControlArea) -> bool {
     let idle = ca.section_refs.read(g) == 0
         && ca.mapped_views.read(g) == 0
         && ca.pfn_refs.read(g) == 0
@@ -1293,7 +1296,7 @@ fn push<T>(
 /// `Subsection`, `ControlArea`, or `ImageControlArea` while a `pfn::lock()`
 /// critical section is still borrowing it, then frees everything outside the
 /// PFN lock.
-pub fn reap() {
+pub(crate) fn reap() {
     if REAP_SUBSECTIONS.peek().is_null()
         && REAP_CONTROL_AREAS.peek().is_null()
         && REAP_IMAGE_CONTROL_AREAS.peek().is_null()
@@ -1353,7 +1356,7 @@ pub fn reap() {
 /// Pop the oldest standby page from its file, restore its prototype PTE, and
 /// return its PFN directly (leaving its bitmap bit allocated) so single-frame
 /// allocation (`pfn::take(1)`) finishes in O(1) without re-scanning the bitmap.
-pub fn reclaim_one(g: &mut Guard) -> Option<u64> {
+pub(crate) fn reclaim_one(g: &mut Guard) -> Option<u64> {
     let f = pfn::frames(g);
     let (frame, backing) = f.db.reclaim()?;
     let (ss, index) = locate_proto(backing);
@@ -1366,7 +1369,7 @@ pub fn reclaim_one(g: &mut Guard) -> Option<u64> {
 
 /// Take a standby page from its file for the allocator: the oldest.
 /// False if standby is empty.
-pub fn reclaim(g: &mut Guard) -> bool {
+pub(crate) fn reclaim(g: &mut Guard) -> bool {
     let Some(frame) = reclaim_one(g) else {
         return false;
     };
@@ -1375,7 +1378,7 @@ pub fn reclaim(g: &mut Guard) -> bool {
 }
 
 /// A line of `trace=mm`.
-pub fn trace(what: core::fmt::Arguments<'_>) {
+pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
     if crate::kd::trace_mm() {
         kprintln!("NK-MM {what}");
     }
@@ -1383,7 +1386,7 @@ pub fn trace(what: core::fmt::Arguments<'_>) {
 
 /// Whether the current thread's paging I/O is the cache manager's own
 /// flush, or clustering is off for it (`MmIsRecursiveIoFault`).
-pub fn is_recursive_io_fault() -> bool {
+pub(crate) fn is_recursive_io_fault() -> bool {
     use nk_ntabi::thread::{CACHE_MANAGER_ACTIVE, DISABLE_PAGE_FAULT_CLUSTERING};
     let thread = crate::ke::pcr::current_thread();
     // SAFETY: the current thread's ETHREAD; the fields are its own bytes.
