@@ -8,6 +8,7 @@
 
 #![allow(non_snake_case)]
 
+use super::device::DevPtr;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{irql, kspin};
 use crate::mm::pool;
@@ -91,12 +92,9 @@ pub unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) 
 /// `device` is null or a live `DEVICE_OBJECT`; `routine` is a valid
 /// `DRIVER_CONTROL` pointer.
 unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut c_void) -> u32 {
-    let current_irp = if device.is_null() {
-        core::ptr::null_mut()
-    } else {
-        // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
-        unsafe { (&raw const (*device).CurrentIrp).read_unaligned() }
-    };
+    // SAFETY: caller guarantees `device` is null or a live `DEVICE_OBJECT`.
+    let current_irp =
+        unsafe { DevPtr::try_from_raw(device) }.map_or(core::ptr::null_mut(), |d| d.current_irp());
     let raised = irql::raise_to(irql::DISPATCH_LEVEL);
     seh::drop_on_unwind(raised, |_| {
         // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
@@ -136,13 +134,14 @@ pub unsafe extern "C" fn IoAllocateController(
     // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
     // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero
     // heap allocation at `DISPATCH_LEVEL`).
-    // SAFETY: `controller` and `device_object` are live per contract; queue
-    // spinlock guards `Busy` and `DeviceListHead`.
+    // SAFETY: `device_object` is live per contract; `routine_addr` and `context` are valid.
+    let dev = unsafe {
+        let dev = DevPtr::from_raw(device_object);
+        dev.set_queue_callback(routine_addr, context);
+        dev
+    };
+    // SAFETY: `controller` is live per contract; queue spinlock guards `Busy` and `DeviceListHead`.
     let acquired = unsafe {
-        (&raw mut (*device_object).Queue.DeviceRoutine)
-            .write(core::ptr::with_exposed_provenance_mut(routine_addr));
-        (&raw mut (*device_object).Queue.DeviceContext).write(context);
-
         let q = &raw mut (*controller).DeviceWaitQueue;
         let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*q).Lock);
         let busy = (&raw mut (*q).Busy).cast::<u8>();
@@ -150,8 +149,7 @@ pub unsafe extern "C" fn IoAllocateController(
             busy.write(1);
             true
         } else {
-            let entry =
-                (&raw mut (*device_object).Queue.WaitQueueEntry).cast::<KDEVICE_QUEUE_ENTRY>();
+            let entry = dev.queue_wait_entry_ptr();
             (*entry).SortKey = 0;
             (*entry).Inserted = 1;
             let head = &raw mut (*q).DeviceListHead;
@@ -202,13 +200,14 @@ pub unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
                 let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
                 (*entry).Inserted = 0;
                 // Recover `DEVICE_OBJECT` via `CONTAINING_RECORD(entry, DEVICE_OBJECT, Queue)`.
-                let dev = first
-                    .cast::<u8>()
-                    .sub(offset_of!(DEVICE_OBJECT, Queue))
-                    .cast::<DEVICE_OBJECT>();
-                let routine = (&raw const (*dev).Queue.DeviceRoutine).read().addr();
-                let context = (&raw const (*dev).Queue.DeviceContext).read();
-                Some((dev, routine, context))
+                let dev = DevPtr::from_raw(
+                    first
+                        .cast::<u8>()
+                        .sub(offset_of!(DEVICE_OBJECT, Queue))
+                        .cast::<DEVICE_OBJECT>(),
+                );
+                let (routine, context) = dev.queue_callback();
+                Some((dev.as_ptr(), routine, context))
             }
         };
         let Some((device, routine, context)) = next else {

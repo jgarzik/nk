@@ -13,7 +13,7 @@
 
 #![allow(non_snake_case)]
 
-use super::irp::IoReleaseCancelSpinLock;
+use super::irp::{DrvIrp, IoReleaseCancelSpinLock};
 use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -21,20 +21,16 @@ use nk_ntabi::status::*;
 
 /// Forget that `irp` is queued: clear its context pointer and, if the
 /// caller gave a context block, that block's pointer to the request.
-///
-/// # Safety
-/// `irp` is a live IRP that a queue's insert marked.
-unsafe fn unmark(irp: *mut IRP) {
-    // SAFETY: per the contract: the pointer names a queue or a context
-    // block, both of which start with their type.
+fn unmark(irp: &DrvIrp<'_>) {
+    let marked = irp.driver_context(3);
+    // SAFETY: `marked`, when non-null, names a queue or context block whose
+    // first `u32` identifies its type.
     unsafe {
-        let slot = &raw mut (*irp).DriverContext[3];
-        let marked = slot.read();
         if !marked.is_null() && marked.cast::<u32>().read() == IO_TYPE_CSQ_IRP_CONTEXT {
             (&raw mut (*marked.cast::<IO_CSQ_IRP_CONTEXT>()).Irp).write(core::ptr::null_mut());
         }
-        slot.write(core::ptr::null_mut());
     }
+    irp.clear_driver_context(3);
 }
 
 /// [`IoCsqInitialize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinitialize).
@@ -212,9 +208,11 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
     // queued: its context pointer names the queue, or a context block
     // that does. The queue's lock is what excludes the insert and the
     // removal; the cancel lock is not needed and is let go first.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    IoReleaseCancelSpinLock(view.cancel_irql());
+    let marked = view.driver_context(3);
+    // SAFETY: `marked` points to a live `IO_CSQ` or `IO_CSQ_IRP_CONTEXT`.
     unsafe {
-        IoReleaseCancelSpinLock((*irp).CancelIrql);
-        let marked = (*irp).DriverContext[3];
         let csq = if marked.cast::<u32>().read() == IO_TYPE_CSQ_IRP_CONTEXT {
             (*marked.cast::<IO_CSQ_IRP_CONTEXT>()).Csq
         } else {
@@ -224,7 +222,7 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
         queue.remove(csq, irp);
-        unmark(irp);
+        unmark(&view);
         queue.release(csq, irql);
         queue.complete(csq, irp);
     }
@@ -264,16 +262,17 @@ pub unsafe extern "C" fn IoCsqInsertIrpEx(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
+        let view = DrvIrp::from_driver(irp);
         let queue = callbacks(csq);
         if context.is_null() {
-            (*irp).DriverContext[3] = csq.cast();
+            view.set_driver_context(3, csq.cast());
         } else {
             context.write_unaligned(IO_CSQ_IRP_CONTEXT {
                 Type: IO_TYPE_CSQ_IRP_CONTEXT,
                 Irp: irp,
                 Csq: csq,
             });
-            (*irp).DriverContext[3] = context.cast();
+            view.set_driver_context(3, context.cast());
         }
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
@@ -283,12 +282,14 @@ pub unsafe extern "C" fn IoCsqInsertIrpEx(
             return status;
         }
         // `IoMarkIrpPending`.
-        (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
+        if let Some(loc) = view.current_location() {
+            loc.or_control(SL_PENDING_RETURNED);
+        }
         if super::irp::install_cancel_routine(irp, cancelled)
             == super::irp::CancelInstall::AlreadyCancelled
         {
             queue.remove(csq, irp);
-            unmark(irp);
+            unmark(&view);
             queue.release(csq, irql);
             queue.complete(csq, irp);
         } else {
@@ -320,7 +321,7 @@ pub unsafe extern "C" fn IoCsqRemoveIrp(
         let irp = (&raw const (*context).Irp).read_unaligned();
         let removed = if !irp.is_null() && super::irp::clear_cancel_routine(irp) {
             queue.remove(csq, irp);
-            unmark(irp);
+            unmark(&DrvIrp::from_driver(irp));
             irp
         } else {
             core::ptr::null_mut()
@@ -358,7 +359,7 @@ pub unsafe extern "C" fn IoCsqRemoveNextIrp(
                 continue;
             }
             queue.remove(csq, irp);
-            unmark(irp);
+            unmark(&DrvIrp::from_driver(irp));
             break;
         }
         queue.release(csq, irql);

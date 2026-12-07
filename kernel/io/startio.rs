@@ -20,21 +20,18 @@
 
 #![allow(non_snake_case)]
 
-use super::{device, irp};
+use super::device::DevPtr;
+use super::irp::{self, DrvIrp};
 use crate::kd;
 use crate::ke::seh::{self, Guard};
 use crate::ke::{irql, kspin};
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::io::*;
 
 /// The device queue entry of `request`.
-///
-/// # Safety
-/// `request` is a live IRP.
-unsafe fn entry_of(request: *mut IRP) -> *mut KDEVICE_QUEUE_ENTRY {
-    // SAFETY: per the contract: the entry overlays the driver context.
-    unsafe { request.byte_add(IRP_DEVICE_QUEUE_ENTRY).cast() }
+fn entry_of(request: &DrvIrp<'_>) -> *mut KDEVICE_QUEUE_ENTRY {
+    // SAFETY: `request` is a live `IRP`; the entry overlays `DriverContext`.
+    unsafe { request.as_ptr().byte_add(IRP_DEVICE_QUEUE_ENTRY).cast() }
 }
 
 /// Put `entry` in the queue if the device is busy; otherwise mark the
@@ -107,12 +104,10 @@ unsafe fn remove(queue: *mut KDEVICE_QUEUE) -> *mut KDEVICE_QUEUE_ENTRY {
 }
 
 /// The device's `StartIoFlags`, for reading and writing in one step.
-///
-/// # Safety
-/// `device` is a live device object.
-unsafe fn start_io_flags<'a>(device: *mut DEVICE_OBJECT) -> &'a AtomicU32 {
-    // SAFETY: per the contract; `DEVOBJ_EXTENSION.StartIoFlags` is `AtomicU32`.
-    unsafe { &(*device::extra(device)).StartIoFlags }
+fn start_io_flags<'a>(dev: &DevPtr<'a>) -> &'a AtomicU32 {
+    dev.extension()
+        .expect("StartIo device has a DEVOBJ_EXTENSION")
+        .start_io_flags()
 }
 
 /// Call the driver's `StartIo` for `request`, now the device's current
@@ -121,16 +116,21 @@ unsafe fn start_io_flags<'a>(device: *mut DEVICE_OBJECT) -> &'a AtomicU32 {
 /// # Safety
 /// `device` is a live device object at `DISPATCH_LEVEL`, and `request`
 /// a request of its driver's that it queued.
-unsafe fn start(device: *mut DEVICE_OBJECT, request: *mut IRP, guard: &Guard) {
+unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
     // SAFETY: per the contract.
     unsafe {
-        let routine = (*(*device).DriverObject).DriverStartIo;
+        let routine = (*dev.driver_object()).DriverStartIo;
         if routine.is_null() {
             kd::bugcheck(format_args!(
-                "IoStartPacket: the driver of device {device:p} has no StartIo routine"
+                "IoStartPacket: the driver of device {:p} has no StartIo routine",
+                dev.as_ptr()
             ));
         }
-        seh::call(routine.addr(), [device.addr(), request.addr(), 0, 0], guard);
+        seh::call(
+            routine.addr(),
+            [dev.as_ptr().addr(), request.addr(), 0, 0],
+            guard,
+        );
     }
 }
 
@@ -156,60 +156,61 @@ pub unsafe extern "C" fn IoStartPacket(
     let raised = irql::raise_to(irql::DISPATCH_LEVEL);
     seh::drop_on_unwind(raised, |_| {
         // SAFETY: per the contract.
-        unsafe {
-            enum Action {
-                None,
-                Start,
-                Cancel(DRIVER_CANCEL),
-            }
-            let action = {
-                let cancel_lock = if let Some(cancel) = cancel {
-                    let lock = irp::CancelLock::acquire();
-                    // Relaxed under `CancelLock` (`IoCancelIrp` also acquires `CancelLock`).
-                    (*request)
-                        .CancelRoutine
-                        .store(cancel as *mut c_void, Ordering::Relaxed);
-                    Some(lock)
-                } else {
-                    None
-                };
+        let (dev, req) = unsafe { (DevPtr::from_raw(device), DrvIrp::from_driver(request)) };
+        enum Action {
+            None,
+            Start,
+            Cancel(DRIVER_CANCEL),
+        }
+        let action = {
+            let cancel_lock = if let Some(cancel) = cancel {
+                let lock = irp::CancelLock::acquire();
+                req.set_cancel_routine_relaxed(cancel);
+                Some(lock)
+            } else {
+                None
+            };
+            // SAFETY: `key` is null or readable; `DeviceQueue` and `entry_of(&req)` are live.
+            let queued = unsafe {
                 let key = (!key.is_null()).then(|| key.read_unaligned());
-                if !insert(&raw mut (*device).DeviceQueue, entry_of(request), key) {
-                    if let Some(lock) = cancel_lock {
-                        lock.set_current_irp(device, request);
-                        if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
-                            (*request)
-                                .CancelRoutine
-                                .store(core::ptr::null_mut(), Ordering::Relaxed);
-                        }
-                        drop(lock);
-                    } else {
-                        (*device).CurrentIrp = request;
+                insert(dev.device_queue_ptr(), entry_of(&req), key)
+            };
+            if !queued {
+                if let Some(lock) = cancel_lock {
+                    // SAFETY: `device` and `request` are live under `CancelLock`.
+                    unsafe { lock.set_current_irp(device, request) };
+                    if start_io_flags(&dev).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+                        req.clear_cancel_routine_relaxed();
                     }
-                    Action::Start
-                } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
-                    // Relaxed under `CancelLock` (`IoCancelIrp` stores `Cancel` under `CancelLock`).
-                    if (*request).Cancel.load(Ordering::Relaxed) != 0 {
-                        // Cancelled before it was queued: the routine is
-                        // entered as `IoCancelIrp` enters it, the cancel lock
-                        // its to release.
-                        (*request)
-                            .CancelRoutine
-                            .store(core::ptr::null_mut(), Ordering::Relaxed);
-                        (*request).CancelIrql = lock.into_raw_irql();
-                        Action::Cancel(cancel)
-                    } else {
-                        drop(lock);
-                        Action::None
-                    }
+                    drop(lock);
                 } else {
+                    // SAFETY: non-cancelable StartIo owns `CurrentIrp`.
+                    unsafe { dev.set_current_irp(request) };
+                }
+                Action::Start
+            } else if let (Some(cancel), Some(lock)) = (cancel, cancel_lock) {
+                if req.is_cancelled() {
+                    // Cancelled before it was queued: the routine is
+                    // entered as `IoCancelIrp` enters it, the cancel lock
+                    // its to release.
+                    req.clear_cancel_routine_relaxed();
+                    req.set_cancel_irql(lock.into_raw_irql());
+                    Action::Cancel(cancel)
+                } else {
+                    drop(lock);
                     Action::None
                 }
-            };
-            match action {
-                Action::None => {}
-                Action::Start => start(device, request, &Guard::Nothing),
-                Action::Cancel(cancel) => {
+            } else {
+                Action::None
+            }
+        };
+        match action {
+            Action::None => {}
+            // SAFETY: `dev` and `request` are live at `DISPATCH_LEVEL`.
+            Action::Start => unsafe { start(&dev, request, &Guard::Nothing) },
+            Action::Cancel(cancel) => {
+                // SAFETY: `cancel` is entered holding the cancel spin lock as `IoCancelIrp` does.
+                unsafe {
                     seh::call(
                         cancel as *const () as usize,
                         [device.addr(), request.addr(), 0, 0],
@@ -228,33 +229,37 @@ pub unsafe extern "C" fn IoStartPacket(
 /// `device` is a live device object at `DISPATCH_LEVEL`.
 unsafe fn start_next(device: *mut DEVICE_OBJECT, cancelable: bool) {
     // SAFETY: per the contract; a queued entry is part of a live IRP.
-    unsafe {
-        let cancel_lock = cancelable.then(irp::CancelLock::acquire);
-        if let Some(ref lock) = cancel_lock {
-            lock.set_current_irp(device, core::ptr::null_mut());
-        } else {
-            (*device).CurrentIrp = core::ptr::null_mut();
-        }
-        let entry = remove(&raw mut (*device).DeviceQueue);
-        if entry.is_null() {
-            drop(cancel_lock);
-            return;
-        }
-        let request = entry.byte_sub(IRP_DEVICE_QUEUE_ENTRY).cast::<IRP>();
-        if let Some(lock) = cancel_lock {
-            lock.set_current_irp(device, request);
-            if start_io_flags(device).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
-                (*request)
-                    .CancelRoutine
-                    .store(core::ptr::null_mut(), Ordering::Relaxed);
-            }
-            drop(lock);
-        } else {
-            (*device).CurrentIrp = request;
-        }
-        // The caller's IRQL is its own: nothing is owed for an unwind.
-        start(device, request, &Guard::Nothing);
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let cancel_lock = cancelable.then(irp::CancelLock::acquire);
+    if let Some(ref lock) = cancel_lock {
+        // SAFETY: `device` is live under `CancelLock`.
+        unsafe { lock.set_current_irp(device, core::ptr::null_mut()) };
+    } else {
+        dev.clear_current_irp();
     }
+    // SAFETY: `DeviceQueue` is live.
+    let entry = unsafe { remove(dev.device_queue_ptr()) };
+    if entry.is_null() {
+        drop(cancel_lock);
+        return;
+    }
+    // SAFETY: `entry` is embedded at `IRP_DEVICE_QUEUE_ENTRY` inside a live IRP.
+    let request = unsafe { entry.byte_sub(IRP_DEVICE_QUEUE_ENTRY).cast::<IRP>() };
+    if let Some(lock) = cancel_lock {
+        // SAFETY: `device` and `request` are live under `CancelLock`.
+        unsafe { lock.set_current_irp(device, request) };
+        if start_io_flags(&dev).load(Ordering::Acquire) & DOE_SIO_NO_CANCEL != 0 {
+            // SAFETY: `request` is live.
+            unsafe { DrvIrp::from_driver(request) }.clear_cancel_routine_relaxed();
+        }
+        drop(lock);
+    } else {
+        // SAFETY: non-cancelable StartIo owns `CurrentIrp`.
+        unsafe { dev.set_current_irp(request) };
+    }
+    // The caller's IRQL is its own: nothing is owed for an unwind.
+    // SAFETY: `dev` and `request` are live at `DISPATCH_LEVEL`.
+    unsafe { start(&dev, request, &Guard::Nothing) };
 }
 
 /// [`IoStartNextPacket`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iostartnextpacket):
@@ -274,36 +279,39 @@ unsafe fn start_next(device: *mut DEVICE_OBJECT, cancelable: bool) {
 pub unsafe extern "C" fn IoStartNextPacket(device: *mut DEVICE_OBJECT, cancelable: u8) {
     const ASKED: u32 = DOE_SIO_NO_KEY | DOE_SIO_CANCELABLE;
     // SAFETY: per the contract.
-    unsafe {
-        let flags = start_io_flags(device);
-        if flags.load(Ordering::Acquire) & DOE_SIO_DEFERRED == 0 {
-            start_next(device, cancelable != 0);
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let ext = dev
+        .extension()
+        .expect("StartIo device has a DEVOBJ_EXTENSION");
+    let flags = ext.start_io_flags();
+    if flags.load(Ordering::Acquire) & DOE_SIO_DEFERRED == 0 {
+        // SAFETY: per the contract.
+        unsafe { start_next(device, cancelable != 0) };
+        return;
+    }
+    let count = ext.start_io_count();
+    let mut asked = DOE_SIO_NO_KEY
+        | if cancelable != 0 {
+            DOE_SIO_CANCELABLE
+        } else {
+            0
+        };
+    loop {
+        if count.fetch_add(1, Ordering::AcqRel) != 0 {
+            // Another call is at work: it will see this.
+            flags.fetch_or(asked, Ordering::AcqRel);
+        } else {
+            // SAFETY: per the contract.
+            unsafe { start_next(device, asked & DOE_SIO_CANCELABLE != 0) };
+        }
+        if count.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let extension = device::extra(device);
-        let count = &(*extension).StartIoCount;
-        let mut asked = DOE_SIO_NO_KEY
-            | if cancelable != 0 {
-                DOE_SIO_CANCELABLE
-            } else {
-                0
-            };
-        loop {
-            if count.fetch_add(1, Ordering::AcqRel) != 0 {
-                // Another call is at work: it will see this.
-                flags.fetch_or(asked, Ordering::AcqRel);
-            } else {
-                start_next(device, asked & DOE_SIO_CANCELABLE != 0);
-            }
-            if count.fetch_sub(1, Ordering::AcqRel) != 1 {
-                return;
-            }
-            // Atomically consume any deferred start requests recorded while
-            // `start_next` ran so a concurrent caller's `fetch_or` is never lost.
-            asked = flags.fetch_and(!ASKED, Ordering::AcqRel) & ASKED;
-            if asked & DOE_SIO_NO_KEY == 0 {
-                return;
-            }
+        // Atomically consume any deferred start requests recorded while
+        // `start_next` ran so a concurrent caller's `fetch_or` is never lost.
+        asked = flags.fetch_and(!ASKED, Ordering::AcqRel) & ASKED;
+        if asked & DOE_SIO_NO_KEY == 0 {
+            return;
         }
     }
 }
@@ -328,5 +336,6 @@ pub unsafe extern "C" fn IoSetStartIoAttributes(
         chosen |= DOE_SIO_NO_CANCEL;
     }
     // SAFETY: per the contract.
-    unsafe { start_io_flags(device) }.fetch_or(chosen, Ordering::AcqRel);
+    let dev = unsafe { DevPtr::from_raw(device) };
+    start_io_flags(&dev).fetch_or(chosen, Ordering::AcqRel);
 }

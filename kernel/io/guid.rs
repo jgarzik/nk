@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+use super::device::DevPtr;
 use super::{build, irp};
 use crate::mm::pool;
 use crate::ob::object;
@@ -199,7 +200,8 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuidPath(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {
+        let vol = DevPtr::from_raw(volume);
+        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
             return STATUS_INVALID_PARAMETER;
         }
         let mut output = [0u8; 0x200];
@@ -281,7 +283,8 @@ pub unsafe extern "C" fn IoVolumeDeviceToDosName(
     }
     // SAFETY: per the contract.
     unsafe {
-        if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {
+        let vol = DevPtr::from_raw(volume);
+        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
             return STATUS_INVALID_PARAMETER;
         }
         let mut output = [0u8; 0x200];

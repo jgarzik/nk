@@ -25,8 +25,209 @@ use crate::ke::seh::{self, Guard};
 use crate::ke::{Rank, SpinLock};
 use crate::mm::pool;
 use crate::{kd, ke, ob, rtl};
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
+
+/// Non-`Copy` role-typed view of a live `DEVOBJ_EXTENSION`.
+///
+/// # Invariants
+/// `raw` points to a live `DEVOBJ_EXTENSION` owned by a live `DEVICE_OBJECT`
+/// valid for `'a`. Field accesses use raw pointers or atomics and never form
+/// `&DEVOBJ_EXTENSION`/`&mut DEVOBJ_EXTENSION`.
+pub struct DevExtPtr<'a> {
+    raw: NonNull<DEVOBJ_EXTENSION>,
+    _scope: PhantomData<&'a ()>,
+}
+
+impl<'a> DevExtPtr<'a> {
+    pub fn start_io_count(&self) -> &'a core::sync::atomic::AtomicI32 {
+        // SAFETY: `self.raw` is live for `'a` and `StartIoCount` is atomic.
+        unsafe { &(*self.raw.as_ptr()).StartIoCount }
+    }
+
+    pub fn start_io_flags(&self) -> &'a core::sync::atomic::AtomicU32 {
+        // SAFETY: `self.raw` is live for `'a` and `StartIoFlags` is atomic.
+        unsafe { &(*self.raw.as_ptr()).StartIoFlags }
+    }
+}
+
+/// Non-`Copy` role-typed view of a live `DEVICE_OBJECT`.
+///
+/// # Invariants
+/// `raw` points to a live, properly aligned `DEVICE_OBJECT` valid for `'a`.
+/// Never forms `&DEVICE_OBJECT`/`&mut DEVICE_OBJECT`; `Flags` is accessed
+/// atomically.
+pub struct DevPtr<'a> {
+    raw: NonNull<DEVICE_OBJECT>,
+    _scope: PhantomData<&'a ()>,
+}
+
+impl<'a> DevPtr<'a> {
+    /// Wrap a non-null live `DEVICE_OBJECT` pointer (bugchecks on null).
+    ///
+    /// # Safety
+    /// `raw` must point to a live `DEVICE_OBJECT` valid for `'a`.
+    pub unsafe fn from_raw(raw: *mut DEVICE_OBJECT) -> Self {
+        let Some(ptr) = NonNull::new(raw) else {
+            kd::bugcheck(format_args!("DevPtr::from_raw: null DEVICE_OBJECT"));
+        };
+        Self {
+            raw: ptr,
+            _scope: PhantomData,
+        }
+    }
+
+    /// Wrap a nullable live `DEVICE_OBJECT` pointer.
+    ///
+    /// # Safety
+    /// `raw` must be null or point to a live `DEVICE_OBJECT` valid for `'a`.
+    pub unsafe fn try_from_raw(raw: *mut DEVICE_OBJECT) -> Option<Self> {
+        NonNull::new(raw).map(|ptr| Self {
+            raw: ptr,
+            _scope: PhantomData,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *mut DEVICE_OBJECT {
+        self.raw.as_ptr()
+    }
+
+    pub fn flags(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
+        unsafe { (*self.raw.as_ptr()).Flags.load(Ordering::Acquire) }
+    }
+
+    pub fn or_flags(&self, bits: u32) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
+        unsafe { (*self.raw.as_ptr()).Flags.fetch_or(bits, Ordering::AcqRel) };
+    }
+
+    pub fn clear_flags(&self, bits: u32) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT`; `Flags` is atomic.
+        unsafe {
+            (*self.raw.as_ptr())
+                .Flags
+                .fetch_and(!bits, Ordering::AcqRel)
+        };
+    }
+
+    pub fn stack_size(&self) -> i8 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).StackSize).read() }
+    }
+
+    pub fn set_stack_size(&self, size: i8) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).StackSize).write(size) }
+    }
+
+    pub fn device_type(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).DeviceType).read() }
+    }
+
+    pub fn characteristics(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).Characteristics).read() }
+    }
+
+    pub fn sector_size(&self) -> u16 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).SectorSize).read() }
+    }
+
+    pub fn set_sector_size(&self, size: u16) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).SectorSize).write(size) }
+    }
+
+    pub fn alignment_requirement(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).AlignmentRequirement).read() }
+    }
+
+    pub fn set_alignment_requirement(&self, align: u32) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).AlignmentRequirement).write(align) }
+    }
+
+    pub fn driver_object(&self) -> *mut DRIVER_OBJECT {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).DriverObject).read() }
+    }
+
+    pub fn device_extension(&self) -> *mut core::ffi::c_void {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).DeviceExtension).read() }
+    }
+
+    pub fn current_irp(&self) -> *mut IRP {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).CurrentIrp).read() }
+    }
+
+    pub fn clear_current_irp(&self) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(core::ptr::null_mut()) }
+    }
+
+    /// Assign `DEVICE_OBJECT.CurrentIrp`.
+    ///
+    /// # Safety
+    /// Caller holds the cancel spin lock or StartIo serialization.
+    pub unsafe fn set_current_irp(&self, irp: *mut IRP) {
+        // SAFETY: `self.raw` is live; caller holds StartIo/cancel lock.
+        unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(irp) }
+    }
+
+    pub fn device_queue_ptr(&self) -> *mut KDEVICE_QUEUE {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { &raw mut (*self.raw.as_ptr()).DeviceQueue }
+    }
+
+    pub fn queue_wait_entry_ptr(&self) -> *mut KDEVICE_QUEUE_ENTRY {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).Queue.WaitQueueEntry).cast() }
+    }
+
+    pub fn queue_callback(&self) -> (usize, *mut core::ffi::c_void) {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe {
+            let q = &raw const (*self.raw.as_ptr()).Queue;
+            (
+                (&raw const (*q).DeviceRoutine).read().addr(),
+                (&raw const (*q).DeviceContext).read(),
+            )
+        }
+    }
+
+    /// Record controller callback and opaque context in `DEVICE_OBJECT.Queue`.
+    ///
+    /// # Safety
+    /// `routine_addr` is a valid `DRIVER_CONTROL` entry point and `context`
+    /// stays valid until the callback runs.
+    pub unsafe fn set_queue_callback(&self, routine_addr: usize, context: *mut core::ffi::c_void) {
+        // SAFETY: `self.raw` is live; caller guarantees callback and context validity.
+        unsafe {
+            let q = &raw mut (*self.raw.as_ptr()).Queue;
+            (&raw mut (*q).DeviceRoutine)
+                .write(core::ptr::with_exposed_provenance_mut(routine_addr));
+            (&raw mut (*q).DeviceContext).write(context);
+        }
+    }
+
+    pub fn extension(&self) -> Option<DevExtPtr<'a>> {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        let ext = unsafe { (&raw const (*self.raw.as_ptr()).DeviceObjectExtension).read() };
+        NonNull::new(ext).map(|raw| DevExtPtr {
+            raw,
+            _scope: PhantomData,
+        })
+    }
+}
 
 /// `KDEVICE_QUEUE.Type` (`DeviceQueueObject`).
 const DEVICE_QUEUE_OBJECT: i16 = 0x14;

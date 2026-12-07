@@ -1202,12 +1202,8 @@ pub fn query_information_file(
             FILE_ALIGNMENT_INFORMATION => {
                 // SAFETY: `held` keeps `FILE_OBJECT` and its `DeviceObject` alive.
                 let align = unsafe {
-                    let dev = (*fo).DeviceObject;
-                    if dev.is_null() {
-                        0u32
-                    } else {
-                        (*dev).AlignmentRequirement
-                    }
+                    super::device::DevPtr::try_from_raw((*fo).DeviceObject)
+                        .map_or(0u32, |d| d.alignment_requirement())
                 };
                 small[..4].copy_from_slice(&align.to_le_bytes());
                 4
