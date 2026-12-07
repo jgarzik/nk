@@ -2,5 +2,5 @@
 # header: the descriptor's block is never freed.
 scenario: aarch64
 fails: ob.security
-file: kernel/ob/object.rs
+file: kernel/object/object.rs
 remove:     unsafe { super::security::object_freed(body) };

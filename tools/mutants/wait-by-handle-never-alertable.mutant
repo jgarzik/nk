@@ -2,6 +2,6 @@
 # thread that is alerted to make it stop waiting waits on.
 scenario: x86_64
 fails: ob.event-handle
-file: kernel/ob/event.rs
+file: kernel/object/event.rs
 replace:         wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
 with:         wait::wait_as(Some(disp.cast()), timeout_val, mode, false) as NTSTATUS

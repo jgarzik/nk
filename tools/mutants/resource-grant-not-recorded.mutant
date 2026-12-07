@@ -3,5 +3,5 @@
 # owning nothing.
 scenario: aarch64
 fails: ex.resource.starve
-file: kernel/ex/resource.rs
+file: kernel/executive/resource.rs
 remove:                 state.grant_exclusive((*waiter).thread);

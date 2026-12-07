@@ -3,5 +3,5 @@
 # its buffer by what the key's full form says gets a buffer too small.
 scenario: x86_64
 fails: cm.query.key
-file: lib/cm/lib.rs
+file: lib/registry/lib.rs
 remove:         self.keys[index].longest.raise(longest);

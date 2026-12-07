@@ -3,6 +3,6 @@
 # contract goes on to use the block.
 scenario: x86_64
 fails: ex.pool.raise
-file: kernel/mm/pool.rs
+file: kernel/memory/pool.rs
 remove:         raise_no_memory();
 occurrence: 2

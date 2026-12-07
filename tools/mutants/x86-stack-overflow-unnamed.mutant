@@ -3,6 +3,6 @@
 # says nothing about the cause.
 scenario: x86_64-neg-stack-overflow
 fails: scenario
-file: kernel/mm/stack.rs
+file: kernel/memory/stack.rs
 replace:     nk_bootinfo::below_stack(base, address)
 with:     nk_bootinfo::below_stack(base, address) && false

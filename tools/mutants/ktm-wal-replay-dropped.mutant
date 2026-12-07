@@ -2,5 +2,5 @@
 # the cross-remount TmRecoverResourceManager check must fail.
 scenario: x86_64-clfs-ktm
 fails: fat.clfs_ktm
-file: kernel/tm/mod.rs
+file: kernel/transaction/mod.rs
 remove:                 st.recovered_enlistments = replayed.pending;

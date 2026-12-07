@@ -3,6 +3,6 @@
 # of a stack.
 scenario: x86_64
 fails: scenario
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 replace:         if cpu::pc(&current) == 0 && !interrupted {
 with:         if cpu::pc(&current) == 0 {

@@ -2,6 +2,6 @@
 # makes from then on returns STATUS_ALERTED at once.
 scenario: x86_64
 fails: wait.alert
-file: kernel/ke/wait.rs
+file: kernel/kcore/wait.rs
 replace:         if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
 with:         if alerted(me, mode).load(Ordering::Relaxed) != 0

@@ -2,5 +2,5 @@
 # and never wakes them: they own it in their sleep.
 scenario: x86_64
 fails: ex.resource.hand-over
-file: kernel/ex/resource.rs
+file: kernel/executive/resource.rs
 remove:             wait::set_event_raw(&raw mut (*waiters).event, 0);

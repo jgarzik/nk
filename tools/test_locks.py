@@ -33,7 +33,7 @@ def parse_enum_variants(text: str, enum_name: str) -> list[tuple[str, int]]:
 
 class LockHierarchyFitnessTests(unittest.TestCase):
     def test_spinlock_ranks_unique_ascending_and_banded(self) -> None:
-        text = (ROOT / "kernel/ke/spinlock.rs").read_text(encoding="utf-8")
+        text = (ROOT / "kernel/kcore/spinlock.rs").read_text(encoding="utf-8")
         ranks = parse_enum_variants(text, "Rank")
         self.assertGreater(len(ranks), 20, "expected full Rank enum")
 
@@ -80,7 +80,7 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         )
 
     def test_passive_ranks_unique_ascending_and_in_range(self) -> None:
-        text = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
+        text = (ROOT / "kernel/executive/pushlock.rs").read_text(encoding="utf-8")
         ranks = parse_enum_variants(text, "PassiveRank")
         self.assertGreaterEqual(len(ranks), 10)
         self.assertNotIn(
@@ -120,8 +120,8 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         )
 
     def test_locking_doc_matches_rank_tables(self) -> None:
-        spinlock_text = (ROOT / "kernel/ke/spinlock.rs").read_text(encoding="utf-8")
-        pushlock_text = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
+        spinlock_text = (ROOT / "kernel/kcore/spinlock.rs").read_text(encoding="utf-8")
+        pushlock_text = (ROOT / "kernel/executive/pushlock.rs").read_text(encoding="utf-8")
         doc_text = (ROOT / "doc/LOCKING.md").read_text(encoding="utf-8")
 
         ranks = parse_enum_variants(spinlock_text, "Rank")
@@ -188,13 +188,13 @@ class LockHierarchyFitnessTests(unittest.TestCase):
 
         Raw `KMUTANT`, `FAST_MUTEX`, `KGUARDED_MUTEX`, and `EX_PUSH_LOCK` storage
         inside non-selftest `kernel/` is restricted to the ranked wrapper
-        definitions themselves (`kernel/ex/pushlock.rs`), driver-ABI opaque sync
-        blocks (`kernel/fsrtl/notify.rs`), and unit-test slots (`kernel/ke/mutex.rs`).
+        definitions themselves (`kernel/executive/pushlock.rs`), driver-ABI opaque sync
+        blocks (`kernel/fsrtl/notify.rs`), and unit-test slots (`kernel/kcore/mutex.rs`).
         """
         allowlisted_files = {
-            "kernel/ex/pushlock.rs",
+            "kernel/executive/pushlock.rs",
             "kernel/fsrtl/notify.rs",
-            "kernel/ke/mutex.rs",
+            "kernel/kcore/mutex.rs",
         }
         raw_pat = re.compile(r"\b(KMUTANT|FAST_MUTEX|KGUARDED_MUTEX|EX_PUSH_LOCK)\b")
         non_storage_tokens = (
@@ -231,13 +231,13 @@ class LockHierarchyFitnessTests(unittest.TestCase):
 
     def test_passive_rank_checks_are_unconditional(self) -> None:
         """Passive lock rank checks must run unconditionally in OS builds too (§9.6)."""
-        pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
+        pushlock = (ROOT / "kernel/executive/pushlock.rs").read_text(encoding="utf-8")
         self.assertNotRegex(
             pushlock,
             r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
-            "PassiveRank checks in kernel/ex/pushlock.rs must not be cfg-gated",
+            "PassiveRank checks in kernel/executive/pushlock.rs must not be cfg-gated",
         )
-        thread_rs = (ROOT / "kernel/ke/thread.rs").read_text(encoding="utf-8")
+        thread_rs = (ROOT / "kernel/kcore/thread.rs").read_text(encoding="utf-8")
         self.assertNotRegex(
             thread_rs,
             r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*held_passive_ranks",

@@ -2,6 +2,6 @@
 # processor until its next interrupt.
 scenario: x86_64
 fails: thread.set-priority
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:     } else if new < old {
 with:     } else if false {

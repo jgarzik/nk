@@ -3,6 +3,6 @@
 # handle (or exposes it to concurrent close/reuse before rollback).
 scenario: x86_64
 fails: ob.handle-access
-file: kernel/ob/handle.rs
+file: kernel/object/handle.rs
 replace:         out.write(handle).and_then(|()| self.publish().map(|_| ()))
 with:         let h = self.publish()?; out.write(h)

@@ -2,5 +2,5 @@
 # frees it: its memory is lost and its owner is never told it is gone.
 scenario: x86_64
 fails: ex.timer.delete
-file: kernel/ex/timer.rs
+file: kernel/executive/timer.rs
 remove:         work::ExQueueWorkItem(item, DELAYED_WORK_QUEUE);

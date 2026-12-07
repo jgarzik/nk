@@ -2,6 +2,6 @@
 # ready: the wait is over and the thread never learns of it.
 scenario: x86_64
 fails: wait.alert
-file: kernel/ke/wait.rs
+file: kernel/kcore/wait.rs
 replace:         if asleep {
 with:         if false {

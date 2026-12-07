@@ -3,5 +3,5 @@
 # points at freed memory, which the next use of the slot stops on.
 scenario: x86_64
 fails: scenario
-file: kernel/ps/silo.rs
+file: kernel/process/silo.rs
 remove:     unsafe { object::reference(body) };

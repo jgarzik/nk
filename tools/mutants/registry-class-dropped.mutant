@@ -2,6 +2,6 @@
 # fails, and the key reports no class for ever after.
 scenario: x86_64
 fails: cm.enumerate.keys
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:         let classed = hive.set_class(key, class);
 with:         let classed = Ok(());

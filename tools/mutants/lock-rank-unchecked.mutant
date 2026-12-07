@@ -2,6 +2,6 @@
 # take the same pair in opposite orders and wait for each other for ever.
 scenario: aarch64-neg-lock-order
 fails: scenario
-file: lib/ke/lib.rs
+file: lib/kcore/lib.rs
 replace:             && rank <= top
 with:             && rank == top

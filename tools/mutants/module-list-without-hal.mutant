@@ -2,5 +2,5 @@
 # for the second module Windows always has finds another.
 scenario: x86_64
 fails: ex.sysinfo.modules
-file: kernel/ex/sysinfo.rs
+file: kernel/executive/sysinfo.rs
 remove:                 (Origin::System, b"hal.dll"),

@@ -19,15 +19,15 @@ ADDR_TABLE_ALLOWLIST: dict[tuple[str, str], tuple[str, str, str]] = {
         "DEVICES",
     ): ("io", "permanent", "global relation mapping devices to interrupt registrations"),
     (
-        "kernel/mm/map.rs",
+        "kernel/memory/map.rs",
         "LIVE",
     ): ("mm", "permanent", "global dynamic kernel VA -> mapping table"),
     (
-        "kernel/mm/map.rs",
+        "kernel/memory/map.rs",
         "RESERVED",
     ): ("mm", "permanent", "global dynamic kernel VA -> reserved range table"),
     (
-        "kernel/ps/silo.rs",
+        "kernel/process/silo.rs",
         "PROPERTIES",
     ): ("ps", "Phase 14", "silo/job/thread property side table pending own_front migration"),
 }
@@ -47,7 +47,7 @@ DUPLICATE_OBJ_RE = re.compile(
     r"OPENIF|OPENLINK|KERNEL_HANDLE|FORCE_ACCESS_CHECK|VALID_ATTRIBUTES))\b"
 )
 
-# Upper subsystems that `kernel/ob/object.rs` must never reference directly;
+# Upper subsystems that `kernel/object/object.rs` must never reference directly;
 # subsystems register their `ObjectType` procedures via `register_procedures`.
 FORBIDDEN_OB_OBJECT_IMPORTS = (
     "crate::alpc",
@@ -87,8 +87,8 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_ob_object_decoupled_from_subsystem_callbacks(self) -> None:
-        """`kernel/ob/object.rs` must not import upper-subsystem type callbacks directly."""
-        text = (ROOT / "kernel/ob/object.rs").read_text(encoding="utf-8")
+        """`kernel/object/object.rs` must not import upper-subsystem type callbacks directly."""
+        text = (ROOT / "kernel/object/object.rs").read_text(encoding="utf-8")
         offenders: list[str] = []
         for lineno, line in enumerate(text.splitlines(), 1):
             stripped = line.lstrip()
@@ -96,11 +96,11 @@ class ArchitectureFitnessTests(unittest.TestCase):
                 continue
             for forbidden in FORBIDDEN_OB_OBJECT_IMPORTS:
                 if forbidden in line:
-                    offenders.append(f"kernel/ob/object.rs:{lineno}: {forbidden}")
+                    offenders.append(f"kernel/object/object.rs:{lineno}: {forbidden}")
         self.assertEqual(
             offenders,
             [],
-            "kernel/ob/object.rs directly references upper-subsystem callbacks:\n"
+            "kernel/object/object.rs directly references upper-subsystem callbacks:\n"
             + "\n".join(offenders),
         )
 
@@ -321,7 +321,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
     def test_se_and_ob_layering_boundaries(self) -> None:
         """`kernel/se/` and `kernel/ob/` must stay decoupled from `crate::io::device` and `crate::cm`."""
         offenders: list[str] = []
-        for subdir in ("kernel/se", "kernel/ob"):
+        for subdir in ("kernel/security", "kernel/object"):
             for path in sorted((ROOT / subdir).rglob("*.rs")):
                 rel = path.relative_to(ROOT).as_posix()
                 in_selftest = False
@@ -329,7 +329,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
                     code = line.split("//", 1)[0]
                     if 'cfg(feature = "selftest")' in code:
                         in_selftest = True
-                    if in_selftest and rel == "kernel/ob/handle.rs":
+                    if in_selftest and rel == "kernel/object/handle.rs":
                         continue
                     for forbidden in ("crate::io::device", "crate::cm"):
                         if re.search(rf"\b{re.escape(forbidden)}\b", code):
@@ -343,13 +343,13 @@ class ArchitectureFitnessTests(unittest.TestCase):
     def test_ldr_view_confined_to_seh_and_unwind(self) -> None:
         """Raw `ldr::view(` must stay confined to SEH/unwind paths; callers use `ldr::with_module_view`."""
         allowed = {
-            "kernel/ke/seh.rs",
-            "kernel/ke/unwind.rs",
+            "kernel/kcore/seh.rs",
+            "kernel/kcore/unwind.rs",
         }
         offenders: list[str] = []
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
             rel = path.relative_to(ROOT).as_posix()
-            if rel.startswith("kernel/ldr/") or rel.startswith("kernel/selftest/") or rel in allowed:
+            if rel.startswith("kernel/loader/") or rel.startswith("kernel/selftest/") or rel in allowed:
                 continue
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 code = line.split("//", 1)[0]
@@ -365,7 +365,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         """Use `nk_ntabi::ob::OBJ_KERNEL_HANDLE` instead of raw `0x200` bitmasks in core subsystems."""
         pat = re.compile(r"&\s*0x0*200\b|\b0x0*200\s*&")
         offenders: list[str] = []
-        for subdir in ("kernel/tm", "kernel/alpc", "kernel/ps", "kernel/ob"):
+        for subdir in ("kernel/transaction", "kernel/alpc", "kernel/process", "kernel/object"):
             for path in sorted((ROOT / subdir).rglob("*.rs")):
                 rel = path.relative_to(ROOT).as_posix()
                 for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

@@ -3,6 +3,6 @@
 # place goes to a new key, and the call changes that one.
 scenario: x86_64
 fails: cm.delete.closed-in-call
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:     Ok(Held { body, key })
 with:     Ok(Held { body: { drop(body); unsafe { ObRef::new_typed(crate::ps::process::system().cast()) } }, key })

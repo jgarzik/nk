@@ -2,6 +2,6 @@
 # thread running at its old priority: the step never takes effect.
 scenario: x86_64
 fails: ps.thread-information
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:         if change.priority != old {
 with:         if false {

@@ -2,6 +2,6 @@
 # called: whatever the driver hung on the context is leaked.
 scenario: x86_64
 fails: ps.silo
-file: kernel/ps/silo.rs
+file: kernel/process/silo.rs
 replace:         if record.cleanup != 0 {
 with:         if false {

@@ -15,4 +15,4 @@ workspace = true
 
 [dependencies]
 nk-rtl = { path = "../rtl" }
-nk-se = { path = "../se" }
+nk-se = { path = "../security" }

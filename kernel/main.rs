@@ -11,15 +11,20 @@ extern crate alloc;
 
 #[macro_use]
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "debug/mod.rs"]
 mod kd;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod alpc;
 mod arch;
+#[path = "cache/mod.rs"]
 mod cc;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "registry/mod.rs"]
 mod cm;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "tracing/mod.rs"]
 mod etw;
+#[path = "executive/mod.rs"]
 mod ex;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
@@ -28,26 +33,34 @@ pub(crate) mod foreign;
 mod fsrtl;
 mod hal;
 mod io;
+#[path = "kcore/mod.rs"]
 mod ke;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "loader/mod.rs"]
 mod ldr;
+#[path = "memory/mod.rs"]
 mod mm;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "object/mod.rs"]
 mod ob;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "power/mod.rs"]
 mod po;
+#[path = "process/mod.rs"]
 mod ps;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
 mod rtl;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "security/mod.rs"]
 mod se;
 #[cfg(feature = "selftest")]
 #[allow(clippy::disallowed_methods)]
 mod selftest;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "syscall/mod.rs"]
 mod svc;
 #[cfg(feature = "selftest")]
 mod test;
@@ -129,8 +142,10 @@ mod test {
     }
 }
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "transaction/mod.rs"]
 mod tm;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
+#[path = "hwerror/mod.rs"]
 mod whea;
 
 use nk_bootinfo::BootInfo;

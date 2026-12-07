@@ -2,6 +2,6 @@
 # called: whatever it sets up for its importers is not there.
 scenario: x86_64
 fails: ldr.lib.bind
-file: kernel/ldr/mod.rs
+file: kernel/loader/mod.rs
 replace:         if let Some(initialize) = own_export(&entry.module, b"DllInitialize") {
 with:         if let Some(initialize) = own_export(&entry.module, b"DllInitialize").filter(|_| false) {

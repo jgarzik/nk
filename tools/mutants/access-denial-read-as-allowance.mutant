@@ -2,6 +2,6 @@
 # right denied to the subject is granted, and every call still returns.
 scenario: x86_64
 fails: se.access-check
-file: lib/se/access.rs
+file: lib/security/access.rs
 replace:         if denies {
 with:         if denies && false {

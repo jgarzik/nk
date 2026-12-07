@@ -3,6 +3,6 @@
 # pointer a driver follows is wild.
 scenario: aarch64
 fails: se.token-query
-file: kernel/se/token.rs
+file: kernel/security/token.rs
 replace:     match token_information(&token, class, block as u64) {
 with:     match token_information(&token, class, 0) {

@@ -62149,7 +62149,7 @@
   }
  ],
  "services": {
-  "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
+  "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
   "implemented": 255,
   "partial": 89,
@@ -63879,7 +63879,7 @@
   ]
  },
  "shadow_services": {
-  "note": "Win32k shadow system service table (KeAddSystemServiceTable table 1) registered dynamically by unmodified win32k.sys; metadata pinned and verified against win32u.dll and win32k.sys W32pArgumentTable in kernel/svc/w32_services.tsv",
+  "note": "Win32k shadow system service table (KeAddSystemServiceTable table 1) registered dynamically by unmodified win32k.sys; metadata pinned and verified against win32u.dll and win32k.sys W32pArgumentTable in kernel/syscall/w32_services.tsv",
   "total": 1316,
   "first": "0x1000",
   "last": "0x1523",

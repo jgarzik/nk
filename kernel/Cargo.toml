@@ -31,29 +31,29 @@ nk-acpi = { path = "../lib/acpi" }
 nk-alpc = { path = "../lib/alpc" }
 nk-apiset = { path = "../lib/apiset" }
 nk-bootinfo = { path = "../lib/bootinfo" }
-nk-cc = { path = "../lib/cc" }
+nk-cc = { path = "../lib/cache" }
 nk-disk = { path = "../lib/disk" }
-nk-etw = { path = "../lib/etw" }
-nk-ex = { path = "../lib/ex" }
+nk-etw = { path = "../lib/tracing" }
+nk-ex = { path = "../lib/executive" }
 nk-fsrtl = { path = "../lib/fsrtl" }
 nk-hal = { path = "../lib/hal" }
-nk-ke = { path = "../lib/ke" }
-nk-mm = { path = "../lib/mm" }
+nk-ke = { path = "../lib/kcore" }
+nk-mm = { path = "../lib/memory" }
 nk-nls = { path = "../lib/nls" }
 nk-ntabi = { path = "../lib/ntabi" }
 nk-pnp = { path = "../lib/pnp" }
 nk-pod = { path = "../lib/pod" }
-nk-ob = { path = "../lib/ob" }
+nk-ob = { path = "../lib/object" }
 nk-oracle = { path = "../lib/oracle", optional = true }
 nk-pe = { path = "../lib/pe" }
-nk-ps = { path = "../lib/ps" }
-nk-whea = { path = "../lib/whea" }
-nk-po = { path = "../lib/po" }
+nk-ps = { path = "../lib/process" }
+nk-whea = { path = "../lib/hwerror" }
+nk-po = { path = "../lib/power" }
 nk-io = { path = "../lib/io" }
 nk-rtl = { path = "../lib/rtl" }
-nk-cm = { path = "../lib/cm" }
-nk-se = { path = "../lib/se" }
-nk-tm = { path = "../lib/tm" }
+nk-cm = { path = "../lib/registry" }
+nk-se = { path = "../lib/security" }
+nk-tm = { path = "../lib/transaction" }
 nk-unwind = { path = "../lib/unwind" }
 nk-selftest = { path = "../lib/selftest", optional = true }
 

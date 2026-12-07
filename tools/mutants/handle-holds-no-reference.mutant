@@ -2,6 +2,6 @@
 # a handle still names it.
 scenario: x86_64
 fails: scenario
-file: kernel/ob/handle.rs
+file: kernel/object/handle.rs
 replace:     let owned_obj = unsafe { ObRef::new(body) };
 with:     let owned_obj = unsafe { ObRef::adopt(body) };

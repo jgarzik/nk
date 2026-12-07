@@ -3,6 +3,6 @@
 # raised above the running one does not get the processor.
 scenario: x86_64
 fails: thread.set-priority-other
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:     if on != 0 {
 with:     if false {

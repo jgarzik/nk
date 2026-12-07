@@ -2,6 +2,6 @@
 # was last written when it was made.
 scenario: aarch64
 fails: cm.times
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:     let set = set.and_then(|()| hive.set_last_write(key, now));
 with:     let set = set.and_then(|()| Ok(()));

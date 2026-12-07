@@ -3,6 +3,6 @@
 # resolved from it.
 scenario: x86_64
 fails: io.open.user-root
-file: kernel/ob/mod.rs
+file: kernel/object/mod.rs
 replace:         let rq = unsafe { crate::svc::capture::Requestor::from_mode(prev_mode) };
 with:         let rq = unsafe { crate::svc::capture::Requestor::kernel() };

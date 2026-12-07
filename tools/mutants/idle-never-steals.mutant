@@ -2,6 +2,6 @@
 # thread waits behind another while processors sit idle.
 scenario: aarch64
 fails: thread.migrate
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:     for other in sched::steal_order(me, processors) {
 with:     for other in sched::steal_order(me, 1) {

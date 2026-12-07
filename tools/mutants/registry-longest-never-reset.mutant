@@ -2,5 +2,5 @@
 # name it ever held: Windows starts the count again from nothing.
 scenario: x86_64
 fails: cm.delete.value
-file: lib/cm/info.rs
+file: lib/registry/info.rs
 remove:             longest.value_name = 0;

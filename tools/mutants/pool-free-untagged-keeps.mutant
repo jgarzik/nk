@@ -2,5 +2,5 @@
 # way is lost, and nothing says so.
 scenario: x86_64
 fails: ex.pool.variants
-file: kernel/mm/pool.rs
+file: kernel/memory/pool.rs
 remove:     unsafe { ExFreePoolWithTag(p, 0) }

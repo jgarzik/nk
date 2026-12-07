@@ -2,6 +2,6 @@
 # length: a SID is written past the end of a buffer too small for it.
 scenario: x86_64
 fails: rtl.sid
-file: kernel/se/sid.rs
+file: kernel/security/sid.rs
 replace:     if (length as usize) < needed {
 with:     if false {

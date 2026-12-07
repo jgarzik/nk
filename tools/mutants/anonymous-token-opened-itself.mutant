@@ -3,7 +3,7 @@
 # copy.
 scenario: aarch64
 fails: se.anonymous
-file: kernel/se/impersonate.rs
+file: kernel/security/impersonate.rs
 occurrence: 2
 replace:                 copy_on_open: true,
 with:                 copy_on_open: false,

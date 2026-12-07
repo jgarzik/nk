@@ -91,7 +91,7 @@ def parse_services(lines):
     counts = {s: sum(1 for e in entries if e["state"] == s) for s in ("implemented", "partial", "traps")}
     counts["missing"] = max(0, total - len(entries))
     return {
-        "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
+        "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
         "total": total,
         **counts,
         "registered": entries,
@@ -103,11 +103,11 @@ def kernel_services(arch):
     return parse_services(path.read_text().splitlines()) if path.exists() else None
 
 
-SHADOW_SERVICES = ROOT / "kernel" / "svc" / "w32_services.tsv"
+SHADOW_SERVICES = ROOT / "kernel" / "syscall" / "w32_services.tsv"
 
 
 def parse_shadow_services(lines):
-    """Parse `kernel/svc/w32_services.tsv` into a shadow SSDT metadata dict.
+    """Parse `kernel/syscall/w32_services.tsv` into a shadow SSDT metadata dict.
 
     Keeps the 471 NT SSDT entries in `services` separate from the 1,316 Win32k
     shadow system services (`0x1000..=0x1523`) registered dynamically by
@@ -138,7 +138,7 @@ def parse_shadow_services(lines):
         "note": "Win32k shadow system service table (KeAddSystemServiceTable table 1) "
                 "registered dynamically by unmodified win32k.sys; metadata pinned and "
                 "verified against win32u.dll and win32k.sys W32pArgumentTable in "
-                "kernel/svc/w32_services.tsv",
+                "kernel/syscall/w32_services.tsv",
         "total": len(numbers),
         "first": f"0x{numbers[0]:04x}",
         "last": f"0x{numbers[-1]:04x}",

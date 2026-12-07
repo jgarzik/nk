@@ -3,6 +3,6 @@
 # left in its memory.
 scenario: x86_64
 fails: scenario
-file: kernel/ke/wait.rs
+file: kernel/kcore/wait.rs
 replace:         for (index, &object) in objects.iter().enumerate().take(linked) {
 with:         for (index, &object) in objects.iter().enumerate() {

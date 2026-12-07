@@ -73,10 +73,10 @@ SCENARIOS = {
     "aarch64": scenario("aarch64"),
     "x86_64-smp1": scenario(smp=1),
     "x86_64-storage": scenario(paths=["kernel/", "lib/"]),
-    "x86_64-neg-lock": scenario(expect="bugcheck", paths=["kernel/ke/spinlock.rs", "lib/ke/"]),
+    "x86_64-neg-lock": scenario(expect="bugcheck", paths=["kernel/kcore/spinlock.rs", "lib/kcore/"]),
     "x86_64-neg-other": scenario(expect="bugcheck"),
     "x86_64-known-bad": scenario(expect="fail", paths=["tools/"]),
-    "aarch64-neg-lock": scenario("aarch64", expect="bugcheck", paths=["kernel/ke/spinlock.rs"]),
+    "aarch64-neg-lock": scenario("aarch64", expect="bugcheck", paths=["kernel/kcore/spinlock.rs"]),
     "x86_64-soak": scenario(tier="soak", paths=["kernel/"]),
 }
 
@@ -86,10 +86,10 @@ class Selection(unittest.TestCase):
         return boot_test.select(SCENARIOS, gate, changed)
 
     def test_a_path_is_a_file_or_a_directory_s_prefix(self):
-        paths = ["kernel/ke/spinlock.rs", "lib/ke/"]
-        self.assertTrue(boot_test.matches(paths, ["doc/x.md", "kernel/ke/spinlock.rs"]))
-        self.assertTrue(boot_test.matches(paths, ["lib/ke/order.rs"]))
-        self.assertFalse(boot_test.matches(paths, ["kernel/ke/kspin.rs", "lib/kernel.rs"]))
+        paths = ["kernel/kcore/spinlock.rs", "lib/kcore/"]
+        self.assertTrue(boot_test.matches(paths, ["doc/x.md", "kernel/kcore/spinlock.rs"]))
+        self.assertTrue(boot_test.matches(paths, ["lib/kcore/order.rs"]))
+        self.assertFalse(boot_test.matches(paths, ["kernel/kcore/kspin.rs", "lib/kernel.rs"]))
         self.assertFalse(boot_test.matches(paths, []))
         # Nothing known about what changed: everything did.
         self.assertTrue(boot_test.matches(paths, None))
@@ -100,7 +100,7 @@ class Selection(unittest.TestCase):
 
     def test_the_fast_gate_adds_the_scenarios_whose_paths_changed(self):
         self.assertEqual(self.select("fast", ["kernel/io/irp.rs"]), ["x86_64", "x86_64-storage"])
-        self.assertEqual(self.select("fast", ["lib/ke/order.rs"]),
+        self.assertEqual(self.select("fast", ["lib/kcore/order.rs"]),
                          ["x86_64", "x86_64-storage", "x86_64-neg-lock"])
         self.assertEqual(self.select("fast", ["tools/judge.py"]), ["x86_64", "x86_64-known-bad"])
 
@@ -111,7 +111,7 @@ class Selection(unittest.TestCase):
     def test_the_batch_gate_boots_what_must_pass_and_the_changed_must_fail(self):
         passing = ["x86_64", "x86_64-smp1", "x86_64-storage"]
         self.assertEqual(self.select("batch", []), passing)
-        self.assertEqual(self.select("batch", ["kernel/ke/spinlock.rs"]),
+        self.assertEqual(self.select("batch", ["kernel/kcore/spinlock.rs"]),
                          passing + ["x86_64-neg-lock"])
         self.assertEqual(self.select("batch", ["tools/boot_test.py"]),
                          passing + ["x86_64-known-bad"])
@@ -132,7 +132,7 @@ class Selection(unittest.TestCase):
 
     def test_no_gate_boots_another_tier_or_arm64_but_arm_and_full(self):
         for gate in ("fast", "batch"):
-            for changed in (None, ["kernel/ke/spinlock.rs"]):
+            for changed in (None, ["kernel/kcore/spinlock.rs"]):
                 names = self.select(gate, changed)
                 self.assertFalse([n for n in names if SCENARIOS[n]["arch"] != "x86_64"])
                 self.assertNotIn("x86_64-soak", names)

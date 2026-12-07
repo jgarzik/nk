@@ -4,6 +4,6 @@
 # reference.
 scenario: x86_64
 fails: thread.buried
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:                 let buried = ob::object::dereference_unless_last(previous.cast());
 with:                 let buried = false;

@@ -1,6 +1,6 @@
 # Converting a sole shared push lock hold to exclusive always reports failure.
 scenario: x86_64
 fails: ex.pushlock.words
-file: kernel/ex/pushlock.rs
+file: kernel/executive/pushlock.rs
 replace:             Ok(_) => return 1,
 with:             Ok(_) => return 0,

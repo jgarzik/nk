@@ -2,5 +2,5 @@
 # yields keeps the processor from its equals for ever.
 scenario: aarch64
 fails: thread.quantum
-file: kernel/ke/time.rs
+file: kernel/kcore/time.rs
 remove:     super::thread::tick();

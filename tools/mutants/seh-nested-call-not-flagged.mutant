@@ -3,5 +3,5 @@
 # search has passed the frame.
 scenario: x86_64
 fails: oracle.nkc-seh
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 remove:                     flags |= EXCEPTION_NESTED_CALL;

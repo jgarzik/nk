@@ -2,5 +2,5 @@
 # reads the code and parameters there sees none.
 scenario: x86_64-neg-bugcheck-callback
 fails: scenario
-file: kernel/kd/mod.rs
+file: kernel/debug/mod.rs
 remove:         crate::ke::bugcheck::record(data);

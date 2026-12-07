@@ -1,5 +1,5 @@
 # A processor answers an interprocessor call without running the routine.
 scenario: aarch64
 fails: smp.each
-file: kernel/ke/ipi.rs
+file: kernel/kcore/ipi.rs
 remove:     unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };

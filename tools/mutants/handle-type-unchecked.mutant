@@ -1,6 +1,6 @@
 # A handle is accepted as whatever type the caller asks for.
 scenario: aarch64
 fails: ob.handles
-file: kernel/ob/handle.rs
+file: kernel/object/handle.rs
 replace:     if ty.is_some_and(|want| !core::ptr::eq(want, unsafe { object::type_of(raw_body) })) {
 with:     if false {

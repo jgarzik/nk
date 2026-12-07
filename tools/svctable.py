@@ -20,9 +20,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_TSV = ROOT / "kernel" / "svc" / "services.tsv"
+DEFAULT_TSV = ROOT / "kernel" / "syscall" / "services.tsv"
 DEFAULT_NTDLL = ROOT / "target" / "fixtures" / "ntdll.x64.dll"
-DEFAULT_W32_TSV = ROOT / "kernel" / "svc" / "w32_services.tsv"
+DEFAULT_W32_TSV = ROOT / "kernel" / "syscall" / "w32_services.tsv"
 DEFAULT_WIN32U = ROOT / "target" / "fixtures" / "win32u.x64.dll"
 
 

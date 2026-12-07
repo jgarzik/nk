@@ -2,6 +2,6 @@
 # the driver takes it for unique everywhere.
 scenario: x86_64
 fails: ex.uuid.fields
-file: kernel/ex/uuid.rs
+file: kernel/executive/uuid.rs
 replace:     RPC_NT_UUID_LOCAL_ONLY as NTSTATUS
 with:     0

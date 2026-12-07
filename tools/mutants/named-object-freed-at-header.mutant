@@ -4,6 +4,6 @@
 # system.
 scenario: x86_64
 fails: scenario
-file: kernel/ob/object.rs
+file: kernel/object/object.rs
 replace:     let headers: *mut u8 = if info.is_null() {
 with:     let headers: *mut u8 = if true {
