@@ -11,9 +11,8 @@
 
 use super::{device, irp};
 use crate::ex::work::ExQueueWorkItem;
-use crate::ke::seh::Guard;
 use crate::ke::{Rank, SpinLock, wait};
-use crate::mm::pool;
+use crate::mm::pool::{self, PoolBox};
 use crate::ob::object::{ObRef, Opaque};
 use crate::{kd, ob};
 use alloc::vec::Vec;
@@ -22,7 +21,7 @@ use nk_etw::wmi::{self as rules, Deregistered, Registered, Registry};
 use nk_ntabi::etw::*;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::*;
-use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
+use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
 
 /// Registered WMI devices and their owned OB references, kept under [`WMI`].
@@ -166,36 +165,17 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
     }
 }
 
-/// The completion routine of a registration request: tell the sender,
-/// who keeps the IRP.
-///
-/// # Safety
-/// Called as a completion routine whose context is the sender's event.
-unsafe extern "C" fn completed(
-    _: *mut DEVICE_OBJECT,
-    _: *mut IRP,
-    context: *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { wait::set_event_raw(context.cast(), 0) };
-    STATUS_MORE_PROCESSING_REQUIRED
-}
-
 /// Send one `IRP_MJ_SYSTEM_CONTROL` registration request to `device`
 /// and wait for it: the status it completed with and the bytes the
-/// driver says it wrote. None if the driver returned without
-/// completing the request or saying it would: it may still hold the
-/// IRP, so the IRP, the event its completion signals, the buffer and
-/// the reference to the top of the stack are left to it (as
-/// `io::stack` leaves a request), and the breach is reported
-/// (`NK-VERIFY`).
+/// driver says it wrote.
 ///
 /// The IRP is built as Windows builds it: a stack location of WMI's own
 /// above the driver's, the buffer as the system buffer, the status
 /// preset to `STATUS_NOT_SUPPORTED`, a completion routine that takes
-/// the IRP back. The request goes to the top of the stack the device
-/// is in, sized for that stack, and still names the device that
-/// registered as its provider: a filter above passes it down.
+/// the IRP back (`FreshIrp::send_sync_completion`). The request goes to
+/// the top of the stack the device is in, sized for that stack, and
+/// still names the device that registered as its provider: a filter
+/// above passes it down.
 ///
 /// # Safety
 /// `device` is a live device object; `buffer` is `size` bytes of pool.
@@ -206,62 +186,43 @@ unsafe fn send(
     buffer: *mut u8,
     size: usize,
 ) -> Option<(NTSTATUS, usize)> {
-    // SAFETY: per the contract. The event is in pool, so that a
-    // request its driver keeps never signals a frame that is gone.
-    unsafe {
-        // Held while the request is with the stack.
-        let held = ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast());
-        let top = held.cast::<DEVICE_OBJECT>();
-        let request = irp::alloc((*top).StackSize.saturating_add(1));
-        if request.is_null() {
-            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
-        }
-        // Initialised just below, and outlives the request.
-        let done = pool::alloc(size_of::<KEVENT>(), TAG).cast::<KEVENT>();
-        if done.is_null() {
-            irp::free(request);
-            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
-        }
-        wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
-        // WMI's own location.
-        (*request).CurrentLocation -= 1;
-        (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
-        (*request).SystemBuffer = buffer.cast();
-        irp::bind_current_thread(request);
-        (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
-        let location = irp::next_location(request);
-        (*location).MajorFunction = IRP_MJ_SYSTEM_CONTROL;
-        (*location).MinorFunction = minor;
-        // `Parameters.WMI`: ProviderId, DataPath, BufferSize, Buffer.
-        (*location).Parameters = [
-            device.addr() as u64,
-            u64::from(update),
-            size as u64,
-            buffer.addr() as u64,
-        ];
-        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
-        (*location).Context = done.cast();
-        (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-        // Nothing is owed if the routine does not return: beneath it is
-        // the worker, where an exception is unhandled.
-        let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && wait::read_state_event_raw(done) == 0 {
-            kd::verify(format_args!(
-                "a driver returned {returned:#010x} from IRP_MJ_SYSTEM_CONTROL without \
-                 completing the request"
-            ));
-            // The driver may still pass the request down or complete
-            // it: the stack it names stays referenced, the event stays
-            // where the completion routine signals it.
-            held.into_raw();
-            return None;
-        }
-        wait::wait(Some(done.cast()), None);
-        let result = ((*request).IoStatus.Status, (*request).IoStatus.Information);
-        irp::free(request);
-        let _ = pool::free(done.cast());
-        Some(result)
-    }
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let held = device::attached_device_ref(&dev);
+    let top_ptr = held.as_ptr();
+    // SAFETY: `held` keeps `top_ptr` live.
+    let top_dev = unsafe { device::DevPtr::from_raw(top_ptr) };
+    let Some(req) = irp::FreshIrp::try_new(top_dev.stack_size().saturating_add(1)) else {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    };
+    let view = req.as_view();
+    // WMI's own location.
+    let _ = view
+        .step_to_next_location()
+        .expect("WMI IRP has WMI's own stack location");
+    // SAFETY: `buffer` is `size` bytes of pool valid until completion.
+    unsafe { view.set_system_buffer(buffer.cast()) };
+    view.bind_current_thread();
+    view.set_status(STATUS_NOT_SUPPORTED);
+    let location = view
+        .next_location()
+        .expect("WMI IRP has a lower stack location");
+    location.set_major_function(IRP_MJ_SYSTEM_CONTROL);
+    location.set_minor_function(minor);
+    // `Parameters.WMI`: ProviderId, DataPath, BufferSize, Buffer.
+    location.set_parameters([
+        device.addr() as u64,
+        u64::from(update),
+        size as u64,
+        buffer.addr() as u64,
+    ]);
+    // SAFETY: `top_dev` is kept alive by `held` in `SyncWait`; `buffer` lives until wait ends.
+    let wait = match unsafe { req.send_sync_completion(&top_dev, Some(held)) } {
+        Ok(w) => w,
+        Err(st) => return Some((st, 0)),
+    };
+    let outcome = wait.wait_outcome();
+    Some((outcome.iosb_status, outcome.information))
 }
 
 /// `WMIREG_ACTION_*`, and the two flags that go with an action.
@@ -504,49 +465,55 @@ unsafe fn send_query(
     buffer: *mut u8,
     size: usize,
 ) -> Option<(NTSTATUS, usize)> {
-    // SAFETY: per the contract; `local_guid` stays live until the synchronous wait returns.
-    unsafe {
-        let local_guid = guid.as_ptr().cast::<GUID>().read_unaligned();
-        let held = ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast());
-        let top = held.cast::<DEVICE_OBJECT>();
-        let request = irp::alloc((*top).StackSize.saturating_add(1));
-        if request.is_null() {
-            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    // SAFETY: `guid` is a 16-byte array matching `GUID`'s layout.
+    let parsed_guid = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
+    let Ok(guid_box) = PoolBox::try_new(TAG, Opaque::new(parsed_guid)) else {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    };
+    let guid_addr = Opaque::as_ptr(&*guid_box).addr();
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let held = device::attached_device_ref(&dev);
+    let top_ptr = held.as_ptr();
+    // SAFETY: `held` keeps `top_ptr` live.
+    let top_dev = unsafe { device::DevPtr::from_raw(top_ptr) };
+    let Some(req) = irp::FreshIrp::try_new(top_dev.stack_size().saturating_add(1)) else {
+        return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+    };
+    let view = req.as_view();
+    let _ = view
+        .step_to_next_location()
+        .expect("WMI query IRP has WMI's own stack location");
+    // SAFETY: `buffer` is `size` bytes of pool valid until completion.
+    unsafe { view.set_system_buffer(buffer.cast()) };
+    view.bind_current_thread();
+    view.set_status(STATUS_NOT_SUPPORTED);
+    let location = view
+        .next_location()
+        .expect("WMI query IRP has a lower stack location");
+    location.set_major_function(IRP_MJ_SYSTEM_CONTROL);
+    location.set_minor_function(minor);
+    location.set_parameters([
+        device.addr() as u64,
+        guid_addr as u64,
+        size as u64,
+        buffer.addr() as u64,
+    ]);
+    let guid_raw = guid_box.into_raw();
+    // SAFETY: `top_dev` is kept alive by `held` in `SyncWait`; `guid_raw` stays
+    // in pool until `wait_outcome` returns (or remains leaked on SEH unwind).
+    let wait = match unsafe { req.send_sync_completion(&top_dev, Some(held)) } {
+        Ok(w) => w,
+        Err(st) => {
+            // SAFETY: request was not sent; reclaim `guid_raw`.
+            drop(unsafe { PoolBox::from_raw(guid_raw) });
+            return Some((st, 0));
         }
-        let done = pool::alloc(size_of::<KEVENT>(), TAG).cast::<KEVENT>();
-        if done.is_null() {
-            irp::free(request);
-            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
-        }
-        wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
-        (*request).CurrentLocation -= 1;
-        (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
-        (*request).SystemBuffer = buffer.cast();
-        irp::bind_current_thread(request);
-        (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
-        let location = irp::next_location(request);
-        (*location).MajorFunction = IRP_MJ_SYSTEM_CONTROL;
-        (*location).MinorFunction = minor;
-        (*location).Parameters = [
-            device.addr() as u64,
-            (&raw const local_guid).addr() as u64,
-            size as u64,
-            buffer.addr() as u64,
-        ];
-        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(completed);
-        (*location).Context = done.cast();
-        (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-        let returned = irp::call_driver(top, request, &Guard::Nothing);
-        if returned != STATUS_PENDING && wait::read_state_event_raw(done) == 0 {
-            held.into_raw();
-            return None;
-        }
-        wait::wait(Some(done.cast()), None);
-        let result = ((*request).IoStatus.Status, (*request).IoStatus.Information);
-        irp::free(request);
-        let _ = pool::free(done.cast());
-        Some(result)
-    }
+    };
+    let outcome = wait.wait_outcome();
+    // SAFETY: completion has finished; reclaim `guid_raw`.
+    drop(unsafe { PoolBox::from_raw(guid_raw) });
+    Some((outcome.iosb_status, outcome.information))
 }
 
 /// Snapshot and reference all active provider devices registered for `guid`.

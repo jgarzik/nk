@@ -19,48 +19,9 @@ use nk_ntabi::status::*;
 
 const TAG_IO_WAIT: u32 = u32::from_le_bytes(*b"IoWt");
 
-/// What the requestor keeps while its request is on its way: where the
-/// results go, and what is signalled when they are there.
-///
-/// Held inside `PoolBox<Opaque<Waiting>>` so moving [`Pending`] while an
-/// in-flight driver writes `UserIosb`/`UserEvent` never violates `Box`
-/// `noalias` uniqueness, and pool exhaustion fails cleanly with `NoMemory`.
-#[repr(C)]
-struct Waiting {
-    iosb: IO_STATUS_BLOCK,
-    done: KEVENT,
-}
-
-impl Waiting {
-    fn try_new() -> Result<PoolBox<Opaque<Self>>, IoError> {
-        // SAFETY: an all-zero `KEVENT` is a valid placeholder initialized by
-        // `ke::wait::init_event_raw` before any use.
-        let done: KEVENT = unsafe { core::mem::zeroed() };
-        PoolBox::try_new(
-            TAG_IO_WAIT,
-            Opaque::new(Self {
-                iosb: IO_STATUS_BLOCK {
-                    Status: STATUS_PENDING,
-                    Information: 0,
-                },
-                done,
-            }),
-        )
-        .map_err(|_| IoError::NoMemory)
-    }
-}
-
 /// A request that has been sent. It may be complete already.
 pub struct Pending {
-    irp: *mut IRP,
-    waiting: PoolBox<Opaque<Waiting>>,
-    dispatch_status: NTSTATUS,
-    /// The file object, if the request holds a reference to it: one
-    /// made through a handle does, until it has been waited for.
-    held: *mut FILE_OBJECT,
-    /// NK's minted requestor mode at send time (immune to driver mutation of
-    /// `IRP.RequestorMode`).
-    user_mode: bool,
+    wait: irp::SyncWait,
 }
 
 #[cfg(feature = "selftest")]
@@ -79,7 +40,7 @@ impl Buffer {
 impl Pending {
     /// Whether the driver returned `STATUS_PENDING` for this request.
     pub fn is_pending(&self) -> bool {
-        self.dispatch_status == STATUS_PENDING
+        self.wait.dispatch_status() == STATUS_PENDING
     }
 
     /// Ask the driver to give the request up
@@ -87,8 +48,7 @@ impl Pending {
     /// routine set: the request is past cancelling, or was never
     /// cancellable.
     pub fn cancel(&self) -> bool {
-        // SAFETY: the requestor owns the IRP until `wait` frees it.
-        unsafe { irp::IoCancelIrp(self.irp) != 0 }
+        self.wait.cancel()
     }
 }
 
@@ -118,76 +78,31 @@ impl Pending {
     }
 
     fn wait_inner(self, for_create: bool) -> Result<IoResult, IoError> {
-        let waiting_ptr = Opaque::as_ptr(&*self.waiting);
-        let completed;
-        let returned_before_complete;
-        let iosb;
-        // SAFETY: the event lives in `self.waiting` until this returns;
-        // the IRP is the requestor's to free once it has completed, and
-        // the file object's reference the request's to give up then.
-        unsafe {
-            let done = &raw mut (*waiting_ptr).done;
-            returned_before_complete =
-                self.dispatch_status != STATUS_PENDING && ke::wait::read_state_event_raw(done) == 0;
-            if returned_before_complete && for_create {
-                // Only `parse::open` takes this branch and immediately calls
-                // `create_not_completed(..) -> !`, so `self` is never dropped
-                // while live in the driver.
-                let dispatch_status = self.dispatch_status;
-                let _ = core::mem::ManuallyDrop::new(self);
-                return Err(IoError::NotCompleted { dispatch_status });
-            }
-            if self.user_mode {
-                // Allow process/thread termination (and alerts when opened with
-                // `FILE_SYNCHRONOUS_IO_ALERT`) to wake a user-mode thread
-                // blocked in synchronous I/O, cancel the pended IRP cleanly,
-                // and then wait uninterruptibly until the driver actually
-                // finishes completing it so `self.waiting.done` stays valid.
-                let alertable = !self.held.is_null()
-                    && (*self.held)
-                        .Flags
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        & FO_ALERTABLE_IO
-                        != 0;
-                let wst = ke::wait::wait_as(
-                    Some(done.cast()),
-                    None,
-                    crate::svc::capture::PreviousMode::User,
-                    alertable,
-                );
-                if wst != 0 {
-                    let _ = irp::IoCancelIrp(self.irp);
-                    ke::wait::wait(Some(done.cast()), None);
-                }
-            } else {
-                ke::wait::wait(Some(done.cast()), None);
-            }
-            // What the driver completed the request with, which final
-            // completion leaves in the IRP.
-            completed = (*self.irp).IoStatus.Status;
-            irp::free(self.irp);
-            if !self.held.is_null() {
-                object::dereference(self.held.cast());
-            }
-            // The completion event has signalled and the IRP is freed; no
-            // driver can write `iosb` after this point.
-            iosb = (&raw const (*waiting_ptr).iosb).read();
+        if for_create && self.wait.returned_before_complete() {
+            // Only `parse::open` takes this branch and immediately calls
+            // `create_not_completed(..) -> !`, so the IRP stays leaked rather
+            // than freed while live in the driver.
+            let dispatch_status = self.wait.dispatch_status();
+            self.wait.leak_for_bugcheck();
+            return Err(IoError::NotCompleted { dispatch_status });
         }
-        if self.dispatch_status == STATUS_PENDING {
+        let outcome = self.wait.wait_outcome();
+        let completed = outcome.completed_status;
+        if outcome.dispatch_status == STATUS_PENDING {
             return Ok(IoResult {
-                status: iosb.Status,
-                information: iosb.Information,
+                status: outcome.iosb_status,
+                information: outcome.information,
             });
         }
-        if !returned_before_complete && self.dispatch_status != completed {
+        if !outcome.returned_before_complete && outcome.dispatch_status != completed {
             return Err(IoError::StatusMismatch {
-                dispatch_status: self.dispatch_status,
+                dispatch_status: outcome.dispatch_status,
                 completed,
             });
         }
         Ok(IoResult {
-            status: self.dispatch_status,
-            information: iosb.Information,
+            status: outcome.dispatch_status,
+            information: outcome.information,
         })
     }
 }
@@ -196,17 +111,17 @@ impl Pending {
 /// `mode`.
 ///
 /// If an exception unwinds the dispatch routine, the request is still
-/// its driver's: the IRP, and the block of results and event the IRP
-/// points to, are left where they are. On allocation failure before send,
-/// discards `irp` and returns `Err(IoError::NoMemory)`.
+/// its driver's: the IRP, and the pool-backed completion state it points to,
+/// stay where they are. On allocation failure before send, `irp` drops
+/// automatically and returns `Err(IoError::NoMemory)`.
 ///
 /// # Safety
-/// `irp` must be a fresh IRP from [`request`] whose next stack location
-/// is set up. Whatever buffers it names stay valid until the returned
-/// request has been waited for.
+/// `file` must be a live `FILE_OBJECT`; `irp` must be a fresh IRP from
+/// [`request`] whose next stack location is set up. Whatever buffers it names
+/// stay valid until the returned request has been waited for.
 pub(super) unsafe fn start(
     file: *mut FILE_OBJECT,
-    irp: *mut IRP,
+    irp: irp::FreshIrp,
     mode: PreviousMode,
 ) -> Result<Pending, IoError> {
     // SAFETY: per the contract.
@@ -220,61 +135,44 @@ pub(super) unsafe fn start(
 /// As [`start`].
 unsafe fn start_with_iosb(
     file: *mut FILE_OBJECT,
-    irp: *mut IRP,
+    irp: irp::FreshIrp,
     mode: PreviousMode,
     caller_iosb: usize,
 ) -> Result<Pending, IoError> {
-    let waiting = match Waiting::try_new() {
-        Ok(w) => w,
-        Err(e) => {
-            // SAFETY: `irp` has not been handed to any driver yet.
-            unsafe { discard(irp) };
-            return Err(e);
-        }
+    let view = irp.as_view();
+    // SAFETY: `file` is a live `FILE_OBJECT` kept alive until `Pending::wait`.
+    let device_object = unsafe {
+        view.set_original_file_object(file);
+        let next = view
+            .next_location()
+            .expect("sync request IRP has a next stack location");
+        next.set_file_raw(file);
+        next.device_object()
     };
-    let waiting_ptr = Opaque::as_ptr(&*waiting);
-    // SAFETY: per the contract; the pool-backed `Opaque<Waiting>` block stays
-    // at a fixed address until `Pending::wait` has seen the request complete.
-    unsafe {
-        ke::wait::init_event_raw(
-            &raw mut (*waiting_ptr).done,
-            crate::ke::EventKind::Notification,
-            false,
-        );
-        (*irp).UserIosb = &raw mut (*waiting_ptr).iosb;
-        (*irp).UserEvent = &raw mut (*waiting_ptr).done;
-        irp::requestor_keeps(irp);
-        (*irp).RequestorMode = mode.as_i8();
-        let cur_thread = ke::pcr::current_thread();
-        super::irp::bind_current_thread(irp);
-        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
-        (*irp).OriginalFileObject = file;
-        (*irp::next_location(irp)).FileObject = file;
-        irp::enroll_sync_irp(irp, caller_iosb, mode.is_user());
-        // Windows calls the driver for a synchronous request with kernel
-        // APCs off, in a critical region; a driver can ask, and
-        // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
-        // the device it was sized for (`request`).
-        let device_object = (*irp::next_location(irp)).DeviceObject;
-        let dispatch_status =
-            ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
-                irp::call_driver(device_object, irp, &Guard::Nothing)
-            });
-        Ok(Pending {
-            irp,
-            waiting,
-            dispatch_status,
-            held: core::ptr::null_mut(),
-            user_mode: mode.is_user(),
-        })
-    }
+    // SAFETY: `device_object` is the top device recorded by `request` for `file`.
+    let target = unsafe { super::super::device::DevPtr::from_raw(device_object) };
+    // Windows calls the driver for a synchronous request with kernel APCs off,
+    // in a critical region; a driver can ask, and nkc-mutex does (oracle/nkc-mutex.txt).
+    let opts = irp::SyncSendOpts {
+        mode,
+        held_device: None,
+        held_file: None,
+        enroll_sync_iosb: Some(caller_iosb),
+        critical_region: true,
+    };
+    // SAFETY: buffers referenced by `irp` remain valid until `Pending::wait`.
+    let wait = unsafe { irp.send_sync(&target, opts) }.map_err(|_| IoError::NoMemory)?;
+    Ok(Pending { wait })
 }
 
 /// Send the IRP on the kernel's own behalf and wait for it to complete.
 ///
 /// # Safety
 /// As [`start`].
-pub(super) unsafe fn submit(file: *mut FILE_OBJECT, irp: *mut IRP) -> Result<IoResult, IoError> {
+pub(super) unsafe fn submit(
+    file: *mut FILE_OBJECT,
+    irp: irp::FreshIrp,
+) -> Result<IoResult, IoError> {
     // SAFETY: per the contract.
     unsafe { start(file, irp, PreviousMode::Kernel) }?.wait()
 }
@@ -291,43 +189,26 @@ pub(super) unsafe fn request(
     file: *mut FILE_OBJECT,
     major: u8,
     parameters: [u64; 4],
-) -> Result<*mut IRP, IoError> {
+) -> Result<irp::FreshIrp, IoError> {
     // SAFETY: per the contract.
-    unsafe {
-        let top = related_device(file);
-        let irp = irp::alloc((*top).StackSize);
-        if irp.is_null() {
-            return Err(IoError::NoMemory);
-        }
-        let location = irp::next_location(irp);
-        (*location).MajorFunction = major;
-        (*location).Parameters = parameters;
-        (*location).DeviceObject = top;
-        Ok(irp)
-    }
-}
-/// Free a request that was not sent: its IRP, its system buffer and
-/// its MDLs.
-///
-/// # Safety
-/// `irp` is a fresh IRP no driver has seen.
-pub(super) unsafe fn discard(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    unsafe {
-        let system = (*irp).SystemBuffer;
-        if !system.is_null() && ((*irp).Flags & IRP_DEALLOCATE_BUFFER) != 0 {
-            irp::release_system_buffer_charge(irp);
-            let _ = pool::free(system.cast());
-        }
-        mdl::release_chain(irp);
-        irp::free(irp);
-    }
+    let top = unsafe { super::super::device::DevPtr::from_raw(related_device(file)) };
+    let Some(irp) = irp::FreshIrp::try_new(top.stack_size()) else {
+        return Err(IoError::NoMemory);
+    };
+    let location = irp
+        .next_location()
+        .expect("fresh file IRP has a next stack location");
+    location.set_major_function(major);
+    location.set_parameters(parameters);
+    location.set_device(&top);
+    Ok(irp)
 }
 
 /// Build a request for the open file `handle` names and send it on
 /// behalf of `mode`, which if it is user mode needs `needs` of the
 /// handle. The request holds the file object until it has been waited
-/// for. A request `build` gives up on is freed.
+/// for. A request `build` gives up on is freed automatically when
+/// `FreshIrp` drops.
 ///
 /// # Safety
 /// `build` sets up the fresh IRP it is given for the file's device;
@@ -339,7 +220,7 @@ pub(super) unsafe fn send(
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
     rq: &Requestor<'_>,
     needs: Needs,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
+    build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
     let (file, granted) = file_for(handle, rq, needs)?;
     // SAFETY: `file` is referenced by `file_for` and consumed by `send_referenced`.
@@ -356,7 +237,7 @@ pub(super) unsafe fn send_referenced(
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
     rq: &Requestor<'_>,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
+    build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
     // SAFETY: per the contract.
     unsafe { send_referenced_with_iosb(file, granted, major, parameters, rq, 0, build) }
@@ -374,21 +255,22 @@ unsafe fn send_referenced_with_iosb(
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
     rq: &Requestor<'_>,
     caller_iosb: usize,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
+    build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
     // SAFETY: `file` is an open file, referenced.
     let built = unsafe { request(file, major, parameters(file)) }.and_then(|irp| {
-        build(file, irp, granted).map(|()| irp).inspect_err(|_| {
-            // SAFETY: the request was not sent.
-            unsafe { discard(irp) }
-        })
+        build(file, &irp, granted)?;
+        Ok(irp)
     });
     match built.and_then(|irp| {
         // SAFETY: per the contract.
         unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) }
     }) {
         Ok(mut pending) => {
-            pending.held = file;
+            // SAFETY: adopts the caller-owned reference on `file`.
+            pending
+                .wait
+                .set_held_file(unsafe { ObRef::<FILE_OBJECT>::adopt_typed(file) });
             Ok(pending)
         }
         Err(error) => {
@@ -424,7 +306,7 @@ unsafe fn send_async_referenced_ex(
     rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
     sync_wait: bool,
-    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
+    build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> Result<NTSTATUS, NTSTATUS> {
     let mode = rq.mode();
     let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
@@ -444,7 +326,7 @@ unsafe fn send_async_referenced_ex(
         None => None,
     };
     // SAFETY: `file` is live and referenced.
-    let irp = match unsafe { request(file, major, parameters(file)) } {
+    let fresh_irp = match unsafe { request(file, major, parameters(file)) } {
         Ok(irp) => irp,
         Err(err) => {
             // SAFETY: consumed reference on `file`.
@@ -452,22 +334,22 @@ unsafe fn send_async_referenced_ex(
             return Err(err.status());
         }
     };
-    if let Err(err) = build(file, irp, granted) {
-        // SAFETY: `irp` was not sent; drop consumed reference on `file`.
-        unsafe {
-            discard(irp);
-            object::dereference(file.cast());
-        }
+    if let Err(err) = build(file, &fresh_irp, granted) {
+        // `fresh_irp` drops automatically, releasing any attached buffer/MDL.
+        // SAFETY: drop consumed reference on `file`.
+        unsafe { object::dereference(file.cast()) };
         return Err(err.status());
     }
+    let irp = fresh_irp.into_raw();
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
     // `IopCompleteRequest` APC, which signals and dereferences them on completion.
     unsafe {
+        let view = irp::DrvIrp::from_driver(irp);
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
                 ke::wait::reset_event_raw(ptr.cast());
-                (*irp).UserEvent = ptr.cast();
+                view.set_user_event(ptr.cast());
                 if sync_wait {
                     object::reference(ptr);
                 }
@@ -475,20 +357,22 @@ unsafe fn send_async_referenced_ex(
             }
             None => {
                 ke::wait::reset_event_raw(&raw mut (*file).Event);
-                (*irp).UserEvent = &raw mut (*file).Event;
+                view.set_user_event(&raw mut (*file).Event);
                 core::ptr::null_mut()
             }
         };
         if sync_wait && held_event.is_null() {
             object::reference(file.cast());
         }
-        (*irp).UserIosb = async_comp.iosb;
-        (*irp).RequestorMode = mode.as_i8();
+        view.set_user_iosb(async_comp.iosb);
+        view.set_requestor_mode(mode);
         let cur_thread = ke::pcr::current_thread();
-        super::irp::bind_current_thread(irp);
-        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
-        (*irp).OriginalFileObject = file;
-        (*irp::next_location(irp)).FileObject = file;
+        view.bind_current_thread();
+        view.set_original_file_object(file);
+        let next = view
+            .next_location()
+            .expect("async request IRP has a next stack location");
+        next.set_file_raw(file);
         irp::set_async_completion(
             irp,
             file,
@@ -499,7 +383,7 @@ unsafe fn send_async_referenced_ex(
             async_comp.apc_context,
             event_raw,
         );
-        let device_object = (*irp::next_location(irp)).DeviceObject;
+        let device_object = next.device_object();
         let status = ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
             irp::call_driver(device_object, irp, &Guard::Nothing)
         });
@@ -548,13 +432,22 @@ pub(super) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoE
     }
 }
 
+/// Map an [`mdl::IoLockedMdl`] probe-and-lock error into [`IoError`].
+fn mdl_lock_error(status: NTSTATUS) -> IoError {
+    if status == STATUS_INSUFFICIENT_RESOURCES {
+        IoError::NoMemory
+    } else {
+        IoError::Refused(status)
+    }
+}
+
 /// Shared buffered / direct / neither transfer buffer setup for both
 /// synchronous and asynchronous read/write IRPs.
 ///
 /// # Safety
 /// `irp` is a fresh unsent IRP from [`request`]; `buffer` satisfies `mode`.
 unsafe fn setup_transfer_buffers(
-    irp: *mut IRP,
+    irp: &irp::FreshIrp,
     major: u8,
     buffer: Buffer,
     mode: PreviousMode,
@@ -569,43 +462,52 @@ unsafe fn setup_transfer_buffers(
                 probe_read(buffer)?;
             }
         }
-        let flags = (*(*irp::next_location(irp)).DeviceObject)
-            .Flags
-            .load(core::sync::atomic::Ordering::Acquire);
-        if flags & DO_BUFFERED_IO != 0 {
-            if len != 0 {
-                let system = irp::alloc_system_buffer(irp, len);
-                if system.is_null() {
-                    return Err(IoError::NoMemory);
-                }
-                (*irp).SystemBuffer = system.cast();
-                (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
-                if major == IRP_MJ_READ {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = buffer.ptr().cast();
-                    irp::set_requestor_room(irp, len);
-                } else {
-                    copy_in(system, buffer, mode)?;
+        let view = irp.as_view();
+        let dev = super::super::device::DevPtr::from_raw(
+            view.next_location()
+                .expect("transfer IRP has a next stack location")
+                .device_object(),
+        );
+        match dev.io_method() {
+            super::super::device::IoMethod::Buffered => {
+                if len != 0 {
+                    let system = irp.alloc_system_buffer(len);
+                    if system.is_null() {
+                        return Err(IoError::NoMemory);
+                    }
+                    view.set_system_buffer(system.cast());
+                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                    if major == IRP_MJ_READ {
+                        view.or_flags(IRP_INPUT_OPERATION);
+                        view.set_user_buffer(buffer.ptr().cast());
+                        irp.set_requestor_room(len);
+                    } else {
+                        copy_in(system, buffer, mode)?;
+                    }
                 }
             }
-        } else if flags & DO_DIRECT_IO != 0 {
-            if len != 0 {
-                let described = mdl::IoAllocateMdl(buffer.ptr().cast(), len as u32, 0, 0, irp);
-                if described.is_null() {
-                    return Err(IoError::NoMemory);
+            super::super::device::IoMethod::Direct => {
+                if len != 0 {
+                    let operation = if major == IRP_MJ_READ {
+                        IO_WRITE_ACCESS
+                    } else {
+                        IO_READ_ACCESS
+                    };
+                    let locked = mdl::IoLockedMdl::probe_and_lock(
+                        buffer.ptr().cast(),
+                        len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
+                    irp.attach_locked_mdl(locked);
                 }
-                let operation = if major == IRP_MJ_READ {
-                    IO_WRITE_ACCESS
-                } else {
-                    IO_READ_ACCESS
-                };
-                mdl::probe_and_lock(described, mode.as_i8(), operation)
-                    .map_err(IoError::Refused)?;
             }
-        } else {
-            (*irp).UserBuffer = buffer.ptr().cast();
-            if major == IRP_MJ_READ && len != 0 {
-                irp::set_requestor_room(irp, len);
+            super::super::device::IoMethod::Neither => {
+                view.set_user_buffer(buffer.ptr().cast());
+                if major == IRP_MJ_READ && len != 0 {
+                    irp.set_requestor_room(len);
+                }
             }
         }
         Ok(())
@@ -631,7 +533,7 @@ unsafe fn transfer(
     let parameters = |file: *mut FILE_OBJECT| unsafe {
         rw_parameters(len as u32, offset.unwrap_or((*file).CurrentByteOffset))
     };
-    let build = |_, irp: *mut IRP, _| {
+    let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
         unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
@@ -660,7 +562,7 @@ pub unsafe fn transfer_referenced_sync(
     let parameters = |f: *mut FILE_OBJECT| unsafe {
         rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
-    let build = |_, irp: *mut IRP, _| {
+    let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
         unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
@@ -690,7 +592,7 @@ pub unsafe fn transfer_referenced_async(
     let parameters = |f: *mut FILE_OBJECT| unsafe {
         rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
-    let build = |_, irp: *mut IRP, _| {
+    let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
         unsafe { setup_transfer_buffers(irp, major, buffer, rq.mode()) }
     };
@@ -952,44 +854,36 @@ pub unsafe fn transfer_scatter_gather_async(
             |_, irp, _| {
                 if total_len != 0 {
                     let first_va = segs.first().copied().unwrap_or(0);
-                    let described = mdl::IoAllocateMdl(
-                        core::ptr::with_exposed_provenance_mut(first_va),
-                        total_len as u32,
-                        0,
-                        0,
-                        irp,
-                    );
-                    if described.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
                     let operation = if major == IRP_MJ_READ {
                         IO_WRITE_ACCESS
                     } else {
                         IO_READ_ACCESS
                     };
-                    mdl::probe_and_lock_scatter(described, segs, mode.as_i8(), operation)
-                        .map_err(IoError::Refused)?;
-                    (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(first_va);
-                    let dev_flags = (*(*irp::next_location(irp)).DeviceObject)
-                        .Flags
-                        .load(core::sync::atomic::Ordering::Acquire);
-                    if dev_flags & DO_BUFFERED_IO != 0 {
+                    let locked = mdl::IoLockedMdl::probe_and_lock_scatter(
+                        segs,
+                        total_len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
+                    let view = irp.as_view();
+                    view.set_user_buffer(core::ptr::with_exposed_provenance_mut(first_va));
+                    let dev = super::super::device::DevPtr::from_raw(
+                        view.next_location()
+                            .expect("scatter/gather IRP has a next stack location")
+                            .device_object(),
+                    );
+                    if dev.flags() & DO_BUFFERED_IO != 0 {
                         // Map the locked scatter/gather MDL into one contiguous system VA
                         // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
                         // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
-                        let mapped = mdl::MmMapLockedPagesSpecifyCache(
-                            described,
-                            KERNEL_MODE,
-                            1, // MmCached
-                            core::ptr::null_mut(),
-                            0,
-                            16, // NormalPagePriority
-                        );
+                        let mapped = locked.map_system_cached();
                         if mapped.is_null() {
                             return Err(IoError::NoMemory);
                         }
-                        (*irp).SystemBuffer = mapped;
+                        view.set_system_buffer(mapped);
                     }
+                    irp.attach_locked_mdl(locked);
                 }
                 Ok(())
             },
@@ -1027,7 +921,7 @@ fn prepare_control_params(
 /// # Safety
 /// `irp` is a fresh unsent IRP from [`request`]; `input`/`output` satisfy `mode`.
 unsafe fn setup_control_buffers(
-    irp: *mut IRP,
+    irp: &irp::FreshIrp,
     code: u32,
     granted: u32,
     input: Buffer,
@@ -1038,23 +932,26 @@ unsafe fn setup_control_buffers(
     let user = mode.is_user();
     // SAFETY: per the contract; `irp` is fresh.
     unsafe {
-        let next = irp::next_location(irp);
+        let view = irp.as_view();
+        let next = view
+            .next_location()
+            .expect("control IRP has a next stack location");
         if granted & FILE_READ_DATA != 0 {
-            (*next).Flags |= SL_READ_ACCESS_GRANTED;
+            next.or_flags(SL_READ_ACCESS_GRANTED);
         }
         if granted & FILE_WRITE_DATA != 0 {
-            (*next).Flags |= SL_WRITE_ACCESS_GRANTED;
+            next.or_flags(SL_WRITE_ACCESS_GRANTED);
         }
         let buffered = |len: usize| -> Result<(), IoError> {
             if len == 0 {
                 return Ok(());
             }
-            let system = irp::alloc_system_buffer(irp, len);
+            let system = irp.alloc_system_buffer(len);
             if system.is_null() {
                 return Err(IoError::NoMemory);
             }
-            (*irp).SystemBuffer = system.cast();
-            (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+            view.set_system_buffer(system.cast());
+            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
             copy_in(system, input, mode)
         };
         match method {
@@ -1065,9 +962,9 @@ unsafe fn setup_control_buffers(
                 }
                 buffered(input.len.max(output.len))?;
                 if output.len != 0 {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = output.ptr().cast();
-                    irp::set_requestor_room(irp, output.len);
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(output.ptr().cast());
+                    irp.set_requestor_room(output.len);
                 }
             }
             METHOD_IN_DIRECT | METHOD_OUT_DIRECT => {
@@ -1086,19 +983,20 @@ unsafe fn setup_control_buffers(
                 }
                 buffered(input.len)?;
                 if output.len != 0 {
-                    let described =
-                        mdl::IoAllocateMdl(output.ptr().cast(), output.len as u32, 0, 0, irp);
-                    if described.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
-                    mdl::probe_and_lock(described, mode.as_i8(), operation)
-                        .map_err(IoError::Refused)?;
+                    let locked = mdl::IoLockedMdl::probe_and_lock(
+                        output.ptr().cast(),
+                        output.len as u32,
+                        mode,
+                        operation,
+                    )
+                    .map_err(mdl_lock_error)?;
+                    irp.attach_locked_mdl(locked);
                 }
             }
             _ => {
-                (*irp).UserBuffer = output.ptr().cast();
+                view.set_user_buffer(output.ptr().cast());
                 if output.len != 0 {
-                    irp::set_requestor_room(irp, output.len);
+                    irp.set_requestor_room(output.len);
                 }
             }
         }
@@ -1126,7 +1024,7 @@ pub unsafe fn control_referenced_sync(
     let mode = rq.mode();
     let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
-    let build = |_, irp: *mut IRP, g: u32| {
+    let build = |_, irp: &irp::FreshIrp, g: u32| {
         // SAFETY: per the contract.
         unsafe { setup_control_buffers(irp, code, g, input, output, mode) }
     };
@@ -1154,7 +1052,7 @@ pub unsafe fn control_referenced_async(
     let mode = rq.mode();
     let file = file_ref.into_typed_raw();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
-    let build = |_, irp: *mut IRP, g: u32| {
+    let build = |_, irp: &irp::FreshIrp, g: u32| {
         // SAFETY: per the contract.
         unsafe { setup_control_buffers(irp, code, g, input, output, mode) }
     };
@@ -1255,18 +1153,21 @@ pub unsafe fn notify_directory_as(
                 if mode.is_user() {
                     probe_write(out_buf)?;
                 }
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
+                let view = irp.as_view();
+                let next = view
+                    .next_location()
+                    .expect("notify-directory IRP has a next stack location");
+                next.set_minor_function(minor);
                 if watch_tree {
-                    (*next).Flags |= SL_WATCH_TREE;
+                    next.or_flags(SL_WATCH_TREE);
                 }
                 // Always provide a buffered `SystemBuffer` so cross-process
                 // `FsRtlNotifyFilterReportChange` writes safely in any context.
                 if len != 0 {
                     system_buffer_as(irp, Buffer::NONE, len, mode)?;
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = out_buf.ptr().cast();
-                    irp::set_requestor_room(irp, len);
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(out_buf.ptr().cast());
+                    irp.set_requestor_room(len);
                 }
                 Ok(())
             },
@@ -1329,20 +1230,23 @@ pub unsafe fn notify_directory_async(
                 if mode.is_user() {
                     probe_write(out_buf)?;
                 }
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
+                let view = irp.as_view();
+                let next = view
+                    .next_location()
+                    .expect("async notify-directory IRP has a next stack location");
+                next.set_minor_function(minor);
                 if watch_tree {
-                    (*next).Flags |= SL_WATCH_TREE;
+                    next.or_flags(SL_WATCH_TREE);
                 }
                 if len != 0 {
-                    let system = irp::alloc_system_buffer(irp, len);
+                    let system = irp.alloc_system_buffer(len);
                     if system.is_null() {
                         return Err(IoError::NoMemory);
                     }
-                    (*irp).SystemBuffer = system.cast();
-                    (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = out_buf.ptr().cast();
-                    irp::set_requestor_room(irp, len);
+                    view.set_system_buffer(system.cast());
+                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
+                    view.set_user_buffer(out_buf.ptr().cast());
+                    irp.set_requestor_room(len);
                 }
                 Ok(())
             },
@@ -1373,9 +1277,11 @@ pub fn lock_control_as(
             rq,
             Needs::Any(FILE_READ_DATA | FILE_WRITE_DATA),
             |_, irp, _| {
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
-                (*next).Flags = flags;
+                let next = irp
+                    .next_location()
+                    .expect("lock-control IRP has a next stack location");
+                next.set_minor_function(minor);
+                next.set_flags(flags);
                 Ok(())
             },
         )
@@ -1390,7 +1296,7 @@ pub fn lock_control_as(
 /// # Safety
 /// `irp` is fresh; for `KERNEL_MODE`, `input` is valid kernel memory.
 pub(super) unsafe fn system_buffer_as(
-    irp: *mut IRP,
+    irp: &irp::FreshIrp,
     input: Buffer,
     room: usize,
     mode: PreviousMode,
@@ -1399,15 +1305,15 @@ pub(super) unsafe fn system_buffer_as(
     if len == 0 {
         return Ok(());
     }
-    // SAFETY: `irp` is a fresh unsent IRP from `irp::alloc`.
-    let system = unsafe { irp::alloc_system_buffer(irp, len) };
+    let system = irp.alloc_system_buffer(len);
     if system.is_null() {
         return Err(IoError::NoMemory);
     }
+    let view = irp.as_view();
     // SAFETY: per the contract.
     unsafe {
-        (*irp).SystemBuffer = system.cast();
-        (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+        view.set_system_buffer(system.cast());
+        view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
         copy_in(system, input, mode)
     }
 }
@@ -1427,7 +1333,7 @@ pub(super) unsafe fn system_buffer_as(
 /// `irp` is a fresh unsent IRP; for `KERNEL_MODE`, `buf` is valid kernel memory
 /// until the request completes.
 pub(super) unsafe fn setup_device_buffer(
-    irp: *mut IRP,
+    irp: &irp::FreshIrp,
     dev_flags: u32,
     buf: Buffer,
     is_output: bool,
@@ -1440,36 +1346,40 @@ pub(super) unsafe fn setup_device_buffer(
             probe_read(buf)?;
         }
     }
+    let view = irp.as_view();
     // SAFETY: per the contract.
     unsafe {
         if dev_flags & DO_BUFFERED_IO != 0 {
             if is_output {
                 system_buffer_as(irp, Buffer::NONE, buf.len, mode)?;
                 if buf.len != 0 {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = buf.ptr().cast();
-                    irp::set_requestor_room(irp, buf.len);
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(buf.ptr().cast());
+                    irp.set_requestor_room(buf.len);
                 }
             } else {
                 system_buffer_as(irp, buf, buf.len, mode)?;
             }
         } else if dev_flags & DO_DIRECT_IO != 0 {
             if buf.len != 0 {
-                let described = mdl::IoAllocateMdl(buf.ptr().cast(), buf.len as u32, 0, 0, irp);
-                if described.is_null() {
-                    return Err(IoError::NoMemory);
-                }
                 let access = if is_output {
                     IO_WRITE_ACCESS
                 } else {
                     IO_READ_ACCESS
                 };
-                mdl::probe_and_lock(described, mode.as_i8(), access).map_err(IoError::Refused)?;
+                let locked = mdl::IoLockedMdl::probe_and_lock(
+                    buf.ptr().cast(),
+                    buf.len as u32,
+                    mode,
+                    access,
+                )
+                .map_err(mdl_lock_error)?;
+                irp.attach_locked_mdl(locked);
             }
         } else {
-            (*irp).UserBuffer = buf.ptr().cast();
+            view.set_user_buffer(buf.ptr().cast());
             if is_output && buf.len != 0 {
-                irp::set_requestor_room(irp, buf.len);
+                irp.set_requestor_room(buf.len);
             }
         }
     }
@@ -1748,7 +1658,7 @@ unsafe fn control(
 ) -> Result<Pending, IoError> {
     let mode = rq.mode();
     let (input, output, params) = prepare_control_params(code, input, output, mode);
-    let build = |_, irp: *mut IRP, granted: u32| {
+    let build = |_, irp: &irp::FreshIrp, granted: u32| {
         // SAFETY: per the contract.
         unsafe { setup_control_buffers(irp, code, granted, input, output, mode) }
     };

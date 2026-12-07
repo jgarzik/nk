@@ -4,7 +4,7 @@
 
 #![allow(non_snake_case)]
 
-use super::irp;
+use super::irp::{self, DrvIrp};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
@@ -25,9 +25,10 @@ pub unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract; the thread's field is read through its
     // pointer.
     unsafe {
-        let thread = (&raw const (*irp).Thread).read().cast::<u8>();
+        let view = DrvIrp::from_driver(irp);
+        let thread = view.thread().cast::<u8>();
         let boosted = !thread.is_null() && thread.add(IO_BOOST_COUNT).cast::<u32>().read() != 0;
-        io_priority_hint((&raw const (*irp).Flags).read(), boosted)
+        io_priority_hint(view.flags(), boosted)
     }
 }
 
@@ -40,7 +41,7 @@ pub unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
 /// `irp` is a live IRP.
 pub unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract.
-    paging_io_priority(unsafe { (&raw const (*irp).Flags).read() })
+    paging_io_priority(unsafe { DrvIrp::from_driver(irp) }.flags())
 }
 
 /// [`IoRetrievePriorityInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioretrievepriorityinfo):
@@ -84,7 +85,9 @@ pub unsafe extern "C" fn IoRetrievePriorityInfo(
             (&*process).is_background()
         };
         let flags = || thread.add(CROSS_THREAD_FLAGS).cast::<u32>().read();
-        let io = if !irp.is_null() && (&raw const (*irp).Flags).read() & IRP_PRIORITY != 0 {
+        let io = if let Some(view) = DrvIrp::try_from_driver(irp)
+            && view.flags() & IRP_PRIORITY != 0
+        {
             IoGetIoPriorityHint(irp)
         } else if !file.is_null() && !(&raw const (*file).FileObjectExtension).read().is_null() {
             crate::kd::bugcheck(format_args!(
@@ -280,11 +283,9 @@ pub unsafe extern "C" fn IoSetIoPriorityHint(irp: *mut IRP, hint: u32) -> NTSTAT
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        let flags = (&raw const (*irp).Flags).read();
-        let next = (flags & 0xFFF1_FFFF) | ((hint + 1) << 17);
-        (&raw mut (*irp).Flags).write(next);
-    }
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let next = (view.flags() & 0xFFF1_FFFF) | ((hint + 1) << 17);
+    view.set_flags(next);
     STATUS_SUCCESS
 }
 
@@ -381,7 +382,8 @@ pub unsafe extern "C" fn IoSetHardErrorOrVerifyDevice(irp: *mut IRP, device: *mu
     // SAFETY: per the contract; the thread's field is written through
     // its pointer.
     unsafe {
-        let thread = (&raw const (*irp).Thread).read().cast::<u8>();
+        let view = DrvIrp::from_driver(irp);
+        let thread = view.thread().cast::<u8>();
         if !thread.is_null() {
             thread
                 .add(DEVICE_TO_VERIFY)
@@ -410,30 +412,28 @@ pub unsafe extern "C" fn IoValidateDeviceIoControlAccess(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        let location = (&raw const (*irp).CurrentStackLocation).read();
-        if location.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let major = (&raw const (*location).MajorFunction).read();
-        if !matches!(
-            major,
-            IRP_MJ_DEVICE_CONTROL | IRP_MJ_INTERNAL_DEVICE_CONTROL | IRP_MJ_FILE_SYSTEM_CONTROL
-        ) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (&raw const (*irp).RequestorMode).read() == KERNEL_MODE || required_access == 0 {
-            return STATUS_SUCCESS;
-        }
-        let flags = (&raw const (*location).Flags).read();
-        if required_access & FILE_READ_ACCESS != 0 && flags & SL_READ_ACCESS_GRANTED == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-        if required_access & FILE_WRITE_ACCESS != 0 && flags & SL_WRITE_ACCESS_GRANTED == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-        STATUS_SUCCESS
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(location) = view.current_location() else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let major = location.major_function();
+    if !matches!(
+        major,
+        IRP_MJ_DEVICE_CONTROL | IRP_MJ_INTERNAL_DEVICE_CONTROL | IRP_MJ_FILE_SYSTEM_CONTROL
+    ) {
+        return STATUS_INVALID_PARAMETER;
     }
+    if view.requestor_mode_raw() == KERNEL_MODE || required_access == 0 {
+        return STATUS_SUCCESS;
+    }
+    let flags = location.flags();
+    if required_access & FILE_READ_ACCESS != 0 && flags & SL_READ_ACCESS_GRANTED == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    if required_access & FILE_WRITE_ACCESS != 0 && flags & SL_WRITE_ACCESS_GRANTED == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    STATUS_SUCCESS
 }
 
 /// [`IoRecordIoAttribution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iorecordioattribution):
@@ -534,17 +534,17 @@ pub unsafe extern "C" fn IoRaiseHardError(
         return;
     }
     // SAFETY: per caller contract.
-    unsafe {
-        let st = (&raw const (*irp).IoStatus.Status).read();
-        kprintln!(
-            "io: IoRaiseHardError irp={irp:p} dev={real_device:p} status={:#x}",
-            st as u32
-        );
-        if (&raw const (*irp).Flags).read() & IRP_SYNCHRONOUS_PAGING_IO != 0 {
-            (&raw mut (*irp).IoStatus.Information).write(0);
-        }
-        irp::IofCompleteRequest(irp, 1);
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let st = view.status();
+    kprintln!(
+        "io: IoRaiseHardError irp={irp:p} dev={real_device:p} status={:#x}",
+        st as u32
+    );
+    if view.flags() & IRP_SYNCHRONOUS_PAGING_IO != 0 {
+        view.set_information(0);
     }
+    // SAFETY: per caller contract.
+    unsafe { irp::IofCompleteRequest(irp, 1) };
 }
 
 /// [`IoRaiseInformationalHardError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioraiseinformationalharderror):
@@ -603,8 +603,9 @@ mod embedded_tests {
                     return Err("a device to verify was noted on a thread for an IRP of no thread");
                 }
                 // The running thread's request, with a low priority hint.
-                irp::bind_current_thread(request);
-                (*request).Flags = 2 << 17;
+                let req_view = DrvIrp::from_driver(request);
+                req_view.bind_current_thread();
+                req_view.set_flags(2 << 17);
                 let system =
                     crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
                 if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW
@@ -613,7 +614,7 @@ mod embedded_tests {
                 {
                     return Err("a thread's request does not say its priority and its process");
                 }
-                (*request).Flags = IRP_PAGING_IO | 5 << 17;
+                req_view.set_flags(IRP_PAGING_IO | 5 << 17);
                 if IoGetPagingIoPriority(request) != IO_PAGING_PRIORITY_HIGH
                     || IoGetIoPriorityHint(request) != 4
                 {
@@ -651,20 +652,21 @@ mod embedded_tests {
                 // (not FileObject->ReadAccess/WriteAccess, which belong to share access).
                 let mut fake_file = core::mem::zeroed::<FILE_OBJECT>();
                 let fake_file_ptr = &raw mut fake_file;
-                let loc = irp::next_location(request);
-                (*request).CurrentStackLocation = loc;
-                (*loc).MajorFunction = IRP_MJ_READ;
-                (*loc).FileObject = fake_file_ptr;
-                (*loc).Flags = 0;
+                let loc = req_view
+                    .step_to_next_location()
+                    .ok_or("test IRP had no stack location")?;
+                loc.set_major_function(IRP_MJ_READ);
+                loc.set_file_raw(fake_file_ptr);
+                loc.set_flags(0);
                 if IoValidateDeviceIoControlAccess(request, 1) != STATUS_INVALID_PARAMETER {
                     return Err("IoValidateDeviceIoControlAccess accepted a non-control IRP");
                 }
-                (*loc).MajorFunction = IRP_MJ_DEVICE_CONTROL;
-                (*request).RequestorMode = KERNEL_MODE;
+                loc.set_major_function(IRP_MJ_DEVICE_CONTROL);
+                req_view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
                 if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
                     return Err("IoValidateDeviceIoControlAccess refused a kernel-mode request");
                 }
-                (*request).RequestorMode = USER_MODE;
+                req_view.set_requestor_mode(crate::svc::capture::PreviousMode::User);
                 // Setting FileObject.ReadAccess alone must not satisfy user-mode IOCTL access.
                 (&raw mut (*fake_file_ptr).ReadAccess).write(1);
                 if IoValidateDeviceIoControlAccess(request, 1) != STATUS_ACCESS_DENIED
@@ -675,7 +677,7 @@ mod embedded_tests {
                         "IoValidateDeviceIoControlAccess missed a denied or invalid access",
                     );
                 }
-                (*loc).Flags = SL_READ_ACCESS_GRANTED;
+                loc.set_flags(SL_READ_ACCESS_GRANTED);
                 if IoValidateDeviceIoControlAccess(request, 1) != STATUS_SUCCESS
                     || IoValidateDeviceIoControlAccess(request, 2) != STATUS_ACCESS_DENIED
                 {
@@ -683,7 +685,7 @@ mod embedded_tests {
                         "IoValidateDeviceIoControlAccess mischecked SL_READ_ACCESS_GRANTED",
                     );
                 }
-                (*loc).Flags = SL_READ_ACCESS_GRANTED | SL_WRITE_ACCESS_GRANTED;
+                loc.set_flags(SL_READ_ACCESS_GRANTED | SL_WRITE_ACCESS_GRANTED);
                 if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
                     return Err(
                         "IoValidateDeviceIoControlAccess mischecked read+write granted flags",
@@ -696,6 +698,7 @@ mod embedded_tests {
                 if t_irp.is_null() {
                     return Err("irp::alloc(1) failed for RequestorMode tamper test");
                 }
+                let t_view = DrvIrp::from_driver(t_irp);
                 let mut sys_buf = [0x5Au8; 8];
                 let mut iosb = nk_ntabi::io::IO_STATUS_BLOCK {
                     Status: STATUS_PENDING,
@@ -703,29 +706,29 @@ mod embedded_tests {
                 };
                 irp::requestor_keeps(t_irp);
                 irp::set_requestor_room(t_irp, sys_buf.len());
-                (*t_irp).RequestorMode = USER_MODE;
-                (*t_irp).Flags = nk_ntabi::io::IRP_BUFFERED_IO | nk_ntabi::io::IRP_INPUT_OPERATION;
-                (*t_irp).SystemBuffer = sys_buf.as_mut_ptr().cast();
-                (*t_irp).UserBuffer = core::ptr::with_exposed_provenance_mut(0x1_0000);
-                (*t_irp).UserIosb = &raw mut iosb;
-                irp::bind_current_thread(t_irp);
+                t_view.set_requestor_mode(crate::svc::capture::PreviousMode::User);
+                t_view.set_flags(nk_ntabi::io::IRP_BUFFERED_IO | nk_ntabi::io::IRP_INPUT_OPERATION);
+                t_view.set_system_buffer(sys_buf.as_mut_ptr().cast());
+                t_view.set_user_buffer(core::ptr::with_exposed_provenance_mut(0x1_0000));
+                t_view.set_user_iosb(&raw mut iosb);
+                t_view.bind_current_thread();
                 irp::enroll_sync_irp(t_irp, 0, true);
-                (*t_irp).IoStatus.Status = STATUS_SUCCESS;
-                (*t_irp).IoStatus.Information = sys_buf.len();
+                t_view.set_status(STATUS_SUCCESS);
+                t_view.set_information(sys_buf.len());
                 // Simulate a filter driver setting RequestorMode to KernelMode:
                 // per WDM ABI, `IoValidateDeviceIoControlAccess` honors the
                 // driver-writable `IRP.RequestorMode` field, while NK's private
                 // completion metadata still fault-protects buffered copy-out.
-                (*t_irp).RequestorMode = KERNEL_MODE;
-                let t_loc = irp::next_location(t_irp);
-                (*t_irp).CurrentStackLocation = t_loc;
-                (*t_loc).MajorFunction = IRP_MJ_DEVICE_CONTROL;
-                (*t_loc).Flags = 0;
+                t_view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+                let t_loc = t_view
+                    .step_to_next_location()
+                    .ok_or("tamper test IRP had no stack location")?;
+                t_loc.set_major_function(IRP_MJ_DEVICE_CONTROL);
+                t_loc.set_flags(0);
                 if IoValidateDeviceIoControlAccess(t_irp, 1) != STATUS_SUCCESS {
                     irp::free(t_irp);
                     return Err("IoValidateDeviceIoControlAccess ignored driver-set KernelMode");
                 }
-                (*t_irp).CurrentStackLocation = t_loc.add(1);
                 irp::IofCompleteRequest(t_irp, 0);
                 irp::free(t_irp);
                 if iosb.Status != STATUS_ACCESS_VIOLATION {
@@ -738,8 +741,8 @@ mod embedded_tests {
         };
         // SAFETY: the test's IRP, which no driver holds.
         unsafe {
-            (*request).Thread = core::ptr::null_mut();
-            irp::IoFreeIrp(request);
+            DrvIrp::from_driver(request).clear_thread();
+            irp::free(request);
         }
         verdict
     }

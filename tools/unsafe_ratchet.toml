@@ -16,17 +16,20 @@ transmute_allowlist = [
     "kernel/tm/mod.rs::rm_notify_trampoline",
 ]
 
+io_raw_deref_allowlist = [
+]
+
 [production]
-interior_unsafe_fn = 1012
-unsafe_stmts = 12879
+interior_unsafe_fn = 1008
+unsafe_stmts = 12598
 safe_fn_raw_ptr = 233
 unsafe_impl_send_sync = 65
 missing_invariants = 14
 per_the_contract_safe = 31
-per_the_contract_interior = 690
-mode_lowering = 82
+per_the_contract_interior = 659
+mode_lowering = 81
 dot_body = 17
-provenance = 239
+provenance = 238
 ignored_user_params = 56
 atomics = 150
 seq_cst = 71
@@ -173,16 +176,16 @@ atomics = 3
 seq_cst = 0
 
 [subsystems.io]
-interior_unsafe_fn = 197
-unsafe_stmts = 2914
+interior_unsafe_fn = 194
+unsafe_stmts = 2668
 safe_fn_raw_ptr = 28
 unsafe_impl_send_sync = 6
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 166
-mode_lowering = 12
+per_the_contract_interior = 136
+mode_lowering = 11
 dot_body = 0
-provenance = 36
+provenance = 35
 ignored_user_params = 11
 atomics = 9
 seq_cst = 20
@@ -233,13 +236,13 @@ atomics = 0
 seq_cst = 0
 
 [subsystems.mm]
-interior_unsafe_fn = 43
-unsafe_stmts = 486
+interior_unsafe_fn = 42
+unsafe_stmts = 451
 safe_fn_raw_ptr = 21
 unsafe_impl_send_sync = 7
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 20
+per_the_contract_interior = 19
 mode_lowering = 1
 dot_body = 0
 provenance = 16

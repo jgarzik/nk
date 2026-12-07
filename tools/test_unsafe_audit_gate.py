@@ -539,6 +539,37 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(prod["foo"]["seq_cst"], 1)
             self.assertEqual(prod["foo"]["atomics"], 7)
 
+    def test_io_raw_deref_confinement(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/io/irp.rs": "fn ok(irp: *mut IRP) -> i8 { unsafe { (*irp).CurrentLocation } }\n",
+                    "kernel/io/device.rs": "fn ok(dev: *mut DEVICE_OBJECT) -> i8 { unsafe { (*dev).StackSize } }\n",
+                    "kernel/io/bad.rs": "fn bad(irp: *mut IRP) -> i8 { unsafe { (*irp).CurrentLocation } }\n",
+                    "kernel/io/good.rs": "fn good(v: &DrvIrp<'_>) -> i8 { v.current_location_index() }\n",
+                },
+            )
+            found = gate.find_io_raw_deref_files(repo)
+            self.assertEqual(found, {"kernel/io/bad.rs"})
+
+            errs = gate.check_io_raw_derefs(repo, {"io_raw_deref_allowlist": []})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("kernel/io/bad.rs", errs[0])
+
+            errs_stale = gate.check_io_raw_derefs(
+                repo,
+                {"io_raw_deref_allowlist": ["kernel/io/bad.rs", "kernel/io/good.rs"]},
+            )
+            self.assertEqual(len(errs_stale), 1)
+            self.assertIn("stale entry", errs_stale[0])
+            self.assertIn("kernel/io/good.rs", errs_stale[0])
+
+            errs_ok = gate.check_io_raw_derefs(
+                repo, {"io_raw_deref_allowlist": ["kernel/io/bad.rs"]}
+            )
+            self.assertEqual(errs_ok, [])
+
 
 if __name__ == "__main__":
     unittest.main()

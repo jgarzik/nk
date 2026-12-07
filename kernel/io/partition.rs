@@ -4,16 +4,21 @@
 
 #![allow(non_snake_case)]
 
-use super::build::{IoBuildDeviceIoControlRequest, IoBuildSynchronousFsdRequest};
-use super::irp::IofCallDriver;
-use crate::ke::{EventKind, EventSlot};
+use super::device::{DevPtr, IoMethod};
+use super::irp::{FreshIrp, SyncSendOpts};
+use super::mdl::IoLockedMdl;
 use crate::mm::pool::ExAllocatePoolWithTag;
+use crate::svc::capture::PreviousMode;
+use alloc::boxed::Box;
 use alloc::vec;
 use core::ffi::c_void;
 use nk_disk::partition::{
     build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
 };
-use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP_MJ_READ};
+use nk_ntabi::io::{
+    DEVICE_OBJECT, IO_WRITE_ACCESS, IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPUT_OPERATION,
+    IRP_MJ_READ, IRP_PRIORITY_HINT_NORMAL, rw_parameters,
+};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_PENDING,
     STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
@@ -22,92 +27,123 @@ use nk_ntabi::status::{
 const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
 const TAG_PARTITION: u32 = u32::from_le_bytes(*b"IoPt");
 
-/// Read `buf.len()` bytes at `byte_offset` from `device` via a synchronous
-/// `IRP_MJ_READ` request.
-///
-/// # Safety
-/// `device` must be a live `DEVICE_OBJECT`.
-unsafe fn read_sectors(
-    device: *mut DEVICE_OBJECT,
-    byte_offset: u64,
-    buf: &mut [u8],
-) -> Result<(), NTSTATUS> {
-    let mut slot = core::pin::pin!(EventSlot::new());
-    let event = slot.as_mut().init(EventKind::Notification, false);
-    // SAFETY: local event and IOSB live until the IRP finishes.
-    unsafe {
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        };
-        let mut offset = byte_offset as i64;
-        let irp = IoBuildSynchronousFsdRequest(
-            u32::from(IRP_MJ_READ),
-            device,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
-            &raw mut offset,
-            event.as_kevent_ptr(),
-            &raw mut iosb,
-        );
-        if irp.is_null() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
+/// Read `buf.len()` bytes at `byte_offset` from `dev` via a synchronous
+/// `IRP_MJ_READ` request backed by pool/heap buffers (zero stack-pinned wait
+/// state or I/O buffers across `call_driver`).
+fn read_sectors(dev: &DevPtr<'_>, byte_offset: u64, buf: &mut [u8]) -> Result<(), NTSTATUS> {
+    let Ok(len32) = u32::try_from(buf.len()) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    let mut heap_buf = alloc::vec::Vec::new();
+    if heap_buf.try_reserve_exact(buf.len()).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    heap_buf.resize(buf.len(), 0);
+    let Some(req) = FreshIrp::try_new(dev.stack_size()) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let view = req.as_view();
+    view.set_flags(IRP_PRIORITY_HINT_NORMAL);
+    let loc = req
+        .next_location()
+        .expect("fresh partition read IRP has a stack location");
+    loc.set_major_function(IRP_MJ_READ);
+    loc.set_parameters(rw_parameters(len32, byte_offset as i64));
+    let raw_slice = Box::into_raw(heap_buf.into_boxed_slice());
+    let data_ptr = raw_slice.cast::<u8>().cast::<c_void>();
+    let setup = match dev.io_method() {
+        IoMethod::Buffered => {
+            view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
+            if !buf.is_empty() {
+                let sys = req.alloc_system_buffer(buf.len());
+                if sys.is_null() {
+                    Err(STATUS_INSUFFICIENT_RESOURCES)
+                } else {
+                    // SAFETY: `sys` is freshly allocated; `data_ptr` stays pinned
+                    // on the heap until `wait_outcome` finishes (or leaks on unwind).
+                    unsafe {
+                        view.set_system_buffer(sys.cast());
+                        view.set_user_buffer(data_ptr);
+                    }
+                    req.set_requestor_room(buf.len());
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
         }
-        let mut status = IofCallDriver(device, irp);
-        if status == STATUS_PENDING {
-            event.wait(None);
-            status = iosb.Status;
+        IoMethod::Direct => {
+            if !buf.is_empty() {
+                // SAFETY: `data_ptr` stays pinned on the heap until `wait_outcome`
+                // finishes (or remains leaked on unwind).
+                match unsafe {
+                    IoLockedMdl::probe_and_lock(
+                        data_ptr,
+                        len32,
+                        PreviousMode::Kernel,
+                        IO_WRITE_ACCESS,
+                    )
+                } {
+                    Ok(locked) => {
+                        req.attach_locked_mdl(locked);
+                        Ok(())
+                    }
+                    Err(st) => Err(st),
+                }
+            } else {
+                Ok(())
+            }
         }
-        if nt_success(status) {
+        IoMethod::Neither => {
+            // SAFETY: `data_ptr` stays pinned on the heap until `wait_outcome` finishes.
+            unsafe { view.set_user_buffer(data_ptr) };
             Ok(())
-        } else {
-            Err(status)
         }
+    };
+    if let Err(st) = setup {
+        // Drop `req` first (unlocking any attached `IoLockedMdl`) before freeing `raw_slice`.
+        drop(req);
+        // SAFETY: `req` was never sent and is already dropped.
+        drop(unsafe { Box::from_raw(raw_slice) });
+        return Err(st);
+    }
+    // SAFETY: `raw_slice` stays pinned on the heap until `wait_outcome` finishes.
+    let wait = match unsafe { req.send_sync(dev, SyncSendOpts::kernel(None)) } {
+        Ok(w) => w,
+        Err(st) => {
+            // SAFETY: `req` was dropped without sending on `SyncState` OOM.
+            drop(unsafe { Box::from_raw(raw_slice) });
+            return Err(st);
+        }
+    };
+    let outcome = wait.wait_outcome();
+    // SAFETY: completion has finished and the IRP is freed; reclaim `raw_slice`.
+    let out = unsafe { Box::from_raw(raw_slice) };
+    let status = if outcome.dispatch_status == STATUS_PENDING {
+        outcome.iosb_status
+    } else {
+        outcome.dispatch_status
+    };
+    if nt_success(status) {
+        buf.copy_from_slice(&out);
+        Ok(())
+    } else {
+        Err(status)
     }
 }
 
 /// Query the disk's sector size via `IOCTL_DISK_GET_DRIVE_GEOMETRY`, falling
 /// back to 512 bytes if the device does not answer.
-///
-/// # Safety
-/// `device` must be a live `DEVICE_OBJECT`.
-unsafe fn query_sector_size(device: *mut DEVICE_OBJECT) -> u64 {
-    let mut slot = core::pin::pin!(EventSlot::new());
-    let event = slot.as_mut().init(EventKind::Notification, false);
-    // SAFETY: local event, IOSB, and 24-byte `DISK_GEOMETRY` output buffer.
-    unsafe {
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        };
-        let mut geom = [0u8; 24];
-        let irp = IoBuildDeviceIoControlRequest(
-            IOCTL_DISK_GET_DRIVE_GEOMETRY,
-            device,
-            core::ptr::null_mut(),
-            0,
-            geom.as_mut_ptr().cast(),
-            geom.len() as u32,
-            0,
-            event.as_kevent_ptr(),
-            &raw mut iosb,
-        );
-        if irp.is_null() {
-            return 512;
+fn query_sector_size(dev: &DevPtr<'_>) -> u64 {
+    let (status, info, geom) =
+        super::stack::ioctl_to_device(dev, false, IOCTL_DISK_GET_DRIVE_GEOMETRY, &[], 24);
+    if nt_success(status) && info >= 24 && geom.len() >= 24 {
+        let bps = u32::from_le_bytes([geom[20], geom[21], geom[22], geom[23]]);
+        if bps >= 512 && bps.is_power_of_two() && bps <= 4096 {
+            return u64::from(bps);
         }
-        let mut status = IofCallDriver(device, irp);
-        if status == STATUS_PENDING {
-            event.wait(None);
-            status = iosb.Status;
-        }
-        if nt_success(status) && iosb.Information >= 24 {
-            let bps = u32::from_le_bytes([geom[20], geom[21], geom[22], geom[23]]);
-            if bps >= 512 && bps.is_power_of_two() && bps <= 4096 {
-                return u64::from(bps);
-            }
-        }
-        512
     }
+    512
 }
 
 /// [`IoReadPartitionTableEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreadpartitiontableex):
@@ -127,12 +163,12 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
     }
     // SAFETY: checked non-null.
     unsafe { partition_buffer.write_unaligned(core::ptr::null_mut()) };
-
     // SAFETY: `device_object` is a live `DEVICE_OBJECT` per contract.
-    let bps = unsafe { query_sector_size(device_object) };
+    let dev = unsafe { DevPtr::from_raw(device_object) };
+
+    let bps = query_sector_size(&dev);
     let mut mbr = vec![0u8; bps as usize];
-    // SAFETY: `device_object` is live.
-    if let Err(st) = unsafe { read_sectors(device_object, 0, &mut mbr) } {
+    if let Err(st) = read_sectors(&dev, 0, &mut mbr) {
         return st;
     }
 
@@ -140,16 +176,14 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
         build_mbr_layout_ex_with_reader(&mbr, bps, |lba| {
             let off = lba.checked_mul(bps)?;
             let mut sec = vec![0u8; bps as usize];
-            // SAFETY: `device_object` is live per contract.
-            unsafe { read_sectors(device_object, off, &mut sec) }.ok()?;
+            read_sectors(&dev, off, &mut sec).ok()?;
             Some(sec)
         })
     };
 
     let layout = if is_protective_mbr(&mbr) {
         let mut gpt_hdr = vec![0u8; bps as usize];
-        // SAFETY: `device_object` is live.
-        if let Err(st) = unsafe { read_sectors(device_object, bps, &mut gpt_hdr) } {
+        if let Err(st) = read_sectors(&dev, bps, &mut gpt_hdr) {
             return st;
         }
         if let Some((entry_lba, num_entries, entry_size)) = parse_gpt_header(&gpt_hdr) {
@@ -161,8 +195,7 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
                 .min(256 * 1024);
             let read_len = raw_len.next_multiple_of(bps as usize);
             let mut table = vec![0u8; read_len];
-            // SAFETY: `device_object` is live.
-            let res = unsafe { read_sectors(device_object, table_off, &mut table) };
+            let res = read_sectors(&dev, table_off, &mut table);
             if let Err(st) = res {
                 return st;
             }

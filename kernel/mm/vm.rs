@@ -2410,19 +2410,20 @@ fn fault_and_pin(
     Err(STATUS_ACCESS_VIOLATION)
 }
 
-/// Resolve and PFN-pin a user page for `MmProbeAndLockPages` (faulting in
-/// demand-zero / CoW / mapped pages if needed) and return its physical page
-/// address. Balanced by `pfn::unpin_frame` in `MmUnlockPages`.
-pub fn probe_and_lock_user_page(va: u64, write: bool) -> Result<u64, NTSTATUS> {
+/// Resolve and PFN-pin a user page (faulting in demand-zero / CoW / mapped
+/// pages if needed), returning the RAII [`super::pfn::FramePin`] alongside its
+/// physical page address.
+pub fn probe_and_lock_user_pin(
+    va: u64,
+    write: bool,
+) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
     let cp = process::CurrentProcess::get().ok_or(STATUS_ACCESS_VIOLATION)?;
     cp.with(|proc| {
         let Some(space) = proc.space() else {
             return Err(STATUS_ACCESS_VIOLATION);
         };
         let page = page_down(va);
-        let (pin, pa) = fault_and_pin(space, page, write, true)?;
-        let _ = pin.into_raw();
-        Ok(pa)
+        fault_and_pin(space, page, write, true)
     })
 }
 

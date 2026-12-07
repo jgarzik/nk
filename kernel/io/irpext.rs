@@ -20,6 +20,7 @@
 
 #![allow(non_snake_case)]
 
+use super::irp::DrvIrp;
 use crate::ke::thread;
 use crate::mm::pool;
 use core::ffi::c_void;
@@ -33,44 +34,28 @@ const TAG: u32 = u32::from_le_bytes(*b"IrpX");
 
 /// Whether the IRP's generic extension is kept in `IrpExtension`
 /// itself.
-///
-/// # Safety
-/// `irp` is a live IRP.
-unsafe fn inline(irp: *mut IRP) -> bool {
-    // SAFETY: per the contract.
-    unsafe { (&raw const (*irp).AllocationFlags).read() & IRP_ALLOCATION_GENERIC_INLINE != 0 }
+fn inline(irp: &DrvIrp<'_>) -> bool {
+    irp.allocation_flags() & IRP_ALLOCATION_GENERIC_INLINE != 0
 }
 
 /// The IRP's extension block, or null.
-///
-/// # Safety
-/// `irp` is a live IRP.
-unsafe fn block(irp: *mut IRP) -> *mut IOP_IRP_EXTENSION {
-    // SAFETY: per the contract.
-    unsafe {
-        if inline(irp) {
-            core::ptr::null_mut()
-        } else {
-            (&raw const (*irp).IrpExtension).read().cast()
-        }
+fn block(irp: &DrvIrp<'_>) -> *mut IOP_IRP_EXTENSION {
+    if inline(irp) {
+        core::ptr::null_mut()
+    } else {
+        irp.irp_extension().cast()
     }
 }
 
 /// Whether the IRP has an extension of `kind`
 /// (`IopIrpHasExtensionType`).
-///
-/// # Safety
-/// `irp` is a live IRP.
-unsafe fn has(irp: *mut IRP, kind: u32) -> bool {
-    // SAFETY: per the contract; the block, if there is one, is the
-    // IRP's.
-    unsafe {
-        if inline(irp) {
-            return kind == IRP_EXTENSION_GENERIC;
-        }
-        let block = block(irp);
-        !block.is_null() && (&raw const (*block).TypesAllocated).read() & (1 << kind) != 0
+fn has(irp: &DrvIrp<'_>, kind: u32) -> bool {
+    if inline(irp) {
+        return kind == IRP_EXTENSION_GENERIC;
     }
+    let block = block(irp);
+    // SAFETY: `block`, when non-null, is the IRP's live extension block.
+    !block.is_null() && unsafe { (&raw const (*block).TypesAllocated).read() } & (1 << kind) != 0
 }
 
 /// Where an extension of some kind is.
@@ -85,64 +70,58 @@ enum Place {
 /// mark it in the block the IRP has; or keep a generic extension in
 /// the field; or make the block, moving into it the generic extension
 /// the field held. `None` without memory.
-///
-/// # Safety
-/// `irp` is a live IRP the caller owns.
-unsafe fn allocate(irp: *mut IRP, kind: u32) -> Option<Place> {
-    // SAFETY: per the contract; a new block is fresh, zeroed memory of
-    // an extension's size.
-    unsafe {
-        let existing = block(irp);
-        if !existing.is_null() {
+fn allocate(irp: &DrvIrp<'_>, kind: u32) -> Option<Place> {
+    let existing = block(irp);
+    if !existing.is_null() {
+        // SAFETY: `existing` is the IRP's live extension block.
+        unsafe {
             let types = &raw mut (*existing).TypesAllocated;
             types.write(types.read() | 1 << kind);
-            return Some(Place::Block(existing));
         }
-        let flags = &raw mut (*irp).AllocationFlags;
-        if kind == IRP_EXTENSION_GENERIC {
-            flags.write(flags.read() | IRP_ALLOCATION_GENERIC_INLINE);
-            return Some(Place::Field);
-        }
-        let new =
-            pool::alloc_zeroed(size_of::<IOP_IRP_EXTENSION>(), TAG).cast::<IOP_IRP_EXTENSION>();
-        if new.is_null() {
-            return None;
-        }
+        return Some(Place::Block(existing));
+    }
+    if kind == IRP_EXTENSION_GENERIC {
+        irp.or_allocation_flags(IRP_ALLOCATION_GENERIC_INLINE);
+        return Some(Place::Field);
+    }
+    let new = pool::alloc_zeroed(size_of::<IOP_IRP_EXTENSION>(), TAG).cast::<IOP_IRP_EXTENSION>();
+    if new.is_null() {
+        return None;
+    }
+    // SAFETY: `new` is freshly allocated zeroed memory of `IOP_IRP_EXTENSION` size.
+    unsafe {
         (&raw mut (*new).ExtensionFlags).write(1);
         let mut types = 1u16 << kind;
         if inline(irp) {
             // The generic extension moves from the field to the block.
-            let field = (&raw const (*irp).IrpExtension).cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>();
-            (&raw mut (*new).GenericExtension).write(field.read());
+            (&raw mut (*new).GenericExtension).write(irp.inline_generic_extension());
             types |= 1 << IRP_EXTENSION_GENERIC;
         }
         (&raw mut (*new).TypesAllocated).write(types);
-        (&raw mut (*irp).IrpExtension).write(new.cast());
-        flags.write((flags.read() & !IRP_ALLOCATION_GENERIC_INLINE) | IRP_ALLOCATION_EXTENSION);
-        Some(Place::Block(new))
+        irp.set_irp_extension(new.cast());
     }
+    irp.set_allocation_flags(
+        (irp.allocation_flags() & !IRP_ALLOCATION_GENERIC_INLINE) | IRP_ALLOCATION_EXTENSION,
+    );
+    Some(Place::Block(new))
 }
 
 /// Take extensions away from the IRP (`IopFreeIrpExtension`): the one
 /// of `kind`, or all of them. A generic extension kept in the field
 /// goes whatever is asked. The block is freed when it holds nothing
 /// more, if `free_block`.
-///
-/// # Safety
-/// `irp` is a live IRP the caller owns.
-unsafe fn release(irp: *mut IRP, kind: Option<u32>, free_block: bool) {
-    // SAFETY: per the contract.
-    unsafe {
-        let flags = &raw mut (*irp).AllocationFlags;
-        if inline(irp) {
-            flags.write(flags.read() & !IRP_ALLOCATION_GENERIC_INLINE);
-            (&raw mut (*irp).IrpExtension).write(core::ptr::null_mut());
-            return;
-        }
-        let block = block(irp);
-        if block.is_null() {
-            return;
-        }
+fn release(irp: &DrvIrp<'_>, kind: Option<u32>, free_block: bool) {
+    if inline(irp) {
+        irp.clear_allocation_flags(IRP_ALLOCATION_GENERIC_INLINE);
+        irp.clear_irp_extension();
+        return;
+    }
+    let block = block(irp);
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: `block` is the IRP's live extension block.
+    let left = unsafe {
         let types = &raw mut (*block).TypesAllocated;
         let (left, tracked) = match kind {
             None => (0, types.read() & 1 << IRP_EXTENSION_FS_TRACK_OFFSET != 0),
@@ -155,21 +134,19 @@ unsafe fn release(irp: *mut IRP, kind: Option<u32>, free_block: bool) {
             (&raw mut (*block).Parameters[0]).write(0);
         }
         types.write(left);
-        if left == 0 && free_block && flags.read() & IRP_ALLOCATION_EXTENSION != 0 {
-            let _ = pool::free(block.cast());
-            flags.write(flags.read() & !IRP_ALLOCATION_EXTENSION);
-            (&raw mut (*irp).IrpExtension).write(core::ptr::null_mut());
-        }
+        left
+    };
+    if left == 0 && free_block && irp.allocation_flags() & IRP_ALLOCATION_EXTENSION != 0 {
+        // SAFETY: `block` was allocated by `allocate` and is being detached now.
+        let _ = unsafe { pool::free(block.cast()) };
+        irp.clear_allocation_flags(IRP_ALLOCATION_EXTENSION);
+        irp.clear_irp_extension();
     }
 }
 
 /// An IRP is being freed: its extensions go with it.
-///
-/// # Safety
-/// `irp` is a live IRP that no driver holds.
-pub unsafe fn freed(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    unsafe { release(irp, None, true) };
+pub fn freed(irp: &DrvIrp<'_>) {
+    release(irp, None, true);
 }
 
 /// What `IoReuseIrp` carries over the IRP's clearing: the block, and
@@ -182,39 +159,31 @@ pub struct Kept {
 /// Before an IRP is reused: its extensions end, a generic one kept in
 /// the field included, but the block stays the IRP's, and so does the
 /// activity id, as the pinned kernel's `IoReuseIrp` has it.
-///
-/// # Safety
-/// `irp` is a live IRP the caller owns.
-pub unsafe fn before_reuse(irp: *mut IRP) -> Kept {
-    // SAFETY: per the contract.
-    unsafe {
-        let block = block(irp);
-        if block.is_null() {
-            return Kept {
-                block,
-                activity: None,
-            };
-        }
-        let activity =
-            has(irp, IRP_EXTENSION_ACTIVITY_ID).then(|| (&raw const (*block).ActivityId).read());
-        (&raw mut (*block).TypesAllocated).write(0);
-        Kept { block, activity }
+pub fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
+    let block = block(irp);
+    if block.is_null() {
+        return Kept {
+            block,
+            activity: None,
+        };
     }
+    // SAFETY: `block` is the IRP's live extension block.
+    let activity = has(irp, IRP_EXTENSION_ACTIVITY_ID)
+        .then(|| unsafe { (&raw const (*block).ActivityId).read() });
+    // SAFETY: `block` is the IRP's live extension block.
+    unsafe { (&raw mut (*block).TypesAllocated).write(0) };
+    Kept { block, activity }
 }
 
 /// After the IRP has been cleared for reuse, with the allocation flag
 /// of its block kept: the block is the IRP's again.
-///
-/// # Safety
-/// `irp` is the IRP `kept` came from, cleared since.
-pub unsafe fn after_reuse(irp: *mut IRP, kept: Kept) {
+pub fn after_reuse(irp: &DrvIrp<'_>, kept: Kept) {
     if kept.block.is_null() {
         return;
     }
-    // SAFETY: per the contract; the block was the IRP's and was not
-    // freed.
+    // SAFETY: `kept.block` was the IRP's live extension block and was not freed.
     unsafe {
-        (&raw mut (*irp).IrpExtension).write(kept.block.cast());
+        irp.set_irp_extension(kept.block.cast());
         if let Some(id) = kept.activity {
             (&raw mut (*kept.block).TypesAllocated).write(1 << IRP_EXTENSION_ACTIVITY_ID);
             (&raw mut (*kept.block).ActivityId).write(id);
@@ -241,12 +210,12 @@ fn thread_activity() -> *mut *const GUID {
 /// `irp` is a live IRP; `guid` is writable.
 pub unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_ACTIVITY_ID) {
-            return STATUS_NOT_FOUND;
-        }
-        guid.write_unaligned((&raw const (*block(irp)).ActivityId).read());
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_ACTIVITY_ID) {
+        return STATUS_NOT_FOUND;
     }
+    // SAFETY: `block(&view)` is non-null because `has` succeeded; `guid` is writable.
+    unsafe { guid.write_unaligned((&raw const (*block(&view)).ActivityId).read()) };
     STATUS_SUCCESS
 }
 
@@ -261,25 +230,27 @@ pub unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> N
 /// `irp` is a live IRP the caller owns; `guid` is null or readable.
 pub unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const GUID) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let Some(Place::Block(block)) = allocate(irp, IRP_EXTENSION_ACTIVITY_ID) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(Place::Block(block)) = allocate(&view, IRP_EXTENSION_ACTIVITY_ID) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `block` is live; `guid` is null or readable.
+    let status = unsafe {
         let id = &raw mut (*block).ActivityId;
         if !guid.is_null() {
             id.write(guid.read_unaligned());
             return STATUS_SUCCESS;
         }
-        let status = if (&raw const (*irp).Thread).read() == thread::current().cast() {
+        if view.thread() == thread::current().cast() {
             crate::etw::EtwActivityIdControl(nk_etw::activity::GET_ID, id)
         } else {
             STATUS_NOT_SUPPORTED
-        };
-        if !nt_success(status) {
-            release(irp, Some(IRP_EXTENSION_ACTIVITY_ID), true);
         }
-        status
+    };
+    if !nt_success(status) {
+        release(&view, Some(IRP_EXTENSION_ACTIVITY_ID), true);
     }
+    status
 }
 
 /// [`IoGetActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetactivityidthread):
@@ -327,10 +298,12 @@ pub unsafe extern "C" fn IoPropagateActivityIdToThread(
     original_id: *mut *const GUID,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_ACTIVITY_ID) {
+        return STATUS_NOT_FOUND;
+    }
+    // SAFETY: per the contract.
     unsafe {
-        if !has(irp, IRP_EXTENSION_ACTIVITY_ID) {
-            return STATUS_NOT_FOUND;
-        }
         IoGetActivityIdIrp(irp, propagated_id);
         let slot = thread_activity();
         let before = slot.read();
@@ -363,17 +336,18 @@ pub unsafe extern "C" fn IoGetGenericIrpExtension(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_GENERIC) {
-            return STATUS_NOT_FOUND;
-        }
-        let from = if inline(irp) {
-            (&raw const (*irp).IrpExtension).cast::<u8>()
-        } else {
-            (&raw const (*block(irp)).GenericExtension).cast::<u8>()
-        };
-        core::ptr::copy(from, data, usize::from(size));
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_GENERIC) {
+        return STATUS_NOT_FOUND;
     }
+    let bytes = if inline(&view) {
+        view.inline_generic_extension()
+    } else {
+        // SAFETY: `block(&view)` is non-null because `has` succeeded.
+        unsafe { (&raw const (*block(&view)).GenericExtension).read() }
+    };
+    // SAFETY: per the contract; `data` is writable for `size` bytes.
+    unsafe { core::ptr::copy(bytes.as_ptr(), data, usize::from(size)) };
     STATUS_SUCCESS
 }
 
@@ -395,16 +369,25 @@ pub unsafe extern "C" fn IoSetGenericIrpExtension(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        if overwrite == 0 && has(irp, IRP_EXTENSION_GENERIC) {
-            return STATUS_ALREADY_COMMITTED;
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if overwrite == 0 && has(&view, IRP_EXTENSION_GENERIC) {
+        return STATUS_ALREADY_COMMITTED;
+    }
+    match allocate(&view, IRP_EXTENSION_GENERIC) {
+        Some(Place::Field) => {
+            let mut cur = view.inline_generic_extension();
+            // SAFETY: per the contract; `data` is readable for `size` bytes.
+            unsafe { core::ptr::copy(data, cur.as_mut_ptr(), usize::from(size)) };
+            view.set_inline_generic_extension(cur);
         }
-        let to = match allocate(irp, IRP_EXTENSION_GENERIC) {
-            Some(Place::Field) => (&raw mut (*irp).IrpExtension).cast::<u8>(),
-            Some(Place::Block(block)) => (&raw mut (*block).GenericExtension).cast::<u8>(),
-            None => return STATUS_INSUFFICIENT_RESOURCES,
-        };
-        core::ptr::copy(data, to, usize::from(size));
+        Some(Place::Block(block)) => {
+            // SAFETY: `block` is live and `data` is readable for `size` bytes.
+            unsafe {
+                let to = (&raw mut (*block).GenericExtension).cast::<u8>();
+                core::ptr::copy(data, to, usize::from(size));
+            }
+        }
+        None => return STATUS_INSUFFICIENT_RESOURCES,
     }
     STATUS_SUCCESS
 }
@@ -439,60 +422,71 @@ pub unsafe extern "C" fn IoPropagateIrpExtensionEx(
     flags: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        if inline(source) {
-            if flags & IRP_PROPAGATE_GENERIC != 0 {
-                let mut bytes = [0u8; IRP_GENERIC_EXTENSION_SIZE];
+    let src = unsafe { DrvIrp::from_driver(source) };
+    // SAFETY: per the contract.
+    let dst = unsafe { DrvIrp::from_driver(target) };
+    if inline(&src) {
+        if flags & IRP_PROPAGATE_GENERIC != 0 {
+            let mut bytes = [0u8; IRP_GENERIC_EXTENSION_SIZE];
+            // SAFETY: per the contract.
+            unsafe {
                 IoGetGenericIrpExtension(source, bytes.as_mut_ptr(), bytes.len() as u16);
                 return IoSetGenericIrpExtension(target, bytes.as_ptr(), bytes.len() as u16, 1);
             }
-            return STATUS_SUCCESS;
         }
-        let from = block(source);
-        if from.is_null() {
-            return STATUS_SUCCESS;
-        }
-        if flags & IRP_PROPAGATE_ACTIVITY_ID != 0 && has(source, IRP_EXTENSION_ACTIVITY_ID) {
+        return STATUS_SUCCESS;
+    }
+    let from = block(&src);
+    if from.is_null() {
+        return STATUS_SUCCESS;
+    }
+    if flags & IRP_PROPAGATE_ACTIVITY_ID != 0 && has(&src, IRP_EXTENSION_ACTIVITY_ID) {
+        // SAFETY: `from` is live and `target` is live per contract.
+        let status = unsafe {
             let id = (&raw const (*from).ActivityId).read();
-            let status = IoSetActivityIdIrp(target, &raw const id);
-            if !nt_success(status) {
-                return status;
-            }
+            IoSetActivityIdIrp(target, &raw const id)
+        };
+        if !nt_success(status) {
+            return status;
         }
-        if flags & IRP_PROPAGATE_GENERIC != 0 && has(source, IRP_EXTENSION_GENERIC) {
+    }
+    if flags & IRP_PROPAGATE_GENERIC != 0 && has(&src, IRP_EXTENSION_GENERIC) {
+        // SAFETY: `from` is live and `target` is live per contract.
+        let status = unsafe {
             let bytes = (&raw const (*from).GenericExtension).read();
-            let status = IoSetGenericIrpExtension(target, bytes.as_ptr(), bytes.len() as u16, 1);
-            if !nt_success(status) {
-                return status;
-            }
+            IoSetGenericIrpExtension(target, bytes.as_ptr(), bytes.len() as u16, 1)
+        };
+        if !nt_success(status) {
+            return status;
         }
-        for (flag, kind, what) in [
-            (
-                IRP_PROPAGATE_FS_TRACK_OFFSET,
-                IRP_EXTENSION_FS_TRACK_OFFSET,
-                "a file system's tracked offset",
-            ),
-            (
-                IRP_PROPAGATE_DISK_IO_ATTRIBUTION,
-                IRP_EXTENSION_DISK_IO_ATTRIBUTION,
-                "a disk I/O attribution handle",
-            ),
-            (
-                IRP_PROPAGATE_ADAPTER_CRYPTO,
-                IRP_EXTENSION_ADAPTER_CRYPTO,
-                "an adapter's crypto parameters",
-            ),
-        ] {
-            if flags & flag != 0 && has(source, kind) {
-                foreign_kind(what);
-            }
+    }
+    for (flag, kind, what) in [
+        (
+            IRP_PROPAGATE_FS_TRACK_OFFSET,
+            IRP_EXTENSION_FS_TRACK_OFFSET,
+            "a file system's tracked offset",
+        ),
+        (
+            IRP_PROPAGATE_DISK_IO_ATTRIBUTION,
+            IRP_EXTENSION_DISK_IO_ATTRIBUTION,
+            "a disk I/O attribution handle",
+        ),
+        (
+            IRP_PROPAGATE_ADAPTER_CRYPTO,
+            IRP_EXTENSION_ADAPTER_CRYPTO,
+            "an adapter's crypto parameters",
+        ),
+    ] {
+        if flags & flag != 0 && has(&src, kind) {
+            foreign_kind(what);
         }
-        if flags & IRP_PROPAGATE_DRIVER_FLAGS != 0 && has(source, IRP_EXTENSION_DRIVER_FLAGS) {
-            let Some(Place::Block(to)) = allocate(target, IRP_EXTENSION_DRIVER_FLAGS) else {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            };
-            (&raw mut (*to).DriverFlags).write((&raw const (*from).DriverFlags).read());
-        }
+    }
+    if flags & IRP_PROPAGATE_DRIVER_FLAGS != 0 && has(&src, IRP_EXTENSION_DRIVER_FLAGS) {
+        let Some(Place::Block(to)) = allocate(&dst, IRP_EXTENSION_DRIVER_FLAGS) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        // SAFETY: `from` and `to` are live extension blocks.
+        unsafe { (&raw mut (*to).DriverFlags).write((&raw const (*from).DriverFlags).read()) };
     }
     STATUS_SUCCESS
 }
@@ -523,12 +517,12 @@ pub unsafe extern "C" fn IoGetIoAttributionHandle(
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_DISK_IO_ATTRIBUTION) {
-            return STATUS_NOT_FOUND;
-        }
-        handle.write_unaligned((&raw const (*block(irp)).DiskIoAttributionHandle).read());
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_DISK_IO_ATTRIBUTION) {
+        return STATUS_NOT_FOUND;
     }
+    // SAFETY: `block(&view)` is live and `handle` is writable.
+    unsafe { handle.write_unaligned((&raw const (*block(&view)).DiskIoAttributionHandle).read()) };
     STATUS_SUCCESS
 }
 
@@ -544,12 +538,12 @@ pub unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
     parameters: *mut *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_ADAPTER_CRYPTO) {
-            return STATUS_NOT_FOUND;
-        }
-        parameters.write_unaligned((&raw mut (*block(irp)).Parameters).cast());
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_ADAPTER_CRYPTO) {
+        return STATUS_NOT_FOUND;
     }
+    // SAFETY: `block(&view)` is live and `parameters` is writable.
+    unsafe { parameters.write_unaligned((&raw mut (*block(&view)).Parameters).cast()) };
     STATUS_SUCCESS
 }
 
@@ -562,12 +556,12 @@ pub unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
 /// `irp` is a live IRP; `offset` is writable.
 pub unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut u32) -> NTSTATUS {
     // SAFETY: per the contract; the block holds the extension.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_FS_ZEROING_OFFSET) {
-            return STATUS_NOT_FOUND;
-        }
-        offset.write_unaligned((&raw const (*block(irp)).Parameters).cast::<u32>().read());
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
+        return STATUS_NOT_FOUND;
     }
+    // SAFETY: `block(&view)` is live and `offset` is writable.
+    unsafe { offset.write_unaligned((&raw const (*block(&view)).Parameters).cast::<u32>().read()) };
     STATUS_SUCCESS
 }
 
@@ -579,11 +573,13 @@ pub unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut u32) -
 /// `irp` is a live IRP the caller owns.
 pub unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32) -> NTSTATUS {
     // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
+        return STATUS_NOT_FOUND;
+    }
+    // SAFETY: `block(&view)` is live.
     unsafe {
-        if !has(irp, IRP_EXTENSION_FS_ZEROING_OFFSET) {
-            return STATUS_NOT_FOUND;
-        }
-        (&raw mut (*block(irp)).Parameters)
+        (&raw mut (*block(&view)).Parameters)
             .cast::<u32>()
             .write(offset);
     }
@@ -600,13 +596,12 @@ pub unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        if has(irp, IRP_EXTENSION_FS_ZEROING_OFFSET) {
-            return STATUS_SUCCESS;
-        }
-        if allocate(irp, IRP_EXTENSION_FS_ZEROING_OFFSET).is_none() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
+        return STATUS_SUCCESS;
+    }
+    if allocate(&view, IRP_EXTENSION_FS_ZEROING_OFFSET).is_none() {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     STATUS_SUCCESS
 }
@@ -626,10 +621,12 @@ pub unsafe extern "C" fn IoSetFsTrackOffsetState(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(Place::Block(ext)) = allocate(&view, IRP_EXTENSION_FS_TRACK_OFFSET) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `ext` is a live extension block.
     unsafe {
-        let Some(Place::Block(ext)) = allocate(irp, IRP_EXTENSION_FS_TRACK_OFFSET) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
         (&raw mut (*ext).Parameters[0]).write(context.addr() as u64);
         (&raw mut (*ext).Parameters[1]).write(callback.addr() as u64);
     }
@@ -646,12 +643,11 @@ pub unsafe extern "C" fn IoClearFsTrackOffsetState(irp: *mut IRP) -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    unsafe {
-        if !has(irp, IRP_EXTENSION_FS_TRACK_OFFSET) {
-            return STATUS_NOT_FOUND;
-        }
-        release(irp, Some(IRP_EXTENSION_FS_TRACK_OFFSET), false);
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&view, IRP_EXTENSION_FS_TRACK_OFFSET) {
+        return STATUS_NOT_FOUND;
     }
+    release(&view, Some(IRP_EXTENSION_FS_TRACK_OFFSET), false);
     STATUS_SUCCESS
 }
 
@@ -665,7 +661,8 @@ pub unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> 
         return 0;
     }
     // SAFETY: per the contract; `has` only reads `irp`.
-    u8::from(unsafe { has(irp.cast_mut(), IRP_EXTENSION_FS_TRACK_OFFSET) })
+    let view = unsafe { DrvIrp::from_driver(irp.cast_mut()) };
+    u8::from(has(&view, IRP_EXTENSION_FS_TRACK_OFFSET))
 }
 
 /// [`IoTransferActivityId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iotransferactivityid):
@@ -728,6 +725,8 @@ mod embedded_tests {
         }
         // SAFETY: two IRPs of the test's own, freed at the end.
         let verdict = unsafe {
+            let v1 = DrvIrp::from_driver(first);
+            let v2 = DrvIrp::from_driver(second);
             (|| {
                 let set = |irp, data: [u8; 4], size: u16, overwrite: bool| {
                     IoSetGenericIrpExtension(irp, data.as_ptr(), size, u8::from(overwrite))
@@ -744,15 +743,15 @@ mod embedded_tests {
                     || generic_of(first) != Err(STATUS_NOT_FOUND)
                     || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
                     || IoPropagateIrpExtension(first, second, 0x3F) != STATUS_SUCCESS
-                    || !(*second).IrpExtension.is_null()
+                    || !v2.irp_extension().is_null()
                 {
                     return Err("an IRP without an extension was found to have one");
                 }
                 // A generic extension alone lives in the pointer's place.
                 if set(first, [1, 2, 3, 4], 5, true) != STATUS_INVALID_PARAMETER
                     || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
-                    || (*first).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
-                    || (*first).IrpExtension.addr() != 0x0403_0201
+                    || v1.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
+                    || v1.irp_extension().addr() != 0x0403_0201
                     || pool::usage().blocks != before + 2
                 {
                     return Err("a generic extension alone was not kept in the IRP itself");
@@ -768,21 +767,21 @@ mod embedded_tests {
                 // An activity id needs the block; the generic bytes move.
                 let given = id(0x11);
                 if IoSetActivityIdIrp(first, &raw const given) != STATUS_SUCCESS
-                    || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
+                    || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
                     || pool::usage().blocks != before + 3
                     || activity_of(first) != Ok(bytes(id(0x11)))
                     || generic_of(first) != Ok([5, 6, 3, 4])
                 {
                     return Err("an activity id did not move the IRP's extensions into a block");
                 }
-                let block = (*first).IrpExtension.cast::<IOP_IRP_EXTENSION>();
+                let block = v1.irp_extension().cast::<IOP_IRP_EXTENSION>();
                 if ((*block).ExtensionFlags, (*block).TypesAllocated) != (1, 0b101) {
                     return Err("the extension block does not say what it holds");
                 }
                 // No id given: the thread's own, which no thread of NK has.
                 if IoSetActivityIdIrp(second, core::ptr::null()) != STATUS_NOT_SUPPORTED
-                    || !(*second).IrpExtension.is_null()
-                    || (*second).AllocationFlags != 0
+                    || !v2.irp_extension().is_null()
+                    || v2.allocation_flags() != 0
                     || pool::usage().blocks != before + 3
                 {
                     return Err("an IRP was given an activity id from a thread that has none");
@@ -791,7 +790,7 @@ mod embedded_tests {
                 if IoPropagateIrpExtension(first, second, IRP_PROPAGATE_GENERIC) != STATUS_SUCCESS
                     || generic_of(second) != Ok([5, 6, 3, 4])
                     || activity_of(second) != Err(STATUS_NOT_FOUND)
-                    || (*second).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
+                    || v2.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
                 {
                     return Err("the generic extension alone was not copied to another IRP");
                 }
@@ -802,7 +801,7 @@ mod embedded_tests {
                     return Err("the activity id was not copied to another IRP");
                 }
                 // From an IRP whose generic extension is in the field.
-                release(second, None, true);
+                release(&v2, None, true);
                 if set(second, [7, 7, 7, 7], 4, true) != STATUS_SUCCESS
                     || set(first, [0, 0, 0, 0], 4, true) != STATUS_SUCCESS
                     || IoPropagateIrpExtension(second, first, IRP_PROPAGATE_ACTIVITY_ID)
@@ -816,12 +815,12 @@ mod embedded_tests {
                 // Reused: the block and the activity id stay, the rest goes.
                 irp::IoReuseIrp(first, STATUS_SUCCESS);
                 irp::IoReuseIrp(second, STATUS_SUCCESS);
-                if (*first).IrpExtension.cast() != block
-                    || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
+                if v1.irp_extension().cast() != block
+                    || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
                     || activity_of(first) != Ok(bytes(id(0x11)))
                     || generic_of(first) != Err(STATUS_NOT_FOUND)
-                    || (*second).AllocationFlags != 0
-                    || !(*second).IrpExtension.is_null()
+                    || v2.allocation_flags() != 0
+                    || !v2.irp_extension().is_null()
                     || generic_of(second) != Err(STATUS_NOT_FOUND)
                 {
                     return Err("a reused IRP did not keep its block and activity id alone");
@@ -831,8 +830,8 @@ mod embedded_tests {
         };
         // SAFETY: the test's IRPs, which no driver holds.
         unsafe {
-            irp::IoFreeIrp(first);
-            irp::IoFreeIrp(second);
+            irp::free(first);
+            irp::free(second);
         }
         let facts = verdict?;
         if pool::usage().blocks != before {
@@ -889,7 +888,7 @@ mod embedded_tests {
         // SAFETY: `at_first` is the thread's original activity-id pointer.
         unsafe { IoClearActivityIdThread(at_first) };
         // SAFETY: the test's IRP, which no driver holds.
-        unsafe { irp::IoFreeIrp(request) };
+        unsafe { irp::free(request) };
         verdict
     }
 }

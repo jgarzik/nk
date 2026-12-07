@@ -28,6 +28,11 @@ Enforces mechanical invariants in `make gate-fast`:
      restricted to ABI paths/exports, zero write-only private static atomics,
      every `Ordering::SeqCst` names its partner or full-barrier ABI contract,
      and `atomics` / `seq_cst` are ratcheted.
+  9. Role-typed I/O views confinement: raw `(*ptr).<Field>` dereferences of
+     unambiguous `IRP`, `IO_STACK_LOCATION`, `DEVICE_OBJECT`, and
+     `DEVOBJ_EXTENSION` fields inside `kernel/io/` are confined to the view
+     modules (`kernel/io/irp.rs`, `kernel/io/device.rs`) and the shrinking
+     `io_raw_deref_allowlist`.
 """
 
 from __future__ import annotations
@@ -174,6 +179,65 @@ REVIEW_ID_TAG_RE = re.compile(
     r"\b(?:ARCH|SEC|IO|SVC|KE|OB|MM|PS|PSSE|TM|CM|ETW|ALPC|FSCC|FSRTL|EXRTL|"
     r"PNP|PO|UB|ATOM|SEH|WHEA|PROTO|TOOL|ABI|PROC|SELFTEST|SYS|LIB|EXP|CC|"
     r"HAL|LDR|MEM|SYNC|TEST|BOOT|RUST|PORT)-[0-9]+\b"
+)
+
+IO_VIEW_MODULES = frozenset({"kernel/io/irp.rs", "kernel/io/device.rs"})
+IO_VIEW_ONLY_FIELDS = (
+    "ActiveThreadCount",
+    "AlignmentRequirement",
+    "AllocationFlags",
+    "ApcEnvironment",
+    "AttachedDevice",
+    "AttachedTo",
+    "AuxiliaryBuffer",
+    "Cancel",
+    "CancelIrql",
+    "CancelRoutine",
+    "Characteristics",
+    "CompletionRoutine",
+    "Control",
+    "CurrentLocation",
+    "CurrentStackLocation",
+    "DependencyNode",
+    "DeviceExtension",
+    "DeviceLock",
+    "DeviceNode",
+    "DeviceObjectExtension",
+    "DeviceQueue",
+    "DeviceType",
+    "Dope",
+    "Dpc",
+    "DriverContext",
+    "FileObject",
+    "InterruptContext",
+    "InterruptCount",
+    "IrpExtension",
+    "MdlAddress",
+    "MinorFunction",
+    "NextDevice",
+    "OriginalFileObject",
+    "Overlay",
+    "PendingReturned",
+    "PowerFlags",
+    "Queue",
+    "RequestorMode",
+    "SectorSize",
+    "SecurityDescriptor",
+    "StackCount",
+    "StackSize",
+    "StartIoCount",
+    "StartIoFlags",
+    "StartIoKey",
+    "SystemBuffer",
+    "Thread",
+    "ThreadListEntry",
+    "Timer",
+    "UserBuffer",
+    "UserEvent",
+    "UserIosb",
+)
+IO_RAW_DEREF_RE = re.compile(
+    r"\(\*[^)\n;{}]+\)\.\s*(?:" + "|".join(IO_VIEW_ONLY_FIELDS) + r")\b"
 )
 
 # Lexer regex finding the start of any Rust comment, raw/normal string, or char literal.
@@ -753,7 +817,7 @@ def check_ratchet_vs_base(
                 errors.append(
                     f"ratchet-base: new subsystem `subsystems.{sub}.{k}` has non-zero ceiling {v}"
                 )
-    for list_key in ("s1_allowlist", "transmute_allowlist"):
+    for list_key in ("s1_allowlist", "transmute_allowlist", "io_raw_deref_allowlist"):
         if list_key in head_ratchet and list_key in base_ratchet:
             added = set(head_ratchet[list_key]) - set(base_ratchet[list_key])
             for item in sorted(added):
@@ -1049,6 +1113,41 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
     return found
 
 
+def find_io_raw_deref_files(repo: pathlib.Path) -> set[str]:
+    """Find `kernel/io/` files outside the view modules that directly deref IRP/StackLoc/Device fields."""
+    found: set[str] = set()
+    io_dir = repo / "kernel" / "io"
+    if not io_dir.exists():
+        return found
+    for path in sorted(io_dir.rglob("*.rs")):
+        rel_str = path.relative_to(repo).as_posix()
+        if rel_str in IO_VIEW_MODULES or is_selftest_file(rel_str):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        if IO_RAW_DEREF_RE.search(code):
+            found.add(rel_str)
+    return found
+
+
+def check_io_raw_derefs(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine raw IRP/StackLoc/Device field derefs in `kernel/io/` to `irp.rs` and `device.rs`."""
+    errors: list[str] = []
+    allow = set(ratchet.get("io_raw_deref_allowlist", []))
+    found = find_io_raw_deref_files(repo)
+    for item in sorted(found - allow):
+        errors.append(
+            f"io-view: `{item}` directly dereferences raw IRP/StackLoc/Device fields "
+            "(use role-typed views `DrvIrp`, `StackLoc`, `DevPtr`)"
+        )
+    for stale in sorted(allow - found):
+        errors.append(
+            f"io-view: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`io_raw_deref_allowlist` (remove it to lock in the improvement)"
+        )
+    return errors
+
+
 def check_transmute_extern_fn(repo: pathlib.Path, ratchet: dict) -> list[str]:
     """Forbid new fn-pointer/alias transmutes outside `ke/seh.rs`, selftest, and allowlist."""
     errors: list[str] = []
@@ -1340,6 +1439,7 @@ def format_ratchet_toml(
     selftest_measured: dict[str, int],
     s1_items: set[str],
     transmute_items: set[str],
+    io_raw_deref_items: set[str] | None = None,
 ) -> str:
     """Render `tools/unsafe_ratchet.toml` from current measurements."""
     lines = [
@@ -1354,6 +1454,11 @@ def format_ratchet_toml(
     lines.append("")
     lines.append("transmute_allowlist = [")
     for item in sorted(transmute_items):
+        lines.append(f'    "{item}",')
+    lines.append("]")
+    lines.append("")
+    lines.append("io_raw_deref_allowlist = [")
+    for item in sorted(io_raw_deref_items or ()):
         lines.append(f'    "{item}",')
     lines.append("]")
     lines.append("")
@@ -1418,6 +1523,7 @@ def run_all_checks(
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))
     errors.extend(check_transmute_extern_fn(repo, ratchet))
+    errors.extend(check_io_raw_derefs(repo, ratchet))
     errors.extend(check_s1_shape(repo, ratchet))
     errors.extend(check_atomics(repo))
     return errors, notes
@@ -1486,8 +1592,13 @@ def main(argv: list[str] | None = None) -> int:
         prod_measured, selftest_measured = measure_metrics(repo)
         s1_items = find_s1_candidates(repo)
         transmute_items = find_transmute_fn_sites(repo)
+        io_raw_deref_items = find_io_raw_deref_files(repo)
         rendered = format_ratchet_toml(
-            prod_measured, selftest_measured, s1_items, transmute_items
+            prod_measured,
+            selftest_measured,
+            s1_items,
+            transmute_items,
+            io_raw_deref_items,
         )
         if args.write_ratchet:
             ratchet_path.write_text(rendered, encoding="utf-8")

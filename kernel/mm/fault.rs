@@ -130,6 +130,137 @@ pub fn page_fault(
     None
 }
 
+/// ABI-layout `MDL` header immediately followed by `N` trailing PFN slots.
+#[repr(C)]
+struct AbiMdl<const N: usize> {
+    mdl: MDL,
+    pfns: [u64; N],
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(AbiMdl<1>, pfns) == size_of::<MDL>());
+};
+
+/// Owned paging-I/O MDL describing up to `N` locked physical frames.
+///
+/// Stores NK's authoritative PFN list (`owned_pfns`) outside the
+/// driver-writable ABI `MDL` + PFN array (`abi`) and automatically unmaps any
+/// temporary system mapping (`MmUnmapLockedPages`) on [`Drop`].
+///
+/// # Invariants
+/// `count <= N`; `owned_pfns[..count]` holds the authoritative locked frame
+/// numbers passed at initialization/preparation; `abi.mdl` is initialized with
+/// `MDL_PAGES_LOCKED` whenever `count > 0`.
+#[repr(C)]
+pub struct PagingMdl<const N: usize> {
+    abi: AbiMdl<N>,
+    owned_pfns: [u64; N],
+    count: usize,
+}
+
+impl<const N: usize> PagingMdl<N> {
+    /// Create an empty zeroed paging MDL ready for [`prepare_read`] or [`prepare_write`].
+    pub fn new_zeroed() -> Self {
+        Self {
+            abi: AbiMdl {
+                mdl: MDL {
+                    Next: core::ptr::null_mut(),
+                    Size: 0,
+                    MdlFlags: 0,
+                    AllocationProcessorNumber: 0,
+                    Reserved: 0,
+                    Process: core::ptr::null_mut(),
+                    MappedSystemVa: core::ptr::null_mut(),
+                    StartVa: core::ptr::null_mut(),
+                    ByteCount: 0,
+                    ByteOffset: 0,
+                },
+                pfns: [0; N],
+            },
+            owned_pfns: [0; N],
+            count: 0,
+        }
+    }
+
+    /// Build a paging-read MDL (`MDL_PAGES_LOCKED | MDL_IO_PAGE_READ`) for `pfns`.
+    pub fn new_read(start_va: u64, pfns: &[u64]) -> Self {
+        let mut mdl = Self::new_zeroed();
+        mdl.prepare_read(start_va, pfns);
+        mdl
+    }
+
+    /// Build a paging-write MDL (`MDL_PAGES_LOCKED`) for `pfns`.
+    pub fn new_write(start_va: u64, pfns: &[u64]) -> Self {
+        let mut mdl = Self::new_zeroed();
+        mdl.prepare_write(start_va, pfns);
+        mdl
+    }
+
+    /// Reinitialize this MDL for a paging read of `pfns` at `start_va`.
+    pub fn prepare_read(&mut self, start_va: u64, pfns: &[u64]) {
+        self.prepare_inner(start_va, MDL_PAGES_LOCKED | MDL_IO_PAGE_READ, pfns);
+    }
+
+    /// Reinitialize this MDL for a paging write of `pfns` at `start_va`.
+    pub fn prepare_write(&mut self, start_va: u64, pfns: &[u64]) {
+        self.prepare_inner(start_va, MDL_PAGES_LOCKED, pfns);
+    }
+
+    fn prepare_inner(&mut self, start_va: u64, flags: i16, pfns: &[u64]) {
+        assert!(
+            pfns.len() <= N,
+            "PagingMdl<{N}>: {} frames exceeds capacity",
+            pfns.len()
+        );
+        self.unmap_system();
+        self.abi.mdl = MDL {
+            Next: core::ptr::null_mut(),
+            Size: (size_of::<MDL>() + pfns.len() * 8) as i16,
+            MdlFlags: flags,
+            AllocationProcessorNumber: 0,
+            Reserved: 0,
+            Process: core::ptr::null_mut(),
+            MappedSystemVa: core::ptr::null_mut(),
+            StartVa: start_va as *mut _,
+            ByteCount: (pfns.len() * PAGE_SIZE) as u32,
+            ByteOffset: 0,
+        };
+        self.abi.pfns = [0; N];
+        self.abi.pfns[..pfns.len()].copy_from_slice(pfns);
+        self.owned_pfns[..pfns.len()].copy_from_slice(pfns);
+        self.count = pfns.len();
+    }
+
+    /// Raw ABI `*mut MDL` pointer for `io::paging::{page_read, synchronous_page_write}`.
+    pub fn as_mdl_ptr(&mut self) -> *mut MDL {
+        &raw mut self.abi.mdl
+    }
+
+    /// Authoritative NK-owned PFN list (immune to driver edits of the ABI array).
+    pub fn owned_pfns(&self) -> &[u64] {
+        &self.owned_pfns[..self.count]
+    }
+
+    /// Release any temporary system mapping a driver created via
+    /// `MmGetSystemAddressForMdlSafe`.
+    pub fn unmap_system(&mut self) {
+        let mdl = &raw mut self.abi.mdl;
+        // SAFETY: `self.abi.mdl` is live and no driver holds it anymore.
+        unsafe {
+            if (&raw const (*mdl).MdlFlags).read() & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+                let va = (&raw const (*mdl).MappedSystemVa).read();
+                crate::io::mdl::MmUnmapLockedPages(va, mdl);
+            }
+        }
+    }
+}
+
+impl<const N: usize> Drop for PagingMdl<N> {
+    fn drop(&mut self) {
+        self.unmap_system();
+    }
+}
+
 /// One read in flight: what its waiters wait on, and the MDL it reads
 /// into, with room for a cluster.
 #[repr(C)]
@@ -144,8 +275,7 @@ struct InPage {
     refs: AtomicU32,
     // ATOMIC(protocol(Lock-Free Publication and Claims)): ReadInFlight completion status published before waking waiters
     status: AtomicI32,
-    mdl: MDL,
-    pages: [u64; CLUSTER],
+    mdl: PagingMdl<CLUSTER>,
 }
 
 /// Owned reference to one [`InPage`] block (initial `refs == 1`, decremented
@@ -187,11 +317,14 @@ impl Drop for InPageOwned {
     fn drop(&mut self) {
         let block = self.0.as_ptr();
         // SAFETY: `self` owns one count in `(*block).refs`.
-        if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1
-            // SAFETY: last reference dropped; pool block is uniquely owned.
-            && let Err(e) = unsafe { pool::free(block.cast()) }
-        {
-            crate::kd::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
+        if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
+            // SAFETY: last reference dropped; unmap any system VA and free the pool block.
+            unsafe {
+                core::ptr::drop_in_place(&raw mut (*block).mdl);
+                if let Err(e) = pool::free(block.cast()) {
+                    crate::kd::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
+                }
+            }
         }
     }
 }
@@ -366,21 +499,6 @@ fn wait_for(event: &Opaque<KEVENT>) {
     unsafe { wait::wait(Some(event.as_ptr().cast()), None) as i32 };
 }
 
-/// Undo the system mapping a driver made of a paging request's MDL
-/// (`MmGetSystemAddressForMdlSafe`), as the memory manager does when the
-/// request is over: the MDL is the memory manager's.
-///
-/// # Safety
-/// `mdl` is a live MDL no driver holds any more.
-pub unsafe fn unmap_system(mdl: *mut MDL) {
-    // SAFETY: per the contract.
-    unsafe {
-        if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
-            crate::io::mdl::MmUnmapLockedPages((*mdl).MappedSystemVa, mdl);
-        }
-    }
-}
-
 /// A frame for a page, from the allocator or standby; the lock stays
 /// held throughout.
 fn take_frame(g: &mut Guard) -> Option<u64> {
@@ -443,6 +561,7 @@ fn hard_fault(
         CLUSTER
     };
     let mut count = 0;
+    let mut pfns = [0u64; CLUSTER];
     while count < most && index + count < in_section {
         let proto = &ss.protos[index + count];
         let original = proto.read(&g);
@@ -463,8 +582,7 @@ fn hard_fault(
             db.set_read_io(frame, block.addr() as u64);
         }
         proto.set(&mut g, Proto::Transition(frame).encode());
-        // SAFETY: the block is this read's alone until the lock drops.
-        unsafe { (*block).pages[count] = frame };
+        pfns[count] = frame;
         count += 1;
     }
     if count == 0 {
@@ -480,15 +598,14 @@ fn hard_fault(
     let offset = (ss.first_page + index as u64) * PAGE_SIZE as u64;
     let bytes = count * PAGE_SIZE;
     let view_va = ss.view_va.read(&g);
-    // SAFETY: the block is ours; its MDL describes the frames just
-    // taken, which the read's reference keeps.
-    unsafe {
-        let mdl = &raw mut (*block).mdl;
-        (*mdl).Size = (size_of::<MDL>() + count * 8) as i16;
-        (*mdl).MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
-        (*mdl).StartVa = (view_va + (index * PAGE_SIZE) as u64) as *mut _;
-        (*mdl).ByteCount = bytes as u32;
-    }
+    // SAFETY: the block is ours; `PagingMdl` records both the ABI MDL and NK's
+    // authoritative PFN slice for the frames just taken.
+    let mdl_ptr = unsafe {
+        (*block)
+            .mdl
+            .prepare_read(view_va + (index * PAGE_SIZE) as u64, &pfns[..count]);
+        (*block).mdl.as_mdl_ptr()
+    };
     drop(g);
     section::trace(format_args!("read {file:p} at {offset:#x}, {count} pages"));
     // `block_owned` is intentionally not wrapped in `drop_on_unwind` across
@@ -500,7 +617,7 @@ fn hard_fault(
     let status = unsafe {
         let sent = paging::page_read(
             file,
-            &raw mut (*block).mdl,
+            mdl_ptr,
             offset as i64,
             (*block).io_event.as_ptr(),
             &raw mut (*block).iosb,
@@ -508,11 +625,11 @@ fn hard_fault(
         if sent == STATUS_PENDING {
             wait_for(&(*block).io_event);
         }
-        unmap_system(&raw mut (*block).mdl);
+        (*block).mdl.unmap_system();
         let iosb = (*block).iosb;
         if !nt_error(iosb.Status) && iosb.Information < bytes {
-            // What the file did not give is zero.
-            for (k, &frame) in (&(*block).pages)[..count].iter().enumerate() {
+            // What the file did not give is zero, using NK's authoritative PFN list.
+            for (k, &frame) in (*block).mdl.owned_pfns().iter().enumerate() {
                 let start = (k * PAGE_SIZE).max(iosb.Information) - k * PAGE_SIZE;
                 if start < PAGE_SIZE {
                     core::ptr::write_bytes(
@@ -527,9 +644,7 @@ fn hard_fault(
     };
     let mut g = pfn::lock();
     let no_write = ca.no_write(&g);
-    for k in 0..count {
-        // SAFETY: the block is ours again: no read is in flight.
-        let frame = unsafe { (*block).pages[k] };
+    for (k, &frame) in pfns[..count].iter().enumerate() {
         let proto = &ss.protos[index + k];
         if nt_error(status) {
             let original = {

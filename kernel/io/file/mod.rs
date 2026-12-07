@@ -35,7 +35,7 @@ pub use info::*;
 pub use parse::*;
 pub use request::*;
 
-use super::{device, irp};
+use super::device;
 use crate::ke;
 use crate::mm::user;
 use crate::ob::object::ObRef;

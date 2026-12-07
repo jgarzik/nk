@@ -18,7 +18,8 @@
 //! never sent, for want of an IRP) and the status block holds its
 //! result.
 
-use super::irp;
+use super::device::DevPtr;
+use super::irp::{self, DrvIrp};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::ke::KEVENT;
@@ -43,45 +44,63 @@ unsafe fn send(
     sl_flags: u8,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let device = super::file::related_device(file);
-        let irp = if crate::testhooks::take_paging_fail() {
-            core::ptr::null_mut()
-        } else {
-            irp::alloc((*device).StackSize)
-        };
-        if irp.is_null() {
-            // Nothing is sent, so nothing will signal the event.
+    let device = unsafe { DevPtr::from_raw(super::file::related_device(file)) };
+    let irp = if crate::testhooks::take_paging_fail() {
+        core::ptr::null_mut()
+    } else {
+        irp::alloc(device.stack_size())
+    };
+    // SAFETY: `irp` is null or freshly allocated by `irp::alloc`.
+    let Some(view) = (unsafe { DrvIrp::try_from_driver(irp) }) else {
+        // Nothing is sent, so nothing will signal the event.
+        // SAFETY: per the contract; `iosb` is writable.
+        unsafe {
             iosb.write(IO_STATUS_BLOCK {
                 Status: STATUS_INSUFFICIENT_RESOURCES,
                 Information: 0,
             });
-            return STATUS_INSUFFICIENT_RESOURCES;
         }
-        (*irp).Flags =
-            IRP_NOCACHE | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO | IRP_PRIORITY_HINT_NORMAL;
-        if major == IRP_MJ_READ && (*mdl).MdlFlags & MDL_IO_PAGE_READ != 0 {
-            (*irp).AllocationFlags |= IRP_ALLOCATION_PAGE_READ;
-        }
-        (*irp).MdlAddress = mdl;
-        (*irp).RequestorMode = KERNEL_MODE;
-        (*irp).UserIosb = iosb;
-        (*irp).UserEvent = event;
-        (*irp).UserBuffer = (*mdl)
-            .StartVa
-            .cast::<u8>()
-            .add((*mdl).ByteOffset as usize)
-            .cast::<c_void>();
-        (*irp).OriginalFileObject = file;
-        irp::bind_current_thread(irp);
-        let next = irp::next_location(irp);
-        (*next).MajorFunction = major;
-        (*next).Flags = sl_flags;
-        (*next).FileObject = file;
-        (*next).Parameters[0] = u64::from((*mdl).ByteCount);
-        (*next).Parameters[1] = 0;
-        (*next).Parameters[2] = offset as u64;
-        irp::IofCallDriver(device, irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    view.set_flags(
+        IRP_NOCACHE | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO | IRP_PRIORITY_HINT_NORMAL,
+    );
+    // SAFETY: per the contract; `mdl` is a live locked MDL.
+    let (mdl_flags, mdl_va, mdl_bytes) = unsafe {
+        (
+            (*mdl).MdlFlags,
+            (*mdl)
+                .StartVa
+                .cast::<u8>()
+                .add((*mdl).ByteOffset as usize)
+                .cast::<c_void>(),
+            (*mdl).ByteCount,
+        )
+    };
+    if major == IRP_MJ_READ && mdl_flags & MDL_IO_PAGE_READ != 0 {
+        view.or_allocation_flags(IRP_ALLOCATION_PAGE_READ);
+    }
+    view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+    view.bind_current_thread();
+    let next = view
+        .next_location()
+        .expect("fresh paging IRP has a stack location");
+    next.set_major_function(major);
+    next.set_flags(sl_flags);
+    next.set_parameters([u64::from(mdl_bytes), 0, offset as u64, 0]);
+    // SAFETY: per the contract; `mdl`, `iosb`, `event`, and `file` stay live until completion.
+    unsafe {
+        view.set_mdl_address(mdl);
+        view.set_user_iosb(iosb);
+        view.set_user_event(event);
+        view.set_user_buffer(mdl_va);
+        view.set_original_file_object(file);
+        next.set_file_raw(file);
+        irp::call_driver(
+            device.as_ptr(),
+            view.as_ptr(),
+            &crate::ke::seh::Guard::Nothing,
+        )
     }
 }
 

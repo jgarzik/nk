@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: sioctl.neither
 file: kernel/io/mdl.rs
-replace:             let found = if access_mode == KERNEL_MODE || user::frame_of(va).is_some() {
-with:             let found = if true {
+replace:     if mode.is_user() && user::frame_of(va).is_none() {
+with:     if false {

@@ -9,10 +9,11 @@
 
 #![allow(non_snake_case)]
 
-use super::{build, irp};
+use super::device::DevPtr;
+use super::stack;
 use crate::mm::pool;
 use crate::ob::object;
-use crate::{ke, rtl};
+use crate::rtl;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -26,45 +27,13 @@ const TAG: u32 = u32::from_le_bytes(*b"IoVg");
 /// `MOUNTMGR_MOUNT_POINT`: three offset-and-length pairs.
 const MOUNT_POINT: usize = 0x18;
 
-/// Send `code` to `device` and wait: the status and the bytes returned.
-///
-/// # Safety
-/// `device` is live; the buffers are writable for their lengths.
-unsafe fn control(
-    device: *mut DEVICE_OBJECT,
-    code: u32,
-    input: &mut [u8],
-    output: &mut [u8],
-) -> (NTSTATUS, usize) {
-    let mut slot = core::pin::pin!(ke::EventSlot::new());
-    let event = slot.as_mut().init(ke::EventKind::Notification, false);
-    // SAFETY: per the contract; event and status block outlive the wait.
-    unsafe {
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        };
-        let request = build::IoBuildDeviceIoControlRequest(
-            code,
-            device,
-            input.as_mut_ptr().cast(),
-            input.len() as u32,
-            output.as_mut_ptr().cast(),
-            output.len() as u32,
-            0,
-            event.as_kevent_ptr(),
-            &raw mut iosb,
-        );
-        if request.is_null() {
-            return (STATUS_INSUFFICIENT_RESOURCES, 0);
-        }
-        let mut status = irp::IofCallDriver(device, request);
-        if status == STATUS_PENDING {
-            event.wait(None);
-            status = iosb.Status;
-        }
-        (status, iosb.Information)
-    }
+/// Send `METHOD_BUFFERED` control `code` to `dev` and wait: returns status and
+/// bytes written into `output`.
+fn control(dev: &DevPtr<'_>, code: u32, input: &[u8], output: &mut [u8]) -> (NTSTATUS, usize) {
+    let (status, info, returned) = stack::ioctl_to_device(dev, false, code, input, output.len());
+    let copy_len = returned.len().min(output.len());
+    output[..copy_len].copy_from_slice(&returned[..copy_len]);
+    (status, info)
 }
 
 /// Query `MountPointManager` for all symbolic links of device `name`, returning
@@ -100,13 +69,12 @@ fn mount_point_of(
     }
     let mut output = alloc::vec![0u8; 8 + MOUNT_POINT];
     // SAFETY: the manager's device, held by the file object.
-    let mut answer =
-        unsafe { control(device, IOCTL_MOUNTMGR_QUERY_POINTS, &mut input, &mut output) };
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let mut answer = control(&dev, IOCTL_MOUNTMGR_QUERY_POINTS, &input, &mut output);
     if answer.0 == STATUS_BUFFER_OVERFLOW {
         let size = u32::from_le_bytes(output[..4].try_into().unwrap_or_default()) as usize;
         output = alloc::vec![0u8; size.max(8)];
-        // SAFETY: as above.
-        answer = unsafe { control(device, IOCTL_MOUNTMGR_QUERY_POINTS, &mut input, &mut output) };
+        answer = control(&dev, IOCTL_MOUNTMGR_QUERY_POINTS, &input, &mut output);
     }
     // SAFETY: the reference IoGetDeviceObjectPointer gave.
     unsafe { object::dereference(file.cast()) };
@@ -199,16 +167,12 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuidPath(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {
+        let vol = DevPtr::from_raw(volume);
+        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
             return STATUS_INVALID_PARAMETER;
         }
         let mut output = [0u8; 0x200];
-        let (status, _) = control(
-            volume,
-            IOCTL_MOUNTDEV_QUERY_DEVICE_NAME,
-            &mut [],
-            &mut output,
-        );
+        let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
         if !nt_success(status) {
             return status;
         }
@@ -281,16 +245,12 @@ pub unsafe extern "C" fn IoVolumeDeviceToDosName(
     }
     // SAFETY: per the contract.
     unsafe {
-        if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {
+        let vol = DevPtr::from_raw(volume);
+        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
             return STATUS_INVALID_PARAMETER;
         }
         let mut output = [0u8; 0x200];
-        let (status, _) = control(
-            volume,
-            IOCTL_MOUNTDEV_QUERY_DEVICE_NAME,
-            &mut [],
-            &mut output,
-        );
+        let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
         if !nt_success(status) {
             return status;
         }

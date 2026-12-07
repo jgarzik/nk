@@ -4,6 +4,7 @@
 //! cleaned frame onto `Location::Standby` for immediate reclaim.
 
 use super::PAGE_SIZE;
+use super::fault::PagingMdl;
 use super::pfn::{self, PfnLock};
 use super::section::{self, FlushHold, SubsectionHold};
 use core::mem::MaybeUninit;
@@ -12,20 +13,13 @@ use nk_ke::PeekU64;
 use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
-use nk_ntabi::io::{IO_STATUS_BLOCK, MDL, MDL_PAGES_LOCKED};
+use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
 
 const WRITE_CLUSTER: usize = 16;
 /// Priority 17 (`LOW_REALTIME_PRIORITY + 1`), matching Windows `MiMappedPageWriter`.
 const WRITER_PRIORITY: u8 = 17;
-
-/// Stack-backed MDL with trailing PFN slots for one write cluster (zero pool traffic).
-#[repr(C)]
-struct WriterMdl {
-    mdl: MDL,
-    pages: [u64; WRITE_CLUSTER],
-}
 
 struct Events {
     wake: crate::ke::StaticEvent,
@@ -118,8 +112,7 @@ enum ClusterOutcome {
 
 /// Attempt to gather and write one contiguous cluster of up to `WRITE_CLUSTER`
 /// modified pages starting from the oldest frame on `Location::Modified`.
-fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
-    let mdl = storage.as_mut_ptr().cast::<MDL>();
+fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
     let gathered = {
         let mut g = pfn::lock();
         let max_scan = pfn::frames(&mut g).db.count(Location::Modified);
@@ -210,22 +203,10 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                             Status: STATUS_PENDING,
                             Information: 0,
                         };
-                        // SAFETY: `mdl` belongs exclusively to this writer thread and holds up to
-                        // `WRITE_CLUSTER` PFNs; each frame in `frames` is pinned by `db.begin_write`.
+                        mdl.prepare_write(0, frames);
+                        // SAFETY: `mdl` belongs exclusively to this writer thread and describes
+                        // frames pinned by `db.begin_write`; `event` and `iosb` live until wait.
                         let st = unsafe {
-                            core::ptr::write_bytes(
-                                mdl.cast::<u8>(),
-                                0,
-                                size_of::<MDL>() + WRITE_CLUSTER * 8,
-                            );
-                            (*mdl).Size = (size_of::<MDL>() + frames.len() * 8) as i16;
-                            (*mdl).MdlFlags = MDL_PAGES_LOCKED;
-                            (*mdl).StartVa = core::ptr::null_mut();
-                            (*mdl).ByteCount = (frames.len() * PAGE_SIZE) as u32;
-                            let pages = mdl.add(1).cast::<u64>();
-                            for (k, &frame) in frames.iter().enumerate() {
-                                pages.add(k).write(frame);
-                            }
                             crate::ke::wait::init_event_raw(
                                 event.as_mut_ptr(),
                                 crate::ke::EventKind::Notification,
@@ -233,7 +214,7 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                             );
                             let sent = crate::io::paging::synchronous_page_write(
                                 file,
-                                mdl,
+                                mdl.as_mdl_ptr(),
                                 offset as i64,
                                 event.as_mut_ptr(),
                                 &raw mut iosb,
@@ -242,9 +223,9 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
                             if sent == STATUS_PENDING {
                                 crate::ke::wait::wait(Some(event.as_mut_ptr().cast()), None);
                             }
-                            super::fault::unmap_system(mdl);
                             iosb.Status
                         };
+                        mdl.unmap_system();
                         // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
                         unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
                         st
@@ -290,14 +271,14 @@ fn write_one_cluster(storage: &mut MaybeUninit<WriterMdl>) -> ClusterOutcome {
 }
 
 fn writer_thread(_arg: usize) {
-    let mut storage = MaybeUninit::<WriterMdl>::zeroed();
+    let mut mdl = PagingMdl::<WRITE_CLUSTER>::new_zeroed();
     let mut consecutive_failures = 0u32;
     loop {
         let mut wrote_any = false;
         let mut failed = false;
         // Drain up to 16 clusters per wakeup so modified pages rapidly become Standby.
         for _ in 0..16 {
-            match write_one_cluster(&mut storage) {
+            match write_one_cluster(&mut mdl) {
                 ClusterOutcome::Wrote => {
                     consecutive_failures = 0;
                     wrote_any = true;

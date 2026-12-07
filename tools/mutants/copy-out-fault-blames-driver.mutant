@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.user.copy-out-fault
 file: kernel/io/file/request.rs
-replace:             completed = (*self.irp).IoStatus.Status;
-with:             completed = self.waiting.iosb.Status;
+replace:         let completed = outcome.completed_status;
+with:         let completed = outcome.iosb_status;
