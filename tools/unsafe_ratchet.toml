@@ -21,7 +21,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 999
-unsafe_stmts = 12582
+unsafe_stmts = 12581
 safe_fn_raw_ptr = 215
 unsafe_impl_send_sync = 62
 missing_invariants = 14
@@ -207,7 +207,7 @@ seq_cst = 0
 
 [subsystems.ke]
 interior_unsafe_fn = 152
-unsafe_stmts = 1475
+unsafe_stmts = 1474
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0

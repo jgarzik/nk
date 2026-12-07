@@ -614,11 +614,13 @@ pub unsafe extern "C" fn KeSaveExtendedProcessorState(
     }
     let area_size = arch::xstate_area_size();
     let ptr = if area_size > 0 {
-        let Ok(mut area) = crate::rt::try_box(arch::XSaveArea::zeroed()) else {
+        let Ok(mut area) =
+            mm::pool::PoolBox::try_new(u32::from_le_bytes(*b"XSta"), arch::XSaveArea::zeroed())
+        else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
         area.save_mask(mask);
-        alloc::boxed::Box::into_raw(area)
+        area.into_raw()
     } else {
         core::ptr::null_mut()
     };
@@ -653,15 +655,17 @@ pub unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTAT
     if xstate_save.is_null() {
         return;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; read driver-owned fields via raw pointers
+    // without forming references into driver-writable memory.
     unsafe {
-        let ctx = &(*xstate_save).XStateContext;
-        let raw = ctx.Buffer.cast::<arch::XSaveArea>();
-        let mask = ctx.Mask;
-        (*xstate_save).XStateContext.Area = core::ptr::null_mut();
-        (*xstate_save).XStateContext.Buffer = core::ptr::null_mut();
+        let raw = (&raw const (*xstate_save).XStateContext.Buffer)
+            .read()
+            .cast::<arch::XSaveArea>();
+        let mask = (&raw const (*xstate_save).XStateContext.Mask).read();
+        (&raw mut (*xstate_save).XStateContext.Area).write(core::ptr::null_mut());
+        (&raw mut (*xstate_save).XStateContext.Buffer).write(core::ptr::null_mut());
         if !raw.is_null() {
-            let area = alloc::boxed::Box::from_raw(raw);
+            let area = mm::pool::PoolBox::from_raw(raw);
             area.restore_mask(mask);
         }
     }
