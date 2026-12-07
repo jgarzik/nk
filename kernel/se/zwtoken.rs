@@ -697,7 +697,6 @@ pub fn create_token<'s>(
     default_dacl: UserInBuf<'s>,
     source: UserInBuf<'s>,
 ) -> NtResult {
-    let absent = capture::Unsupported::absent();
     create_token_ex(
         rq,
         token_handle,
@@ -709,10 +708,10 @@ pub fn create_token<'s>(
         user,
         groups,
         privileges,
-        absent,
-        absent,
-        absent,
-        absent,
+        capture::Unsupported::absent(),
+        capture::Unsupported::absent(),
+        capture::Unsupported::absent(),
+        capture::Unsupported::absent(),
         owner,
         primary_group,
         default_dacl,
@@ -740,8 +739,9 @@ pub fn create_token_ex<'s>(
     owner: UserInBuf<'s>,
     primary_group: UserInBuf<'s>,
     default_dacl: UserInBuf<'s>,
-    _source: UserInBuf<'s>,
+    source: UserInBuf<'s>,
 ) -> NtResult {
+    source.ignore("TOKEN_SOURCE metadata is not stored on NK tokens");
     user_attributes.reject_if_present()?;
     device_attributes.reject_if_present()?;
     device_groups.reject_if_present()?;
@@ -927,10 +927,13 @@ pub fn create_low_box_token(
     capability_count: u32,
     capabilities: capture::Unsupported,
     _handle_count: u32,
-    _handles: UserIn<'_, Handle>,
+    handles: UserIn<'_, Handle>,
 ) -> NtResult {
+    handles.ignore("NtCreateLowBoxToken handle list is not retained on NK tokens");
     if capability_count != 0 {
         capabilities.reject_if_present()?;
+    } else {
+        capabilities.ignore("capability_count is zero");
     }
     if token_handle.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -1062,12 +1065,17 @@ pub fn adjust_groups_token(
 pub fn get_cached_signing_level(
     rq: &Requestor<'_>,
     file: Handle,
-    _flags: UserOut<'_, u32>,
-    _signing_level: UserOut<'_, u8>,
-    _thumbprint: UserOut<'_, u8>,
-    _thumbprint_size: UserOut<'_, u32>,
-    _thumbprint_algorithm: UserOut<'_, u32>,
+    flags: UserOut<'_, u32>,
+    signing_level: UserOut<'_, u8>,
+    thumbprint: UserOut<'_, u8>,
+    thumbprint_size: UserOut<'_, u32>,
+    thumbprint_algorithm: UserOut<'_, u32>,
 ) -> NtResult {
+    flags.ignore("code-integrity signing level cache is unsupported");
+    signing_level.ignore("code-integrity signing level cache is unsupported");
+    thumbprint.ignore("code-integrity signing level cache is unsupported");
+    thumbprint_size.ignore("code-integrity signing level cache is unsupported");
+    thumbprint_algorithm.ignore("code-integrity signing level cache is unsupported");
     let _ = handle::lookup::<nk_ntabi::io::FILE_OBJECT, handle::NoAccess>(file, rq)?;
     Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
@@ -1078,10 +1086,11 @@ pub fn set_cached_signing_level(
     _rq: &Requestor<'_>,
     _flags: u32,
     _input_signing_level: u8,
-    _source_files: capture::Unsupported,
+    source_files: capture::Unsupported,
     _source_file_count: u32,
     _target_file: Handle,
 ) -> NtResult {
+    source_files.ignore("code-integrity signing level cache is unsupported");
     Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
 }
 

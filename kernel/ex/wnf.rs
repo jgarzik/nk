@@ -384,12 +384,14 @@ fn is_listed(state_name: u64) -> bool {
 pub(crate) fn query_wnf_state_data(
     rq: &Requestor<'_>,
     state_name: UserIn<'_, u64>,
-    _type_id: UserInBuf<'_>,
-    _explicit_scope: UserVa,
+    type_id: UserInBuf<'_>,
+    explicit_scope: UserVa,
     change_stamp: UserOut<'_, u32>,
     mut buffer: UserOutBuf<'_>,
     buffer_size: UserOut<'_, u32>,
 ) -> NtResult {
+    type_id.ignore("WNF query matches by state name without type-ID filtering");
+    explicit_scope.ignore("WNF query scopes by caller process");
     if state_name.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -533,10 +535,11 @@ pub(crate) fn query_wnf_state_name_information(
     rq: &Requestor<'_>,
     state_name: UserIn<'_, u64>,
     name_info_class: u32,
-    _explicit_scope: UserVa,
+    explicit_scope: UserVa,
     mut info_buffer: UserOutBuf<'_>,
     info_buffer_size: u32,
 ) -> NtResult {
+    explicit_scope.ignore("WNF name-info query scopes by caller process");
     if state_name.is_null() || info_buffer.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -569,8 +572,9 @@ pub(crate) fn create_wnf_state_name(
     _persist_data: u8,
     type_id: UserInBuf<'_>,
     maximum_state_size: u32,
-    _security_descriptor: UserSelfDelimited<'_>,
+    security_descriptor: UserSelfDelimited<'_>,
 ) -> NtResult {
+    security_descriptor.ignore("dynamic WNF states are scoped by creator PID/privilege");
     if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -672,10 +676,11 @@ pub(crate) fn update_wnf_state_data(
     buffer: UserInBuf<'_>,
     length: u32,
     type_id: UserInBuf<'_>,
-    _explicit_scope: UserVa,
+    explicit_scope: UserVa,
     matching_change_stamp: u32,
     check_stamp: u32,
 ) -> NtResult {
+    explicit_scope.ignore("WNF update scopes by caller process");
     if state_name.is_null()
         || (length as usize) > MAX_WNF_DATA_SIZE
         || (length > 0 && buffer.is_null())
@@ -771,8 +776,9 @@ pub(crate) fn update_wnf_state_data(
 pub(crate) fn delete_wnf_state_data(
     rq: &Requestor<'_>,
     state_name: UserIn<'_, u64>,
-    _explicit_scope: UserVa,
+    explicit_scope: UserVa,
 ) -> NtResult {
+    explicit_scope.ignore("WNF delete scopes by caller process");
     if state_name.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -936,13 +942,15 @@ pub(crate) fn unsubscribe_wnf_state_change(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_complete_wnf_state_subscription(
     _rq: &Requestor<'_>,
-    _old_descriptor_state_name: UserIn<'_, u64>,
-    _old_subscription_id: UserIn<'_, u64>,
+    old_descriptor_state_name: UserIn<'_, u64>,
+    old_subscription_id: UserIn<'_, u64>,
     _old_descriptor_event_mask: u32,
     _old_descriptor_status: u32,
     mut new_delivery_descriptor: UserOutBuf<'_>,
     descriptor_size: u32,
 ) -> NtResult {
+    old_descriptor_state_name.ignore("WNF delivery ack clears pending bits on dequeue");
+    old_subscription_id.ignore("WNF delivery ack clears pending bits on dequeue");
     if new_delivery_descriptor.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
     }

@@ -234,10 +234,11 @@ pub(crate) fn notify_change_key(
     status_block: UserOut<'_, IO_STATUS_BLOCK>,
     filter: u32,
     watch_tree: u8,
-    _buffer: UserOutBuf<'_>,
+    buffer: UserOutBuf<'_>,
     _buffer_size: u32,
     asynchronous: u8,
 ) -> NtResult {
+    buffer.ignore("NtNotifyChangeKey ignores the legacy buffer parameter per WDK");
     // Held to the end of the call: longer than any lock.
     let held = key_of::<super::KeyNotify>(rq, key_handle)?;
     if !notify::filter_is_legal(filter) {

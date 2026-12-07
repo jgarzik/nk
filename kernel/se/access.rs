@@ -805,7 +805,7 @@ pub fn nt_access_check<'s>(
 pub fn nt_access_check_by_type<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
     security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
-    _principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
+    principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     object_type_list: crate::svc::capture::Unsupported,
@@ -816,8 +816,11 @@ pub fn nt_access_check_by_type<'s>(
     granted_access: crate::svc::capture::UserOut<'s, u32>,
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
 ) -> NtResult {
+    principal_self_sid.ignore("PrincipalSelfSid substitution is not used without object-type ACEs");
     if object_type_list_length != 0 {
         object_type_list.reject_if_present()?;
+    } else {
+        object_type_list.ignore("object_type_list_length is zero");
     }
     nt_access_check(
         rq,
@@ -837,10 +840,10 @@ pub fn nt_access_check_by_type<'s>(
 #[allow(clippy::too_many_arguments)]
 pub fn nt_access_check_and_audit_alarm<'s>(
     rq: &'s crate::svc::capture::Requestor<'s>,
-    _subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    _handle_id: crate::svc::capture::UserVa,
-    _object_type_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
-    _object_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    subsystem_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    handle_id: crate::svc::capture::UserVa,
+    object_type_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
+    object_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
     security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
     desired_access: u32,
     generic_mapping: crate::svc::capture::UserIn<'s, GENERIC_MAPPING>,
@@ -849,6 +852,10 @@ pub fn nt_access_check_and_audit_alarm<'s>(
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
     generate_on_close: crate::svc::capture::UserOut<'s, u8>,
 ) -> NtResult {
+    subsystem_name.ignore("audit logging is disabled; alarm strings are not recorded");
+    handle_id.ignore("audit logging is disabled; handle ID is not recorded");
+    object_type_name.ignore("audit logging is disabled; object type string is not recorded");
+    object_name.ignore("audit logging is disabled; object name string is not recorded");
     super::audit::check_audit_privilege(rq)?;
     const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
     let (imp_tok, imp_level) = crate::ke::thread::CurrentThread::get()
@@ -881,7 +888,7 @@ pub fn nt_access_check_by_type_and_audit_alarm<'s>(
     object_type_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
     object_name: crate::svc::capture::UserIn<'s, nk_ntabi::io::UNICODE_STRING>,
     security_descriptor: crate::svc::capture::UserSelfDelimited<'s>,
-    _principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
+    principal_self_sid: crate::svc::capture::UserSelfDelimited<'s>,
     desired_access: u32,
     _audit_type: u32,
     _flags: u32,
@@ -893,8 +900,11 @@ pub fn nt_access_check_by_type_and_audit_alarm<'s>(
     access_status: crate::svc::capture::UserOut<'s, NTSTATUS>,
     generate_on_close: crate::svc::capture::UserOut<'s, u8>,
 ) -> NtResult {
+    principal_self_sid.ignore("PrincipalSelfSid substitution is not used without object-type ACEs");
     if object_type_list_length != 0 {
         object_type_list.reject_if_present()?;
+    } else {
+        object_type_list.ignore("object_type_list_length is zero");
     }
     nt_access_check_and_audit_alarm(
         rq,

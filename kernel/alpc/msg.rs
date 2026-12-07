@@ -798,8 +798,9 @@ pub(crate) fn alpc_open_sender_process(
     port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
+    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };
@@ -837,8 +838,9 @@ pub(crate) fn alpc_open_sender_thread(
     port_message: UserIn<'_, PORT_MESSAGE>,
     _flags: u32,
     desired_access: u32,
-    _object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
 ) -> NtResult {
+    object_attributes.ignore("ALPC sender handle open uses default handle attributes");
     let Ok((_obj, port_id)) = ref_port(rq, port_handle) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PORT_HANDLE));
     };

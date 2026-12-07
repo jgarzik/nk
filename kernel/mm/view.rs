@@ -3711,9 +3711,10 @@ pub(crate) fn create_section_ex(
     section_page_protection: u32,
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
-    _extended_parameters: UserInBuf<'_>,
+    extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
 ) -> NtResult {
+    extended_parameters.ignore("NtCreateSectionEx extended parameters are not yet processed");
     create_section(
         rq,
         section_handle,
@@ -3737,9 +3738,10 @@ pub(crate) fn map_view_of_section_ex(
     view_size: UserInOut<'_, usize>,
     allocation_type: u32,
     page_protection: u32,
-    _extended_parameters: UserInBuf<'_>,
+    extended_parameters: UserInBuf<'_>,
     _extended_parameter_count: u32,
 ) -> NtResult {
+    extended_parameters.ignore("NtMapViewOfSectionEx extended parameters are not yet processed");
     map_view_of_section(
         rq,
         section_handle,

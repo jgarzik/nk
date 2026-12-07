@@ -1653,9 +1653,10 @@ pub(crate) fn set_information_virtual_memory(
     vm_information_class: u32,
     number_of_entries: usize,
     virtual_addresses: UserIn<'_, MEMORY_RANGE_ENTRY>,
-    _vm_information: UserInBuf<'_>,
+    vm_information: UserInBuf<'_>,
     _vm_information_length: usize,
 ) -> NtResult {
+    vm_information.ignore("prefetch/CFG information classes do not consume VmInformation");
     let _target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     if number_of_entries > 0 && !virtual_addresses.is_null() {
         let _ = virtual_addresses.read()?;

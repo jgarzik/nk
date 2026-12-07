@@ -100,6 +100,10 @@ const _: () = {
 /// Counted reference pinning a live [`Session`] (and its hardware `pdpt` frame)
 /// against concurrent reclamation while the caller uses session views, images,
 /// shadow tables, callouts, or region heaps.
+///
+/// # Invariants
+/// - `self.0` points to a live, heap-allocated [`Session`] whose
+///   `reference_count` includes one owned `+1` pin released by `Drop`.
 pub struct SessionRef(*mut Session);
 
 // SAFETY: `Session` fields are synchronized via `PushLock`s and atomics.

@@ -438,10 +438,12 @@ pub(super) fn check_audit_privilege(
 /// auditing is off.
 pub fn close_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
-    _subsystem_name: crate::svc::capture::Unsupported,
-    _handle_id: crate::svc::capture::UserVa,
+    subsystem_name: crate::svc::capture::Unsupported,
+    handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
 ) -> NtResult {
+    subsystem_name.ignore("audit logging is disabled; close-object alarm is a no-op");
+    handle_id.ignore("audit logging is disabled; close-object alarm is a no-op");
     check_audit_privilege(rq)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -451,10 +453,12 @@ pub fn close_object_audit_alarm(
 /// auditing is off.
 pub fn delete_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
-    _subsystem_name: crate::svc::capture::Unsupported,
-    _handle_id: crate::svc::capture::UserVa,
+    subsystem_name: crate::svc::capture::Unsupported,
+    handle_id: crate::svc::capture::UserVa,
     _generate_on_close: u8,
 ) -> NtResult {
+    subsystem_name.ignore("audit logging is disabled; delete-object alarm is a no-op");
+    handle_id.ignore("audit logging is disabled; delete-object alarm is a no-op");
     check_audit_privilege(rq)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -463,13 +467,16 @@ pub fn delete_object_audit_alarm(
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
 pub fn privilege_object_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
-    _subsystem_name: crate::svc::capture::Unsupported,
-    _handle_id: crate::svc::capture::UserVa,
+    subsystem_name: crate::svc::capture::Unsupported,
+    handle_id: crate::svc::capture::UserVa,
     _client_token: nk_ntabi::ob::Handle,
     _desired_access: u32,
-    _privileges: crate::svc::capture::Unsupported,
+    privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
 ) -> NtResult {
+    subsystem_name.ignore("audit logging is disabled; privilege-object alarm is a no-op");
+    handle_id.ignore("audit logging is disabled; privilege-object alarm is a no-op");
+    privileges.ignore("audit logging is disabled; privilege-object alarm is a no-op");
     check_audit_privilege(rq)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -478,12 +485,15 @@ pub fn privilege_object_audit_alarm(
 /// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
 pub fn privileged_service_audit_alarm(
     rq: &crate::svc::capture::Requestor<'_>,
-    _subsystem_name: crate::svc::capture::Unsupported,
-    _service_name: crate::svc::capture::Unsupported,
+    subsystem_name: crate::svc::capture::Unsupported,
+    service_name: crate::svc::capture::Unsupported,
     _client_token: nk_ntabi::ob::Handle,
-    _privileges: crate::svc::capture::Unsupported,
+    privileges: crate::svc::capture::Unsupported,
     _access_granted: u8,
 ) -> NtResult {
+    subsystem_name.ignore("audit logging is disabled; privileged-service alarm is a no-op");
+    service_name.ignore("audit logging is disabled; privileged-service alarm is a no-op");
+    privileges.ignore("audit logging is disabled; privileged-service alarm is a no-op");
     check_audit_privilege(rq)?;
     Ok(NtSuccess::SUCCESS)
 }

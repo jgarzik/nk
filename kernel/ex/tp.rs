@@ -466,11 +466,12 @@ pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
 pub(crate) fn create_timer2(
     rq: &Requestor<'_>,
     timer_handle: UserOut<'_, Handle>,
-    _reserved1: UserVa,
+    reserved1: UserVa,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     attributes: u32,
     desired_access: u32,
 ) -> NtResult {
+    reserved1.ignore("NtCreateTimer2 Reserved1 is unused per NT contract");
     let oa = object_attributes.capture_oa()?;
     let oa_attrs = oa.as_ref().map_or(0, |a| a.attributes());
     let sd = crate::se::assign_created_sd_from_oa(
@@ -507,8 +508,9 @@ pub(crate) fn set_timer2(
     timer_handle: Handle,
     due_time: UserIn<'_, i64>,
     period: UserIn<'_, i64>,
-    _parameters: UserVa,
+    parameters: UserVa,
 ) -> NtResult {
+    parameters.ignore("NtSetTimer2 optional T2_SET_PARAMETERS is not used");
     let due = due_time.read()?;
     let per = period.read_opt()?.unwrap_or(0);
     // Validate `period` before calling `KeSetTimer2`, which bugchecks on
@@ -528,8 +530,9 @@ pub(crate) fn set_timer2(
 pub(crate) fn cancel_timer2(
     rq: &Requestor<'_>,
     timer_handle: Handle,
-    _parameters: UserVa,
+    parameters: UserVa,
 ) -> NtResult {
+    parameters.ignore("NtCancelTimer2 optional T2_CANCEL_PARAMETERS is not used");
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
@@ -709,11 +712,12 @@ pub(crate) fn set_timer(
     timer_handle: Handle,
     due_time: UserIn<'_, i64>,
     timer_apc_routine: UserVa,
-    _timer_context: UserVa,
+    timer_context: UserVa,
     _resume_timer: u8,
     period: i32,
     previous_state: UserOut<'_, u8>,
 ) -> NtResult {
+    timer_context.ignore("NtSetTimer rejects non-null TimerApcRoutine; context is unused");
     if period < 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }

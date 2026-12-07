@@ -37,6 +37,11 @@ impl UserVa {
         Self(addr as usize)
     }
 
+    /// Explicitly acknowledge that an optional/reserved syscall address
+    /// parameter is intentionally unused by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
+
     /// Raw address value as `usize`.
     #[inline(always)]
     pub const fn addr(self) -> usize {

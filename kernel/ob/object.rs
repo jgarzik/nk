@@ -3175,6 +3175,14 @@ impl<T: ForeignAbi> Opaque<T> {
 /// lookup pin in `OBJECT_HEADER_NAME_INFO.Reserved` that prevents a
 /// concurrent last-handle close from stripping a temporary object's name
 /// before the caller opens its handle.
+///
+/// # Invariants
+/// - `body` is a non-null, live OB object body whose `OBJECT_HEADER.PointerCount`
+///   includes one owned `+1` reference belonging to this `ObRef<T>`.
+/// - When `T` is a concrete `TypedBody`, the object's `OBJECT_HEADER.Type`
+///   matches `T::TYPE`, and for `T: SafeBody` the body is initialized and `Sync`.
+/// - When `name_pin` is `true`, `OBJECT_HEADER_NAME_INFO.Reserved` holds one
+///   owned lookup pin paired with `Drop`.
 pub struct ObRef<T = Untyped> {
     body: *mut u8,
     name_pin: bool,

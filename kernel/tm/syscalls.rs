@@ -148,10 +148,11 @@ pub fn open_transaction_manager(
     tm_handle: UserOut<'_, Handle>,
     desired_access: u32,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _log_file_name: UserIn<'_, UNICODE_STRING>,
+    log_file_name: UserIn<'_, UNICODE_STRING>,
     tm_identity: UserIn<'_, GUID>,
     _open_options: u32,
 ) -> NtResult {
+    log_file_name.ignore("NtOpenTransactionManager resolves TMs by tm_identity GUID");
     let guid = tm_identity
         .read_opt()?
         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
@@ -211,9 +212,10 @@ pub fn set_information_transaction_manager(
     rq: &Requestor<'_>,
     tm_handle: Handle,
     info_class: u32,
-    _info_buf: UserInBuf<'_>,
+    info_buf: UserInBuf<'_>,
     _info_len: u32,
 ) -> NtResult {
+    info_buf.ignore("NtSetInformationTransactionManager returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<TransactionManager, TmSetInfo>(rq, tm_handle)?;
     match info_class {
         0..=4 => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
@@ -252,9 +254,11 @@ pub fn rollforward_transaction_manager(
 /// CLFS log storage.
 pub fn rename_transaction_manager(
     _rq: &Requestor<'_>,
-    _log_file_name: UserIn<'_, UNICODE_STRING>,
-    _existing_tm_guid: UserIn<'_, GUID>,
+    log_file_name: UserIn<'_, UNICODE_STRING>,
+    existing_tm_guid: UserIn<'_, GUID>,
 ) -> NtResult {
+    log_file_name.ignore("NtRenameTransactionManager requires CLFS storage; unimplemented");
+    existing_tm_guid.ignore("NtRenameTransactionManager requires CLFS storage; unimplemented");
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }
 
@@ -337,9 +341,10 @@ pub fn set_information_resource_manager(
     rq: &Requestor<'_>,
     rm_handle: Handle,
     info_class: u32,
-    _info_buf: UserInBuf<'_>,
+    info_buf: UserInBuf<'_>,
     _info_len: u32,
 ) -> NtResult {
+    info_buf.ignore("NtSetInformationResourceManager returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<ResourceManager, RmSetInfo>(rq, rm_handle)?;
     match info_class {
         0 | 1 => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
@@ -807,9 +812,10 @@ pub fn enumerate_transaction_object(
 /// `NtFreezeTransactions` (slot 239).
 pub fn freeze_transactions_svc(
     rq: &Requestor<'_>,
-    _freeze_timeout: UserIn<'_, i64>,
+    freeze_timeout: UserIn<'_, i64>,
     thaw_timeout: UserIn<'_, i64>,
 ) -> NtResult {
+    freeze_timeout.ignore("NK freezes transactions immediately without a wait timeout");
     const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
         LowPart: 17,
         HighPart: 0,
@@ -1045,8 +1051,9 @@ pub fn read_only_enlistment(
 pub fn single_phase_reject(
     rq: &Requestor<'_>,
     en_handle: Handle,
-    _tm_virtual_clock: UserIn<'_, i64>,
+    tm_virtual_clock: UserIn<'_, i64>,
 ) -> NtResult {
+    tm_virtual_clock.ignore("NtSinglePhaseReject returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<Enlistment, EnSubordinateRights>(rq, en_handle)?;
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }
@@ -1055,8 +1062,9 @@ pub fn single_phase_reject(
 pub fn recover_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
-    _enlistment_key: UserVa,
+    enlistment_key: UserVa,
 ) -> NtResult {
+    enlistment_key.ignore("enlistment key is retained from creation; recovery uses handle state");
     let body = ref_handle::<Enlistment, EnRecover>(rq, en_handle)?;
     NtSuccess::from_status(ke::seh::drop_on_unwind(body, |body| body.request_outcome()))
 }
@@ -1066,8 +1074,9 @@ pub fn recover_enlistment(
 pub fn pre_prepare_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
-    _tm_virtual_clock: UserIn<'_, i64>,
+    tm_virtual_clock: UserIn<'_, i64>,
 ) -> NtResult {
+    tm_virtual_clock.ignore("NtPrePrepareEnlistment returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }
@@ -1077,8 +1086,9 @@ pub fn pre_prepare_enlistment(
 pub fn prepare_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
-    _tm_virtual_clock: UserIn<'_, i64>,
+    tm_virtual_clock: UserIn<'_, i64>,
 ) -> NtResult {
+    tm_virtual_clock.ignore("NtPrepareEnlistment returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }
@@ -1088,8 +1098,9 @@ pub fn prepare_enlistment(
 pub fn commit_enlistment(
     rq: &Requestor<'_>,
     en_handle: Handle,
-    _tm_virtual_clock: UserIn<'_, i64>,
+    tm_virtual_clock: UserIn<'_, i64>,
 ) -> NtResult {
+    tm_virtual_clock.ignore("NtCommitEnlistment returns STATUS_NOT_IMPLEMENTED");
     let _body = ref_handle::<Enlistment, EnSuperiorRights>(rq, en_handle)?;
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }

@@ -2244,9 +2244,10 @@ pub fn swap_execution_state(new_flags: u32) -> u32 {
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
 pub(crate) fn wait_for_alert_by_thread_id(
     _rq: &crate::svc::capture::Requestor<'_>,
-    _address: crate::svc::capture::UserVa,
+    address: crate::svc::capture::UserVa,
     timeout: crate::svc::capture::UserIn<'_, i64>,
 ) -> NtResult {
+    address.ignore("alert-by-thread-id waits on the thread latch; address is diagnostic only");
     let due = timeout.read_opt()?;
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes

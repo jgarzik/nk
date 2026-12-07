@@ -14,6 +14,10 @@ mod adapter {
     use nk_rtl::bitmap::{Bits, Bits64};
 
     /// A driver's 32-bit bitmap buffer with a hard byte bound.
+    ///
+    /// # Invariants
+    /// - `ptr` is valid for unaligned reads/writes over `[ptr, ptr + len_bytes)`
+    ///   (or may be null when `len_bytes == 0`) for the lifetime of this adapter.
     pub(super) struct Driver {
         ptr: *mut u32,
         len_bytes: usize,
@@ -68,6 +72,10 @@ mod adapter {
     }
 
     /// Thin `nk_rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
+    ///
+    /// # Invariants
+    /// - `ptr` is valid for unaligned `u64` reads/writes of `len_words` elements
+    ///   (or may be null when `len_words == 0`) for the lifetime of this adapter.
     pub(super) struct RawBits64 {
         ptr: *mut u64,
         len_words: usize,

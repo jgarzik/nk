@@ -372,8 +372,9 @@ pub fn read_file(
     buffer: UserOutBuf<'_>,
     _length: u32,
     byte_offset: UserIn<'_, i64>,
-    _key: UserIn<'_, u32>,
+    key: UserIn<'_, u32>,
 ) -> NtResult {
+    key.ignore("byte-range lock key is not forwarded on read_file");
     let buf = file::Buffer::from_user_out(buffer)?;
     nt_transfer_file(
         rq,
@@ -455,8 +456,9 @@ pub fn write_file(
     buffer: UserInBuf<'_>,
     _length: u32,
     byte_offset: UserIn<'_, i64>,
-    _key: UserIn<'_, u32>,
+    key: UserIn<'_, u32>,
 ) -> NtResult {
+    key.ignore("byte-range lock key is not forwarded on write_file");
     let buf = file::Buffer::from_user_in(buffer)?;
     nt_transfer_file(
         rq,
@@ -1394,8 +1396,8 @@ pub fn query_directory_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
-    _apc_routine: UserVa,
-    _apc_context: UserVa,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     file_information: UserOutBuf<'_>,
     length: u32,
@@ -1404,6 +1406,8 @@ pub fn query_directory_file(
     file_name: UserIn<'_, UNICODE_STRING>,
     restart_scan: u8,
 ) -> NtResult {
+    apc_routine.ignore("directory enumeration completes synchronously without user APC");
+    apc_context.ignore("directory enumeration completes synchronously without user APC");
     let mut flags = 0u8;
     if restart_scan != 0 {
         flags |= nk_ntabi::io::SL_RESTART_SCAN;
@@ -1430,8 +1434,8 @@ pub fn query_directory_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
-    _apc_routine: UserVa,
-    _apc_context: UserVa,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     file_information: UserOutBuf<'_>,
     length: u32,
@@ -1439,6 +1443,8 @@ pub fn query_directory_file_ex(
     query_flags: u32,
     file_name: UserIn<'_, UNICODE_STRING>,
 ) -> NtResult {
+    apc_routine.ignore("directory enumeration completes synchronously without user APC");
+    apc_context.ignore("directory enumeration completes synchronously without user APC");
     // `NtQueryDirectoryFileEx` `QueryFlags` match the `SL_*` IRP stack flags
     // directly: `SL_RESTART_SCAN (0x01)`, `SL_RETURN_SINGLE_ENTRY (0x02)`,
     // `SL_INDEX_SPECIFIED (0x04)`.
@@ -1654,10 +1660,11 @@ pub fn flush_buffers_file_ex(
     rq: &Requestor<'_>,
     file_handle: Handle,
     _flags: u32,
-    _parameters: UserInBuf<'_>,
+    parameters: UserInBuf<'_>,
     _parameters_size: u32,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
 ) -> NtResult {
+    parameters.ignore("NtFlushBuffersFileEx Parameters is reserved per WDK");
     flush_buffers_file(rq, file_handle, io_status_block)
 }
 
@@ -1933,8 +1940,8 @@ pub fn lock_file(
     rq: &Requestor<'_>,
     file_handle: Handle,
     event: Handle,
-    _apc_routine: UserVa,
-    _apc_context: UserVa,
+    apc_routine: UserVa,
+    apc_context: UserVa,
     io_status_block: UserOut<'_, IO_STATUS_BLOCK>,
     byte_offset: UserIn<'_, i64>,
     length: UserIn<'_, i64>,
@@ -1942,6 +1949,8 @@ pub fn lock_file(
     fail_immediately: u8,
     exclusive_lock: u8,
 ) -> NtResult {
+    apc_routine.ignore("lock_file completes synchronously without user APC delivery");
+    apc_context.ignore("lock_file completes synchronously without user APC delivery");
     io_status_block.probe_write(1)?;
     let off = byte_offset.read()?;
     let len = length.read()?;
@@ -2246,8 +2255,9 @@ pub fn read_file_scatter(
     segment_array: UserInBuf<'_>,
     length: u32,
     byte_offset: UserIn<'_, i64>,
-    _key: UserIn<'_, u32>,
+    key: UserIn<'_, u32>,
 ) -> NtResult {
+    key.ignore("byte-range lock key is not forwarded on read_file_scatter");
     scatter_gather_io(
         rq,
         IRP_MJ_READ,
@@ -2274,8 +2284,9 @@ pub fn write_file_gather(
     segment_array: UserInBuf<'_>,
     length: u32,
     byte_offset: UserIn<'_, i64>,
-    _key: UserIn<'_, u32>,
+    key: UserIn<'_, u32>,
 ) -> NtResult {
+    key.ignore("byte-range lock key is not forwarded on write_file_gather");
     scatter_gather_io(
         rq,
         IRP_MJ_WRITE,

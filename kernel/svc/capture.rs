@@ -707,7 +707,8 @@ impl<'s> UserContinueArg<'s> {
 /// records whether a non-null pointer was supplied and services can reject
 /// unsupported non-null inputs explicitly (`reject_if_present`) instead of
 /// silently discarding them.
-#[derive(Clone, Copy, Debug)]
+#[must_use = "Unsupported syscall parameters must be explicitly rejected or documented as ignored"]
+#[derive(Debug)]
 pub struct Unsupported {
     present: bool,
 }
@@ -734,12 +735,22 @@ impl Unsupported {
             Ok(())
         }
     }
+
+    /// Explicitly acknowledge that this unsupported/optional parameter is
+    /// intentionally ignored by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 }
 
 /// Kernel-only pointer parameter: automatically nullified when
 /// constructed under `UserMode` at the syscall thunk so safe service code can
 /// never accidentally dereference or queue a user-supplied pointer as a kernel
 /// structure (e.g. `NtNotifyChangeKey`'s `WORK_QUEUE_ITEM`).
+///
+/// # Invariants
+/// - For `UserMode` callers, `ptr` is always null.
+/// - For `KernelMode` callers, `ptr` is null or satisfies the NT kernel-mode
+///   service contract for `*mut T`.
 pub struct KernelOnlyPtr<T> {
     ptr: *mut T,
 }
@@ -814,6 +825,10 @@ unsafe impl CallerLayout for nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES {
 
 /// Typed read-only nested pointer field `*const U` (or `*mut U`) inside struct
 /// `S`, statically type-checked by [`nested_in!`](crate::nested_in).
+///
+/// # Invariants
+/// - `extract` projects a real pointer field of `S` whose target satisfies the
+///   caller's `PreviousMode` contract for reading `U`.
 pub struct Field<S, U> {
     extract: fn(&S) -> *const U,
 }
@@ -839,6 +854,10 @@ impl<S, U> Field<S, U> {
 
 /// Typed write-only nested pointer field `*mut U` inside struct `S`, statically
 /// type-checked by [`nested_out!`](crate::nested_out).
+///
+/// # Invariants
+/// - `extract` projects a real `*mut U` field of `S` whose target satisfies the
+///   caller's `PreviousMode` contract for writing `U`.
 pub struct OutField<S, U> {
     extract: fn(&S) -> *mut U,
 }
@@ -865,6 +884,10 @@ impl<S, U> OutField<S, U> {
 /// Typed self-delimited security pointer (`PSID` / `PACL` / `PSECURITY_DESCRIPTOR`)
 /// inside struct `S`, statically type-checked by
 /// [`nested_self_delimited!`](crate::nested_self_delimited).
+///
+/// # Invariants
+/// - `extract` projects a real `PSID`, `PACL`, or `PSECURITY_DESCRIPTOR`
+///   pointer field of `S`.
 pub struct SelfDelimitedField<S> {
     extract: fn(&S) -> *const u8,
 }
@@ -1391,6 +1414,13 @@ impl DeferredUserOut<IO_STATUS_BLOCK> {
 /// Every read method consumes `self`, preventing double-fetch TOCTOU bugs at
 /// compile time, and the `'s` borrow of [`Requestor`] prevents the handle from
 /// escaping the syscall frame.
+///
+/// # Invariants
+/// - `rq` carries the caller's entry `PreviousMode` and address space.
+/// - For `KernelMode`, `ptr` is null or readable as `T` per the caller's
+///   kernel-mode contract; for `UserMode`, every access goes through
+///   range-checked, fault-protected user copy.
+#[must_use = "UserIn handle must be consumed or explicitly documented as ignored"]
 pub struct UserIn<'s, T> {
     ptr: *const T,
     rq: &'s Requestor<'s>,
@@ -1406,6 +1436,11 @@ impl<'s, T> UserIn<'s, T> {
     pub unsafe fn new(ptr: *const T, rq: &'s Requestor<'s>) -> Self {
         Self { ptr, rq }
     }
+
+    /// Explicitly acknowledge that this optional/unused input pointer is
+    /// intentionally not read by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     /// Construct a null `UserIn<'s, T>` bound to `rq`.
     #[inline(always)]
@@ -1511,6 +1546,12 @@ impl<'s> UserIn<'s, nk_ntabi::alpc::PORT_MESSAGE> {
 
 /// Scoped, non-`Copy` write-only caller pointer tied to a syscall [`Requestor`]
 /// lifetime.
+///
+/// # Invariants
+/// - `rq` carries the caller's entry `PreviousMode` and address space.
+/// - For `KernelMode`, `ptr` is null or writable as `T`; for `UserMode`, every
+///   write goes through range-checked, fault-protected user copy.
+#[must_use = "UserOut handle must be written or explicitly documented as ignored"]
 pub struct UserOut<'s, T> {
     ptr: *mut T,
     rq: &'s Requestor<'s>,
@@ -1525,6 +1566,11 @@ impl<'s, T> UserOut<'s, T> {
     pub unsafe fn new(ptr: *mut T, rq: &'s Requestor<'s>) -> Self {
         Self { ptr, rq }
     }
+
+    /// Explicitly acknowledge that this optional/unused output pointer is
+    /// intentionally not written by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     /// Construct a null `UserOut<'s, T>` bound to `rq`.
     #[inline(always)]
@@ -1757,6 +1803,12 @@ impl<'s> UserMsgOut<'s> {
 ///
 /// Reading consumes `self` and yields `(value, UserOut<'s, T>)` so the caller
 /// slot can be written back without ever being re-read (preventing TOCTOU).
+///
+/// # Invariants
+/// - `rq` carries the caller's entry `PreviousMode` and address space.
+/// - For `KernelMode`, `ptr` is null or readable and writable as `T`; for
+///   `UserMode`, accesses go through range-checked, fault-protected user copy.
+#[must_use = "UserInOut handle must be consumed or explicitly documented as ignored"]
 pub struct UserInOut<'s, T> {
     ptr: *mut T,
     rq: &'s Requestor<'s>,
@@ -1771,6 +1823,11 @@ impl<'s, T> UserInOut<'s, T> {
     pub unsafe fn new(ptr: *mut T, rq: &'s Requestor<'s>) -> Self {
         Self { ptr, rq }
     }
+
+    /// Explicitly acknowledge that this optional/unused in/out pointer is
+    /// intentionally not accessed by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     /// Construct a null `UserInOut<'s, T>` bound to `rq`.
     #[inline(always)]
@@ -1930,6 +1987,12 @@ impl<'s> UserInOut<'s, nk_ntabi::alpc::ALPC_MESSAGE_ATTRIBUTES> {
 
 /// Scoped, non-`Copy` pointer to a self-delimiting Windows security structure
 /// (`SID`, `ACL`, or `SECURITY_DESCRIPTOR`), tied to [`Requestor`].
+///
+/// # Invariants
+/// - `rq` carries the caller's entry `PreviousMode` and address space.
+/// - For `KernelMode`, `ptr` is null or points to a valid self-delimiting
+///   security structure; for `UserMode`, header and body reads are fault-copied.
+#[must_use = "UserSelfDelimited handle must be captured or explicitly documented as ignored"]
 pub struct UserSelfDelimited<'s> {
     ptr: *const u8,
     rq: &'s Requestor<'s>,
@@ -1943,6 +2006,11 @@ impl<'s> UserSelfDelimited<'s> {
     pub unsafe fn new(ptr: *const u8, rq: &'s Requestor<'s>) -> Self {
         Self { ptr, rq }
     }
+
+    /// Explicitly acknowledge that this optional security parameter is
+    /// intentionally not captured by this service.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     #[inline(always)]
     pub fn is_null(&self) -> bool {
@@ -1977,6 +2045,7 @@ impl<'s> UserSelfDelimited<'s> {
 /// Scoped, non-`Copy`, length-bounded read-only caller byte buffer.
 ///
 /// Every read/capture method consumes `self`, preventing double-fetch TOCTOU.
+#[must_use = "UserInBuf handle must be consumed or explicitly documented as ignored"]
 pub struct UserInBuf<'s> {
     ptr: *const u8,
     len: Result<usize, NTSTATUS>,
@@ -1995,6 +2064,10 @@ impl<'s> UserInBuf<'s> {
     ) -> Self {
         Self { ptr, len, rq }
     }
+
+    /// Explicitly acknowledge that this input buffer is intentionally unused.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     #[inline(always)]
     pub const fn null(rq: &'s Requestor<'s>) -> Self {
@@ -2142,6 +2215,7 @@ impl<'s> UserInBuf<'s> {
 }
 
 /// Scoped, non-`Copy`, length-bounded write-only caller byte buffer.
+#[must_use = "UserOutBuf handle must be written or explicitly documented as ignored"]
 pub struct UserOutBuf<'s> {
     ptr: *mut u8,
     len: Result<usize, NTSTATUS>,
@@ -2159,6 +2233,10 @@ impl<'s> UserOutBuf<'s> {
     ) -> Self {
         Self { ptr, len, rq }
     }
+
+    /// Explicitly acknowledge that this output buffer is intentionally unused.
+    #[inline(always)]
+    pub const fn ignore(self, _reason: &'static str) {}
 
     /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
     #[cfg(feature = "selftest")]
@@ -2322,6 +2400,7 @@ impl<'s> UserOutBuf<'s> {
 ///
 /// Every read/capture method consumes `self` and returns a write-only
 /// [`UserOutBuf<'s>`], preventing double-fetch TOCTOU on in/out buffers.
+#[must_use = "UserInOutBuf handle must be consumed or explicitly documented as ignored"]
 pub struct UserInOutBuf<'s> {
     ptr: *mut u8,
     len: Result<usize, NTSTATUS>,
@@ -2558,6 +2637,12 @@ impl CountedSpec for ProcessParamsSpec {
 /// `UserCounted`. The service consumes `self` to copy only the trailing payload
 /// bytes, so the leading count/length can never be double-fetched or race
 /// between bounds calculation and payload parsing.
+///
+/// # Invariants
+/// - `header` was read at most once from `ptr` under `rq` at construction.
+/// - For `KernelMode`, `ptr` is null or covers `S::TAIL_OFFSET + tail_len`
+///   readable bytes when `header` is `Ok(Some((_, tail_len)))`.
+#[must_use = "UserCounted handle must be consumed or explicitly documented as ignored"]
 pub struct UserCounted<'s, S: CountedSpec> {
     ptr: *const u8,
     header: Result<Option<(S::Header, usize)>, NTSTATUS>,
@@ -2619,6 +2704,12 @@ impl<'s, S: CountedSpec> UserCounted<'s, S> {
 
 /// Single-fetch header-counted caller in/out buffer (e.g. `NtPrivilegeCheck`'s
 /// `PRIVILEGE_SET`).
+///
+/// # Invariants
+/// - `header` was read at most once from `ptr` under `rq` at construction.
+/// - For `KernelMode`, `ptr` is null or covers `S::TAIL_OFFSET + tail_len`
+///   readable/writable bytes when `header` is `Ok(Some((_, tail_len)))`.
+#[must_use = "UserCountedInOut handle must be consumed or explicitly documented as ignored"]
 pub struct UserCountedInOut<'s, S: CountedSpec> {
     ptr: *mut u8,
     header: Result<Option<(S::Header, usize)>, NTSTATUS>,

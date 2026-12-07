@@ -81,20 +81,17 @@ pub fn test_provider(signature: u32) -> Option<(usize, usize)> {
 
 /// Query a registered firmware table provider (`SystemFirmwareTableInformation`,
 /// class `0x4C`), as `ExpGetSystemFirmwareTableInformation`.
-///
-/// # Safety
-/// `buffer` is readable and writable for `length` bytes.
-pub unsafe fn query_table(buffer: *mut u8, length: u32) -> (NTSTATUS, Option<u32>) {
+pub fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
-    if buffer.is_null() || (length as usize) < HEADER {
+    let Ok(length) = u32::try_from(buffer.len()) else {
+        return (STATUS_INFO_LENGTH_MISMATCH, None);
+    };
+    if buffer.len() < HEADER {
         return (STATUS_INFO_LENGTH_MISMATCH, None);
     }
-    // SAFETY: per the contract; `length >= HEADER` (16 bytes).
-    let signature = unsafe {
-        let payload = length - HEADER as u32;
-        buffer.add(0xC).cast::<u32>().write_unaligned(payload);
-        buffer.cast::<u32>().read_unaligned()
-    };
+    let payload = length - HEADER as u32;
+    buffer[0xC..0x10].copy_from_slice(&payload.to_le_bytes());
+    let signature = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
     let found = {
         let providers = PROVIDERS.lock();
         providers.find(signature).map(|provider| {
@@ -108,11 +105,13 @@ pub unsafe fn query_table(buffer: *mut u8, length: u32) -> (NTSTATUS, Option<u32
     let Some((handler, driver)) = found else {
         return (STATUS_NOT_IMPLEMENTED, None);
     };
+    let buf_addr = buffer.as_mut_ptr().addr();
     // SAFETY: `handler` is a registered `PFNFTH` (`NTSTATUS (*)(PSYSTEM_FIRMWARE_TABLE_INFORMATION)`).
+    // `buffer` is not accessed through Rust references while the callback runs.
     let status = unsafe {
         crate::ke::seh::call(
             handler,
-            [buffer.addr(), 0, 0, 0],
+            [buf_addr, 0, 0, 0],
             &crate::ke::seh::Guard::Undo {
                 undo: query_table_unwind,
                 context: core::ptr::with_exposed_provenance_mut(driver),
@@ -121,8 +120,7 @@ pub unsafe fn query_table(buffer: *mut u8, length: u32) -> (NTSTATUS, Option<u32
     };
     // SAFETY: releases the reference taken above.
     unsafe { object::dereference(driver as *mut u8) };
-    // SAFETY: `buffer` is still valid for `HEADER` bytes.
-    let written = unsafe { buffer.add(0xC).cast::<u32>().read_unaligned() };
+    let written = u32::from_le_bytes([buffer[0xC], buffer[0xD], buffer[0xE], buffer[0xF]]);
     (status, Some(written.saturating_add(HEADER as u32)))
 }
 
@@ -145,9 +143,9 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
     let Some(total) = HEADER.checked_add(buffer_length as usize) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let Ok(total_u32) = u32::try_from(total) else {
+    if u32::try_from(total).is_err() {
         return STATUS_INVALID_PARAMETER;
-    };
+    }
     if total > MAX_FIRMWARE_TABLE_BYTES {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -161,8 +159,7 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
     scratch[8..12].copy_from_slice(&table_id.to_le_bytes());
     scratch[12..16].copy_from_slice(&buffer_length.to_le_bytes());
 
-    // SAFETY: `scratch` is a valid mutable buffer of `total` bytes.
-    let (status, out_total) = unsafe { query_table(scratch.as_mut_ptr(), total_u32) };
+    let (status, out_total) = query_table(&mut scratch);
     let payload_len = out_total
         .unwrap_or(HEADER as u32)
         .saturating_sub(HEADER as u32);

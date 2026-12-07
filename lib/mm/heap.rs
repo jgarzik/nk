@@ -57,6 +57,14 @@ struct Block {
     req: u32,
 }
 
+/// Coalescing first-fit pool arena over a contiguous caller-supplied memory
+/// backing.
+///
+/// # Invariants
+/// - `[base, base + len)` is exclusively owned, writable, `ALIGN`-aligned
+///   memory for the lifetime of the `Arena` (or `len == 0` for an empty arena).
+/// - Every `Block` header in the arena forms a valid contiguous chain whose
+///   unit sizes sum to `len / ALIGN`, with `usage` matching allocated blocks.
 pub struct Arena {
     base: *mut u8,
     len: usize,

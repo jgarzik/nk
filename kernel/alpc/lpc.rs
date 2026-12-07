@@ -65,11 +65,12 @@ fn connect_port_inner(
     security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     client_view: UserInOut<'_, PORT_VIEW>,
     required_server_sid: Option<Vec<u8>>,
-    _server_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    server_view: UserOut<'_, REMOTE_PORT_VIEW>,
     max_message_length: UserOut<'_, u32>,
     connection_information: UserInOutBuf<'_>,
     connection_information_length: UserOut<'_, u32>,
 ) -> NtResult {
+    server_view.ignore("LPC server-to-client remote view output is not yet populated");
     let qos_imp = match security_qos.read_opt()? {
         Some(q) if q.Length >= 8 => q.ImpersonationLevel,
         _ => nk_alpc::SECURITY_IMPERSONATION,
@@ -316,9 +317,11 @@ pub(crate) fn accept_connect_port(
     port_context: UserVa,
     connection_request: UserIn<'_, PORT_MESSAGE>,
     accept_connection: u8,
-    _server_view: UserInOut<'_, PORT_VIEW>,
-    _client_view: UserOut<'_, REMOTE_PORT_VIEW>,
+    server_view: UserInOut<'_, PORT_VIEW>,
+    client_view: UserOut<'_, REMOTE_PORT_VIEW>,
 ) -> NtResult {
+    server_view.ignore("LPC server view mapping on accept is not yet implemented");
+    client_view.ignore("LPC client remote view output on accept is not yet implemented");
     if connection_request.is_null() {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }

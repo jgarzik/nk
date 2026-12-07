@@ -1080,7 +1080,8 @@ pub fn resume_thread(
 pub fn suspend_thread(
     _rq: &capture::Requestor<'_>,
     _thread_handle: nk_ntabi::ob::Handle,
-    _previous_suspend_count: capture::UserOut<'_, u32>,
+    previous_suspend_count: capture::UserOut<'_, u32>,
 ) -> NtResult {
+    previous_suspend_count.ignore("NtSuspendThread always returns STATUS_NOT_IMPLEMENTED");
     Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
 }
