@@ -31,6 +31,14 @@ use core::sync::atomic::Ordering;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
+/// Buffering policy selected by `DEVICE_OBJECT.Flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoMethod {
+    Buffered,
+    Direct,
+    Neither,
+}
+
 /// Non-`Copy` role-typed view of a live `DEVOBJ_EXTENSION`.
 ///
 /// # Invariants
@@ -51,6 +59,15 @@ impl<'a> DevExtPtr<'a> {
     pub fn start_io_flags(&self) -> &'a core::sync::atomic::AtomicU32 {
         // SAFETY: `self.raw` is live for `'a` and `StartIoFlags` is atomic.
         unsafe { &(*self.raw.as_ptr()).StartIoFlags }
+    }
+
+    /// Assign `DEVOBJ_EXTENSION.Vpb`.
+    ///
+    /// # Safety
+    /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
+    pub unsafe fn set_vpb(&self, vpb: *mut VPB) {
+        // SAFETY: `self.raw` is live; caller holds the VPB lock.
+        unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
     }
 }
 
@@ -91,6 +108,17 @@ impl<'a> DevPtr<'a> {
         })
     }
 
+    /// Safe view from a referenced `ObRef<DEVICE_OBJECT>`.
+    pub fn from_ref(dev: &'a ob::object::ObRef<DEVICE_OBJECT>) -> Self {
+        let Some(ptr) = NonNull::new(dev.as_ptr()) else {
+            kd::bugcheck(format_args!("DevPtr::from_ref: null ObRef<DEVICE_OBJECT>"));
+        };
+        Self {
+            raw: ptr,
+            _scope: PhantomData,
+        }
+    }
+
     pub fn as_ptr(&self) -> *mut DEVICE_OBJECT {
         self.raw.as_ptr()
     }
@@ -112,6 +140,17 @@ impl<'a> DevPtr<'a> {
                 .Flags
                 .fetch_and(!bits, Ordering::AcqRel)
         };
+    }
+
+    pub fn io_method(&self) -> IoMethod {
+        let f = self.flags();
+        if f & DO_BUFFERED_IO != 0 {
+            IoMethod::Buffered
+        } else if f & DO_DIRECT_IO != 0 {
+            IoMethod::Direct
+        } else {
+            IoMethod::Neither
+        }
     }
 
     pub fn stack_size(&self) -> i8 {
@@ -162,6 +201,25 @@ impl<'a> DevPtr<'a> {
     pub fn device_extension(&self) -> *mut core::ffi::c_void {
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).DeviceExtension).read() }
+    }
+
+    pub fn vpb(&self) -> *mut VPB {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).Vpb).read().cast() }
+    }
+
+    /// Assign `DEVICE_OBJECT.Vpb`.
+    ///
+    /// # Safety
+    /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
+    pub unsafe fn set_vpb(&self, vpb: *mut VPB) {
+        // SAFETY: `self.raw` is live; caller holds the VPB lock.
+        unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
+    }
+
+    pub fn device_lock_ptr(&self) -> *mut KEVENT {
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        unsafe { &raw mut (*self.raw.as_ptr()).DeviceLock }
     }
 
     pub fn current_irp(&self) -> *mut IRP {

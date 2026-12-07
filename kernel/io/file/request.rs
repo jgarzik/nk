@@ -164,7 +164,7 @@ impl Pending {
             }
             // What the driver completed the request with, which final
             // completion leaves in the IRP.
-            completed = (*self.irp).IoStatus.Status;
+            completed = irp::DrvIrp::from_driver(self.irp).status();
             irp::free(self.irp);
             if !self.held.is_null() {
                 object::dereference(self.held.cast());
@@ -236,26 +236,28 @@ unsafe fn start_with_iosb(
     // SAFETY: per the contract; the pool-backed `Opaque<Waiting>` block stays
     // at a fixed address until `Pending::wait` has seen the request complete.
     unsafe {
+        let view = irp::DrvIrp::from_driver(irp);
         ke::wait::init_event_raw(
             &raw mut (*waiting_ptr).done,
             crate::ke::EventKind::Notification,
             false,
         );
-        (*irp).UserIosb = &raw mut (*waiting_ptr).iosb;
-        (*irp).UserEvent = &raw mut (*waiting_ptr).done;
+        view.set_user_iosb(&raw mut (*waiting_ptr).iosb);
+        view.set_user_event(&raw mut (*waiting_ptr).done);
         irp::requestor_keeps(irp);
-        (*irp).RequestorMode = mode.as_i8();
-        let cur_thread = ke::pcr::current_thread();
-        super::irp::bind_current_thread(irp);
-        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
-        (*irp).OriginalFileObject = file;
-        (*irp::next_location(irp)).FileObject = file;
+        view.set_requestor_mode(mode);
+        view.bind_current_thread();
+        view.set_original_file_object(file);
+        let next = view
+            .next_location()
+            .expect("sync request IRP has a next stack location");
+        next.set_file_raw(file);
         irp::enroll_sync_irp(irp, caller_iosb, mode.is_user());
         // Windows calls the driver for a synchronous request with kernel
         // APCs off, in a critical region; a driver can ask, and
         // nkc-mutex does (oracle/nkc-mutex.txt). The request goes to
         // the device it was sized for (`request`).
-        let device_object = (*irp::next_location(irp)).DeviceObject;
+        let device_object = next.device_object();
         let dispatch_status =
             ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
                 irp::call_driver(device_object, irp, &Guard::Nothing)
@@ -294,16 +296,17 @@ pub(super) unsafe fn request(
 ) -> Result<*mut IRP, IoError> {
     // SAFETY: per the contract.
     unsafe {
-        let top = related_device(file);
-        let irp = irp::alloc((*top).StackSize);
-        if irp.is_null() {
+        let top = super::super::device::DevPtr::from_raw(related_device(file));
+        let Some(view) = irp::DrvIrp::try_from_driver(irp::alloc(top.stack_size())) else {
             return Err(IoError::NoMemory);
-        }
-        let location = irp::next_location(irp);
-        (*location).MajorFunction = major;
-        (*location).Parameters = parameters;
-        (*location).DeviceObject = top;
-        Ok(irp)
+        };
+        let location = view
+            .next_location()
+            .expect("fresh file IRP has a next stack location");
+        location.set_major_function(major);
+        location.set_parameters(parameters);
+        location.set_device(&top);
+        Ok(view.as_ptr())
     }
 }
 /// Free a request that was not sent: its IRP, its system buffer and
@@ -314,8 +317,9 @@ pub(super) unsafe fn request(
 pub(super) unsafe fn discard(irp: *mut IRP) {
     // SAFETY: per the contract.
     unsafe {
-        let system = (*irp).SystemBuffer;
-        if !system.is_null() && ((*irp).Flags & IRP_DEALLOCATE_BUFFER) != 0 {
+        let view = irp::DrvIrp::from_driver(irp);
+        let system = view.system_buffer();
+        if !system.is_null() && (view.flags() & IRP_DEALLOCATE_BUFFER) != 0 {
             irp::release_system_buffer_charge(irp);
             let _ = pool::free(system.cast());
         }
@@ -463,11 +467,12 @@ unsafe fn send_async_referenced_ex(
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
     // `IopCompleteRequest` APC, which signals and dereferences them on completion.
     unsafe {
+        let view = irp::DrvIrp::from_driver(irp);
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
                 ke::wait::reset_event_raw(ptr.cast());
-                (*irp).UserEvent = ptr.cast();
+                view.set_user_event(ptr.cast());
                 if sync_wait {
                     object::reference(ptr);
                 }
@@ -475,20 +480,22 @@ unsafe fn send_async_referenced_ex(
             }
             None => {
                 ke::wait::reset_event_raw(&raw mut (*file).Event);
-                (*irp).UserEvent = &raw mut (*file).Event;
+                view.set_user_event(&raw mut (*file).Event);
                 core::ptr::null_mut()
             }
         };
         if sync_wait && held_event.is_null() {
             object::reference(file.cast());
         }
-        (*irp).UserIosb = async_comp.iosb;
-        (*irp).RequestorMode = mode.as_i8();
+        view.set_user_iosb(async_comp.iosb);
+        view.set_requestor_mode(mode);
         let cur_thread = ke::pcr::current_thread();
-        super::irp::bind_current_thread(irp);
-        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
-        (*irp).OriginalFileObject = file;
-        (*irp::next_location(irp)).FileObject = file;
+        view.bind_current_thread();
+        view.set_original_file_object(file);
+        let next = view
+            .next_location()
+            .expect("async request IRP has a next stack location");
+        next.set_file_raw(file);
         irp::set_async_completion(
             irp,
             file,
@@ -499,7 +506,7 @@ unsafe fn send_async_referenced_ex(
             async_comp.apc_context,
             event_raw,
         );
-        let device_object = (*irp::next_location(irp)).DeviceObject;
+        let device_object = next.device_object();
         let status = ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
             irp::call_driver(device_object, irp, &Guard::Nothing)
         });
@@ -569,43 +576,50 @@ unsafe fn setup_transfer_buffers(
                 probe_read(buffer)?;
             }
         }
-        let flags = (*(*irp::next_location(irp)).DeviceObject)
-            .Flags
-            .load(core::sync::atomic::Ordering::Acquire);
-        if flags & DO_BUFFERED_IO != 0 {
-            if len != 0 {
-                let system = irp::alloc_system_buffer(irp, len);
-                if system.is_null() {
-                    return Err(IoError::NoMemory);
+        let view = irp::DrvIrp::from_driver(irp);
+        let dev = super::super::device::DevPtr::from_raw(
+            view.next_location()
+                .expect("transfer IRP has a next stack location")
+                .device_object(),
+        );
+        match dev.io_method() {
+            super::super::device::IoMethod::Buffered => {
+                if len != 0 {
+                    let system = irp::alloc_system_buffer(irp, len);
+                    if system.is_null() {
+                        return Err(IoError::NoMemory);
+                    }
+                    view.set_system_buffer(system.cast());
+                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                    if major == IRP_MJ_READ {
+                        view.or_flags(IRP_INPUT_OPERATION);
+                        view.set_user_buffer(buffer.ptr().cast());
+                        irp::set_requestor_room(irp, len);
+                    } else {
+                        copy_in(system, buffer, mode)?;
+                    }
                 }
-                (*irp).SystemBuffer = system.cast();
-                (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
-                if major == IRP_MJ_READ {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = buffer.ptr().cast();
+            }
+            super::super::device::IoMethod::Direct => {
+                if len != 0 {
+                    let described = mdl::IoAllocateMdl(buffer.ptr().cast(), len as u32, 0, 0, irp);
+                    if described.is_null() {
+                        return Err(IoError::NoMemory);
+                    }
+                    let operation = if major == IRP_MJ_READ {
+                        IO_WRITE_ACCESS
+                    } else {
+                        IO_READ_ACCESS
+                    };
+                    mdl::probe_and_lock(described, mode.as_i8(), operation)
+                        .map_err(IoError::Refused)?;
+                }
+            }
+            super::super::device::IoMethod::Neither => {
+                view.set_user_buffer(buffer.ptr().cast());
+                if major == IRP_MJ_READ && len != 0 {
                     irp::set_requestor_room(irp, len);
-                } else {
-                    copy_in(system, buffer, mode)?;
                 }
-            }
-        } else if flags & DO_DIRECT_IO != 0 {
-            if len != 0 {
-                let described = mdl::IoAllocateMdl(buffer.ptr().cast(), len as u32, 0, 0, irp);
-                if described.is_null() {
-                    return Err(IoError::NoMemory);
-                }
-                let operation = if major == IRP_MJ_READ {
-                    IO_WRITE_ACCESS
-                } else {
-                    IO_READ_ACCESS
-                };
-                mdl::probe_and_lock(described, mode.as_i8(), operation)
-                    .map_err(IoError::Refused)?;
-            }
-        } else {
-            (*irp).UserBuffer = buffer.ptr().cast();
-            if major == IRP_MJ_READ && len != 0 {
-                irp::set_requestor_room(irp, len);
             }
         }
         Ok(())
@@ -969,11 +983,14 @@ pub unsafe fn transfer_scatter_gather_async(
                     };
                     mdl::probe_and_lock_scatter(described, segs, mode.as_i8(), operation)
                         .map_err(IoError::Refused)?;
-                    (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(first_va);
-                    let dev_flags = (*(*irp::next_location(irp)).DeviceObject)
-                        .Flags
-                        .load(core::sync::atomic::Ordering::Acquire);
-                    if dev_flags & DO_BUFFERED_IO != 0 {
+                    let view = irp::DrvIrp::from_driver(irp);
+                    view.set_user_buffer(core::ptr::with_exposed_provenance_mut(first_va));
+                    let dev = super::super::device::DevPtr::from_raw(
+                        view.next_location()
+                            .expect("scatter/gather IRP has a next stack location")
+                            .device_object(),
+                    );
+                    if dev.flags() & DO_BUFFERED_IO != 0 {
                         // Map the locked scatter/gather MDL into one contiguous system VA
                         // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
                         // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
@@ -988,7 +1005,7 @@ pub unsafe fn transfer_scatter_gather_async(
                         if mapped.is_null() {
                             return Err(IoError::NoMemory);
                         }
-                        (*irp).SystemBuffer = mapped;
+                        view.set_system_buffer(mapped);
                     }
                 }
                 Ok(())
@@ -1038,12 +1055,15 @@ unsafe fn setup_control_buffers(
     let user = mode.is_user();
     // SAFETY: per the contract; `irp` is fresh.
     unsafe {
-        let next = irp::next_location(irp);
+        let view = irp::DrvIrp::from_driver(irp);
+        let next = view
+            .next_location()
+            .expect("control IRP has a next stack location");
         if granted & FILE_READ_DATA != 0 {
-            (*next).Flags |= SL_READ_ACCESS_GRANTED;
+            next.or_flags(SL_READ_ACCESS_GRANTED);
         }
         if granted & FILE_WRITE_DATA != 0 {
-            (*next).Flags |= SL_WRITE_ACCESS_GRANTED;
+            next.or_flags(SL_WRITE_ACCESS_GRANTED);
         }
         let buffered = |len: usize| -> Result<(), IoError> {
             if len == 0 {
@@ -1053,8 +1073,8 @@ unsafe fn setup_control_buffers(
             if system.is_null() {
                 return Err(IoError::NoMemory);
             }
-            (*irp).SystemBuffer = system.cast();
-            (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+            view.set_system_buffer(system.cast());
+            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
             copy_in(system, input, mode)
         };
         match method {
@@ -1065,8 +1085,8 @@ unsafe fn setup_control_buffers(
                 }
                 buffered(input.len.max(output.len))?;
                 if output.len != 0 {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = output.ptr().cast();
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(output.ptr().cast());
                     irp::set_requestor_room(irp, output.len);
                 }
             }
@@ -1096,7 +1116,7 @@ unsafe fn setup_control_buffers(
                 }
             }
             _ => {
-                (*irp).UserBuffer = output.ptr().cast();
+                view.set_user_buffer(output.ptr().cast());
                 if output.len != 0 {
                     irp::set_requestor_room(irp, output.len);
                 }
@@ -1255,17 +1275,20 @@ pub unsafe fn notify_directory_as(
                 if mode.is_user() {
                     probe_write(out_buf)?;
                 }
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
+                let view = irp::DrvIrp::from_driver(irp);
+                let next = view
+                    .next_location()
+                    .expect("notify-directory IRP has a next stack location");
+                next.set_minor_function(minor);
                 if watch_tree {
-                    (*next).Flags |= SL_WATCH_TREE;
+                    next.or_flags(SL_WATCH_TREE);
                 }
                 // Always provide a buffered `SystemBuffer` so cross-process
                 // `FsRtlNotifyFilterReportChange` writes safely in any context.
                 if len != 0 {
                     system_buffer_as(irp, Buffer::NONE, len, mode)?;
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = out_buf.ptr().cast();
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(out_buf.ptr().cast());
                     irp::set_requestor_room(irp, len);
                 }
                 Ok(())
@@ -1329,19 +1352,22 @@ pub unsafe fn notify_directory_async(
                 if mode.is_user() {
                     probe_write(out_buf)?;
                 }
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
+                let view = irp::DrvIrp::from_driver(irp);
+                let next = view
+                    .next_location()
+                    .expect("async notify-directory IRP has a next stack location");
+                next.set_minor_function(minor);
                 if watch_tree {
-                    (*next).Flags |= SL_WATCH_TREE;
+                    next.or_flags(SL_WATCH_TREE);
                 }
                 if len != 0 {
                     let system = irp::alloc_system_buffer(irp, len);
                     if system.is_null() {
                         return Err(IoError::NoMemory);
                     }
-                    (*irp).SystemBuffer = system.cast();
-                    (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = out_buf.ptr().cast();
+                    view.set_system_buffer(system.cast());
+                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
+                    view.set_user_buffer(out_buf.ptr().cast());
                     irp::set_requestor_room(irp, len);
                 }
                 Ok(())
@@ -1373,9 +1399,12 @@ pub fn lock_control_as(
             rq,
             Needs::Any(FILE_READ_DATA | FILE_WRITE_DATA),
             |_, irp, _| {
-                let next = irp::next_location(irp);
-                (*next).MinorFunction = minor;
-                (*next).Flags = flags;
+                let view = irp::DrvIrp::from_driver(irp);
+                let next = view
+                    .next_location()
+                    .expect("lock-control IRP has a next stack location");
+                next.set_minor_function(minor);
+                next.set_flags(flags);
                 Ok(())
             },
         )
@@ -1406,8 +1435,9 @@ pub(super) unsafe fn system_buffer_as(
     }
     // SAFETY: per the contract.
     unsafe {
-        (*irp).SystemBuffer = system.cast();
-        (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+        let view = irp::DrvIrp::from_driver(irp);
+        view.set_system_buffer(system.cast());
+        view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
         copy_in(system, input, mode)
     }
 }
@@ -1442,12 +1472,13 @@ pub(super) unsafe fn setup_device_buffer(
     }
     // SAFETY: per the contract.
     unsafe {
+        let view = irp::DrvIrp::from_driver(irp);
         if dev_flags & DO_BUFFERED_IO != 0 {
             if is_output {
                 system_buffer_as(irp, Buffer::NONE, buf.len, mode)?;
                 if buf.len != 0 {
-                    (*irp).Flags |= IRP_INPUT_OPERATION;
-                    (*irp).UserBuffer = buf.ptr().cast();
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    view.set_user_buffer(buf.ptr().cast());
                     irp::set_requestor_room(irp, buf.len);
                 }
             } else {
@@ -1467,7 +1498,7 @@ pub(super) unsafe fn setup_device_buffer(
                 mdl::probe_and_lock(described, mode.as_i8(), access).map_err(IoError::Refused)?;
             }
         } else {
-            (*irp).UserBuffer = buf.ptr().cast();
+            view.set_user_buffer(buf.ptr().cast());
             if is_output && buf.len != 0 {
                 irp::set_requestor_room(irp, buf.len);
             }

@@ -62,6 +62,11 @@ impl<'a> StackLoc<'a> {
         unsafe { (&raw const (*self.raw.as_ptr()).MinorFunction).read() }
     }
 
+    pub fn set_minor_function(&self, minor: u8) {
+        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).MinorFunction).write(minor) }
+    }
+
     pub fn flags(&self) -> u8 {
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).Flags).read() }
@@ -70,6 +75,10 @@ impl<'a> StackLoc<'a> {
     pub fn set_flags(&self, flags: u8) {
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
         unsafe { (&raw mut (*self.raw.as_ptr()).Flags).write(flags) }
+    }
+
+    pub fn or_flags(&self, bits: u8) {
+        self.set_flags(self.flags() | bits);
     }
 
     pub fn control(&self) -> u8 {
@@ -98,6 +107,22 @@ impl<'a> StackLoc<'a> {
 
     pub fn param(&self, index: usize) -> u64 {
         self.parameters()[index]
+    }
+
+    pub fn set_param(&self, index: usize, value: u64) {
+        let mut params = self.parameters();
+        params[index] = value;
+        self.set_parameters(params);
+    }
+
+    pub fn device_object(&self) -> *mut DEVICE_OBJECT {
+        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).DeviceObject).read() }
+    }
+
+    pub fn set_device(&self, device: &super::device::DevPtr<'_>) {
+        // SAFETY: `self.raw` is live and `device` is a valid `DevPtr`.
+        unsafe { (&raw mut (*self.raw.as_ptr()).DeviceObject).write(device.as_ptr()) }
     }
 
     pub fn file_object(&self) -> *mut FILE_OBJECT {
@@ -307,6 +332,10 @@ impl<'a> DrvIrp<'a> {
         unsafe { (&raw mut (*self.raw.as_ptr()).Flags).write(flags) }
     }
 
+    pub fn or_flags(&self, bits: u32) {
+        self.set_flags(self.flags() | bits);
+    }
+
     pub fn allocation_flags(&self) -> u8 {
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
         unsafe { (&raw const (*self.raw.as_ptr()).AllocationFlags).read() }
@@ -332,6 +361,15 @@ impl<'a> DrvIrp<'a> {
 
     pub fn status(&self) -> NTSTATUS {
         self.io_status().Status
+    }
+
+    pub fn information(&self) -> usize {
+        self.io_status().Information
+    }
+
+    pub fn status_ptr(&self) -> *mut NTSTATUS {
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { &raw mut (*self.raw.as_ptr()).IoStatus.Status }
     }
 
     pub fn set_status(&self, status: NTSTATUS) {
@@ -418,6 +456,11 @@ impl<'a> DrvIrp<'a> {
         unsafe { (&raw mut (*self.raw.as_ptr()).SystemBuffer).write(ptr) }
     }
 
+    pub fn user_buffer(&self) -> *mut core::ffi::c_void {
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).UserBuffer).read() }
+    }
+
     /// Assign `IRP.UserBuffer`.
     ///
     /// # Safety
@@ -425,6 +468,11 @@ impl<'a> DrvIrp<'a> {
     pub unsafe fn set_user_buffer(&self, ptr: *mut core::ffi::c_void) {
         // SAFETY: `self.raw` is live; caller guarantees `ptr` validity.
         unsafe { (&raw mut (*self.raw.as_ptr()).UserBuffer).write(ptr) }
+    }
+
+    pub fn mdl_address(&self) -> *mut MDL {
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { (&raw const (*self.raw.as_ptr()).MdlAddress).read() }
     }
 
     pub fn clear_mdl_address(&self) {
@@ -496,6 +544,15 @@ impl<'a> DrvIrp<'a> {
             let p = self.raw.as_ptr();
             (&raw mut (*p).Thread).write(me.cast());
             (&raw mut (*p).ApcEnvironment).write(ke::apc::current_environment(me) as i8);
+        }
+    }
+
+    pub fn set_overlay(&self, index: usize, value: u64) {
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe {
+            let mut ov = (&raw const (*self.raw.as_ptr()).Overlay).read();
+            ov[index] = value;
+            (&raw mut (*self.raw.as_ptr()).Overlay).write(ov);
         }
     }
 

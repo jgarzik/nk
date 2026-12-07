@@ -288,9 +288,8 @@ pub unsafe extern "C" fn parse_device(
     // initialized is not opened.
     let live = unsafe {
         let counted = device::reference_unless_deleted(device);
-        let ready = counted
-            && (*device).Flags.load(core::sync::atomic::Ordering::Acquire) & DO_DEVICE_INITIALIZING
-                == 0;
+        let ready =
+            counted && device::DevPtr::from_raw(device).flags() & DO_DEVICE_INITIALIZING == 0;
         if counted && !ready {
             device::dereference(device);
         }
@@ -302,11 +301,12 @@ pub unsafe extern "C" fn parse_device(
     let desired = object::FILE_TYPE.resolve_access(request.desired_access);
     let itself = remainder.is_empty() && related.is_none();
     const FILE_DEVICE_SECURE_OPEN: u32 = 0x100;
-    // SAFETY: the device is counted.
-    let (has_vpb, secure_open) = unsafe {
+    let (has_vpb, secure_open) = {
+        // SAFETY: the device is counted.
+        let dev = unsafe { device::DevPtr::from_raw(device) };
         (
-            !(*device).Vpb.is_null(),
-            (*device).Characteristics & FILE_DEVICE_SECURE_OPEN != 0,
+            !dev.vpb().is_null(),
+            dev.characteristics() & FILE_DEVICE_SECURE_OPEN != 0,
         )
     };
     let force_check = extra.location_flags & SL_FORCE_ACCESS_CHECK != 0;
@@ -477,12 +477,17 @@ pub unsafe extern "C" fn parse_device(
         }
         let result = if named {
             self::request(file, major, parameters).and_then(|irp| {
-                (*irp).Flags = IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION;
-                (*irp).Overlay[0] = extra.allocation_size as u64;
+                let view = irp::DrvIrp::from_driver(irp);
+                view.set_flags(
+                    IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION,
+                );
+                view.set_overlay(0, extra.allocation_size as u64);
                 if extra.ecp_list != 0 {
-                    (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(extra.ecp_list);
+                    view.set_user_buffer(core::ptr::with_exposed_provenance_mut(extra.ecp_list));
                 }
-                (*irp::next_location(irp)).Flags = extra.location_flags;
+                view.next_location()
+                    .expect("create IRP has a next stack location")
+                    .set_flags(extra.location_flags);
                 if matches!(request.kind, Kind::File)
                     && let Some(ea) = extra.ea_buffer.as_deref()
                     && !ea.is_empty()
@@ -493,8 +498,8 @@ pub unsafe extern "C" fn parse_device(
                         return Err(IoError::NoMemory);
                     }
                     core::ptr::copy_nonoverlapping(ea.as_ptr(), system, ea.len());
-                    (*irp).SystemBuffer = system.cast();
-                    (*irp).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+                    view.set_system_buffer(system.cast());
+                    view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
                 }
                 match start(file, irp, req_mode)?.wait_for_create() {
                     Err(IoError::NotCompleted { dispatch_status }) => {
@@ -628,7 +633,7 @@ pub unsafe extern "C" fn parse_file(
             && (*remaining_name).Length >= 2
             && !(*remaining_name).Buffer.is_null()
             && (*remaining_name).Buffer.read() == u16::from(b'\\')
-            && (*dev).DeviceType != 0x50
+            && device::DevPtr::from_raw(dev).device_type() != 0x50
         {
             return STATUS_OBJECT_PATH_SYNTAX_BAD;
         }
@@ -756,9 +761,11 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 /// `device` is a live device object.
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
     // SAFETY: per the contract; a device's driver object outlives it.
-    let routine = unsafe { (*(*device).DriverObject).MajorFunction[usize::from(major)] }
-        .addr()
-        .unwrap_or(0) as u64;
+    let routine = unsafe {
+        (*device::DevPtr::from_raw(device).driver_object()).MajorFunction[usize::from(major)]
+    }
+    .addr()
+    .unwrap_or(0) as u64;
     match crate::ldr::module_containing(routine) {
         Some(module) => crate::kd::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
@@ -1190,7 +1197,7 @@ unsafe fn cleanup(file: *mut FILE_OBJECT) {
     // request itself must be allocated and sent.
     unsafe {
         let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
-        (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+        irp::DrvIrp::from_driver(irp).set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
         let _ = submit(file, irp);
         set_file_flags(file, FO_CLEANUP_COMPLETE);
     }
@@ -1376,27 +1383,31 @@ unsafe fn send_direct_close_irp(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        let stack_size = (*device_object).StackSize.max(1);
-        let req = irp::alloc(stack_size);
-        if req.is_null() {
+        let dev = device::DevPtr::from_raw(device_object);
+        let stack_size = dev.stack_size().max(1);
+        let Some(req) = irp::DrvIrp::try_from_driver(irp::alloc(stack_size)) else {
             return;
-        }
+        };
         let mut done = core::mem::zeroed::<KEVENT>();
         ke::wait::init_event_raw(&raw mut done, crate::ke::EventKind::Notification, false);
-        (*req).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-        (*req).OriginalFileObject = file_object;
-        super::irp::bind_current_thread(req);
-        let next = irp::next_location(req);
-        (*next).MajorFunction = major;
-        (*next).FileObject = file_object;
-        (*next).CompletionRoutine = crate::ke::seh::DriverFn::some(cancel_open_complete);
-        (*next).Context = (&raw mut done).cast();
-        (*next).Control = 0xE0; // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
-        let st = irp::IofCallDriver(device_object, req);
+        req.set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
+        req.set_original_file_object(file_object);
+        req.bind_current_thread();
+        let next = req
+            .next_location()
+            .expect("direct close IRP has a next stack location");
+        next.set_major_function(major);
+        next.set_file_raw(file_object);
+        next.set_completion_routine(
+            crate::ke::seh::DriverFn::some(cancel_open_complete),
+            (&raw mut done).cast(),
+            0xE0, // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
+        );
+        let st = irp::IofCallDriver(device_object, req.as_ptr());
         if st == STATUS_PENDING {
             ke::wait::wait(Some((&raw mut done).cast()), None);
         }
-        irp::IoFreeIrp(req);
+        irp::IoFreeIrp(req.as_ptr());
     }
 }
 
@@ -1506,12 +1517,12 @@ pub unsafe extern "C" fn IoGetIrpExtraCreateParameter(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per caller contract.
-    unsafe {
-        if ((*irp).Flags & IRP_CREATE_OPERATION) == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        ecp_list.write_unaligned((*irp).UserBuffer);
+    let view = unsafe { irp::DrvIrp::from_driver(irp) };
+    if (view.flags() & IRP_CREATE_OPERATION) == 0 {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per caller contract; `ecp_list` is writable.
+    unsafe { ecp_list.write_unaligned(view.user_buffer()) };
     STATUS_SUCCESS
 }
 

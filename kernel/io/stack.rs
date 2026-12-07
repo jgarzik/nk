@@ -90,15 +90,18 @@ pub unsafe fn send_synchronous(
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
     };
     // SAFETY: per the contract.
-    let held = unsafe { ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast()) };
-    let top = held.cast::<DEVICE_OBJECT>();
-    // SAFETY: `top` is kept live by `held`.
-    let request = unsafe { irp::alloc((*top).StackSize) };
-    if request.is_null() {
+    let held = unsafe {
+        ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device))
+    };
+    let top_dev = device::DevPtr::from_ref(&held);
+    let top = top_dev.as_ptr();
+    let request = irp::alloc(top_dev.stack_size());
+    // SAFETY: `request` is null or a fresh IRP from `irp::alloc`.
+    let Some(req) = (unsafe { irp::DrvIrp::try_from_driver(request) }) else {
         // SAFETY: `waiting_raw` was just created and never published.
         drop(unsafe { PoolBox::from_raw(waiting_raw) });
         return (STATUS_INSUFFICIENT_RESOURCES, 0);
-    }
+    };
     let init_status = if let Some((status, _)) = start {
         Some(status)
     } else if matches!(major, IRP_MJ_PNP | IRP_MJ_POWER) {
@@ -107,25 +110,27 @@ pub unsafe fn send_synchronous(
         None
     };
     let init_info = start.map(|(_, info)| info);
+    req.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+    req.bind_current_thread();
+    if let Some(st) = init_status {
+        req.set_status(st);
+    }
+    if let Some(info) = init_info {
+        req.set_information(info);
+    }
+    let location = req
+        .next_location()
+        .expect("fresh synchronous IRP has a stack location");
+    location.set_major_function(major);
+    location.set_minor_function(minor);
+    location.set_parameters(parameters);
     // SAFETY: `request` is a fresh IRP; the pool-backed `Opaque<Waiting>` block
     // stays at a fixed address until the request has been seen to complete.
     let (waiting, returned, completed_early) = unsafe {
         let waiting = (*waiting_raw).as_ptr();
-        (*request).UserIosb = &raw mut (*waiting).status_block;
-        (*request).UserEvent = &raw mut (*waiting).done;
+        req.set_user_iosb(&raw mut (*waiting).status_block);
+        req.set_user_event(&raw mut (*waiting).done);
         irp::requestor_keeps(request);
-        (*request).RequestorMode = KERNEL_MODE;
-        irp::bind_current_thread(request);
-        if let Some(st) = init_status {
-            (*request).IoStatus.Status = st;
-        }
-        if let Some(info) = init_info {
-            (*request).IoStatus.Information = info;
-        }
-        let location = irp::next_location(request);
-        (*location).MajorFunction = major;
-        (*location).MinorFunction = minor;
-        (*location).Parameters = parameters;
         // Nothing is owed if the routine is unwound: the request and
         // what it points to are left as they are.
         let returned = irp::call_driver(top, request, &Guard::Nothing);
@@ -142,7 +147,7 @@ pub unsafe fn send_synchronous(
         // The driver may still pass the request down or complete
         // it: the stack it names stays referenced, and the block
         // its completion writes stays where it is.
-        held.into_raw();
+        held.into_typed_raw();
         return (returned, 0);
     }
     // Wait for completion without prematurely failing slow devices (matching
@@ -227,8 +232,9 @@ pub unsafe fn ioctl_synchronous(
     // until completion is observed (or remain leaked if the driver unwinds or
     // fails to complete the IRP).
     let (held, waiting, returned, completed_early) = unsafe {
-        let held = ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast());
-        let top = held.cast::<DEVICE_OBJECT>();
+        let held =
+            ObRef::<DEVICE_OBJECT>::adopt_typed(device::IoGetAttachedDeviceReference(device));
+        let top = held.as_ptr();
         let waiting = (*waiting_raw).as_ptr();
         // `METHOD_BUFFERED` copies `input` into the IRP's system buffer before
         // returning, so no pointer to `input` escapes into the IRP.
@@ -261,7 +267,7 @@ pub unsafe fn ioctl_synchronous(
         ));
         // Leave `waiting_raw`, `out_raw`, and `held` allocated in case the
         // driver completes the IRP later.
-        held.into_raw();
+        held.into_typed_raw();
         return (returned, 0, Vec::new());
     }
     // SAFETY: `waiting` stays live until completion; after `done` signals,

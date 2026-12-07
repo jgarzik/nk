@@ -175,17 +175,17 @@ pub unsafe extern "C" fn IoAllocateMdl(
         (*mdl).StartVa = (virtual_address as usize & !(PAGE_SIZE - 1)) as PVOID;
         (*mdl).ByteOffset = (virtual_address as usize & (PAGE_SIZE - 1)) as u32;
         (*mdl).ByteCount = length;
-        if !irp.is_null() {
+        if let Some(view) = super::irp::DrvIrp::try_from_driver(irp) {
             if secondary_buffer == 0 {
-                (*irp).MdlAddress = mdl;
+                view.set_mdl_address(mdl);
             } else {
                 // A secondary buffer goes at the end of the IRP's chain.
-                let mut tail = (*irp).MdlAddress;
+                let mut tail = view.mdl_address();
                 while !tail.is_null() && !(*tail).Next.is_null() {
                     tail = (*tail).Next;
                 }
                 if tail.is_null() {
-                    (*irp).MdlAddress = mdl;
+                    view.set_mdl_address(mdl);
                 } else {
                     (*tail).Next = mdl;
                 }
@@ -897,9 +897,11 @@ pub unsafe extern "C" fn MmProtectMdlSystemAddress(mdl: *mut MDL, new_protect: u
 /// `irp` must be a live IRP whose MDL chain came from `IoAllocateMdl`.
 pub unsafe fn release_chain(irp: *mut IRP) {
     // SAFETY: per the contract.
+    let view = unsafe { super::irp::DrvIrp::from_driver(irp) };
+    let mut mdl = view.mdl_address();
+    view.clear_mdl_address();
+    // SAFETY: per the contract; each MDL in the chain came from `IoAllocateMdl`.
     unsafe {
-        let mut mdl = (*irp).MdlAddress;
-        (*irp).MdlAddress = core::ptr::null_mut();
         while !mdl.is_null() {
             let next = (*mdl).Next;
             if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {

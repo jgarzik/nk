@@ -17,25 +17,16 @@ transmute_allowlist = [
 ]
 
 io_raw_deref_allowlist = [
-    "kernel/io/build.rs",
-    "kernel/io/file/info.rs",
-    "kernel/io/file/parse.rs",
-    "kernel/io/file/request.rs",
-    "kernel/io/fs.rs",
-    "kernel/io/mdl.rs",
-    "kernel/io/mount.rs",
-    "kernel/io/stack.rs",
-    "kernel/io/wmi.rs",
 ]
 
 [production]
 interior_unsafe_fn = 1011
-unsafe_stmts = 12823
+unsafe_stmts = 12812
 safe_fn_raw_ptr = 233
 unsafe_impl_send_sync = 65
 missing_invariants = 14
 per_the_contract_safe = 31
-per_the_contract_interior = 674
+per_the_contract_interior = 672
 mode_lowering = 82
 dot_body = 17
 provenance = 239
@@ -186,12 +177,12 @@ seq_cst = 0
 
 [subsystems.io]
 interior_unsafe_fn = 196
-unsafe_stmts = 2858
+unsafe_stmts = 2847
 safe_fn_raw_ptr = 28
 unsafe_impl_send_sync = 6
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 150
+per_the_contract_interior = 148
 mode_lowering = 12
 dot_body = 0
 provenance = 36

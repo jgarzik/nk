@@ -50,8 +50,8 @@ pub unsafe extern "C" fn IoAllocateErrorLogEntry(
     let (device, driver) = unsafe {
         match io_object.cast::<i16>().read() {
             IO_TYPE_DEVICE => {
-                let device = io_object.cast::<DEVICE_OBJECT>();
-                (device, (*device).DriverObject)
+                let dev = super::device::DevPtr::from_raw(io_object.cast::<DEVICE_OBJECT>());
+                (dev.as_ptr(), dev.driver_object())
             }
             IO_TYPE_DRIVER => (core::ptr::null_mut(), io_object.cast::<DRIVER_OBJECT>()),
             _ => return core::ptr::null_mut(),

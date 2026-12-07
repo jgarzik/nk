@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.user.copy-out-fault
 file: kernel/io/file/request.rs
-replace:             completed = (*self.irp).IoStatus.Status;
-with:             completed = self.waiting.iosb.Status;
+replace:             completed = irp::DrvIrp::from_driver(self.irp).status();
+with:             completed = (&raw const (*waiting_ptr).iosb).read().Status;

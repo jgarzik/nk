@@ -20,6 +20,8 @@
 
 #![allow(non_snake_case)]
 
+use super::device::{DevPtr, IoMethod};
+use super::irp::DrvIrp;
 use super::{TAG_IO_BUFFER, irp, mdl};
 use crate::ke::{self, seh::Guard};
 use crate::mm::pool;
@@ -30,34 +32,25 @@ use nk_ntabi::status::*;
 
 /// A new IRP for `device`'s stack, in the name of the calling thread,
 /// with the priority hint the pinned kernel gives a built request.
-///
-/// # Safety
-/// `device` is a live device object.
-unsafe fn new_request(device: *mut DEVICE_OBJECT) -> *mut IRP {
-    // SAFETY: per the contract.
-    unsafe {
-        let request = irp::alloc((*device).StackSize);
-        if !request.is_null() {
-            irp::bind_current_thread(request);
-            (*request).Flags = IRP_PRIORITY_HINT_NORMAL;
-        }
-        request
-    }
+fn new_request<'a>(device: &DevPtr<'_>) -> Option<DrvIrp<'a>> {
+    let raw = irp::alloc(device.stack_size());
+    // SAFETY: `raw` is null or a freshly allocated `IRP`.
+    let req = unsafe { DrvIrp::try_from_driver(raw) }?;
+    req.bind_current_thread();
+    req.set_flags(IRP_PRIORITY_HINT_NORMAL);
+    Some(req)
 }
 
 /// Free a request that could not be built.
-///
-/// # Safety
-/// `request` is a fresh IRP no driver has seen.
-unsafe fn discard(request: *mut IRP) -> *mut IRP {
-    // SAFETY: per the contract; what it has is the I/O manager's.
+fn discard(request: DrvIrp<'_>) -> *mut IRP {
+    let system = request.system_buffer();
+    // SAFETY: `request` is a fresh unsent IRP owned exclusively here.
     unsafe {
-        let system = (*request).SystemBuffer;
         if !system.is_null() {
             let _ = pool::free(system.cast());
         }
-        mdl::release_chain(request);
-        irp::free(request);
+        mdl::release_chain(request.as_ptr());
+        irp::free(request.as_ptr());
     }
     core::ptr::null_mut()
 }
@@ -66,9 +59,8 @@ unsafe fn discard(request: *mut IRP) -> *mut IRP {
 /// `copy` bytes of `from`. `false` without memory.
 ///
 /// # Safety
-/// `request` is a fresh IRP; `from` is readable for `copy` bytes, which
-/// are no more than `len`.
-unsafe fn buffered(request: *mut IRP, len: usize, from: *const u8, copy: usize) -> bool {
+/// `from` is null (when `copy == 0`) or readable for `copy` bytes (`copy <= len`).
+unsafe fn buffered(request: &DrvIrp<'_>, len: usize, from: *const u8, copy: usize) -> bool {
     let system = pool::alloc_zeroed(len, TAG_IO_BUFFER);
     if system.is_null() {
         return false;
@@ -79,7 +71,7 @@ unsafe fn buffered(request: *mut IRP, len: usize, from: *const u8, copy: usize) 
         if copy > 0 && !from.is_null() {
             core::ptr::copy_nonoverlapping(from, system, copy);
         }
-        (*request).SystemBuffer = system.cast();
+        request.set_system_buffer(system.cast());
     }
     true
 }
@@ -89,11 +81,11 @@ unsafe fn buffered(request: *mut IRP, len: usize, from: *const u8, copy: usize) 
 /// is not all there: Windows catches the exception the probe raises.
 ///
 /// # Safety
-/// `request` is a fresh IRP.
-unsafe fn direct(request: *mut IRP, buffer: *mut c_void, len: u32, operation: u32) -> bool {
+/// `buffer` is valid kernel memory for `len` bytes until completion.
+unsafe fn direct(request: &DrvIrp<'_>, buffer: *mut c_void, len: u32, operation: u32) -> bool {
     // SAFETY: per the contract; the MDL is the request's from here.
     unsafe {
-        let described = mdl::IoAllocateMdl(buffer, len, 0, 0, request);
+        let described = mdl::IoAllocateMdl(buffer, len, 0, 0, request.as_ptr());
         !described.is_null() && mdl::probe_and_lock(described, KERNEL_MODE, operation).is_ok()
     }
 }
@@ -121,54 +113,64 @@ unsafe fn fsd_request(
     starting_offset: *const i64,
     status_block: *mut IO_STATUS_BLOCK,
 ) -> *mut IRP {
-    // SAFETY: per the contract.
-    unsafe {
-        let request = new_request(device);
-        if request.is_null() {
-            return request;
-        }
-        let location = irp::next_location(request);
-        (*location).MajorFunction = major as u8;
-        if !fsd_request_has_no_buffer(major) {
-            let write = major == u32::from(IRP_MJ_WRITE);
-            let flags = (*device).Flags.load(core::sync::atomic::Ordering::Acquire);
-            let built = if flags & DO_BUFFERED_IO != 0 {
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the export caller.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let Some(request) = new_request(&dev) else {
+        return core::ptr::null_mut();
+    };
+    let location = request
+        .next_location()
+        .expect("fresh FSD IRP has a stack location");
+    location.set_major_function(major as u8);
+    if !fsd_request_has_no_buffer(major) {
+        let write = major == u32::from(IRP_MJ_WRITE);
+        let built = match dev.io_method() {
+            IoMethod::Buffered => {
                 let copy = if write { length as usize } else { 0 };
-                (*request).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
+                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
                 if !write {
                     // Results are copied back to the caller's buffer.
-                    (*request).Flags |= IRP_INPUT_OPERATION;
-                    (*request).UserBuffer = buffer;
-                    irp::set_requestor_room(request, length as usize);
+                    request.or_flags(IRP_INPUT_OPERATION);
+                    // SAFETY: caller guarantees `buffer` stays live until completion.
+                    unsafe {
+                        request.set_user_buffer(buffer);
+                        irp::set_requestor_room(request.as_ptr(), length as usize);
+                    }
                 }
-                length == 0 || buffered(request, length as usize, buffer.cast(), copy)
-            } else if flags & DO_DIRECT_IO != 0 {
+                // SAFETY: caller guarantees `buffer` is valid for `copy` bytes when `copy > 0`.
+                length == 0 || unsafe { buffered(&request, length as usize, buffer.cast(), copy) }
+            }
+            IoMethod::Direct => {
                 // A read writes the pages; anything else reads them.
                 let operation = if major == u32::from(IRP_MJ_READ) {
                     IO_WRITE_ACCESS
                 } else {
                     IO_READ_ACCESS
                 };
-                direct(request, buffer, length, operation)
-            } else {
-                (*request).UserBuffer = buffer;
-                true
-            };
-            if !built {
-                return discard(request);
+                // SAFETY: caller guarantees `buffer` is kernel memory for `length` bytes.
+                unsafe { direct(&request, buffer, length, operation) }
             }
-            // `Parameters.Read` and `Parameters.Write` are laid out
-            // alike.
-            let offset = if starting_offset.is_null() {
-                0
-            } else {
-                starting_offset.read_unaligned()
-            };
-            (*location).Parameters = rw_parameters(length, offset);
+            IoMethod::Neither => {
+                // SAFETY: caller guarantees `buffer` stays live until completion.
+                unsafe { request.set_user_buffer(buffer) };
+                true
+            }
+        };
+        if !built {
+            return discard(request);
         }
-        (*request).UserIosb = status_block;
-        request
+        // `Parameters.Read` and `Parameters.Write` are laid out alike.
+        let offset = if starting_offset.is_null() {
+            0
+        } else {
+            // SAFETY: caller guarantees non-null `starting_offset` is readable.
+            unsafe { starting_offset.read_unaligned() }
+        };
+        location.set_parameters(rw_parameters(length, offset));
     }
+    // SAFETY: caller guarantees `status_block` stays live until completion.
+    unsafe { request.set_user_iosb(status_block) };
+    request.as_ptr()
 }
 
 /// [`IoBuildSynchronousFsdRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest):
@@ -189,8 +191,8 @@ pub unsafe extern "C" fn IoBuildSynchronousFsdRequest(
     // SAFETY: per the contract.
     unsafe {
         let request = fsd_request(major, device, buffer, length, starting_offset, status_block);
-        if !request.is_null() {
-            (*request).UserEvent = event;
+        if let Some(view) = DrvIrp::try_from_driver(request) {
+            view.set_user_event(event);
         }
         request
     }
@@ -239,65 +241,75 @@ pub unsafe extern "C" fn IoBuildDeviceIoControlRequest(
     status_block: *mut IO_STATUS_BLOCK,
 ) -> *mut IRP {
     // SAFETY: per the contract.
-    unsafe {
-        let request = new_request(device);
-        if request.is_null() {
-            return request;
-        }
-        let location = irp::next_location(request);
-        (*location).MajorFunction = if internal != 0 {
-            IRP_MJ_INTERNAL_DEVICE_CONTROL
-        } else {
-            IRP_MJ_DEVICE_CONTROL
-        };
-        (*location).Parameters = ioctl_parameters(output_len, input_len, code, 0);
-        let copied = if input.is_null() {
-            0
-        } else {
-            input_len as usize
-        };
-        let built = match code & 3 {
-            METHOD_BUFFERED => {
-                if input_len == 0 && output_len == 0 {
-                    true
-                } else {
-                    // One system buffer serves both directions.
-                    (*request).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
-                    (*request).UserBuffer = output;
-                    if !output.is_null() {
-                        (*request).Flags |= IRP_INPUT_OPERATION;
-                        irp::set_requestor_room(request, output_len as usize);
-                    }
-                    let len = input_len.max(output_len) as usize;
-                    buffered(request, len, input.cast(), copied)
-                }
-            }
-            method @ (METHOD_IN_DIRECT | METHOD_OUT_DIRECT) => {
-                let operation = if method == METHOD_IN_DIRECT {
-                    IO_READ_ACCESS
-                } else {
-                    IO_WRITE_ACCESS
-                };
-                let input_ready = input.is_null() || {
-                    (*request).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
-                    input_len == 0 || buffered(request, copied, input.cast(), copied)
-                };
-                input_ready && (output.is_null() || direct(request, output, output_len, operation))
-            }
-            _ => {
-                // METHOD_NEITHER: both addresses as they are.
-                (*request).UserBuffer = output;
-                (*location).Parameters[3] = input.addr() as u64;
+    let dev = unsafe { DevPtr::from_raw(device) };
+    let Some(request) = new_request(&dev) else {
+        return core::ptr::null_mut();
+    };
+    let location = request
+        .next_location()
+        .expect("fresh IOCTL IRP has a stack location");
+    location.set_major_function(if internal != 0 {
+        IRP_MJ_INTERNAL_DEVICE_CONTROL
+    } else {
+        IRP_MJ_DEVICE_CONTROL
+    });
+    location.set_parameters(ioctl_parameters(output_len, input_len, code, 0));
+    let copied = if input.is_null() {
+        0
+    } else {
+        input_len as usize
+    };
+    let built = match code & 3 {
+        METHOD_BUFFERED => {
+            if input_len == 0 && output_len == 0 {
                 true
+            } else {
+                // One system buffer serves both directions.
+                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                // SAFETY: per the contract; `output` stays live until completion.
+                unsafe { request.set_user_buffer(output) };
+                if !output.is_null() {
+                    request.or_flags(IRP_INPUT_OPERATION);
+                    // SAFETY: `request` is a fresh NK-allocated IRP.
+                    unsafe { irp::set_requestor_room(request.as_ptr(), output_len as usize) };
+                }
+                let len = input_len.max(output_len) as usize;
+                // SAFETY: per the contract.
+                unsafe { buffered(&request, len, input.cast(), copied) }
             }
-        };
-        if !built {
-            return discard(request);
         }
-        (*request).UserIosb = status_block;
-        (*request).UserEvent = event;
-        request
+        method @ (METHOD_IN_DIRECT | METHOD_OUT_DIRECT) => {
+            let operation = if method == METHOD_IN_DIRECT {
+                IO_READ_ACCESS
+            } else {
+                IO_WRITE_ACCESS
+            };
+            let input_ready = input.is_null() || {
+                request.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                // SAFETY: per the contract.
+                input_len == 0 || unsafe { buffered(&request, copied, input.cast(), copied) }
+            };
+            // SAFETY: per the contract.
+            input_ready
+                && (output.is_null() || unsafe { direct(&request, output, output_len, operation) })
+        }
+        _ => {
+            // METHOD_NEITHER: both addresses as they are.
+            // SAFETY: per the contract.
+            unsafe { request.set_user_buffer(output) };
+            location.set_param(3, input.addr() as u64);
+            true
+        }
+    };
+    if !built {
+        return discard(request);
     }
+    // SAFETY: per the contract; `status_block` and `event` stay live until completion.
+    unsafe {
+        request.set_user_iosb(status_block);
+        request.set_user_event(event);
+    }
+    request.as_ptr()
 }
 
 /// The completion routine of [`IoSynchronousCallDriver`]: tell the
@@ -327,17 +339,21 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the contract. An all-zero event is a valid value; it
-    // is initialised just below and outlives the request's way down
-    // and back, which is waited for here.
+    // SAFETY: per the contract; `request` is a live IRP.
+    let req = unsafe { DrvIrp::from_driver(request) };
+    let location = req
+        .next_location()
+        .expect("IoSynchronousCallDriver IRP has a next stack location");
+    // SAFETY: per the contract; `done` is initialized and waited on before returning.
     unsafe {
         let mut done: KEVENT = core::mem::zeroed();
         let done = &raw mut done;
         ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
-        let location = irp::next_location(request);
-        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(sent);
-        (*location).Context = done.cast();
-        (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+        location.set_completion_routine(
+            crate::ke::seh::DriverFn::some(sent),
+            done.cast(),
+            SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
+        );
         // An exception out of the dispatch routine passes through to
         // the caller's handlers: the request, and the event it points
         // to in this frame, are then the driver's that raised.
@@ -346,8 +362,8 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
             return status;
         }
         ke::wait::wait(Some(done.cast()), None);
-        (*request).IoStatus.Status
     }
+    req.status()
 }
 
 /// [`IoSetMasterIrpStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iosetmasterirpstatus):
@@ -360,7 +376,7 @@ pub unsafe extern "C" fn IoSynchronousCallDriver(
 pub unsafe extern "C" fn IoSetMasterIrpStatus(master: *mut IRP, status: NTSTATUS) {
     // SAFETY: per the contract; the status word is only ever written
     // whole.
-    let word = unsafe { AtomicI32::from_ptr(&raw mut (*master).IoStatus.Status) };
+    let word = unsafe { AtomicI32::from_ptr(DrvIrp::from_driver(master).status_ptr()) };
     let mut current = word.load(Ordering::Acquire);
     while let Some(new) = master_irp_status(current, status) {
         match word.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {
