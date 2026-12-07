@@ -510,12 +510,69 @@ impl TokenBody {
         }
     }
 
-    /// Update the token's default owner SID (`TokenOwner`), dropping any
-    /// replaced value outside the spinlock.
-    pub fn set_owner(&self, sid: nk_se::Sid) {
+    /// Atomically validate that `sid` is a permissible owner for this token
+    /// (its user or a live group with `SE_GROUP_OWNER` and not deny-only, or
+    /// any SID when `allow_arbitrary` is true) and update `TokenOwner` under
+    /// `self.defaults.lock()`, dropping any replaced `Arc` outside the lock.
+    pub fn try_set_owner(&self, sid: nk_se::Sid, allow_arbitrary: bool) -> bool {
+        const SE_GROUP_OWNER: u32 = nk_se::token::SE_GROUP_OWNER;
         let next = alloc::sync::Arc::new(sid);
-        let old = self.defaults.lock().owner.replace(next);
+        let old = {
+            let mut d = self.defaults.lock();
+            let allowed = allow_arbitrary
+                || (self.token.user.sid == *next
+                    && (self.token.user.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0)
+                || self
+                    .token
+                    .groups
+                    .iter()
+                    .zip(d.group_attrs.iter())
+                    .any(|(g, &attrs)| {
+                        g.sid == *next
+                            && (attrs & SE_GROUP_OWNER) != 0
+                            && (attrs & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+                    });
+            if !allowed {
+                return false;
+            }
+            d.owner.replace(next)
+        };
         drop(old);
+        true
+    }
+
+    /// Apply a decoded [`nk_se::information::TokenSet`] mutation to this token.
+    pub fn apply_set(
+        &self,
+        op: nk_se::information::TokenSet,
+        allow_raise_integrity: bool,
+        allow_arbitrary_owner: bool,
+    ) -> Result<(), NTSTATUS> {
+        use nk_se::information::TokenSet;
+        match op {
+            TokenSet::SessionId(sid) => self.set_session_id(sid),
+            TokenSet::MandatoryPolicy(policy) => self.set_mandatory_policy(policy),
+            TokenSet::UiAccess(val) => self.set_ui_access(val),
+            TokenSet::VirtualizationEnabled(val) => self.set_virtualization_enabled(val),
+            TokenSet::Origin(origin) => self.set_origin(origin),
+            TokenSet::VirtualizationAllowed(val) => self.set_virtualization_allowed(val),
+            TokenSet::IntegrityLevel { rid } => {
+                if !self.try_set_integrity_rid(rid, allow_raise_integrity) {
+                    return Err(STATUS_PRIVILEGE_NOT_HELD);
+                }
+            }
+            TokenSet::Owner(sid) => {
+                if !self.try_set_owner(sid, allow_arbitrary_owner) {
+                    return Err(STATUS_INVALID_OWNER);
+                }
+            }
+            TokenSet::PrimaryGroup(sid) => self.set_primary_group(sid),
+            TokenSet::DefaultDacl(dacl) => self.set_default_dacl(dacl),
+            TokenSet::SessionReference(_) => {}
+            TokenSet::LinkedToken(linked_id) => self.set_linked_token(linked_id),
+            TokenSet::AuditPolicy(policy) => self.set_audit_policy(policy),
+        }
+        Ok(())
     }
 
     /// Update the token's default primary group SID (`TokenPrimaryGroup`),

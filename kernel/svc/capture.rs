@@ -188,6 +188,46 @@ impl<'s> Requestor<'s> {
         self.mode.is_kernel()
     }
 
+    /// Whether this requestor holds privilege `luid` (always `true` for
+    /// `KernelMode`; checks the calling thread's effective token for `UserMode`).
+    #[inline]
+    pub fn has_privilege(&self, luid: u64) -> bool {
+        !self.is_user() || crate::se::access::has_privilege_id(luid, self)
+    }
+
+    /// Whether this requestor holds any privilege in `luids` (always `true` for
+    /// `KernelMode` or when `luids` is empty).
+    #[inline]
+    pub fn has_any_privilege(&self, luids: &[u64]) -> bool {
+        !self.is_user()
+            || luids.is_empty()
+            || luids
+                .iter()
+                .any(|&luid| crate::se::access::has_privilege_id(luid, self))
+    }
+
+    /// Require privilege `luid` for `UserMode` callers, returning
+    /// `Err(STATUS_PRIVILEGE_NOT_HELD)` when not held.
+    #[inline]
+    pub fn require_privilege(&self, luid: u64) -> Result<(), NTSTATUS> {
+        if self.has_privilege(luid) {
+            Ok(())
+        } else {
+            Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD)
+        }
+    }
+
+    /// Require at least one privilege in `luids` for `UserMode` callers
+    /// (empty `luids` always succeeds).
+    #[inline]
+    pub fn require_any_privilege(&self, luids: &[u64]) -> Result<(), NTSTATUS> {
+        if self.has_any_privilege(luids) {
+            Ok(())
+        } else {
+            Err(nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD)
+        }
+    }
+
     /// Wrap a pointer + length pair extracted from a single-fetched caller
     /// snapshot (such as an ETW `WMI_LOGGER_INFO` or `EVENT_DATA_DESCRIPTOR`)
     /// as a length-bounded [`UserInBuf<'s>`] bound to `self`.

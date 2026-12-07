@@ -474,11 +474,11 @@ pub(crate) fn cap_impersonation_level(
     requested_level: u32,
     rq: &crate::svc::capture::Requestor<'_>,
 ) -> u32 {
-    if requested_level < SECURITY_IMPERSONATION || !rq.is_user() {
-        return requested_level;
-    }
-    if super::access::has_privilege_id(nk_se::token::SE_IMPERSONATE_PRIVILEGE, rq)
-        || super::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
+    if requested_level < SECURITY_IMPERSONATION
+        || rq.has_any_privilege(&[
+            nk_se::token::SE_IMPERSONATE_PRIVILEGE,
+            nk_se::token::SE_TCB_PRIVILEGE,
+        ])
     {
         return requested_level;
     }

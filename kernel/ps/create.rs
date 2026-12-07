@@ -129,6 +129,14 @@ pub struct CapturedParams {
 /// Read a UTF-16 `UNICODE_STRING` embedded inside `raw_block` (handling both
 /// normalized absolute pointers and denormalized offsets relative to the
 /// single-fetched `RTL_USER_PROCESS_PARAMETERS` block).
+fn map_params_err(e: nk_ps::params::ParamsError) -> NTSTATUS {
+    match e {
+        nk_ps::params::ParamsError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        nk_ps::params::ParamsError::OutOfBounds => STATUS_ACCESS_VIOLATION,
+        nk_ps::params::ParamsError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+    }
+}
+
 fn read_param_string(
     raw_block: &[u8],
     rq: &capture::Requestor<'_>,
@@ -138,29 +146,17 @@ fn read_param_string(
     if us.Length == 0 || us.Buffer.is_null() {
         return Ok(Vec::new());
     }
-    let units = usize::from(us.Length) / 2;
-    if units > 32768 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let byte_len = units * 2;
-    let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
     if normalized {
+        let (_units, byte_len) =
+            nk_ps::params::validated_string_len(us.Length).map_err(map_params_err)?;
         // SAFETY: `us.Buffer` and `us.Length` came from the single-fetched
         // `RTL_USER_PROCESS_PARAMETERS` snapshot; probed/fault-copied for `UserMode`.
         let raw = unsafe { rq.nested_in_buf(us.Buffer.cast(), byte_len) }.capture_all()?;
-        for c in raw.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(*c));
-        }
+        nk_ps::params::decode_utf16_nul(&raw).map_err(map_params_err)
     } else {
-        let off = us.Buffer.addr();
-        let end = off.checked_add(byte_len).ok_or(STATUS_ACCESS_VIOLATION)?;
-        let slice = raw_block.get(off..end).ok_or(STATUS_ACCESS_VIOLATION)?;
-        for c in slice.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(*c));
-        }
+        nk_ps::params::extract_inline_string(raw_block, us.Buffer.addr(), us.Length)
+            .map_err(map_params_err)
     }
-    out.push(0);
-    Ok(out)
 }
 
 /// Parse a single-fetched `RTL_USER_PROCESS_PARAMETERS` byte block into its
@@ -188,36 +184,28 @@ fn capture_process_params_bytes(
     let runtime_data = read_param_string(raw_block, rq, normalized, pp.RuntimeData)?;
 
     // Capture environment block (double-NUL-terminated UTF-16).
-    let mut environment = Vec::new();
-    if !pp.Environment.is_null() {
+    let environment = if pp.Environment.is_null() {
+        Vec::new()
+    } else {
         let env_raw = pp.Environment.addr();
         let env_abs = normalized || env_raw > 0x10000;
-        if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
+        if !env_abs {
+            nk_ps::params::extract_inline_environment(raw_block, env_raw, pp.EnvironmentSize)
+                .map_err(map_params_err)?
+        } else if pp.EnvironmentSize > 0
+            && pp.EnvironmentSize <= nk_ps::params::MAX_EXPLICIT_ENV_BYTES
+        {
             let bytes_len = pp.EnvironmentSize & !1;
-            if env_abs {
-                // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
-                // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
-                let raw = unsafe {
-                    rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len)
-                }
-                .capture_all()?;
-                environment.reserve(bytes_len / 2 + 2);
-                for c in raw.as_chunks::<2>().0 {
-                    environment.push(u16::from_le_bytes(*c));
-                }
-            } else {
-                let end = env_raw
-                    .checked_add(bytes_len)
-                    .ok_or(STATUS_ACCESS_VIOLATION)?;
-                let slice = raw_block.get(env_raw..end).ok_or(STATUS_ACCESS_VIOLATION)?;
-                environment.reserve(bytes_len / 2 + 2);
-                for c in slice.as_chunks::<2>().0 {
-                    environment.push(u16::from_le_bytes(*c));
-                }
-            }
-        } else if env_abs {
+            // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
+            // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
+            let raw =
+                unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len) }
+                    .capture_all()?;
+            nk_ps::params::decode_environment_bytes(&raw).map_err(map_params_err)?
+        } else {
             // Scan until double-NUL (up to 64 KiB) from caller memory.
-            let max_units = (64 * 1024) / size_of::<u16>();
+            let max_units = nk_ps::params::MAX_SCAN_ENV_BYTES / size_of::<u16>();
+            let mut env = Vec::new();
             let mut prev_nul = false;
             for i in 0..max_units {
                 let addr = env_raw
@@ -229,7 +217,7 @@ fn capture_process_params_bytes(
                     rq.nested_in_buf(core::ptr::with_exposed_provenance(addr), size_of::<u16>())
                 }
                 .read::<u16>()?;
-                environment.push(ch);
+                crate::rt::try_push(&mut env, ch)?;
                 if ch == 0 {
                     if prev_nul || i == 0 {
                         break;
@@ -239,30 +227,10 @@ fn capture_process_params_bytes(
                     prev_nul = false;
                 }
             }
-        } else if let Some(slice) = raw_block.get(env_raw..) {
-            let max_bytes = slice.len().min(64 * 1024);
-            let mut prev_nul = false;
-            for (i, c) in slice[..max_bytes].as_chunks::<2>().0.iter().enumerate() {
-                let ch = u16::from_le_bytes(*c);
-                environment.push(ch);
-                if ch == 0 {
-                    if prev_nul || i == 0 {
-                        break;
-                    }
-                    prev_nul = true;
-                } else {
-                    prev_nul = false;
-                }
-            }
+            nk_ps::params::ensure_double_nul(&mut env).map_err(map_params_err)?;
+            env
         }
-        // Guarantee double-NUL termination.
-        if !environment.ends_with(&[0, 0]) {
-            if environment.last() != Some(&0) {
-                environment.push(0);
-            }
-            environment.push(0);
-        }
-    }
+    };
 
     Ok((
         pp,
@@ -664,8 +632,7 @@ pub fn create_user_process<'s>(
         if r.token().token_type != nk_se::token::TokenType::Primary {
             return Err(nk_ntabi::nt_err!(STATUS_BAD_TOKEN_TYPE));
         }
-        let priv_ok =
-            crate::se::access::has_privilege_id(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE, rq);
+        let priv_ok = rq.has_privilege(nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE);
         if !priv_ok {
             let assignable = crate::ke::thread::CurrentThread::get()
                 .and_then(|t| t.effective_token())
@@ -701,10 +668,7 @@ pub fn create_user_process<'s>(
     }
 
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
-        if rq.is_user() && !crate::se::access::has_privilege_id(nk_se::token::SE_TCB_PRIVILEGE, rq)
-        {
-            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-        }
+        rq.require_privilege(nk_se::token::SE_TCB_PRIVILEGE)?;
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
         tr.session_id()
