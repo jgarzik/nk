@@ -1627,12 +1627,12 @@ unsafe fn unhandled(
          exception flags {:#x}; {} parameters: {:#x} {:#x}\n\
          pid={pid} sid={sid} pc={pc:#018x} in {} sp={sp:#018x}\n\
          {regs}",
-        ldr::FatalLocation(address),
+        ldr::FatalLocation::new(address),
         record.ExceptionFlags,
         record.NumberParameters,
         record.ExceptionInformation[0],
         record.ExceptionInformation[1],
-        ldr::FatalLocation(pc),
+        ldr::FatalLocation::new(pc),
     ))
 }
 

@@ -15,6 +15,11 @@ use nk_bootinfo::BootInfo;
 static CONSOLE: SpinLock<console::ConsoleHub> =
     SpinLock::new(Rank::Console, console::ConsoleHub::new());
 
+/// Lock-free copy of the boot UART used if `kd::stop()` times out waiting for
+/// peer CPUs to halt (for example on arm64 when a peer has DAIF masked) so
+/// fatal reporting never calls `force_lock()` while another CPU may still run.
+static PANIC_UART: nk_ke::BootOnce<Uart> = nk_ke::BootOnce::new();
+
 /// GOP framebuffer console policy parsed from `fbcon=on|off` (default: auto).
 // ATOMIC(stat): boot command-line framebuffer console policy knob
 static FBCON_MODE: AtomicU8 = AtomicU8::new(fbcon::Mode::Auto as u8);
@@ -39,6 +44,7 @@ pub fn strict_svc() -> bool {
 pub fn console_init(info: &BootInfo) {
     // SAFETY: `info` is the verified firmware-provided `BootInfo` from `nk_entry`.
     if let Some(uart) = unsafe { Uart::new(info) } {
+        PANIC_UART.init(uart);
         CONSOLE.lock().set_uart(uart);
     }
     variables::init(info);
@@ -261,10 +267,15 @@ pub(crate) fn fb_stats() -> Option<(u64, u64)> {
 
 pub fn print(args: fmt::Arguments<'_>) {
     // What the stopping processor prints, a driver's bugcheck callback
-    // included, goes out whoever held the console.
-    if stopping_here() {
-        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+    // included, goes out whoever held the console — using `force_lock` only
+    // once all other online CPUs are confirmed stopped.
+    if peers_settled_here() {
+        // SAFETY: `peers_settled_here()` proves this CPU is the sole stopping
+        // processor and every other online CPU has acknowledged stop.
         return unsafe { print_forced(args) };
+    }
+    if stopping_here() {
+        return print_panic_uart(args);
     }
     CONSOLE.lock().write_fmt(args);
 }
@@ -272,18 +283,43 @@ pub fn print(args: fmt::Arguments<'_>) {
 /// Emit high-volume machine-parsed lines (`NK-EXPORT` / `NK-SVC`) to the UART
 /// sink only, avoiding flooding the GOP framebuffer at `HIGH_LEVEL`.
 pub fn print_serial(args: fmt::Arguments<'_>) {
-    if stopping_here() {
-        // SAFETY: `stopping_here()` proves this CPU is the sole stopping processor.
+    if peers_settled_here() {
+        // SAFETY: `peers_settled_here()` proves this CPU is the sole stopping
+        // processor and every other online CPU has acknowledged stop.
         return unsafe { print_forced(args) };
     }
+    if stopping_here() {
+        return print_panic_uart(args);
+    }
     CONSOLE.lock().write_fmt_uart_only(args);
+}
+
+/// State-free fatal UART writer used when peer CPUs have not yet settled (or
+/// timed out on an architecture with maskable stop interrupts).
+fn print_panic_uart(args: fmt::Arguments<'_>) {
+    struct PanicUart(Uart);
+    impl fmt::Write for PanicUart {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for b in s.bytes() {
+                if b == b'\n' {
+                    self.0.put(b'\r');
+                }
+                self.0.put(b);
+            }
+            Ok(())
+        }
+    }
+    if let Some(&uart) = PANIC_UART.try_get() {
+        let _ = fmt::Write::write_fmt(&mut PanicUart(uart), args);
+    }
 }
 
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
 ///
 /// # Safety
-/// Caller must be the sole stopping processor in [`stop`].
+/// Caller must be the sole stopping processor in [`stop`] with every other
+/// online CPU confirmed stopped.
 unsafe fn print_forced(args: fmt::Arguments<'_>) {
     // SAFETY: per caller contract, all other CPUs are stopped.
     unsafe { CONSOLE.force_lock() }.write_fmt_forced(args);
@@ -296,7 +332,12 @@ macro_rules! kprintln {
     };
 }
 
-/// The processor that is stopping the system, as its number plus one;
+/// High bit set on [`STOPPER`] only once every other online processor has
+/// acknowledged halt in [`STOPPED_MASK`], proving `force_lock()` is sound.
+const PEERS_SETTLED_BIT: u32 = 1 << 31;
+
+/// The processor that is stopping the system, as its number plus one (with
+/// [`PEERS_SETTLED_BIT`] set once all other online CPUs are confirmed halted);
 /// zero while nothing is.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): CAS election of the single CPU performing kd::stop
 static STOPPER: AtomicU32 = AtomicU32::new(0);
@@ -318,8 +359,16 @@ pub fn note_stopped() {
 
 /// Whether this processor is the one stopping the system.
 fn stopping_here() -> bool {
-    let stopper = STOPPER.load(Ordering::Acquire);
+    let stopper = STOPPER.load(Ordering::Acquire) & !PEERS_SETTLED_BIT;
     stopper != 0 && stopper == crate::ke::pcr::current_processor() + 1
+}
+
+/// Whether this processor is the sole stopping processor AND every other online
+/// processor has acknowledged stop in [`STOPPED_MASK`]. Only when this returns
+/// `true` may fatal paths call `force_lock()` (`CONSOLE`, `MODULES`, `RECORDS`).
+pub fn peers_settled_here() -> bool {
+    let expected = (crate::ke::pcr::current_processor() + 1) | PEERS_SETTLED_BIT;
+    STOPPER.load(Ordering::Acquire) == expected
 }
 
 /// Stop the system on an unrecoverable error: print `BUGCHECK: <why>` in
@@ -350,11 +399,16 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // and nothing more is called. Calling `on_bugcheck_forced()` is
         // idempotent and fault-safe, ensuring a secondary error before reclaim
         // still reaches GOP while a VRAM fault inside reclaim skips GOP.
-        Err(stopper) if stopper == here => {
-            // SAFETY: this CPU is already the sole stopping processor.
-            unsafe {
-                CONSOLE.force_lock().on_bugcheck_forced();
-                print_forced(format_args!("\na second error while stopping: {why}\n"));
+        Err(stopper) if (stopper & !PEERS_SETTLED_BIT) == here => {
+            if (stopper & PEERS_SETTLED_BIT) != 0 {
+                // SAFETY: this CPU is the sole stopping processor and all other
+                // online CPUs already settled before the first error report.
+                unsafe {
+                    CONSOLE.force_lock().on_bugcheck_forced();
+                    print_forced(format_args!("\na second error while stopping: {why}\n"));
+                }
+            } else {
+                print_panic_uart(format_args!("\na second error while stopping: {why}\n"));
             }
             if BUGCHECK_HALT.load(Ordering::Relaxed) {
                 halt()
@@ -369,7 +423,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     }
     let me_bit = 1u64.checked_shl(here - 1).unwrap_or(0);
     let expected_mask = crate::ke::smp::online() & !me_bit;
-    if expected_mask != 0 {
+    let peers_settled = if expected_mask != 0 {
         arch::stop_others();
         // Wait (with a bounded spin timeout) for every other online CPU to
         // enter its stop handler before calling `force_lock()` or firmware
@@ -382,19 +436,31 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
             core::hint::spin_loop();
             spins += 1;
         }
-    }
+        (STOPPED_MASK.load(Ordering::Acquire) & expected_mask) == expected_mask
+    } else {
+        true
+    };
     if let Some(data) = data {
         crate::ke::bugcheck::record(data);
     }
-    // SAFETY: every other online CPU has been sent the stop NMI/IPI and waited on.
-    unsafe {
-        CONSOLE.force_lock().on_bugcheck_forced();
-        print_forced(format_args!("\nBUGCHECK: {why}\n"));
-        dump_fatal_stack();
+    if peers_settled {
+        STOPPER.store(here | PEERS_SETTLED_BIT, Ordering::Release);
+        // SAFETY: every other online CPU has acknowledged stop in
+        // `STOPPED_MASK` (Acquire-synchronized with `note_stopped`).
+        unsafe {
+            CONSOLE.force_lock().on_bugcheck_forced();
+            print_forced(format_args!("\nBUGCHECK: {why}\n"));
+            dump_fatal_stack();
+            crate::ke::bugcheck::run_callbacks();
+        }
+    } else {
+        // One or more peer CPUs did not acknowledge stop within the spin
+        // budget (for example on arm64 with DAIF masked). Never call
+        // `force_lock()` on `CONSOLE`, `MODULES`, or `RECORDS` while another
+        // CPU may still hold them; emit the stop line through the state-free
+        // panic UART instead.
+        print_panic_uart(format_args!("\nBUGCHECK (peers unsettled): {why}\n"));
     }
-    // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
-    // once.
-    unsafe { crate::ke::bugcheck::run_callbacks() };
     if BUGCHECK_HALT.load(Ordering::Relaxed) {
         halt()
     }

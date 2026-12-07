@@ -994,7 +994,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
         _ => ["synchronous exception", "IRQ", "FIQ", "SError"][(vector & 3) as usize],
     };
     let x = &frame.x;
-    let image = crate::ldr::FatalLocation(frame.elr);
+    let image = crate::ldr::FatalLocation::new(frame.elr);
     let stop = crate::ke::seh::StopLine(stop);
     crate::kd::bugcheck(format_args!(
         "{stop}{kind} (vector {vector}, esr {:#x}) at pc={:#018x} in {image}\n\

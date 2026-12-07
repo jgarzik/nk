@@ -62,6 +62,50 @@ pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
     }
 }
 
+/// Write `s` directly to the 16550 UART without UEFI boot services (used by
+/// the loader's panic handler if a panic occurs after `ExitBootServices`).
+pub fn panic_uart_write(serial: Serial, s: &str) {
+    if serial.kind != Serial::PORT_16550 || serial.base == 0 || serial.base > u64::from(u16::MAX) {
+        return;
+    }
+    let port = serial.base as u16;
+    let put = |byte: u8| {
+        const LINE_STATUS: u16 = 5;
+        const TX_EMPTY: u8 = 0x20;
+        for _ in 0..100_000u32 {
+            let status: u8;
+            // SAFETY: reading 16550 line-status port during fatal loader panic.
+            unsafe {
+                core::arch::asm!(
+                    "in al, dx",
+                    in("dx") port + LINE_STATUS,
+                    out("al") status,
+                    options(nomem, nostack)
+                );
+            }
+            if status & TX_EMPTY != 0 {
+                // SAFETY: writing one diagnostic byte to 16550 TX holding register.
+                unsafe {
+                    core::arch::asm!(
+                        "out dx, al",
+                        in("dx") port,
+                        in("al") byte,
+                        options(nomem, nostack)
+                    );
+                }
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    for b in s.bytes() {
+        if b == b'\n' {
+            put(b'\r');
+        }
+        put(b);
+    }
+}
+
 /// The cycle counter (`RDTSC`), as winload reads its performance counter.
 pub fn cycles() -> u64 {
     // SAFETY: RDTSC only reads a counter, which firmware leaves readable.

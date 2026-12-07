@@ -1900,18 +1900,32 @@ pub unsafe fn try_locate_fatal(address: u64) -> Option<Located> {
 }
 
 /// Deferred [`locate_fatal`] formatter so fatal trap paths do not call
-/// `MODULES.force_lock()` before `kd::stop()` has halted the other CPUs.
-pub struct FatalLocation(pub u64);
+/// `MODULES.force_lock()` before `kd::stop()` has confirmed every other online
+/// CPU is halted.
+pub struct FatalLocation(u64);
+
+impl FatalLocation {
+    /// Wrap a raw instruction address for deferred module formatting.
+    pub const fn new(address: u64) -> Self {
+        Self(address)
+    }
+}
 
 impl core::fmt::Display for FatalLocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let loc = if crate::kd::stopping() {
-            // SAFETY: `kd::stopping()` is set only once `kd::stop()` owns system stop.
-            unsafe { locate_fatal(self.0) }
+        if crate::kd::peers_settled_here() {
+            // SAFETY: `peers_settled_here()` proves this CPU is the sole
+            // stopping processor and all other online CPUs have acknowledged stop.
+            let loc = unsafe { locate_fatal(self.0) };
+            core::fmt::Display::fmt(&loc, f)
+        } else if crate::kd::stopping() {
+            // Stopping is in progress but peer CPUs have not settled (or we
+            // are not the stopper): never call `force_lock` or `MODULES.lock`.
+            write!(f, "{:#x}", self.0)
         } else {
-            Located(module_containing(self.0).map(|m| (m, self.0 - m.base)))
-        };
-        core::fmt::Display::fmt(&loc, f)
+            let loc = Located(module_containing(self.0).map(|m| (m, self.0 - m.base)));
+            core::fmt::Display::fmt(&loc, f)
+        }
     }
 }
 

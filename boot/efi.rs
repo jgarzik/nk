@@ -7,7 +7,7 @@
 
 use core::ffi::c_void;
 use core::fmt;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 pub type Handle = *mut c_void;
 pub type Status = usize;
@@ -211,32 +211,52 @@ struct FileProto {
 /// Offsets in `EFI_FILE_INFO`.
 const INFO_FILE_SIZE: usize = 8;
 
-static SYSTEM_TABLE: AtomicPtr<SystemTable> = AtomicPtr::new(core::ptr::null_mut());
+static BOOT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BOOT_SERVICES: AtomicPtr<BootServices> = AtomicPtr::new(core::ptr::null_mut());
+static CONSOLE_OUT: AtomicPtr<TextOutput> = AtomicPtr::new(core::ptr::null_mut());
+static RUNTIME_TABLE: AtomicPtr<RuntimeServices> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Record the system table firmware passed to the entry point.
+/// Non-`Copy` typestate capability representing active UEFI boot services.
+///
+/// Consumed by [`Boot::exit_boot_services`], which transitions to [`Runtime`]
+/// so no boot-services routine or firmware console call can compile after
+/// `ExitBootServices`.
+///
+/// # Invariants
+/// - `st` and `bs` are valid firmware table pointers for as long as this
+///   `Boot` value is alive (boot services have not been exited).
+/// - No `&'static` references are formed to firmware memory; table fields are
+///   read through raw pointers only.
+pub struct Boot {
+    st: *mut SystemTable,
+    bs: *mut BootServices,
+}
+
+/// Typestate token witnessing that UEFI `ExitBootServices` has succeeded and
+/// only runtime services remain valid.
+pub struct Runtime {
+    _private: (),
+}
+
+/// Record firmware's system table and mint the unique [`Boot`] capability.
 ///
 /// # Safety
-/// `st` must be the valid `EFI_SYSTEM_TABLE` pointer for this image, and
-/// boot services must still be active.
-pub unsafe fn init(st: *mut SystemTable) {
-    SYSTEM_TABLE.store(st, Ordering::Relaxed);
-}
-
-fn st() -> &'static SystemTable {
-    // SAFETY: `init` stored the firmware's system table, which stays valid
-    // and unmoved for the life of the image.
-    unsafe { &*SYSTEM_TABLE.load(Ordering::Relaxed) }
-}
-
-fn bs() -> &'static BootServices {
-    // SAFETY: the system table's boot services pointer is valid until
-    // ExitBootServices, after which nkload calls nothing here.
-    unsafe { &*st().boot }
-}
-
-/// The firmware's runtime services table (stays valid after boot services).
-pub fn runtime() -> *mut RuntimeServices {
-    st().runtime
+/// Must be called once at image entry with the valid `EFI_SYSTEM_TABLE`
+/// pointer firmware passed, while boot services are active.
+pub unsafe fn init(st: *mut SystemTable) -> Boot {
+    // SAFETY: per caller contract, `st` is the live `EFI_SYSTEM_TABLE`.
+    let (bs, rt, con) = unsafe {
+        (
+            (&raw const (*st).boot).read(),
+            (&raw const (*st).runtime).read(),
+            (&raw const (*st).console_out).read(),
+        )
+    };
+    BOOT_SERVICES.store(bs, Ordering::Release);
+    CONSOLE_OUT.store(con, Ordering::Release);
+    RUNTIME_TABLE.store(rt, Ordering::Release);
+    BOOT_ACTIVE.store(true, Ordering::Release);
+    Boot { st, bs }
 }
 
 /// `EFI_TIME`, as `GetTime` fills it.
@@ -256,54 +276,6 @@ struct Time {
     pad2: u8,
 }
 
-/// The firmware clock as `(year, month, day, hour, minute, second)`, if
-/// it has one. Taken as UTC, which is what firmware clocks under QEMU
-/// keep and what Windows expects of a UEFI machine's clock.
-pub fn time() -> Option<[u32; 6]> {
-    clock().map(|(fields, _, _)| fields.map(u32::from))
-}
-
-/// The firmware clock as `(year, month, day, hour, minute, second)`,
-/// its nanoseconds and its time zone in minutes, if it has one.
-pub fn clock() -> Option<([u16; 6], u32, i16)> {
-    type GetTime = unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status;
-    let mut t = Time::default();
-    // SAFETY: GetTime is the first runtime service after the table
-    // header; it fills the structure passed and takes an optional second
-    // pointer.
-    let status = unsafe {
-        let get: GetTime = core::mem::transmute((*runtime()).time_and_variables[0]);
-        get(&raw mut t, core::ptr::null_mut())
-    };
-    (status == SUCCESS).then(|| {
-        (
-            [
-                t.year,
-                t.month.into(),
-                t.day.into(),
-                t.hour.into(),
-                t.minute.into(),
-                t.second.into(),
-            ],
-            t.nanosecond,
-            t.time_zone,
-        )
-    })
-}
-
-/// Wait `microseconds`.
-pub fn stall(microseconds: usize) {
-    // SAFETY: Stall takes a count and nothing else.
-    unsafe { (bs().stall)(microseconds) };
-}
-
-/// Whether firmware offers the protocol `guid`.
-pub fn has_protocol(guid: &Guid) -> bool {
-    let mut interface: *mut c_void = core::ptr::null_mut();
-    // SAFETY: LocateProtocol writes one interface pointer.
-    unsafe { (bs().locate_protocol)(guid, core::ptr::null_mut(), &raw mut interface) == SUCCESS }
-}
-
 /// What firmware's random number generator did.
 pub enum Rng {
     /// There is none: the status of looking for it.
@@ -313,32 +285,16 @@ pub enum Rng {
     Filled,
 }
 
-/// Fill `out` from firmware's `EFI_RNG_PROTOCOL`, with its default
-/// algorithm.
-pub fn rng(out: &mut [u8]) -> Rng {
-    let mut interface: *mut c_void = core::ptr::null_mut();
-    // SAFETY: LocateProtocol writes one interface pointer; GetRNG fills
-    // `out.len()` bytes of `out`, and a null algorithm is its default.
-    unsafe {
-        let s = (bs().locate_protocol)(&RNG, core::ptr::null_mut(), &raw mut interface);
-        if s != SUCCESS {
-            return Rng::Absent(s);
-        }
-        let rng = interface.cast::<RngProto>();
-        match ((*rng).get_rng)(rng, core::ptr::null(), out.len(), out.as_mut_ptr()) {
-            SUCCESS => Rng::Filled,
-            s => Rng::Failed(s),
-        }
-    }
-}
-
 /// Power the machine off. Works before and after `ExitBootServices`.
 pub fn shutdown() -> ! {
-    // SAFETY: the runtime table is valid for the life of the system, and
-    // ResetSystem takes no pointers with EfiResetShutdown.
-    unsafe {
-        if let Some(reset) = (*runtime()).reset_system {
-            reset(RESET_SHUTDOWN, SUCCESS, 0, core::ptr::null());
+    let rt = RUNTIME_TABLE.load(Ordering::Acquire);
+    if !rt.is_null() {
+        // SAFETY: `RUNTIME_TABLE` is valid for the life of the system, and
+        // `ResetSystem` takes no pointers with `EfiResetShutdown`.
+        unsafe {
+            if let Some(reset) = (&raw const (*rt).reset_system).read() {
+                reset(RESET_SHUTDOWN, SUCCESS, 0, core::ptr::null());
+            }
         }
     }
     loop {
@@ -355,82 +311,445 @@ fn ucs2<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 
-pub struct Console;
+/// Write UTF-8 text to a live UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL`.
+///
+/// # Safety
+/// `out` must be a live `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` pointer while boot
+/// services are active.
+unsafe fn write_text_output(out: *mut TextOutput, s: &str) {
+    if out.is_null() {
+        return;
+    }
+    let mut buf = [0u16; 65];
+    let mut n = 0;
+    let flush = |buf: &mut [u16; 65], n: &mut usize| {
+        buf[*n] = 0;
+        // SAFETY: per caller contract, `out` is live and `buf` is NUL-terminated.
+        unsafe { ((&raw const (*out).output_string).read())(out, buf.as_ptr()) };
+        *n = 0;
+    };
+    for c in s.chars() {
+        // Firmware consoles want CR LF.
+        let units: &[u16] = if c == '\n' { &[13, 10] } else { &[c as u16] };
+        if n + units.len() > 64 {
+            flush(&mut buf, &mut n);
+        }
+        buf[n..n + units.len()].copy_from_slice(units);
+        n += units.len();
+    }
+    flush(&mut buf, &mut n);
+}
 
-impl fmt::Write for Console {
+pub struct Console<'a>(pub &'a Boot);
+
+impl fmt::Write for Console<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let out = st().console_out;
-        if out.is_null() {
-            return Ok(());
-        }
-        let mut buf = [0u16; 65];
-        let mut n = 0;
-        let flush = |buf: &mut [u16; 65], n: &mut usize| {
-            buf[*n] = 0;
-            // SAFETY: `out` is the firmware's text protocol and `buf` is a
-            // NUL-terminated string that outlives the call.
-            unsafe { ((*out).output_string)(out, buf.as_ptr()) };
-            *n = 0;
-        };
-        for c in s.chars() {
-            // Firmware consoles want CR LF.
-            let units: &[u16] = if c == '\n' { &[13, 10] } else { &[c as u16] };
-            if n + units.len() > 64 {
-                flush(&mut buf, &mut n);
-            }
-            buf[n..n + units.len()].copy_from_slice(units);
-            n += units.len();
-        }
-        flush(&mut buf, &mut n);
+        // SAFETY: `&Boot` proves boot services are active and `st` is valid.
+        let out = unsafe { (&raw const (*self.0.st).console_out).read() };
+        // SAFETY: `out` is firmware's text output protocol while boot services are active.
+        unsafe { write_text_output(out, s) };
         Ok(())
     }
 }
 
+/// Write a panic message to UEFI `ConOut` if boot services are still active.
+/// Returns `false` after `ExitBootServices` so the panic handler falls back
+/// to direct serial UART output without touching freed boot-services memory.
+pub fn write_panic_console(args: fmt::Arguments<'_>) -> bool {
+    if !BOOT_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let out = CONSOLE_OUT.load(Ordering::Acquire);
+    if out.is_null() {
+        return false;
+    }
+    struct RawCon(*mut TextOutput);
+    impl fmt::Write for RawCon {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            // SAFETY: `BOOT_ACTIVE` was observed true and loader is single-threaded.
+            unsafe { write_text_output(self.0, s) };
+            Ok(())
+        }
+    }
+    let _ = fmt::Write::write_fmt(&mut RawCon(out), args);
+    true
+}
+
 #[macro_export]
 macro_rules! println {
-    ($($arg:tt)*) => {{
+    ($boot:expr, $($arg:tt)*) => {{
         use core::fmt::Write as _;
-        let _ = writeln!($crate::efi::Console, $($arg)*);
+        let _ = writeln!($crate::efi::Console($boot), $($arg)*);
     }};
 }
 
 /// `AllocateMaxAddress` mode for `BootServices::AllocatePages`.
 const ALLOCATE_MAX_ADDRESS: u32 = 1;
 
-/// Allocate `pages` zeroed 4 KiB pages. Returns the physical address.
-pub fn alloc_pages(pages: usize) -> Option<u64> {
-    let mut addr = 0u64;
-    // SAFETY: AllocatePages writes one address through the out pointer.
-    let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, LOADER_DATA, pages, &raw mut addr) };
-    if s != SUCCESS {
-        return None;
+impl Boot {
+    /// The firmware's runtime services table (stays valid after boot services).
+    pub fn runtime(&self) -> *mut RuntimeServices {
+        // SAFETY: per `Boot` invariants, `self.st` is valid.
+        unsafe { (&raw const (*self.st).runtime).read() }
     }
-    // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
-    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
-    Some(addr)
-}
 
-/// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`
-/// (BOOT-1: guarantees x86-64 AP bootstrap CR3 lies below 4 GiB).
-pub fn alloc_pages_below(pages: usize, max_addr: u64) -> Option<u64> {
-    let mut addr = max_addr;
-    // SAFETY: AllocatePages writes one address through the out pointer.
-    let s =
-        unsafe { (bs().allocate_pages)(ALLOCATE_MAX_ADDRESS, LOADER_DATA, pages, &raw mut addr) };
-    if s != SUCCESS {
-        return None;
+    /// The firmware clock as `(year, month, day, hour, minute, second)`, if
+    /// it has one. Taken as UTC, which is what firmware clocks under QEMU
+    /// keep and what Windows expects of a UEFI machine's clock.
+    pub fn time(&self) -> Option<[u32; 6]> {
+        self.clock().map(|(fields, _, _)| fields.map(u32::from))
     }
-    // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
-    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
-    Some(addr)
+
+    /// The firmware clock as `(year, month, day, hour, minute, second)`,
+    /// its nanoseconds and its time zone in minutes, if it has one.
+    pub fn clock(&self) -> Option<([u16; 6], u32, i16)> {
+        type GetTime = unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status;
+        let mut t = Time::default();
+        let rt = self.runtime();
+        // SAFETY: GetTime is the first runtime service after the table
+        // header; it fills the structure passed and takes an optional second
+        // pointer.
+        let status = unsafe {
+            let get: GetTime =
+                core::mem::transmute((&raw const (*rt).time_and_variables[0]).read());
+            get(&raw mut t, core::ptr::null_mut())
+        };
+        (status == SUCCESS).then(|| {
+            (
+                [
+                    t.year,
+                    t.month.into(),
+                    t.day.into(),
+                    t.hour.into(),
+                    t.minute.into(),
+                    t.second.into(),
+                ],
+                t.nanosecond,
+                t.time_zone,
+            )
+        })
+    }
+
+    /// Wait `microseconds`.
+    pub fn stall(&self, microseconds: usize) {
+        // SAFETY: Stall takes a count and nothing else while boot services live.
+        unsafe { ((&raw const (*self.bs).stall).read())(microseconds) };
+    }
+
+    /// Whether firmware offers the protocol `guid`.
+    pub fn has_protocol(&self, guid: &Guid) -> bool {
+        let mut interface: *mut c_void = core::ptr::null_mut();
+        // SAFETY: LocateProtocol writes one interface pointer.
+        unsafe {
+            ((&raw const (*self.bs).locate_protocol).read())(
+                guid,
+                core::ptr::null_mut(),
+                &raw mut interface,
+            ) == SUCCESS
+        }
+    }
+
+    /// Fill `out` from firmware's `EFI_RNG_PROTOCOL`, with its default
+    /// algorithm.
+    pub fn rng(&self, out: &mut [u8]) -> Rng {
+        let mut interface: *mut c_void = core::ptr::null_mut();
+        // SAFETY: LocateProtocol writes one interface pointer; GetRNG fills
+        // `out.len()` bytes of `out`, and a null algorithm is its default.
+        unsafe {
+            let s = ((&raw const (*self.bs).locate_protocol).read())(
+                &RNG,
+                core::ptr::null_mut(),
+                &raw mut interface,
+            );
+            if s != SUCCESS {
+                return Rng::Absent(s);
+            }
+            let rng = interface.cast::<RngProto>();
+            match ((&raw const (*rng).get_rng).read())(
+                rng,
+                core::ptr::null(),
+                out.len(),
+                out.as_mut_ptr(),
+            ) {
+                SUCCESS => Rng::Filled,
+                s => Rng::Failed(s),
+            }
+        }
+    }
+
+    /// Allocate `pages` zeroed 4 KiB pages. Returns the physical address.
+    pub fn alloc_pages(&self, pages: usize) -> Option<u64> {
+        let mut addr = 0u64;
+        // SAFETY: AllocatePages writes one address through the out pointer.
+        let s = unsafe {
+            ((&raw const (*self.bs).allocate_pages).read())(
+                ALLOCATE_ANY_PAGES,
+                LOADER_DATA,
+                pages,
+                &raw mut addr,
+            )
+        };
+        if s != SUCCESS {
+            return None;
+        }
+        // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
+        Some(addr)
+    }
+
+    /// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`
+    /// (guarantees x86-64 AP bootstrap CR3 lies below 4 GiB).
+    pub fn alloc_pages_below(&self, pages: usize, max_addr: u64) -> Option<u64> {
+        let mut addr = max_addr;
+        // SAFETY: AllocatePages writes one address through the out pointer.
+        let s = unsafe {
+            ((&raw const (*self.bs).allocate_pages).read())(
+                ALLOCATE_MAX_ADDRESS,
+                LOADER_DATA,
+                pages,
+                &raw mut addr,
+            )
+        };
+        if s != SUCCESS {
+            return None;
+        }
+        // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
+        Some(addr)
+    }
+
+    /// The ACPI RSDP from the configuration table (ACPI 2.0 preferred, ACPI 1.0
+    /// fallback), or 0.
+    pub fn rsdp(&self) -> u64 {
+        // SAFETY: firmware guarantees `nconfig` entries at `config`.
+        let (config, nconfig) = unsafe {
+            (
+                (&raw const (*self.st).config).read(),
+                (&raw const (*self.st).nconfig).read(),
+            )
+        };
+        if config.is_null() {
+            return 0;
+        }
+        let same = |a: &Guid, b: &Guid| (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3);
+        let mut v1 = 0u64;
+        for i in 0..nconfig {
+            // SAFETY: `i < nconfig` within firmware's configuration table array.
+            let entry = unsafe { config.add(i).read() };
+            if same(&entry.guid, &ACPI_20_TABLE) {
+                return entry.table as u64;
+            }
+            if v1 == 0 && same(&entry.guid, &ACPI_10_TABLE) {
+                v1 = entry.table as u64;
+            }
+        }
+        v1
+    }
+
+    /// Read the current memory map into `buf`. Returns (bytes, descriptor size, map key).
+    pub fn memory_map(&self, buf: &mut [u8]) -> Option<(usize, usize, usize)> {
+        let (mut size, mut key, mut desc, mut ver) = (buf.len(), 0, 0, 0);
+        // SAFETY: the out pointers are valid and `size` bounds the buffer.
+        let s = unsafe {
+            ((&raw const (*self.bs).get_memory_map).read())(
+                &raw mut size,
+                buf.as_mut_ptr(),
+                &raw mut key,
+                &raw mut desc,
+                &raw mut ver,
+            )
+        };
+        (s == SUCCESS).then_some((size, desc, key))
+    }
+
+    /// Leave boot services, consuming `self`. On success, transitions to
+    /// [`Runtime`] and disables pool/console boot-service hooks; on failure,
+    /// returns `Err(self)` so the caller may refresh the memory map and retry.
+    pub fn exit_boot_services(self, image: Handle, key: usize) -> Result<Runtime, Self> {
+        // SAFETY: `image` is this image's handle and `key` names a memory map.
+        let s = unsafe { ((&raw const (*self.bs).exit_boot_services).read())(image, key) };
+        if s == SUCCESS {
+            BOOT_ACTIVE.store(false, Ordering::Release);
+            BOOT_SERVICES.store(core::ptr::null_mut(), Ordering::Release);
+            CONSOLE_OUT.store(core::ptr::null_mut(), Ordering::Release);
+            Ok(Runtime { _private: () })
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Scan every UEFI `SimpleFileSystem` volume for `\Windows\System32\ntdll.dll`
+    /// and return the partition identity from its `EFI_DEVICE_PATH_PROTOCOL` Hard
+    /// Drive node, if present.
+    pub fn find_system_partition(&self) -> Option<nk_bootinfo::SystemPartition> {
+        const BY_PROTOCOL: u32 = 2;
+        let mut count = 0usize;
+        let mut handles: *mut Handle = core::ptr::null_mut();
+        // SAFETY: LocateHandleBuffer allocates an array of `count` handles via
+        // UEFI pool, which we free below.
+        let s = unsafe {
+            ((&raw const (*self.bs).locate_handle_buffer).read())(
+                BY_PROTOCOL,
+                &SIMPLE_FILE_SYSTEM,
+                core::ptr::null_mut(),
+                &raw mut count,
+                &raw mut handles,
+            )
+        };
+        if s != SUCCESS || handles.is_null() {
+            return None;
+        }
+        let mut found = None;
+        // SAFETY: `handles` holds `count` valid UEFI handles until `free_pool`.
+        unsafe {
+            let handle_protocol = (&raw const (*self.bs).handle_protocol).read();
+            let list = core::slice::from_raw_parts(handles, count);
+            for &handle in list {
+                let mut fs: *mut c_void = core::ptr::null_mut();
+                if handle_protocol(handle, &SIMPLE_FILE_SYSTEM, &raw mut fs) != SUCCESS {
+                    continue;
+                }
+                let fs = fs.cast::<FileSystem>();
+                let mut root_proto: *mut FileProto = core::ptr::null_mut();
+                if ((&raw const (*fs).open_volume).read())(fs, &raw mut root_proto) != SUCCESS {
+                    continue;
+                }
+                let root = File {
+                    proto: root_proto,
+                    boot: self,
+                };
+                if root.open("\\Windows\\System32\\ntdll.dll").is_none() {
+                    continue;
+                }
+                let mut dp: *mut c_void = core::ptr::null_mut();
+                if handle_protocol(handle, &DEVICE_PATH, &raw mut dp) != SUCCESS || dp.is_null() {
+                    continue;
+                }
+                // Walk nodes up to End-of-Device-Path (0x7F/0xFF) to bound the slice.
+                let base = dp.cast::<u8>();
+                let mut total = 0usize;
+                while total + 4 <= 4096 {
+                    let kind = base.add(total).read();
+                    let sub = base.add(total + 1).read();
+                    let len = u16::from_le_bytes([
+                        base.add(total + 2).read(),
+                        base.add(total + 3).read(),
+                    ]) as usize;
+                    if len < 4 || total + len > 4096 {
+                        break;
+                    }
+                    total += len;
+                    if kind == 0x7F && sub == 0xFF {
+                        break;
+                    }
+                }
+                let bytes = core::slice::from_raw_parts(base, total);
+                if let Some(part) = nk_bootinfo::parse_hd_device_path(bytes) {
+                    found = Some(part);
+                    break;
+                }
+            }
+            ((&raw const (*self.bs).free_pool).read())(handles.cast());
+        }
+        found
+    }
+
+    /// The root directory of the volume nkload was started from.
+    pub fn boot_volume(&self, image: Handle) -> Option<File<'_>> {
+        let mut li: *mut c_void = core::ptr::null_mut();
+        let mut fs: *mut c_void = core::ptr::null_mut();
+        let mut root: *mut FileProto = core::ptr::null_mut();
+        // SAFETY: each call writes one interface pointer on success; the
+        // interfaces are firmware objects valid during boot services.
+        unsafe {
+            let handle_protocol = (&raw const (*self.bs).handle_protocol).read();
+            if handle_protocol(image, &LOADED_IMAGE, &raw mut li) != SUCCESS {
+                return None;
+            }
+            let device = (&raw const (*li.cast::<LoadedImage>()).device).read();
+            if handle_protocol(device, &SIMPLE_FILE_SYSTEM, &raw mut fs) != SUCCESS {
+                return None;
+            }
+            let fs = fs.cast::<FileSystem>();
+            if ((&raw const (*fs).open_volume).read())(fs, &raw mut root) != SUCCESS {
+                return None;
+            }
+        }
+        Some(File {
+            proto: root,
+            boot: self,
+        })
+    }
+
+    /// Query the active UEFI Graphics Output Protocol linear framebuffer before
+    /// `ExitBootServices`. Returns `None` on headless systems, BLT-only modes, or
+    /// unsupported pixel formats.
+    pub fn find_framebuffer(&self) -> Option<nk_bootinfo::Framebuffer> {
+        let mut proto: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `GRAPHICS_OUTPUT` is a valid protocol GUID; `proto` is writable.
+        let s = unsafe {
+            ((&raw const (*self.bs).locate_protocol).read())(
+                &GRAPHICS_OUTPUT,
+                core::ptr::null_mut(),
+                &raw mut proto,
+            )
+        };
+        if s != SUCCESS || proto.is_null() {
+            return None;
+        }
+        // SAFETY: `proto` points to firmware's live `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
+        let mode_ptr = unsafe { (&raw const (*proto.cast::<GraphicsOutput>()).mode).read() };
+        if mode_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `mode_ptr` is non-null per check above.
+        let (fb_base, fb_size, info_ptr) = unsafe {
+            (
+                (&raw const (*mode_ptr).framebuffer_base).read(),
+                (&raw const (*mode_ptr).framebuffer_size).read(),
+                (&raw const (*mode_ptr).info).read(),
+            )
+        };
+        if info_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `info_ptr` is non-null per check above.
+        let info = unsafe { info_ptr.read() };
+        let format = match info.pixel_format {
+            0 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX,
+            1 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX,
+            2 => {
+                // `PixelBitMask`: accept 32-bpp BGRX or RGBX masks only.
+                let m = info.pixel_info;
+                if m.red == 0x00FF_0000 && m.green == 0x0000_FF00 && m.blue == 0x0000_00FF {
+                    nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX
+                } else if m.red == 0x0000_00FF && m.green == 0x0000_FF00 && m.blue == 0x00FF_0000 {
+                    nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX
+                } else {
+                    return None;
+                }
+            }
+            // `PixelBltOnly` (3) or unknown: no linear framebuffer.
+            _ => return None,
+        };
+        nk_bootinfo::Framebuffer::validate(
+            fb_base,
+            fb_size as u64,
+            info.horizontal_resolution,
+            info.vertical_resolution,
+            info.pixels_per_scan_line,
+            format,
+        )
+    }
 }
 
 /// Pool memory from firmware, for the library code nkload shares with
 /// the kernel (the registry reader) that is built against `alloc`.
-/// Usable only while boot services are, as everything in nkload is.
+/// Usable only while boot services are active; post-exit calls fail safely
+/// instead of dereferencing freed boot-services tables.
 /// Firmware's pool is 8-byte aligned; stricter alignments are satisfied by
 /// over-allocating and stashing the raw `AllocatePool` pointer immediately
-/// before the aligned block (`PORT-7`).
+/// before the aligned block.
 pub struct Pool;
 
 /// The alignment `AllocatePool` gives.
@@ -442,11 +761,19 @@ const POOL_ALIGN: usize = 8;
 // address), and FreePool takes the original pointer back.
 unsafe impl core::alloc::GlobalAlloc for Pool {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if !BOOT_ACTIVE.load(Ordering::Acquire) {
+            return core::ptr::null_mut();
+        }
+        let bs = BOOT_SERVICES.load(Ordering::Acquire);
+        if bs.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `BOOT_ACTIVE` was observed true and loader is single-threaded.
+        let allocate_pool = unsafe { (&raw const (*bs).allocate_pool).read() };
         if layout.align() <= POOL_ALIGN {
             let mut block = core::ptr::null_mut();
             // SAFETY: AllocatePool writes one pointer through the out pointer.
-            return match unsafe { (bs().allocate_pool)(LOADER_DATA, layout.size(), &raw mut block) }
-            {
+            return match unsafe { allocate_pool(LOADER_DATA, layout.size(), &raw mut block) } {
                 SUCCESS => block,
                 _ => core::ptr::null_mut(),
             };
@@ -457,9 +784,7 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
         };
         let mut raw = core::ptr::null_mut();
         // SAFETY: AllocatePool writes one pointer through the out pointer.
-        if unsafe { (bs().allocate_pool)(LOADER_DATA, total, &raw mut raw) } != SUCCESS
-            || raw.is_null()
-        {
+        if unsafe { allocate_pool(LOADER_DATA, total, &raw mut raw) } != SUCCESS || raw.is_null() {
             return core::ptr::null_mut();
         }
         let min_addr = raw.addr() + core::mem::size_of::<*mut u8>();
@@ -473,19 +798,28 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: core::alloc::Layout) {
+        if !BOOT_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let bs = BOOT_SERVICES.load(Ordering::Acquire);
+        if bs.is_null() {
+            return;
+        }
+        // SAFETY: `BOOT_ACTIVE` was observed true and loader is single-threaded.
+        let free_pool = unsafe { (&raw const (*bs).free_pool).read() };
         if layout.align() <= POOL_ALIGN {
             // SAFETY: `block` came directly from `AllocatePool`, per contract.
-            unsafe { (bs().free_pool)(block) };
+            unsafe { free_pool(block) };
         } else {
             // SAFETY: `alloc` stashed the raw `AllocatePool` pointer at `sub(1)`.
             let raw = unsafe { block.cast::<*mut u8>().sub(1).read() };
             // SAFETY: `raw` came from `AllocatePool`.
-            unsafe { (bs().free_pool)(raw) };
+            unsafe { free_pool(raw) };
         }
     }
 }
 
-/// A byte slice over memory from `alloc_pages`, which is never freed.
+/// A byte slice over memory from `Boot::alloc_pages`, which is never freed.
 ///
 /// # Safety
 /// `addr` must point to a uniquely owned `alloc_pages` allocation of at least
@@ -495,149 +829,34 @@ pub unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }
 
-/// The ACPI RSDP from the configuration table (ACPI 2.0 preferred, ACPI 1.0
-/// fallback), or 0.
-pub fn rsdp() -> u64 {
-    // SAFETY: firmware guarantees `nconfig` entries at `config`.
-    let tables = unsafe { core::slice::from_raw_parts(st().config, st().nconfig) };
-    let same = |a: &Guid, b: &Guid| (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3);
-    tables
-        .iter()
-        .find(|t| same(&t.guid, &ACPI_20_TABLE))
-        .or_else(|| tables.iter().find(|t| same(&t.guid, &ACPI_10_TABLE)))
-        .map_or(0, |t| t.table as u64)
+/// An open file or directory on the boot volume, lifetime-bound to [`Boot`]
+/// so it must be closed before [`Boot::exit_boot_services`] can be called.
+pub struct File<'a> {
+    proto: *mut FileProto,
+    boot: &'a Boot,
 }
 
-/// Read the current memory map into `buf`. Returns (bytes, descriptor size, map key).
-pub fn memory_map(buf: &mut [u8]) -> Option<(usize, usize, usize)> {
-    let (mut size, mut key, mut desc, mut ver) = (buf.len(), 0, 0, 0);
-    // SAFETY: the out pointers are valid and `size` bounds the buffer.
-    let s = unsafe {
-        (bs().get_memory_map)(
-            &raw mut size,
-            buf.as_mut_ptr(),
-            &raw mut key,
-            &raw mut desc,
-            &raw mut ver,
-        )
-    };
-    (s == SUCCESS).then_some((size, desc, key))
-}
-
-/// Leave boot services. After `true`, only runtime services may be called.
-pub fn exit_boot_services(image: Handle, key: usize) -> bool {
-    // SAFETY: `image` is this image's handle and `key` names a memory map.
-    unsafe { (bs().exit_boot_services)(image, key) == SUCCESS }
-}
-
-/// Scan every UEFI `SimpleFileSystem` volume for `\Windows\System32\ntdll.dll`
-/// and return the partition identity from its `EFI_DEVICE_PATH_PROTOCOL` Hard
-/// Drive node, if present.
-pub fn find_system_partition() -> Option<nk_bootinfo::SystemPartition> {
-    const BY_PROTOCOL: u32 = 2;
-    let mut count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
-    // SAFETY: LocateHandleBuffer allocates an array of `count` handles via
-    // UEFI pool, which we free below.
-    let s = unsafe {
-        (bs().locate_handle_buffer)(
-            BY_PROTOCOL,
-            &SIMPLE_FILE_SYSTEM,
-            core::ptr::null_mut(),
-            &raw mut count,
-            &raw mut handles,
-        )
-    };
-    if s != SUCCESS || handles.is_null() {
-        return None;
-    }
-    let mut found = None;
-    // SAFETY: `handles` holds `count` valid UEFI handles until `free_pool`.
-    unsafe {
-        let list = core::slice::from_raw_parts(handles, count);
-        for &handle in list {
-            let mut fs: *mut c_void = core::ptr::null_mut();
-            if (bs().handle_protocol)(handle, &SIMPLE_FILE_SYSTEM, &raw mut fs) != SUCCESS {
-                continue;
-            }
-            let fs = fs.cast::<FileSystem>();
-            let mut root_proto: *mut FileProto = core::ptr::null_mut();
-            if ((*fs).open_volume)(fs, &raw mut root_proto) != SUCCESS {
-                continue;
-            }
-            let root = File(root_proto);
-            if root.open("\\Windows\\System32\\ntdll.dll").is_none() {
-                continue;
-            }
-            let mut dp: *mut c_void = core::ptr::null_mut();
-            if (bs().handle_protocol)(handle, &DEVICE_PATH, &raw mut dp) != SUCCESS || dp.is_null()
-            {
-                continue;
-            }
-            // Walk nodes up to End-of-Device-Path (0x7F/0xFF) to bound the slice.
-            let base = dp.cast::<u8>();
-            let mut total = 0usize;
-            while total + 4 <= 4096 {
-                let kind = base.add(total).read();
-                let sub = base.add(total + 1).read();
-                let len =
-                    u16::from_le_bytes([base.add(total + 2).read(), base.add(total + 3).read()])
-                        as usize;
-                if len < 4 || total + len > 4096 {
-                    break;
-                }
-                total += len;
-                if kind == 0x7F && sub == 0xFF {
-                    break;
-                }
-            }
-            let bytes = core::slice::from_raw_parts(base, total);
-            if let Some(part) = nk_bootinfo::parse_hd_device_path(bytes) {
-                found = Some(part);
-                break;
-            }
-        }
-        (bs().free_pool)(handles.cast());
-    }
-    found
-}
-
-/// An open file or directory on the boot volume.
-pub struct File(*mut FileProto);
-
-impl File {
-    /// The root directory of the volume nkload was started from.
-    pub fn boot_volume(image: Handle) -> Option<File> {
-        let mut li: *mut c_void = core::ptr::null_mut();
-        let mut fs: *mut c_void = core::ptr::null_mut();
-        let mut root: *mut FileProto = core::ptr::null_mut();
-        // SAFETY: each call writes one interface pointer on success; the
-        // interfaces are firmware objects valid during boot services.
-        unsafe {
-            if (bs().handle_protocol)(image, &LOADED_IMAGE, &raw mut li) != SUCCESS {
-                return None;
-            }
-            let device = (*li.cast::<LoadedImage>()).device;
-            if (bs().handle_protocol)(device, &SIMPLE_FILE_SYSTEM, &raw mut fs) != SUCCESS {
-                return None;
-            }
-            let fs = fs.cast::<FileSystem>();
-            if ((*fs).open_volume)(fs, &raw mut root) != SUCCESS {
-                return None;
-            }
-        }
-        Some(File(root))
-    }
-
+impl<'a> File<'a> {
     /// Open `path` (backslash separated) relative to this directory.
-    pub fn open(&self, path: &str) -> Option<File> {
+    pub fn open(&self, path: &str) -> Option<File<'a>> {
         let name: [u16; 128] = ucs2(path);
         let mut out: *mut FileProto = core::ptr::null_mut();
-        // SAFETY: `self.0` is an open file protocol; `name` is NUL terminated.
-        let s = unsafe { ((*self.0).open)(self.0, &raw mut out, name.as_ptr(), FILE_MODE_READ, 0) };
+        // SAFETY: `self.proto` is an open file protocol; `name` is NUL terminated.
+        let s = unsafe {
+            ((&raw const (*self.proto).open).read())(
+                self.proto,
+                &raw mut out,
+                name.as_ptr(),
+                FILE_MODE_READ,
+                0,
+            )
+        };
         // Lazily: a `File` built around the null pointer of a failed open
         // would be closed when dropped.
-        (s == SUCCESS).then(|| File(out))
+        (s == SUCCESS).then(|| File {
+            proto: out,
+            boot: self.boot,
+        })
     }
 
     /// Size in bytes.
@@ -646,7 +865,12 @@ impl File {
         let mut len = size_of_val(&info);
         // SAFETY: `info` is an aligned buffer of `len` bytes.
         let s = unsafe {
-            ((*self.0).get_info)(self.0, &FILE_INFO, &raw mut len, info.as_mut_ptr().cast())
+            ((&raw const (*self.proto).get_info).read())(
+                self.proto,
+                &FILE_INFO,
+                &raw mut len,
+                info.as_mut_ptr().cast(),
+            )
         };
         (s == SUCCESS).then_some(info[INFO_FILE_SIZE / 8] as usize)
     }
@@ -655,7 +879,9 @@ impl File {
     pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
         let mut len = buf.len();
         // SAFETY: `buf` is valid for `len` bytes.
-        let s = unsafe { ((*self.0).read)(self.0, &raw mut len, buf.as_mut_ptr()) };
+        let s = unsafe {
+            ((&raw const (*self.proto).read).read())(self.proto, &raw mut len, buf.as_mut_ptr())
+        };
         (s == SUCCESS).then_some(len)
     }
 
@@ -676,7 +902,7 @@ impl File {
     /// Read the whole file into freshly allocated pages.
     pub fn read_all(&self) -> Option<&'static mut [u8]> {
         let size = self.size()?;
-        let phys = alloc_pages(size.div_ceil(4096).max(1))?;
+        let phys = self.boot.alloc_pages(size.div_ceil(4096).max(1))?;
         // SAFETY: `phys` is a freshly allocated unique buffer of `size` bytes.
         let buf = unsafe { page_slice(phys, size) };
         self.read_exact(buf)?;
@@ -738,59 +964,10 @@ struct GraphicsOutput {
     mode: *const GopMode,
 }
 
-/// Query the active UEFI Graphics Output Protocol linear framebuffer before
-/// `ExitBootServices`. Returns `None` on headless systems, BLT-only modes, or
-/// unsupported pixel formats.
-pub fn find_framebuffer() -> Option<nk_bootinfo::Framebuffer> {
-    let mut proto: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `GRAPHICS_OUTPUT` is a valid protocol GUID; `proto` is writable.
-    let s =
-        unsafe { (bs().locate_protocol)(&GRAPHICS_OUTPUT, core::ptr::null_mut(), &raw mut proto) };
-    if s != SUCCESS || proto.is_null() {
-        return None;
-    }
-    // SAFETY: `proto` points to firmware's live `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
-    let gop = unsafe { &*proto.cast::<GraphicsOutput>() };
-    if gop.mode.is_null() {
-        return None;
-    }
-    // SAFETY: `gop.mode` is non-null per check above.
-    let mode = unsafe { &*gop.mode };
-    if mode.info.is_null() {
-        return None;
-    }
-    // SAFETY: `mode.info` is non-null per check above.
-    let info = unsafe { *mode.info };
-    let format = match info.pixel_format {
-        0 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX,
-        1 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX,
-        2 => {
-            // `PixelBitMask`: accept 32-bpp BGRX or RGBX masks only.
-            let m = info.pixel_info;
-            if m.red == 0x00FF_0000 && m.green == 0x0000_FF00 && m.blue == 0x0000_00FF {
-                nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX
-            } else if m.red == 0x0000_00FF && m.green == 0x0000_FF00 && m.blue == 0x00FF_0000 {
-                nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX
-            } else {
-                return None;
-            }
-        }
-        // `PixelBltOnly` (3) or unknown: no linear framebuffer.
-        _ => return None,
-    };
-    nk_bootinfo::Framebuffer::validate(
-        mode.framebuffer_base,
-        mode.framebuffer_size as u64,
-        info.horizontal_resolution,
-        info.vertical_resolution,
-        info.pixels_per_scan_line,
-        format,
-    )
-}
-
-impl Drop for File {
+impl Drop for File<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is an open file protocol, closed exactly once.
-        unsafe { ((*self.0).close)(self.0) };
+        // SAFETY: `self.proto` is an open file protocol, closed while `Boot`
+        // is still alive (enforced by `&'a Boot`).
+        unsafe { ((&raw const (*self.proto).close).read())(self.proto) };
     }
 }

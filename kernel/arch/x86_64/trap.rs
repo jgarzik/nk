@@ -690,7 +690,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         } else {
             "0x0000009C MACHINE_CHECK_EXCEPTION"
         };
-        let image = crate::ldr::FatalLocation(frame.rip);
+        let image = crate::ldr::FatalLocation::new(frame.rip);
         crate::kd::bugcheck(format_args!(
             "{label} (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
              rsp={:#018x} rflags={:#x} cs={:#x}",
@@ -872,7 +872,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         FAST_FAIL => "driver fast-fail (reason code in rcx)",
         _ => "exception",
     };
-    let image = crate::ldr::FatalLocation(frame.rip);
+    let image = crate::ldr::FatalLocation::new(frame.rip);
     let stop = crate::ke::seh::StopLine(stop);
     crate::kd::bugcheck(format_args!(
         "{stop}{what} (vector {}, error {:#x}) at rip={:#018x} in {image}\n\
