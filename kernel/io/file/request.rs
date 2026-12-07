@@ -287,7 +287,7 @@ pub struct AsyncCompletion {
     pub event_handle: Option<u64>,
     pub apc_routine: usize,
     pub apc_context: usize,
-    pub iosb: *mut IO_STATUS_BLOCK,
+    pub iosb: crate::svc::capture::DeferredIosb,
 }
 
 /// Core asynchronous IRP builder/dispatcher consuming one caller-held reference
@@ -341,6 +341,8 @@ unsafe fn send_async_referenced_ex(
         return Err(err.status().into());
     }
     let irp = fresh_irp.into_raw();
+    let iosb_raw = async_comp.iosb.raw_abi_ptr();
+    let deferred_iosb = async_comp.iosb.into_user();
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
     // `IopCompleteRequest` APC, which signals and dereferences them on completion.
     unsafe {
@@ -364,7 +366,7 @@ unsafe fn send_async_referenced_ex(
         if sync_wait && held_event.is_null() {
             object::reference(file.cast());
         }
-        view.set_user_iosb(async_comp.iosb);
+        view.set_user_iosb(iosb_raw);
         view.set_requestor_mode(mode);
         let cur_thread = ke::pcr::current_thread();
         view.bind_current_thread();
@@ -379,6 +381,7 @@ unsafe fn send_async_referenced_ex(
             held_event,
             true,
             mode.is_user(),
+            deferred_iosb,
             async_comp.apc_routine,
             async_comp.apc_context,
             event_raw,
@@ -398,7 +401,7 @@ unsafe fn send_async_referenced_ex(
                     let _ = irp::cancel_async_irps(
                         file,
                         Some(cur_thread.addr()),
-                        Some(async_comp.iosb.addr()),
+                        Some(iosb_raw.addr()),
                     );
                     ke::wait::wait(Some(ev_ptr), None);
                 }
@@ -410,7 +413,7 @@ unsafe fn send_async_referenced_ex(
             });
             if status == STATUS_PENDING {
                 return NtSuccess::from_status(
-                    crate::svc::capture::UserIn::new(async_comp.iosb, rq)
+                    crate::svc::capture::UserIn::new(iosb_raw, rq)
                         .read()?
                         .Status,
                 );
@@ -776,6 +779,13 @@ pub unsafe fn transfer_async(
     rq: &Requestor<'_>,
 ) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, transfer_needs(major))?;
+    let deferred_iosb = if rq.is_user() {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp)
+    } else {
+        crate::svc::capture::DeferredIosb::from_kernel(iosb)
+    };
     // SAFETY: per the contract.
     unsafe {
         transfer_referenced_async(
@@ -789,7 +799,7 @@ pub unsafe fn transfer_async(
                 event_handle,
                 apc_routine,
                 apc_context,
-                iosb,
+                iosb: deferred_iosb,
             },
         )
     }
@@ -809,7 +819,7 @@ pub unsafe fn transfer_scatter_gather_async(
     event_handle: Option<u64>,
     apc_routine: usize,
     apc_context: usize,
-    iosb: *mut IO_STATUS_BLOCK,
+    iosb: crate::svc::capture::DeferredIosb,
     segs: &[usize],
     total_len: usize,
     offset: Option<i64>,
@@ -1093,6 +1103,13 @@ pub unsafe fn control_async(
     rq: &Requestor<'_>,
 ) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, control_needs(code))?;
+    let deferred_iosb = if rq.is_user() {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp)
+    } else {
+        crate::svc::capture::DeferredIosb::from_kernel(iosb)
+    };
     // SAFETY: per the contract.
     unsafe {
         control_referenced_async(
@@ -1107,7 +1124,7 @@ pub unsafe fn control_async(
                 event_handle,
                 apc_routine,
                 apc_context,
-                iosb,
+                iosb: deferred_iosb,
             },
         )
     }
@@ -1188,7 +1205,7 @@ pub unsafe fn notify_directory_async(
     event_handle: Option<u64>,
     apc_routine: usize,
     apc_context: usize,
-    iosb: *mut IO_STATUS_BLOCK,
+    iosb: crate::svc::capture::DeferredIosb,
     out_buf: Buffer,
     completion_filter: u32,
     watch_tree: bool,

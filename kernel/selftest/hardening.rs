@@ -147,7 +147,7 @@ mod x64 {
             .map_err(|_| "failed to create test process")?;
         let proc = proc_ref.as_ptr();
         let mut slot = (Some(f), None);
-        process::with_attached_process(&proc_ref, || {
+        process::with_attached_process(&proc_ref, |_| {
             // SAFETY: `proc` is kept alive by `proc_ref`; `slot` lives on this frame.
             unsafe {
                 crate::ke::seh::call(

@@ -67,8 +67,7 @@ pub fn terminate_process(
     exit_status: NTSTATUS,
 ) -> NtResult {
     if process_handle.is_null() {
-        if let Some(cp) = process::CurrentProcess::get() {
-            let me_proc = cp.reference();
+        if let Some(me_proc) = process::active_address_space_ref() {
             user::terminate_other_threads(&me_proc, exit_status);
         }
         return Ok(NtSuccess::SUCCESS);
@@ -346,8 +345,7 @@ pub fn query_information_process(
             )
         }
         PROCESS_COOKIE_CLASS => {
-            if rq.is_user() && !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(&target))
-            {
+            if rq.is_user() && !process::in_address_space(&target) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let cookie = target.user_state().map_or(0x4E4B_0001u32, |s| s.cookie);
@@ -619,7 +617,7 @@ fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
-    if !process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc)) {
+    if !process::in_address_space(proc) {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
     }
     let len = length as usize;
@@ -683,7 +681,7 @@ fn set_process_tls_information(
         copy_tmp.resize(copy_bytes, 0);
     }
 
-    let run_tls = || {
+    let run_tls = |att: &process::Attached<'_>| {
         struct PlannedUpdate {
             target_va: usize,
             new_ptr: u64,
@@ -691,7 +689,7 @@ fn set_process_tls_information(
             tid: u64,
             off: usize,
         }
-        let user = capture::UserHalf::new();
+        let user = capture::UserHalf::attached(att);
         let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
         let mut planned: Vec<PlannedUpdate> = Vec::new();
         let mut status = STATUS_SUCCESS;

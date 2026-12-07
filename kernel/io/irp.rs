@@ -1285,9 +1285,10 @@ struct Private {
     /// NK-owned validated user output range captured before driver dispatch
     /// (never re-read from driver-writable `IRP.UserBuffer`).
     user_buffer: Option<crate::mm::user::UserRange>,
-    /// NK-owned validated user `IO_STATUS_BLOCK` range and pointer captured
-    /// before driver dispatch (never re-read from driver-writable `IRP.UserIosb`).
-    user_iosb: Option<crate::mm::user::UserRange>,
+    /// NK-owned validated user `IO_STATUS_BLOCK` deferred output and raw ABI
+    /// pointer captured before driver dispatch (never re-read from
+    /// driver-writable `IRP.UserIosb`).
+    user_iosb: Option<crate::svc::capture::DeferredUserOut<IO_STATUS_BLOCK>>,
     user_iosb_raw: *mut IO_STATUS_BLOCK,
     /// Referenced target process for user-mode completion copy-out (never
     /// re-read from driver-writable `IRP.Thread`).
@@ -1567,9 +1568,16 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
 ///
 /// # Safety
 /// `irp` is an NK-allocated unsent IRP; `priv_block` is its `Private` block.
-unsafe fn capture_user_targets(irp: *mut IRP, priv_block: *mut Private, capture_iosb: bool) {
+unsafe fn capture_user_targets(
+    irp: *mut IRP,
+    priv_block: *mut Private,
+    deferred_iosb: Option<(
+        Option<crate::svc::capture::DeferredUserOut<IO_STATUS_BLOCK>>,
+        *mut IO_STATUS_BLOCK,
+    )>,
+) {
     // SAFETY: per caller contract; exclusive ownership before driver dispatch.
-    let (user_buf_addr, user_iosb_ptr) = unsafe { ((*irp).UserBuffer.addr(), (*irp).UserIosb) };
+    let user_buf_addr = unsafe { (*irp).UserBuffer.addr() };
     // SAFETY: `priv_block` is NK-private and uniquely owned before dispatch.
     let pb = unsafe { &mut *priv_block };
     if pb.target_process.is_none() {
@@ -1590,13 +1598,9 @@ unsafe fn capture_user_targets(irp: *mut IRP, priv_block: *mut Private, capture_
         None
     };
     pb.flags |= USER_BUF_CAPTURED;
-    if capture_iosb {
-        pb.user_iosb = if !user_iosb_ptr.is_null() {
-            crate::mm::user::UserRange::new(user_iosb_ptr.addr(), size_of::<IO_STATUS_BLOCK>())
-        } else {
-            None
-        };
-        pb.user_iosb_raw = user_iosb_ptr;
+    if let Some((deferred, raw_ptr)) = deferred_iosb {
+        pb.user_iosb = deferred;
+        pb.user_iosb_raw = raw_ptr;
         pb.flags |= USER_IOSB_CAPTURED;
     }
 }
@@ -1654,7 +1658,7 @@ pub unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize, user_mode: bool
     unsafe {
         enroll_thread_irp(irp, Some((caller_iosb, user_mode)));
         if user_mode && let Some(priv_block) = private(irp) {
-            capture_user_targets(irp, priv_block, false);
+            capture_user_targets(irp, priv_block, None);
         }
     }
 }
@@ -1770,6 +1774,7 @@ pub unsafe fn set_async_completion(
     held_event: *mut u8,
     signal_file_event: bool,
     user_iosb: bool,
+    deferred_iosb: Option<crate::svc::capture::DeferredUserOut<IO_STATUS_BLOCK>>,
     apc_routine: usize,
     apc_context: usize,
     user_event_raw: usize,
@@ -1801,7 +1806,7 @@ pub unsafe fn set_async_completion(
                 0
             };
         if user_iosb {
-            capture_user_targets(irp, private, true);
+            capture_user_targets(irp, private, Some((deferred_iosb, (*irp).UserIosb)));
         }
         enroll_thread_irp(irp, None);
         if !held_file.is_null() {
@@ -2603,7 +2608,7 @@ fn complete_request(completing: CompletingIrp) {
                 (*private).user_event_raw,
                 (*private).user_buffer,
                 (*private).flags & USER_BUF_CAPTURED != 0,
-                (*private).user_iosb,
+                (*private).user_iosb.take(),
                 (*private).user_iosb_raw,
                 (*private).flags & USER_IOSB_CAPTURED != 0,
                 (*private).target_process.take(),
@@ -2656,123 +2661,131 @@ fn complete_request(completing: CompletingIrp) {
         !raw_iosb.is_null()
     };
     let needs_user_iosb = has_iosb_target && !sync_error_async_pre && user_iosb;
-    let mut do_copy_and_iosb = |can_copy_user: bool| {
-        if flags & IRP_BUFFERED_IO != 0 {
-            let buffer = sys_buf.cast::<u8>();
-            // Results are copied out unless the request failed outright
-            // (warnings still return data).
-            if flags & IRP_INPUT_OPERATION != 0 && !nt_error(status) && !buffer.is_null() {
-                let count = result.Information;
-                // The driver reports how much it wrote. A count larger
-                // than the buffer it was given means it overran it.
-                // Allow non-pool caller-supplied `SystemBuffer` when
-                // `ROOM_KNOWN` supplies the explicit bound below.
-                match pool::info(buffer) {
-                    Some((size, _)) if count <= size => {}
-                    Some(_) => kd::bugcheck(format_args!(
-                        "driver completed a buffered request with Information={count:#x}, larger than its buffer"
-                    )),
-                    None if room.is_some() => {}
-                    None if count == 0 => {}
-                    None => kd::bugcheck(format_args!(
-                        "driver completed a buffered request with non-pool SystemBuffer {buffer:p} and unknown room (Information={count:#x})"
-                    )),
-                }
-                // Nor may it report more than the requestor has room
-                // for: the system buffer is as large as the larger of
-                // input and output, the requestor's buffer only as
-                // large as the output.
-                if let Some(room) = room
-                    && count > room
-                {
-                    kd::bugcheck(format_args!(
-                        "a driver completed a buffered request with Information={count:#x}, more than the {room:#x} bytes its requestor has room for"
-                    ));
-                }
-                if !req_is_user {
-                    if count > 0 {
-                        // SAFETY: kernel-mode caller buffer is valid for `count` bytes.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                buffer,
-                                (*irp).UserBuffer.cast::<u8>(),
+    let mut priv_user_iosb = priv_user_iosb;
+    let mut do_copy_and_iosb =
+        |can_copy_user: bool, att: Option<&crate::ps::process::Attached<'_>>| {
+            if flags & IRP_BUFFERED_IO != 0 {
+                let buffer = sys_buf.cast::<u8>();
+                // Results are copied out unless the request failed outright
+                // (warnings still return data).
+                if flags & IRP_INPUT_OPERATION != 0 && !nt_error(status) && !buffer.is_null() {
+                    let count = result.Information;
+                    // The driver reports how much it wrote. A count larger
+                    // than the buffer it was given means it overran it.
+                    // Allow non-pool caller-supplied `SystemBuffer` when
+                    // `ROOM_KNOWN` supplies the explicit bound below.
+                    match pool::info(buffer) {
+                        Some((size, _)) if count <= size => {}
+                        Some(_) => kd::bugcheck(format_args!(
+                            "driver completed a buffered request with Information={count:#x}, larger than its buffer"
+                        )),
+                        None if room.is_some() => {}
+                        None if count == 0 => {}
+                        None => kd::bugcheck(format_args!(
+                            "driver completed a buffered request with non-pool SystemBuffer {buffer:p} and unknown room (Information={count:#x})"
+                        )),
+                    }
+                    // Nor may it report more than the requestor has room
+                    // for: the system buffer is as large as the larger of
+                    // input and output, the requestor's buffer only as
+                    // large as the output.
+                    if let Some(room) = room
+                        && count > room
+                    {
+                        kd::bugcheck(format_args!(
+                            "a driver completed a buffered request with Information={count:#x}, more than the {room:#x} bytes its requestor has room for"
+                        ));
+                    }
+                    if !req_is_user {
+                        if count > 0 {
+                            // SAFETY: kernel-mode caller buffer is valid for `count` bytes.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    buffer,
+                                    (*irp).UserBuffer.cast::<u8>(),
+                                    count,
+                                );
+                            }
+                        }
+                    } else if can_copy_user && count > 0 {
+                        let dst_range = if user_buf_captured {
+                            priv_user_buf.and_then(|r| r.subrange(0, count))
+                        } else {
+                            // SAFETY: reading fallback `UserBuffer` for driver-allocated IRP.
+                            crate::mm::user::UserRange::new(
+                                unsafe { (*irp).UserBuffer.addr() },
                                 count,
-                            );
+                            )
+                        };
+                        if dst_range
+                            .and_then(|dst| {
+                                // SAFETY: `buffer` holds `count` readable kernel bytes.
+                                unsafe { crate::mm::user::copy_to_user_raw(dst, buffer) }.ok()
+                            })
+                            .is_none()
+                        {
+                            // User mode's buffer was probed when the request was
+                            // made and may be gone by now: the request ends
+                            // with the fault, as the exception Windows catches
+                            // here becomes its final status.
+                            result.Status = STATUS_ACCESS_VIOLATION;
                         }
                     }
-                } else if can_copy_user && count > 0 {
-                    let dst_range = if user_buf_captured {
-                        priv_user_buf.and_then(|r| r.subrange(0, count))
-                    } else {
-                        // SAFETY: reading fallback `UserBuffer` for driver-allocated IRP.
-                        crate::mm::user::UserRange::new(unsafe { (*irp).UserBuffer.addr() }, count)
-                    };
-                    if dst_range
-                        .and_then(|dst| {
-                            // SAFETY: `buffer` holds `count` readable kernel bytes.
-                            unsafe { crate::mm::user::copy_to_user_raw(dst, buffer) }.ok()
-                        })
-                        .is_none()
-                    {
-                        // User mode's buffer was probed when the request was
-                        // made and may be gone by now: the request ends
-                        // with the fault, as the exception Windows catches
-                        // here becomes its final status.
-                        result.Status = STATUS_ACCESS_VIOLATION;
+                }
+                if flags & IRP_DEALLOCATE_BUFFER != 0 && !buffer.is_null() {
+                    // SAFETY: `irp` is live and owns `buffer`.
+                    unsafe { release_system_buffer_charge(irp) };
+                    // SAFETY: `buffer` is uniquely owned by this completing IRP.
+                    if let Err(e) = unsafe { pool::free(buffer) } {
+                        kd::bugcheck(format_args!("freeing a request's system buffer: {e:?}"));
                     }
                 }
             }
-            if flags & IRP_DEALLOCATE_BUFFER != 0 && !buffer.is_null() {
-                // SAFETY: `irp` is live and owns `buffer`.
-                unsafe { release_system_buffer_charge(irp) };
-                // SAFETY: `buffer` is uniquely owned by this completing IRP.
-                if let Err(e) = unsafe { pool::free(buffer) } {
-                    kd::bugcheck(format_args!("freeing a request's system buffer: {e:?}"));
-                }
-            }
-        }
-        super::mdl::release_chain(&view);
-        // Per Windows `IopCompleteRequest`: an asynchronous request that fails
-        // synchronously (`NT_ERROR` with `PendingReturned == 0`) reports the
-        // error via the syscall return value alone — skip UserIosb, IOCP
-        // completion packet, user APC, and event signaling to avoid double
-        // completion of the caller's OVERLAPPED structure.
-        let sync_error_async = async_completion && nt_error(result.Status) && !pending_returned;
-        if !sync_error_async {
-            if user_iosb {
-                if can_copy_user {
-                    let iosb_range = if user_iosb_captured {
-                        priv_user_iosb
-                    } else if !raw_iosb.is_null() {
-                        crate::mm::user::UserRange::new(
-                            raw_iosb.addr(),
-                            size_of::<IO_STATUS_BLOCK>(),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(dst) = iosb_range {
-                        write_user_iosb(dst, result);
+            super::mdl::release_chain(&view);
+            // Per Windows `IopCompleteRequest`: an asynchronous request that fails
+            // synchronously (`NT_ERROR` with `PendingReturned == 0`) reports the
+            // error via the syscall return value alone — skip UserIosb, IOCP
+            // completion packet, user APC, and event signaling to avoid double
+            // completion of the caller's OVERLAPPED structure.
+            let sync_error_async = async_completion && nt_error(result.Status) && !pending_returned;
+            if !sync_error_async {
+                if user_iosb {
+                    if can_copy_user {
+                        if user_iosb_captured {
+                            if let Some(deferred) = priv_user_iosb.take() {
+                                let _ = deferred.write_iosb_in_context(result, att);
+                            }
+                        } else if let Some(dst) = (!raw_iosb.is_null())
+                            .then(|| {
+                                crate::mm::user::UserRange::new(
+                                    raw_iosb.addr(),
+                                    size_of::<IO_STATUS_BLOCK>(),
+                                )
+                            })
+                            .flatten()
+                        {
+                            write_user_iosb(dst, result);
+                        }
                     }
+                } else if !raw_iosb.is_null() {
+                    // SAFETY: kernel-mode `UserIosb` is valid and writable per contract.
+                    unsafe { raw_iosb.write(result) };
                 }
-            } else if !raw_iosb.is_null() {
-                // SAFETY: kernel-mode `UserIosb` is valid and writable per contract.
-                unsafe { raw_iosb.write(result) };
             }
-        }
-    };
+        };
     if same_process {
-        do_copy_and_iosb(true);
+        do_copy_and_iosb(true, None);
     } else if (needs_user_buf_copy || needs_user_iosb)
         && !req_proc.is_null()
         && ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
     {
         // SAFETY: `req_proc` is pinned by `target_proc` / `tracked_thread_ref` (`SafeBody`).
         let proc = unsafe { &*req_proc };
-        crate::ps::process::with_attached_process(proc, || do_copy_and_iosb(true));
+        crate::ps::process::with_attached_process(proc, |att| do_copy_and_iosb(true, Some(att)));
     } else {
-        do_copy_and_iosb(false);
+        do_copy_and_iosb(false, None);
     }
+    drop(priv_user_iosb);
     let sync_error_async = async_completion && nt_error(result.Status) && !pending_returned;
     let user_iosb_ptr = if user_iosb_captured {
         priv_user_iosb_raw
@@ -3013,8 +3026,11 @@ unsafe fn free_now(irp: *mut IRP) {
     unsafe {
         let view = DrvIrp::from_driver(irp);
         if let Some(p) = private(irp) {
-            drop((*p).target_process.take());
-            drop((*p).owned_mdl.take());
+            drop((
+                (*p).user_iosb.take(),
+                (*p).target_process.take(),
+                (*p).owned_mdl.take(),
+            ));
         }
         release_all_completion_ex(&view);
         super::irpext::freed(&view);

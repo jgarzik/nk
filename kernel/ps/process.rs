@@ -127,6 +127,13 @@ const _: () = {
 };
 
 impl Process {
+    /// Take an owned [`object::ObRef<Process>`] on this live `Process`.
+    #[inline]
+    pub fn to_ref(&self) -> object::ObRef<Process> {
+        // SAFETY: `self` is a live `Process` (`SafeBody`).
+        unsafe { object::ObRef::new_typed(core::ptr::from_ref(self).cast_mut()) }
+    }
+
     #[inline(always)]
     fn eprocess_base(&self) -> *mut u8 {
         self.object.as_ptr().cast()
@@ -977,38 +984,42 @@ pub fn reference_primary_token() -> *mut crate::se::token::TokenBody {
     unsafe { PsReferencePrimaryToken(system()) }
 }
 
-/// Zero-sized capability witnessing that the calling thread is attached to a
-/// live [`Process`] (`ApcState.Process`).
+/// Zero-sized capability witnessing that the calling code is executing in
+/// thread context (not early boot, DPC, or ISR) and naming the thread's own
+/// [`Process`] (`KTHREAD.Process`, i.e. caller identity even while attached to
+/// a foreign address space).
 ///
 /// `!Send` and `!Sync` so the capability stays on the calling thread; its
-/// methods provide safe access to the current process without repeating
-/// raw-pointer contracts at internal call sites.
+/// methods provide safe access to the caller's own process without repeating
+/// raw-pointer contracts at internal call sites. For testing which address
+/// space is currently active (`ApcState.Process`), use [`in_address_space`].
 #[derive(Clone, Copy)]
 pub struct CurrentProcess(core::marker::PhantomData<*mut ()>);
 
 impl CurrentProcess {
-    /// Obtain the capability for the calling thread's current process, or
-    /// `None` during early boot before a thread is attached to a process.
+    /// Obtain the capability for the calling thread's own process
+    /// (`KTHREAD.Process`), or `None` during early boot, in a DPC, or at ISR
+    /// level (`IRQL > DISPATCH_LEVEL`).
     #[inline]
     pub fn get() -> Option<Self> {
-        let p = current_ptr();
-        if p.is_null() {
+        let _ = thread::CurrentThread::get()?;
+        if PsGetCurrentThreadProcess().is_null() {
             None
         } else {
             Some(Self(core::marker::PhantomData))
         }
     }
 
-    /// Non-null raw pointer to the current [`Process`].
+    /// Non-null raw pointer to the calling thread's own [`Process`]
+    /// (`KTHREAD.Process`).
     #[inline]
     pub fn ptr(self) -> *mut Process {
-        current_ptr()
+        PsGetCurrentThreadProcess()
     }
 
     /// Owned reference to the current process's primary token.
     pub fn primary_token(self) -> Option<object::ObRef<crate::se::token::TokenBody>> {
-        // SAFETY: `self` witnesses a live current process (`SafeBody`).
-        unsafe { &*self.ptr() }.primary_token()
+        self.with(Process::primary_token)
     }
 
     /// Borrow the current [`Process`] for the duration of `f`.
@@ -1021,8 +1032,7 @@ impl CurrentProcess {
     /// Take an owned [`object::ObRef<Process>`] on the current process.
     #[inline]
     pub fn reference(self) -> object::ObRef<Process> {
-        // SAFETY: `self` witnesses a live current process.
-        unsafe { object::ObRef::new_typed(self.ptr()) }
+        self.with(Process::to_ref)
     }
 
     /// True if `other` is the calling thread's current process.
@@ -1037,6 +1047,35 @@ pub fn primary_token_of(
     process: &object::ObRef<Process>,
 ) -> Option<object::ObRef<crate::se::token::TokenBody>> {
     process.primary_token()
+}
+
+/// Borrow the process whose address space is currently active
+/// (`KTHREAD.ApcState.Process`, following any active process attach), or
+/// `None` during early boot. Wait-free and valid at any IRQL.
+#[inline]
+pub fn with_active_address_space<R>(f: impl FnOnce(&Process) -> R) -> Option<R> {
+    let p = current_ptr();
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: `p` is the live active `ApcState.Process` (`SafeBody`).
+        Some(f(unsafe { &*p }))
+    }
+}
+
+/// Take an owned [`object::ObRef<Process>`] on the process whose address space
+/// is currently active (`KTHREAD.ApcState.Process`, following any active
+/// process attach), or `None` during early boot.
+#[inline]
+pub fn active_address_space_ref() -> Option<object::ObRef<Process>> {
+    with_active_address_space(Process::to_ref)
+}
+
+/// Whether the calling thread is currently running in `process`'s address
+/// space (`KTHREAD.ApcState.Process == process`).
+#[inline]
+pub fn in_address_space(process: &Process) -> bool {
+    core::ptr::eq(current_ptr(), process)
 }
 
 /// Typed internal equivalent of `PsGetCurrentProcess` / `IoGetCurrentProcess`:
@@ -1233,11 +1272,35 @@ unsafe fn detach_process_unwind(ctx: *mut c_void) {
     unsafe { KeUnstackDetachProcess(ctx.cast()) };
 }
 
+/// Scoped witness proving the calling thread is attached to `process`'s
+/// address space inside [`with_attached_process`].
+///
+/// `!Send` and `!Sync` so the witness cannot escape the attached closure.
+/// Required by [`crate::svc::capture::UserHalf::attached`] to access user
+/// memory belonging to the attached process while `ApcStateIndex != 0`.
+pub struct Attached<'a> {
+    process: &'a Process,
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+impl<'a> Attached<'a> {
+    /// Borrow the attached [`Process`].
+    #[inline]
+    pub fn process(&self) -> &'a Process {
+        self.process
+    }
+}
+
 /// Attach the calling thread to `process`'s address space for the duration of
-/// `f`, guaranteeing [`KeUnstackDetachProcess`] runs on normal return, early
-/// return, or SEH unwind without moving the pinned `KAPC_STATE`.
-pub fn with_attached_process<R>(process: &Process, f: impl FnOnce() -> R) -> R {
+/// `f`, yielding an [`Attached`] witness and guaranteeing
+/// [`KeUnstackDetachProcess`] runs on normal return, early return, or SEH
+/// unwind without moving the pinned `KAPC_STATE`.
+pub fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attached<'_>) -> R) -> R {
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
+    let witness = Attached {
+        process,
+        _not_send_sync: core::marker::PhantomData,
+    };
     // SAFETY: `process` is a live `&Process` for the entire duration of `f`;
     // `apc_state` remains pinned on this stack frame until
     // `KeUnstackDetachProcess` runs on return or SEH unwind.
@@ -1249,7 +1312,9 @@ pub fn with_attached_process<R>(process: &Process, f: impl FnOnce() -> R) -> R {
     };
     // SAFETY: `detach_process_unwind` detaches `apc_state` if SEH unwinds.
     let result = unsafe {
-        crate::ke::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), f)
+        crate::ke::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), || {
+            f(&witness)
+        })
     };
     // SAFETY: balances `KeStackAttachProcess` above on the normal return path.
     unsafe { KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
@@ -1484,7 +1549,7 @@ pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u3
 /// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
 /// process (0 on NK's single-session kernel).
 pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
-    CurrentProcess::get().map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)))
+    with_active_address_space(|p| p.session_id_opt().unwrap_or(0)).unwrap_or(0)
 }
 
 /// `PsGetProcessSessionIdEx`: session ID of `process`, or `0xFFFF_FFFF` (`-1`)

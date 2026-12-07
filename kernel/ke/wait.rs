@@ -261,7 +261,7 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: crate::svc::capture::Prev
 /// `object` is a live dispatcher object that stays valid until this
 /// returns.
 pub unsafe fn wait(object: Option<*mut DISPATCHER_HEADER>, timeout: Option<i64>) -> u32 {
-    let blocks = thread::CurrentThread::current().wait_block(0);
+    let blocks = thread::CurrentThread::running_any_context().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe { wait_objects(object.as_slice(), false, timeout, blocks, None) }
 }
@@ -278,7 +278,7 @@ pub unsafe fn wait_as(
     wait_mode: crate::svc::capture::PreviousMode,
     alertable: bool,
 ) -> u32 {
-    let blocks = thread::CurrentThread::current().wait_block(0);
+    let blocks = thread::CurrentThread::running_any_context().wait_block(0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe {
         wait_objects_as(
@@ -386,7 +386,7 @@ pub unsafe fn wait_objects_as(
     }
     // SAFETY: `wait` checked `old <= DISPATCH_LEVEL`; dispatcher wait loop runs at `DISPATCH_LEVEL`.
     unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
-    let cur = thread::CurrentThread::current();
+    let cur = thread::CurrentThread::running_any_context();
     let me = cur.ptr();
     let register = cur.wait_register();
     let timer_block = cur.wait_block(TIMER_WAIT_BLOCK);

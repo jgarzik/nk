@@ -105,23 +105,18 @@ unsafe impl object::TypedBody for EtwConsumerObject {
 // `delete_etw_consumer` only after the last reference is gone.
 unsafe impl object::SafeBody for EtwConsumerObject {}
 
-#[allow(dead_code)]
 struct RealtimeConsumer {
     consumer_id: u64,
     pid: u64,
     logger_id: u16,
-    process: ObRef<crate::ps::process::Process>,
     /// Per-consumer delivery gate (`false` = connected, `true` = disconnected).
     /// Held only during buffer delivery to *this* consumer so a stalling user
     /// fault in one consumer never blocks unrelated deliveries or disconnects.
     delivery: Arc<PushLock<bool>>,
-    reserve_ptr: u64,
-    reserve_size: u32,
-    bitmap_ptr: u64,
-    buffer_list_head_ptr: u64,
-    buffer_count_ptr: u64,
-    events_lost_ptr: u64,
-    buffers_lost_ptr: u64,
+    reserve: crate::svc::capture::DeferredUserRange,
+    bitmap: crate::svc::capture::DeferredUserRange,
+    buffer_list_head: Option<crate::svc::capture::DeferredUserRange>,
+    buffer_count: Option<crate::svc::capture::DeferredUserRange>,
     disconnect_event: Option<ObRef<KEVENT>>,
     data_available_event: Option<ObRef<KEVENT>>,
     seq: u64,
@@ -712,38 +707,42 @@ fn handle_realtime_connect(
     let mut ctx = in_buf.capture_bytes(REALTIME_CONNECT_SIZE)?;
     let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
     let reserve_size = read_u32_le(&ctx, 0x04);
-    let reserve_ptr = read_u64_le(&ctx, 0x08);
-    let bitmap_ptr = read_u64_le(&ctx, 0x10);
+    let reserve_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x08));
+    let bitmap_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x10));
     let disc_h = read_u64_le(&ctx, 0x18);
     let data_h = read_u64_le(&ctx, 0x20);
-    let list_head_ptr = read_u64_le(&ctx, 0x28);
-    let buf_cnt_ptr = read_u64_le(&ctx, 0x30);
-    let ev_lost_ptr = read_u64_le(&ctx, 0x38);
-    let buf_lost_ptr = read_u64_le(&ctx, 0x40);
-    let user_limit = crate::mm::user::USER_PROBE_ADDRESS;
-    let is_user = rq.is_user();
-    let valid_user_range = |ptr: u64, len: u64, align: u64| -> bool {
-        ptr != 0
-            && (ptr & (align - 1)) == 0
-            && ptr
-                .checked_add(len)
-                .is_some_and(|end| !is_user || end <= user_limit)
-    };
-    if reserve_size < 4096
-        || (reserve_size & 0xFFF) != 0
-        || reserve_size > MAX_RESERVE_SIZE
-        || !valid_user_range(reserve_ptr, u64::from(reserve_size), 4096)
-    {
+    let list_head_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x28));
+    let buf_cnt_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x30));
+    if reserve_size < 4096 || (reserve_size & 0xFFF) != 0 || reserve_size > MAX_RESERVE_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
-    let total_pages = u64::from(reserve_size) / 4096;
+    let cp = crate::ps::process::CurrentProcess::get()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let reserve =
+        crate::svc::capture::DeferredUserRange::new(reserve_ptr, reserve_size as usize, 4096, &cp)?;
+    let total_pages = (reserve_size as usize) / 4096;
     let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
-    if !valid_user_range(bitmap_ptr, bm_bytes, 4)
-        || (list_head_ptr != 0 && !valid_user_range(list_head_ptr, 8, 8))
-        || (buf_cnt_ptr != 0 && !valid_user_range(buf_cnt_ptr, 4, 4))
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    let bitmap = crate::svc::capture::DeferredUserRange::new(bitmap_ptr, bm_bytes, 4, &cp)?;
+    let buffer_list_head = if list_head_ptr.is_null() {
+        None
+    } else {
+        Some(crate::svc::capture::DeferredUserRange::new(
+            list_head_ptr,
+            8,
+            8,
+            &cp,
+        )?)
+    };
+    let buffer_count = if buf_cnt_ptr.is_null() {
+        None
+    } else {
+        Some(crate::svc::capture::DeferredUserRange::new(
+            buf_cnt_ptr,
+            4,
+            4,
+            &cp,
+        )?)
+    };
 
     let ref_event = |h: u64| -> Result<Option<ObRef<KEVENT>>, NTSTATUS> {
         if h == 0 {
@@ -828,23 +827,26 @@ fn handle_realtime_connect(
         return Err(st.into());
     }
 
-    let proc_ptr = crate::ps::process::current_ptr();
-    // SAFETY: current process is live; take a counted `ObRef<Process>`.
-    let proc_ref = unsafe { ObRef::new_typed(proc_ptr) };
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
             if !is_admin && sess.owner_pid != pid {
                 Err((
                     STATUS_ACCESS_DENIED,
-                    proc_ref,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                 ))
             } else if g.consumers.len() >= MAX_CONSUMERS || g.consumers.try_reserve(1).is_err() {
                 Err((
                     STATUS_INSUFFICIENT_RESOURCES,
-                    proc_ref,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                 ))
@@ -853,15 +855,11 @@ fn handle_realtime_connect(
                     consumer_id,
                     pid,
                     logger_id,
-                    process: proc_ref,
                     delivery,
-                    reserve_ptr,
-                    reserve_size,
-                    bitmap_ptr,
-                    buffer_list_head_ptr: list_head_ptr,
-                    buffer_count_ptr: buf_cnt_ptr,
-                    events_lost_ptr: ev_lost_ptr,
-                    buffers_lost_ptr: buf_lost_ptr,
+                    reserve,
+                    bitmap,
+                    buffer_list_head,
+                    buffer_count,
                     disconnect_event,
                     data_available_event,
                     seq: 0,
@@ -871,14 +869,17 @@ fn handle_realtime_connect(
         } else {
             Err((
                 STATUS_WMI_INSTANCE_NOT_FOUND,
-                proc_ref,
+                reserve,
+                bitmap,
+                buffer_list_head,
+                buffer_count,
                 disconnect_event,
                 data_available_event,
             ))
         }
     };
-    if let Err((st, p, d, a)) = insert_res {
-        drop((pending, obj_ref, p, d, a));
+    if let Err((st, r, b, l, c, d, a)) = insert_res {
+        drop((pending, obj_ref, r, b, l, c, d, a));
         return Err(st.into());
     }
     if let Err(st) = pending.publish() {
@@ -1412,12 +1413,10 @@ struct DeliveryTarget {
     buf_size_bytes: u32,
     seq: u64,
     delivery: Arc<PushLock<bool>>,
-    proc_ref: ObRef<crate::ps::process::Process>,
-    reserve_ptr: u64,
-    reserve_size: u32,
-    bitmap_ptr: u64,
-    list_head_ptr: u64,
-    buf_cnt_ptr: u64,
+    reserve: crate::svc::capture::DeferredUserRange,
+    bitmap: crate::svc::capture::DeferredUserRange,
+    list_head: Option<crate::svc::capture::DeferredUserRange>,
+    buf_cnt: Option<crate::svc::capture::DeferredUserRange>,
     data_ev: Option<ObRef<KEVENT>>,
 }
 
@@ -1433,7 +1432,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     }
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
     let n_pages = filled.div_ceil(4096);
-    let total_pages = (t.reserve_size as usize) / 4096;
+    let total_pages = t.reserve.len() / 4096;
     if n_pages == 0 || n_pages > total_pages || total_pages == 0 {
         return;
     }
@@ -1441,7 +1440,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(mut bm) = crate::rt::try_zeroed_bytes(bm_bytes_len) else {
         return;
     };
-    if crate::mm::vm::read_process_bytes(&t.proc_ref, t.bitmap_ptr, &mut bm).is_err() {
+    if t.bitmap.read_bytes(0, &mut bm).is_err() {
         return;
     }
     // Find `n_pages` contiguous free bits in `bm`.
@@ -1462,14 +1461,17 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Some(p0) = start_page else {
         return;
     };
-    let Some(slot_va) = t.reserve_ptr.checked_add((p0 as u64).saturating_mul(4096)) else {
+    let Some(slot_off) = p0.checked_mul(4096) else {
         return;
     };
-    let Some(entry_va) = slot_va.checked_add(0x20) else {
+    let Some(entry_va) = slot_off
+        .checked_add(0x20)
+        .and_then(|off| t.reserve.va_at(off))
+    else {
         return;
     };
-    let slot_len = (n_pages as u64) * 4096;
-    if crate::mm::vm::commit_process_range(&t.proc_ref, slot_va, slot_len).is_err() {
+    let slot_len = n_pages * 4096;
+    if t.reserve.commit(slot_off, slot_len).is_err() {
         return;
     }
 
@@ -1505,8 +1507,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             for p in lo..hi {
                 mask |= 1u32 << (p - w * 32);
             }
-            if let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) {
-                let _ = crate::mm::vm::atomic_and_u32(&t.proc_ref, word_va, !mask);
+            if let Some(word_off) = w.checked_mul(4) {
+                let _ = t.bitmap.atomic_and_u32(word_off, !mask);
             }
         }
     };
@@ -1517,22 +1519,22 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         for p in lo..hi {
             mask |= 1u32 << (p - w * 32);
         }
-        let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) else {
+        let Some(word_off) = w.checked_mul(4) else {
             rollback_bitmap(w);
             return;
         };
-        if crate::mm::vm::atomic_or_u32(&t.proc_ref, word_va, mask).is_err() {
+        if t.bitmap.atomic_or_u32(word_off, mask).is_err() {
             rollback_bitmap(w);
             return;
         }
     }
 
-    if crate::mm::vm::write_process_bytes(&t.proc_ref, slot_va, &buf).is_err() {
+    if t.reserve.write_bytes(slot_off, &buf).is_err() {
         rollback_bitmap(last_word + 1);
         return;
     }
-    let should_signal = if t.list_head_ptr != 0 {
-        match crate::mm::vm::atomic_push_slist_u64(&t.proc_ref, t.list_head_ptr, entry_va) {
+    let should_signal = if let Some(ref list_head) = t.list_head {
+        match list_head.atomic_push_slist_u64(0, entry_va) {
             // Match Windows `EtwpRealtimeInjectEtwBuffer`: signal the
             // auto-reset `DataAvailableEvent` ONLY when the consumer's
             // `BufferListHead` transitions from `0` (idle) to non-zero.
@@ -1549,8 +1551,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     } else {
         true
     };
-    if t.buf_cnt_ptr != 0 {
-        let _ = crate::mm::vm::atomic_inc_u32(&t.proc_ref, t.buf_cnt_ptr);
+    if let Some(ref buf_cnt) = t.buf_cnt {
+        let _ = buf_cnt.atomic_inc_u32(0);
     }
     drop(delivery_guard);
     if should_signal && let Some(ref ev) = t.data_ev {
@@ -1774,12 +1776,10 @@ pub(crate) fn trace_event<'s>(
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
                         delivery: Arc::clone(&c.delivery),
-                        proc_ref: c.process.clone_ref(),
-                        reserve_ptr: c.reserve_ptr,
-                        reserve_size: c.reserve_size,
-                        bitmap_ptr: c.bitmap_ptr,
-                        list_head_ptr: c.buffer_list_head_ptr,
-                        buf_cnt_ptr: c.buffer_count_ptr,
+                        reserve: c.reserve.clone(),
+                        bitmap: c.bitmap.clone(),
+                        list_head: c.buffer_list_head.clone(),
+                        buf_cnt: c.buffer_count.clone(),
                         data_ev: c.data_available_event.as_ref().map(ObRef::clone_ref),
                     });
                 }
@@ -1819,12 +1819,18 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         let _state = TRACE_STATE.read();
         *g1 = true;
     }
-    let Ok(proc_ref) = handle::lookup::<crate::ps::process::Process, handle::NoAccess>(
-        nk_ntabi::ob::Handle::CURRENT_PROCESS,
-        &Requestor::user(),
-    )
-    .map(handle::Granted::into_inner) else {
-        return Err("failed to reference current process");
+    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
+        return Err("failed to obtain CurrentProcess");
+    };
+    let Ok(reserve) =
+        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x10000), 4096, 4096, &cp)
+    else {
+        return Err("failed to construct reserve DeferredUserRange");
+    };
+    let Ok(bitmap) =
+        crate::svc::capture::DeferredUserRange::new(UserVa::from_u64(0x20000), 4, 4, &cp)
+    else {
+        return Err("failed to construct bitmap DeferredUserRange");
     };
     // With `*d1 == true` (disconnected), `deliver_to_consumer` must bail
     // before touching any user VA.
@@ -1833,12 +1839,10 @@ pub(crate) fn per_consumer_delivery_test() -> Result<(), &'static str> {
         buf_size_bytes: 4096,
         seq: 1,
         delivery: d1,
-        proc_ref,
-        reserve_ptr: 0x10000,
-        reserve_size: 4096,
-        bitmap_ptr: 0x20000,
-        list_head_ptr: 0,
-        buf_cnt_ptr: 0,
+        reserve,
+        bitmap,
+        list_head: None,
+        buf_cnt: None,
         data_ev: None,
     };
     deliver_to_consumer(&target, &[0u8; 16], 0);

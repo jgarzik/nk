@@ -391,6 +391,15 @@ impl Thread {
         self.atomic_u32(layout::field::CROSS_THREAD_FLAGS)
     }
 
+    /// Whether this thread is currently attached to a foreign process's address
+    /// space (`KTHREAD.ApcStateIndex != 0`).
+    #[inline]
+    pub fn is_attached(&self) -> bool {
+        self.atomic_u8(layout::field::APC_STATE_INDEX)
+            .load(Ordering::Relaxed)
+            != 0
+    }
+
     /// Whether this thread has a pending termination request.
     #[inline]
     pub fn is_terminating(&self) -> bool {
@@ -1114,10 +1123,14 @@ pub struct CurrentThread(core::marker::PhantomData<*mut ()>);
 
 impl CurrentThread {
     /// Obtain the capability for the currently running thread, or `None`
-    /// during early boot before the idle thread is installed.
+    /// during early boot before the idle thread is installed, inside a DPC
+    /// routine, or at ISR level (`IRQL > DISPATCH_LEVEL`).
     #[inline]
     pub fn get() -> Option<Self> {
-        if current().is_null() {
+        if current().is_null()
+            || super::dpc::running()
+            || super::irql::current() > super::irql::DISPATCH_LEVEL
+        {
             None
         } else {
             Some(Self(core::marker::PhantomData))
@@ -1125,10 +1138,24 @@ impl CurrentThread {
     }
 
     /// Obtain the capability for the currently running thread, panicking if
-    /// called during early boot before the idle thread is installed.
+    /// called during early boot before the idle thread is installed, in a DPC,
+    /// or at ISR level.
     #[inline]
     pub fn current() -> Self {
-        Self::get().expect("CurrentThread::current before thread init")
+        Self::get().expect("CurrentThread::current outside thread context")
+    }
+
+    /// Obtain the capability for the thread currently assigned to this CPU
+    /// even inside a DPC (for dispatcher internals such as `ke::wait` that
+    /// allow zero-timeout polls in DPCs and explicitly enforce
+    /// `ATTEMPTED_SWITCH_FROM_DPC` bugchecks before blocking).
+    #[inline]
+    pub(super) fn running_any_context() -> Self {
+        assert!(
+            !current().is_null(),
+            "CurrentThread::running_any_context before thread init"
+        );
+        Self(core::marker::PhantomData)
     }
 
     /// Borrow the running thread as a `&Thread` (`SafeBody`).
@@ -1190,6 +1217,13 @@ impl core::ops::Deref for CurrentThread {
 /// The thread running on this processor.
 pub fn current() -> *mut Thread {
     pcr::current_thread().cast()
+}
+
+/// Whether the running thread is currently attached to a foreign process's
+/// address space (`KTHREAD.ApcStateIndex != 0`).
+#[inline]
+pub fn is_attached() -> bool {
+    CurrentThread::get().is_some_and(|t| t.is_attached())
 }
 
 /// The current thread's `KTHREAD.PreviousMode` (`Kernel` or `User`).
@@ -1263,7 +1297,7 @@ pub extern "C" fn ExGetPreviousMode() -> i8 {
 /// The stack the running thread is running on: its own, or the last
 /// segment it was given (`ke::expand`).
 pub fn current_stack() -> Stack {
-    let me = CurrentThread::get().expect("current_stack before thread init");
+    let me = CurrentThread::running_any_context();
     active_stack(me.thread())
 }
 
@@ -1281,7 +1315,7 @@ fn active_stack(thread: &Thread) -> Stack {
 /// left (`pop_segment`): an unwind out of a segment goes on walking,
 /// and running, there after the thread has left it.
 pub fn current_stacks() -> impl Iterator<Item = Stack> {
-    let me = CurrentThread::get().expect("current_stacks before thread init");
+    let me = CurrentThread::running_any_context();
     let thread = me.thread();
     let irq = arch::InterruptsOff::new();
     let own = thread.stack;

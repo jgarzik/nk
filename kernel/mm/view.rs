@@ -1428,9 +1428,7 @@ pub fn map_view_in_current_pending(
     req_view_size: u64,
     win32_protect: u32,
 ) -> Result<PendingProcessView, NTSTATUS> {
-    let proc_ref = crate::ps::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_HANDLE)?
-        .reference();
+    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_HANDLE)?;
     let Some(space) = proc_ref.space() else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -3032,9 +3030,7 @@ pub(crate) fn are_mapped_files_the_same(
     {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
-    let proc_ref = crate::ps::process::CurrentProcess::get()
-        .ok_or(STATUS_INVALID_ADDRESS)?
-        .reference();
+    let proc_ref = crate::ps::process::active_address_space_ref().ok_or(STATUS_INVALID_ADDRESS)?;
     let Some(space) = proc_ref.space() else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     };

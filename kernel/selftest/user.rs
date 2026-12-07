@@ -1802,18 +1802,17 @@ nk_user_stub_cb_end:
                     return Err("ZwLockVirtualMemory on demand-zero page failed");
                 }
                 // Verify PTE is now hardware-present!
-                let present_after_lock = crate::ps::process::CurrentProcess::get()
-                    .ok_or("no current process in lock residency check")?
-                    .with(|proc| {
-                        let sp = proc
-                            .space()
-                            .ok_or("no address space in lock residency check")?;
-                        let g = sp.lock();
-                        Ok(nk_mm::pt::Arch::present(
-                            &crate::arch::pt_arch(),
-                            g.read_pte(dz_base.addr() as u64),
-                        ))
-                    })?;
+                let present_after_lock = crate::ps::process::with_active_address_space(|proc| {
+                    let sp = proc
+                        .space()
+                        .ok_or("no address space in lock residency check")?;
+                    let g = sp.lock();
+                    Ok(nk_mm::pt::Arch::present(
+                        &crate::arch::pt_arch(),
+                        g.read_pte(dz_base.addr() as u64),
+                    ))
+                })
+                .ok_or("no current process in lock residency check")??;
                 if !present_after_lock {
                     return Err("ZwLockVirtualMemory did not establish hardware residency");
                 }

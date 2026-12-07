@@ -598,7 +598,7 @@ pub fn set_information_thread(
                 let proc = unsafe { &*proc_ptr };
                 let pid = proc.pid();
                 let threads = cid::snapshot_process_threads(pid);
-                let run_zero = || {
+                let run_zero = |att: &process::Attached<'_>| {
                     let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
                     let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
                     for th_ref in &threads {
@@ -610,7 +610,7 @@ pub fn set_information_thread(
                         if state == nk_ntabi::thread::state::TERMINATED || teb_va == 0 {
                             continue;
                         }
-                        let user = capture::UserHalf::new();
+                        let user = capture::UserHalf::attached(att);
                         if slot < TLS_MINIMUM_AVAILABLE {
                             if let Some(cell_va) = teb_va
                                 .checked_add(tls_off)

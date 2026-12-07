@@ -227,6 +227,18 @@ impl UserRange {
         })
     }
 
+    /// Start virtual address of this validated user range.
+    #[inline]
+    pub const fn start(self) -> usize {
+        self.addr
+    }
+
+    /// Byte length of this validated user range.
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
     #[inline]
     fn as_mut_ptr(self) -> *mut u8 {
         core::ptr::with_exposed_provenance_mut(self.addr)

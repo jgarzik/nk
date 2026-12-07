@@ -86,8 +86,8 @@ pub(super) fn resolve_target_process<R: handle::Right<process::Process>>(
 
 impl<'a> TargetProcess<'a> {
     pub(crate) fn current() -> TargetProcess<'static> {
-        match process::CurrentProcess::get() {
-            Some(cp) => TargetProcess::Owned(cp.reference()),
+        match process::active_address_space_ref() {
+            Some(ob) => TargetProcess::Owned(ob),
             None => TargetProcess::None,
         }
     }
@@ -122,8 +122,7 @@ impl<'a> TargetProcess<'a> {
     }
 
     fn is_current(&self) -> bool {
-        self.as_process()
-            .is_some_and(|p| process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(p)))
+        self.as_process().is_some_and(process::in_address_space)
     }
 }
 
@@ -2414,14 +2413,14 @@ pub fn probe_and_lock_user_pin(
     va: u64,
     write: bool,
 ) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
-    let cp = process::CurrentProcess::get().ok_or(STATUS_ACCESS_VIOLATION)?;
-    cp.with(|proc| {
+    process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return Err(STATUS_ACCESS_VIOLATION);
         };
         let page = page_down(va);
         fault_and_pin(space, page, write, true)
     })
+    .unwrap_or(Err(STATUS_ACCESS_VIOLATION))
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
@@ -2894,22 +2893,18 @@ fn resolve_in_space(
     }
 }
 
-/// True if `va` falls inside a VAD of the current process's [`AddressSpace`].
+/// True if `va` falls inside a VAD of the current (or attached) process's [`AddressSpace`].
 pub fn has_vad_at(va: u64) -> bool {
-    process::CurrentProcess::get().is_some_and(|cp| {
-        cp.with(|proc| {
-            proc.space()
-                .is_some_and(|space| space.read().vads.find_containing(va).is_some())
-        })
+    process::with_active_address_space(|proc| {
+        proc.space()
+            .is_some_and(|space| space.read().vads.find_containing(va).is_some())
     })
+    .unwrap_or(false)
 }
 
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.
 pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
-    let Some(cp) = process::CurrentProcess::get() else {
-        return UserFault::NotUser;
-    };
-    cp.with(|proc| {
+    process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return UserFault::NotUser;
         };
@@ -2918,6 +2913,7 @@ pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
         // `ProbeForWrite`), matching Windows' `MmAccessFault`.
         resolve_in_space(space, va, access, true)
     })
+    .unwrap_or(UserFault::NotUser)
 }
 
 /// [`NtCreatePagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/)
@@ -2978,10 +2974,9 @@ pub extern "C" fn MmSecureVirtualMemory(
     else {
         return core::ptr::null_mut();
     };
-    let Some(cp) = process::CurrentProcess::get() else {
+    let Some(proc_ref) = process::active_address_space_ref() else {
         return core::ptr::null_mut();
     };
-    let proc_ref = cp.reference();
     let Some(space) = proc_ref.space() else {
         let Ok(h) = crate::rt::try_box(SecureHandle {
             process: None,
@@ -3106,7 +3101,7 @@ pub(crate) fn read_process_bytes(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let mut cur = src_va;
     let mut off_dst = 0usize;
@@ -3143,7 +3138,7 @@ pub(crate) fn write_process_bytes(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let mut cur = dst_va;
     let mut off_src = 0usize;
@@ -3183,7 +3178,7 @@ pub(crate) fn atomic_push_slist_u64(
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let (_head_pin, head_pa) =
         fault_and_pin(space, head_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
@@ -3216,7 +3211,7 @@ pub(crate) fn atomic_inc_u32(proc: &process::Process, va: u64) -> Result<u32, NT
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
@@ -3231,7 +3226,7 @@ pub(crate) fn atomic_or_u32(proc: &process::Process, va: u64, mask: u32) -> Resu
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
@@ -3246,7 +3241,7 @@ pub(crate) fn atomic_and_u32(proc: &process::Process, va: u64, mask: u32) -> Res
     if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
-    let is_cur = process::CurrentProcess::get().is_some_and(|cp| cp.ptr_eq(proc));
+    let is_cur = process::in_address_space(proc);
     let space = proc.space().ok_or(STATUS_INVALID_HANDLE)?;
     let (_pin, pa) = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.

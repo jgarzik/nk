@@ -650,10 +650,7 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     if va_u64 >= user_limit || end > user_limit {
         return 0;
     }
-    let Some(cp) = crate::ps::process::CurrentProcess::get() else {
-        return 0;
-    };
-    cp.with(|proc| {
+    crate::ps::process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return 0;
         };
@@ -677,6 +674,7 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
         }
         u8::from(marked)
     })
+    .unwrap_or(0)
 }
 
 /// A read-ahead's result (`MmPrefetchForCacheManager`).

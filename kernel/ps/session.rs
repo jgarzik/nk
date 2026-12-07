@@ -296,7 +296,7 @@ unsafe fn release_session_for_process(sess: *mut Session) {
 /// belongs to no session (e.g. the System process). Wait-free and safe at any
 /// IRQL.
 pub fn current_session_id() -> Option<u32> {
-    super::process::CurrentProcess::get()?.with(super::process::Process::session_id_opt)
+    super::process::with_active_address_space(super::process::Process::session_id_opt)?
 }
 
 #[cfg(feature = "selftest")]
@@ -350,12 +350,10 @@ pub fn session_ref(session_id: u32) -> Option<SessionRef> {
 /// (which acquires `SESSIONS.lock()` exclusively before dropping the session's
 /// last reference) can never free the session beneath this lookup.
 pub fn current_session_ref() -> Option<SessionRef> {
-    let cp = super::process::CurrentProcess::get()?;
     let _guard = SESSIONS.read();
     // `SESSIONS.read()` prevents any concurrent `release_session_for_process`
     // from freeing `raw` before we bump `reference_count`.
-    let raw = cp
-        .with(super::process::Process::load_session_ptr)
+    let raw = super::process::with_active_address_space(super::process::Process::load_session_ptr)?
         .cast::<Session>();
     if raw.is_null() {
         return None;

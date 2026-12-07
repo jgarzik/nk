@@ -307,6 +307,8 @@ fn nt_transfer_file(
     let is_sync =
         unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0 };
     if !is_sync {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `buf` satisfy `rq`; consumes `file_ref`.
         return unsafe {
@@ -321,7 +323,7 @@ fn nt_transfer_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
                     apc_context: apc_context.addr(),
-                    iosb: io_status_block.as_raw_iosb(),
+                    iosb: io_status_block.into_deferred_iosb(&cp),
                 },
             )
         };
@@ -1011,6 +1013,8 @@ fn nt_control_file(
         st
     };
     if !is_sync {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and buffers satisfy `rq`; consumes `file_ref`.
         return match unsafe {
@@ -1026,7 +1030,7 @@ fn nt_control_file(
                     event_handle: ev_opt,
                     apc_routine: apc_routine.addr(),
                     apc_context: apc_context.addr(),
-                    iosb: io_status_block.as_raw_iosb(),
+                    iosb: io_status_block.into_deferred_iosb(&cp),
                 },
             )
         } {
@@ -1592,6 +1596,8 @@ fn nt_notify_directory_common(
         }
     });
     if is_async {
+        let cp = crate::ps::process::CurrentProcess::get()
+            .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
         let ev_opt = (!event.is_null()).then_some(event.as_u64());
         // SAFETY: `io_status_block` and `out` satisfy `rq`; async path probes user pointers.
         return unsafe {
@@ -1600,7 +1606,7 @@ fn nt_notify_directory_common(
                 ev_opt,
                 apc_routine.addr(),
                 apc_context.addr(),
-                io_status_block.as_raw_iosb(),
+                io_status_block.into_deferred_iosb(&cp),
                 out,
                 completion_filter,
                 watch_tree != 0,
@@ -2206,6 +2212,8 @@ fn scatter_gather_io(
         }
         segs.push(seg);
     }
+    let cp = crate::ps::process::CurrentProcess::get()
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let h = file_handle.as_u64();
     let ev_opt = (!event.is_null()).then_some(event.as_u64());
     // SAFETY: handle access, full-range offset overflow, and segment probes
@@ -2217,7 +2225,7 @@ fn scatter_gather_io(
             ev_opt,
             apc_routine.addr(),
             apc_context.addr(),
-            io_status_block.as_raw_iosb(),
+            io_status_block.into_deferred_iosb(&cp),
             &segs,
             total_len,
             base_off,

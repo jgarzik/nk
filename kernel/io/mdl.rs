@@ -1253,7 +1253,7 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
     // unlocked MDL per the contract; `with_attached_process` guarantees detach
     // before we raise.
     let result = unsafe {
-        crate::ps::process::with_attached_process(&*process, || {
+        crate::ps::process::with_attached_process(&*process, |_| {
             probe_and_lock(
                 mdl,
                 crate::svc::capture::PreviousMode::from_raw(access_mode),

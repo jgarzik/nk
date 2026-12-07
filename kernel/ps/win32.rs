@@ -300,7 +300,7 @@ pub fn on_process_exit(process: &super::process::Process) {
     }
     // `with_attached_process` switches to `process`'s session space when needed
     // and guarantees detach even if `win32k` raises SEH.
-    super::process::with_attached_process(process, || {
+    super::process::with_attached_process(process, |_| {
         if !current_callout_ptr().is_null() {
             let mut pparams = Win32ProcessCalloutParams {
                 process: core::ptr::from_ref(process).cast_mut().cast(),
