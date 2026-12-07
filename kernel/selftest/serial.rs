@@ -72,12 +72,12 @@ pub(super) fn verify_load() -> Result<(), &'static str> {
     let ports = com_ports();
     let com2 = ports
         .iter()
-        .find(|n| n.state == State::Started && port_base(n) == Some(0x2F8))
+        .find(|n| n.state() == State::Started && port_base(n) == Some(0x2F8))
         .ok_or("no started ACPI\\PNP0501 device at COM2 (0x2F8)")?;
     // COM1 (0x3F8) must not be owned by a started serial.sys instance.
     if ports
         .iter()
-        .any(|n| n.state == State::Started && port_base(n) == Some(0x3F8))
+        .any(|n| n.state() == State::Started && port_base(n) == Some(0x3F8))
     {
         return Err("COM1 (0x3F8) was claimed despite KdComPortInUse");
     }

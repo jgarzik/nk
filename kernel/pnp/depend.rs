@@ -118,7 +118,7 @@ pub(crate) fn blocked(pdo: usize) -> bool {
     let providers = DEPENDENCIES.lock().providers(pdo);
     providers.into_iter().any(|provider| match provider {
         None => true,
-        Some(device) => node::with(device, |node| node.state == State::Started) != Some(true),
+        Some(device) => node::with(device, |node| node.state() == State::Started) != Some(true),
     })
 }
 

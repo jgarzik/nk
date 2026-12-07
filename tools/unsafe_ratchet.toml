@@ -20,12 +20,12 @@ safe_fn_raw_ptr = 214
 unsafe_impl_send_sync = 62
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 564
+per_the_contract_interior = 562
 mode_lowering = 0
 dot_body = 0
 provenance = 194
 ignored_user_params = 0
-atomics = 149
+atomics = 148
 seq_cst = 71
 
 [selftest]
@@ -266,12 +266,12 @@ safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 16
+per_the_contract_interior = 14
 mode_lowering = 0
 dot_body = 0
 provenance = 5
 ignored_user_params = 0
-atomics = 4
+atomics = 3
 seq_cst = 0
 
 [subsystems.po]

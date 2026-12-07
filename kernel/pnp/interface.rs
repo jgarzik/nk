@@ -232,7 +232,7 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
             };
         }
         let node_state = node::with(known.pdo, |node| {
-            (node.state == State::Started, node.pdo_ref().clone())
+            (node.state() == State::Started, node.pdo_ref().clone())
         });
         let Some((started, pdo_ref)) = node_state else {
             return STATUS_INVALID_DEVICE_REQUEST;

@@ -10,7 +10,7 @@
 //! succeeds what a bus driver succeeds for a device that is simply
 //! there.
 
-use super::node::{self, Node, Pdo, State};
+use super::node::{self, Node, Pdo};
 use super::registry::{self, REG_DWORD, REG_MULTI_SZ, REG_SZ};
 use crate::io::{device, driver, irp};
 use crate::mm::pool;
@@ -312,9 +312,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let root = new_device().ok_or("no memory for the root device")?;
     ROOT.init(root);
     // SAFETY: root PDO just created by PnpManager; take the tree's OB reference.
-    let mut top = Node::new(unsafe { Pdo::reference(root) }, 0, 0);
+    let mut top = Node::new_root(unsafe { Pdo::reference(root) });
     top.instance = ROOT_INSTANCE.into();
-    top.state = State::Started;
     // Windows' root: unique, silently installed, usable raw.
     top.capabilities = DEVICE_CAPABILITY_UNIQUE_ID
         | DEVICE_CAPABILITY_SILENT_INSTALL

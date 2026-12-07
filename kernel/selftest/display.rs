@@ -107,7 +107,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     let started_nodes: Vec<node::Node> = node::all()
         .into_iter()
         .filter_map(node::get)
-        .filter(|n| n.state == State::Started)
+        .filter(|n| n.state() == State::Started)
         .collect();
     let pci_vga = started_nodes.iter().any(|n| {
         n.service

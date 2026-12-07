@@ -43,10 +43,10 @@ fn load() -> Result<(), &'static str> {
     }
     let pdo = node::by_instance("ROOT\\ECHO\\0000").ok_or("ROOT\\ECHO\\0000 was not enumerated")?;
     let found = node::get(pdo).ok_or("ROOT\\ECHO\\0000 has no node")?;
-    if found.state != State::Started {
+    if found.state() != State::Started {
         kprintln!(
             "echo: ROOT\\ECHO\\0000 state={:?} problem={}",
-            found.state,
+            found.state(),
             found.problem
         );
         return Err("ROOT\\ECHO\\0000 did not start");

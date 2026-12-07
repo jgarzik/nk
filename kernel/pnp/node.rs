@@ -22,8 +22,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::pnp::DEVICE_NODE;
+pub(crate) use nk_pnp::lifecycle::{Event, Machine, Refused, State, Transition};
 
 /// Owned reference to a physical device object (`DEVICE_OBJECT`) tracked by
 /// the Plug and Play manager.
@@ -96,27 +98,30 @@ impl core::fmt::Debug for Pdo {
     }
 }
 
-/// How far a device has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    /// Reported by its bus; nothing has been asked of it.
-    New,
-    /// Its identifiers are known and its key exists; its drivers have
-    /// not been added.
-    Identified,
-    /// Its drivers have attached their devices.
-    Stacked,
-    /// Started.
-    Started,
-    /// Surprise-removed (`IRP_MN_SURPRISE_REMOVAL` delivered); awaiting
-    /// closure of open file handles in its subtree before `IRP_MN_REMOVE_DEVICE`.
-    SurpriseRemoved,
-    /// Orderly removal requested while a descendant is deferred awaiting open
-    /// handle closure; interfaces are disabled and `IRP_MN_REMOVE_DEVICE` runs
-    /// once its children are removed.
-    RemovePending,
-    /// Not started, and not to be tried again: `problem` says why.
-    Failed,
+/// Count of device nodes currently in a deferred-removal state
+/// (`State::SurpriseRemoved` or `State::RemovePending`), maintained exclusively
+/// from [`nk_pnp::lifecycle::Machine`] transition deltas inside [`TREE`].
+// ATOMIC(stat): count of deferred-removal devnodes awaiting handle close
+static DEFERRED_REMOVALS: AtomicUsize = AtomicUsize::new(0);
+
+/// True when any device node is awaiting deferred `IRP_MN_REMOVE_DEVICE`
+/// completion (callable at `<= DISPATCH_LEVEL` without acquiring `TREE`).
+#[inline]
+pub(crate) fn has_deferred_removals() -> bool {
+    DEFERRED_REMOVALS.load(Ordering::Acquire) != 0
+}
+
+fn apply_pending_delta(delta: i8) {
+    match delta {
+        1 => {
+            DEFERRED_REMOVALS.fetch_add(1, Ordering::AcqRel);
+        }
+        -1 => {
+            let prev = DEFERRED_REMOVALS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "pnp deferred removal counter underflow");
+        }
+        _ => {}
+    }
 }
 
 /// Windows' problem codes
@@ -159,7 +164,7 @@ pub(crate) struct Node {
     pub level: u32,
     /// The instance path: the name of the device's key under `Enum`.
     pub instance: String,
-    pub state: State,
+    lifecycle: Machine,
     /// Why the device is not started, if it is not: a `CM_PROB_*`.
     pub problem: u32,
     /// The device was reported by the driver that serves it
@@ -232,6 +237,27 @@ impl Node {
         self.visible
     }
 
+    /// Current PnP lifecycle state of this device node.
+    #[inline]
+    pub(crate) fn state(&self) -> State {
+        self.lifecycle.state()
+    }
+
+    /// Apply a pure lifecycle transition to this node, updating the
+    /// deferred-removal pending count from the machine's derived delta.
+    pub(crate) fn transition(&mut self, event: Event) -> Result<Transition, Refused> {
+        let tr = self.lifecycle.on(event)?;
+        apply_pending_delta(tr.pending_delta);
+        Ok(tr)
+    }
+
+    /// Create the root device node, which starts in [`State::Started`].
+    pub(crate) fn new_root(pdo: Pdo) -> Self {
+        let mut node = Self::new(pdo, 0, 0);
+        node.lifecycle = Machine::started();
+        node
+    }
+
     pub(crate) fn new(pdo: Pdo, parent: usize, level: u32) -> Self {
         Self {
             pdo,
@@ -239,7 +265,7 @@ impl Node {
             children: Vec::new(),
             level,
             instance: String::new(),
-            state: State::New,
+            lifecycle: Machine::new(),
             problem: PROBLEM_NONE,
             reported: false,
             delete_reported: false,
@@ -339,7 +365,9 @@ pub(crate) fn insert(mut node: Node) -> Option<usize> {
 pub(crate) fn remove(pdo: usize) -> Option<Node> {
     let mut tree = TREE.lock();
     let at = tree.iter().position(|node| node.pdo.addr() == pdo)?;
-    let node = tree.swap_remove(at);
+    let mut node = tree.swap_remove(at);
+    // Derive deferred-removal counter decrement directly from `Machine`.
+    node.transition(Event::FinishRemove).ok();
     let visible = node.visible as *mut DEVICE_NODE;
     if let Some(parent_idx) = tree
         .iter()

@@ -31,96 +31,44 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
+use nk_pnp::notify::{Finished, Registrations, ReleasedRefs, Spec, Unregistered};
 
-/// Monotonic identifier for registrations and unregister claims so queued
-/// worker deliveries never match a replacement registration that reused an
-/// address (ABA).
-// ATOMIC(stat): monotonic PnP notification registration ID generator
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// One registration. Its address is the opaque handle handed to the driver;
-/// queued notifications match by its monotonic [`id`](Self::id) and category.
-struct Registration {
-    id: u64,
-    category: u32,
-    /// For interface changes: the class.
-    class: [u8; 16],
-    /// For a device's changes: the device (the physical device object
-    /// of the file's stack, which the registration holds a reference
-    /// to) and the file the driver named.
-    target: usize,
-    file: usize,
-    driver: usize,
-    callback: usize,
-    context: usize,
-    /// Callbacks in progress, and the threads currently executing them.
-    calls: u32,
-    active_callers: Vec<usize>,
-    /// Taken back: no further callback begins.
-    gone: bool,
-    /// Claim token of the unregister call that owns finalization (0 = active).
-    unregistered_by: u64,
-    /// Set when the callback itself unregistered this entry, transferring
-    /// removal and reference release to [`call`] on callback return.
-    self_unregistered: bool,
-}
-
-#[expect(
-    clippy::vec_box,
-    reason = "a registration's address is the handle a driver holds"
-)]
-static REGISTRATIONS: SpinLock<Vec<alloc::boxed::Box<Registration>>> =
-    SpinLock::new(Rank::PnpNotifyRegistrations, Vec::new());
+static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
+    SpinLock::new(Rank::PnpNotifyRegistrations, Registrations::new());
 
 /// Release the object references held by a removed registration, outside
 /// `REGISTRATIONS`.
 ///
 /// # Safety
-/// `driver` and (when nonzero) `target` are the registration's own references.
-unsafe fn release_refs(driver: usize, target: usize) {
-    // SAFETY: per the contract.
-    unsafe {
-        if target != 0 {
-            object::dereference(target as *mut u8);
-        }
-        object::dereference(driver as *mut u8);
+/// `refs.driver` and (when nonzero) `refs.target` are the registration's own
+/// references.
+unsafe fn release_refs(refs: ReleasedRefs) {
+    if refs.target != 0 {
+        // SAFETY: registration owns one live OB reference to `refs.target`.
+        unsafe { object::dereference(refs.target as *mut u8) };
     }
+    // SAFETY: registration owns one live OB reference to `refs.driver`.
+    unsafe { object::dereference(refs.driver as *mut u8) };
 }
 
 /// Drop one active callback invocation on `id` by thread `me`, finalizing any
-/// deferred self-unregistration outside `REGISTRATIONS`.
+/// deferred self-unregistration or external unregister waiter outside
+/// `REGISTRATIONS`.
 fn finish_call(id: u64, me: usize) {
-    let finalized = {
-        let mut registrations = REGISTRATIONS.lock();
-        if let Some(at) = registrations.iter().position(|r| r.id == id) {
-            registrations[at].calls -= 1;
-            if let Some(pos) = registrations[at]
-                .active_callers
-                .iter()
-                .position(|&t| t == me)
-            {
-                registrations[at].active_callers.swap_remove(pos);
-                registrations[at].active_callers.shrink_to_fit();
-            }
-            // Only remove here when the callback itself unregistered this
-            // entry; an external unregister waits for `calls == 0` and owns
-            // removal and reference release.
-            (registrations[at].self_unregistered && registrations[at].calls == 0).then(|| {
-                let removed = registrations.swap_remove(at);
-                registrations.shrink_to_fit();
-                (removed.driver, removed.target)
-            })
-        } else {
-            None
+    let outcome = REGISTRATIONS.lock().finish_call(id, me);
+    if let Finished::Removed { refs, waiter } = outcome {
+        // Release the driver/target OB references BEFORE waking any external
+        // unregisterer so `IoUnregisterPlugPlayNotificationEx` observes the
+        // references already dropped when it returns.
+        // SAFETY: `refs` are the removed registration's own OB references.
+        unsafe { release_refs(refs) };
+        if let Some(ev) = waiter {
+            crate::ob::event::signal_event_ref(&ev);
         }
-    };
-    if let Some((driver, target)) = finalized {
-        // SAFETY: the registration's references, released outside the lock.
-        unsafe { release_refs(driver, target) };
     }
 }
 
@@ -130,7 +78,7 @@ fn finish_call(id: u64, me: usize) {
 /// `context` points to a `(u64, usize)` (`(id, thread_addr)`) on the frame of
 /// [`call`] that is currently unwinding.
 unsafe fn undo_call(context: *mut c_void) {
-    // SAFETY: per the contract.
+    // SAFETY: `context` points to the unwinding frame's `(id, me)` tuple.
     let (id, me) = unsafe { *context.cast::<(u64, usize)>() };
     finish_call(id, me);
 }
@@ -139,21 +87,7 @@ unsafe fn undo_call(context: *mut c_void) {
 /// if it is still registered.
 fn call(id: u64, category: u32, structure: *mut c_void) {
     let me = crate::ke::pcr::current_thread() as usize;
-    let target = {
-        let mut registrations = REGISTRATIONS.lock();
-        registrations
-            .iter_mut()
-            .find(|r| r.id == id && r.category == category && !r.gone)
-            .and_then(|r| {
-                if r.active_callers.try_reserve_exact(1).is_err() {
-                    return None;
-                }
-                r.calls += 1;
-                r.active_callers.push(me);
-                Some((r.callback, r.context))
-            })
-    };
-    let Some((callback, context)) = target else {
+    let Some(active) = REGISTRATIONS.lock().begin_call(id, category, me) else {
         return;
     };
     let mut unwind_ctx = (id, me);
@@ -165,7 +99,13 @@ fn call(id: u64, category: u32, structure: *mut c_void) {
     // category, called at `PASSIVE_LEVEL` with the structure of that
     // category and the driver's context; `Guard::Undo` releases `calls`
     // if the callback unwinds via SEH.
-    unsafe { seh::call(callback, [structure.addr(), context, 0, 0], &guard) };
+    unsafe {
+        seh::call(
+            active.callback,
+            [structure.addr(), active.context, 0, 0],
+            &guard,
+        )
+    };
     finish_call(id, me);
 }
 
@@ -374,12 +314,9 @@ pub(crate) fn wait_idle() {
 /// Delivered on the serialized notification queue so callers holding the PnP
 /// engine mutex do not deadlock with callbacks that unregister or close handles.
 pub(crate) fn device_removed(pdo: usize) {
-    let targets: Vec<(u64, usize)> = REGISTRATIONS
+    let targets = REGISTRATIONS
         .lock()
-        .iter()
-        .filter(|r| r.category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE && r.target == pdo && !r.gone)
-        .map(|r| (r.id, r.file))
-        .collect();
+        .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, pdo);
     if targets.is_empty() {
         return;
     }
@@ -390,14 +327,9 @@ pub(crate) fn device_removed(pdo: usize) {
 /// every registration for the class on the serialized notification queue,
 /// preserving FIFO arrival/removal order while avoiding lock inversions.
 pub(crate) fn interface_changed(class: &[u8; 16], link: &str, arrived: bool) {
-    let ids: Vec<u64> = REGISTRATIONS
+    let ids = REGISTRATIONS
         .lock()
-        .iter()
-        .filter(|r| {
-            r.category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE && r.class == *class && !r.gone
-        })
-        .map(|r| r.id)
-        .collect();
+        .matching_interface(EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, class);
     if ids.is_empty() {
         return;
     }
@@ -460,9 +392,12 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
     } else {
         (0, 0)
     };
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let registration = alloc::boxed::Box::new(Registration {
-        id,
+    // Reference `driver` BEFORE publishing the entry into `REGISTRATIONS`
+    // so a concurrent callback/unregistration can never dereference `driver`
+    // before the registration's reference is taken.
+    // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
+    unsafe { object::reference(driver.cast()) };
+    let spec = Spec {
         category,
         class,
         target,
@@ -470,35 +405,19 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
         driver: driver as usize,
         callback,
         context,
-        calls: 0,
-        active_callers: Vec::new(),
-        gone: false,
-        unregistered_by: 0,
-        self_unregistered: false,
-    });
-    let own = core::ptr::from_ref::<Registration>(&registration) as usize;
-    // Reference `driver` BEFORE publishing `registration` into `REGISTRATIONS`
-    // so a concurrent callback/unregistration can never dereference `driver`
-    // before the registration's reference is taken.
-    // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
-    unsafe { object::reference(driver.cast()) };
-    {
-        let mut registrations = REGISTRATIONS.lock();
-        if registrations.try_reserve_exact(1).is_err() {
-            drop(registrations);
-            // SAFETY: release reference taken above on allocation failure.
-            unsafe { object::dereference(driver.cast()) };
-            if target != 0 {
-                // SAFETY: `related_target` returned a referenced PDO.
-                unsafe { object::dereference(target as *mut u8) };
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Some(id) = REGISTRATIONS.lock().register(spec) else {
+        // SAFETY: release reference taken above on allocation failure.
+        unsafe { object::dereference(driver.cast()) };
+        if target != 0 {
+            // SAFETY: `related_target` returned a referenced PDO.
+            unsafe { object::dereference(target as *mut u8) };
         }
-        registrations.push(registration);
-    }
-    // SAFETY: per the contract: caller's place for the handle.
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: per the contract: caller's place for the opaque handle value.
     unsafe {
-        handle.write_unaligned(own as *mut c_void);
+        handle.cast::<usize>().write_unaligned(id as usize);
     }
     if category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE
         && flags & PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES != 0
@@ -512,8 +431,9 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
 
 /// [`IoUnregisterPlugPlayNotificationEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregisterplugplaynotificationex):
 /// take a registration back. No callback begins after this is called;
-/// one in progress on another thread is waited for. Called from inside
-/// the registration's own callback, it does not wait for itself.
+/// one in progress on another thread is waited for via a kernel event.
+/// Called from inside the registration's own callback, it does not wait for
+/// itself.
 ///
 /// # Safety
 /// `handle` came from `IoRegisterPlugPlayNotification` and has not
@@ -521,50 +441,49 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
 pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
     handle: *mut c_void,
 ) -> NTSTATUS {
-    let own = handle as usize;
+    let id = handle.addr() as u64;
     let me = crate::ke::pcr::current_thread() as usize;
-    let claim = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let refs = loop {
-        {
-            let mut registrations = REGISTRATIONS.lock();
-            let Some(at) = registrations
-                .iter()
-                .position(|r| core::ptr::from_ref::<Registration>(r) as usize == own)
-            else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let found = &mut registrations[at];
-            if found.unregistered_by == 0 {
-                found.gone = true;
-                found.unregistered_by = claim;
-            } else if found.unregistered_by != claim {
-                // Another unregister call (or self-unregister) already claimed this handle.
-                return STATUS_INVALID_PARAMETER;
+    // Pre-allocate the notification event outside `REGISTRATIONS` (a spinlock
+    // at DISPATCH) only when we can wait at `PASSIVE_LEVEL`. Keep `waiter_ev`
+    // in an outer binding so it drops strictly after `REGISTRATIONS` unlocks.
+    let mut waiter_ev = (crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL)
+        .then(crate::ob::create_notification_event_ref)
+        .flatten();
+    let mut parked_ev: Option<object::ObRef<KEVENT>> = None;
+    let outcome = {
+        let mut registrations = REGISTRATIONS.lock();
+        registrations.unregister(id, me, || {
+            let ev = waiter_ev.take()?;
+            parked_ev = Some(ev.clone());
+            Some(ev)
+        })
+    };
+    drop(waiter_ev);
+    let release = match outcome {
+        Unregistered::Invalid => return STATUS_INVALID_PARAMETER,
+        Unregistered::WhenItReturns => None,
+        Unregistered::Gone(refs) => Some(refs),
+        Unregistered::Wait => {
+            crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
+            if let Some(ev) = parked_ev {
+                crate::ob::event::wait_event_ref(&ev);
             }
-            if found.calls == 0 {
-                let removed = registrations.swap_remove(at);
-                registrations.shrink_to_fit();
-                break Some((removed.driver, removed.target));
-            }
-            if found.active_callers.contains(&me) {
-                // Self-unregister from inside the callback: defer removal and
-                // reference release to `call` when the last active callback
-                // returns so the driver and target objects stay pinned while
-                // callbacks run.
-                found.self_unregistered = true;
-                break None;
+            None
+        }
+        Unregistered::WaitFallback => {
+            crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
+            loop {
+                if let Some(refs) = REGISTRATIONS.lock().try_finalize_fallback(id) {
+                    break Some(refs);
+                }
+                // SAFETY: relative fallback delay if event allocation failed.
+                unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
             }
         }
-        // A callback is running on another thread: sleep briefly rather than
-        // spinning on yield_now so a higher-priority unregisterer cannot
-        // starve a lower-priority callback thread on a single-CPU system.
-        crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
-        // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
-        unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
     };
-    if let Some((driver, target)) = refs {
-        // SAFETY: the registration's references, released outside the lock.
-        unsafe { release_refs(driver, target) };
+    if let Some(refs) = release {
+        // SAFETY: `refs` are the removed registration's own OB references.
+        unsafe { release_refs(refs) };
     }
     STATUS_SUCCESS
 }
@@ -776,14 +695,9 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
                 .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>(),
         )
     };
-    let targets: Vec<(u64, usize)> = REGISTRATIONS
+    let targets = REGISTRATIONS
         .lock()
-        .iter()
-        .filter(|r| {
-            r.category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE && r.target == device && !r.gone
-        })
-        .map(|r| (r.id, r.file))
-        .collect();
+        .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, device);
     let owner = (ReportGuard { block, device }, targets);
     seh::drop_on_unwind(owner, |(_, targets)| {
         for &(id, file) in targets {

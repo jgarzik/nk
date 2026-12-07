@@ -397,7 +397,7 @@ fn node_status_and_problem(found: &Node) -> (u32, u32) {
     if found.instance.len() >= 5 && found.instance[..5].eq_ignore_ascii_case("ROOT\\") {
         flags |= DN_ROOT_ENUMERATED;
     }
-    if found.state == State::Started {
+    if found.state() == State::Started {
         flags |= DN_STARTED | DN_DRIVER_LOADED;
         (flags, 0)
     } else if found.problem != 0 {

@@ -123,7 +123,7 @@ fn failed_start(bus: &Bus) -> Result<String, &'static str> {
         pnp::settle();
         let pdo = bus.child() as usize;
         let found = node::get(pdo).ok_or("the controller has no device node")?;
-        if found.state != State::Failed || found.problem != node::CM_PROB_FAILED_START {
+        if found.state() != State::Failed || found.problem != node::CM_PROB_FAILED_START {
             return Err("a controller that refuses its start is not left failed to start");
         }
         if !found.raw.is_empty() || !found.translated.is_empty() || !found.vectors.is_empty() {
@@ -164,11 +164,11 @@ fn stack(pdo: usize) -> alloc::vec::Vec<String> {
 /// interrupt, which is connected and has been served.
 fn controller(bus: &Bus) -> Result<String, &'static str> {
     let found = node::get(bus.child() as usize).ok_or("the controller has no device node")?;
-    if found.state != State::Started {
+    if found.state() != State::Started {
         kprintln!(
             "stor.direct: {} is {:?}, problem {}",
             found.instance,
-            found.state,
+            found.state(),
             found.problem
         );
         return Err("the controller's device is not started");
@@ -277,11 +277,11 @@ fn disk(bus: &Bus) -> Result<String, &'static str> {
     {
         return Err("the disk is not installed with Windows' service and class");
     }
-    if found.state != State::Started {
+    if found.state() != State::Started {
         kprintln!(
             "stor.direct: {} is {:?}, problem {}",
             found.instance,
-            found.state,
+            found.state(),
             found.problem
         );
         return Err("the disk's device is not started");

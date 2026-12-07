@@ -683,7 +683,7 @@ fn child(number: usize) -> Option<node::Node> {
 fn root() -> Result<(), &'static str> {
     let root = pnp::root::root();
     let found = node::get(root as usize).ok_or("the root device has no node")?;
-    if found.instance != "HTREE\\ROOT\\0" || found.state != State::Started || found.level != 0 {
+    if found.instance != "HTREE\\ROOT\\0" || found.state() != State::Started || found.level != 0 {
         return Err("the root is not HTREE\\ROOT\\0, started, at depth 0");
     }
     if driver::running("PnpManager").is_none() {
@@ -705,7 +705,7 @@ fn hal_device() -> Result<(), &'static str> {
     let hal = node::by_instance("ROOT\\ACPI_HAL\\0000")
         .and_then(node::get)
         .ok_or("there is no ROOT\\ACPI_HAL\\0000")?;
-    if hal.state != State::Started || !hal.reported || hal.parent != pnp::root::root() as usize {
+    if hal.state() != State::Started || !hal.reported || hal.parent != pnp::root::root() as usize {
         return Err("the HAL's device is not a started, reported child of the root");
     }
     let key = registry::enum_key(&hal.instance);
@@ -1562,7 +1562,7 @@ fn add_device_order() -> Result<u64, &'static str> {
 /// and translated, and they are recorded.
 fn start_resources() -> Result<(u32, u32), &'static str> {
     let found = child(1).ok_or("the bus's child has no node")?;
-    if found.state != State::Started {
+    if found.state() != State::Started {
         return Err("the child is not started");
     }
     let line = LINE.load(Ordering::Acquire);
@@ -1629,7 +1629,7 @@ fn start_resources() -> Result<(u32, u32), &'static str> {
 /// again, and the node says why.
 fn failed_start() -> Result<(), &'static str> {
     let found = child(2).ok_or("the second child has no node")?;
-    if found.state != State::Failed || found.problem != node::CM_PROB_FAILED_START {
+    if found.state() != State::Failed || found.problem != node::CM_PROB_FAILED_START {
         return Err("the second child is not failed with CM_PROB_FAILED_START");
     }
     if REMOVED.load(Ordering::Acquire) != 3 {
@@ -1649,7 +1649,7 @@ fn failed_start() -> Result<(), &'static str> {
     }
     // The first child shares the line and still has it.
     let first = child(1).ok_or("the first child has no node")?;
-    if first.state != State::Started {
+    if first.state() != State::Started {
         return Err("the first child did not stay started");
     }
     if let [vector] = first.vectors[..]
@@ -1710,7 +1710,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             return Err("the dependency was not reserved");
         }
         let waiting = child(2).ok_or("the second child has no node")?;
-        if waiting.state != State::Identified
+        if waiting.state() != State::Identified
             || waiting.problem != node::CM_PROB_WAITING_ON_DEPENDENCY
             || !waiting.drivers.is_empty()
         {
@@ -1757,7 +1757,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     pnp::settle();
     r.check("pnp.invalid-instance-id", || {
         let found = child(3).ok_or("the third child has no node")?;
-        if found.state != State::Failed || found.problem != node::CM_PROB_INVALID_DATA {
+        if found.state() != State::Failed || found.problem != node::CM_PROB_INVALID_DATA {
             return Err("the child is not failed with CM_PROB_INVALID_DATA");
         }
         let first = child(1).ok_or("the first child has no node")?;
@@ -1795,7 +1795,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             // Nothing changed: the device stays.
             pnp::export::IoInvalidateDeviceState(first);
             pnp::settle();
-            if child(1).is_none_or(|node| node.state != State::Started) {
+            if child(1).is_none_or(|node| node.state() != State::Started) {
                 return Err("a device whose state is unchanged did not stay started");
             }
             DEVICE_STATE.store(query::PNP_DEVICE_FAILED, Ordering::Release);
@@ -1803,7 +1803,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         }
         pnp::settle();
         let found = child(1).ok_or("the first child has no node")?;
-        if found.state != State::Failed || found.problem != node::CM_PROB_FAILED_POST_START {
+        if found.state() != State::Failed || found.problem != node::CM_PROB_FAILED_POST_START {
             return Err("the device its driver calls failed is not failed with problem 43");
         }
         if REMOVED.load(Ordering::Acquire) != before + 3 {
@@ -1874,7 +1874,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         let found = child(1).ok_or("the device that came back has no node")?;
         let mut result = if found.requirements != child_requirements(1, true).to_bytes() {
             Err("its bus driver did not find its key when asked what it requires")
-        } else if found.state != State::Started {
+        } else if found.state() != State::Started {
             Err("the device that came back was not started")
         } else {
             Ok(())
@@ -2059,11 +2059,11 @@ fn run(r: &mut Report, _: &BootInfo) {
             // Surprise-remove child while fh2 stays open -> SurpriseRemoved.
             bench.report(0);
             pnp::settle();
-            let child_deferred = child(1).is_some_and(|n| n.state == State::SurpriseRemoved);
+            let child_deferred = child(1).is_some_and(|n| n.state() == State::SurpriseRemoved);
             // Now request orderly removal of the Started parent.
             pnp::engine::remove_now(bench.reported as usize, false);
-            let parent_pending =
-                node::get(bench.reported as usize).is_some_and(|n| n.state == State::RemovePending);
+            let parent_pending = node::get(bench.reported as usize)
+                .is_some_and(|n| n.state() == State::RemovePending);
             // Closing the last child handle must finish removing BOTH child and parent.
             file::close(fh2);
             let deadline = time::interrupt_time() + 5_000 * 10_000;
