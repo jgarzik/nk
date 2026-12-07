@@ -185,8 +185,10 @@ impl ShadowCall {
             stack_args: usize,
             args: *const [usize; MAX_SYSCALL_ARGS],
         ) -> usize {
-            // SAFETY: per caller contract above.
-            unsafe { call_win32_service(handler, stack_args as u8, &*args) }
+            // SAFETY: `args` points to a live `[usize; MAX_SYSCALL_ARGS]` array.
+            let args_ref = unsafe { &*args };
+            // SAFETY: `handler` is a valid Win32k service entry with `stack_args <= MAX_STACK_ARGS`.
+            unsafe { call_win32_service(handler, stack_args as u8, args_ref) }
         }
         let ret = crate::ke::seh::system_service(|| {
             let conv = crate::ps::win32::ensure_gui_thread();
@@ -253,10 +255,10 @@ pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
         return 0;
     };
     for i in 0..(limit as usize) {
-        // SAFETY: caller guarantees `base` has `limit` entries and `number` has `limit` bytes.
-        let raw = unsafe { base.add(i).read() };
-        // SAFETY: as above.
-        let arg_bytes = unsafe { number.add(i).read() };
+        // SAFETY: caller guarantees `base` has `limit` entries.
+        let raw = unsafe { base.wrapping_add(i).read() };
+        // SAFETY: caller guarantees `number` has `limit` bytes.
+        let arg_bytes = unsafe { number.wrapping_add(i).read() };
         let stack_args = arg_bytes / 4;
         if stack_args > MAX_STACK_ARGS {
             return 0;
@@ -369,231 +371,52 @@ unsafe fn call_win32_service(
     a: &[usize; MAX_SYSCALL_ARGS],
 ) -> usize {
     let p = core::ptr::with_exposed_provenance::<()>(handler);
-    // SAFETY: Windows x64 C ABI passes args 0..4 in RCX, RDX, R8, R9 and
-    // args 4..4+stack_args on the stack. Passing 4 register args when a
-    // routine takes fewer is ABI-safe (caller-saved registers).
-    unsafe {
-        match stack_args {
-            0 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3])
-            }
-            1 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4])
-            }
-            2 => {
-                let f: unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize =
-                    core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5])
-            }
-            3 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6])
-            }
-            4 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
-            }
-            5 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8])
-            }
-            6 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9])
-            }
-            7 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10],
-                )
-            }
-            8 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                )
-            }
-            9 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12],
-                )
-            }
-            10 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13],
-                )
-            }
-            11 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14],
-                )
-            }
-            12 => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14], a[15],
-                )
-            }
-            _ => {
-                let f: unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize = core::mem::transmute(p);
-                f(
-                    a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
-                    a[12], a[13], a[14], a[15], a[16],
-                )
-            }
+    macro_rules! invoke {
+        ($($idx:expr => $ty:ty),+ $(,)?) => {{
+            // SAFETY: `p` is a valid Win32k `extern "C"` handler expecting this arity.
+            let f: unsafe extern "C" fn($($ty),+) -> usize = unsafe { core::mem::transmute(p) };
+            // SAFETY: Windows x64 C ABI passes args 0..4 in RCX, RDX, R8, R9 and
+            // args 4..4+stack_args on the stack. Passing 4 register args when a
+            // routine takes fewer is ABI-safe (caller-saved registers).
+            unsafe { f($(a[$idx]),+) }
+        }};
+    }
+    match stack_args {
+        0 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize),
+        1 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize),
+        2 => invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize),
+        3 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize)
+        }
+        4 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize)
+        }
+        5 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize)
+        }
+        6 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize)
+        }
+        7 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize)
+        }
+        8 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize)
+        }
+        9 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize)
+        }
+        10 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize)
+        }
+        11 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize)
+        }
+        12 => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize, 15 => usize)
+        }
+        _ => {
+            invoke!(0 => usize, 1 => usize, 2 => usize, 3 => usize, 4 => usize, 5 => usize, 6 => usize, 7 => usize, 8 => usize, 9 => usize, 10 => usize, 11 => usize, 12 => usize, 13 => usize, 14 => usize, 15 => usize, 16 => usize)
         }
     }
 }

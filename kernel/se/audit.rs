@@ -41,17 +41,14 @@ pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarm(
     if access_mode == KERNEL_MODE {
         return;
     }
-    // SAFETY: per the contract: the state points to its auxiliary
-    // data. Both are the driver's memory, written field by field.
-    unsafe {
-        if !security_descriptor.is_null() {
-            let aux = (&raw const (*access_state).AuxData)
-                .read()
-                .cast::<AUX_ACCESS_DATA>();
-            (&raw mut (*aux).GenerateStagingEvents).write(0);
-        }
-        (&raw mut (*access_state).GenerateAudit).write(0);
+    if !security_descriptor.is_null() {
+        // SAFETY: caller guarantees `access_state` is a valid, aligned `ACCESS_STATE`.
+        let aux = unsafe { (*access_state).AuxData }.cast::<AUX_ACCESS_DATA>();
+        // SAFETY: caller guarantees `access_state.AuxData` points to writable `AUX_ACCESS_DATA`.
+        unsafe { (*aux).GenerateStagingEvents = 0 };
     }
+    // SAFETY: caller guarantees `access_state` is a valid, writable `ACCESS_STATE`.
+    unsafe { (*access_state).GenerateAudit = 0 };
 }
 
 /// `SeOpenObjectAuditAlarmWithTransaction`: transactional variant of
@@ -366,17 +363,33 @@ pub(crate) unsafe extern "C" fn SeSetAuditParameter(
         _ => (0, data.addr(), 0, data),
     };
 
-    // SAFETY: `audit_parameters` checked non-null and `index < SE_MAX_AUDIT_PARAMETERS`.
+    let entry_ptr = audit_parameters
+        .wrapping_byte_add(
+            core::mem::offset_of!(SE_ADT_PARAMETER_ARRAY, Parameters)
+                + (index as usize)
+                    * core::mem::size_of::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY>(),
+        )
+        .cast::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY>();
+    // SAFETY: `audit_parameters` is non-null and `index < SE_MAX_AUDIT_PARAMETERS`.
     unsafe {
-        let entry = &raw mut (*audit_parameters).Parameters[index as usize];
-        (&raw mut (*entry).Type).write_unaligned(param_type);
-        (&raw mut (*entry).Length).write_unaligned(len);
-        (&raw mut (*entry).Data).write_unaligned([d0, d1]);
-        (&raw mut (*entry).Address).write_unaligned(addr);
-        let cur = (&raw const (*audit_parameters).ParameterCount).read_unaligned();
-        if index + 1 > cur {
-            (&raw mut (*audit_parameters).ParameterCount).write_unaligned(index + 1);
-        }
+        entry_ptr.write_unaligned(nk_ntabi::se::SE_ADT_PARAMETER_ARRAY_ENTRY {
+            Type: param_type,
+            Length: len,
+            Data: [d0, d1],
+            Address: addr,
+        });
+    }
+    let count_ptr = audit_parameters
+        .wrapping_byte_add(core::mem::offset_of!(
+            SE_ADT_PARAMETER_ARRAY,
+            ParameterCount
+        ))
+        .cast::<u32>();
+    // SAFETY: `audit_parameters` is non-null and readable for `ParameterCount`.
+    let cur = unsafe { count_ptr.read_unaligned() };
+    if index + 1 > cur {
+        // SAFETY: `audit_parameters` is non-null and writable for `ParameterCount`.
+        unsafe { count_ptr.write_unaligned(index + 1) };
     }
     STATUS_SUCCESS
 }

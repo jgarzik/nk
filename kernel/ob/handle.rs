@@ -121,17 +121,16 @@ pub(crate) unsafe fn destroy_table(
     if table.is_null() || core::ptr::eq(table, &raw const TABLE) {
         return;
     }
-    // SAFETY: per the contract; exclusive ownership at process teardown.
-    let entries = unsafe {
-        let entries = {
-            let mut inner = (*table).0.lock();
-            inner.closed = true;
-            inner.handles.drain_all()
-        };
-        core::ptr::drop_in_place(table);
-        pool::free(table.cast()).ok();
-        entries
+    let entries = {
+        // SAFETY: `table` is valid and exclusively owned at process teardown.
+        let mut inner = unsafe { &(*table).0 }.lock();
+        inner.closed = true;
+        inner.handles.drain_all()
     };
+    // SAFETY: `table` is no longer reachable and was initialized by `create_table`.
+    unsafe { core::ptr::drop_in_place(table) };
+    // SAFETY: `table` was allocated from the pool in `create_table` and dropped above.
+    unsafe { pool::free(table.cast()) }.ok();
     // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
     unsafe { close_drained_entries(process, entries) };
 }
@@ -1009,17 +1008,14 @@ pub(crate) unsafe fn open_in_reason(
     kernel: bool,
     open_reason: u32,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: `process` is null or a live `EPROCESS` and `body` is a live
-    // object the caller holds a reference to.
-    let (target, owned_obj) = unsafe {
-        let t = if kernel || process.is_null() || process == crate::ps::process::system() {
-            None
-        } else {
-            Some(ObRef::<crate::ps::process::Process>::new_typed(process))
-        };
-        let obj = ObRef::new(body);
-        (t, obj)
+    let target = if kernel || process.is_null() || process == crate::ps::process::system() {
+        None
+    } else {
+        // SAFETY: `process` is a live non-System `EPROCESS`.
+        Some(unsafe { ObRef::<crate::ps::process::Process>::new_typed(process) })
     };
+    // SAFETY: `body` is a live object the caller holds a reference to.
+    let owned_obj = unsafe { ObRef::new(body) };
     PendingHandle::reserve_in(target, owned_obj, access, attributes, kernel, open_reason)?
         .publish()
         .map(nk_ntabi::ob::Handle::as_u64)
@@ -1038,14 +1034,10 @@ pub(in crate::ob) unsafe fn open_in_at(
     access: u32,
     attributes: Attributes,
 ) -> Result<u64, NTSTATUS> {
-    // SAFETY: `process` is a live non-System `EPROCESS` and `body` is a live
-    // object the caller holds a reference to.
-    let (target, owned_obj) = unsafe {
-        (
-            ObRef::<crate::ps::process::Process>::new_typed(process),
-            ObRef::new(body),
-        )
-    };
+    // SAFETY: `process` is a live non-System `EPROCESS`.
+    let target = unsafe { ObRef::<crate::ps::process::Process>::new_typed(process) };
+    // SAFETY: `body` is a live object the caller holds a reference to.
+    let owned_obj = unsafe { ObRef::new(body) };
     // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
     let handle_table = unsafe { process_table(target.as_ptr()) }.ok_or(STATUS_INVALID_HANDLE)?;
     let ty = owned_obj.object_type();
@@ -1474,11 +1466,13 @@ pub(crate) unsafe fn close_in(
         if let Some(open) = table.handles.get(index) {
             let body = open.object.0;
             // SAFETY: the table holds a reference while locked.
-            unsafe {
-                let ty = object::type_of(body);
-                let proc = ty.okay_to_close_procedure();
-                proc.is_some().then(|| (ObRef::new(body), ty, proc))
-            }
+            let ty = unsafe { object::type_of(body) };
+            let proc = ty.okay_to_close_procedure();
+            proc.is_some().then(|| {
+                // SAFETY: the table holds a reference while locked.
+                let held = unsafe { ObRef::new(body) };
+                (held, ty, proc)
+            })
         } else {
             None
         }
@@ -1605,15 +1599,17 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
         return STATUS_INVALID_PARAMETER;
     }
     let wanted = (!object_type.is_null()).then_some(object_type);
-    // SAFETY: current process is live for the call and `access_mode` is the
-    // caller-supplied `KPROCESSOR_MODE`.
+    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    let rq =
+        unsafe { Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode)) };
+    // SAFETY: current process is live for the duration of the call.
     match unsafe {
         reference_in(
             current_process(),
             handle.as_u64(),
             wanted,
             desired_access,
-            &Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode)),
+            &rq,
         )
     } {
         Ok((body, information)) => {
@@ -1624,14 +1620,13 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
             if information.attributes.protect_from_close {
                 attributes |= OBJ_PROTECT_CLOSE;
             }
-            // SAFETY: per the contract, `object` (and optional `handle_information`) are writable.
-            unsafe {
-                // The driver's reference now.
-                object.write_unaligned(body.into_raw().cast());
-                if !handle_information.is_null() {
-                    // `HandleAttributes`, then `GrantedAccess`.
-                    handle_information.write_unaligned([attributes, information.granted]);
-                }
+            // SAFETY: caller guarantees `object` is writable.
+            // The driver's reference now.
+            unsafe { object.write_unaligned(body.into_raw().cast()) };
+            if !handle_information.is_null() {
+                // SAFETY: caller guarantees non-null `handle_information` is writable.
+                // `HandleAttributes`, then `GrantedAccess`.
+                unsafe { handle_information.write_unaligned([attributes, information.granted]) };
             }
             STATUS_SUCCESS
         }
@@ -1699,63 +1694,78 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
         inherit: handle_attributes & OBJ_INHERIT != 0,
         protect_from_close: handle_attributes & OBJ_PROTECT_CLOSE != 0,
     };
-    // SAFETY: per the contract.
-    unsafe {
-        if !object_type.is_null() && !core::ptr::eq(object_type, object::type_of(object.cast())) {
-            handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
+    if !object_type.is_null() {
+        // SAFETY: `object` is a live referenced OB object.
+        let actual_type = unsafe { object::type_of(object.cast()) };
+        if !core::ptr::eq(object_type, actual_type) {
+            // SAFETY: `handle` is non-null and writable by caller guarantee.
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
-        let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
-        let (eff_desired, prev_granted) = if !access_state.is_null() {
-            let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-            let remaining = (&raw const (*as_ptr).RemainingDesiredAccess).read();
-            let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
-            let d = if desired_access != 0 {
-                desired_access
-            } else {
-                remaining
-            };
-            (d, prev)
+    }
+    let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
+    let (eff_desired, prev_granted) = if !access_state.is_null() {
+        let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+        // SAFETY: caller guarantees non-null `access_state` points to a valid `ACCESS_STATE`.
+        let remaining = unsafe { (*as_ptr).RemainingDesiredAccess };
+        // SAFETY: caller guarantees non-null `access_state` points to a valid `ACCESS_STATE`.
+        let prev = unsafe { (*as_ptr).PreviouslyGrantedAccess };
+        let d = if desired_access != 0 {
+            desired_access
         } else {
-            (desired_access, 0)
+            remaining
         };
-        let granted = match super::check_access_with_prev(
+        (d, prev)
+    } else {
+        (desired_access, 0)
+    };
+    // SAFETY: `object` is a live referenced OB object.
+    let granted = match unsafe {
+        super::check_access_with_prev(
             object.cast(),
             eff_desired,
             prev_granted,
             crate::svc::capture::PreviousMode::from_raw(access_mode),
             force_access_check,
-        ) {
-            Ok(g) => {
-                if !access_state.is_null() {
-                    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(g);
-                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
-                }
-                g
+        )
+    } {
+        Ok(g) => {
+            if !access_state.is_null() {
+                let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+                // SAFETY: caller guarantees non-null `access_state` is writable.
+                unsafe { (*as_ptr).PreviouslyGrantedAccess = g };
+                // SAFETY: caller guarantees non-null `access_state` is writable.
+                unsafe { (*as_ptr).RemainingDesiredAccess = 0 };
             }
-            Err(status) => {
-                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
-                return status;
-            }
-        };
-        let kernel =
-            is_kernel_handle_open_raw(access_mode == nk_ntabi::io::KERNEL_MODE, handle_attributes);
-        match open_with_reason(
+            g
+        }
+        Err(status) => {
+            // SAFETY: `handle` is non-null and writable by caller guarantee.
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
+            return status;
+        }
+    };
+    let kernel =
+        is_kernel_handle_open_raw(access_mode == nk_ntabi::io::KERNEL_MODE, handle_attributes);
+    // SAFETY: `object` is a live referenced OB object.
+    match unsafe {
+        open_with_reason(
             object.cast(),
             granted,
             attributes,
             kernel,
             1, /* ObOpenHandle */
-        ) {
-            Ok(opened) => {
-                handle.write_unaligned(nk_ntabi::ob::Handle::from_u64(opened));
-                STATUS_SUCCESS
-            }
-            Err(status) => {
-                handle.write_unaligned(nk_ntabi::ob::Handle::NULL);
-                status
-            }
+        )
+    } {
+        Ok(opened) => {
+            // SAFETY: `handle` is non-null and writable by caller guarantee.
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::from_u64(opened)) };
+            STATUS_SUCCESS
+        }
+        Err(status) => {
+            // SAFETY: `handle` is non-null and writable by caller guarantee.
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle::NULL) };
+            status
         }
     }
 }
@@ -1826,15 +1836,15 @@ pub(crate) unsafe extern "C" fn ObQueryObjectAuditingByHandle(
     if generate_on_close.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: kernel DDI; `generate_on_close` is writable per the contract.
-    unsafe {
-        match reference_for(handle.as_u64(), None, 0, &Requestor::kernel()) {
-            Ok(_obj) => {
-                generate_on_close.write_unaligned(0);
-                STATUS_SUCCESS
-            }
-            Err(st) => st,
+    // SAFETY: kernel DDI runs in kernel context.
+    let rq = unsafe { Requestor::kernel() };
+    match reference_for(handle.as_u64(), None, 0, &rq) {
+        Ok(_obj) => {
+            // SAFETY: `generate_on_close` is non-null and writable by caller guarantee.
+            unsafe { generate_on_close.write_unaligned(0) };
+            STATUS_SUCCESS
         }
+        Err(st) => st,
     }
 }
 
@@ -1866,43 +1876,49 @@ mod embedded_tests {
     pub(crate) fn reference_test() -> Result<u32, &'static str> {
         let before = blocks();
         let body = new_event()?;
-        // SAFETY: `body` is a live object this test holds references to,
-        // until the last line, which gives up the last one.
-        unsafe {
-            if blocks() != before + 1 {
-                return Err("creating an object did not allocate exactly one block");
-            }
-            if !core::ptr::eq(object::type_of(body), &raw const object::EVENT_TYPE) {
-                return Err("an object does not know its type");
-            }
-            let up = [object::reference(body), object::reference(body)];
-            let down = [
-                object::ObfDereferenceObject(body.cast()),
-                object::dereference(body) as isize,
-            ];
-            if up != [2, 3] || down != [2, 1] {
-                return Err("reference counts did not go 2, 3, 2, 1");
-            }
-            // As a driver takes and drops them, with a tag and without:
-            // each returns the count it made, and a tag changes no count.
-            const TAG: u32 = u32::from_le_bytes(*b"NKob");
-            let up = [
-                object::ObfReferenceObject(body.cast()),
-                object::ObfReferenceObjectWithTag(body.cast(), TAG),
-            ];
-            let down = [
-                object::ObfDereferenceObject(body.cast()),
-                object::ObfDereferenceObjectWithTag(body.cast(), TAG),
-            ];
-            if up != [2, 3] || down != [2, 1] {
-                return Err("a driver's references did not count 2, 3, 2, 1");
-            }
-            if blocks() != before + 1 {
-                return Err("an object was freed while still referenced");
-            }
-            if object::dereference(body) != 0 || blocks() != before {
-                return Err("dropping the last reference did not free the object");
-            }
+        if blocks() != before + 1 {
+            return Err("creating an object did not allocate exactly one block");
+        }
+        // SAFETY: `body` is a live object held by this test.
+        let ty = unsafe { object::type_of(body) };
+        if !core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
+            return Err("an object does not know its type");
+        }
+        // SAFETY: `body` is a live object held by this test.
+        let r1 = unsafe { object::reference(body) };
+        // SAFETY: `body` is a live object held by this test.
+        let r2 = unsafe { object::reference(body) };
+        let up = [r1, r2];
+        // SAFETY: releases one of the references acquired above.
+        let d1 = unsafe { object::ObfDereferenceObject(body.cast()) };
+        // SAFETY: releases the second reference acquired above.
+        let d2 = unsafe { object::dereference(body) } as isize;
+        let down = [d1, d2];
+        if up != [2, 3] || down != [2, 1] {
+            return Err("reference counts did not go 2, 3, 2, 1");
+        }
+        // As a driver takes and drops them, with a tag and without:
+        // each returns the count it made, and a tag changes no count.
+        const TAG: u32 = u32::from_le_bytes(*b"NKob");
+        // SAFETY: `body` is a live object held by this test.
+        let u1 = unsafe { object::ObfReferenceObject(body.cast()) };
+        // SAFETY: `body` is a live object held by this test.
+        let u2 = unsafe { object::ObfReferenceObjectWithTag(body.cast(), TAG) };
+        let up = [u1, u2];
+        // SAFETY: releases one of the driver references acquired above.
+        let dr1 = unsafe { object::ObfDereferenceObject(body.cast()) };
+        // SAFETY: releases the second driver reference acquired above.
+        let dr2 = unsafe { object::ObfDereferenceObjectWithTag(body.cast(), TAG) };
+        let down = [dr1, dr2];
+        if up != [2, 3] || down != [2, 1] {
+            return Err("a driver's references did not count 2, 3, 2, 1");
+        }
+        if blocks() != before + 1 {
+            return Err("an object was freed while still referenced");
+        }
+        // SAFETY: releases the creating reference, which must free `body`.
+        if unsafe { object::dereference(body) } != 0 || blocks() != before {
+            return Err("dropping the last reference did not free the object");
         }
         Ok(10)
     }
@@ -1919,19 +1935,18 @@ mod embedded_tests {
         fn body(_: usize) {
             let shared = SHARED.load(Ordering::Acquire);
             for round in 0..ROUNDS {
-                // SAFETY: the test holds a reference to the object until
-                // every thread has ended.
-                unsafe {
-                    let up = if round % 2 == 0 {
-                        object::ObfReferenceObject(shared.cast())
-                    } else {
-                        object::ObfReferenceObjectWithTag(shared.cast(), 1)
-                    };
-                    let down = object::ObfDereferenceObjectWithTag(shared.cast(), 1);
-                    // The test's own reference is always there besides.
-                    if up < 2 || down < 1 {
-                        SHARED_WRONG.fetch_add(1, Ordering::Relaxed);
-                    }
+                let up = if round % 2 == 0 {
+                    // SAFETY: the test holds a reference to `shared` until every thread ends.
+                    unsafe { object::ObfReferenceObject(shared.cast()) }
+                } else {
+                    // SAFETY: the test holds a reference to `shared` until every thread ends.
+                    unsafe { object::ObfReferenceObjectWithTag(shared.cast(), 1) }
+                };
+                // SAFETY: releases the reference just acquired above.
+                let down = unsafe { object::ObfDereferenceObjectWithTag(shared.cast(), 1) };
+                // The test's own reference is always there besides.
+                if up < 2 || down < 1 {
+                    SHARED_WRONG.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -1978,63 +1993,66 @@ mod embedded_tests {
         let (before, pool_before) = (count(), blocks());
         let body = new_event()?;
         let event_type = object::ExEventObjectType.value();
-        // SAFETY: `body` is a live object this test holds references to.
-        unsafe {
-            let handle = open(body, 0).map_err(|_| "no memory for a handle")?;
-            if handle_index(handle, true).is_none() || (handle as i64) >= 0 || handle % 4 != 0 {
-                return Err("a kernel handle does not look like one");
+        // SAFETY: `body` is a live object created above.
+        let handle = unsafe { open(body, 0) }.map_err(|_| "no memory for a handle")?;
+        if handle_index(handle, true).is_none() || (handle as i64) >= 0 || handle % 4 != 0 {
+            return Err("a kernel handle does not look like one");
+        }
+        // SAFETY: `body` is kept alive by the test's reference and the open handle.
+        let handle_cnt = unsafe { object::handle_count(body) }.load(Ordering::Acquire);
+        if count() != before + 1 || handle_cnt != 1 {
+            return Err("opening a handle was not counted");
+        }
+        // The right type, and no type asked for.
+        for ty in [event_type, core::ptr::null()] {
+            let (status, found, information) = by_handle(handle, ty);
+            if status != STATUS_SUCCESS || found != body || information != [0, 0] {
+                return Err("a handle did not give back its object");
             }
-            if count() != before + 1 || object::handle_count(body).load(Ordering::Acquire) != 1 {
-                return Err("opening a handle was not counted");
+            // SAFETY: releases the reference acquired by `by_handle`.
+            unsafe { object::dereference(body) };
+        }
+        // The low bits of a handle carry nothing.
+        if by_handle(handle | 3, event_type).0 != STATUS_SUCCESS {
+            return Err("the low two bits of a handle were not ignored");
+        }
+        // SAFETY: releases the reference acquired by `by_handle`.
+        unsafe { object::dereference(body) };
+        let (status, found, _) = by_handle(handle, &raw const object::THREAD_TYPE);
+        if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
+            return Err("a handle to an event was accepted as a thread");
+        }
+        // Nothing is a job: there are none.
+        let (status, found, _) = by_handle(handle, object::PsJobType.value());
+        if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
+            return Err("a handle to an event was accepted as a job");
+        }
+        for bogus in [0, handle + 4096, handle & 0xFFFF_FFFF] {
+            let (status, found, _) = by_handle(bogus, core::ptr::null());
+            if status != STATUS_INVALID_HANDLE || !found.is_null() {
+                return Err("something that is not an open handle was accepted");
             }
-            // The right type, and no type asked for.
-            for ty in [event_type, core::ptr::null()] {
-                let (status, found, information) = by_handle(handle, ty);
-                if status != STATUS_SUCCESS || found != body || information != [0, 0] {
-                    return Err("a handle did not give back its object");
-                }
-                object::dereference(body);
-            }
-            // The low bits of a handle carry nothing.
-            if by_handle(handle | 3, event_type).0 != STATUS_SUCCESS {
-                return Err("the low two bits of a handle were not ignored");
-            }
-            object::dereference(body);
-            let (status, found, _) = by_handle(handle, &raw const object::THREAD_TYPE);
-            if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
-                return Err("a handle to an event was accepted as a thread");
-            }
-            // Nothing is a job: there are none.
-            let (status, found, _) = by_handle(handle, object::PsJobType.value());
-            if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
-                return Err("a handle to an event was accepted as a job");
-            }
-            for bogus in [0, handle + 4096, handle & 0xFFFF_FFFF] {
-                let (status, found, _) = by_handle(bogus, core::ptr::null());
-                if status != STATUS_INVALID_HANDLE || !found.is_null() {
-                    return Err("something that is not an open handle was accepted");
-                }
-            }
-            // The entry's other name: the System process's own handle.
-            let own = handle & !nk_ntabi::ob::KERNEL_HANDLE;
-            let (status, found, _) = by_handle(own, event_type);
-            if status != STATUS_SUCCESS || found != body {
-                return Err(
-                    "the System process's own handle does not name the kernel handle's entry",
-                );
-            }
-            object::dereference(body);
-            // The creator lets go: the handle alone keeps the object.
-            object::dereference(body);
-            if wait::set_event_raw(body.cast(), 0) != 0 {
-                return Err("an object kept alive by a handle was not usable");
-            }
-            if close(handle) != STATUS_SUCCESS || close(handle) != STATUS_INVALID_HANDLE {
-                return Err("a handle was not closed exactly once");
-            }
-            if by_handle(handle, core::ptr::null()).0 != STATUS_INVALID_HANDLE {
-                return Err("a closed handle still names its object");
-            }
+        }
+        // The entry's other name: the System process's own handle.
+        let own = handle & !nk_ntabi::ob::KERNEL_HANDLE;
+        let (status, found, _) = by_handle(own, event_type);
+        if status != STATUS_SUCCESS || found != body {
+            return Err("the System process's own handle does not name the kernel handle's entry");
+        }
+        // SAFETY: releases the reference acquired by `by_handle`.
+        unsafe { object::dereference(body) };
+        // The creator lets go: the handle alone keeps the object.
+        // SAFETY: releases the creating reference; the open handle still keeps `body` alive.
+        unsafe { object::dereference(body) };
+        // SAFETY: `body` is a live `KEVENT` kept alive by `handle`.
+        if unsafe { wait::set_event_raw(body.cast(), 0) } != 0 {
+            return Err("an object kept alive by a handle was not usable");
+        }
+        if close(handle) != STATUS_SUCCESS || close(handle) != STATUS_INVALID_HANDLE {
+            return Err("a handle was not closed exactly once");
+        }
+        if by_handle(handle, core::ptr::null()).0 != STATUS_INVALID_HANDLE {
+            return Err("a closed handle still names its object");
         }
         if count() != before || blocks() != pool_before {
             return Err("closing the last handle did not free the object");
@@ -2059,37 +2077,35 @@ mod embedded_tests {
         let started = time::interrupt_time();
         let short = thread::create_referenced(body, 30, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         let long = thread::create_referenced(body, 300, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-        // SAFETY: both threads are referenced by this test until the end.
-        unsafe {
-            let handle = open(long.cast(), 0).map_err(|_| "no memory for a handle")?;
-            if join(long, Some(5)) != wait::STATUS_TIMEOUT {
-                return Err("a wait for a running thread did not time out");
-            }
-            if join(short, None) != wait::STATUS_SUCCESS
-                || time::interrupt_time() - started < 300_000
-            {
-                return Err("a wait for a thread returned before the thread ended");
-            }
-            // Ended, but referenced: still an object, still signalled.
-            if join(short, Some(0)) != wait::STATUS_SUCCESS {
-                return Err("a thread that ended is not signalled");
-            }
-            object::dereference(short.cast());
-            // The other is reached through its handle after the pointer is
-            // given up.
-            object::dereference(long.cast());
-            let by_handle = reference(handle, Some(&object::THREAD_TYPE))
-                .map_err(|_| "a handle to a thread did not give it back")?;
-            if by_handle.cast::<u8>() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
-                return Err("a thread could not be waited for through its handle");
-            }
-            if time::interrupt_time() - started < 3_000_000 {
-                return Err("a wait for a thread returned before the thread ended");
-            }
-            drop(by_handle);
-            if close(handle) != STATUS_SUCCESS {
-                return Err("the thread's handle could not be closed");
-            }
+        // SAFETY: `long` is a live referenced thread created above.
+        let handle = unsafe { open(long.cast(), 0) }.map_err(|_| "no memory for a handle")?;
+        if join(long, Some(5)) != wait::STATUS_TIMEOUT {
+            return Err("a wait for a running thread did not time out");
+        }
+        if join(short, None) != wait::STATUS_SUCCESS || time::interrupt_time() - started < 300_000 {
+            return Err("a wait for a thread returned before the thread ended");
+        }
+        // Ended, but referenced: still an object, still signalled.
+        if join(short, Some(0)) != wait::STATUS_SUCCESS {
+            return Err("a thread that ended is not signalled");
+        }
+        // SAFETY: releases the test's reference to `short`.
+        unsafe { object::dereference(short.cast()) };
+        // The other is reached through its handle after the pointer is
+        // given up.
+        // SAFETY: releases the test's direct reference to `long`; `handle` keeps it alive.
+        unsafe { object::dereference(long.cast()) };
+        let by_handle = reference(handle, Some(&object::THREAD_TYPE))
+            .map_err(|_| "a handle to a thread did not give it back")?;
+        if by_handle.cast::<u8>() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
+            return Err("a thread could not be waited for through its handle");
+        }
+        if time::interrupt_time() - started < 3_000_000 {
+            return Err("a wait for a thread returned before the thread ended");
+        }
+        drop(by_handle);
+        if close(handle) != STATUS_SUCCESS {
+            return Err("the thread's handle could not be closed");
         }
         // A thread seen to have ended is buried: its own reference went
         // before the waits for it returned.
@@ -2132,57 +2148,56 @@ mod embedded_tests {
         let (before, pool_before) = (count(), blocks());
         let body = new_event()?;
         let mut looked = 0;
-        // SAFETY: `body` is a live object this test holds a reference to
-        // until the end.
-        let verdict = unsafe {
-            (|| {
-                let handle = open_with(body, QUERY, Attributes::default(), false)
-                    .map_err(|_| "no memory for a handle")?;
-                if (handle as i64) <= 0 || handle % 4 != 0 {
-                    return Err("the System process's own handle is not a small positive number");
-                }
-                // The same entry as a kernel handle: nothing for user mode,
-                // whatever it asks; the object for kernel mode.
-                let kernel = handle | nk_ntabi::ob::KERNEL_HANDLE;
-                for desired in [0, QUERY] {
-                    looked += 1;
-                    let (status, found, information) = by_handle(kernel, desired, USER_MODE);
-                    if status != STATUS_INVALID_HANDLE
-                        || !found.is_null()
-                        || information != [u32::MAX; 2]
-                    {
-                        return Err("a kernel handle was a handle for user mode");
-                    }
-                }
+        let verdict = (|| {
+            // SAFETY: `body` is a live object held by this test.
+            let handle = unsafe { open_with(body, QUERY, Attributes::default(), false) }
+                .map_err(|_| "no memory for a handle")?;
+            if (handle as i64) <= 0 || handle % 4 != 0 {
+                return Err("the System process's own handle is not a small positive number");
+            }
+            // The same entry as a kernel handle: nothing for user mode,
+            // whatever it asks; the object for kernel mode.
+            let kernel = handle | nk_ntabi::ob::KERNEL_HANDLE;
+            for desired in [0, QUERY] {
                 looked += 1;
-                if by_handle(kernel, MODIFY, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
-                    return Err("kernel mode did not get the object through the kernel handle");
+                let (status, found, information) = by_handle(kernel, desired, USER_MODE);
+                if status != STATUS_INVALID_HANDLE
+                    || !found.is_null()
+                    || information != [u32::MAX; 2]
+                {
+                    return Err("a kernel handle was a handle for user mode");
                 }
-                // Kernel mode is not held to the handle's access.
-                for desired in [0, QUERY, MODIFY, QUERY | MODIFY | SYNCHRONIZE] {
-                    looked += 1;
-                    if by_handle(handle, desired, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY])
-                    {
-                        return Err("kernel mode did not get the object and what the handle is");
-                    }
+            }
+            looked += 1;
+            if by_handle(kernel, MODIFY, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
+                return Err("kernel mode did not get the object through the kernel handle");
+            }
+            // Kernel mode is not held to the handle's access.
+            for desired in [0, QUERY, MODIFY, QUERY | MODIFY | SYNCHRONIZE] {
+                looked += 1;
+                if by_handle(handle, desired, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
+                    return Err("kernel mode did not get the object and what the handle is");
                 }
-                // User mode gets what the handle was granted, and no more.
-                for desired in [0, QUERY] {
-                    looked += 1;
-                    if by_handle(handle, desired, USER_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
-                        return Err("user mode was refused access the handle has");
-                    }
+            }
+            // User mode gets what the handle was granted, and no more.
+            for desired in [0, QUERY] {
+                looked += 1;
+                if by_handle(handle, desired, USER_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
+                    return Err("user mode was refused access the handle has");
                 }
-                for desired in [MODIFY, QUERY | MODIFY, SYNCHRONIZE] {
-                    looked += 1;
-                    let (status, found, _) = by_handle(handle, desired, USER_MODE);
-                    if status != STATUS_ACCESS_DENIED || !found.is_null() {
-                        return Err("user mode was given access the handle does not have");
-                    }
+            }
+            for desired in [MODIFY, QUERY | MODIFY, SYNCHRONIZE] {
+                looked += 1;
+                let (status, found, _) = by_handle(handle, desired, USER_MODE);
+                if status != STATUS_ACCESS_DENIED || !found.is_null() {
+                    return Err("user mode was given access the handle does not have");
                 }
-                // A second handle, with its own access and attributes.
-                let mut second = nk_ntabi::ob::Handle::NULL;
-                let status = ObOpenObjectByPointer(
+            }
+            // A second handle, with its own access and attributes.
+            let mut second = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: `body` is a live referenced event and `second` is a local out-param.
+            let status = unsafe {
+                ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_INHERIT,
                     core::ptr::null_mut(),
@@ -2190,12 +2205,15 @@ mod embedded_tests {
                     object::ExEventObjectType.value(),
                     KERNEL_MODE,
                     &raw mut second,
-                );
-                let second = second.as_u64();
-                // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
-                // handle comes back.
-                let mut third = nk_ntabi::ob::Handle::NULL;
-                let opened = ObOpenObjectByPointer(
+                )
+            };
+            let second = second.as_u64();
+            // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
+            // handle comes back.
+            let mut third = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: `body` is a live referenced event and `third` is a local out-param.
+            let opened = unsafe {
+                ObOpenObjectByPointer(
                     body.cast(),
                     OBJ_KERNEL_HANDLE,
                     core::ptr::null_mut(),
@@ -2203,58 +2221,55 @@ mod embedded_tests {
                     object::ExEventObjectType.value(),
                     KERNEL_MODE,
                     &raw mut third,
+                )
+            };
+            let third = third.as_u64();
+            looked += 1;
+            let kinds = ((second as i64) < 0, (third as i64) < 0);
+            let refused = (
+                by_handle(second, 0, USER_MODE).0,
+                by_handle(third, 0, USER_MODE).0,
+            );
+            if opened != STATUS_SUCCESS || close(third) != STATUS_SUCCESS {
+                return Err("a kernel handle could not be opened by pointer and closed");
+            }
+            if kinds != (true, true) || refused != (STATUS_INVALID_HANDLE, STATUS_INVALID_HANDLE) {
+                return Err(
+                    "an open by pointer did not give a kernel handle, which user mode has no use of",
                 );
-                let third = third.as_u64();
-                looked += 1;
-                let kinds = ((second as i64) < 0, (third as i64) < 0);
-                let refused = (
-                    by_handle(second, 0, USER_MODE).0,
-                    by_handle(third, 0, USER_MODE).0,
-                );
-                if opened != STATUS_SUCCESS || close(third) != STATUS_SUCCESS {
-                    return Err("a kernel handle could not be opened by pointer and closed");
-                }
-                if kinds != (true, true)
-                    || refused != (STATUS_INVALID_HANDLE, STATUS_INVALID_HANDLE)
-                {
-                    return Err(
-                        "an open by pointer did not give a kernel handle, which user mode has no use of",
-                    );
-                }
-                // The System process's own name for the second handle's
-                // entry: by it user mode gets what the handle was granted.
-                let own = second & !nk_ntabi::ob::KERNEL_HANDLE;
-                let through = (
-                    by_handle(own, MODIFY, USER_MODE),
-                    by_handle(own, SYNCHRONIZE, USER_MODE).0,
-                    by_handle(handle, MODIFY, USER_MODE).0,
-                );
-                looked += 3;
-                let closed = [close(second), close(handle)];
-                let expected = (
-                    (STATUS_SUCCESS, body, [OBJ_INHERIT, QUERY | MODIFY]),
-                    STATUS_ACCESS_DENIED,
-                    STATUS_ACCESS_DENIED,
-                );
-                if status != STATUS_SUCCESS || through != expected {
-                    return Err("a handle opened by pointer does not have the access asked for");
-                }
-                if closed != [STATUS_SUCCESS; 2] {
-                    return Err("a handle could not be closed");
-                }
-                // The caller's own thread, by the handle that needs no table.
-                looked += 1;
-                let (status, found, information) =
-                    by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
-                if status != STATUS_SUCCESS
-                    || found != crate::ke::thread::current().cast()
-                    || information != [0, ALL_ACCESS]
-                {
-                    return Err("NtCurrentThread() is not a handle with every access");
-                }
-                Ok(())
-            })()
-        };
+            }
+            // The System process's own name for the second handle's
+            // entry: by it user mode gets what the handle was granted.
+            let own = second & !nk_ntabi::ob::KERNEL_HANDLE;
+            let through = (
+                by_handle(own, MODIFY, USER_MODE),
+                by_handle(own, SYNCHRONIZE, USER_MODE).0,
+                by_handle(handle, MODIFY, USER_MODE).0,
+            );
+            looked += 3;
+            let closed = [close(second), close(handle)];
+            let expected = (
+                (STATUS_SUCCESS, body, [OBJ_INHERIT, QUERY | MODIFY]),
+                STATUS_ACCESS_DENIED,
+                STATUS_ACCESS_DENIED,
+            );
+            if status != STATUS_SUCCESS || through != expected {
+                return Err("a handle opened by pointer does not have the access asked for");
+            }
+            if closed != [STATUS_SUCCESS; 2] {
+                return Err("a handle could not be closed");
+            }
+            // The caller's own thread, by the handle that needs no table.
+            looked += 1;
+            let (status, found, information) = by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
+            if status != STATUS_SUCCESS
+                || found != crate::ke::thread::current().cast()
+                || information != [0, ALL_ACCESS]
+            {
+                return Err("NtCurrentThread() is not a handle with every access");
+            }
+            Ok(())
+        })();
         // SAFETY: the creating reference.
         unsafe { object::dereference(body) };
         verdict?;

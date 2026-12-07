@@ -471,24 +471,30 @@ trait SyscallBufArg<'s>: SyscallSlot + Sized {
 impl<'s> SyscallBufArg<'s> for UserInBuf<'s> {
     #[inline(always)]
     unsafe fn wrap_buf<L: BufLen>(raw: *const c_void, len: L, rq: &'s Requestor<'s>) -> Self {
-        // SAFETY: per the contract.
-        unsafe { UserInBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
+        // SAFETY: `len` pointer/value satisfies caller's `rq.mode()` preconditions.
+        let resolved = unsafe { len.resolve(rq.mode()) };
+        // SAFETY: `raw` is a caller buffer pointer scoped to `rq`.
+        unsafe { UserInBuf::new_result(raw.cast(), resolved, rq) }
     }
 }
 
 impl<'s> SyscallBufArg<'s> for UserOutBuf<'s> {
     #[inline(always)]
     unsafe fn wrap_buf<L: BufLen>(raw: *mut c_void, len: L, rq: &'s Requestor<'s>) -> Self {
-        // SAFETY: per the contract.
-        unsafe { UserOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
+        // SAFETY: `len` pointer/value satisfies caller's `rq.mode()` preconditions.
+        let resolved = unsafe { len.resolve(rq.mode()) };
+        // SAFETY: `raw` is a caller buffer pointer scoped to `rq`.
+        unsafe { UserOutBuf::new_result(raw.cast(), resolved, rq) }
     }
 }
 
 impl<'s> SyscallBufArg<'s> for UserInOutBuf<'s> {
     #[inline(always)]
     unsafe fn wrap_buf<L: BufLen>(raw: *mut c_void, len: L, rq: &'s Requestor<'s>) -> Self {
-        // SAFETY: per the contract.
-        unsafe { UserInOutBuf::new_result(raw.cast(), len.resolve(rq.mode()), rq) }
+        // SAFETY: `len` pointer/value satisfies caller's `rq.mode()` preconditions.
+        let resolved = unsafe { len.resolve(rq.mode()) };
+        // SAFETY: `raw` is a caller buffer pointer scoped to `rq`.
+        unsafe { UserInOutBuf::new_result(raw.cast(), resolved, rq) }
     }
 }
 
@@ -3071,19 +3077,17 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         .iter()
         .position(Option::is_none)
         .ok_or("expected at least one unimplemented service slot for rate-limit check")?;
-    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE and an
-    // unimplemented UserMode index returns STATUS_NOT_IMPLEMENTED without
+    // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE without
     // invoking any service handler.
-    let (oob, unimpl1, unimpl2) = unsafe {
-        let oob = dispatch(SERVICE_COUNT as u32, &zeros);
-        let (u1, u2) = with_user_previous_mode(|| {
-            (
-                dispatch(unimpl_idx as u32, &zeros),
-                dispatch(unimpl_idx as u32, &zeros),
-            )
-        });
-        (oob, u1, u2)
-    };
+    let oob = unsafe { dispatch(SERVICE_COUNT as u32, &zeros) };
+    let (unimpl1, unimpl2) = with_user_previous_mode(|| {
+        // SAFETY: unimplemented UserMode index returns STATUS_NOT_IMPLEMENTED
+        // without invoking any service handler.
+        let u1 = unsafe { dispatch(unimpl_idx as u32, &zeros) };
+        // SAFETY: as above.
+        let u2 = unsafe { dispatch(unimpl_idx as u32, &zeros) };
+        (u1, u2)
+    });
     if oob != STATUS_INVALID_SYSTEM_SERVICE {
         return Err("out-of-range service index did not return STATUS_INVALID_SYSTEM_SERVICE");
     }

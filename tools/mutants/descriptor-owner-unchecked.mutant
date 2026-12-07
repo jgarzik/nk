@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: se.descriptor-info
 file: kernel/se/descriptor.rs
-replace:             if !valid {
-with:             if !valid && false {
+replace:         if !valid {
+with:         if !valid && false {

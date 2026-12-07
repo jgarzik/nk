@@ -983,18 +983,20 @@ pub(crate) fn query_mutant(
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
     let cur = crate::ke::thread::current().cast::<c_void>();
+    let m = held.as_ptr();
+    let hdr = m
+        .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::ke::KMUTANT, Header))
+        .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
     // SAFETY: `held` is a live `KMUTANT`; hold `ObjectLock` for a consistent
     // snapshot of `SignalState`, `OwnerThread`, and `MutantFlags`.
-    let (count, owned, abandoned) = unsafe {
-        let m = held.as_ptr();
-        let lock = crate::ke::object::ObjectLock::take(&raw mut (*m).Header);
-        let owner = (*m).OwnerThread;
-        (
-            lock.signal_state(),
-            u8::from(!owner.is_null() && owner == cur),
-            (*m).MutantFlags & 1,
-        )
-    };
+    let lock = unsafe { crate::ke::object::ObjectLock::take(hdr) };
+    // SAFETY: `held` is a live `KMUTANT` and `ObjectLock` is held.
+    let owner = unsafe { (*m).OwnerThread };
+    let count = lock.signal_state();
+    let owned = u8::from(!owner.is_null() && owner == cur);
+    // SAFETY: `held` is a live `KMUTANT` and `ObjectLock` is held.
+    let abandoned = unsafe { (*m).MutantFlags } & 1;
+    drop(lock);
     let out = MutantBasicInformation {
         current_count: count,
         owned_by_caller: owned,
@@ -1024,18 +1026,12 @@ pub(crate) fn query_event(
     if event_information_length < 8 {
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
+    let hdr = held.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
     // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
-    let (ev_type, ev_state) = unsafe {
-        let hdr = held.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        (
-            u32::from(
-                ((*hdr).Type.load(core::sync::atomic::Ordering::Relaxed)
-                    & !nk_ntabi::ke::OBJECT_LOCK)
-                    != 0,
-            ),
-            crate::ke::object::read_signal(hdr),
-        )
-    };
+    let hdr_type = unsafe { (*hdr).Type.load(core::sync::atomic::Ordering::Relaxed) };
+    let ev_type = u32::from((hdr_type & !nk_ntabi::ke::OBJECT_LOCK) != 0);
+    // SAFETY: `held` is a live `KEVENT` whose `DISPATCHER_HEADER` is initialized.
+    let ev_state = unsafe { crate::ke::object::read_signal(hdr) };
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());
     out[4..8].copy_from_slice(&ev_state.to_le_bytes());
@@ -1096,13 +1092,10 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
     };
     // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
     let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `oa` lives for `create_io_event`; `event_name` and `event_handle` satisfy contract.
-    let (oa_in, h_out) = unsafe {
-        (
-            UserIn::new(&raw const oa, &rq),
-            UserOut::new(event_handle, &rq),
-        )
-    };
+    // SAFETY: local `oa` is valid for the duration of `create_io_event`.
+    let oa_in = unsafe { UserIn::new(&raw const oa, &rq) };
+    // SAFETY: caller guarantees `event_handle` is a writable kernel pointer.
+    let h_out = unsafe { UserOut::new(event_handle, &rq) };
     create_io_event(&rq, oa_in, h_out, 0)
 }
 
@@ -1130,13 +1123,10 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
     };
     // SAFETY: kernel-mode export with valid local `oa` and caller pointers per contract.
     let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `oa` lives for `create_io_event`; `event_name` and `event_handle` satisfy contract.
-    let (oa_in, h_out) = unsafe {
-        (
-            UserIn::new(&raw const oa, &rq),
-            UserOut::new(event_handle, &rq),
-        )
-    };
+    // SAFETY: local `oa` is valid for the duration of `create_io_event`.
+    let oa_in = unsafe { UserIn::new(&raw const oa, &rq) };
+    // SAFETY: caller guarantees `event_handle` is a writable kernel pointer.
+    let h_out = unsafe { UserOut::new(event_handle, &rq) };
     create_io_event(&rq, oa_in, h_out, 1)
 }
 
@@ -1200,17 +1190,17 @@ mod embedded_tests {
             return Err("the handle of a new event does not name an event object");
         }
         let asked = time::interrupt_time();
-        // SAFETY: the event, referenced above until the end of the block.
-        let notification = unsafe {
-            let signalled = wait_on(event, 0, Some(0));
-            wait::reset_event_raw(body.cast());
-            let reset = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(20))];
-            let waited = time::interrupt_time() - asked;
-            wait::set_event_raw(body.cast(), 0);
-            let set = [wait_on(event, 0, None), wait_on(event, 0, None)];
-            object::dereference(body.cast());
-            (signalled, reset, waited >= 200_000, set)
-        };
+        let signalled = wait_on(event, 0, Some(0));
+        // SAFETY: `body` is a live referenced event until dereferenced below.
+        unsafe { wait::reset_event_raw(body.cast()) };
+        let reset = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(20))];
+        let waited = time::interrupt_time() - asked;
+        // SAFETY: `body` is a live referenced event until dereferenced below.
+        unsafe { wait::set_event_raw(body.cast(), 0) };
+        let set = [wait_on(event, 0, None), wait_on(event, 0, None)];
+        // SAFETY: releases the reference acquired by `ObReferenceObjectByHandle` above.
+        unsafe { object::dereference(body.cast()) };
+        let notification = (signalled, reset, waited >= 200_000, set);
         let closed = close(event);
         if notification != (0, [STATUS_TIMEOUT; 2], true, [0; 2]) || closed != STATUS_SUCCESS {
             return Err("a wait by handle did not follow the event's state and the time limit");
@@ -1325,13 +1315,11 @@ mod embedded_tests {
         }
         let started =
             thread::create_referenced(sleeper, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-        // SAFETY: a thread this test holds a reference to, which it gives
-        // up once the handle holds the thread.
-        let opened = unsafe {
-            let opened = handle::open(started.cast(), SYNCHRONIZE);
-            object::dereference(started.cast());
-            Handle::from_u64(opened.map_err(|_| "no memory for a handle")?)
-        };
+        // SAFETY: `started` is a live referenced thread created above.
+        let opened = unsafe { handle::open(started.cast(), SYNCHRONIZE) };
+        // SAFETY: transfers ownership to the handle (or drops on error).
+        unsafe { object::dereference(started.cast()) };
+        let opened = Handle::from_u64(opened.map_err(|_| "no memory for a handle")?);
         let of_thread = [wait_on(opened, 0, Some(0)), wait_on(opened, 0, None)];
         let again = wait_on(opened, 0, Some(0));
         close(opened);

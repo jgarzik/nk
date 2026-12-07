@@ -3044,19 +3044,21 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             .map_err(|_| "copy_to_caller failed for string")?;
         // SAFETY: mapped user page.
         let us_ptr = unsafe { base.add(0x120).cast::<UNICODE_STRING>() };
+        // Poison the user slot first so we verify `write_unicode_string` zeroes padding.
         // SAFETY: mapped user page.
-        unsafe {
-            // Poison the user slot first so we verify `write_unicode_string` zeroes padding.
-            copy_to_caller(us_ptr.cast::<u8>(), &[0xAAu8; 16], PreviousMode::User)
-                .map_err(|_| "poison UNICODE_STRING failed")?;
-            let rq = Requestor::from_mode(PreviousMode::User);
-            UserOut::new(us_ptr, &rq).write_unicode_string(UNICODE_STRING {
+        unsafe { copy_to_caller(us_ptr.cast::<u8>(), &[0xAAu8; 16], PreviousMode::User) }
+            .map_err(|_| "poison UNICODE_STRING failed")?;
+        // SAFETY: selftest passes mapped user page under UserMode.
+        let rq = unsafe { Requestor::from_mode(PreviousMode::User) };
+        // SAFETY: `us_ptr` is a mapped user page in this test.
+        let us_out = unsafe { UserOut::new(us_ptr, &rq) };
+        us_out
+            .write_unicode_string(UNICODE_STRING {
                 Length: 4,
                 MaximumLength: 4,
                 Buffer: str_buf,
             })
-        }
-        .map_err(|_| "write_unicode_string failed")?;
+            .map_err(|_| "write_unicode_string failed")?;
         let mut us_raw = [0u8; 16];
         // SAFETY: mapped user page.
         unsafe { copy_from_caller(&mut us_raw, us_ptr.cast::<u8>(), PreviousMode::User) }
@@ -3068,16 +3070,18 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // SAFETY: mapped user page.
         let iosb_ptr = unsafe { base.add(0x130).cast::<IO_STATUS_BLOCK>() };
         // SAFETY: mapped user page.
-        unsafe {
-            copy_to_caller(iosb_ptr.cast::<u8>(), &[0xBBu8; 16], PreviousMode::User)
-                .map_err(|_| "poison IO_STATUS_BLOCK failed")?;
-            let rq_u = Requestor::from_mode(PreviousMode::User);
-            UserOut::new(iosb_ptr, &rq_u).write_iosb(IO_STATUS_BLOCK {
+        unsafe { copy_to_caller(iosb_ptr.cast::<u8>(), &[0xBBu8; 16], PreviousMode::User) }
+            .map_err(|_| "poison IO_STATUS_BLOCK failed")?;
+        // SAFETY: selftest passes mapped user page under UserMode.
+        let rq_u = unsafe { Requestor::from_mode(PreviousMode::User) };
+        // SAFETY: `iosb_ptr` is a mapped user page in this test.
+        let iosb_out = unsafe { UserOut::new(iosb_ptr, &rq_u) };
+        iosb_out
+            .write_iosb(IO_STATUS_BLOCK {
                 Status: STATUS_SUCCESS,
                 Information: 0x1234,
             })
-        }
-        .map_err(|_| "write_iosb failed")?;
+            .map_err(|_| "write_iosb failed")?;
         let mut iosb_raw = [0u8; 16];
         // SAFETY: mapped user page.
         unsafe { copy_from_caller(&mut iosb_raw, iosb_ptr.cast::<u8>(), PreviousMode::User) }
@@ -3099,13 +3103,12 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // SAFETY: mapped user page.
         unsafe { copy_to_caller(oa_ptr.cast::<u8>(), &oa_bytes, PreviousMode::User) }
             .map_err(|_| "write OBJECT_ATTRIBUTES failed")?;
+        // SAFETY: selftest passes mapped user page under UserMode.
+        let rq = unsafe { Requestor::from_mode(PreviousMode::User) };
         // SAFETY: mapped user page.
-        let oa = unsafe {
-            let rq = Requestor::from_mode(PreviousMode::User);
-            capture_object_attributes(oa_ptr, &rq)
-        }
-        .map_err(|_| "capture_object_attributes failed")?
-        .ok_or("capture_object_attributes returned None")?;
+        let oa = unsafe { capture_object_attributes(oa_ptr, &rq) }
+            .map_err(|_| "capture_object_attributes failed")?
+            .ok_or("capture_object_attributes returned None")?;
         if oa.attributes() != 0x40 || oa.name() != Some(&chars[..]) {
             return Err("capture_object_attributes did not strip OBJ_KERNEL_HANDLE or copy name");
         }

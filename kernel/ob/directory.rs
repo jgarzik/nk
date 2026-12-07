@@ -378,11 +378,15 @@ pub(crate) fn query_symbolic_link_object(
         rq,
     )?;
     let (mut out_us, mut buf_out, link_target_out) = link_target.open_target_buf()?;
-    // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK`.
-    let target = unsafe {
-        let sl = held.as_ptr();
-        crate::rtl::copy_unicode(&raw const (*sl).LinkTarget)
-    };
+    let sl = held.as_ptr();
+    let link_target_ptr = sl
+        .wrapping_byte_add(core::mem::offset_of!(
+            nk_ntabi::ob::OBJECT_SYMBOLIC_LINK,
+            LinkTarget
+        ))
+        .cast::<UNICODE_STRING>();
+    // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` whose `LinkTarget` is initialized.
+    let target = unsafe { crate::rtl::copy_unicode(link_target_ptr) };
     let bytes_len = target.len() * 2;
     let needed = (bytes_len + 2) as u32;
     returned_length.write_opt(needed)?;
@@ -1057,9 +1061,11 @@ mod embedded_tests {
                 there("\\Device\\NkHarddisk7\\Partitions"),
                 there("\\Device\\NkHarddisk7\\DR0"),
             );
-            // SAFETY: the event's header says where it is.
+            // SAFETY: `event` is a live object body created above.
+            let info = unsafe { object::name_info(event) };
+            // SAFETY: `info` is the valid `OBJECT_HEADER_NAME_INFO` of `event`.
             let in_disk = unsafe {
-                (*object::name_info(event))
+                (*info)
                     .Directory
                     .load(core::sync::atomic::Ordering::Acquire)
                     .cast::<u8>()
@@ -1091,25 +1097,24 @@ mod embedded_tests {
             let still = there(DISK);
             close(disk);
             let gone = (there(DISK), there("\\Device\\NkHarddisk7\\DR0"));
-            // SAFETY: as above.
-            let (after, name_left) = unsafe {
-                let info = object::name_info(event);
-                (
-                    (*info)
-                        .Directory
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        .cast::<u8>(),
-                    (*info).Name.Length,
-                )
+            // SAFETY: `event` is still alive until dereferenced below.
+            let info = unsafe { object::name_info(event) };
+            // SAFETY: `info` is the valid `OBJECT_HEADER_NAME_INFO` of `event`.
+            let after = unsafe {
+                (*info)
+                    .Directory
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .cast::<u8>()
             };
+            // SAFETY: `info` is the valid `OBJECT_HEADER_NAME_INFO` of `event`.
+            let name_left = unsafe { (*info).Name.Length };
             // The name is free again while the old directory lives on.
             let (again_status, again) = create(DISK, 0, KERNEL);
             close(again);
-            // SAFETY: the event made above: its name, then its reference.
-            unsafe {
-                super::super::remove(event);
-                object::dereference(event);
-            }
+            // SAFETY: `event` is still alive and named in the namespace.
+            unsafe { super::super::remove(event) };
+            // SAFETY: releases the reference acquired when `event` was created above.
+            unsafe { object::dereference(event) };
             if status != STATUS_SUCCESS || inserted != STATUS_SUCCESS || found != (Ok(()), Ok(())) {
                 return Err("a directory made at run time does not hold directories and objects");
             }

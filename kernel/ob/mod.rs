@@ -209,12 +209,11 @@ pub(crate) fn init() -> Result<(), &'static str> {
         .ok_or(NO_MEMORY)?
         .into_typed_raw()
         .cast::<u8>();
-    // SAFETY: the object just made.
-    unsafe {
-        object::set_permanent(root, true);
-        if !security::set(root, &public_sd) {
-            return Err(NO_MEMORY);
-        }
+    // SAFETY: `root` is a freshly created directory object.
+    unsafe { object::set_permanent(root, true) };
+    // SAFETY: `root` is a freshly created directory object.
+    if !unsafe { security::set(root, &public_sd) } {
+        return Err(NO_MEMORY);
     }
     NAMESPACE.lock().root = Entry::borrowed(root);
     for dir_name in DIRECTORIES {
@@ -246,12 +245,10 @@ pub(crate) fn init() -> Result<(), &'static str> {
         if !record(&mut ns, dir, body) {
             return Err(NO_MEMORY);
         }
-        // SAFETY: a named object made above; the root holds its name,
-        // and the name the reference the object was made with.
-        unsafe {
-            object::set_permanent(body, true);
-            object::entered(body, root);
-        }
+        // SAFETY: `body` is a newly created named directory object.
+        unsafe { object::set_permanent(body, true) };
+        // SAFETY: `body` is a named directory object just inserted into `root`.
+        unsafe { object::entered(body, root) };
     }
     // `\FileSystem\Filters` is created by Windows' `IoInitSystem` before
     // boot-start drivers run (`fltmgr.sys` creates `\FileSystem\Filters\FltMgr`).
@@ -286,11 +283,10 @@ pub(crate) fn init() -> Result<(), &'static str> {
         if !record(&mut ns, dir, body) {
             return Err(NO_MEMORY);
         }
-        // SAFETY: permanent directory object just created and entered under `\FileSystem`.
-        unsafe {
-            object::set_permanent(body, true);
-            object::entered(body, parent_dir);
-        }
+        // SAFETY: `body` is a newly created directory object.
+        unsafe { object::set_permanent(body, true) };
+        // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
+        unsafe { object::entered(body, parent_dir) };
     }
     // Standard Windows memory-condition notification events in `\KernelObjects`
     // (created by `MmInitSystem`; opened by `tcpip.sys` and other kernel drivers).
@@ -335,13 +331,12 @@ pub(crate) unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
         .insert_object(None, path, OPTIONS, Entry::borrowed(body))
     {
         Ok(dir) => {
-            // SAFETY: per the contract, a named kernel-managed object; mark
-            // permanent so opening/closing a handle to it does not strip its
-            // name before the caller's explicit `ob::remove`.
-            unsafe {
-                object::set_permanent(body, true);
-                object::entered(body, directory(&ns, dir));
-            }
+            // SAFETY: `body` is a live named kernel-managed object; mark permanent so
+            // handle close does not strip its name before the caller's `ob::remove`.
+            unsafe { object::set_permanent(body, true) };
+            let parent = directory(&ns, dir);
+            // SAFETY: `body` is a live named object just inserted into `parent`.
+            unsafe { object::entered(body, parent) };
             STATUS_SUCCESS
         }
         Err(error) => status(error),
@@ -376,16 +371,13 @@ pub(crate) unsafe fn remove(body: *mut u8) -> bool {
         // (e.g. removed via an alias) or not linked to a directory.
         (unsafe { object::left(body) }, owned_refs)
     };
-    // SAFETY: the reference the object held on its directory and any
-    // namespace-owned references on `body`, given up with the lock released
-    // while the caller's own reference keeps `body` alive.
-    unsafe {
-        if let Some(dir) = directory {
-            object::dereference(dir);
-        }
-        for _ in 0..owned_refs {
-            object::dereference(body);
-        }
+    if let Some(dir) = directory {
+        // SAFETY: releases the directory reference held by the removed object outside the lock.
+        unsafe { object::dereference(dir) };
+    }
+    for _ in 0..owned_refs {
+        // SAFETY: releases one namespace-owned reference while caller's reference keeps `body` alive.
+        unsafe { object::dereference(body) };
     }
     true
 }
@@ -432,17 +424,20 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
     let bytes = u16::try_from(target.len() * 2).ok()?;
     let size = size_of::<OBJECT_SYMBOLIC_LINK>() + usize::from(bytes);
     let body = object::create_named(&object::SYMBOLIC_LINK_TYPE, size, name)?;
-    // SAFETY: a fresh, zeroed object of that size, 16-byte aligned.
+    let link = body.cast::<OBJECT_SYMBOLIC_LINK>();
+    let characters = link.wrapping_add(1).cast::<u16>();
+    // SAFETY: `body` is a fresh zeroed allocation of `size_of::<OBJECT_SYMBOLIC_LINK>() + bytes`.
+    unsafe { characters.copy_from_nonoverlapping(target.as_ptr(), target.len()) };
+    let creation_time = crate::ke::time::system_time() as i64;
+    // SAFETY: `link` is a fresh 16-byte-aligned `OBJECT_SYMBOLIC_LINK` exclusively owned here.
+    unsafe { (*link).CreationTime = creation_time };
+    // SAFETY: `link` is a fresh 16-byte-aligned `OBJECT_SYMBOLIC_LINK` exclusively owned here.
     unsafe {
-        let link = body.cast::<OBJECT_SYMBOLIC_LINK>();
-        let characters = link.add(1).cast::<u16>();
-        characters.copy_from_nonoverlapping(target.as_ptr(), target.len());
-        (&raw mut (*link).CreationTime).write(crate::ke::time::system_time() as i64);
-        (&raw mut (*link).LinkTarget).write(UNICODE_STRING {
+        (*link).LinkTarget = UNICODE_STRING {
             Length: bytes,
             MaximumLength: bytes,
             Buffer: characters,
-        });
+        };
     }
     Some(body)
 }
@@ -485,12 +480,11 @@ pub(super) fn create_link_as(
         .tree
         .insert_link(start_dir, path, OPTIONS, target, Entry::owned(link_raw))
         .map_err(status)?;
-    // SAFETY: a named object made above; the namespace holds one reference
-    // (`clone().into_typed_raw()`) and we return the second reference.
-    unsafe {
-        object::set_permanent(link_raw, permanent);
-        object::entered(link_raw, directory(&ns, dir));
-    }
+    // SAFETY: `link_raw` is a newly created named symbolic link object.
+    unsafe { object::set_permanent(link_raw, permanent) };
+    let parent = directory(&ns, dir);
+    // SAFETY: `link_raw` is a named symbolic link just inserted into `parent`.
+    unsafe { object::entered(link_raw, parent) };
     let _ns_ref = link.clone().into_typed_raw();
     Ok(link.into_typed_raw().cast())
 }
@@ -669,13 +663,12 @@ pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
             .tree
             .insert_link(None, path, OPTIONS, target, Entry::owned(link));
         if let Ok(dir) = inserted {
-            // SAFETY: a named object made above; kernel-created symlinks
-            // (`IoCreateSymbolicLink`, `\SystemRoot`, `\DosDevices`) are
-            // permanent until explicitly removed or made temporary.
-            unsafe {
-                object::set_permanent(link, true);
-                object::entered(link, directory(&ns, dir));
-            }
+            // SAFETY: `link` is a newly created named symbolic link; kernel-created
+            // symlinks are permanent until explicitly removed or made temporary.
+            unsafe { object::set_permanent(link, true) };
+            let parent = directory(&ns, dir);
+            // SAFETY: `link` is a named symbolic link just inserted into `parent`.
+            unsafe { object::entered(link, parent) };
         }
         inserted
     };
@@ -710,13 +703,11 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
             Err(error) => return status(error),
         }
     };
-    // SAFETY: the reference the entry held and the one the link held
-    // on its directory, given up outside the lock.
-    unsafe {
-        object::dereference(link);
-        if let Some(dir) = directory {
-            object::dereference(dir);
-        }
+    // SAFETY: releases the reference the removed link entry held, outside the lock.
+    unsafe { object::dereference(link) };
+    if let Some(dir) = directory {
+        // SAFETY: releases the reference the link held on its directory, outside the lock.
+        unsafe { object::dereference(dir) };
     }
     STATUS_SUCCESS
 }
@@ -1227,15 +1218,23 @@ pub(crate) unsafe fn open_by_name_with_state(
                         )
                         .unwrap_or(STATUS_OBJECT_NAME_NOT_FOUND)
                 };
-                // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
-                // pointers to avoid creating a shared reference over driver memory.
-                let (parsed_remaining, parsed_prev) = unsafe {
-                    let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
-                    (
-                        (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
-                        (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
-                    )
-                };
+                let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
+                let rem_ptr = as_ptr
+                    .wrapping_byte_add(core::mem::offset_of!(
+                        nk_ntabi::se::ACCESS_STATE,
+                        RemainingDesiredAccess
+                    ))
+                    .cast::<u32>();
+                // SAFETY: `state_ptr` is a live `ACCESS_STATE`; raw unaligned read avoids aliasing driver memory.
+                let parsed_remaining = unsafe { rem_ptr.read_unaligned() };
+                let prev_ptr = as_ptr
+                    .wrapping_byte_add(core::mem::offset_of!(
+                        nk_ntabi::se::ACCESS_STATE,
+                        PreviouslyGrantedAccess
+                    ))
+                    .cast::<u32>();
+                // SAFETY: `state_ptr` is a live `ACCESS_STATE`; raw unaligned read avoids aliasing driver memory.
+                let parsed_prev = unsafe { prev_ptr.read_unaligned() };
                 (st, out_obj, parsed_remaining, parsed_prev)
             },
         );
@@ -1449,13 +1448,12 @@ fn create_directory_with_sd_inner(
                 .tree
                 .parent(dir)
                 .map_or(core::ptr::null_mut(), |parent| directory(&ns, parent));
-            // SAFETY: the object made above, named now: the name holds a
-            // reference to it, and it one to the directory it is in.
-            unsafe {
-                object::set_permanent(body, permanent);
-                object::reference(body);
-                object::entered(body, parent);
-            }
+            // SAFETY: `body` is the live named directory object created above.
+            unsafe { object::set_permanent(body, permanent) };
+            // SAFETY: the namespace takes its own reference on `body`.
+            unsafe { object::reference(body) };
+            // SAFETY: `body` was just inserted into `parent`.
+            unsafe { object::entered(body, parent) };
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
@@ -1669,27 +1667,26 @@ pub(super) unsafe fn insert_named_ref(
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
-            // SAFETY: `body` is live; the namespace takes its own reference.
-            unsafe {
-                object::set_permanent(body, permanent);
-                object::reference(body);
-                object::entered(body, parent);
-            }
+            // SAFETY: `body` is a live named object.
+            unsafe { object::set_permanent(body, permanent) };
+            // SAFETY: the namespace takes its own reference on `body`.
+            unsafe { object::reference(body) };
+            // SAFETY: `body` was just inserted into `parent`.
+            unsafe { object::entered(body, parent) };
             Ok(None)
         }
         Err(Error::Collision) if open_if => {
             let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
-                    // SAFETY: live under the namespace lock; pin its name while
-                    // `NAMESPACE` is held so a concurrent last-handle close
-                    // cannot unlink it before the caller opens a handle.
-                    unsafe {
-                        if core::ptr::eq(object::type_of(existing), ty) {
-                            Ok(Some(ObRef::new_name_pinned(existing)))
-                        } else {
-                            Err(STATUS_OBJECT_TYPE_MISMATCH)
-                        }
+                    // SAFETY: `existing` is live under `NAMESPACE.lock()`.
+                    if core::ptr::eq(unsafe { object::type_of(existing) }, ty) {
+                        // SAFETY: live under the namespace lock; pin its name while
+                        // `NAMESPACE` is held so a concurrent last-handle close
+                        // cannot unlink it before the caller opens a handle.
+                        Ok(Some(unsafe { ObRef::new_name_pinned(existing) }))
+                    } else {
+                        Err(STATUS_OBJECT_TYPE_MISMATCH)
                     }
                 }
                 _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
@@ -1768,23 +1765,20 @@ fn create_event_with_sd_inner(
         object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(path))
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: fresh storage of an event's size, initialised before
-    // anything else can see it; adopt creation reference into `ObRef`.
-    let created = unsafe {
-        crate::ke::wait::init_event_raw(
-            body.cast(),
-            if (event_type) == 0 {
-                crate::ke::EventKind::Notification
-            } else {
-                crate::ke::EventKind::Synchronization
-            },
-            (initial_state) != 0,
-        );
-        if exclusive {
-            object::set_exclusive(body, crate::ps::process::current_process_seq());
-        }
-        ObRef::<KEVENT>::adopt_typed(body.cast())
+    let kind = if event_type == 0 {
+        crate::ke::EventKind::Notification
+    } else {
+        crate::ke::EventKind::Synchronization
     };
+    // SAFETY: `body` is fresh zeroed storage of `size_of::<KEVENT>()`, exclusively owned here.
+    unsafe { crate::ke::wait::init_event_raw(body.cast(), kind, initial_state != 0) };
+    if exclusive {
+        let seq = crate::ps::process::current_process_seq();
+        // SAFETY: `body` is a live event object not yet published.
+        unsafe { object::set_exclusive(body, seq) };
+    }
+    // SAFETY: adopts the creation reference on `body` into `ObRef<KEVENT>`.
+    let created = unsafe { ObRef::<KEVENT>::adopt_typed(body.cast()) };
     if let Some(bytes) = sd {
         // SAFETY: `created` is a freshly created event not yet visible in the
         // namespace; attach its security descriptor before insertion.
@@ -1806,26 +1800,28 @@ fn create_event_with_sd_inner(
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
-            // SAFETY: the object made above, named now: the name holds a
-            // reference to it, and it one to the directory it is in.
-            unsafe {
-                object::set_permanent(body, permanent);
-                object::reference(body);
-                object::entered(body, parent);
-            }
+            // SAFETY: `body` is the live named directory object created above.
+            unsafe { object::set_permanent(body, permanent) };
+            // SAFETY: the namespace takes its own reference on `body`.
+            unsafe { object::reference(body) };
+            // SAFETY: `body` was just inserted into `parent`.
+            unsafe { object::entered(body, parent) };
             Ok((created, false))
         }
         Err(Error::Collision) if open_if => {
             let outcome = ns.tree.lookup(start, path, OPTIONS).map_err(status)?;
             match outcome.found {
                 Found::Object(&Entry(existing, _)) if outcome.remainder.is_empty() => {
-                    // SAFETY: an object in the namespace is live under
-                    // `NAMESPACE.lock()`; pin its name until the caller opens a
-                    // handle or drops the reference.
-                    let pinned = unsafe {
-                        core::ptr::eq(object::type_of(existing), &raw const object::EVENT_TYPE)
-                            .then(|| ObRef::new_name_pinned(existing))
-                    };
+                    // SAFETY: `existing` is live under `NAMESPACE.lock()`.
+                    let is_event = core::ptr::eq(
+                        unsafe { object::type_of(existing) },
+                        &raw const object::EVENT_TYPE,
+                    );
+                    let pinned = is_event.then(|| {
+                        // SAFETY: `existing` is live under `NAMESPACE.lock()`; pin its name
+                        // until the caller opens a handle or drops the reference.
+                        unsafe { ObRef::new_name_pinned(existing) }
+                    });
                     drop(ns);
                     drop(created);
                     match pinned.and_then(|r| r.downcast::<KEVENT>().ok()) {
@@ -1849,17 +1845,18 @@ fn create_event_with_sd_inner(
 unsafe fn delete_name_check(body: *mut u8) {
     let parent = {
         let mut ns = NAMESPACE.lock();
-        // SAFETY: `body` is a live named object referenced by the caller,
-        // checked under `NAMESPACE.lock()`.
-        let keeps = unsafe {
-            let keep = object::permanent(body)
-                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0;
-            if keep {
-                object::name_pin_op(body, object::NamePinOp::ClearDeletePending);
-                true
-            } else {
-                object::name_pin_op(body, object::NamePinOp::TryDeferDelete)
-            }
+        // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+        let is_perm = unsafe { object::permanent(body) };
+        // SAFETY: `body` is a live named object referenced by the caller.
+        let has_handles =
+            unsafe { object::handle_count(body) }.load(core::sync::atomic::Ordering::Acquire) != 0;
+        let keeps = if is_perm || has_handles {
+            // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+            unsafe { object::name_pin_op(body, object::NamePinOp::ClearDeletePending) };
+            true
+        } else {
+            // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+            unsafe { object::name_pin_op(body, object::NamePinOp::TryDeferDelete) }
         };
         if keeps {
             return;
@@ -1874,15 +1871,12 @@ unsafe fn delete_name_check(body: *mut u8) {
         // SAFETY: `body` is a live directory object; `left` handles absent name info.
         unsafe { object::left(body) }
     };
-    // SAFETY: the reference the directory held on the one it was in,
-    // and the name's on the directory, with the lock released; the
-    // caller's own keeps `body` meanwhile.
-    unsafe {
-        if let Some(parent) = parent {
-            object::dereference(parent);
-        }
-        object::dereference(body);
+    if let Some(parent) = parent {
+        // SAFETY: releases the reference the directory held on its parent outside the lock.
+        unsafe { object::dereference(parent) };
     }
+    // SAFETY: releases the name's reference on `body` while caller's reference keeps it alive.
+    unsafe { object::dereference(body) };
 }
 
 /// A temporary named non-directory object (such as an event) with no
@@ -1895,17 +1889,18 @@ unsafe fn delete_name_check(body: *mut u8) {
 unsafe fn delete_object_name_check(body: *mut u8) {
     let (parent, owned_refs) = {
         let mut ns = NAMESPACE.lock();
-        // SAFETY: `body` is a live named object referenced by the caller,
-        // checked under `NAMESPACE.lock()`.
-        let keeps = unsafe {
-            let keep = object::permanent(body)
-                || object::handle_count(body).load(core::sync::atomic::Ordering::Acquire) != 0;
-            if keep {
-                object::name_pin_op(body, object::NamePinOp::ClearDeletePending);
-                true
-            } else {
-                object::name_pin_op(body, object::NamePinOp::TryDeferDelete)
-            }
+        // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+        let is_perm = unsafe { object::permanent(body) };
+        // SAFETY: `body` is a live named object referenced by the caller.
+        let has_handles =
+            unsafe { object::handle_count(body) }.load(core::sync::atomic::Ordering::Acquire) != 0;
+        let keeps = if is_perm || has_handles {
+            // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+            unsafe { object::name_pin_op(body, object::NamePinOp::ClearDeletePending) };
+            true
+        } else {
+            // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
+            unsafe { object::name_pin_op(body, object::NamePinOp::TryDeferDelete) }
         };
         if keeps {
             return;
@@ -1946,16 +1941,13 @@ unsafe fn delete_object_name_check(body: *mut u8) {
         // objects that only had alias entries.
         (unsafe { object::left(body) }, owned_refs)
     };
-    // SAFETY: the reference the object held on the directory it was in,
-    // and any namespace-owned references on the object, released outside the
-    // lock while the caller's reference keeps `body` alive.
-    unsafe {
-        if let Some(parent) = parent {
-            object::dereference(parent);
-        }
-        for _ in 0..owned_refs {
-            object::dereference(body);
-        }
+    if let Some(parent) = parent {
+        // SAFETY: releases the reference the object held on its parent directory outside the lock.
+        unsafe { object::dereference(parent) };
+    }
+    for _ in 0..owned_refs {
+        // SAFETY: releases one namespace-owned reference while caller's reference keeps `body` alive.
+        unsafe { object::dereference(body) };
     }
 }
 
@@ -1967,12 +1959,16 @@ unsafe fn delete_object_name_check(body: *mut u8) {
 /// `held_depth() == 0` and passive rank `< PassiveRank::Namespace`.
 pub(super) unsafe fn check_deferred_name_delete_inline(body: *mut u8) {
     // SAFETY: `body` is a live referenced OB object.
-    unsafe {
-        if core::ptr::eq(object::type_of(body), &raw const object::DIRECTORY_TYPE) {
-            delete_name_check(body);
-        } else {
-            delete_object_name_check(body);
-        }
+    let is_dir = core::ptr::eq(
+        unsafe { object::type_of(body) },
+        &raw const object::DIRECTORY_TYPE,
+    );
+    if is_dir {
+        // SAFETY: `body` is a live referenced directory object at `< DISPATCH_LEVEL`.
+        unsafe { delete_name_check(body) };
+    } else {
+        // SAFETY: `body` is a live referenced non-directory object at `< DISPATCH_LEVEL`.
+        unsafe { delete_object_name_check(body) };
     }
 }
 
@@ -1988,13 +1984,12 @@ pub(super) unsafe fn check_deferred_name_delete(body: *mut u8) {
         && crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
         && crate::ke::thread::passive_ranks_max_rank()
             < crate::ex::pushlock::PassiveRank::Namespace as u8;
-    // SAFETY: `body` is a live referenced OB object.
-    unsafe {
-        if can_inline {
-            check_deferred_name_delete_inline(body);
-        } else {
-            object::defer_name_check(body);
-        }
+    if can_inline {
+        // SAFETY: `body` is a live referenced OB object and inline preconditions hold.
+        unsafe { check_deferred_name_delete_inline(body) };
+    } else {
+        // SAFETY: `body` is a live referenced OB object.
+        unsafe { object::defer_name_check(body) };
     }
 }
 
@@ -2110,10 +2105,9 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByName(
     if !access_state.is_null() {
         let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
         // SAFETY: caller supplied a live `ACCESS_STATE`.
-        unsafe {
-            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
-            (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
-        }
+        unsafe { (*as_ptr).PreviouslyGrantedAccess = granted };
+        // SAFETY: caller supplied a live `ACCESS_STATE`.
+        unsafe { (*as_ptr).RemainingDesiredAccess = 0 };
     }
     // SAFETY: per the contract; transfer the reference out to `*object`.
     unsafe { object.write_unaligned(found.into_raw().cast()) };
@@ -2140,16 +2134,15 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
     if object_attributes.is_null() || handle_out.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let oa = match unsafe {
-        crate::svc::capture::UserIn::new(
-            object_attributes,
-            &crate::svc::capture::Requestor::from_mode(
-                crate::svc::capture::PreviousMode::from_raw(access_mode),
-            ),
-        )
-        .capture_oa()
-    } {
+    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    let rq = unsafe {
+        crate::svc::capture::Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(
+            access_mode,
+        ))
+    };
+    // SAFETY: `object_attributes` is a caller-supplied pointer validated by `UserIn::capture_oa`.
+    let oa = match unsafe { crate::svc::capture::UserIn::new(object_attributes, &rq) }.capture_oa()
+    {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(st) => return st,
@@ -2196,11 +2189,10 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
         Ok((found, granted, parse_st, parsed)) => {
             if !access_state.is_null() {
                 let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-                // SAFETY: caller supplied a live `ACCESS_STATE` (raw-pointer write).
-                unsafe {
-                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
-                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
-                }
+                // SAFETY: caller supplied a live `ACCESS_STATE`.
+                unsafe { (*as_ptr).PreviouslyGrantedAccess = granted };
+                // SAFETY: caller supplied a live `ACCESS_STATE`.
+                unsafe { (*as_ptr).RemainingDesiredAccess = 0 };
             }
             let kernel_handle = handle::is_kernel_handle_open_raw(
                 access_mode == nk_ntabi::io::KERNEL_MODE,
@@ -2250,13 +2242,14 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+        let fo = body.cast::<nk_ntabi::io::FILE_OBJECT>();
         // SAFETY: `body` is a live `FILE_OBJECT`.
-        let (dev, file_name) = unsafe {
-            let fo = body.cast::<nk_ntabi::io::FILE_OBJECT>();
-            let dev = (&raw const (*fo).DeviceObject).read().cast::<u8>();
-            let fname = crate::rtl::copy_unicode(&raw const (*fo).FileName);
-            (dev, fname)
-        };
+        let dev = unsafe { (*fo).DeviceObject }.cast::<u8>();
+        let fname_ptr = fo
+            .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::FILE_OBJECT, FileName))
+            .cast::<UNICODE_STRING>();
+        // SAFETY: `body` is a live `FILE_OBJECT` whose `FileName` is valid.
+        let file_name = unsafe { crate::rtl::copy_unicode(fname_ptr) };
         let mut out = if !dev.is_null() {
             // SAFETY: `DeviceObject` is kept alive by the `FILE_OBJECT`.
             unsafe { query_name(dev) }.unwrap_or_default()
@@ -2288,14 +2281,20 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
             break;
         }
         // SAFETY: `info` is valid for named objects.
-        let (dir, comp) = unsafe {
-            let dir = (*info)
+        let dir = unsafe {
+            (*info)
                 .Directory
                 .load(core::sync::atomic::Ordering::Acquire)
-                .cast::<u8>();
-            let comp = crate::rtl::copy_unicode(&raw const (*info).Name);
-            (dir, comp)
-        };
+        }
+        .cast::<u8>();
+        let name_ptr = info
+            .wrapping_byte_add(core::mem::offset_of!(
+                nk_ntabi::ob::OBJECT_HEADER_NAME_INFO,
+                Name
+            ))
+            .cast::<UNICODE_STRING>();
+        // SAFETY: `info` is valid for named objects.
+        let comp = unsafe { crate::rtl::copy_unicode(name_ptr) };
         if comp.is_empty() || dir.is_null() {
             break;
         }
@@ -2468,11 +2467,16 @@ pub(crate) unsafe extern "C" fn ObQueryNameString(
             if length < needed || object_name_info.is_null() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
+            let buf = object_name_info
+                .cast::<u8>()
+                .wrapping_add(hdr_size)
+                .cast::<u16>();
             // SAFETY: `object_name_info` has at least `needed` writable bytes.
+            unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+            // SAFETY: trailing NUL slot lies within `needed` writable bytes.
+            unsafe { buf.wrapping_add(units.len()).write(0) };
+            // SAFETY: `object_name_info` has at least `hdr_size` writable bytes.
             unsafe {
-                let buf = object_name_info.cast::<u8>().add(hdr_size).cast::<u16>();
-                buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
-                buf.add(units.len()).write(0);
                 object_name_info
                     .cast::<UNICODE_STRING>()
                     .write_unaligned(UNICODE_STRING {
@@ -2552,95 +2556,90 @@ mod embedded_tests {
         const AT: &str = "\\BaseNamedObjects\\NkPaths";
         let before = (count(), pool::usage().blocks);
         let (first, second) = (named_event(AT)?, named_event(AT)?);
-        // SAFETY: two live named objects this test holds references to
-        // until the end, where it takes their names away first.
-        let verdict = unsafe {
-            (|| {
-                let missing = [
-                    ("\\Device\\NkNone", STATUS_OBJECT_NAME_NOT_FOUND),
-                    ("\\BaseNamedObjects\\NkPaths", STATUS_OBJECT_NAME_NOT_FOUND),
-                    ("\\NkNoDirectory\\X", STATUS_OBJECT_PATH_NOT_FOUND),
-                    ("\\Device\\NkNone\\X", STATUS_OBJECT_PATH_NOT_FOUND),
-                    ("Device\\Null", STATUS_OBJECT_PATH_SYNTAX_BAD),
-                    ("", STATUS_OBJECT_PATH_SYNTAX_BAD),
-                    ("\\Device\\\\X", STATUS_OBJECT_NAME_INVALID),
-                    ("\\Device\\", STATUS_OBJECT_NAME_INVALID),
-                ];
-                for (path, expected) in missing {
-                    if find(path) != Err(expected) {
-                        return Err("a path that leads nowhere did not fail with its own status");
-                    }
+        let verdict = (|| {
+            let missing = [
+                ("\\Device\\NkNone", STATUS_OBJECT_NAME_NOT_FOUND),
+                ("\\BaseNamedObjects\\NkPaths", STATUS_OBJECT_NAME_NOT_FOUND),
+                ("\\NkNoDirectory\\X", STATUS_OBJECT_PATH_NOT_FOUND),
+                ("\\Device\\NkNone\\X", STATUS_OBJECT_PATH_NOT_FOUND),
+                ("Device\\Null", STATUS_OBJECT_PATH_SYNTAX_BAD),
+                ("", STATUS_OBJECT_PATH_SYNTAX_BAD),
+                ("\\Device\\\\X", STATUS_OBJECT_NAME_INVALID),
+                ("\\Device\\", STATUS_OBJECT_NAME_INVALID),
+            ];
+            for (path, expected) in missing {
+                if find(path) != Err(expected) {
+                    return Err("a path that leads nowhere did not fail with its own status");
                 }
-                let (root, device) = (find("\\"), find("\\Device"));
-                let is_directory = |found: &Result<(*mut u8, alloc::string::String), NTSTATUS>| {
-                    found.as_ref().is_ok_and(|(body, rest)| {
-                        rest.is_empty()
-                            && core::ptr::eq(
-                                object::type_of(*body),
-                                &raw const object::DIRECTORY_TYPE,
-                            )
-                    })
-                };
-                if !is_directory(&root) || !is_directory(&device) || root == device {
-                    return Err("the root and \\Device are not two directory objects");
-                }
-                if find("\\DEVICE") != device || find("\\device") != device {
-                    return Err("a directory was not found whatever the case of its name");
-                }
+            }
+            let (root, device) = (find("\\"), find("\\Device"));
+            let is_directory = |found: &Result<(*mut u8, alloc::string::String), NTSTATUS>| {
+                found.as_ref().is_ok_and(|(body, rest)| {
+                    // SAFETY: `*body` is a live permanent boot directory found by `find`.
+                    let ty = unsafe { object::type_of(*body) };
+                    rest.is_empty() && core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE)
+                })
+            };
+            if !is_directory(&root) || !is_directory(&device) || root == device {
+                return Err("the root and \\Device are not two directory objects");
+            }
+            if find("\\DEVICE") != device || find("\\device") != device {
+                return Err("a directory was not found whatever the case of its name");
+            }
 
-                if insert(&wide(AT), first) != STATUS_SUCCESS {
-                    return Err("an object could not be given a name");
+            // SAFETY: `first` is a live named object created above.
+            if unsafe { insert(&wide(AT), first) } != STATUS_SUCCESS {
+                return Err("an object could not be given a name");
+            }
+            // SAFETY: `second` is a live named object created above.
+            let t1 = unsafe { insert(&wide(AT), second) };
+            // SAFETY: `second` is a live named object created above.
+            let t2 = unsafe { insert(&wide("\\BASENAMEDOBJECTS\\nkpaths"), second) };
+            let taken = [t1, t2, insert_link(&wide(AT), &wide("\\Device"))];
+            if taken != [STATUS_OBJECT_NAME_COLLISION; 3] {
+                return Err("a name that is taken was given out again");
+            }
+            // SAFETY: `second` is a live named object created above.
+            let r1 = unsafe { insert(&wide("\\NkNoDirectory\\X"), second) };
+            // SAFETY: `second` is a live named object created above.
+            let r2 = unsafe { insert(&wide("\\BaseNamedObjects\\NkPaths\\X"), second) };
+            // SAFETY: `second` is a live named object created above.
+            let r3 = unsafe { insert(&wide("BaseNamedObjects\\X"), second) };
+            // SAFETY: `second` is a live named object created above.
+            let r4 = unsafe { insert(&wide("\\"), second) };
+            let refused = [
+                (r1, STATUS_OBJECT_PATH_NOT_FOUND),
+                (r2, STATUS_OBJECT_TYPE_MISMATCH),
+                (r3, STATUS_OBJECT_PATH_SYNTAX_BAD),
+                (r4, STATUS_OBJECT_NAME_COLLISION),
+            ];
+            if refused.iter().any(|(status, expected)| status != expected) {
+                return Err("a name that cannot be was not refused with its own status");
+            }
+            let leads = [
+                (AT, ""),
+                ("\\basenamedobjects\\NKPATHS", ""),
+                ("\\BaseNamedObjects\\NkPaths\\", "\\"),
+                ("\\BaseNamedObjects\\nkpaths\\Rest\\Of It", "\\Rest\\Of It"),
+            ];
+            for (path, rest) in leads {
+                if find(path) != found(first, rest) {
+                    return Err("a path did not lead to its object and the rest of the path");
                 }
-                let taken = [
-                    insert(&wide(AT), second),
-                    insert(&wide("\\BASENAMEDOBJECTS\\nkpaths"), second),
-                    insert_link(&wide(AT), &wide("\\Device")),
-                ];
-                if taken != [STATUS_OBJECT_NAME_COLLISION; 3] {
-                    return Err("a name that is taken was given out again");
-                }
-                let refused = [
-                    (
-                        insert(&wide("\\NkNoDirectory\\X"), second),
-                        STATUS_OBJECT_PATH_NOT_FOUND,
-                    ),
-                    (
-                        insert(&wide("\\BaseNamedObjects\\NkPaths\\X"), second),
-                        STATUS_OBJECT_TYPE_MISMATCH,
-                    ),
-                    (
-                        insert(&wide("BaseNamedObjects\\X"), second),
-                        STATUS_OBJECT_PATH_SYNTAX_BAD,
-                    ),
-                    (insert(&wide("\\"), second), STATUS_OBJECT_NAME_COLLISION),
-                ];
-                if refused.iter().any(|(status, expected)| status != expected) {
-                    return Err("a name that cannot be was not refused with its own status");
-                }
-                let leads = [
-                    (AT, ""),
-                    ("\\basenamedobjects\\NKPATHS", ""),
-                    ("\\BaseNamedObjects\\NkPaths\\", "\\"),
-                    ("\\BaseNamedObjects\\nkpaths\\Rest\\Of It", "\\Rest\\Of It"),
-                ];
-                for (path, rest) in leads {
-                    if find(path) != found(first, rest) {
-                        return Err("a path did not lead to its object and the rest of the path");
-                    }
-                }
-                remove(first);
-                if find(AT) != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
-                    return Err("a name taken away still leads to its object");
-                }
-                Ok(missing.len() + leads.len() + 5)
-            })()
-        };
-        // SAFETY: the creating references; neither object has a name now.
-        unsafe {
-            remove(first);
-            object::dereference(first);
-            object::dereference(second);
-        }
+            }
+            // SAFETY: `first` is a live named object created above.
+            unsafe { remove(first) };
+            if find(AT) != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
+                return Err("a name taken away still leads to its object");
+            }
+            Ok(missing.len() + leads.len() + 5)
+        })();
+        // SAFETY: ensures `first` has no remaining namespace entry before dereferencing.
+        unsafe { remove(first) };
+        // SAFETY: releases the creating reference on `first`.
+        unsafe { object::dereference(first) };
+        // SAFETY: releases the creating reference on `second`.
+        unsafe { object::dereference(second) };
         let looked = verdict?;
         if (count(), pool::usage().blocks) != before {
             return Err("names or memory were left behind");
@@ -2737,11 +2736,10 @@ mod embedded_tests {
         ] {
             unlink(path);
         }
-        // SAFETY: the creating reference, after the name is gone.
-        unsafe {
-            remove(target);
-            object::dereference(target);
-        }
+        // SAFETY: removes `target` from the namespace before dropping its reference.
+        unsafe { remove(target) };
+        // SAFETY: releases the creating reference on `target`.
+        unsafe { object::dereference(target) };
         let looked = verdict?;
         if (count(), pool::usage().blocks) != before {
             return Err("names or memory were left behind");
@@ -2754,41 +2752,43 @@ mod embedded_tests {
     /// # Safety
     /// `body` is a live object.
     unsafe fn read_name(body: *mut u8) -> Option<(*mut u8, alloc::string::String, i32)> {
-        // SAFETY: per the contract; the arithmetic is Windows': the header
-        // ends where the body begins, and name information ends where the
-        // header begins.
-        unsafe {
-            let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
-            if (*header)
+        let header = body.wrapping_sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
+        // SAFETY: `body` is a live object whose preceding `OBJECT_HEADER` is valid.
+        let info_mask = unsafe {
+            (*header)
                 .InfoMask
                 .load(core::sync::atomic::Ordering::Relaxed)
-                & OB_INFOMASK_NAME
-                == 0
-            {
-                return None;
-            }
-            let info = header.cast::<OBJECT_HEADER_NAME_INFO>().sub(1);
-            let name = (&raw const (*info).Name).read();
-            let text = if name.Buffer.is_null() {
-                alloc::string::String::new()
-            } else if let Some(units) =
-                crate::foreign::ForeignSlice::from_raw(name.Buffer, usize::from(name.Length) / 2)
-            {
-                char::decode_utf16(units.iter())
-                    .map(|c| c.unwrap_or('\u{FFFD}'))
-                    .collect()
-            } else {
-                alloc::string::String::new()
-            };
-            Some((
-                (*info)
-                    .Directory
-                    .load(core::sync::atomic::Ordering::Acquire)
-                    .cast(),
-                text,
-                (*info).ReferenceCount,
-            ))
+        };
+        if info_mask & OB_INFOMASK_NAME == 0 {
+            return None;
         }
+        let info = header.cast::<OBJECT_HEADER_NAME_INFO>().wrapping_sub(1);
+        // SAFETY: `OB_INFOMASK_NAME` is set, so `info` is a valid `OBJECT_HEADER_NAME_INFO`.
+        let name = unsafe { (*info).Name };
+        let text = if name.Buffer.is_null() {
+            alloc::string::String::new()
+        } else if let Some(units) =
+            // SAFETY: `name.Buffer` points to `name.Length / 2` UTF-16 code units.
+            unsafe {
+                crate::foreign::ForeignSlice::from_raw(name.Buffer, usize::from(name.Length) / 2)
+            }
+        {
+            char::decode_utf16(units.iter())
+                .map(|c| c.unwrap_or('\u{FFFD}'))
+                .collect()
+        } else {
+            alloc::string::String::new()
+        };
+        // SAFETY: `info` is a valid `OBJECT_HEADER_NAME_INFO`.
+        let dir = unsafe {
+            (*info)
+                .Directory
+                .load(core::sync::atomic::Ordering::Acquire)
+        }
+        .cast();
+        // SAFETY: `info` is a valid `OBJECT_HEADER_NAME_INFO`.
+        let ref_count = unsafe { (*info).ReferenceCount };
+        Some((dir, text, ref_count))
     }
 
     /// A named object's header leads to its name and its directory, as on
@@ -2807,45 +2807,52 @@ mod embedded_tests {
             unsafe { object::dereference(named) };
             return Err("no memory");
         };
-        // SAFETY: live objects this test holds references to until the end.
-        let verdict = unsafe {
-            (|| {
-                if pool::usage().blocks != before.1 + 2 {
-                    return Err("a named object is not one pool block");
-                }
-                if read_name(plain).is_some() {
-                    return Err("an object made without a name says it has name information");
-                }
-                if read_name(named) != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
-                    return Err("a named object not yet in a directory does not say so");
-                }
-                if insert(&wide(AT), named) != STATUS_SUCCESS {
-                    return Err("an object could not be given a name");
-                }
-                if read_name(named) != Some((directory, "NkNamed".into(), 1)) {
-                    return Err("a named object's header does not lead to its directory and name");
-                }
-                if read_name(directory) != Some((root, "KernelObjects".into(), 1))
-                    || read_name(root).is_some()
-                {
-                    return Err("a directory's header does not lead to the root");
-                }
-                if !core::ptr::eq(object::type_of(named), &raw const object::EVENT_TYPE) {
-                    return Err("a named object does not know its type");
-                }
-                remove(named);
-                if read_name(named) != Some((core::ptr::null_mut(), "".into(), 1)) {
-                    return Err("an object that lost its name still says where it was");
-                }
-                Ok(())
-            })()
-        };
-        // SAFETY: the creating references.
-        unsafe {
-            remove(named);
-            object::dereference(named);
-            object::dereference(plain);
-        }
+        let verdict = (|| {
+            if pool::usage().blocks != before.1 + 2 {
+                return Err("a named object is not one pool block");
+            }
+            // SAFETY: `plain` is a live unnamed object held by this test.
+            if unsafe { read_name(plain) }.is_some() {
+                return Err("an object made without a name says it has name information");
+            }
+            // SAFETY: `named` is a live named object held by this test.
+            if unsafe { read_name(named) } != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
+                return Err("a named object not yet in a directory does not say so");
+            }
+            // SAFETY: `named` is a live named object held by this test.
+            if unsafe { insert(&wide(AT), named) } != STATUS_SUCCESS {
+                return Err("an object could not be given a name");
+            }
+            // SAFETY: `named` is a live named object held by this test.
+            if unsafe { read_name(named) } != Some((directory, "NkNamed".into(), 1)) {
+                return Err("a named object's header does not lead to its directory and name");
+            }
+            // SAFETY: `directory` is a permanent boot directory.
+            let dir_name = unsafe { read_name(directory) };
+            // SAFETY: `root` is the permanent root directory.
+            let root_name = unsafe { read_name(root) };
+            if dir_name != Some((root, "KernelObjects".into(), 1)) || root_name.is_some() {
+                return Err("a directory's header does not lead to the root");
+            }
+            // SAFETY: `named` is a live event object held by this test.
+            let ty = unsafe { object::type_of(named) };
+            if !core::ptr::eq(ty, &raw const object::EVENT_TYPE) {
+                return Err("a named object does not know its type");
+            }
+            // SAFETY: `named` is a live named object held by this test.
+            unsafe { remove(named) };
+            // SAFETY: `named` is still alive until dereferenced below.
+            if unsafe { read_name(named) } != Some((core::ptr::null_mut(), "".into(), 1)) {
+                return Err("an object that lost its name still says where it was");
+            }
+            Ok(())
+        })();
+        // SAFETY: ensures `named` has no remaining namespace entry.
+        unsafe { remove(named) };
+        // SAFETY: releases the creating reference on `named`.
+        unsafe { object::dereference(named) };
+        // SAFETY: releases the creating reference on `plain`.
+        unsafe { object::dereference(plain) };
         verdict?;
         if (count(), pool::usage().blocks) != before {
             return Err("a named or an unnamed object was not freed whole");
@@ -2857,26 +2864,31 @@ mod embedded_tests {
         {
             const TEMP_AT: &str = "\\KernelObjects\\NkInsertTemp";
             let obj = named_event(TEMP_AT)?;
-            // SAFETY: `obj` is a freshly created named event; take an extra
-            // guard reference so an erroneous deref cannot UAF during testing.
-            let (insert_st, before_refs, after_refs) = unsafe {
-                object::reference(obj);
-                let insert_st = insert(&wide(TEMP_AT), obj);
-                if insert_st != STATUS_SUCCESS {
-                    object::dereference(obj);
-                    object::dereference(obj);
-                    return Err("borrowed insert temp setup: insert failed");
-                }
-                let before_refs =
-                    object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire);
-                make_temporary(obj);
-                let after_refs =
-                    object::pointer_count(obj).load(core::sync::atomic::Ordering::Acquire);
-                remove(obj);
-                object::dereference(obj);
-                object::dereference(obj);
-                (insert_st, before_refs, after_refs)
-            };
+            // SAFETY: `obj` is a freshly created named event; take an extra guard reference.
+            unsafe { object::reference(obj) };
+            // SAFETY: `obj` is a live named event held by this test.
+            let insert_st = unsafe { insert(&wide(TEMP_AT), obj) };
+            if insert_st != STATUS_SUCCESS {
+                // SAFETY: releases the guard reference acquired above.
+                unsafe { object::dereference(obj) };
+                // SAFETY: releases the creating reference.
+                unsafe { object::dereference(obj) };
+                return Err("borrowed insert temp setup: insert failed");
+            }
+            // SAFETY: `obj` is a live object held by this test.
+            let before_refs =
+                unsafe { object::pointer_count(obj) }.load(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: `obj` is a live named event held by this test.
+            unsafe { make_temporary(obj) };
+            // SAFETY: `obj` is still alive via the guard reference.
+            let after_refs =
+                unsafe { object::pointer_count(obj) }.load(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: removes any remaining name on `obj`.
+            unsafe { remove(obj) };
+            // SAFETY: releases the guard reference.
+            unsafe { object::dereference(obj) };
+            // SAFETY: releases the creating reference.
+            unsafe { object::dereference(obj) };
             let _ = insert_st;
             if after_refs != before_refs {
                 return Err("make_temporary dropped a caller reference on an ob::insert object");
@@ -2894,31 +2906,36 @@ mod embedded_tests {
             let Some(unnamed) = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()) else {
                 return Err("unnamed alias test: create failed");
             };
-            // SAFETY: `unnamed` is a freshly created event held by the test.
-            let res: Result<(), &'static str> = unsafe {
-                let st1 = insert_alias(&wide(ALIAS_AT), unnamed);
-                if st1 != STATUS_SUCCESS {
-                    object::dereference(unnamed);
-                    return Err("unnamed alias test: first insert_alias failed");
-                }
-                if !remove(unnamed) {
-                    object::dereference(unnamed);
-                    return Err("unnamed alias test: remove did not remove alias");
-                }
-                let st2 = insert_alias(&wide(ALIAS_AT), unnamed);
-                if st2 != STATUS_SUCCESS {
-                    object::dereference(unnamed);
-                    return Err("unnamed alias test: second insert_alias failed");
-                }
-                make_temporary(unnamed);
-                if remove(unnamed) {
-                    object::dereference(unnamed);
-                    return Err("unnamed alias test: make_temporary left alias behind");
-                }
-                object::dereference(unnamed);
-                Ok(())
-            };
-            res?;
+            // SAFETY: `unnamed` is a freshly created event held by this test.
+            let st1 = unsafe { insert_alias(&wide(ALIAS_AT), unnamed) };
+            if st1 != STATUS_SUCCESS {
+                // SAFETY: releases the creating reference on failure.
+                unsafe { object::dereference(unnamed) };
+                return Err("unnamed alias test: first insert_alias failed");
+            }
+            // SAFETY: `unnamed` is a live referenced event.
+            if !unsafe { remove(unnamed) } {
+                // SAFETY: releases the creating reference on failure.
+                unsafe { object::dereference(unnamed) };
+                return Err("unnamed alias test: remove did not remove alias");
+            }
+            // SAFETY: `unnamed` is a live referenced event.
+            let st2 = unsafe { insert_alias(&wide(ALIAS_AT), unnamed) };
+            if st2 != STATUS_SUCCESS {
+                // SAFETY: releases the creating reference on failure.
+                unsafe { object::dereference(unnamed) };
+                return Err("unnamed alias test: second insert_alias failed");
+            }
+            // SAFETY: `unnamed` is a live referenced event.
+            unsafe { make_temporary(unnamed) };
+            // SAFETY: `unnamed` is a live referenced event.
+            if unsafe { remove(unnamed) } {
+                // SAFETY: releases the creating reference on failure.
+                unsafe { object::dereference(unnamed) };
+                return Err("unnamed alias test: make_temporary left alias behind");
+            }
+            // SAFETY: releases the creating reference on `unnamed`.
+            unsafe { object::dereference(unnamed) };
 
             let (owned_ref, existed) = create_event_with_sd_inner(
                 None,
@@ -2936,14 +2953,14 @@ mod embedded_tests {
                 return Err("owned remove test: event unexpectedly existed");
             }
             let owned = owned_ref.as_ptr().cast();
-            // SAFETY: `owned_ref` holds caller ref + 1 namespace-owned ref.
-            let owned_ok = unsafe {
-                let st = insert_alias(&wide(OWNED_ALIAS_AT), owned);
-                let removed = remove(owned);
-                let refs_after =
-                    object::pointer_count(owned).load(core::sync::atomic::Ordering::Acquire);
-                st == STATUS_SUCCESS && removed && refs_after == 1
-            };
+            // SAFETY: `owned_ref` keeps `owned` alive.
+            let st = unsafe { insert_alias(&wide(OWNED_ALIAS_AT), owned) };
+            // SAFETY: `owned_ref` keeps `owned` alive while removing its namespace entries.
+            let removed = unsafe { remove(owned) };
+            // SAFETY: `owned_ref` keeps `owned` alive.
+            let refs_after =
+                unsafe { object::pointer_count(owned) }.load(core::sync::atomic::Ordering::Acquire);
+            let owned_ok = st == STATUS_SUCCESS && removed && refs_after == 1;
             drop(owned_ref);
             if !owned_ok {
                 return Err("remove did not release namespace-owned reference cleanly");
@@ -2998,11 +3015,10 @@ mod embedded_tests {
                     0,
                     &kern_rq,
                 );
-                // SAFETY: clean up namespace entry and creation reference.
-                unsafe {
-                    remove(host);
-                    object::dereference(host);
-                }
+                // SAFETY: removes `host` from the namespace before releasing its reference.
+                unsafe { remove(host) };
+                // SAFETY: releases the creation reference on `host`.
+                unsafe { object::dereference(host) };
                 match open_res {
                     Err(STATUS_OBJECT_TYPE_MISMATCH) => Ok(()),
                     Ok(_) => Err("open_by_name_typed accepted mismatched type from ParseProcedure"),
@@ -3033,150 +3049,168 @@ mod embedded_tests {
                 return Err("lookup-pin test: event unexpectedly already existed");
             }
             let ev = ev_ref.into_typed_raw().cast();
-            // SAFETY: `ev` is a live event owned by this test until dereferenced.
-            let race_res = unsafe {
-                let Ok(h1) = handle::open(ev, 0) else {
-                    remove(ev);
-                    object::dereference(ev);
-                    return Err("lookup-pin test: handle::open failed");
-                };
-                object::dereference(ev);
-                let Ok((in_flight, _)) = lookup(None, &wide(RACE_AT)) else {
-                    let _ = handle::close(h1);
-                    return Err("lookup-pin test: initial lookup failed");
-                };
-                // Close the last handle while `in_flight` is still held.
+            // SAFETY: `ev` is a live event owned by this test.
+            let Ok(h1) = (unsafe { handle::open(ev, 0) }) else {
+                // SAFETY: removes `ev` from the namespace on failure.
+                unsafe { remove(ev) };
+                // SAFETY: releases the creating reference on `ev`.
+                unsafe { object::dereference(ev) };
+                return Err("lookup-pin test: handle::open failed");
+            };
+            // SAFETY: transfers ownership to `h1`.
+            unsafe { object::dereference(ev) };
+            let Ok((in_flight, _)) = lookup(None, &wide(RACE_AT)) else {
                 let _ = handle::close(h1);
-                let still_visible = lookup(None, &wide(RACE_AT)).is_ok();
-                drop(in_flight);
-                let gone_after_drop = lookup(None, &wide(RACE_AT)).is_err();
-                if !still_visible {
-                    Err("temporary object lost its name while a by-name lookup was in flight")
-                } else if !gone_after_drop {
-                    Err(
-                        "temporary object kept its name after in-flight lookup dropped with zero handles",
-                    )
-                } else {
-                    // Dropping >64 lookup-pinned temporary objects while
-                    // `NAMESPACE` is held (preventing passive workers on other
-                    // CPUs from completing `check_deferred_name_delete_inline`)
-                    // must not drop any deferred name-cleanup checks.
-                    const BURST: usize = 96;
-                    let mut paths = Vec::new();
-                    let mut pins = Vec::new();
-                    for i in 0..BURST {
-                        let p = wide(&alloc::format!("\\KernelObjects\\NkDeferPin{i}"));
-                        let Ok((e_ref, ex)) = create_event_with_sd_inner(
-                            None,
-                            &p,
-                            false,
-                            false,
-                            false,
-                            0,
-                            0,
-                            None,
-                            crate::svc::capture::PreviousMode::Kernel,
-                        ) else {
-                            return Err("deferred-pin burst: create_event_with_sd_inner failed");
-                        };
-                        if ex {
-                            return Err("deferred-pin burst: event unexpectedly already existed");
-                        }
-                        let e = e_ref.into_typed_raw().cast();
-                        let Ok(h) = handle::open(e, 0) else {
-                            remove(e);
-                            object::dereference(e);
-                            return Err("deferred-pin burst: handle::open failed");
-                        };
-                        object::dereference(e);
-                        let Ok((pin, _)) = lookup(None, &p) else {
-                            let _ = handle::close(h);
-                            return Err("deferred-pin burst: lookup failed");
-                        };
+                return Err("lookup-pin test: initial lookup failed");
+            };
+            // Close the last handle while `in_flight` is still held.
+            let _ = handle::close(h1);
+            let still_visible = lookup(None, &wide(RACE_AT)).is_ok();
+            drop(in_flight);
+            let gone_after_drop = lookup(None, &wide(RACE_AT)).is_err();
+            let race_res = if !still_visible {
+                Err("temporary object lost its name while a by-name lookup was in flight")
+            } else if !gone_after_drop {
+                Err(
+                    "temporary object kept its name after in-flight lookup dropped with zero handles",
+                )
+            } else {
+                // Dropping >64 lookup-pinned temporary objects while
+                // `NAMESPACE` is held (preventing passive workers on other
+                // CPUs from completing `check_deferred_name_delete_inline`)
+                // must not drop any deferred name-cleanup checks.
+                const BURST: usize = 96;
+                let mut paths = Vec::new();
+                let mut pins = Vec::new();
+                for i in 0..BURST {
+                    let p = wide(&alloc::format!("\\KernelObjects\\NkDeferPin{i}"));
+                    let Ok((e_ref, ex)) = create_event_with_sd_inner(
+                        None,
+                        &p,
+                        false,
+                        false,
+                        false,
+                        0,
+                        0,
+                        None,
+                        crate::svc::capture::PreviousMode::Kernel,
+                    ) else {
+                        return Err("deferred-pin burst: create_event_with_sd_inner failed");
+                    };
+                    if ex {
+                        return Err("deferred-pin burst: event unexpectedly already existed");
+                    }
+                    let e = e_ref.into_typed_raw().cast();
+                    // SAFETY: `e` is a live event owned by this loop iteration.
+                    let Ok(h) = (unsafe { handle::open(e, 0) }) else {
+                        // SAFETY: removes `e` from the namespace on failure.
+                        unsafe { remove(e) };
+                        // SAFETY: releases the creating reference on `e`.
+                        unsafe { object::dereference(e) };
+                        return Err("deferred-pin burst: handle::open failed");
+                    };
+                    // SAFETY: transfers ownership to `h`.
+                    unsafe { object::dereference(e) };
+                    let Ok((pin, _)) = lookup(None, &p) else {
                         let _ = handle::close(h);
-                        paths.push(p);
-                        pins.push(pin);
-                    }
+                        return Err("deferred-pin burst: lookup failed");
+                    };
+                    let _ = handle::close(h);
+                    paths.push(p);
+                    pins.push(pin);
+                }
+                {
+                    let _ns_hold = NAMESPACE.lock();
+                    drop(pins);
+                }
+                // Wait for the passive deferred worker to drain all queued checks.
+                // Inspect `NAMESPACE.tree` directly so checking does not
+                // take/drop a new lookup pin (which would itself re-trigger
+                // `check_deferred_name_delete`). Sleep briefly between polls
+                // rather than spinning on `NAMESPACE.lock()`.
+                let mut leaked = 0usize;
+                let delay: i64 = -20_000; // 2 ms relative
+                for _ in 0..250 {
                     {
-                        let _ns_hold = NAMESPACE.lock();
-                        drop(pins);
+                        let ns = NAMESPACE.lock();
+                        leaked = paths
+                            .iter()
+                            .filter(|p| ns.tree.lookup(None, p, OPTIONS).is_ok())
+                            .count();
                     }
-                    // Wait for the passive deferred worker to drain all queued checks.
-                    // Inspect `NAMESPACE.tree` directly so checking does not
-                    // take/drop a new lookup pin (which would itself re-trigger
-                    // `check_deferred_name_delete`). Sleep briefly between polls
-                    // rather than spinning on `NAMESPACE.lock()`.
-                    let mut leaked = 0usize;
-                    let delay: i64 = -20_000; // 2 ms relative
-                    for _ in 0..250 {
-                        {
-                            let ns = NAMESPACE.lock();
-                            leaked = paths
-                                .iter()
-                                .filter(|p| ns.tree.lookup(None, p, OPTIONS).is_ok())
-                                .count();
-                        }
-                        if leaked == 0 {
-                            break;
-                        }
-                        let _ = crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay);
+                    if leaked == 0 {
+                        break;
                     }
-                    if leaked != 0 {
-                        for p in &paths {
-                            if let Ok((held, _)) = lookup(None, p) {
-                                let raw = held.into_raw();
-                                remove(raw);
-                                object::dereference(raw);
-                            }
+                    // SAFETY: `delay` is a local stack variable.
+                    let _ =
+                        unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+                }
+                if leaked != 0 {
+                    for p in &paths {
+                        if let Ok((held, _)) = lookup(None, p) {
+                            let raw = held.into_raw();
+                            // SAFETY: `raw` is a live referenced object returned by `lookup`.
+                            unsafe { remove(raw) };
+                            // SAFETY: releases the reference returned by `lookup`.
+                            unsafe { object::dereference(raw) };
                         }
-                        Err("deferred name-cleanup queue dropped pending checks under burst")
-                    } else {
-                        // Verify `create_event_with_sd_ref` and `insert_named_ref`
-                        // keep existing temporary objects name-pinned on `OBJ_OPENIF`
-                        // collisions until the returned `ObRef` drops.
-                        let p_ev = wide("\\KernelObjects\\NkOpenIfPinEv");
-                        let kern_rq = crate::svc::capture::Requestor::kernel();
-                        let Ok((ev1, false)) = create_event_with_sd_ref(
-                            None, &p_ev, false, false, false, 0, 0, None, &kern_rq,
-                        ) else {
-                            return Err("openif-pin test: create_event_with_sd_ref failed");
-                        };
-                        let Ok(h_ev) = handle::open(ev1.as_ptr().cast(), 0) else {
-                            remove(ev1.as_ptr().cast());
-                            return Err("openif-pin test: handle::open failed");
-                        };
-                        drop(ev1);
-                        let Ok((ev_pin, true)) = create_event_with_sd_ref(
-                            None, &p_ev, false, false, true, 0, 0, None, &kern_rq,
-                        ) else {
-                            let _ = handle::close(h_ev);
-                            return Err("openif-pin test: OBJ_OPENIF event collision failed");
-                        };
+                    }
+                    Err("deferred name-cleanup queue dropped pending checks under burst")
+                } else {
+                    // Verify `create_event_with_sd_ref` and `insert_named_ref`
+                    // keep existing temporary objects name-pinned on `OBJ_OPENIF`
+                    // collisions until the returned `ObRef` drops.
+                    let p_ev = wide("\\KernelObjects\\NkOpenIfPinEv");
+                    // SAFETY: kernel selftest running in kernel mode.
+                    let kern_rq = unsafe { crate::svc::capture::Requestor::kernel() };
+                    let Ok((ev1, false)) = create_event_with_sd_ref(
+                        None, &p_ev, false, false, false, 0, 0, None, &kern_rq,
+                    ) else {
+                        return Err("openif-pin test: create_event_with_sd_ref failed");
+                    };
+                    // SAFETY: `ev1` is a live `ObRef<KEVENT>`.
+                    let Ok(h_ev) = (unsafe { handle::open(ev1.as_ptr().cast(), 0) }) else {
+                        // SAFETY: `ev1` is a live named object.
+                        unsafe { remove(ev1.as_ptr().cast()) };
+                        return Err("openif-pin test: handle::open failed");
+                    };
+                    drop(ev1);
+                    let Ok((ev_pin, true)) = create_event_with_sd_ref(
+                        None, &p_ev, false, false, true, 0, 0, None, &kern_rq,
+                    ) else {
                         let _ = handle::close(h_ev);
-                        let still_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_ok();
-                        drop(ev_pin);
-                        let gone_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_err();
-                        if !still_ev || !gone_ev {
-                            return Err(
-                                "create_event_with_sd_ref OBJ_OPENIF did not pin existing name",
-                            );
-                        }
+                        return Err("openif-pin test: OBJ_OPENIF event collision failed");
+                    };
+                    let _ = handle::close(h_ev);
+                    let still_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_ok();
+                    drop(ev_pin);
+                    let gone_ev = NAMESPACE.lock().tree.lookup(None, &p_ev, OPTIONS).is_err();
+                    if !still_ev || !gone_ev {
+                        return Err(
+                            "create_event_with_sd_ref OBJ_OPENIF did not pin existing name",
+                        );
+                    }
 
-                        // Same check for `insert_named_ref` (used by Mutant / ObInsertObject).
-                        let p_ins = wide("\\KernelObjects\\NkOpenIfPinIns");
-                        let Some(raw1) = object::create_named(
-                            &object::EVENT_TYPE,
-                            size_of::<KEVENT>(),
-                            leaf(&p_ins),
-                        ) else {
-                            return Err("openif-pin test: create_named 1 failed");
-                        };
+                    // Same check for `insert_named_ref` (used by Mutant / ObInsertObject).
+                    let p_ins = wide("\\KernelObjects\\NkOpenIfPinIns");
+                    let Some(raw1) = object::create_named(
+                        &object::EVENT_TYPE,
+                        size_of::<KEVENT>(),
+                        leaf(&p_ins),
+                    ) else {
+                        return Err("openif-pin test: create_named 1 failed");
+                    };
+                    // SAFETY: `raw1` is fresh `KEVENT`-sized storage exclusively owned here.
+                    unsafe {
                         crate::ke::wait::init_event_raw(
                             raw1.cast(),
                             crate::ke::EventKind::Notification,
                             false,
                         );
-                        let Ok(None) = insert_named_ref(
+                    }
+                    // SAFETY: `raw1` is a live initialized named event held by this test.
+                    let Ok(None) = (unsafe {
+                        insert_named_ref(
                             None,
                             &p_ins,
                             raw1,
@@ -3184,30 +3218,41 @@ mod embedded_tests {
                             false,
                             false,
                             crate::svc::capture::PreviousMode::Kernel,
-                        ) else {
-                            object::dereference(raw1);
-                            return Err("openif-pin test: initial insert_named_ref failed");
-                        };
-                        let Ok(h_ins) = handle::open(raw1, 0) else {
-                            remove(raw1);
-                            object::dereference(raw1);
-                            return Err("openif-pin test: handle::open 2 failed");
-                        };
-                        object::dereference(raw1);
-                        let Some(raw2) = object::create_named(
-                            &object::EVENT_TYPE,
-                            size_of::<KEVENT>(),
-                            leaf(&p_ins),
-                        ) else {
-                            let _ = handle::close(h_ins);
-                            return Err("openif-pin test: create_named 2 failed");
-                        };
+                        )
+                    }) else {
+                        // SAFETY: releases the creating reference on failure.
+                        unsafe { object::dereference(raw1) };
+                        return Err("openif-pin test: initial insert_named_ref failed");
+                    };
+                    // SAFETY: `raw1` is a live referenced event.
+                    let Ok(h_ins) = (unsafe { handle::open(raw1, 0) }) else {
+                        // SAFETY: removes `raw1` from the namespace on failure.
+                        unsafe { remove(raw1) };
+                        // SAFETY: releases the creating reference on `raw1`.
+                        unsafe { object::dereference(raw1) };
+                        return Err("openif-pin test: handle::open 2 failed");
+                    };
+                    // SAFETY: transfers ownership to `h_ins`.
+                    unsafe { object::dereference(raw1) };
+                    let Some(raw2) = object::create_named(
+                        &object::EVENT_TYPE,
+                        size_of::<KEVENT>(),
+                        leaf(&p_ins),
+                    ) else {
+                        let _ = handle::close(h_ins);
+                        return Err("openif-pin test: create_named 2 failed");
+                    };
+                    // SAFETY: `raw2` is fresh `KEVENT`-sized storage exclusively owned here.
+                    unsafe {
                         crate::ke::wait::init_event_raw(
                             raw2.cast(),
                             crate::ke::EventKind::Notification,
                             false,
                         );
-                        let Ok(Some(ins_pin)) = insert_named_ref(
+                    }
+                    // SAFETY: `raw2` is a live initialized named event held by this test.
+                    let Ok(Some(ins_pin)) = (unsafe {
+                        insert_named_ref(
                             None,
                             &p_ins,
                             raw2,
@@ -3215,21 +3260,23 @@ mod embedded_tests {
                             false,
                             true,
                             crate::svc::capture::PreviousMode::Kernel,
-                        ) else {
-                            object::dereference(raw2);
-                            let _ = handle::close(h_ins);
-                            return Err("openif-pin test: OBJ_OPENIF insert_named_ref failed");
-                        };
-                        object::dereference(raw2);
+                        )
+                    }) else {
+                        // SAFETY: releases the creating reference on failure.
+                        unsafe { object::dereference(raw2) };
                         let _ = handle::close(h_ins);
-                        let still_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_ok();
-                        drop(ins_pin);
-                        let gone_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_err();
-                        if !still_ins || !gone_ins {
-                            Err("insert_named_ref OBJ_OPENIF did not pin existing name")
-                        } else {
-                            Ok(())
-                        }
+                        return Err("openif-pin test: OBJ_OPENIF insert_named_ref failed");
+                    };
+                    // SAFETY: releases the creating reference on unused `raw2`.
+                    unsafe { object::dereference(raw2) };
+                    let _ = handle::close(h_ins);
+                    let still_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_ok();
+                    drop(ins_pin);
+                    let gone_ins = NAMESPACE.lock().tree.lookup(None, &p_ins, OPTIONS).is_err();
+                    if !still_ins || !gone_ins {
+                        Err("insert_named_ref OBJ_OPENIF did not pin existing name")
+                    } else {
+                        Ok(())
                     }
                 }
             };

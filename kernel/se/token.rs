@@ -370,18 +370,18 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
     let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `existing` is a verified `TOKEN_TYPE` body and `SeFilterToken`
-    // is a kernel-mode DDI whose optional list pointers satisfy `KernelMode`.
-    let body = match unsafe {
-        let rq = crate::svc::capture::Requestor::kernel();
-        filter_token_core(
-            existing,
-            flags,
-            crate::svc::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq),
-            crate::svc::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq),
-            crate::svc::capture::UserCounted::from_raw(restricted_sids.cast(), &rq),
-        )
-    } {
+    // SAFETY: `SeFilterToken` is a kernel-mode DDI.
+    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    // SAFETY: optional `sids_to_disable` list pointer satisfies `KernelMode` contract.
+    let sids_disable =
+        unsafe { crate::svc::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq) };
+    // SAFETY: optional `privileges_to_delete` list pointer satisfies `KernelMode` contract.
+    let privs_delete =
+        unsafe { crate::svc::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq) };
+    // SAFETY: optional `restricted_sids` list pointer satisfies `KernelMode` contract.
+    let restricted =
+        unsafe { crate::svc::capture::UserCounted::from_raw(restricted_sids.cast(), &rq) };
+    let body = match filter_token_core(existing, flags, sids_disable, privs_delete, restricted) {
         Ok(b) => b,
         Err(st) => return st,
     };
@@ -1035,50 +1035,67 @@ unsafe fn parse_sid_hash(
     if hash.is_null() {
         return None;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let count = (&raw const (*hash).SidCount).read_unaligned() as usize;
-        let arr = (&raw const (*hash).SidAttr).read_unaligned();
-        if arr.is_null() || count == 0 {
-            return None;
-        }
-        let mut user = None;
-        let mut groups = alloc::vec::Vec::new();
-        for i in 0..count {
-            let entry: SID_AND_ATTRIBUTES = arr.add(i).read_unaligned();
-            if entry.Sid.is_null() {
-                if i == 0 {
-                    return None;
-                }
-                continue;
-            }
-            let len = super::RtlLengthSid(entry.Sid.cast()) as usize;
-            if len == 0 || len > nk_se::SID_MAX_SIZE {
-                if i == 0 {
-                    return None;
-                }
-                continue;
-            }
-            let sid_bytes = crate::foreign::ForeignSlice::from_raw(entry.Sid.cast::<u8>(), len)
-                .and_then(|v| v.try_to_vec())?;
-            let Some(sid) = nk_se::Sid::from_vec(sid_bytes) else {
-                if i == 0 {
-                    return None;
-                }
-                continue;
-            };
-            let sa = SidAndAttributes {
-                sid,
-                attributes: entry.Attributes,
-            };
-            if i == 0 {
-                user = Some(sa);
-            } else {
-                groups.push(sa);
-            }
-        }
-        Some((user?, groups))
+    // SAFETY: per the contract, `hash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
+    let count = unsafe {
+        hash.wrapping_byte_add(core::mem::offset_of!(
+            nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
+            SidCount
+        ))
+        .cast::<u32>()
+        .read_unaligned()
+    } as usize;
+    // SAFETY: `hash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
+    let arr = unsafe {
+        hash.wrapping_byte_add(core::mem::offset_of!(
+            nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
+            SidAttr
+        ))
+        .cast::<*mut SID_AND_ATTRIBUTES>()
+        .read_unaligned()
+    };
+    if arr.is_null() || count == 0 {
+        return None;
     }
+    let mut user = None;
+    let mut groups = alloc::vec::Vec::new();
+    for i in 0..count {
+        // SAFETY: `arr` has `count` readable `SID_AND_ATTRIBUTES` entries.
+        let entry: SID_AND_ATTRIBUTES = unsafe { arr.wrapping_add(i).read_unaligned() };
+        if entry.Sid.is_null() {
+            if i == 0 {
+                return None;
+            }
+            continue;
+        }
+        // SAFETY: non-null `entry.Sid` points to a readable SID header.
+        let len = unsafe { super::RtlLengthSid(entry.Sid.cast()) } as usize;
+        if len == 0 || len > nk_se::SID_MAX_SIZE {
+            if i == 0 {
+                return None;
+            }
+            continue;
+        }
+        // SAFETY: `entry.Sid` is readable for `len` bytes.
+        let sid_bytes =
+            unsafe { crate::foreign::ForeignSlice::from_raw(entry.Sid.cast::<u8>(), len) }
+                .and_then(|v| v.try_to_vec())?;
+        let Some(sid) = nk_se::Sid::from_vec(sid_bytes) else {
+            if i == 0 {
+                return None;
+            }
+            continue;
+        };
+        let sa = SidAndAttributes {
+            sid,
+            attributes: entry.Attributes,
+        };
+        if i == 0 {
+            user = Some(sa);
+        } else {
+            groups.push(sa);
+        }
+    }
+    Some((user?, groups))
 }
 
 /// Reconstruct an `nk_se::token::Token` snapshot (plus an optional restricted
@@ -1099,73 +1116,99 @@ pub(crate) unsafe fn from_access_info(
     if info.is_null() {
         return None;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let tai = info.read_unaligned();
-        let (user, groups) = parse_sid_hash(tai.SidHash)?;
-        let mut privileges = alloc::vec::Vec::new();
-        if !tai.Privileges.is_null() {
-            let count = (&raw const (*tai.Privileges).PrivilegeCount).read_unaligned() as usize;
-            let base = (&raw const (*tai.Privileges).Privileges).cast::<LUID_AND_ATTRIBUTES>();
-            for i in 0..count {
-                let p = base.add(i).read_unaligned();
-                let luid = u64::from(p.Luid.LowPart) | (u64::from(p.Luid.HighPart as u32) << 32);
-                privileges.push(Privilege {
-                    luid,
-                    attributes: p.Attributes,
-                });
-            }
+    // SAFETY: per the contract, `info` points to a readable `TOKEN_ACCESS_INFORMATION`.
+    let tai = unsafe { info.read_unaligned() };
+    // SAFETY: `tai.SidHash` is null or a readable `SID_AND_ATTRIBUTES_HASH`.
+    let (user, groups) = unsafe { parse_sid_hash(tai.SidHash) }?;
+    let mut privileges = alloc::vec::Vec::new();
+    if !tai.Privileges.is_null() {
+        // SAFETY: non-null `tai.Privileges` points to a readable `TOKEN_PRIVILEGES`.
+        let count = unsafe {
+            tai.Privileges
+                .wrapping_byte_add(core::mem::offset_of!(
+                    nk_ntabi::se::TOKEN_PRIVILEGES,
+                    PrivilegeCount
+                ))
+                .cast::<u32>()
+                .read_unaligned()
+        } as usize;
+        let base = tai
+            .Privileges
+            .wrapping_byte_add(core::mem::offset_of!(
+                nk_ntabi::se::TOKEN_PRIVILEGES,
+                Privileges
+            ))
+            .cast::<LUID_AND_ATTRIBUTES>();
+        for i in 0..count {
+            // SAFETY: `tai.Privileges` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
+            let p = unsafe { base.wrapping_add(i).read_unaligned() };
+            let luid = u64::from(p.Luid.LowPart) | (u64::from(p.Luid.HighPart as u32) << 32);
+            privileges.push(Privilege {
+                luid,
+                attributes: p.Attributes,
+            });
         }
-        let token_type = if tai.TokenType == TokenType::Impersonation as u32 {
-            TokenType::Impersonation
-        } else {
-            TokenType::Primary
+    }
+    let token_type = if tai.TokenType == TokenType::Impersonation as u32 {
+        TokenType::Impersonation
+    } else {
+        TokenType::Primary
+    };
+    let auth_id = u64::from(tai.AuthenticationId.LowPart)
+        | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
+    let mut restricted_sids = alloc::vec::Vec::new();
+    if !tai.RestrictedSidHash.is_null() {
+        // SAFETY: non-null `tai.RestrictedSidHash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
+        let r_count = unsafe {
+            tai.RestrictedSidHash
+                .wrapping_byte_add(core::mem::offset_of!(
+                    nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
+                    SidCount
+                ))
+                .cast::<u32>()
+                .read_unaligned()
         };
-        let auth_id = u64::from(tai.AuthenticationId.LowPart)
-            | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
-        let mut restricted_sids = alloc::vec::Vec::new();
-        if !tai.RestrictedSidHash.is_null()
-            && (&raw const (*tai.RestrictedSidHash).SidCount).read_unaligned() > 0
-        {
-            let (r_user, r_groups) = parse_sid_hash(tai.RestrictedSidHash)?;
+        if r_count > 0 {
+            // SAFETY: `tai.RestrictedSidHash` is valid for its stated `SidCount` entries.
+            let (r_user, r_groups) = unsafe { parse_sid_hash(tai.RestrictedSidHash) }?;
             restricted_sids.push(r_user);
             restricted_sids.extend(r_groups);
         }
-        let restricted = !restricted_sids.is_empty() || (tai.Flags & 0x0010) != 0;
-        let write_restricted = restricted && (tai.Flags & 0x0008) != 0;
-        let owner = user.sid.clone();
-        let primary_group = groups
-            .first()
-            .map_or_else(|| user.sid.clone(), |g| g.sid.clone());
-        let primary = Token {
-            user,
-            groups,
-            restricted_sids,
-            restricted,
-            write_restricted,
-            origin: 0,
-            mandatory_policy: tai.MandatoryPolicy,
-            ui_access: 0,
-            virtualization_allowed: 0,
-            virtualization_enabled: 0,
-            is_appcontainer: tai.AppContainerNumber != 0,
-            package_sid: None,
-            privileges,
-            owner,
-            primary_group,
-            default_dacl: None,
-            token_type,
-            impersonation_level: tai.ImpersonationLevel,
-            token_id: 0,
-            authentication_id: auth_id,
-            modified_id: 0,
-            expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
-            session_id: 0,
-            dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
-            dynamic_available: 0,
-        };
-        Some((primary, None))
     }
+    let restricted = !restricted_sids.is_empty() || (tai.Flags & 0x0010) != 0;
+    let write_restricted = restricted && (tai.Flags & 0x0008) != 0;
+    let owner = user.sid.clone();
+    let primary_group = groups
+        .first()
+        .map_or_else(|| user.sid.clone(), |g| g.sid.clone());
+    let primary = Token {
+        user,
+        groups,
+        restricted_sids,
+        restricted,
+        write_restricted,
+        origin: 0,
+        mandatory_policy: tai.MandatoryPolicy,
+        ui_access: 0,
+        virtualization_allowed: 0,
+        virtualization_enabled: 0,
+        is_appcontainer: tai.AppContainerNumber != 0,
+        package_sid: None,
+        privileges,
+        owner,
+        primary_group,
+        default_dacl: None,
+        token_type,
+        impersonation_level: tai.ImpersonationLevel,
+        token_id: 0,
+        authentication_id: auth_id,
+        modified_id: 0,
+        expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
+        session_id: 0,
+        dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+        dynamic_available: 0,
+    };
+    Some((primary, None))
 }
 
 /// Resolve either a real `TOKEN_TYPE` object (as a live snapshot reflecting
@@ -1209,13 +1252,15 @@ pub(crate) unsafe extern "C" fn SeTokenFromAccessInformation(
     if access_info.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `token_buf` has at least `needed` bytes.
+    // SAFETY: caller guarantees `access_info` points to a readable `TOKEN_ACCESS_INFORMATION`.
+    let info = unsafe { access_info.read_unaligned() };
+    // SAFETY: `token_buf` has at least `size_of::<AccessInfoToken>()` writable bytes.
     unsafe {
         token_buf
             .cast::<AccessInfoToken>()
             .write_unaligned(AccessInfoToken {
                 magic: MAGIC_ACCESS_INFO,
-                info: access_info.read_unaligned(),
+                info,
             });
     }
     STATUS_SUCCESS
@@ -1301,12 +1346,8 @@ impl SubjectContext {
 /// `context` is readable for a `SECURITY_SUBJECT_CONTEXT`.
 unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken, *mut DriverToken) {
     // SAFETY: per the contract.
-    unsafe {
-        (
-            (&raw const (*context).ClientToken).read().cast(),
-            (&raw const (*context).PrimaryToken).read().cast(),
-        )
-    }
+    let ctx = unsafe { context.read() };
+    (ctx.ClientToken.cast(), ctx.PrimaryToken.cast())
 }
 
 /// The live token object body a captured subject acts with: the client's if
@@ -1319,14 +1360,13 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken,
 pub(crate) unsafe fn effective_body<'a>(
     context: *const SECURITY_SUBJECT_CONTEXT,
 ) -> Option<&'a TokenBody> {
-    // SAFETY: per the contract.
-    unsafe {
-        let (client, primary) = tokens(context);
-        let ptr = if client.is_null() { primary } else { client };
-        match DriverToken::classify(ptr)? {
-            TokenKind::Real(tb) => Some(tb),
-            TokenKind::AccessInfo(_) => None,
-        }
+    // SAFETY: per the contract, `context` is a readable captured subject context.
+    let (client, primary) = unsafe { tokens(context) };
+    let ptr = if client.is_null() { primary } else { client };
+    // SAFETY: `ptr` is null or a token kept referenced by `context`.
+    match unsafe { DriverToken::classify(ptr) }? {
+        TokenKind::Real(tb) => Some(tb),
+        TokenKind::AccessInfo(_) => None,
     }
 }
 
@@ -1362,19 +1402,19 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContextEx(
     };
     let client_ptr = match client {
         Some(worn) => {
-            // SAFETY: `context` is writable per caller contract.
-            unsafe { (&raw mut (*context).ImpersonationLevel).write(worn.level) };
+            // SAFETY: `context` is a valid writable `SECURITY_SUBJECT_CONTEXT`.
+            unsafe { (*context).ImpersonationLevel = worn.level };
             worn.token.into_typed_raw().cast()
         }
         None => core::ptr::null_mut(),
     };
     let primary_ptr = primary.map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
-    // SAFETY: `context` is writable per caller contract.
-    unsafe {
-        (&raw mut (*context).ProcessAuditId).write(audit_id as *mut c_void);
-        (&raw mut (*context).ClientToken).write(client_ptr);
-        (&raw mut (*context).PrimaryToken).write(primary_ptr);
-    }
+    // SAFETY: `context` is a valid writable `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { (*context).ProcessAuditId = audit_id as *mut c_void };
+    // SAFETY: `context` is a valid writable `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { (*context).ClientToken = client_ptr };
+    // SAFETY: `context` is a valid writable `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { (*context).PrimaryToken = primary_ptr };
 }
 
 /// [`SeCaptureSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-secapturesubjectcontext):
@@ -1404,18 +1444,19 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_S
 /// `context` was filled in by [`SeCaptureSubjectContext`] and not
 /// released since.
 pub(crate) unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
-    // SAFETY: per the contract: the tokens are the ones referenced
-    // there.
-    unsafe {
-        let (client, primary) = tokens(context);
-        (&raw mut (*context).PrimaryToken).write(core::ptr::null_mut());
-        (&raw mut (*context).ClientToken).write(core::ptr::null_mut());
-        if !primary.is_null() {
-            object::dereference(primary.cast());
-        }
-        if !client.is_null() {
-            object::dereference(client.cast());
-        }
+    // SAFETY: caller guarantees `context` is a valid captured `SECURITY_SUBJECT_CONTEXT`.
+    let (client, primary) = unsafe { tokens(context) };
+    // SAFETY: caller guarantees `context` is writable.
+    unsafe { (*context).PrimaryToken = core::ptr::null_mut() };
+    // SAFETY: caller guarantees `context` is writable.
+    unsafe { (*context).ClientToken = core::ptr::null_mut() };
+    if !primary.is_null() {
+        // SAFETY: releases the primary token reference held by `context`.
+        unsafe { object::dereference(primary.cast()) };
+    }
+    if !client.is_null() {
+        // SAFETY: releases the client token reference held by `context`.
+        unsafe { object::dereference(client.cast()) };
     }
 }
 
@@ -1469,42 +1510,59 @@ pub(crate) unsafe extern "C" fn SeCreateAccessState(
     mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
     let id = allocate_luid();
-    // SAFETY: per the contract; the tokens are referenced by the
-    // subject context captured into the state.
+    let mapping = (!mapping.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
+        unsafe { mapping.read_unaligned() }
+    });
+    let desired = match mapping {
+        Some(mapping) => nk_se::access::map_generic(
+            desired,
+            &nk_se::access::GenericMapping {
+                read: mapping.GenericRead,
+                write: mapping.GenericWrite,
+                execute: mapping.GenericExecute,
+                all: mapping.GenericAll,
+            },
+        ),
+        None => desired,
+    };
+    // SAFETY: caller guarantees `state` is writable for an `ACCESS_STATE`.
+    unsafe { state.write_bytes(0, 1) };
+    // SAFETY: caller guarantees `aux` is writable for an `AUX_ACCESS_DATA`.
+    unsafe { aux.write_bytes(0, 1) };
+    // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
+    unsafe { (*state).AuxData = aux.cast() };
+    let subject = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, SubjectSecurityContext))
+        .cast::<SECURITY_SUBJECT_CONTEXT>();
+    // SAFETY: `subject` points to `state.SubjectSecurityContext`, writable per caller contract.
+    unsafe { SeCaptureSubjectContext(subject) };
+    // SAFETY: `subject` was just captured above and holds live token references.
+    let has_traverse = unsafe { effective_body(subject) }
+        .is_some_and(|tb| tb.privilege_enabled(SE_CHANGE_NOTIFY_PRIVILEGE));
+    if has_traverse {
+        // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
+        unsafe { (*state).Flags = TOKEN_HAS_TRAVERSE_PRIVILEGE };
+    }
+    // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
+    unsafe { (*state).RemainingDesiredAccess = desired };
+    // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
+    unsafe { (*state).OriginalDesiredAccess = desired };
+    let privs_ptr = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, Privileges))
+        .cast::<nk_ntabi::se::PRIVILEGE_SET>();
+    // SAFETY: caller guarantees `aux` is a valid writable `AUX_ACCESS_DATA`.
+    unsafe { (*aux).PrivilegesUsed = privs_ptr };
+    // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
     unsafe {
-        let mapping = (!mapping.is_null()).then(|| mapping.read_unaligned());
-        let desired = match mapping {
-            Some(mapping) => nk_se::access::map_generic(
-                desired,
-                &nk_se::access::GenericMapping {
-                    read: mapping.GenericRead,
-                    write: mapping.GenericWrite,
-                    execute: mapping.GenericExecute,
-                    all: mapping.GenericAll,
-                },
-            ),
-            None => desired,
-        };
-        state.write_bytes(0, 1);
-        aux.write_bytes(0, 1);
-        (&raw mut (*state).AuxData).write(aux.cast());
-        let subject = &raw mut (*state).SubjectSecurityContext;
-        SeCaptureSubjectContext(subject);
-        if effective_body(subject)
-            .is_some_and(|tb| tb.privilege_enabled(SE_CHANGE_NOTIFY_PRIVILEGE))
-        {
-            (&raw mut (*state).Flags).write(TOKEN_HAS_TRAVERSE_PRIVILEGE);
-        }
-        (&raw mut (*state).RemainingDesiredAccess).write(desired);
-        (&raw mut (*state).OriginalDesiredAccess).write(desired);
-        (&raw mut (*aux).PrivilegesUsed).write((&raw mut (*state).Privileges).cast());
-        (&raw mut (*state).OperationID).write(LUID {
+        (*state).OperationID = LUID {
             LowPart: id as u32,
             HighPart: (id >> 32) as i32,
-        });
-        if let Some(mapping) = mapping {
-            (&raw mut (*aux).GenericMapping).write(mapping);
-        }
+        };
+    }
+    if let Some(mapping) = mapping {
+        // SAFETY: caller guarantees `aux` is a valid writable `AUX_ACCESS_DATA`.
+        unsafe { (*aux).GenericMapping = mapping };
     }
     STATUS_SUCCESS
 }
@@ -1519,33 +1577,42 @@ pub(crate) unsafe extern "C" fn SeCreateAccessState(
 /// `state` was set up by `SeCreateAccessState` and not deleted since;
 /// what it points to is as the routines that fill it left it.
 pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
-    // SAFETY: per the contract: each pointer is null or a pool block
-    // the state owns.
-    unsafe {
-        let aux = (&raw const (*state).AuxData)
-            .read()
-            .cast::<AUX_ACCESS_DATA>();
-        if (&raw const (*state).PrivilegesAllocated).read() != 0 {
-            pool::ExFreePoolWithTag((&raw const (*aux).PrivilegesUsed).read().cast(), 0);
-        }
-        for name in [
-            &raw const (*state).ObjectName,
-            &raw const (*state).ObjectTypeName,
-        ] {
-            let buffer = (&raw const (*name).Buffer).read();
-            if !buffer.is_null() {
-                pool::ExFreePoolWithTag(buffer.cast(), 0);
-            }
-        }
-        if !aux.is_null() {
-            let new = &raw mut (*aux).NewSecurityDescriptor;
-            if !new.read().is_null() {
-                pool::ExFreePoolWithTag(new.read(), 0);
-                new.write(core::ptr::null_mut());
-            }
-        }
-        SeReleaseSubjectContext(&raw mut (*state).SubjectSecurityContext);
+    // SAFETY: caller guarantees `state` is a valid `ACCESS_STATE` from `SeCreateAccessState`.
+    let aux = unsafe { (*state).AuxData }.cast::<AUX_ACCESS_DATA>();
+    // SAFETY: caller guarantees `state` is a valid `ACCESS_STATE`.
+    if unsafe { (*state).PrivilegesAllocated } != 0 {
+        // SAFETY: `aux` is valid when `PrivilegesAllocated` is set.
+        let used = unsafe { (*aux).PrivilegesUsed };
+        // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
+        unsafe { pool::ExFreePoolWithTag(used.cast(), 0) };
     }
+    for name_off in [
+        core::mem::offset_of!(ACCESS_STATE, ObjectName),
+        core::mem::offset_of!(ACCESS_STATE, ObjectTypeName),
+    ] {
+        let name = state.wrapping_byte_add(name_off).cast::<UNICODE_STRING>();
+        // SAFETY: `name` points to `state.ObjectName` or `state.ObjectTypeName`.
+        let buffer = unsafe { (*name).Buffer };
+        if !buffer.is_null() {
+            // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
+            unsafe { pool::ExFreePoolWithTag(buffer.cast(), 0) };
+        }
+    }
+    if !aux.is_null() {
+        // SAFETY: non-null `aux` is a valid `AUX_ACCESS_DATA`.
+        let new_sd = unsafe { (*aux).NewSecurityDescriptor };
+        if !new_sd.is_null() {
+            // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
+            unsafe { pool::ExFreePoolWithTag(new_sd, 0) };
+            // SAFETY: non-null `aux` is writable.
+            unsafe { (*aux).NewSecurityDescriptor = core::ptr::null_mut() };
+        }
+    }
+    let subject = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, SubjectSecurityContext))
+        .cast::<SECURITY_SUBJECT_CONTEXT>();
+    // SAFETY: `subject` was captured in `SeCreateAccessState` and has not been released.
+    unsafe { SeReleaseSubjectContext(subject) };
 }
 
 /// Pool tag of what a token query hands out, Windows' own (`Se  `).
@@ -1582,44 +1649,43 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
     class: u32,
     information: *mut *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some((token, _)) = resolve(token) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        // Once for the length, then again with the address the block
-        // has: its pointers are made from it.
-        let length = match token_information(&token, class, 0) {
-            Ok(Information::Value(value)) => {
-                information.cast::<u32>().write_unaligned(value);
-                return STATUS_SUCCESS;
-            }
-            Ok(Information::Block(block)) => block.len(),
-            Err(QueryError::NotFound) => return nk_ntabi::status::STATUS_NOT_FOUND,
-            Err(QueryError::InvalidInfoClass) => {
-                if crate::kd::trace_miss() {
-                    kprintln!(
-                        "se-miss: SeQueryInformationToken(class={class}) -> InvalidInfoClass"
-                    );
-                }
-                return STATUS_INVALID_INFO_CLASS;
-            }
-        };
-        let block = pool::alloc(length, TAG_INFORMATION);
-        if block.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
+    // SAFETY: caller guarantees `token` is a live referenced token object.
+    let Some((token, _)) = (unsafe { resolve(token) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // Once for the length, then again with the address the block
+    // has: its pointers are made from it.
+    let length = match token_information(&token, class, 0) {
+        Ok(Information::Value(value)) => {
+            // SAFETY: caller guarantees `information` is writable for a pointer-sized slot.
+            unsafe { information.cast::<u32>().write_unaligned(value) };
+            return STATUS_SUCCESS;
         }
-        match token_information(&token, class, block as u64) {
-            Ok(Information::Block(bytes)) if bytes.len() == length => {
-                block.copy_from_nonoverlapping(bytes.as_ptr(), length);
-                information.write_unaligned(block.cast());
-                STATUS_SUCCESS
+        Ok(Information::Block(block)) => block.len(),
+        Err(QueryError::NotFound) => return nk_ntabi::status::STATUS_NOT_FOUND,
+        Err(QueryError::InvalidInfoClass) => {
+            if crate::kd::trace_miss() {
+                kprintln!("se-miss: SeQueryInformationToken(class={class}) -> InvalidInfoClass");
             }
-            // A token does not change between the two questions.
-            _ => crate::kd::bugcheck(format_args!(
-                "a token answered a query differently the second time"
-            )),
+            return STATUS_INVALID_INFO_CLASS;
         }
+    };
+    let block = pool::alloc(length, TAG_INFORMATION);
+    if block.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    match token_information(&token, class, block as u64) {
+        Ok(Information::Block(bytes)) if bytes.len() == length => {
+            // SAFETY: `block` is a fresh pool allocation of `length` bytes.
+            unsafe { block.copy_from_nonoverlapping(bytes.as_ptr(), length) };
+            // SAFETY: caller guarantees `information` is writable.
+            unsafe { information.write_unaligned(block.cast()) };
+            STATUS_SUCCESS
+        }
+        // A token does not change between the two questions.
+        _ => crate::kd::bugcheck(format_args!(
+            "a token answered a query differently the second time"
+        )),
     }
 }
 
@@ -1758,19 +1824,23 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: fresh zeroed pool block of `total` bytes.
+    let buf = block
+        .wrapping_add(size_of::<UNICODE_STRING>())
+        .cast::<u16>();
+    if !units.is_empty() {
+        // SAFETY: `block` has `byte_len + 2` bytes after the `UNICODE_STRING` header.
+        unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    }
+    // SAFETY: `block` is an aligned fresh pool allocation of at least `size_of::<UNICODE_STRING>()` bytes.
     unsafe {
-        let buf = block.add(size_of::<UNICODE_STRING>()).cast::<u16>();
-        if !units.is_empty() {
-            buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        }
         block.cast::<UNICODE_STRING>().write(UNICODE_STRING {
             Length: byte_len as u16,
             MaximumLength: (byte_len + 2) as u16,
             Buffer: buf,
         });
-        image_file_name.write_unaligned(block.cast());
     }
+    // SAFETY: caller guarantees `image_file_name` is writable.
+    unsafe { image_file_name.write_unaligned(block.cast()) };
     STATUS_SUCCESS
 }
 
@@ -1785,90 +1855,96 @@ mod embedded_tests {
     /// # Safety
     /// `body` is an object the caller holds a reference to.
     pub(crate) unsafe fn references(body: *mut u8) -> i64 {
-        // SAFETY: per the contract.
-        unsafe {
-            let count = object::reference(body) - 1;
-            object::dereference(body);
-            count
-        }
+        // SAFETY: per the contract, `body` is a live referenced object.
+        let count = unsafe { object::reference(body) } - 1;
+        // SAFETY: releases the temporary reference just taken above.
+        unsafe { object::dereference(body) };
+        count
     }
 
     /// The System process's token, found the way a binary finds it.
     pub(crate) fn token_test() -> Result<(), &'static str> {
         use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
-        // SAFETY: the System process lives for ever, and holds its token.
-        unsafe {
-            let field = process::system()
+        // SAFETY: the System process lives forever and stores its primary token at `TOKEN`.
+        let field = unsafe {
+            process::system()
                 .cast::<u8>()
-                .add(TOKEN)
+                .wrapping_add(TOKEN)
                 .cast::<usize>()
-                .read();
-            if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
-                return Err("the System process's token field is not a pointer with a zero count");
-            }
-            let body = field as *mut TokenBody;
-            if !core::ptr::eq(object::type_of(body.cast()), &raw const object::TOKEN_TYPE) {
-                return Err("the System process's token is not a token object");
-            }
-            let token = (&*body).token();
-            if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
-                return Err("the System token's user is not S-1-5-18");
-            }
-            if token.token_type != nk_se::token::TokenType::Primary
-                || token.authentication_id != nk_se::token::SYSTEM_LUID
-                || token.session_id != 0
-            {
-                return Err("the System token is not the system logon's primary token");
-            }
-            if token.token_id < 1000 || token.modified_id <= token.token_id {
-                return Err("the System token was not given ids of its own");
-            }
-            let before = references(body.cast());
-            let referenced = process::reference_primary_token();
-            if referenced != body || references(body.cast()) != before + 1 {
-                return Err("referencing the primary token did not reference the System token");
-            }
-            object::dereference(referenced.cast());
-            // Verify `adjust_groups` sizes and commits atomically under `defaults`,
-            // rolling back on `BufferTooSmall` and handling duplicate SIDs in one pass.
-            let dup = (&*body)
-                .duplicate(nk_se::token::TokenType::Primary, 0, false)
-                .ok_or("failed to duplicate System token for adjust_groups test")?;
-            const IMMUTABLE_MASK: u32 = 0x1 | SE_GROUP_USE_FOR_DENY_ONLY | 0x20;
-            let target_sid = dup
-                .snapshot()
-                .groups
-                .iter()
-                .find(|g| {
-                    (g.attributes & IMMUTABLE_MASK) == 0 && (g.attributes & SE_GROUP_ENABLED) != 0
-                })
-                .map(|g| g.sid.clone())
-                .ok_or("expected mutable enabled group in System token")?;
-            let exact_one = (8 + 16 + ((target_sid.len() + 3) & !3)) as u32;
-            match dup.adjust_groups(false, &[(target_sid.clone(), 0)], Some(8)) {
-                AdjustGroupsOutcome::BufferTooSmall(n) if n == exact_one => {}
-                _ => return Err("adjust_groups did not report exact BufferTooSmall size"),
-            }
-            if dup
-                .snapshot()
-                .groups
-                .iter()
-                .find(|g| g.sid == target_sid)
-                .is_none_or(|g| (g.attributes & SE_GROUP_ENABLED) == 0)
-            {
-                return Err("adjust_groups mutated group_attrs on BufferTooSmall");
-            }
-            // Duplicate disable of the same SID must size as 1 change (not 2)
-            // and succeed with `exact_one` capacity.
-            match dup.adjust_groups(
-                false,
-                &[(target_sid.clone(), 0), (target_sid.clone(), 0)],
-                Some(exact_one),
-            ) {
-                AdjustGroupsOutcome::Applied((prev, true), n)
-                    if prev.len() == 1 && n == exact_one => {}
-                _ => return Err("adjust_groups failed single-pass sizing on duplicate SID"),
-            }
+                .read()
+        };
+        if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
+            return Err("the System process's token field is not a pointer with a zero count");
+        }
+        let body = field as *mut TokenBody;
+        // SAFETY: `body` is the live System primary token object.
+        let ty = unsafe { object::type_of(body.cast()) };
+        if !core::ptr::eq(ty, &raw const object::TOKEN_TYPE) {
+            return Err("the System process's token is not a token object");
+        }
+        // SAFETY: `body` is verified `TOKEN_TYPE` and lives forever in the System process.
+        let body_ref = unsafe { &*body };
+        let token = body_ref.token();
+        if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
+            return Err("the System token's user is not S-1-5-18");
+        }
+        if token.token_type != nk_se::token::TokenType::Primary
+            || token.authentication_id != nk_se::token::SYSTEM_LUID
+            || token.session_id != 0
+        {
+            return Err("the System token is not the system logon's primary token");
+        }
+        if token.token_id < 1000 || token.modified_id <= token.token_id {
+            return Err("the System token was not given ids of its own");
+        }
+        // SAFETY: `body` is kept live by the System process.
+        let before = unsafe { references(body.cast()) };
+        let referenced = process::reference_primary_token();
+        // SAFETY: `body` is kept live by the System process.
+        let after = unsafe { references(body.cast()) };
+        if referenced != body || after != before + 1 {
+            return Err("referencing the primary token did not reference the System token");
+        }
+        // SAFETY: releases the reference taken by `reference_primary_token`.
+        unsafe { object::dereference(referenced.cast()) };
+        // Verify `adjust_groups` sizes and commits atomically under `defaults`,
+        // rolling back on `BufferTooSmall` and handling duplicate SIDs in one pass.
+        let dup = body_ref
+            .duplicate(nk_se::token::TokenType::Primary, 0, false)
+            .ok_or("failed to duplicate System token for adjust_groups test")?;
+        const IMMUTABLE_MASK: u32 = 0x1 | SE_GROUP_USE_FOR_DENY_ONLY | 0x20;
+        let target_sid = dup
+            .snapshot()
+            .groups
+            .iter()
+            .find(|g| {
+                (g.attributes & IMMUTABLE_MASK) == 0 && (g.attributes & SE_GROUP_ENABLED) != 0
+            })
+            .map(|g| g.sid.clone())
+            .ok_or("expected mutable enabled group in System token")?;
+        let exact_one = (8 + 16 + ((target_sid.len() + 3) & !3)) as u32;
+        match dup.adjust_groups(false, &[(target_sid.clone(), 0)], Some(8)) {
+            AdjustGroupsOutcome::BufferTooSmall(n) if n == exact_one => {}
+            _ => return Err("adjust_groups did not report exact BufferTooSmall size"),
+        }
+        if dup
+            .snapshot()
+            .groups
+            .iter()
+            .find(|g| g.sid == target_sid)
+            .is_none_or(|g| (g.attributes & SE_GROUP_ENABLED) == 0)
+        {
+            return Err("adjust_groups mutated group_attrs on BufferTooSmall");
+        }
+        // Duplicate disable of the same SID must size as 1 change (not 2)
+        // and succeed with `exact_one` capacity.
+        match dup.adjust_groups(
+            false,
+            &[(target_sid.clone(), 0), (target_sid.clone(), 0)],
+            Some(exact_one),
+        ) {
+            AdjustGroupsOutcome::Applied((prev, true), n) if prev.len() == 1 && n == exact_one => {}
+            _ => return Err("adjust_groups failed single-pass sizing on duplicate SID"),
         }
         Ok(())
     }
