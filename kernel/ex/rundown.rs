@@ -259,13 +259,13 @@ impl Drop for RundownRef<'_> {
     }
 }
 
-/// Owned RAII guard holding both an [`alloc::sync::Arc`] reference to `T` and
-/// one run-down protection reference on a [`Rundown`] field inside `T`.
+/// Owned RAII guard holding both a [`crate::mm::pool::PoolArc`] reference to
+/// `T` and one run-down protection reference on a [`Rundown`] field inside `T`.
 ///
-/// The rundown reference is always released before the `Arc<T>` is dropped.
+/// The rundown reference is always released before the `PoolArc<T>` is dropped.
 #[must_use = "dropping the guard immediately releases rundown protection"]
 pub struct ArcRundownGuard<T> {
-    owner: alloc::sync::Arc<T>,
+    owner: crate::mm::pool::PoolArc<T>,
     field: fn(&T) -> &Rundown,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
@@ -274,7 +274,10 @@ impl<T> ArcRundownGuard<T> {
     /// Try to acquire run-down protection on `field(&owner)`. Returns `None`
     /// once rundown has begun.
     #[inline]
-    pub fn try_acquire(owner: alloc::sync::Arc<T>, field: fn(&T) -> &Rundown) -> Option<Self> {
+    pub fn try_acquire(
+        owner: crate::mm::pool::PoolArc<T>,
+        field: fn(&T) -> &Rundown,
+    ) -> Option<Self> {
         (acquire(&field(&owner).0) != 0).then(|| {
             crate::ke::thread::guard_enter();
             Self {

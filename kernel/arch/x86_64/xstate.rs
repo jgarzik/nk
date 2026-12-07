@@ -13,9 +13,10 @@ use nk_ntabi::seh::x64::{XSTATE_CONFIGURATION, XSTATE_FEATURE};
 /// `OBJECT_BODY + size_of::<Thread>()` below `mm::pool::LARGE_MIN` with full
 /// 16-entry lock-tracking stacks).
 pub const MAX_AREA_SIZE: usize = 896;
-/// Inline buffer size in `Thread` so any 16-byte-aligned struct contains a
-/// 64-byte-aligned `MAX_AREA_SIZE`-byte save area.
-pub const AREA_BUF_SIZE: usize = MAX_AREA_SIZE + 64;
+/// Inline buffer size in `Thread` so any 16-byte-aligned field contains a
+/// 64-byte-aligned `MAX_AREA_SIZE`-byte save area (a 16-byte-aligned pointer
+/// needs at most 48 bytes to reach the next 64-byte boundary).
+pub const AREA_BUF_SIZE: usize = MAX_AREA_SIZE + 48;
 
 const INITIAL_FPCSR: u16 = 0x027F;
 const INITIAL_MXCSR: u32 = 0x1F80;

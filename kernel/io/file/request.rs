@@ -9,26 +9,51 @@ use super::{
 };
 use crate::ke;
 use crate::ke::seh::Guard;
-use crate::mm::pool;
-use crate::ob::object::ObRef;
+use crate::mm::pool::{self, PoolBox};
+use crate::ob::object::{ObRef, Opaque};
 use crate::ob::{handle, object};
 use crate::svc::capture::{PreviousMode, Requestor};
-use alloc::boxed::Box;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
+const TAG_IO_WAIT: u32 = u32::from_le_bytes(*b"IoWt");
+
 /// What the requestor keeps while its request is on its way: where the
 /// results go, and what is signalled when they are there.
+///
+/// Held inside `PoolBox<Opaque<Waiting>>` so moving [`Pending`] while an
+/// in-flight driver writes `UserIosb`/`UserEvent` never violates `Box`
+/// `noalias` uniqueness, and pool exhaustion fails cleanly with `NoMemory`.
+#[repr(C)]
 struct Waiting {
     iosb: IO_STATUS_BLOCK,
     done: KEVENT,
 }
 
+impl Waiting {
+    fn try_new() -> Result<PoolBox<Opaque<Self>>, IoError> {
+        // SAFETY: an all-zero `KEVENT` is a valid placeholder initialized by
+        // `ke::wait::init_event_raw` before any use.
+        let done: KEVENT = unsafe { core::mem::zeroed() };
+        PoolBox::try_new(
+            TAG_IO_WAIT,
+            Opaque::new(Self {
+                iosb: IO_STATUS_BLOCK {
+                    Status: STATUS_PENDING,
+                    Information: 0,
+                },
+                done,
+            }),
+        )
+        .map_err(|_| IoError::NoMemory)
+    }
+}
+
 /// A request that has been sent. It may be complete already.
 pub struct Pending {
     irp: *mut IRP,
-    waiting: Box<Waiting>,
+    waiting: PoolBox<Opaque<Waiting>>,
     dispatch_status: NTSTATUS,
     /// The file object, if the request holds a reference to it: one
     /// made through a handle does, until it has been waited for.
@@ -92,14 +117,16 @@ impl Pending {
         self.wait_inner(false)
     }
 
-    fn wait_inner(mut self, for_create: bool) -> Result<IoResult, IoError> {
-        let done = &raw mut self.waiting.done;
+    fn wait_inner(self, for_create: bool) -> Result<IoResult, IoError> {
+        let waiting_ptr = Opaque::as_ptr(&*self.waiting);
         let completed;
         let returned_before_complete;
+        let iosb;
         // SAFETY: the event lives in `self.waiting` until this returns;
         // the IRP is the requestor's to free once it has completed, and
         // the file object's reference the request's to give up then.
         unsafe {
+            let done = &raw mut (*waiting_ptr).done;
             returned_before_complete =
                 self.dispatch_status != STATUS_PENDING && ke::wait::read_state_event_raw(done) == 0;
             if returned_before_complete && for_create {
@@ -142,11 +169,14 @@ impl Pending {
             if !self.held.is_null() {
                 object::dereference(self.held.cast());
             }
+            // The completion event has signalled and the IRP is freed; no
+            // driver can write `iosb` after this point.
+            iosb = (&raw const (*waiting_ptr).iosb).read();
         }
         if self.dispatch_status == STATUS_PENDING {
             return Ok(IoResult {
-                status: self.waiting.iosb.Status,
-                information: self.waiting.iosb.Information,
+                status: iosb.Status,
+                information: iosb.Information,
             });
         }
         if !returned_before_complete && self.dispatch_status != completed {
@@ -157,7 +187,7 @@ impl Pending {
         }
         Ok(IoResult {
             status: self.dispatch_status,
-            information: self.waiting.iosb.Information,
+            information: iosb.Information,
         })
     }
 }
@@ -167,13 +197,18 @@ impl Pending {
 ///
 /// If an exception unwinds the dispatch routine, the request is still
 /// its driver's: the IRP, and the block of results and event the IRP
-/// points to, are left where they are.
+/// points to, are left where they are. On allocation failure before send,
+/// discards `irp` and returns `Err(IoError::NoMemory)`.
 ///
 /// # Safety
 /// `irp` must be a fresh IRP from [`request`] whose next stack location
 /// is set up. Whatever buffers it names stay valid until the returned
 /// request has been waited for.
-pub(super) unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: PreviousMode) -> Pending {
+pub(super) unsafe fn start(
+    file: *mut FILE_OBJECT,
+    irp: *mut IRP,
+    mode: PreviousMode,
+) -> Result<Pending, IoError> {
     // SAFETY: per the contract.
     unsafe { start_with_iosb(file, irp, mode, 0) }
 }
@@ -188,27 +223,26 @@ unsafe fn start_with_iosb(
     irp: *mut IRP,
     mode: PreviousMode,
     caller_iosb: usize,
-) -> Pending {
-    // SAFETY: an all-zero event is a valid value (integers and null
-    // pointers); it is initialised properly just below.
-    let done: KEVENT = unsafe { core::mem::zeroed() };
-    let mut waiting = Box::new(Waiting {
-        iosb: IO_STATUS_BLOCK {
-            Status: STATUS_PENDING,
-            Information: 0,
-        },
-        done,
-    });
-    // SAFETY: per the contract; the boxed results and event stay where
-    // they are until `Pending::wait` has seen the request complete.
+) -> Result<Pending, IoError> {
+    let waiting = match Waiting::try_new() {
+        Ok(w) => w,
+        Err(e) => {
+            // SAFETY: `irp` has not been handed to any driver yet.
+            unsafe { discard(irp) };
+            return Err(e);
+        }
+    };
+    let waiting_ptr = Opaque::as_ptr(&*waiting);
+    // SAFETY: per the contract; the pool-backed `Opaque<Waiting>` block stays
+    // at a fixed address until `Pending::wait` has seen the request complete.
     unsafe {
         ke::wait::init_event_raw(
-            &raw mut waiting.done,
+            &raw mut (*waiting_ptr).done,
             crate::ke::EventKind::Notification,
             false,
         );
-        (*irp).UserIosb = &raw mut waiting.iosb;
-        (*irp).UserEvent = &raw mut waiting.done;
+        (*irp).UserIosb = &raw mut (*waiting_ptr).iosb;
+        (*irp).UserEvent = &raw mut (*waiting_ptr).done;
         irp::requestor_keeps(irp);
         (*irp).RequestorMode = mode.as_i8();
         let cur_thread = ke::pcr::current_thread();
@@ -226,13 +260,13 @@ unsafe fn start_with_iosb(
             ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
                 irp::call_driver(device_object, irp, &Guard::Nothing)
             });
-        Pending {
+        Ok(Pending {
             irp,
             waiting,
             dispatch_status,
             held: core::ptr::null_mut(),
             user_mode: mode.is_user(),
-        }
+        })
     }
 }
 
@@ -242,7 +276,7 @@ unsafe fn start_with_iosb(
 /// As [`start`].
 pub(super) unsafe fn submit(file: *mut FILE_OBJECT, irp: *mut IRP) -> Result<IoResult, IoError> {
     // SAFETY: per the contract.
-    unsafe { start(file, irp, PreviousMode::Kernel) }.wait()
+    unsafe { start(file, irp, PreviousMode::Kernel) }?.wait()
 }
 
 /// A new IRP for a request on `file`, with its next location's function
@@ -349,10 +383,11 @@ unsafe fn send_referenced_with_iosb(
             unsafe { discard(irp) }
         })
     });
-    match built {
-        Ok(irp) => {
-            // SAFETY: per the contract.
-            let mut pending = unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) };
+    match built.and_then(|irp| {
+        // SAFETY: per the contract.
+        unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) }
+    }) {
+        Ok(mut pending) => {
             pending.held = file;
             Ok(pending)
         }
@@ -1326,8 +1361,9 @@ pub fn lock_control_as(
     key: u32,
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
-    let mut len_box = Box::new(length);
-    let len_ptr = (&raw mut *len_box) as u64;
+    let len_box =
+        PoolBox::try_new(TAG_IO_WAIT, Opaque::new(length)).map_err(|_| IoError::NoMemory)?;
+    let len_ptr = Opaque::as_ptr(&*len_box) as u64;
     // SAFETY: `len_box` stays alive until `wait()` finishes.
     unsafe {
         send(
