@@ -124,15 +124,18 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
         return;
     }
     let structure = block.cast::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>();
-    // SAFETY: a fresh zeroed block with room for the structure and the
-    // counted string behind it; `name` outlives the calls.
+    let string = structure.wrapping_add(1).cast::<UNICODE_STRING>();
+    // SAFETY: `string` lies inside the fresh zeroed pool block behind `structure`;
+    // `name` outlives the synchronous callbacks below.
     unsafe {
-        let string = structure.add(1).cast::<UNICODE_STRING>();
         string.write(UNICODE_STRING {
             Length: ((name.len() - 1) * 2) as u16,
             MaximumLength: (name.len() * 2) as u16,
             Buffer: name.as_mut_ptr(),
         });
+    }
+    // SAFETY: `structure` is a fresh zeroed block sized for `DEVICE_INTERFACE_CHANGE_NOTIFICATION`.
+    unsafe {
         structure.write(DEVICE_INTERFACE_CHANGE_NOTIFICATION {
             Version: 1,
             Size: size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>() as u16,
@@ -266,15 +269,14 @@ fn enqueue_event(event: NotifyEvent) {
             reason = "WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter immediately below"
         )]
         // SAFETY: plain C struct initialised immediately below.
-        let item = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(unsafe {
-            core::mem::zeroed::<nk_ntabi::ex::WORK_QUEUE_ITEM>()
-        }));
+        let mut work =
+            alloc::boxed::Box::new(unsafe { core::mem::zeroed::<nk_ntabi::ex::WORK_QUEUE_ITEM>() });
+        work.WorkerRoutine = crate::ke::seh::DriverFn::some(drain_queue);
+        let item = alloc::boxed::Box::into_raw(work);
+        // SAFETY: `item` is uniquely owned before queueing to the work queue.
+        unsafe { (*item).Parameter = item.cast() };
         // SAFETY: `item` stays allocated until `drain_queue` frees it.
-        unsafe {
-            (*item).WorkerRoutine = crate::ke::seh::DriverFn::some(drain_queue);
-            (*item).Parameter = item.cast();
-            crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
-        }
+        unsafe { crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE) };
     }
 }
 
@@ -518,8 +520,10 @@ struct Report {
 pub(crate) unsafe fn related_target(
     file: *mut nk_ntabi::io::FILE_OBJECT,
 ) -> Result<usize, NTSTATUS> {
-    // SAFETY: per the contract, `file` is an open file object whose related device is live.
-    let related = unsafe { super::node::Pdo::reference(crate::io::file::related_device(file)) };
+    // SAFETY: `file` is a live open `FILE_OBJECT` whose related device is valid.
+    let related_raw = unsafe { crate::io::file::related_device(file) };
+    // SAFETY: `related_raw` is a live `DEVICE_OBJECT` returned by `related_device`.
+    let related = unsafe { super::node::Pdo::reference(related_raw) };
     let reported =
         super::query::relations(&related, TARGET_DEVICE_RELATION)?.ok_or(STATUS_NOT_SUPPORTED)?;
     let first = reported.into_iter().next().ok_or(STATUS_NOT_SUPPORTED)?;
@@ -540,14 +544,9 @@ unsafe fn report(
     callback: usize,
     context: usize,
 ) -> Result<*mut u8, NTSTATUS> {
-    // SAFETY: per the contract; the header is read field by field.
-    let (event, size, name) = unsafe {
-        (
-            (&raw const (*notification).Event).read_unaligned(),
-            usize::from((&raw const (*notification).Size).read_unaligned()),
-            (&raw const (*notification).NameBufferOffset).read_unaligned(),
-        )
-    };
+    // SAFETY: `notification` is readable for at least its header (may be unaligned).
+    let hdr = unsafe { notification.read_unaligned() };
+    let (event, size, name) = (hdr.Event, usize::from(hdr.Size), hdr.NameBufferOffset);
     let predefined = [
         GUID_TARGET_DEVICE_QUERY_REMOVE,
         GUID_TARGET_DEVICE_REMOVE_CANCELLED,
@@ -564,28 +563,33 @@ unsafe fn report(
     if block.is_null() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // SAFETY: a fresh block with room for the report and the copy; the
-    // device is referenced until the report is delivered.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "embedded WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter immediately below"
+    )]
+    // SAFETY: plain C struct initialized immediately below.
+    let mut item: nk_ntabi::ex::WORK_QUEUE_ITEM = unsafe { core::mem::zeroed() };
+    item.WorkerRoutine = crate::ke::seh::DriverFn::some(deliver);
+    item.Parameter = block.cast();
+    // SAFETY: `device` is a live PDO referenced until `ReportGuard::drop`.
+    unsafe { object::reference(device.cast()) };
+    let record = block.cast::<Report>();
+    // SAFETY: `record` points to the fresh `Report` prefix of `block`.
     unsafe {
-        object::reference(device.cast());
-        let record = block.cast::<Report>();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "embedded WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter below"
-        )]
         record.write(Report {
-            item: core::mem::zeroed(),
+            item,
             device: device as usize,
             callback,
             context,
         });
+    }
+    // SAFETY: `notification` is readable for `size` bytes and `block` has `size` trailing bytes.
+    unsafe {
         core::ptr::copy_nonoverlapping(
             notification.cast::<u8>(),
-            block.add(size_of::<Report>()),
+            block.wrapping_add(size_of::<Report>()),
             size,
         );
-        (*record).item.WorkerRoutine = crate::ke::seh::DriverFn::some(deliver);
-        (*record).item.Parameter = block.cast();
     }
     Ok(block)
 }
@@ -610,13 +614,12 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
     // SAFETY: per the contract.
     match unsafe { report(device, notification, callback, context) } {
         Ok(block) => {
-            // SAFETY: the block `report` made, its work item set up.
+            let item = block
+                .wrapping_add(core::mem::offset_of!(Report, item))
+                .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
+            // SAFETY: `block` holds an initialized `Report` whose work item stays alive until `deliver`.
             unsafe {
-                let record = block.cast::<Report>();
-                crate::ex::work::ExQueueWorkItem(
-                    &raw mut (*record).item,
-                    nk_ntabi::ex::DELAYED_WORK_QUEUE,
-                );
+                crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
             }
             STATUS_PENDING
         }
@@ -667,12 +670,10 @@ struct ReportGuard {
 
 impl Drop for ReportGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.device` holds the +1 OB reference taken in `report`
-        // and `self.block` is the uniquely owned pool allocation.
-        unsafe {
-            object::dereference(self.device as *mut u8);
-            pool::free(self.block).ok();
-        }
+        // SAFETY: `self.device` holds the +1 OB reference taken in `report`.
+        unsafe { object::dereference(self.device as *mut u8) };
+        // SAFETY: `self.block` is the uniquely owned pool allocation.
+        unsafe { pool::free(self.block) }.ok();
     }
 }
 
@@ -682,27 +683,29 @@ impl Drop for ReportGuard {
 /// `parameter` is the report's block.
 unsafe extern "C" fn deliver(parameter: *mut c_void) {
     let block = parameter.cast::<u8>();
-    // SAFETY: per the contract; `block` starts with a `Report` followed by the
-    // copied notification payload.
-    let (device, callback, context, copy) = unsafe {
-        let report = block.cast::<Report>();
-        (
-            (*report).device,
-            (*report).callback,
-            (*report).context,
-            block
-                .add(size_of::<Report>())
-                .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>(),
-        )
+    let (device, callback, context) = {
+        // SAFETY: `block` starts with an initialized `Report` owned by `deliver`.
+        let report = unsafe { &*block.cast::<Report>() };
+        (report.device, report.callback, report.context)
     };
+    let copy = block
+        .wrapping_add(size_of::<Report>())
+        .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>();
     let targets = REGISTRATIONS
         .lock()
         .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, device);
     let owner = (ReportGuard { block, device }, targets);
     seh::drop_on_unwind(owner, |(_, targets)| {
+        let file_slot = copy
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(
+                TARGET_DEVICE_CUSTOM_NOTIFICATION,
+                FileObject
+            ))
+            .cast::<*mut nk_ntabi::io::FILE_OBJECT>();
         for &(id, file) in targets {
-            // SAFETY: `copy` points into the live `ReportGuard` pool block.
-            unsafe { (&raw mut (*copy).FileObject).write_unaligned(file as *mut _) };
+            // SAFETY: `file_slot` points into the live `ReportGuard` pool block.
+            unsafe { file_slot.write_unaligned(file as *mut _) };
             call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.cast());
         }
         if callback != 0 {

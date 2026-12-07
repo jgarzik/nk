@@ -35,12 +35,11 @@ pub(crate) unsafe extern "C" fn IoInvalidateDeviceRelations(
     device: *mut DEVICE_OBJECT,
     relation: u32,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        crate::io::device::check(device, "IoInvalidateDeviceRelations");
-        if relation == BUS_RELATIONS || relation == SINGLE_BUS_RELATIONS {
-            engine::enumerate_later(device);
-        }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the driver.
+    unsafe { crate::io::device::check(device, "IoInvalidateDeviceRelations") };
+    if relation == BUS_RELATIONS || relation == SINGLE_BUS_RELATIONS {
+        // SAFETY: `device` passed validation above and is live.
+        unsafe { engine::enumerate_later(device) };
     }
 }
 
@@ -181,28 +180,31 @@ pub(crate) unsafe extern "C" fn IoGetDeviceProperty(
     buffer: *mut u8,
     result_length: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        result_length.write_unaligned(0);
-        if device.is_null() {
-            return STATUS_INVALID_DEVICE_REQUEST;
-        }
-        crate::io::device::check(device, "IoGetDeviceProperty");
-        let found = match node_of(device) {
-            Ok(found) => found,
-            Err(status) => return status,
-        };
-        if which > CONTAINER_ID || which == 4 {
-            return STATUS_INVALID_PARAMETER_2;
-        }
-        let Some(value) = property(&found, which) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        };
-        result_length.write_unaligned(value.len() as u32);
-        if value.len() > buffer_length as usize {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        buffer.copy_from_nonoverlapping(value.as_ptr(), value.len());
+    // SAFETY: `result_length` is a caller-supplied writable output pointer.
+    unsafe { result_length.write_unaligned(0) };
+    if device.is_null() {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
+    unsafe { crate::io::device::check(device, "IoGetDeviceProperty") };
+    let found = match node_of(device) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    if which > CONTAINER_ID || which == 4 {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    let Some(value) = property(&found, which) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    // SAFETY: `result_length` is a caller-supplied writable output pointer.
+    unsafe { result_length.write_unaligned(value.len() as u32) };
+    if value.len() > buffer_length as usize {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if !value.is_empty() {
+        // SAFETY: `buffer` is writable for at least `buffer_length >= value.len()` bytes.
+        unsafe { buffer.copy_from_nonoverlapping(value.as_ptr(), value.len()) };
     }
     STATUS_SUCCESS
 }
@@ -333,18 +335,8 @@ const DEVPROP_TYPE_EMPTY: u32 = 0;
 use registry::DEVPROP_REGISTRY_TYPE;
 
 /// The key of a device's property.
-///
-/// # Safety
-/// `key` points to a `DEVPROPKEY`.
-unsafe fn property_key(found: &Node, key: *const DEVPROPKEY) -> String {
-    // SAFETY: per the contract; a driver may pack the key.
-    let (fmtid, pid) = unsafe {
-        (
-            (&raw const (*key).fmtid).read_unaligned(),
-            (&raw const (*key).pid).read_unaligned(),
-        )
-    };
-    registry::property_key(&found.instance, &fmtid, pid)
+fn property_key(found: &Node, key: &DEVPROPKEY) -> String {
+    registry::property_key(&found.instance, &key.fmtid, key.pid)
 }
 
 /// [`IoSetDevicePropertyData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetdevicepropertydata):
@@ -375,35 +367,38 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
     size: u32,
     data: *const u8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        if device.is_null() {
-            return STATUS_INVALID_DEVICE_REQUEST;
-        }
-        crate::io::device::check(device, "IoSetDevicePropertyData");
-        let found = match node_of(device) {
-            Ok(found) => found,
-            Err(status) => return status,
-        };
-        if lcid != 0 || key.is_null() || (size != 0 && data.is_null()) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let path = property_key(&found, key);
-        if kind == DEVPROP_TYPE_EMPTY {
-            return match crate::cm::delete_tree(&path) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(status) => status,
-            };
-        }
-        let mut value = alloc::vec![0u8; size as usize];
-        data.copy_to_nonoverlapping(value.as_mut_ptr(), value.len());
-        match crate::cm::write_path(
-            &path,
-            &[("", DEVPROP_REGISTRY_TYPE | (kind & 0xFFFF), &value)],
-        ) {
+    if device.is_null() {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
+    unsafe { crate::io::device::check(device, "IoSetDevicePropertyData") };
+    let found = match node_of(device) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    if lcid != 0 || key.is_null() || (size != 0 && data.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
+    let key = unsafe { key.read_unaligned() };
+    let path = property_key(&found, &key);
+    if kind == DEVPROP_TYPE_EMPTY {
+        return match crate::cm::delete_tree(&path) {
             Ok(()) => STATUS_SUCCESS,
             Err(status) => status,
-        }
+        };
+    }
+    let mut value = alloc::vec![0u8; size as usize];
+    if !value.is_empty() {
+        // SAFETY: `data` is readable for `size` bytes per caller contract.
+        unsafe { data.copy_to_nonoverlapping(value.as_mut_ptr(), value.len()) };
+    }
+    match crate::cm::write_path(
+        &path,
+        &[("", DEVPROP_REGISTRY_TYPE | (kind & 0xFFFF), &value)],
+    ) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status,
     }
 }
 
@@ -433,41 +428,46 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
     required_size: *mut u32,
     kind: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let report = |length: u32, found: u32| {
-            if !required_size.is_null() {
-                required_size.write_unaligned(length);
-            }
-            if !kind.is_null() {
-                kind.write_unaligned(found);
-            }
-        };
-        if device.is_null() {
-            report(0, 0);
-            return STATUS_INVALID_DEVICE_REQUEST;
+    let report = |length: u32, found: u32| {
+        if !required_size.is_null() {
+            // SAFETY: `required_size` is a non-null caller output pointer.
+            unsafe { required_size.write_unaligned(length) };
         }
-        crate::io::device::check(device, "IoGetDevicePropertyData");
-        report(0, DEVPROP_TYPE_EMPTY);
-        let found = match node_of(device) {
-            Ok(found) => found,
-            Err(status) => return status,
-        };
-        if lcid != 0 || key.is_null() {
-            return STATUS_INVALID_PARAMETER;
+        if !kind.is_null() {
+            // SAFETY: `kind` is a non-null caller output pointer.
+            unsafe { kind.write_unaligned(found) };
         }
-        let (stored, value) = match crate::cm::read(&property_key(&found, key), "") {
-            Ok(set) => set,
-            Err(_) => match computed(&found, &*key) {
-                Some(derived) => derived,
-                None => return STATUS_OBJECT_NAME_NOT_FOUND,
-            },
-        };
-        report(value.len() as u32, stored & 0xFFFF);
-        if value.len() > size as usize {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        data.copy_from_nonoverlapping(value.as_ptr(), value.len());
+    };
+    if device.is_null() {
+        report(0, 0);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
+    unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
+    report(0, DEVPROP_TYPE_EMPTY);
+    let found = match node_of(device) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    if lcid != 0 || key.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
+    let key = unsafe { key.read_unaligned() };
+    let (stored, value) = match crate::cm::read(&property_key(&found, &key), "") {
+        Ok(set) => set,
+        Err(_) => match computed(&found, &key) {
+            Some(derived) => derived,
+            None => return STATUS_OBJECT_NAME_NOT_FOUND,
+        },
+    };
+    report(value.len() as u32, stored & 0xFFFF);
+    if value.len() > size as usize {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if !value.is_empty() {
+        // SAFETY: `data` is writable for at least `size >= value.len()` bytes.
+        unsafe { data.copy_from_nonoverlapping(value.as_ptr(), value.len()) };
     }
     STATUS_SUCCESS
 }
@@ -526,15 +526,20 @@ pub(super) fn computed(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)>
 /// # Safety
 /// `device` is a live device object.
 pub(crate) unsafe fn device_name(device: *mut DEVICE_OBJECT) -> Option<String> {
-    // SAFETY: per the contract; a named object's name is a counted
-    // string that stays while the object does.
-    let name = unsafe {
-        let info = crate::ob::object::name_info(device.cast());
-        if info.is_null() {
-            return None;
-        }
-        crate::rtl::copy_unicode(&raw const (*info).Name)
-    };
+    // SAFETY: `device` is a live `DEVICE_OBJECT` whose object header precedes its body.
+    let info = unsafe { crate::ob::object::name_info(device.cast()) };
+    if info.is_null() {
+        return None;
+    }
+    let name_ptr = info
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            nk_ntabi::ob::OBJECT_HEADER_NAME_INFO,
+            Name
+        ))
+        .cast();
+    // SAFETY: `info` is the live `OBJECT_HEADER_NAME_INFO` of `device`.
+    let name = unsafe { crate::rtl::copy_unicode(name_ptr) };
     (!name.is_empty()).then(|| format!("\\Device\\{}", String::from_utf16_lossy(&name)))
 }
 

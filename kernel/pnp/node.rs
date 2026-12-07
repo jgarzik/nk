@@ -327,25 +327,34 @@ pub(crate) fn insert(mut node: Node) -> Option<usize> {
         {
             return None;
         }
-        let visible = crate::mm::pool::alloc(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
+        let visible =
+            crate::mm::pool::alloc_zeroed(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
         if visible.is_null() {
             return None;
         }
-        // SAFETY: a fresh block of the structure's size; the parent's block
-        // is the tree's, changed only under its lock, which is held.
-        unsafe {
-            visible
-                .cast::<u8>()
-                .write_bytes(0, size_of::<DEVICE_NODE>());
-            (*visible).PhysicalDeviceObject = pdo_ptr;
+        {
+            // SAFETY: `visible` is a fresh zeroed `DEVICE_NODE` uniquely owned here.
+            let vis = unsafe { &mut *visible };
+            vis.PhysicalDeviceObject = pdo_ptr;
             if let Some(at) = above {
-                let up = tree[at].visible as *mut DEVICE_NODE;
-                (*visible).Parent = up;
-                match (*up).LastChild {
-                    last if last.is_null() => (*up).Child = visible,
-                    last => (*last).Sibling = visible,
+                vis.Parent = tree[at].visible as *mut DEVICE_NODE;
+            }
+        }
+        if let Some(at) = above {
+            let up_ptr = tree[at].visible as *mut DEVICE_NODE;
+            let prev_last = {
+                // SAFETY: `up_ptr` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
+                let up = unsafe { &mut *up_ptr };
+                let prev = up.LastChild;
+                if prev.is_null() {
+                    up.Child = visible;
                 }
-                (*up).LastChild = visible;
+                up.LastChild = visible;
+                prev
+            };
+            if !prev_last.is_null() {
+                // SAFETY: `prev_last` is a sibling `DEVICE_NODE` owned by `TREE` under its lock.
+                unsafe { (*prev_last).Sibling = visible };
             }
         }
         if let Some(at) = above {
@@ -388,16 +397,16 @@ pub(crate) fn remove(pdo: usize) -> Option<Node> {
                 .map_or(core::ptr::null_mut(), |n| n.visible as *mut DEVICE_NODE);
             tree[parent_idx].children.remove(pos);
             tree[parent_idx].children.shrink_to_fit();
-            // SAFETY: all `DEVICE_NODE` blocks are owned by `TREE` under its lock.
-            unsafe {
-                if before.is_null() {
-                    (*up).Child = after;
-                } else {
-                    (*before).Sibling = after;
-                }
-                if after.is_null() {
-                    (*up).LastChild = before;
-                }
+            if before.is_null() {
+                // SAFETY: `up` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
+                unsafe { (*up).Child = after };
+            } else {
+                // SAFETY: `before` is the preceding sibling's `DEVICE_NODE` owned by `TREE` under its lock.
+                unsafe { (*before).Sibling = after };
+            }
+            if after.is_null() {
+                // SAFETY: `up` is the parent's `DEVICE_NODE` owned by `TREE` under its lock.
+                unsafe { (*up).LastChild = before };
             }
         }
     }

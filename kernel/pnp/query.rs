@@ -99,42 +99,40 @@ fn text_of(bytes: &[u8], multi: bool) -> Option<Vec<u16>> {
 /// identifiers a list of them. `Ok(empty)` if no driver answers.
 pub(crate) fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
     crate::ke::irql::expect_passive("pnp::query::id");
-    // SAFETY: `pdo` is a live `DEVICE_OBJECT`, parameters are scalar, and a
-    // successful answer is a string from the pool, the manager's to free.
-    unsafe {
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_ID, query_id_parameters(kind));
-        if !nt_success(status) || information == 0 {
-            return if status == STATUS_NOT_SUPPORTED || nt_success(status) {
-                Ok(Vec::new())
-            } else {
-                Err(status)
-            };
-        }
-        let multi = matches!(kind, BUS_QUERY_HARDWARE_IDS | BUS_QUERY_COMPATIBLE_IDS);
-        let found = take(information)
-            .and_then(|bytes| text_of(&bytes, multi))
-            .ok_or(STATUS_PNP_INVALID_ID)?;
-        Ok(if multi {
-            nk_pnp::ids::multi_sz(&found)
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `query_id_parameters` is scalar.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_ID, query_id_parameters(kind)) };
+    if !nt_success(status) || information == 0 {
+        return if status == STATUS_NOT_SUPPORTED || nt_success(status) {
+            Ok(Vec::new())
         } else {
-            alloc::vec![String::from_utf16_lossy(&found)]
-        })
+            Err(status)
+        };
     }
+    let multi = matches!(kind, BUS_QUERY_HARDWARE_IDS | BUS_QUERY_COMPATIBLE_IDS);
+    // SAFETY: a successful `IRP_MN_QUERY_ID` answer is a pool string owned by the manager.
+    let found = unsafe { take(information) }
+        .and_then(|bytes| text_of(&bytes, multi))
+        .ok_or(STATUS_PNP_INVALID_ID)?;
+    Ok(if multi {
+        nk_pnp::ids::multi_sz(&found)
+    } else {
+        alloc::vec![String::from_utf16_lossy(&found)]
+    })
 }
 
 /// What the stack answers `IRP_MN_QUERY_DEVICE_TEXT` with, if anything.
 pub(crate) fn text(pdo: &Pdo, kind: u32) -> Option<String> {
     crate::ke::irql::expect_passive("pnp::query::text");
-    // SAFETY: as in `id`.
-    unsafe {
-        let parameters = query_device_text_parameters(kind, LOCALE);
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters);
-        if !nt_success(status) || information == 0 {
-            return None;
-        }
-        let found = text_of(&take(information)?, false)?;
-        Some(String::from_utf16_lossy(&found))
+    let parameters = query_device_text_parameters(kind, LOCALE);
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `parameters` is scalar.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters) };
+    if !nt_success(status) || information == 0 {
+        return None;
     }
+    // SAFETY: a successful `IRP_MN_QUERY_DEVICE_TEXT` answer is a pool string owned by the manager.
+    let bytes = unsafe { take(information) }?;
+    let found = text_of(&bytes, false)?;
+    Some(String::from_utf16_lossy(&found))
 }
 
 /// The capabilities the stack of `pdo` states: its flags, `Address`
@@ -149,26 +147,28 @@ pub(crate) fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
     if block.is_null() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // SAFETY: a fresh block of that size, freed below; the request has
-    // completed when `pnp` returns.
-    unsafe {
-        (&raw mut (*block).Size).write(size_of::<DEVICE_CAPABILITIES>() as u16);
-        (&raw mut (*block).Version).write(1);
-        (&raw mut (*block).Address).write(u32::MAX);
-        (&raw mut (*block).UINumber).write(u32::MAX);
-        let parameters = device_capabilities_parameters(block as u64);
-        let (status, _) = pnp(pdo, IRP_MN_QUERY_CAPABILITIES, parameters);
-        let answer = (
-            (&raw const (*block).Flags).read(),
-            (&raw const (*block).Address).read(),
-            (&raw const (*block).UINumber).read(),
-        );
-        pool::free(block.cast()).ok();
-        if nt_success(status) || status == STATUS_NOT_SUPPORTED {
-            Ok(answer)
-        } else {
-            Err(status)
-        }
+    {
+        // SAFETY: `block` is a fresh, zeroed, uniquely owned `DEVICE_CAPABILITIES`.
+        let caps = unsafe { &mut *block };
+        caps.Size = size_of::<DEVICE_CAPABILITIES>() as u16;
+        caps.Version = 1;
+        caps.Address = u32::MAX;
+        caps.UINumber = u32::MAX;
+    }
+    let parameters = device_capabilities_parameters(block as u64);
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `block` stays allocated until `pnp` returns.
+    let (status, _) = unsafe { pnp(pdo, IRP_MN_QUERY_CAPABILITIES, parameters) };
+    let answer = {
+        // SAFETY: the synchronous IRP completed; `block` is again uniquely owned.
+        let caps = unsafe { &*block };
+        (caps.Flags, caps.Address, caps.UINumber)
+    };
+    // SAFETY: `block` is uniquely owned and no longer referenced.
+    unsafe { pool::free(block.cast()) }.ok();
+    if nt_success(status) || status == STATUS_NOT_SUPPORTED {
+        Ok(answer)
+    } else {
+        Err(status)
     }
 }
 
@@ -177,20 +177,19 @@ pub(crate) fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
 /// the bus number).
 pub(crate) fn bus_information(pdo: &Pdo) -> Option<super::node::BusInformation> {
     crate::ke::irql::expect_passive("pnp::query::bus_information");
-    // SAFETY: a successful answer is a structure from the pool.
-    unsafe {
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_BUS_INFORMATION, [0; 4]);
-        if !nt_success(status) || information == 0 {
-            return None;
-        }
-        let bytes = take(information)?;
-        let bytes = bytes.get(..24)?;
-        Some(super::node::BusInformation {
-            bus_type: bytes[..16].try_into().ok()?,
-            legacy_bus_type: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
-            bus_number: u32::from_le_bytes(bytes[20..].try_into().ok()?),
-        })
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and parameters are zeroed.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_BUS_INFORMATION, [0; 4]) };
+    if !nt_success(status) || information == 0 {
+        return None;
     }
+    // SAFETY: a successful `IRP_MN_QUERY_BUS_INFORMATION` answer is a pool block owned by the manager.
+    let bytes = unsafe { take(information) }?;
+    let bytes = bytes.get(..24)?;
+    Some(super::node::BusInformation {
+        bus_type: bytes[..16].try_into().ok()?,
+        legacy_bus_type: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+        bus_number: u32::from_le_bytes(bytes[20..].try_into().ok()?),
+    })
 }
 
 #[cfg(feature = "selftest")]
@@ -211,32 +210,30 @@ pub(crate) unsafe fn resource_list_at(address: usize) -> Option<Vec<u8>> {
 /// is not a list.
 pub(crate) fn requirements(pdo: &Pdo) -> Vec<u8> {
     crate::ke::irql::expect_passive("pnp::query::requirements");
-    // SAFETY: a successful answer is a list from the pool.
-    unsafe {
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_RESOURCE_REQUIREMENTS, [0; 4]);
-        if !nt_success(status) || information == 0 {
-            return Vec::new();
-        }
-        take(information)
-            .and_then(|bytes| Requirements::in_block(&bytes).map(<[u8]>::to_vec))
-            .unwrap_or_default()
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and parameters are zeroed.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_RESOURCE_REQUIREMENTS, [0; 4]) };
+    if !nt_success(status) || information == 0 {
+        return Vec::new();
     }
+    // SAFETY: a successful `IRP_MN_QUERY_RESOURCE_REQUIREMENTS` answer is a pool block owned by the manager.
+    unsafe { take(information) }
+        .and_then(|bytes| Requirements::in_block(&bytes).map(<[u8]>::to_vec))
+        .unwrap_or_default()
 }
 
 /// What the stack answers `IRP_MN_QUERY_RESOURCES` with (the device's
 /// boot configuration), as bytes; empty if it has none.
 pub(crate) fn resources(pdo: &Pdo) -> Vec<u8> {
     crate::ke::irql::expect_passive("pnp::query::resources");
-    // SAFETY: a successful answer is a list from the pool.
-    unsafe {
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_RESOURCES, [0; 4]);
-        if !nt_success(status) || information == 0 {
-            return Vec::new();
-        }
-        take(information)
-            .and_then(|bytes| ResourceList::parse(&bytes).map(|(_, used)| bytes[..used].to_vec()))
-            .unwrap_or_default()
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and parameters are zeroed.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_RESOURCES, [0; 4]) };
+    if !nt_success(status) || information == 0 {
+        return Vec::new();
     }
+    // SAFETY: a successful `IRP_MN_QUERY_RESOURCES` answer is a pool block owned by the manager.
+    unsafe { take(information) }
+        .and_then(|bytes| ResourceList::parse(&bytes).map(|(_, used)| bytes[..used].to_vec()))
+        .unwrap_or_default()
 }
 
 /// Have the stack filter `list`, the device's requirements
@@ -262,30 +259,31 @@ pub(crate) fn filtered(pdo: &Pdo, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
     let start = (!sent.is_null()).then_some((STATUS_SUCCESS, sent as usize));
     // SAFETY: `pdo` owns a live `DEVICE_OBJECT`; `sent` is a fresh pool block
     // whose ownership transfers per `IRP_MN_FILTER_RESOURCE_REQUIREMENTS`.
-    unsafe {
-        let (status, information) = send_synchronous(
+    let (status, information) = unsafe {
+        send_synchronous(
             pdo.as_ptr(),
             IRP_MJ_PNP,
             IRP_MN_FILTER_RESOURCE_REQUIREMENTS,
             filter_resource_requirements_parameters(sent as u64),
             start,
-        );
-        if information == 0 {
-            // No list is left: the device requires nothing.
-            return if nt_success(status) || status == STATUS_NOT_SUPPORTED {
-                Ok(Vec::new())
-            } else {
-                Err(status)
-            };
-        }
-        let bytes = take(information);
-        if !nt_success(status) && status != STATUS_NOT_SUPPORTED {
-            return Err(status);
-        }
-        bytes
-            .and_then(|bytes| Requirements::in_block(&bytes).map(<[u8]>::to_vec))
-            .ok_or(STATUS_INVALID_PARAMETER)
+        )
+    };
+    if information == 0 {
+        // No list is left: the device requires nothing.
+        return if nt_success(status) || status == STATUS_NOT_SUPPORTED {
+            Ok(Vec::new())
+        } else {
+            Err(status)
+        };
     }
+    // SAFETY: `information` is the pool-allocated requirements list returned by the stack.
+    let bytes = unsafe { take(information) };
+    if !nt_success(status) && status != STATUS_NOT_SUPPORTED {
+        return Err(status);
+    }
+    bytes
+        .and_then(|bytes| Requirements::in_block(&bytes).map(<[u8]>::to_vec))
+        .ok_or(STATUS_INVALID_PARAMETER)
 }
 
 /// The devices the stack of `pdo` reports for `relation`, each adopted into an
@@ -293,44 +291,42 @@ pub(crate) fn filtered(pdo: &Pdo, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
 /// `Ok(None)` if no driver answers.
 pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NTSTATUS> {
     crate::ke::irql::expect_passive("pnp::query::relations");
-    // SAFETY: a successful answer is a `DEVICE_RELATIONS` from the pool whose
-    // entries carry one OB reference per reported `DEVICE_OBJECT`.
-    unsafe {
-        let parameters = query_device_relations_parameters(relation);
-        let (status, information) = pnp(pdo, IRP_MN_QUERY_DEVICE_RELATIONS, parameters);
-        if status == STATUS_NOT_SUPPORTED {
-            return Ok(None);
-        }
-        if !nt_success(status) {
-            return Err(status);
-        }
-        if information == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        let bytes = take(information).ok_or(STATUS_INVALID_PARAMETER)?;
-        // The count, padded to a pointer, then that many pointers: as
-        // many as the block holds.
-        let count = bytes
-            .get(..4)
-            .map(|count| u32::from_le_bytes(count.try_into().unwrap()) as usize)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
-        let objects = bytes.get(8..).unwrap_or(&[]).as_chunks::<8>().0;
-        if count > objects.len() {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(count)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        for object in &objects[..count] {
-            let ptr = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
-                usize::from_le_bytes(*object),
-            );
-            if !ptr.is_null() {
-                out.push(Pdo::adopt(ptr));
-            }
-        }
-        Ok(Some(out))
+    let parameters = query_device_relations_parameters(relation);
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `parameters` is scalar.
+    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_DEVICE_RELATIONS, parameters) };
+    if status == STATUS_NOT_SUPPORTED {
+        return Ok(None);
     }
+    if !nt_success(status) {
+        return Err(status);
+    }
+    if information == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    // SAFETY: a successful `IRP_MN_QUERY_DEVICE_RELATIONS` answer is a pool `DEVICE_RELATIONS`.
+    let bytes = unsafe { take(information) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    // The count, padded to a pointer, then that many pointers: as
+    // many as the block holds.
+    let count = bytes
+        .get(..4)
+        .map(|count| u32::from_le_bytes(count.try_into().unwrap()) as usize)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let objects = bytes.get(8..).unwrap_or(&[]).as_chunks::<8>().0;
+    if count > objects.len() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    for object in &objects[..count] {
+        let ptr =
+            core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(usize::from_le_bytes(*object));
+        if !ptr.is_null() {
+            // SAFETY: each entry in `DEVICE_RELATIONS` carries one OB reference for the manager.
+            out.push(unsafe { Pdo::adopt(ptr) });
+        }
+    }
+    Ok(Some(out))
 }
 
 /// `PNP_DEVICE_STATE` bits.
@@ -358,15 +354,14 @@ pub(crate) fn pci_interrupt_pin(pdo: &Pdo) -> Option<u8> {
     if block.is_null() {
         return None;
     }
-    // SAFETY: `block` is a live 4-byte pool allocation freed after the synchronous
-    // request completes.
-    unsafe {
-        let params = read_write_config_parameters(PCI_WHICHSPACE_CONFIG, block as u64, 0x3D, 1);
-        let (status, info) = pnp(pdo, IRP_MN_READ_CONFIG, params);
-        let pin = block.read();
-        pool::free(block).ok();
-        (nt_success(status) && info >= 1 && (1..=4).contains(&pin)).then_some(pin)
-    }
+    let params = read_write_config_parameters(PCI_WHICHSPACE_CONFIG, block as u64, 0x3D, 1);
+    // SAFETY: `pdo` is live and `block` stays allocated until `pnp` completes.
+    let (status, info) = unsafe { pnp(pdo, IRP_MN_READ_CONFIG, params) };
+    // SAFETY: the synchronous IRP completed; `block` is a live 4-byte allocation.
+    let pin = unsafe { block.read() };
+    // SAFETY: `block` is uniquely owned and no longer referenced.
+    unsafe { pool::free(block) }.ok();
+    (nt_success(status) && info >= 1 && (1..=4).contains(&pin)).then_some(pin)
 }
 
 /// Send an ACPI evaluation IOCTL (`IOCTL_ACPI_EVAL_METHOD` or

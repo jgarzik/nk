@@ -1016,15 +1016,16 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
     }
     for (at, (name, driver)) in drivers.iter().enumerate() {
         kprintln!("pnp: {}: AddDevice of {name}", found.instance);
-        // SAFETY: a running driver's object and its extension; the
-        // routine is the driver's `AddDevice`, called at
-        // `PASSIVE_LEVEL` from a system thread with the driver object
-        // and the physical device object, as Windows calls it.
-        let status = unsafe {
-            let add = (*(**driver).DriverExtension).AddDevice;
-            if add.is_null() {
-                STATUS_NOT_SUPPORTED
-            } else {
+        // SAFETY: `driver` is a live driver object whose `DriverExtension` is valid.
+        let ext = unsafe { (**driver).DriverExtension };
+        // SAFETY: `ext` is the live `DRIVER_EXTENSION` of `driver`.
+        let add = unsafe { (*ext).AddDevice };
+        let status = if add.is_null() {
+            STATUS_NOT_SUPPORTED
+        } else {
+            // SAFETY: `add` is the driver's `AddDevice` routine, invoked at
+            // `PASSIVE_LEVEL` from a system thread with the driver object and PDO.
+            unsafe {
                 seh::call_base(
                     add as usize,
                     [driver.addr(), pdo_addr, 0, 0],
@@ -1551,12 +1552,11 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
     let parameters = start_device_parameters(raw.0 as u64, translated.0 as u64);
     // From here the device's drivers may register it with the runtime
     // power framework, as on Windows (`PnpStartDevice`).
+    // SAFETY: `pdo` owns a live OB reference to the PDO.
+    unsafe { crate::po::fx::prepare_device(pdo.as_ptr()) };
     // SAFETY: `pdo` owns a live OB reference to the PDO; `raw` and `translated`
     // stay alive until `query::pnp` completes.
-    let (status, _) = unsafe {
-        crate::po::fx::prepare_device(pdo.as_ptr());
-        query::pnp(pdo, IRP_MN_START_DEVICE, parameters)
-    };
+    let (status, _) = unsafe { query::pnp(pdo, IRP_MN_START_DEVICE, parameters) };
     if !nt_success(status) {
         return give_up(
             eng,
@@ -1674,9 +1674,7 @@ fn enumerate(eng: &EngineHeld, pdo: &Pdo) {
             continue;
         };
         // SAFETY: `child_ptr` is a live device object now pinned by the tree.
-        unsafe {
-            (&raw mut (*(*child_ptr).DeviceObjectExtension).DeviceNode).write(address as PVOID);
-        }
+        unsafe { super::root::set_device_node(child_ptr, address as PVOID) };
     }
     for child in change.gone {
         if let Some(child_pdo) = node::find_pdo(child) {
@@ -1811,9 +1809,7 @@ fn finish_remove_subtree(eng: &EngineHeld, pdo: &Pdo) -> bool {
     registry::clear_allocation(&found.instance);
     // SAFETY: `pdo` owns a live OB reference; clearing `DeviceNode` before
     // removing the node from `TREE`.
-    unsafe {
-        (&raw mut (*(*device).DeviceObjectExtension).DeviceNode).write(core::ptr::null_mut());
-    }
+    unsafe { super::root::set_device_node(device, core::ptr::null_mut()) };
     let _removed = node::remove(pdo_addr);
     if found.reported && found.delete_reported {
         // SAFETY: `pdo` is a live reported device object now out of the tree.
@@ -1875,19 +1871,30 @@ pub(crate) unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
 /// `pdo` is a live device object.
 pub(crate) unsafe fn stack_drivers(pdo: *mut DEVICE_OBJECT) -> Vec<String> {
     let mut names = Vec::new();
-    // SAFETY: per the contract. Each device of the stack is referenced
-    // while its driver's name is read; the chain up is read under the
-    // device database lock by `IoGetAttachedDeviceReference` only for
-    // the top, so the walk goes down from there.
-    unsafe {
-        let top = ObRef::adopt(device::IoGetAttachedDeviceReference(pdo).cast());
-        let mut at = top.cast::<DEVICE_OBJECT>();
-        while !at.is_null() {
-            let driver = (*at).DriverObject;
-            let name = crate::rtl::copy_unicode(&raw const (*driver).DriverName);
-            names.push(String::from_utf16_lossy(&name));
-            at = (*(*at).DeviceObjectExtension).AttachedTo;
-        }
+    // SAFETY: `pdo` is a live `DEVICE_OBJECT`; `IoGetAttachedDeviceReference`
+    // returns an owned +1 OB reference to the top of its stack.
+    let top_raw = unsafe { device::IoGetAttachedDeviceReference(pdo) };
+    // SAFETY: `top_raw` carries the +1 reference returned above.
+    let top = unsafe { ObRef::adopt(top_raw.cast()) };
+    let mut at = top.cast::<DEVICE_OBJECT>();
+    while !at.is_null() {
+        // SAFETY: `at` is a live device in the referenced stack.
+        let dev = unsafe { device::DevPtr::from_raw(at) };
+        let driver = dev.driver_object();
+        let name_ptr = driver
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(
+                nk_ntabi::io::DRIVER_OBJECT,
+                DriverName
+            ))
+            .cast();
+        // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `at`.
+        let name = unsafe { crate::rtl::copy_unicode(name_ptr) };
+        names.push(String::from_utf16_lossy(&name));
+        // SAFETY: `at` is a live `DEVICE_OBJECT` with an initialized extension.
+        let ext = unsafe { (*at).DeviceObjectExtension };
+        // SAFETY: `ext` is the live `DEVOBJ_EXTENSION` of `at`.
+        at = unsafe { (*ext).AttachedTo };
     }
     names
 }

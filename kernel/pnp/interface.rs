@@ -76,17 +76,20 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
     reference: *const UNICODE_STRING,
     link_name: *mut UNICODE_STRING,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let (class, reference) = unsafe {
-        crate::io::device::check(device, "IoRegisterDeviceInterface");
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the driver.
+    unsafe { crate::io::device::check(device, "IoRegisterDeviceInterface") };
+    // SAFETY: `link_name` is a caller-supplied writable `UNICODE_STRING`.
+    unsafe {
         link_name.write_unaligned(UNICODE_STRING {
             Length: 0,
             MaximumLength: 0,
             Buffer: core::ptr::null_mut(),
         });
-        let reference = crate::rtl::copy_unicode(reference);
-        (class.read_unaligned(), String::from_utf16_lossy(&reference))
-    };
+    }
+    // SAFETY: `reference` is null or a caller-supplied `UNICODE_STRING`.
+    let reference = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(reference) });
+    // SAFETY: `class` points to a readable 16-byte GUID.
+    let class = unsafe { class.read_unaligned() };
     let Some(found) = node::get(device as usize) else {
         return STATUS_INVALID_DEVICE_REQUEST;
     };
@@ -132,10 +135,10 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: a fresh block of that many bytes; `link_name` is the
-    // caller's.
+    // SAFETY: `block` is a freshly allocated buffer of `bytes` bytes.
+    unsafe { block.copy_from_nonoverlapping(units.as_ptr().cast(), bytes) };
+    // SAFETY: `link_name` is a caller-supplied writable `UNICODE_STRING`.
     unsafe {
-        block.copy_from_nonoverlapping(units.as_ptr().cast(), bytes);
         link_name.write_unaligned(UNICODE_STRING {
             Length: (bytes - 2) as u16,
             MaximumLength: bytes as u16,
@@ -355,17 +358,16 @@ pub(crate) unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
     if lcid != 0 || key.is_null() || (size != 0 && data.is_null()) {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; a driver may pack the key.
-    let (link, fmtid, pid, value) = unsafe {
-        let mut value = alloc::vec![0u8; size as usize];
-        data.copy_to_nonoverlapping(value.as_mut_ptr(), value.len());
-        (
-            String::from_utf16_lossy(&crate::rtl::copy_unicode(link_name)),
-            (&raw const (*key).fmtid).read_unaligned(),
-            (&raw const (*key).pid).read_unaligned(),
-            value,
-        )
-    };
+    let mut value = alloc::vec![0u8; size as usize];
+    if !value.is_empty() {
+        // SAFETY: `data` is readable for `size` bytes per caller contract.
+        unsafe { data.copy_to_nonoverlapping(value.as_mut_ptr(), value.len()) };
+    }
+    // SAFETY: `link_name` points to a caller-supplied `UNICODE_STRING`.
+    let link = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(link_name) });
+    // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
+    let key = unsafe { key.read_unaligned() };
+    let (fmtid, pid) = (key.fmtid, key.pid);
     let known = INTERFACES
         .read()
         .iter()
@@ -447,11 +449,10 @@ pub(crate) unsafe extern "C" fn IoGetDeviceInterfaces(
     if buf.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `buf` is a freshly allocated block of `bytes` bytes.
-    unsafe {
-        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        symlink_list.write(buf);
-    }
+    // SAFETY: `buf` is a freshly allocated block of `units.len()` `u16` elements.
+    unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    // SAFETY: `symlink_list` is a non-null caller-supplied writable pointer.
+    unsafe { symlink_list.write(buf) };
     STATUS_SUCCESS
 }
 
