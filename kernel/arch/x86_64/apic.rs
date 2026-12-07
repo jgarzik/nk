@@ -13,7 +13,7 @@
 use super::{inb, outb};
 use crate::hal::platform;
 use crate::ke::interrupt;
-use crate::mm;
+use crate::mm::{self, io::Mmio};
 use nk_hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
 use nk_ke::BootOnce;
 
@@ -64,31 +64,32 @@ const MSR_X2APIC_SELF_IPI: u32 = 0x83F;
 #[derive(Clone, Copy)]
 enum Mode {
     X2Apic,
-    XApic(u64),
+    XApic(Mmio<'static>),
 }
 
 static MODE: BootOnce<Mode> = BootOnce::new();
 /// The APIC timer's counts per second, at the divisor NK uses.
 static TIMER_HZ: BootOnce<u64> = BootOnce::new();
 
-fn rdmsr(msr: u32) -> u64 {
+pub(super) fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: only called for APIC registers this processor implements.
+    // SAFETY: only called inside `arch::x86_64` for architectural MSRs this
+    // processor implements.
     unsafe {
         core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack));
     }
     u64::from(hi) << 32 | u64::from(lo)
 }
 
-fn wrmsr(msr: u32, value: u64) {
-    // SAFETY: as `rdmsr`; the values written are valid for the register.
+pub(super) fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: as `rdmsr`; values written are valid for the target MSR.
     unsafe {
         core::arch::asm!(
             "wrmsr",
             in("ecx") msr,
             in("eax") value as u32,
             in("edx") (value >> 32) as u32,
-            // Not `nomem`: x2APIC writes act as a compiler barrier.
+            // Not `nomem`: MSR writes act as a compiler barrier.
             options(nostack),
         );
     }
@@ -119,21 +120,14 @@ fn wrmsr_ordered(msr: u32, value: u64) {
 fn read(reg: u32) -> u32 {
     match *MODE.get() {
         Mode::X2Apic => rdmsr(x2apic_msr(reg)) as u32,
-        Mode::XApic(mmio) => {
-            // SAFETY: `mmio` is the APIC register page in the direct map;
-            // device registers are read with volatile accesses.
-            unsafe { ((mmio + u64::from(reg)) as *const u32).read_volatile() }
-        }
+        Mode::XApic(mmio) => mmio.read32(reg as usize),
     }
 }
 
 fn write(reg: u32, value: u32) {
     match *MODE.get() {
         Mode::X2Apic => wrmsr(x2apic_msr(reg), u64::from(value)),
-        Mode::XApic(mmio) => {
-            // SAFETY: as `read`.
-            unsafe { ((mmio + u64::from(reg)) as *mut u32).write_volatile(value) }
-        }
+        Mode::XApic(mmio) => mmio.write32(reg as usize, value),
     }
 }
 
@@ -145,9 +139,9 @@ pub fn init() -> Result<(), &'static str> {
     // arrive on vectors that mean something else.
     outb(0x21, 0xFF);
     outb(0xA1, 0xFF);
-    super::ioapic::init();
+    crate::hal::interrupt::init_line_controller();
 
-    let mmio = mm::phys_to_virt(platform.controllers.local_apic) as u64;
+    let lapic_va = mm::phys_to_virt(platform.controllers.local_apic);
     let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
     let has_x2apic = leaf1.ecx & (1 << 21) != 0;
     let hypervisor = leaf1.ecx & (1 << 31) != 0;
@@ -159,6 +153,10 @@ pub fn init() -> Result<(), &'static str> {
     MODE.init(if use_x2apic {
         Mode::X2Apic
     } else {
+        // SAFETY: `local_apic` is the MADT local APIC 4 KiB MMIO page in the
+        // permanent direct map.
+        let mmio = unsafe { Mmio::new(lapic_va, mm::PAGE_SIZE) }
+            .ok_or("invalid local APIC MMIO address")?;
         Mode::XApic(mmio)
     });
     init_cpu();
@@ -206,7 +204,7 @@ fn command(target: u32, command: u32) {
             u64::from(target) << 32 | u64::from(command),
         );
     } else {
-        let saved = interrupts_off();
+        let _irq = crate::arch::InterruptsOff::new();
         // Bit 12: the previous command is still being sent.
         while read(REG_ICR_LOW) & 1 << 12 != 0 {
             core::hint::spin_loop();
@@ -216,7 +214,6 @@ fn command(target: u32, command: u32) {
         while read(REG_ICR_LOW) & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
-        interrupts_restore(saved);
     }
 }
 
@@ -254,7 +251,7 @@ pub fn self_interrupt(vector: u32) {
     if matches!(*MODE.get(), Mode::X2Apic) {
         wrmsr_ordered(MSR_X2APIC_SELF_IPI, u64::from(vector));
     } else {
-        let saved = interrupts_off();
+        let _irq = crate::arch::InterruptsOff::new();
         while read(REG_ICR_LOW) & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
@@ -262,7 +259,6 @@ pub fn self_interrupt(vector: u32) {
         while read(REG_ICR_LOW) & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
-        interrupts_restore(saved);
     }
 }
 
@@ -285,9 +281,15 @@ pub fn interrupt(vector: u32) {
     interrupt::dispatch(vector, irql_of_vector(vector), || write(REG_EOI, 0));
 }
 
-pub fn enable_interrupts() {
-    // SAFETY: the IDT and the APIC are set up; interrupts above the
-    // current IRQL may now arrive. Not `nomem`: acts as compiler barrier.
+/// Unmask local processor interrupts (`sti`).
+///
+/// # Safety
+/// The caller must not be inside a critical section or holding any guard
+/// (such as `InterruptsOff` or a `PerCpu` exclusive borrow) whose soundness
+/// requires local interrupts to remain masked, and the IDT/APIC must be
+/// initialized.
+pub unsafe fn enable_interrupts() {
+    // SAFETY: per caller contract; not `nomem` so `sti` acts as a compiler barrier.
     unsafe { core::arch::asm!("sti", options(nostack)) };
 }
 
@@ -306,20 +308,19 @@ pub fn interrupts_enabled() -> bool {
 }
 
 /// Mask interrupts on this processor and return whether they were on,
-/// for [`interrupts_restore`]. Not `nomem`: what is done with them off
-/// stays between the two.
-pub fn interrupts_off() -> bool {
+/// for `arch::interrupts_off`.
+pub(in crate::arch) fn interrupts_off_raw() -> bool {
     let flags: u64;
     // SAFETY: reads RFLAGS through the stack, then masks interrupts.
     unsafe { core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags) };
     flags & (1 << 9) != 0
 }
 
-/// Undo [`interrupts_off`]: unmask interrupts if they were on.
-pub fn interrupts_restore(were_on: bool) {
+/// Undo `interrupts_off_raw`: unmask interrupts only if the witnessed
+/// `IrqMask` observed them enabled.
+pub(in crate::arch) fn interrupts_restore_raw(were_on: bool) {
     if were_on {
-        // SAFETY: interrupts were on before the matching
-        // `interrupts_off`.
+        // SAFETY: interrupts were on before the matching `interrupts_off`.
         unsafe { core::arch::asm!("sti", options(nostack)) };
     }
 }

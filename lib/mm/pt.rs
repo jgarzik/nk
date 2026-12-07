@@ -170,6 +170,11 @@ pub trait Arch {
     fn addr(&self, entry: u64) -> u64 {
         entry & 0x0000_FFFF_FFFF_F000
     }
+    /// Memory caching attribute encoded in a present leaf entry.
+    fn cache(&self, entry: u64) -> Cache;
+    /// Return a present leaf entry at `level` with its memory caching
+    /// attribute updated to `cache`.
+    fn set_cache(&self, entry: u64, level: u8, cache: Cache) -> u64;
 }
 
 pub struct X86_64;
@@ -258,6 +263,28 @@ impl Arch for X86_64 {
 
     fn clean(&self, entry: u64) -> u64 {
         entry & !(1 << 6)
+    }
+
+    fn cache(&self, entry: u64) -> Cache {
+        // Matches `leaf` + `IA32_PAT_VALUE`:
+        // PWT=0, PCD=0 => WB (`Cached`); PWT=1, PCD=0 => WC; PCD=1 => UC.
+        match (entry >> 3) & 3 {
+            0 => Cache::Cached,
+            1 => Cache::WriteCombine,
+            _ => Cache::Uncached,
+        }
+    }
+
+    fn set_cache(&self, entry: u64, level: u8, cache: Cache) -> u64 {
+        const PWT: u64 = 1 << 3;
+        const PCD: u64 = 1 << 4;
+        let pat_bit = if level == 0 { 1 << 7 } else { 1 << 12 };
+        let cleared = entry & !(PWT | PCD | pat_bit);
+        match cache {
+            Cache::Cached => cleared,
+            Cache::WriteCombine => cleared | PWT,
+            Cache::Uncached => cleared | PWT | PCD,
+        }
     }
 }
 
@@ -411,6 +438,33 @@ impl Arch for Aarch64 {
 
     fn disarm_write_watch(&self, entry: u64) -> u64 {
         entry & !((1 << 7) | crate::pte::ARM64_WW_BIT)
+    }
+
+    fn cache(&self, entry: u64) -> Cache {
+        let idx = ((entry >> 2) & 7) as u8;
+        if idx == self.mair_normal {
+            Cache::Cached
+        } else if idx == self.mair_device {
+            Cache::Uncached
+        } else {
+            Cache::WriteCombine
+        }
+    }
+
+    fn set_cache(&self, entry: u64, _level: u8, cache: Cache) -> u64 {
+        const ATTR_MASK: u64 = 7 << 2;
+        const SH_MASK: u64 = 3 << 8;
+        const SH_INNER: u64 = 3 << 8;
+        let (index, shareable) = match cache {
+            Cache::Cached => (self.mair_normal, true),
+            Cache::WriteCombine => (self.mair_wc, self.mair_wc != self.mair_device),
+            Cache::Uncached => (self.mair_device, false),
+        };
+        let mut e = (entry & !(ATTR_MASK | SH_MASK)) | (u64::from(index) << 2);
+        if shareable {
+            e |= SH_INNER;
+        }
+        e
     }
 }
 
@@ -586,6 +640,257 @@ pub fn leaf_table_for(
         };
     }
     Ok(table)
+}
+
+/// The memory caching attribute of the present mapping covering `va`, if any.
+pub fn lookup_cache(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Option<Cache> {
+    let mut table = root;
+    for l in (0..=3u8).rev() {
+        let e = mem.read(table, index(va, l));
+        if !arch.present(e) {
+            return None;
+        }
+        if l < 3 && arch.is_leaf(e, l) {
+            return Some(arch.cache(e));
+        }
+        table = arch.addr(e);
+    }
+    None
+}
+
+/// Split any 1 GiB or 2 MiB leaf entry covering `va` down to a 4 KiB leaf table,
+/// preserving exact translations and protections for every sibling page.
+/// Calls `on_publish` after populating each new child table and before installing
+/// its descriptor into the parent table. Returns `Ok(None)` if `va` is unmapped,
+/// or `Ok(Some((leaf_table_pa, did_split)))` on success.
+pub fn split_to_4k(
+    mem: &mut impl TableMem,
+    arch: &impl Arch,
+    root: u64,
+    va: u64,
+    mut on_publish: impl FnMut(),
+) -> Result<Option<(u64, bool)>, MapError> {
+    let mut table = root;
+    let mut split = false;
+    for l in (1..=3u8).rev() {
+        let idx = index(va, l);
+        let e = mem.read(table, idx);
+        if !arch.present(e) {
+            return Ok(None);
+        }
+        if l < 3 && arch.is_leaf(e, l) {
+            let child_level = l - 1;
+            let step = level_size(child_level);
+            let base_pa = arch.addr(e) & !(level_size(l) - 1);
+            let prot = Prot {
+                write: arch.writable(e),
+                exec: arch.executable(e),
+                user: arch.user(e),
+                cache: arch.cache(e),
+            };
+            let child = mem.alloc_table().ok_or(MapError::NoMemory)?;
+            let low_half = va >> 63 == 0;
+            for i in 0..512usize {
+                let mut child_entry = arch.leaf(base_pa + (i as u64) * step, child_level, prot);
+                if low_half {
+                    child_entry &= !arch.global_bit();
+                }
+                mem.write(child, i, child_entry);
+            }
+            on_publish();
+            mem.write(table, idx, arch.table_for(child, prot.user));
+            table = child;
+            split = true;
+        } else {
+            table = arch.addr(e);
+        }
+    }
+    Ok(Some((table, split)))
+}
+
+/// Update the memory caching attribute of the 4 KiB page at `va` to `cache`,
+/// splitting any enclosing 1 GiB or 2 MiB block mapping on demand.
+/// Returns `Ok(None)` if `va` is unmapped, else `Ok(Some((old_cache, did_split)))`.
+pub fn set_page_cache(
+    mem: &mut impl TableMem,
+    arch: &impl Arch,
+    root: u64,
+    va: u64,
+    cache: Cache,
+    on_publish: impl FnMut(),
+) -> Result<Option<(Cache, bool)>, MapError> {
+    if !va.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Unaligned);
+    }
+    let Some((leaf_table, did_split)) = split_to_4k(mem, arch, root, va, on_publish)? else {
+        return Ok(None);
+    };
+    let idx = index(va, 0);
+    let e = mem.read(leaf_table, idx);
+    if !arch.present(e) {
+        return Ok(None);
+    }
+    let old = arch.cache(e);
+    if old != cache {
+        mem.write(leaf_table, idx, arch.set_cache(e, 0, cache));
+    }
+    Ok(Some((old, did_split)))
+}
+
+/// Failure modes for [`CacheOverrides::acquire`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheOverrideError {
+    /// A frame in the range is already overridden with a different cache type
+    /// or reached the reference-count ceiling.
+    Conflict,
+    /// Allocation failure while reserving table storage.
+    NoMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheOverrideEntry {
+    pfn: u64,
+    cache: Cache,
+    refs: u32,
+}
+
+/// Fallible, refcounted table of active non-WB direct-map cache-attribute
+/// overrides on RAM frames.
+pub struct CacheOverrides {
+    entries: alloc::vec::Vec<CacheOverrideEntry>,
+}
+
+impl Default for CacheOverrides {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CacheOverrides {
+    pub const fn new() -> Self {
+        Self {
+            entries: alloc::vec::Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, pfn: u64) -> Option<Cache> {
+        let idx = self.entries.binary_search_by_key(&pfn, |e| e.pfn).ok()?;
+        Some(self.entries[idx].cache)
+    }
+
+    /// Acquire a `cache` override for `[first_pfn, first_pfn + pages)`.
+    /// Atomic on error: conflicts, OOM, or `on_activate` failure leave the
+    /// table unchanged and invoke `on_rollback(pfn)` for every frame that had
+    /// already been activated before the failure.
+    pub fn try_acquire<E>(
+        &mut self,
+        first_pfn: u64,
+        pages: usize,
+        cache: Cache,
+        mut on_activate: impl FnMut(u64) -> Result<(), E>,
+        mut on_rollback: impl FnMut(u64),
+    ) -> Result<bool, CacheOverrideError> {
+        if cache == Cache::Cached || pages == 0 {
+            return Ok(false);
+        }
+        let end = first_pfn
+            .checked_add(pages as u64)
+            .ok_or(CacheOverrideError::Conflict)?;
+        let mut new_entries = 0usize;
+        for pfn in first_pfn..end {
+            match self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
+                Ok(idx) => {
+                    let e = self.entries[idx];
+                    if e.cache != cache || e.refs == u32::MAX {
+                        return Err(CacheOverrideError::Conflict);
+                    }
+                }
+                Err(_) => new_entries += 1,
+            }
+        }
+        self.entries
+            .try_reserve(new_entries)
+            .map_err(|_| CacheOverrideError::NoMemory)?;
+        let mut any_activated = false;
+        let mut done = 0usize;
+        for pfn in first_pfn..end {
+            match self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
+                Ok(idx) => {
+                    self.entries[idx].refs += 1;
+                    done += 1;
+                }
+                Err(idx) => {
+                    if on_activate(pfn).is_err() {
+                        self.release(first_pfn, done, &mut on_rollback);
+                        return Err(CacheOverrideError::NoMemory);
+                    }
+                    self.entries.insert(
+                        idx,
+                        CacheOverrideEntry {
+                            pfn,
+                            cache,
+                            refs: 1,
+                        },
+                    );
+                    any_activated = true;
+                    done += 1;
+                }
+            }
+        }
+        Ok(any_activated)
+    }
+
+    /// Acquire a `cache` override with an infallible activation hook.
+    pub fn acquire(
+        &mut self,
+        first_pfn: u64,
+        pages: usize,
+        cache: Cache,
+        mut on_activate: impl FnMut(u64),
+    ) -> Result<(), CacheOverrideError> {
+        self.try_acquire(
+            first_pfn,
+            pages,
+            cache,
+            |pfn| {
+                on_activate(pfn);
+                Ok::<(), ()>(())
+            },
+            |_| {},
+        )?;
+        Ok(())
+    }
+
+    /// Release one reference for each frame in `[first_pfn, first_pfn + pages)`.
+    /// Calls `on_restore(pfn)` for each frame whose refcount reaches zero.
+    pub fn release(&mut self, first_pfn: u64, pages: usize, mut on_restore: impl FnMut(u64)) {
+        if pages == 0 {
+            return;
+        }
+        let end = first_pfn.saturating_add(pages as u64);
+        for pfn in first_pfn..end {
+            if let Ok(idx) = self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
+                if self.entries[idx].refs <= 1 {
+                    self.entries.remove(idx);
+                    on_restore(pfn);
+                } else {
+                    self.entries[idx].refs -= 1;
+                }
+            }
+        }
+    }
+
+    /// When empty with retained heap capacity, swap out the empty backing buffer
+    /// so the caller can drop it outside its spin lock.
+    pub fn take_empty(&mut self) -> Option<Self> {
+        (self.entries.is_empty() && self.entries.capacity() > 0).then(|| Self {
+            entries: core::mem::take(&mut self.entries),
+        })
+    }
 }
 
 /// Remove the 4 KiB mapping at `va`. Returns the physical page it mapped.
@@ -974,5 +1279,216 @@ mod tests {
         let a_disarmed = a.disarm_write_watch(a_armed);
         assert_eq!(a_disarmed, arw);
         assert!(a.writable(a_disarmed) && !a.is_write_watch_armed(a_disarmed));
+    }
+
+    #[test]
+    fn split_and_set_page_cache_on_huge_pages_both_arches() {
+        let arm = Aarch64 {
+            mair_normal: 0,
+            mair_wc: 2,
+            mair_device: 1,
+        };
+        let hhdm = 0xFFFF_8000_0000_0000u64;
+        let target_pa = 0x4020_3000u64; // inside 2nd GiB (1 GiB huge page)
+        let target_va = hhdm + target_pa;
+        let sibling_va = target_va + PAGE_SIZE;
+        let other_2m_va = hhdm + 0x4040_0000;
+
+        for is_arm in [false, true] {
+            let mut mem = Mem::default();
+            let root = mem.root();
+            let mut publishes = 0usize;
+
+            if is_arm {
+                map(
+                    &mut mem,
+                    &arm,
+                    root,
+                    hhdm + 0x4000_0000,
+                    0x4000_0000,
+                    2,
+                    Prot::RW,
+                )
+                .unwrap();
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, target_va),
+                    Some(Cache::Cached)
+                );
+                let res = set_page_cache(&mut mem, &arm, root, target_va, Cache::Uncached, || {
+                    publishes += 1;
+                });
+                assert_eq!(res, Ok(Some((Cache::Cached, true))));
+                assert_eq!(publishes, 2, "1 GiB -> 2 MiB -> 4 KiB splits twice");
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, target_va),
+                    Some(Cache::Uncached)
+                );
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, sibling_va),
+                    Some(Cache::Cached)
+                );
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, other_2m_va),
+                    Some(Cache::Cached)
+                );
+                assert_eq!(translate(&mem, &arm, root, target_va), Some(target_pa));
+                assert_eq!(
+                    translate(&mem, &arm, root, sibling_va),
+                    Some(target_pa + PAGE_SIZE)
+                );
+                assert_eq!(translate(&mem, &arm, root, other_2m_va), Some(0x4040_0000));
+
+                // Restore WB: already split, so `did_split == false` and no publish barrier needed.
+                let res = set_page_cache(&mut mem, &arm, root, target_va, Cache::Cached, || {
+                    publishes += 1;
+                });
+                assert_eq!(res, Ok(Some((Cache::Uncached, false))));
+                assert_eq!(publishes, 2);
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, target_va),
+                    Some(Cache::Cached)
+                );
+                // Also verify WriteCombine round-trip.
+                let res =
+                    set_page_cache(&mut mem, &arm, root, target_va, Cache::WriteCombine, || {});
+                assert_eq!(res, Ok(Some((Cache::Cached, false))));
+                assert_eq!(
+                    lookup_cache(&mem, &arm, root, target_va),
+                    Some(Cache::WriteCombine)
+                );
+            } else {
+                map(
+                    &mut mem,
+                    &X86_64,
+                    root,
+                    hhdm + 0x4000_0000,
+                    0x4000_0000,
+                    2,
+                    Prot::RW,
+                )
+                .unwrap();
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, target_va),
+                    Some(Cache::Cached)
+                );
+                let res =
+                    set_page_cache(&mut mem, &X86_64, root, target_va, Cache::Uncached, || {
+                        publishes += 1;
+                    });
+                assert_eq!(res, Ok(Some((Cache::Cached, true))));
+                assert_eq!(publishes, 2);
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, target_va),
+                    Some(Cache::Uncached)
+                );
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, sibling_va),
+                    Some(Cache::Cached)
+                );
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, other_2m_va),
+                    Some(Cache::Cached)
+                );
+                assert_eq!(translate(&mem, &X86_64, root, target_va), Some(target_pa));
+                assert_eq!(
+                    translate(&mem, &X86_64, root, sibling_va),
+                    Some(target_pa + PAGE_SIZE)
+                );
+                assert_eq!(
+                    translate(&mem, &X86_64, root, other_2m_va),
+                    Some(0x4040_0000)
+                );
+
+                let res = set_page_cache(
+                    &mut mem,
+                    &X86_64,
+                    root,
+                    target_va,
+                    Cache::WriteCombine,
+                    || {},
+                );
+                assert_eq!(res, Ok(Some((Cache::Uncached, false))));
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, target_va),
+                    Some(Cache::WriteCombine)
+                );
+
+                let res = set_page_cache(&mut mem, &X86_64, root, target_va, Cache::Cached, || {});
+                assert_eq!(res, Ok(Some((Cache::WriteCombine, false))));
+                assert_eq!(
+                    lookup_cache(&mem, &X86_64, root, target_va),
+                    Some(Cache::Cached)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_oom_leaves_huge_mapping_intact() {
+        let mut mem = Mem::default();
+        let root = mem.root();
+        let hhdm = 0xFFFF_8000_0000_0000u64;
+        map(&mut mem, &X86_64, root, hhdm, 0, 1, Prot::RW).unwrap();
+        // Exhaust table allocation before attempting 2 MiB -> 4 KiB split.
+        mem.limit = Some(mem.tables.len());
+        assert_eq!(
+            set_page_cache(
+                &mut mem,
+                &X86_64,
+                root,
+                hhdm + 0x3000,
+                Cache::Uncached,
+                || {}
+            ),
+            Err(MapError::NoMemory)
+        );
+        assert_eq!(translate(&mem, &X86_64, root, hhdm + 0x3000), Some(0x3000));
+        assert_eq!(
+            lookup_cache(&mem, &X86_64, root, hhdm + 0x3000),
+            Some(Cache::Cached)
+        );
+    }
+
+    #[test]
+    fn cache_overrides_refcounts_conflicts_and_cleanup() {
+        let mut table = CacheOverrides::new();
+        let mut activated = Vec::new();
+        table
+            .acquire(10, 3, Cache::Uncached, |pfn| activated.push(pfn))
+            .unwrap();
+        assert_eq!(activated, [10, 11, 12]);
+        assert_eq!(table.get(11), Some(Cache::Uncached));
+
+        // Overlapping same-type acquire only activates newly covered frames.
+        activated.clear();
+        table
+            .acquire(11, 3, Cache::Uncached, |pfn| activated.push(pfn))
+            .unwrap();
+        assert_eq!(activated, [13]);
+
+        // Conflicting type on any frame in the span fails atomically.
+        activated.clear();
+        assert_eq!(
+            table.acquire(12, 3, Cache::WriteCombine, |pfn| activated.push(pfn)),
+            Err(CacheOverrideError::Conflict)
+        );
+        assert!(activated.is_empty());
+        assert_eq!(table.get(14), None);
+
+        // Releasing first mapping restores only frame 10; 11..=13 remain active.
+        let mut restored = Vec::new();
+        table.release(10, 3, |pfn| restored.push(pfn));
+        assert_eq!(restored, [10]);
+        assert_eq!(table.get(10), None);
+        assert_eq!(table.get(11), Some(Cache::Uncached));
+        assert!(table.take_empty().is_none());
+
+        // Releasing second mapping restores 11..=13 and empties storage.
+        restored.clear();
+        table.release(11, 3, |pfn| restored.push(pfn));
+        assert_eq!(restored, [11, 12, 13]);
+        assert!(table.is_empty());
+        assert!(table.take_empty().is_some());
+        assert!(table.take_empty().is_none());
     }
 }

@@ -170,24 +170,26 @@ pub struct Thread {
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
     /// queue, used for anti-starvation aging boosts.
     ready_since: nk_ke::LockedCell<u64, ReadyLock>,
-    /// Per-thread stack of ranked passive `PushLock`s currently held by this
-    /// thread (unconditionally checked in all builds; touched strictly by the
-    /// running thread).
-    held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
-    /// Number of live thread-affine NK Rust RAII guards currently held on this
-    /// thread's stack.
-    live_guards: nk_ke::OwnerCell<u32, CurrentThread>,
-    /// Baseline of `live_guards` covered by the innermost enclosing SEH
-    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
-    unwind_covered: nk_ke::OwnerCell<u32, CurrentThread>,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread
     /// (`IRP.ThreadListEntry`), guarded at `Rank::ThreadIrps`.
     irp_list: SpinLock<ob::object::Opaque<nk_ntabi::ke::LIST_ENTRY>>,
+    /// Intrusive per-thread stack head of active `io::file::parse::OpenPacket`
+    /// frames on this thread's kernel stack (zero-lock, zero-allocation).
+    open_packet_head: nk_ke::OwnerCell<*const u8, CurrentThread>,
     /// Intrusive per-thread stack of raw `Arc<ShadowTable>` pins held by
     /// in-flight Win32k shadow syscalls on this thread (nodes live on the
     /// thread's kernel stack; accessed strictly by the running thread itself
     /// and drained in `exit()`).
     shadow_pin_head: core::cell::UnsafeCell<*mut ShadowPinNode>,
+    /// Per-thread lifecycle fields (`suspend_count`, `exit_status`,
+    /// `worker_factory`, lifecycle flags) accessed solely via
+    /// [`Self::with_object_state`] under this thread's own dispatcher
+    /// [`super::object::ObjectLock`].
+    object_state: core::cell::UnsafeCell<ThreadObjectState>,
+    /// Per-thread stack of ranked passive `PushLock`s currently held by this
+    /// thread (unconditionally checked in all builds; touched strictly by the
+    /// running thread).
+    held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
     /// Guards the thread's APC queues (`ke::apc`).
     apc: SpinLock<ApcLock>,
     /// Where the thread stands with respect to waiting.
@@ -200,11 +202,15 @@ pub struct Thread {
     /// initialized to `ES_CONTINUOUS` (`0x8000_0000`), accessed exclusively by
     /// the running thread itself.
     execution_state: nk_ke::OwnerCell<u32, CurrentThread>,
-    /// Per-thread lifecycle fields (`suspend_count`, `exit_status`,
-    /// `worker_factory`, lifecycle flags) accessed solely via
-    /// [`Self::with_object_state`] under this thread's own dispatcher
-    /// [`super::object::ObjectLock`].
-    object_state: core::cell::UnsafeCell<ThreadObjectState>,
+    /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
+    /// `FastMutexGuard`), which remain thread-affine across CPU migration.
+    apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
+    /// Number of live thread-affine NK Rust RAII guards currently held on this
+    /// thread's stack.
+    live_guards: nk_ke::OwnerCell<u16, CurrentThread>,
+    /// Baseline of `live_guards` covered by the innermost enclosing SEH
+    /// `Guard::Base` / `Guard::Undo` / `drop_on_unwind` frame.
+    unwind_covered: nk_ke::OwnerCell<u16, CurrentThread>,
     /// Still on its stack, though already marked as not running.
     // ATOMIC(protocol(Lock-Free Context Switch)): stack-in-use flag cleared by next thread after switch
     swap_busy: AtomicBool,
@@ -234,9 +240,6 @@ pub struct Thread {
     /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
     // ATOMIC(protocol(Lock-Free Context Switch)): cross-CPU termination latch checked on trap/wait boundaries
     terminating: AtomicBool,
-    /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
-    /// `FastMutexGuard`), which remain thread-affine across CPU migration.
-    apc_irql_stack: core::cell::UnsafeCell<nk_ke::IrqlStack<16>>,
 }
 
 // SAFETY: `Thread` is an OB-managed kernel object allocated in place at 16-byte
@@ -248,8 +251,9 @@ pub struct Thread {
 // (`wake_link`), or accessed strictly by the running thread itself (and read
 // once by `after_switch` after `STATE == TERMINATED` and `swap_busy == false`:
 // `segments_state`, `active_ef`, `callback_frame`, `pending_cb_return`,
-// `held_passive_ranks`, `live_guards`, `unwind_covered`, `shadow_pin_head`,
-// `execution_state`, `quantum`, `force_iret`, `apc_irql_stack`).
+// `held_passive_ranks`, `live_guards`, `unwind_covered`, `open_packet_head`,
+// `shadow_pin_head`, `execution_state`, `quantum`, `force_iret`,
+// `apc_irql_stack`).
 unsafe impl Send for Thread {}
 // SAFETY: per-field justification above; `&Thread` exposes only synchronized or
 // current-thread-verified operations.
@@ -865,6 +869,7 @@ pub struct ShadowPinNode {
 
 const _: () = {
     assert!(core::mem::offset_of!(Thread, object) == 0);
+    assert!(core::mem::offset_of!(Thread, xstate_buf).is_multiple_of(16));
     // Keep `OBJECT_BODY + size_of::<Thread>()` strictly below
     // `mm::pool::LARGE_MIN` (`4032` bytes) so thread objects stay in pool
     // arenas rather than consuming per-thread large-block physical frames.
@@ -1523,6 +1528,7 @@ fn allocate(
             live_guards: nk_ke::OwnerCell::new(0),
             unwind_covered: nk_ke::OwnerCell::new(0),
             irp_list: SpinLock::new(Rank::ThreadIrps, ob::object::Opaque::zeroed()),
+            open_packet_head: nk_ke::OwnerCell::new(core::ptr::null()),
             shadow_pin_head: core::cell::UnsafeCell::new(core::ptr::null_mut()),
             apc: SpinLock::new(Rank::Apc, ApcLock),
             wait: WaitRegister::new(),
@@ -1762,6 +1768,48 @@ pub unsafe fn swap_active_ef(ef: u64) -> u64 {
     };
     let irq = arch::InterruptsOff::new();
     me.thread().active_ef.replace(&irq, ef)
+}
+
+/// Opaque pointer to the current thread's intrusive `OpenPacket` stack head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OpenPacketHead(pub(crate) *const u8);
+
+impl OpenPacketHead {
+    pub const NULL: Self = Self(core::ptr::null());
+
+    #[inline]
+    pub const fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    #[inline]
+    pub fn addr(self) -> usize {
+        self.0.addr()
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *const u8 {
+        self.0
+    }
+}
+
+/// Read the current thread's intrusive `OpenPacket` stack head.
+pub fn open_packet_head() -> OpenPacketHead {
+    let Some(me) = CurrentThread::get() else {
+        return OpenPacketHead::NULL;
+    };
+    let irq = arch::InterruptsOff::new();
+    OpenPacketHead(me.thread().open_packet_head.get(&irq))
+}
+
+/// Replace the current thread's intrusive `OpenPacket` stack head, returning
+/// the previous head.
+pub fn swap_open_packet_head(head: OpenPacketHead) -> OpenPacketHead {
+    let Some(me) = CurrentThread::get() else {
+        return OpenPacketHead::NULL;
+    };
+    let irq = arch::InterruptsOff::new();
+    OpenPacketHead(me.thread().open_packet_head.replace(&irq, head.0))
 }
 
 /// Read the active syscall `KEXCEPTION_FRAME` pointer on the running thread.
@@ -2029,7 +2077,7 @@ pub(crate) fn live_guards() -> u32 {
         0
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        unsafe { (*me).live_guards.get(&irq) }
+        u32::from(unsafe { (*me).live_guards.get(&irq) })
     }
 }
 
@@ -2042,7 +2090,7 @@ pub(crate) fn unwind_covered() -> u32 {
         0
     } else {
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        unsafe { (*me).unwind_covered.get(&irq) }
+        u32::from(unsafe { (*me).unwind_covered.get(&irq) })
     }
 }
 
@@ -2054,8 +2102,9 @@ pub(crate) fn swap_unwind_covered(val: u32) -> u32 {
     if me.is_null() {
         0
     } else {
+        let val = u16::try_from(val).expect("Thread::unwind_covered overflow");
         // SAFETY: `me` is the live running `Thread` on this CPU with interrupts masked.
-        unsafe { (*me).unwind_covered.replace(&irq, val) }
+        u32::from(unsafe { (*me).unwind_covered.replace(&irq, val) })
     }
 }
 
@@ -2860,7 +2909,8 @@ extern "C" fn start() -> ! {
     }
     // `switch_to` masked interrupts across the context switch; unmask now that
     // `XSTATE` and per-CPU state are fully committed for this new thread.
-    arch::enable_interrupts();
+    // SAFETY: new thread entry holds no masked-IRQ guard.
+    unsafe { arch::enable_interrupts() };
     after_switch();
     super::apc::switched_in();
     // SAFETY: new thread starts execution at `PASSIVE_LEVEL` after initial switch-in.
@@ -3173,17 +3223,17 @@ pub fn idle_loop() -> ! {
         // slept through, so decide with interrupts off — but never spin
         // on `ready.lock()` with interrupts masked (a remote holder may be
         // preempted into an `IPI_LEVEL` broadcast waiting on this CPU).
-        arch::disable_interrupts();
+        let mask = arch::interrupts_off();
         if let Some(ready) = dispatcher.ready.try_lock() {
             let halt = ready.queues.highest().is_none()
                 && !dispatcher.switch_wanted.load(Ordering::Acquire);
             drop(ready);
             if halt {
-                arch::wait_for_interrupt();
+                arch::wait_for_interrupt(mask);
                 continue;
             }
         }
-        arch::enable_interrupts();
+        arch::interrupts_restore(mask);
     }
 }
 

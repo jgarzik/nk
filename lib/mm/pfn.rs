@@ -195,6 +195,16 @@ impl Pfn {
         self.original_pte
     }
 
+    /// The validated [`ProtoBacking`] for this frame if it is a prototype
+    /// section page (`flag::PROTOTYPE`), else `None`.
+    #[inline]
+    pub fn proto_backing(&self) -> Option<ProtoBacking> {
+        self.has(flag::PROTOTYPE).then_some(ProtoBacking {
+            pte: self.pte,
+            original_pte: self.original_pte,
+        })
+    }
+
     #[inline]
     pub const fn io(&self) -> u64 {
         self.io
@@ -627,19 +637,19 @@ impl<'a> PfnDb<'a> {
     }
 
     /// Peek the oldest frame on the `Modified` list without removing it:
-    /// returns `(pfn, pte, original_pte)` for the mapped-page writer.
-    pub fn first_modified(&self) -> Option<(u64, u64, u64)> {
+    /// returns `(pfn, backing)` for the mapped-page writer.
+    pub fn first_modified(&self) -> Option<(u64, ProtoBacking)> {
         let pfn = self.first(Location::Modified)?;
-        let e = self.get(pfn);
-        Some((pfn, e.pte, e.original_pte))
+        let backing = self.get(pfn).proto_backing()?;
+        Some((pfn, backing))
     }
 
     /// Peek the oldest frame on the `ModifiedNoWrite` list without removing it:
-    /// returns `(pfn, pte, original_pte)` for the pagefile-section swap writer.
-    pub fn first_modified_no_write(&self) -> Option<(u64, u64, u64)> {
+    /// returns `(pfn, backing)` for the pagefile-section swap writer.
+    pub fn first_modified_no_write(&self) -> Option<(u64, ProtoBacking)> {
         let pfn = self.first(Location::ModifiedNoWrite)?;
-        let e = self.get(pfn);
-        Some((pfn, e.pte, e.original_pte))
+        let backing = self.get(pfn).proto_backing()?;
+        Some((pfn, backing))
     }
 
     /// Move `pfn` from its current position on `Location::Modified` to the tail
@@ -667,10 +677,11 @@ impl<'a> PfnDb<'a> {
 
     /// The oldest standby frame, off its list, as [`Self::release`]
     /// gives it: the frame to reuse when the allocator has none free.
-    pub fn reclaim(&mut self) -> Option<(u64, u64, u64)> {
+    pub fn reclaim(&mut self) -> Option<(u64, ProtoBacking)> {
         let pfn = self.first(Location::Standby)?;
-        let (pte, original) = self.release(pfn).ok()?;
-        Some((pfn, pte, original))
+        let backing = self.get(pfn).proto_backing()?;
+        self.release(pfn).ok()?;
+        Some((pfn, backing))
     }
 
     /// Check every invariant: each list's links and count, and that a
@@ -865,14 +876,14 @@ mod tests {
         d.allocate(5, backing(0x5000, 0x405), false);
         d.unshare(5, false, true).unwrap();
         assert_eq!(order(&d, Location::Standby), [5, 1, 2, 3]);
-        assert_eq!(d.reclaim(), Some((5, 0x5000, 0x405)));
-        assert_eq!(d.reclaim(), Some((1, 0x1008, 0x401)));
+        assert_eq!(d.reclaim(), Some((5, backing(0x5000, 0x405))));
+        assert_eq!(d.reclaim(), Some((1, backing(0x1008, 0x401))));
         assert_eq!(*d.get(1), Pfn::FREE);
         // From the middle.
         assert_eq!(d.release(3), Ok((0x1018, 0x403)));
         assert_eq!(order(&d, Location::Standby), [2]);
         d.check().unwrap();
-        assert_eq!(d.reclaim(), Some((2, 0x1010, 0x402)));
+        assert_eq!(d.reclaim(), Some((2, backing(0x1010, 0x402))));
         assert_eq!(d.reclaim(), None);
         d.check().unwrap();
     }
@@ -968,9 +979,9 @@ mod tests {
         d.mark_modified(4);
         d.unshare(2, false, false).unwrap();
         d.unshare(4, false, false).unwrap();
-        assert_eq!(d.first_modified(), Some((2, 0x2000, 0x402)));
+        assert_eq!(d.first_modified(), Some((2, backing(0x2000, 0x402))));
         d.begin_write(2, true).unwrap();
-        assert_eq!(d.first_modified(), Some((4, 0x4000, 0x404)));
+        assert_eq!(d.first_modified(), Some((4, backing(0x4000, 0x404))));
         d.finish_write(2, false);
         assert_eq!(d.dereference(2, false, false), Ok(Some(Location::Standby)));
         d.check().unwrap();
@@ -999,7 +1010,7 @@ mod tests {
         assert_eq!(order(&d, Location::Modified), [1, 2, 3]);
         assert!(d.rotate_modified(1));
         assert_eq!(order(&d, Location::Modified), [2, 3, 1]);
-        assert_eq!(d.first_modified(), Some((2, 0x1010, 0x402)));
+        assert_eq!(d.first_modified(), Some((2, backing(0x1010, 0x402))));
         // Rotating a non-modified frame is a no-op returning false.
         assert!(!d.rotate_modified(0));
         d.check().unwrap();

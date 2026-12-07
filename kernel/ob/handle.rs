@@ -407,7 +407,7 @@ mod selftest_api {
     /// The object a handle names, with a new reference for the caller, if
     /// it is of type `ty` (or of any type, given none). For kernel mode:
     /// the handle's access is not looked at.
-    pub fn reference(handle: u64, ty: Option<*const ObjectType>) -> Result<ObRef, NTSTATUS> {
+    pub fn reference(handle: u64, ty: Option<&'static ObjectType>) -> Result<ObRef, NTSTATUS> {
         // SAFETY: selftest-only kernel handle lookup.
         let rq = unsafe { Requestor::kernel() };
         reference_for(handle, ty, 0, &rq).map(|(body, _)| body)
@@ -1019,12 +1019,20 @@ pub struct Information {
 /// granted access and attributes.
 pub fn reference_for(
     handle: u64,
-    ty: Option<*const ObjectType>,
+    ty: Option<&'static ObjectType>,
     desired: u32,
     rq: &Requestor<'_>,
 ) -> Result<(ObRef, Information), NTSTATUS> {
     // SAFETY: current process is live for the duration of the call.
-    unsafe { reference_in(current_process(), handle, ty, desired, rq) }
+    unsafe {
+        reference_in(
+            current_process(),
+            handle,
+            ty.map(core::ptr::from_ref),
+            desired,
+            rq,
+        )
+    }
 }
 
 mod sealed {
@@ -1499,10 +1507,17 @@ pub unsafe extern "C" fn ObReferenceObjectByHandle(
     handle_information: *mut [u32; 2],
 ) -> NTSTATUS {
     let wanted = (!object_type.is_null()).then_some(object_type);
-    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    match reference_for(handle.as_u64(), wanted, desired_access, &unsafe {
-        Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode))
-    }) {
+    // SAFETY: current process is live for the call and `access_mode` is the
+    // caller-supplied `KPROCESSOR_MODE`.
+    match unsafe {
+        reference_in(
+            current_process(),
+            handle.as_u64(),
+            wanted,
+            desired_access,
+            &Requestor::from_mode(crate::svc::capture::PreviousMode::from_raw(access_mode)),
+        )
+    } {
         Ok((body, information)) => {
             let mut attributes = 0;
             if information.attributes.inherit {
@@ -1957,7 +1972,7 @@ mod embedded_tests {
             // The other is reached through its handle after the pointer is
             // given up.
             object::dereference(long.cast());
-            let by_handle = reference(handle, Some(&raw const object::THREAD_TYPE))
+            let by_handle = reference(handle, Some(&object::THREAD_TYPE))
                 .map_err(|_| "a handle to a thread did not give it back")?;
             if by_handle.body() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
                 return Err("a thread could not be waited for through its handle");

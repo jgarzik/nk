@@ -440,8 +440,13 @@ pub(crate) fn open_io_completion(
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    let (found, granted) =
-        ob::open_by_name_typed::<IoCompletion>(root, &name, oa_attrs, desired_access, rq)?;
+    let (found, granted) = ob::open_by_name_typed::<IoCompletion>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &name,
+        oa_attrs,
+        desired_access,
+        rq,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &found,

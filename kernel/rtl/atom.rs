@@ -10,9 +10,11 @@
 #![allow(non_snake_case)]
 
 use crate::ex::pushlock::PushLock;
-use alloc::boxed::Box;
+use crate::mm::pool::PoolBox;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+
+const TAG_ATOM: u32 = u32::from_le_bytes(*b"RtAt");
 use nk_ntabi::status::*;
 use nk_rtl::atom::{
     ATOM_FLAG_PINNED, AddError, AtomTable as CoreAtomTable, DeleteResult, MAX_ATOM_CHARS,
@@ -24,18 +26,25 @@ struct AtomTable {
     inner: PushLock<CoreAtomTable>,
 }
 
-fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
+/// Read a NUL-terminated UTF-16 string up to `MAX_ATOM_CHARS` units.
+///
+/// # Safety
+/// `ptr` is null or points to a NUL-terminated UTF-16 string readable up to
+/// `MAX_ATOM_CHARS + 1` units.
+unsafe fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
     if ptr.is_null() {
         return None;
     }
     let mut out = Vec::new();
     for i in 0..=MAX_ATOM_CHARS {
-        // SAFETY: caller provides a NUL-terminated UTF-16 string.
+        // SAFETY: per caller contract, `ptr` is a readable NUL-terminated UTF-16 string.
         let ch = unsafe { ptr.add(i).read_unaligned() };
         if ch == 0 {
             return Some(out);
         }
-        out.push(ch);
+        if crate::rt::try_push(&mut out, ch).is_err() {
+            return None;
+        }
     }
     None
 }
@@ -62,7 +71,8 @@ pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16
         }
         return 1;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: `atom_name` is a non-integer pointer per `RtlGetIntegerAtom` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return 0;
     };
     let Some(val) = parse_integer_atom_str(&name) else {
@@ -81,7 +91,7 @@ pub unsafe extern "C" fn RtlGetIntegerAtom(atom_name: *const u16, atom: *mut u16
 /// `atom_table_handle` is readable and writable.
 pub unsafe extern "C" fn RtlCreateAtomTableEx(
     _number_of_buckets: u32,
-    _tag: u32,
+    tag: u32,
     atom_table_handle: *mut *mut c_void,
 ) -> NTSTATUS {
     if atom_table_handle.is_null() {
@@ -91,13 +101,18 @@ pub unsafe extern "C" fn RtlCreateAtomTableEx(
     if !unsafe { atom_table_handle.read_unaligned() }.is_null() {
         return STATUS_SUCCESS;
     }
-    let table = Box::new(AtomTable {
-        inner: PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::AtomTable,
-            CoreAtomTable::new(),
-        ),
-    });
-    let ptr = Box::into_raw(table).cast::<c_void>();
+    let Ok(table) = PoolBox::try_new(
+        if tag != 0 { tag } else { TAG_ATOM },
+        AtomTable {
+            inner: PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::AtomTable,
+                CoreAtomTable::new(),
+            ),
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let ptr = table.into_raw().cast::<c_void>();
     // SAFETY: per the contract.
     unsafe { atom_table_handle.write_unaligned(ptr) };
     STATUS_SUCCESS
@@ -124,8 +139,8 @@ pub unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> 
     if atom_table_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: allocated with `Box::into_raw` in `RtlCreateAtomTableEx`.
-    drop(unsafe { Box::from_raw(atom_table_handle.cast::<AtomTable>()) });
+    // SAFETY: allocated with `PoolBox::into_raw` in `RtlCreateAtomTableEx`.
+    drop(unsafe { PoolBox::from_raw(atom_table_handle.cast::<AtomTable>()) });
     STATUS_SUCCESS
 }
 
@@ -151,7 +166,8 @@ pub unsafe extern "C" fn RtlAddAtomToAtomTableEx(
         }
         return STATUS_SUCCESS;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: per `RtlAddAtomToAtomTableEx` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -204,7 +220,8 @@ pub unsafe extern "C" fn RtlLookupAtomInAtomTable(
         }
         return STATUS_SUCCESS;
     }
-    let Some(name) = read_wstr(atom_name) else {
+    // SAFETY: per `RtlLookupAtomInAtomTable` contract.
+    let Some(name) = (unsafe { read_wstr(atom_name) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     if name.is_empty() {

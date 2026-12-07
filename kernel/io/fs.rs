@@ -18,13 +18,15 @@
 
 use super::{device, irp};
 use crate::ke::{self, Rank, SpinLock};
+use crate::mm::pool::PoolArc;
 use crate::ob::object::{self, ObRef};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{DEVICE_TO_VERIFY, MISC_FLAG_SYSTEM_THREAD, MISC_FLAGS, TOP_LEVEL_IRP};
+
+const TAG_FS_NOTIFY: u32 = u32::from_le_bytes(*b"IoFn");
 
 /// Registered file-system registration-change callback entry with
 /// `ex::rundown::Rundown` protection so `IoUnregisterFsRegistrationChange`
@@ -45,7 +47,7 @@ struct Database {
     changes: u32,
     shut_down: bool,
     /// Entries registered via `IoRegisterFsRegistrationChangeMountAware`.
-    notifications: Vec<Arc<FsNotification>>,
+    notifications: Vec<PoolArc<FsNotification>>,
 }
 
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
@@ -131,7 +133,7 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         }
         for entry in &database.notifications {
             if let Some(guard) =
-                crate::ex::rundown::ArcRundownGuard::try_acquire(Arc::clone(entry), |e| &e.rundown)
+                crate::ex::rundown::ArcRundownGuard::try_acquire(entry.clone(), |e| &e.rundown)
             {
                 out.push(Some(guard));
             }
@@ -179,14 +181,23 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     if driver.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let entry = Arc::new(FsNotification {
-        driver: driver.addr(),
-        callback: routine as *const () as usize,
-        rundown: crate::ex::rundown::Rundown::new(),
-    });
+    let Ok(entry) = PoolArc::try_new(
+        TAG_FS_NOTIFY,
+        FsNotification {
+            driver: driver.addr(),
+            callback: routine as *const () as usize,
+            rundown: crate::ex::rundown::Rundown::new(),
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
-        if database.notifications.try_reserve(1).is_err() {
+        let total_devs: usize = database.queues.iter().map(Vec::len).sum();
+        let mut devs = Vec::new();
+        if database.notifications.try_reserve(1).is_err()
+            || devs.try_reserve_exact(total_devs).is_err()
+        {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         // Hold a reference on `driver` while the registration is active so
@@ -195,7 +206,6 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
         unsafe { object::reference(driver.cast()) };
         database.notifications.push(entry);
-        let mut devs = Vec::new();
         for q in &database.queues {
             for &addr in q {
                 let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);

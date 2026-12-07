@@ -9,6 +9,7 @@
 use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
 use super::platform;
 use crate::arch;
+use crate::mm::io::IoMapping;
 use core::ffi::c_void;
 use nk_acpi::{PM_REGISTERS, RegisterSpace};
 use nk_ke::BootOnce;
@@ -17,18 +18,16 @@ use nk_ntabi::status::{
     STATUS_SUCCESS,
 };
 
-/// How a block is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Port,
-    Memory,
+/// How an ACPI fixed-hardware register block is reached.
+enum Target {
+    Port(u16),
+    Memory(IoMapping),
 }
 
-/// One register block: how it is reached, where (a port, or the address
-/// its memory is mapped at), the size of an access, and total mapped length.
+/// One register block: how it is reached (I/O port base or owned device
+/// mapping), the size of an access, and total mapped length.
 struct Block {
-    kind: Kind,
-    base: usize,
+    target: Target,
     access: u32,
     length: u32,
 }
@@ -43,8 +42,8 @@ pub fn init() {
         for (slot, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(&fadt)) {
             let Some(register) = register else { continue };
             let mapped_len = register.length.max(8);
-            let (kind, base) = match register.space {
-                RegisterSpace::Port(port) => (Kind::Port, usize::from(port)),
+            let target = match register.space {
+                RegisterSpace::Port(port) => Target::Port(port),
                 RegisterSpace::Memory(at) => {
                     let protection = nk_mm::protect::Protection {
                         access: true,
@@ -52,16 +51,15 @@ pub fn init() {
                         exec: false,
                         cache: nk_mm::pt::Cache::Uncached,
                     };
-                    // Mapped for good: the block is the machine's.
-                    match crate::mm::io::map_physical(at, mapped_len as usize, protection) {
-                        Some(mapped) => (Kind::Memory, mapped.addr()),
+                    // SAFETY: ACPI FADT describes this fixed-hardware MMIO block.
+                    match unsafe { IoMapping::map_device(at, mapped_len as usize, protection) } {
+                        Some(mapping) => Target::Memory(mapping),
                         None => continue,
                     }
                 }
             };
             let _ = slot.try_init(Block {
-                kind,
-                base,
+                target,
                 access: register.access,
                 length: mapped_len,
             });
@@ -102,35 +100,85 @@ pub extern "C" fn HalAcpiPmRegisterAvailable(register: i32) -> NTSTATUS {
 }
 
 /// One access of the block's size, `offset` bytes into it.
-///
-/// # Safety
-/// The block is the machine's ACPI hardware, and the caller the ACPI
-/// driver, whose registers these are.
-unsafe fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
+fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
     let size = block.access;
-    let base = block.base + offset as usize;
-    // SAFETY: per the contract; a mapped block is device memory mapped
-    // in `init`, read and written with volatile accesses of its size.
-    unsafe {
-        if block.kind == Kind::Port {
-            match write {
-                Some(value) => {
-                    arch::port_write(base as u16, size, value);
-                    0
+    match &block.target {
+        Target::Port(base) => {
+            let port = base.wrapping_add(offset as u16);
+            // SAFETY: FADT-verified ACPI fixed-hardware I/O port block.
+            unsafe {
+                match write {
+                    Some(value) => {
+                        arch::port_write(port, size, value);
+                        0
+                    }
+                    None => arch::port_read(port, size).unwrap_or(0),
                 }
-                None => arch::port_read(base as u16, size).unwrap_or(0),
             }
-        } else {
-            let at = base as *mut u8;
+        }
+        Target::Memory(mapping) => {
+            let mmio = mapping.mmio();
+            let off = offset as usize;
             match (size, write) {
-                (1, Some(value)) => at.write_volatile(value as u8),
-                (2, Some(value)) => at.cast::<u16>().write_volatile(value as u16),
-                (_, Some(value)) => at.cast::<u32>().write_volatile(value),
-                (1, None) => return u32::from(at.read_volatile()),
-                (2, None) => return u32::from(at.cast::<u16>().read_volatile()),
-                (_, None) => return at.cast::<u32>().read_volatile(),
+                (1, Some(value)) => mmio.write8(off, value as u8),
+                (2, Some(value)) => mmio.write16(off, value as u16),
+                (_, Some(value)) => mmio.write32(off, value),
+                (1, None) => return u32::from(mmio.read8(off)),
+                (2, None) => return u32::from(mmio.read16(off)),
+                (_, None) => return mmio.read32(off),
             }
             0
+        }
+    }
+}
+
+/// Write `sleep_bits` (preserving bits outside `slp_typ_mask`) to PM1a_CNT
+/// (`index == 0`) or PM1b_CNT (`index == 1`), reusing the mapped PM1 control
+/// block when available so shutdown never synthesizes raw MMIO pointers.
+pub(super) fn write_s5_control(
+    index: usize,
+    reg: nk_acpi::PmRegister,
+    slp_typ_mask: u16,
+    sleep_bits: u16,
+) {
+    // In `nk_acpi::pm_registers`, PM1a_CNT is block 1 and PM1b_CNT is block 4.
+    if let Some(&block_idx) = [1, 4].get(index)
+        && let Some(block) = BLOCKS.get(block_idx).and_then(|s| s.try_get())
+        && block.length >= 2
+    {
+        match &block.target {
+            Target::Memory(mapping) => {
+                let mmio = mapping.mmio();
+                let cur = mmio.read16(0);
+                mmio.write16(0, (cur & !slp_typ_mask) | sleep_bits);
+                return;
+            }
+            Target::Port(port) => {
+                // SAFETY: FADT-verified ACPI PM1 control port.
+                unsafe {
+                    let cur = arch::port_read(*port, 2).unwrap_or(0) as u16;
+                    arch::port_write(*port, 2, u32::from((cur & !slp_typ_mask) | sleep_bits));
+                }
+                return;
+            }
+        }
+    }
+    match reg.space {
+        RegisterSpace::Port(port) => {
+            // SAFETY: firmware-described ACPI PM1 control port.
+            unsafe {
+                let cur = arch::port_read(port, 2).unwrap_or(0) as u16;
+                arch::port_write(port, 2, u32::from((cur & !slp_typ_mask) | sleep_bits));
+            }
+        }
+        RegisterSpace::Memory(pa) => {
+            if let Some(base) = crate::mm::try_phys_to_virt(pa)
+                // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
+                && let Some(mmio) = unsafe { crate::mm::io::Mmio::new(base, 2) }
+            {
+                let cur = mmio.read16(0);
+                mmio.write16(0, (cur & !slp_typ_mask) | sleep_bits);
+            }
         }
     }
 }
@@ -162,10 +210,10 @@ pub unsafe extern "C" fn HalAcpiPmRegisterRead(
     if offset.checked_add(size).is_none_or(|end| end > block_len) {
         return STATUS_INVALID_PARAMETER;
     }
+    let value = access(block, offset, None).to_le_bytes();
     // SAFETY: the caller's buffer, of at least the access size; `[offset, offset + size)`
     // lies within the mapped block length.
     unsafe {
-        let value = access(block, offset, None).to_le_bytes();
         core::ptr::copy_nonoverlapping(value.as_ptr(), buffer, size as usize);
         if !returned.is_null() {
             returned.write_unaligned(size);
@@ -201,10 +249,11 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
     // SAFETY: the caller's buffer, of at least the access size.
     unsafe {
         core::ptr::copy_nonoverlapping(buffer, value.as_mut_ptr(), size as usize);
-        access(block, offset, Some(u32::from_le_bytes(value)));
-        if !returned.is_null() {
-            returned.write_unaligned(size);
-        }
+    }
+    access(block, offset, Some(u32::from_le_bytes(value)));
+    if !returned.is_null() {
+        // SAFETY: per caller contract, `returned` is writable when non-null.
+        unsafe { returned.write_unaligned(size) };
     }
     STATUS_SUCCESS
 }

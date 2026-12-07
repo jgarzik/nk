@@ -87,6 +87,7 @@ const MOVED: usize = 8;
 
 struct State {
     vectors: InterruptVectors,
+    controller: arch::LineController,
     entries: [Option<Entry>; VECTORS],
     /// Lines the interrupt arbiter moved: the vector a translation gave
     /// out, which stays taken, and the vector the line raises now.
@@ -109,10 +110,17 @@ static STATE: SpinLock<State> = SpinLock::new(
     Rank::InterruptRouting,
     State {
         vectors: InterruptVectors::new(),
+        controller: arch::LineController::new(),
         entries: [None; VECTORS],
         moved: [None; MOVED],
     },
 );
+
+/// Initialize the architecture's device interrupt line controller (I/O APICs
+/// or GICv3 distributor) inside [`STATE`] once MADT parsing has run.
+pub(crate) fn init_line_controller() {
+    STATE.lock().controller.init();
+}
 
 /// What picks a vector's processor: vectors given out one after another
 /// differ in it, whether they differ by one or by sixteen.
@@ -161,7 +169,10 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
                 state.vectors.release(vector, 1);
                 return Err(STATUS_INVALID_PARAMETER);
             };
-            if !arch::line_route(line, vector, level, usize::from(processor)) {
+            if !state
+                .controller
+                .line_route(line, vector, level, usize::from(processor))
+            {
                 state.vectors.release(vector, 1);
                 return Err(STATUS_NO_SUCH_DEVICE);
             }
@@ -293,7 +304,7 @@ pub fn release(vector: u32) {
         return;
     }
     if let Some(line) = head.info.line {
-        arch::line_enable(line.gsi, false);
+        state.controller.line_enable(line.gsi, false);
     }
     for v in first..first + count {
         state.entries[v as usize] = None;
@@ -374,7 +385,10 @@ pub fn assign_line(line: Line, vector: u32, level: u8, affinity: u64) -> Result<
         }
         Some(_) => {}
     }
-    if !arch::line_route(line, vector, level, usize::from(processor)) {
+    if !state
+        .controller
+        .line_route(line, vector, level, usize::from(processor))
+    {
         state.vectors.release(vector, 1);
         return Err(STATUS_NO_SUCH_DEVICE);
     }
@@ -491,14 +505,19 @@ pub fn message(vector: u32) -> Option<Message> {
 /// its device is told to stop by its driver.
 pub fn enable(vector: u32, on: bool) {
     let mut state = STATE.lock();
-    if let Some(entry) = state
+    let gsi = if let Some(entry) = state
         .entries
         .get_mut(vector as usize)
         .and_then(|e| e.as_mut())
         && let Some(line) = entry.info.line
     {
         entry.enabled = on;
-        arch::line_enable(line.gsi, on);
+        Some(line.gsi)
+    } else {
+        None
+    };
+    if let Some(gsi) = gsi {
+        state.controller.line_enable(gsi, on);
     }
 }
 
@@ -509,11 +528,7 @@ pub fn enable(vector: u32, on: bool) {
 /// (`nk_hal::interrupt::apic_version`).
 #[allow(non_snake_case)]
 pub extern "C" fn HalInterruptGetApicVersion(gsi_base: u32) -> u32 {
-    let lines = {
-        // The controllers' registers are read under the lock.
-        let _state = STATE.lock();
-        arch::line_set(gsi_base)
-    };
+    let lines = STATE.lock().controller.line_set(gsi_base);
     nk_hal::interrupt::apic_version(lines.map(|(_, count)| count))
 }
 
@@ -561,8 +576,8 @@ pub fn version_test() -> Result<(), &'static str> {
         )
     };
     let Some((base, count)) = ({
-        let _state = STATE.lock();
-        (0..64).find_map(arch::line_set)
+        let mut state = STATE.lock();
+        (0..64).find_map(|gsi| state.controller.line_set(gsi))
     }) else {
         return Err("no controller has a line among the first 64");
     };
@@ -616,8 +631,9 @@ pub fn arbiter_test() -> Result<bool, &'static str> {
     };
     // The last line of the first controller that no translation uses.
     let free = {
-        let state = STATE.lock();
-        (0..64).find_map(arch::line_set).and_then(|(base, count)| {
+        let mut state = STATE.lock();
+        let line_set = (0..64).find_map(|gsi| state.controller.line_set(gsi));
+        line_set.and_then(|(base, count)| {
             (base..base + count).rev().find(|&gsi| {
                 !state
                     .entries

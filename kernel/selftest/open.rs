@@ -1141,7 +1141,7 @@ fn cleanup_then_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let mut output = [0u8; 4];
     let code = ctl_code(0x22, 0x800, METHOD_BUFFERED, 0);
     let through = file::device_control(second, code, b"ab", &mut output);
-    let Ok(held) = handle::reference(second, Some(&raw const object::FILE_TYPE)) else {
+    let Ok(held) = handle::reference(second, Some(&object::FILE_TYPE)) else {
         file::close(second);
         return Err("an open file's handle did not give its object");
     };
@@ -1181,7 +1181,7 @@ fn deferred_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let blocks = pool::usage().blocks;
     let only = open("\\Device\\NkOpen\\late").map_err(|_| "the open failed")?;
     let file = last().file;
-    let Ok(held) = handle::reference(only, Some(&raw const object::FILE_TYPE)) else {
+    let Ok(held) = handle::reference(only, Some(&object::FILE_TYPE)) else {
         file::close(only);
         return Err("an open file's handle did not give its object");
     };

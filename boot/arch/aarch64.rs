@@ -165,6 +165,35 @@ pub unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
     }
 }
 
+/// Write `s` directly to the identity-mapped PL011 UART without UEFI boot
+/// services (used by the loader's panic handler after `ExitBootServices`).
+pub fn panic_uart_write(serial: Serial, s: &str) {
+    if serial.kind != Serial::MMIO_PL011 || serial.base == 0 {
+        return;
+    }
+    let base = serial.base as *mut u32;
+    let put = |byte: u8| {
+        const FLAGS: usize = 0x18 / 4;
+        const TX_FULL: u32 = 1 << 5;
+        for _ in 0..100_000u32 {
+            // SAFETY: firmware identity-maps the PL011 UART MMIO registers.
+            let flags = unsafe { base.add(FLAGS).read_volatile() };
+            if flags & TX_FULL == 0 {
+                // SAFETY: writing one diagnostic byte to PL011 data register.
+                unsafe { base.write_volatile(u32::from(byte)) };
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    for b in s.bytes() {
+        if b == b'\n' {
+            put(b'\r');
+        }
+        put(b);
+    }
+}
+
 /// The virtual counter (`CNTVCT_EL0`), in place of a cycle counter.
 pub fn cycles() -> u64 {
     let count: u64;

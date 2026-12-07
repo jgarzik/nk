@@ -7,7 +7,7 @@
 //! both bottom-up and `MEM_TOP_DOWN` gap searches with optional address bounds.
 
 use crate::PAGE_SIZE;
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 /// Windows' virtual memory allocation granularity (64 KiB).
 pub const ALLOC_GRANULARITY: u64 = 64 * 1024;
@@ -153,12 +153,14 @@ impl Vad {
 pub enum VadError {
     BadRange,
     Overlap,
+    NoMemory,
 }
 
-/// Balanced tree of non-overlapping user [`Vad`]s ordered by start VA.
+/// Sorted, fallibly grown vector of non-overlapping user [`Vad`]s ordered by
+/// ascending start VA.
 #[derive(Debug, Default)]
 pub struct VadTree {
-    nodes: BTreeMap<u64, Vad>,
+    nodes: Vec<Vad>,
     next_generation: u64,
 }
 
@@ -182,7 +184,7 @@ const fn overlaps_range(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> b
 impl VadTree {
     pub const fn new() -> Self {
         Self {
-            nodes: BTreeMap::new(),
+            nodes: Vec::new(),
             next_generation: 0,
         }
     }
@@ -195,26 +197,45 @@ impl VadTree {
         self.nodes.is_empty()
     }
 
+    /// Fallibly reserve room for `additional` extra VAD entries before
+    /// starting a multi-step VM operation (such as a middle `MEM_RELEASE`
+    /// split) so no partial mutation can fail mid-way.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), VadError> {
+        self.nodes
+            .try_reserve(additional)
+            .map_err(|_| VadError::NoMemory)
+    }
+
     /// Find the VAD containing `va`, if any.
     pub fn find_containing(&self, va: u64) -> Option<&Vad> {
-        let (_, vad) = self.nodes.range(..=va).next_back()?;
+        let idx = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)?;
+        let vad = &self.nodes[idx];
         vad.contains(va).then_some(vad)
     }
 
     /// Mutable lookup of the VAD containing `va`, if any.
     pub fn find_containing_mut(&mut self, va: u64) -> Option<&mut Vad> {
-        let (_, vad) = self.nodes.range_mut(..=va).next_back()?;
+        let idx = self
+            .nodes
+            .partition_point(|v| v.start <= va)
+            .checked_sub(1)?;
+        let vad = &mut self.nodes[idx];
         vad.contains(va).then_some(vad)
     }
 
     /// Find the VAD starting strictly at `base`.
     pub fn get(&self, base: u64) -> Option<&Vad> {
-        self.nodes.get(&base)
+        let idx = self.nodes.binary_search_by_key(&base, |v| v.start).ok()?;
+        Some(&self.nodes[idx])
     }
 
     /// Find the first VAD whose `start >= va`.
     pub fn find_next(&self, va: u64) -> Option<&Vad> {
-        self.nodes.range(va..).next().map(|(_, v)| v)
+        let idx = self.nodes.partition_point(|v| v.start < va);
+        self.nodes.get(idx)
     }
 
     /// True if `[start, end)` overlaps any existing VAD or the reserved
@@ -226,17 +247,24 @@ impl VadTree {
         if overlaps_range(start, end, KUSD_WINDOW_START, KUSD_WINDOW_END) {
             return true;
         }
-        if let Some((_, prev)) = self.nodes.range(..=start).next_back()
-            && prev.end > start
-        {
+        let idx = self.nodes.partition_point(|v| v.start <= start);
+        if idx > 0 && self.nodes[idx - 1].end > start {
             return true;
         }
-        if let Some((_, next)) = self.nodes.range(start..).next()
+        if let Some(next) = self.nodes.get(idx)
             && next.start < end
         {
             return true;
         }
         false
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        self.next_generation
     }
 
     /// Insert a validated non-overlapping VAD, stamping a unique monotonic
@@ -253,13 +281,11 @@ impl VadTree {
         if self.overlaps(vad.start, vad.end) {
             return Err(VadError::Overlap);
         }
-        self.next_generation = self.next_generation.wrapping_add(1);
-        if self.next_generation == 0 {
-            self.next_generation = 1;
-        }
-        let generation = self.next_generation;
+        self.nodes.try_reserve(1).map_err(|_| VadError::NoMemory)?;
+        let generation = self.next_gen();
         vad.generation = generation;
-        self.nodes.insert(vad.start, vad);
+        let pos = self.nodes.partition_point(|v| v.start < vad.start);
+        self.nodes.insert(pos, vad);
         Ok(generation)
     }
 
@@ -270,7 +296,79 @@ impl VadTree {
 
     /// Remove and return the VAD starting at `start`.
     pub fn remove(&mut self, start: u64) -> Option<Vad> {
-        self.nodes.remove(&start)
+        let idx = self.nodes.binary_search_by_key(&start, |v| v.start).ok()?;
+        Some(self.nodes.remove(idx))
+    }
+
+    /// Atomically replace the private VAD starting at `vad_start` by removing
+    /// `[release_start, release_end)` and keeping any surviving prefix and/or
+    /// suffix with their committed page counts. Reserves any extra slot before
+    /// mutating the tree so partial splits are total and never fail half-way.
+    pub fn split_release(
+        &mut self,
+        vad_start: u64,
+        release_start: u64,
+        release_end: u64,
+        prefix_committed: u64,
+        suffix_committed: u64,
+    ) -> Result<(), VadError> {
+        let Ok(idx) = self.nodes.binary_search_by_key(&vad_start, |v| v.start) else {
+            return Err(VadError::BadRange);
+        };
+        let vad = self.nodes[idx];
+        if release_start < vad.start
+            || release_end > vad.end
+            || release_start >= release_end
+            || !release_start.is_multiple_of(PAGE_SIZE)
+            || !release_end.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(VadError::BadRange);
+        }
+        let has_prefix = release_start > vad.start;
+        let has_suffix = release_end < vad.end;
+        if has_prefix && has_suffix {
+            self.nodes.try_reserve(1).map_err(|_| VadError::NoMemory)?;
+            let g1 = self.next_gen();
+            let g2 = self.next_gen();
+            self.nodes[idx] = Vad {
+                start: vad.start,
+                end: release_start,
+                committed_pages: prefix_committed,
+                generation: g1,
+                ..vad
+            };
+            self.nodes.insert(
+                idx + 1,
+                Vad {
+                    start: release_end,
+                    end: vad.end,
+                    committed_pages: suffix_committed,
+                    generation: g2,
+                    ..vad
+                },
+            );
+        } else if has_prefix {
+            let g = self.next_gen();
+            self.nodes[idx] = Vad {
+                start: vad.start,
+                end: release_start,
+                committed_pages: prefix_committed,
+                generation: g,
+                ..vad
+            };
+        } else if has_suffix {
+            let g = self.next_gen();
+            self.nodes[idx] = Vad {
+                start: release_end,
+                end: vad.end,
+                committed_pages: suffix_committed,
+                generation: g,
+                ..vad
+            };
+        } else {
+            self.nodes.remove(idx);
+        }
+        Ok(())
     }
 
     /// Find a free aligned gap of `size` bytes (rounded up to `PAGE_SIZE`)
@@ -298,7 +396,7 @@ impl VadTree {
             let mut cursor = align_up(low, align)?;
             // Walk occupied intervals in ascending order (injecting KUSD window).
             let mut kusd_pending = true;
-            for vad in self.nodes.values() {
+            for vad in &self.nodes {
                 if kusd_pending && KUSD_WINDOW_START <= vad.start {
                     if let Some(found) = try_gap_below(cursor, KUSD_WINDOW_START, size, high) {
                         return Some(found);
@@ -333,7 +431,7 @@ impl VadTree {
         } else {
             let mut ceiling = high;
             let mut kusd_pending = true;
-            for vad in self.nodes.values().rev() {
+            for vad in self.nodes.iter().rev() {
                 if kusd_pending && KUSD_WINDOW_END >= vad.end {
                     if let Some(found) = try_gap_above(KUSD_WINDOW_END, ceiling, size, align, low) {
                         return Some(found);
@@ -369,14 +467,13 @@ impl VadTree {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Vad> {
-        self.nodes.values()
+        self.nodes.iter()
     }
 
-    /// Remove and return all VADs (used on process address-space teardown).
-    pub fn drain_all(&mut self) -> alloc::vec::Vec<Vad> {
-        let all: alloc::vec::Vec<Vad> = self.nodes.values().copied().collect();
-        self.nodes.clear();
-        all
+    /// Remove and return all VADs with zero heap allocation (used on process
+    /// address-space teardown).
+    pub fn drain_all(&mut self) -> Vec<Vad> {
+        core::mem::take(&mut self.nodes)
     }
 }
 
@@ -778,5 +875,37 @@ mod tests {
             .unwrap();
         assert!(g2 > g1);
         assert_eq!(tree.get(0x10_0000).unwrap().generation, g2);
+    }
+
+    #[test]
+    fn split_release_whole_prefix_suffix_and_middle() {
+        let mut tree = VadTree::new();
+        tree.insert(priv_vad(0x10_0000, 0x14_0000)).unwrap();
+        // Middle split: [0x10_0000..0x14_0000) minus [0x11_0000..0x13_0000)
+        // yields [0x10_0000..0x11_0000) and [0x13_0000..0x14_0000).
+        tree.split_release(0x10_0000, 0x11_0000, 0x13_0000, 1, 2)
+            .unwrap();
+        assert_eq!(tree.len(), 2);
+        let p = tree.get(0x10_0000).unwrap();
+        assert_eq!(
+            (p.start, p.end, p.committed_pages),
+            (0x10_0000, 0x11_0000, 1)
+        );
+        let s = tree.get(0x13_0000).unwrap();
+        assert_eq!(
+            (s.start, s.end, s.committed_pages),
+            (0x13_0000, 0x14_0000, 2)
+        );
+        // Prefix-only release trims the front of `s`.
+        tree.split_release(0x13_0000, 0x13_0000, 0x13_8000, 0, 1)
+            .unwrap();
+        assert!(tree.get(0x13_0000).is_none());
+        assert_eq!(tree.get(0x13_8000).unwrap().end, 0x14_0000);
+        // Whole release removes `p`.
+        tree.split_release(0x10_0000, 0x10_0000, 0x11_0000, 0, 0)
+            .unwrap();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.drain_all().len(), 1);
+        assert!(tree.is_empty());
     }
 }

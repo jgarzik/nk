@@ -7,6 +7,7 @@
 
 use super::fault;
 use super::pfn;
+use super::pool::PoolArc;
 use super::section::{self, CaRef, SubsectionHold};
 use super::space::{AddressSpace, valid_user_pte};
 use super::vm::{UserFault, resolve_target_process};
@@ -15,7 +16,6 @@ use crate::arch;
 use crate::io::file;
 use crate::ob::{self, handle, object};
 use crate::svc::capture::{Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -615,13 +615,13 @@ impl Drop for ImageBacking {
 
 /// Extended section payload stored on `SECTION_TYPE` objects created for user mode.
 pub(super) enum UserSection {
-    Pagefile(Arc<PagefileBacking>),
+    Pagefile(PoolArc<PagefileBacking>),
     DataFile(DataFileBacking),
     /// `(backing, no_exec)`: `no_exec` is per-section (`SEC_IMAGE_NO_EXECUTE`)
     /// so sharing the underlying `ImageSectionObject` across a resource-only
     /// `SEC_IMAGE_NO_EXECUTE` section and an executable `SEC_IMAGE` section
     /// never strips execute rights from executable mappings.
-    Image(Arc<ImageBacking>, bool),
+    Image(PoolArc<ImageBacking>, bool),
     /// Direct physical-address section (`\Device\PhysicalMemory`).
     PhysicalMemory,
 }
@@ -691,7 +691,7 @@ fn parse_image_backing_from_source(
     file_size: u64,
     source: ImageSource,
     alloc_attrs: u32,
-) -> Result<Arc<ImageBacking>, NTSTATUS> {
+) -> Result<PoolArc<ImageBacking>, NTSTATUS> {
     let pe =
         Pe::parse_header_view(header_bytes, file_size).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
     pe.check_machine(MACHINE_NATIVE)
@@ -788,18 +788,21 @@ fn parse_image_backing_from_source(
     let ca = section::create_backing_control_area(image_size, nk_mm::section::flag::IMAGE, false)?;
 
     let info = build_image_info(&h, file_size.min(u64::from(u32::MAX)) as u32);
-    Ok(Arc::new(ImageBacking {
-        info,
-        preferred_base: h.image_base,
-        image_size,
-        alloc_attrs,
-        file_name,
-        source,
-        relocs,
-        reloc_index,
-        pages,
-        ca: Some(ca),
-    }))
+    PoolArc::try_new(
+        u32::from_le_bytes(*b"MmIb"),
+        ImageBacking {
+            info,
+            preferred_base: h.image_base,
+            image_size,
+            alloc_attrs,
+            file_name,
+            source,
+            relocs,
+            reloc_index,
+            pages,
+            ca: Some(ca),
+        },
+    )
 }
 
 /// Parse PE32+ image bytes into an in-memory [`ImageBacking`].
@@ -807,10 +810,10 @@ fn parse_image_backing(
     name: &[u16],
     file_data: Vec<u8>,
     alloc_attrs: u32,
-) -> Result<Arc<ImageBacking>, NTSTATUS> {
+) -> Result<PoolArc<ImageBacking>, NTSTATUS> {
     let file_size = file_data.len() as u64;
     let hdr_len = file_data.len().min(64 * 1024);
-    let hdr_copy = file_data[..hdr_len].to_vec();
+    let hdr_copy = crate::rt::try_clone_slice(&file_data[..hdr_len])?;
     parse_image_backing_from_source(
         name,
         &hdr_copy,
@@ -892,13 +895,16 @@ pub fn create_pagefile_section_from_bytes(
             return Err(st);
         }
     };
-    let backing = Arc::new(PagefileBacking {
-        ca: Some(ca),
-        max_size: nk_ke::PeekU64::new(size),
-        committed_charge: nk_ke::LockedCell::new(npages),
-        protect,
-        alloc_attrs: SEC_COMMIT,
-    });
+    let backing = PoolArc::try_new(
+        u32::from_le_bytes(*b"MmPb"),
+        PagefileBacking {
+            ca: Some(ca),
+            max_size: nk_ke::PeekU64::new(size),
+            committed_charge: nk_ke::LockedCell::new(npages),
+            protect,
+            alloc_attrs: SEC_COMMIT,
+        },
+    )?;
     for idx in 0..npages {
         let pa = match backing.share_page(idx, true) {
             Ok(Some(pa)) => pa,
@@ -957,13 +963,16 @@ fn create_pagefile_section_named(
         }
     };
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
-    let backing = Arc::new(PagefileBacking {
-        ca: Some(ca),
-        max_size: nk_ke::PeekU64::new(size),
-        committed_charge: nk_ke::LockedCell::new(charge),
-        protect,
-        alloc_attrs,
-    });
+    let backing = PoolArc::try_new(
+        u32::from_le_bytes(*b"MmPb"),
+        PagefileBacking {
+            ca: Some(ca),
+            max_size: nk_ke::PeekU64::new(size),
+            committed_charge: nk_ke::LockedCell::new(charge),
+            protect,
+            alloc_attrs,
+        },
+    )?;
     section::create_user_section(size, None, None, UserSection::Pagefile(backing), leaf_name)
 }
 
@@ -974,7 +983,8 @@ pub fn create_image_section_from_bytes(
     name: &[u16],
     bytes: &[u8],
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
-    let backing = parse_image_backing(name, bytes.to_vec(), SEC_IMAGE)?;
+    let owned = crate::rt::try_clone_slice(bytes)?;
+    let backing = parse_image_backing(name, owned, SEC_IMAGE)?;
     let size = backing.image_size;
     section::create_user_section(size, None, None, UserSection::Image(backing, false), None)
 }
@@ -992,16 +1002,6 @@ pub unsafe fn image_info(
         UserSection::Image(img, _) => Some(img.info),
         _ => None,
     }
-}
-
-/// Read the UTF-16 `FileName` stored inside a `FILE_OBJECT`, if any.
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT`.
-unsafe fn read_file_name(file: *const FILE_OBJECT) -> Vec<u16> {
-    // SAFETY: per the contract; `rtl::copy_unicode` reads driver-owned
-    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
-    unsafe { crate::rtl::copy_unicode(&raw const (*file).FileName) }
 }
 
 fn io_err_status(e: file::IoError) -> NTSTATUS {
@@ -1081,8 +1081,9 @@ fn create_file_section_from_object(
     leaf_name: Option<&[u16]>,
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
     let file_obj = file.as_ptr();
-    // SAFETY: `file` owns a live `FILE_OBJECT`.
-    let fname = unsafe { read_file_name(file_obj) };
+    // SAFETY: `file` owns a live `FILE_OBJECT`; `rtl::copy_unicode` reads
+    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
+    let fname = unsafe { crate::rtl::copy_unicode(&raw const (*file_obj).FileName) };
     if is_image {
         let no_exec = (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // Reuse an already-attached `ImageSectionObject` if present.
@@ -2141,7 +2142,7 @@ pub fn mapped_filename(inner: &super::space::AddressSpaceInner, vad: Vad) -> Opt
         .section_of(vad.start)?
         .user_section()
         .and_then(|u| u.filename())
-        .map(|s| s.to_vec())
+        .and_then(|s| crate::rt::try_clone_slice(s).ok())
 }
 
 /// Check if `access` is permitted by `mm_prot`.
@@ -2576,11 +2577,13 @@ pub(crate) fn create_section(
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
     let (root, name, attrs) = match oa.as_ref() {
-        Some(oa) => (
-            oa.root(),
-            oa.name().map(|n| n.to_vec()).unwrap_or_default(),
-            oa.attributes(),
-        ),
+        Some(oa) => {
+            let n = match oa.name() {
+                Some(slice) => crate::rt::try_clone_slice(slice)?,
+                None => Vec::new(),
+            };
+            (oa.root(), n, oa.attributes())
+        }
         None => (core::ptr::null_mut(), Vec::new(), 0),
     };
     let assigned_sd = crate::se::assign_created_sd_from_oa(
@@ -2592,8 +2595,13 @@ pub(crate) fn create_section(
     let assigned_sd = match assigned_sd {
         Ok(sd) => sd,
         Err(sd_err) if attrs & OBJ_OPENIF != 0 && !name.is_empty() => {
-            match ob::open_by_name_typed::<section::Section>(root, &name, attrs, desired_access, rq)
-            {
+            match ob::open_by_name_typed::<section::Section>(
+                nk_ntabi::ob::Handle::from_raw(root),
+                &name,
+                attrs,
+                desired_access,
+                rq,
+            ) {
                 Ok((found, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
                     let pending = handle::PendingHandle::reserve_typed(
@@ -2744,8 +2752,13 @@ pub(crate) fn open_section(
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    let (found, granted) =
-        ob::open_by_name_typed::<section::Section>(root, &name, oa_attrs, desired_access, rq)?;
+    let (found, granted) = ob::open_by_name_typed::<section::Section>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &name,
+        oa_attrs,
+        desired_access,
+        rq,
+    )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let pending = handle::PendingHandle::reserve_typed(
         &found,
@@ -3339,12 +3352,9 @@ pub fn init_physical_memory_section() {
     }
 }
 
-/// Return `(max_size, initially_committed)` for a live `Section` object body.
-///
-/// # Safety
-/// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_info(section_body: *const section::Section) -> Option<(u64, bool)> {
-    // SAFETY: per the contract.
+/// Return `(max_size, initial_commit)` for a live `Section` object.
+pub(super) fn section_info(section_body: &section::Section) -> Option<(u64, bool)> {
+    // SAFETY: `section_body` is a live `Section` reference.
     let user_sec = unsafe { section::user_section(section_body) }?;
     match user_sec {
         UserSection::Pagefile(pf) => Some((
@@ -3352,8 +3362,7 @@ pub(super) unsafe fn section_info(section_body: *const section::Section) -> Opti
             (pf.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::DataFile(df) => Some((
-            // SAFETY: per caller contract, `section_body` is a live `Section`.
-            unsafe { section::section_size(section_body) },
+            section::section_size(section_body),
             (df.alloc_attrs & SEC_RESERVE) == 0,
         )),
         UserSection::Image(im, _) => Some((im.image_size, true)),

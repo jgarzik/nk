@@ -1185,8 +1185,8 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 // record them in `umdl` with a non-null `Process`.
                 let p0 = f0 / PAGE as u64;
                 let p1 = f1 / PAGE as u64;
-                let _ = mm::pfn::pin_frame(p0, false);
-                let _ = mm::pfn::pin_frame(p1, false);
+                let _ = mm::pfn::pin_frame_for_test(p0, false);
+                let _ = mm::pfn::pin_frame_for_test(p1, false);
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
@@ -3038,10 +3038,9 @@ fn etw_trace_control() -> Result<(), &'static str> {
         let mut disc_signaled_before = 0i32;
         let mut disc_signaled_after = 0i32;
         if st_conn == STATUS_SUCCESS && connect_h != 0 {
-            if let Ok(ev_obj) = handle::reference(
-                disc_h.as_u64(),
-                Some(&raw const crate::ob::object::EVENT_TYPE),
-            ) {
+            if let Ok(ev_obj) =
+                handle::reference(disc_h.as_u64(), Some(&crate::ob::object::EVENT_TYPE))
+            {
                 // SAFETY: `ev_obj` is a live `EVENT_TYPE` body (`KEVENT`).
                 disc_signaled_before =
                     unsafe { crate::ke::wait::read_state_event_raw(ev_obj.cast()) };
@@ -3484,11 +3483,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     }
 
     // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
-    let low_ref = handle::reference(
-        h_low.as_u64(),
-        Some(&raw const crate::ob::object::TOKEN_TYPE),
-    )
-    .map_err(|_| "failed to reference LowBox token")?;
+    let low_ref = handle::reference(h_low.as_u64(), Some(&crate::ob::object::TOKEN_TYPE))
+        .map_err(|_| "failed to reference LowBox token")?;
     if let Ok(h_ro) = low_ref.open_handle_with_reason(
         0x0008,
         nk_ob::handles::Attributes {
@@ -4828,43 +4824,42 @@ fn hal_audit() -> Result<(), &'static str> {
 
     const KEEP_OBJECT: u32 = 1;
 
+    struct TestIoMap(*mut u8, usize);
+    impl TestIoMap {
+        fn new(pa: u64, bytes: usize, prot: nk_mm::protect::Protection) -> Option<Self> {
+            mm_io::map_physical(pa, bytes, prot).map(|va| Self(va, bytes))
+        }
+    }
+    impl Drop for TestIoMap {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `map_physical` for `self.1` bytes.
+            unsafe { mm_io::unmap_physical(self.0, self.1) };
+        }
+    }
+
     // 1. >256 simultaneous `mm::io::map_physical` mappings.
     let base_blocks = pool::usage().blocks;
-    let Some(frame_pa) = mm::alloc_frames(1) else {
+    let Some(frame) = mm::OwnedFrame::alloc() else {
         return Err("hal.audit: failed to allocate test frame");
     };
+    let frame_pa = frame.pa();
     let Some(prot) = nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { mm::free_frames(frame_pa, 1) };
         return Err("hal.audit: protection lookup failed");
     };
-    let mut maps: alloc::vec::Vec<*mut u8> = alloc::vec::Vec::new();
+    let mut maps: alloc::vec::Vec<TestIoMap> = alloc::vec::Vec::new();
     let target_maps = 260usize;
     for _ in 0..target_maps {
-        let Some(va) = mm_io::map_physical(frame_pa, 4096, prot) else {
-            for va in maps {
-                // SAFETY: `va` came from `map_physical` above.
-                unsafe { mm_io::unmap_physical(va, 4096) };
-            }
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { mm::free_frames(frame_pa, 1) };
+        let Some(m) = TestIoMap::new(frame_pa, 4096, prot) else {
             return Err("hal.audit: map_physical failed during >256 test");
         };
-        maps.push(va);
+        maps.push(m);
     }
     // Unmap the first 256; entries 257..260 must still keep the PA active.
-    for va in maps.drain(..256) {
-        // SAFETY: `va` came from `map_physical` above.
-        unsafe { mm_io::unmap_physical(va, 4096) };
-    }
+    maps.drain(..256);
     let active_after_256 = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
-    for va in maps {
-        // SAFETY: `va` came from `map_physical` above.
-        unsafe { mm_io::unmap_physical(va, 4096) };
-    }
+    drop(maps);
     let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { mm::free_frames(frame_pa, 1) };
+    drop(frame);
     if !active_after_256 {
         return Err("hal.audit: >256th IO mapping was silently dropped");
     }
@@ -4873,6 +4868,63 @@ fn hal_audit() -> Result<(), &'static str> {
     }
     if pool::usage().blocks != base_blocks {
         return Err("hal.audit: IO_RANGES overflow leaked pool blocks");
+    }
+
+    // 1b. Non-WB `map_physical` on RAM updates the direct-map cache attribute
+    // (splitting huge direct-map pages on demand), rejects conflicting UC vs WC
+    // overrides on the same frame, and restores WB once the last mapping leaves.
+    {
+        let base_blocks = pool::usage().blocks;
+        let Some(ram_frame) = mm::OwnedFrame::alloc() else {
+            return Err("hal.audit: failed to allocate RAM frame for cache override test");
+        };
+        let ram_pa = ram_frame.pa();
+        let uc_prot = nk_mm::protect::protection(
+            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
+        )
+        .ok_or("hal.audit: UC protection lookup failed")?;
+        let wc_prot = nk_mm::protect::protection(
+            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_WRITECOMBINE,
+        )
+        .ok_or("hal.audit: WC protection lookup failed")?;
+        if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::Cached) {
+            return Err("hal.audit: direct map of fresh RAM frame was not Cached");
+        }
+        {
+            let m1 = TestIoMap::new(ram_pa, 4096, uc_prot)
+                .ok_or("hal.audit: UC map_physical on RAM failed")?;
+            if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::Uncached) {
+                return Err("hal.audit: direct map was not updated to Uncached");
+            }
+            if TestIoMap::new(ram_pa, 4096, wc_prot).is_some() {
+                return Err("hal.audit: conflicting WC override over UC RAM frame was accepted");
+            }
+            let m2 = TestIoMap::new(ram_pa, 4096, uc_prot)
+                .ok_or("hal.audit: second matching UC map_physical failed")?;
+            drop(m1);
+            if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::Uncached) {
+                return Err("hal.audit: direct map reverted to WB while second UC alias remained");
+            }
+            drop(m2);
+        }
+        if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::Cached) {
+            return Err("hal.audit: direct map was not restored to Cached after UC unmap");
+        }
+        {
+            let m_wc = TestIoMap::new(ram_pa, 4096, wc_prot)
+                .ok_or("hal.audit: WC map_physical on RAM failed")?;
+            if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::WriteCombine) {
+                return Err("hal.audit: direct map was not updated to WriteCombine");
+            }
+            drop(m_wc);
+        }
+        if mm::map::direct_cache(ram_pa) != Some(nk_mm::pt::Cache::Cached) {
+            return Err("hal.audit: direct map was not restored to Cached after WC unmap");
+        }
+        drop(ram_frame);
+        if pool::usage().blocks != base_blocks {
+            return Err("hal.audit: cache override table leaked pool blocks");
+        }
     }
 
     // 2. PutDmaAdapter must not run queued waiters on a dying adapter.

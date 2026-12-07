@@ -564,12 +564,7 @@ pub fn set_information_process(
             }
             let port_h = information.read::<*mut c_void>()?;
             if !port_h.is_null() {
-                let _ = handle::reference_for(
-                    port_h as u64,
-                    Some(&raw const object::ALPC_PORT_TYPE),
-                    0,
-                    rq,
-                )?;
+                let _ = handle::reference_for(port_h as u64, Some(&object::ALPC_PORT_TYPE), 0, rq)?;
             }
             Ok(STATUS_SUCCESS)
         }

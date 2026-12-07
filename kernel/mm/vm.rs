@@ -820,11 +820,14 @@ fn allocate_vm(
     } else {
         None
     };
-    if inner.vads.insert(vad).is_err() {
+    if let Err(e) = inner.vads.insert(vad) {
         if do_commit {
             inner.uncharge_commit(pages);
         }
-        return Err(STATUS_CONFLICTING_ADDRESSES);
+        return Err(match e {
+            nk_mm::vad::VadError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            _ => STATUS_CONFLICTING_ADDRESSES,
+        });
     }
     if let Some(bm) = ww_bitmap {
         inner.write_watch.insert(start, bm);
@@ -1178,10 +1181,15 @@ fn free_vm(
                 return Err(STATUS_UNABLE_TO_FREE_VM);
             }
             // Splitting a private VAD in the middle adds one net VAD entry;
-            // verify capacity and pre-allocate any split write-watch bitmaps
-            // before mutating PTEs or removing the parent VAD.
-            if start > vad.start && end < vad.end && inner.vads.len() >= MAX_VADS_PER_PROCESS {
-                return Err(STATUS_COMMITMENT_LIMIT);
+            // verify capacity, reserve the extra VAD slot, and pre-allocate any
+            // split write-watch bitmaps before mutating PTEs or the VAD tree.
+            if start > vad.start && end < vad.end {
+                if inner.vads.len() >= MAX_VADS_PER_PROCESS {
+                    return Err(STATUS_COMMITMENT_LIMIT);
+                }
+                if inner.vads.try_reserve(1).is_err() {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
             }
             let (prefix_ww, suffix_ww) = if let Some(old_bm) = inner.write_watch.get(&vad.start) {
                 let p = if start > vad.start {
@@ -1201,42 +1209,29 @@ fn free_vm(
             let decommitted = decommit_private_range(&mut inner, vad, start, end, false)?;
             inner.clear_locks_in(start, end);
             inner.write_watch.remove(&vad.start);
-            inner.vads.remove(vad.start);
-            // Re-insert any surviving prefix and/or suffix of the private VAD
-            // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
-            if start > vad.start {
-                let prefix_committed = count_committed_in_vad(&inner, vad, vad.start, start);
-                let inserted = inner.vads.insert(Vad {
-                    start: vad.start,
-                    end: start,
-                    protect: vad.protect,
-                    kind: VadKind::Private,
-                    committed_pages: prefix_committed,
-                    write_watch: vad.write_watch,
-                    default_committed: vad.default_committed,
-                    generation: 0,
-                });
-                debug_assert!(inserted.is_ok(), "prefix VAD re-insert after split failed");
-                if let Some(bm) = prefix_ww {
-                    inner.write_watch.insert(vad.start, bm);
-                }
+            let prefix_committed = if start > vad.start {
+                count_committed_in_vad(&inner, vad, vad.start, start)
+            } else {
+                0
+            };
+            let suffix_committed = if end < vad.end {
+                count_committed_in_vad(&inner, vad, end, vad.end)
+            } else {
+                0
+            };
+            // Capacity was pre-reserved above so `split_release` is total here.
+            if inner
+                .vads
+                .split_release(vad.start, start, end, prefix_committed, suffix_committed)
+                .is_err()
+            {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
-            if end < vad.end {
-                let suffix_committed = count_committed_in_vad(&inner, vad, end, vad.end);
-                let inserted = inner.vads.insert(Vad {
-                    start: end,
-                    end: vad.end,
-                    protect: vad.protect,
-                    kind: VadKind::Private,
-                    committed_pages: suffix_committed,
-                    write_watch: vad.write_watch,
-                    default_committed: vad.default_committed,
-                    generation: 0,
-                });
-                debug_assert!(inserted.is_ok(), "suffix VAD re-insert after split failed");
-                if let Some(bm) = suffix_ww {
-                    inner.write_watch.insert(end, bm);
-                }
+            if let Some(bm) = prefix_ww {
+                inner.write_watch.insert(vad.start, bm);
+            }
+            if let Some(bm) = suffix_ww {
+                inner.write_watch.insert(end, bm);
             }
             inner.uncharge_commit(decommitted);
             (start, end - start)
@@ -2390,18 +2385,16 @@ fn fault_and_pin(
 ) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
     let access = if write { Access::Write } else { Access::Read };
     let page = page_down(va);
-    let arch_pt = arch::pt_arch();
     for _ in 0..8 {
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
                 let mut inner = space.lock();
-                let raw = inner.read_pte(page);
-                if !arch_pt.present(raw) || (write && !arch_pt.writable(raw)) {
+                let Some((pin, page_pa)) =
+                    super::pfn::FramePin::of_present(&inner, page, write, write)?
+                else {
                     // Concurrent trim or protect raced between resolve and lock; retry.
                     continue;
-                }
-                let page_pa = arch_pt.addr(raw);
-                let pin = super::pfn::FramePin::new(page_pa / PAGE_SIZE as u64, write)?;
+                };
                 if write
                     && let Some(&vad) = inner.vads.find_containing(page)
                     && vad.write_watch

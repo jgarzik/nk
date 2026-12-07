@@ -115,25 +115,15 @@ fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
                 nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
             )
             .ok_or("cannot compute PM timer protection")?;
-            let reg = mm::io::map_physical(pa, 4, prot).ok_or("cannot map MMIO ACPI PM timer")?;
-            let read_mmio = || -> u32 {
-                // SAFETY: `reg` maps the 32-bit MMIO PM timer counter.
-                unsafe { reg.cast::<u32>().read_volatile() }
-            };
-            let mut ok = true;
+            // SAFETY: ACPI FADT describes this 32-bit MMIO PM timer register.
+            let mapping = unsafe { mm::io::IoMapping::map_device(pa, 4, prot) }
+                .ok_or("cannot map MMIO ACPI PM timer")?;
+            let reg = mapping.mmio();
             for i in 0..SAMPLES {
-                if let Some((tsc, apic_ticks)) = pm_window(timer, read_mmio, PM_WINDOW) {
-                    tsc_samples[i] = tsc;
-                    apic_samples[i] = apic_ticks;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            // SAFETY: `reg` came from `map_physical` above and is not used after.
-            unsafe { mm::io::unmap_physical(reg, 4) };
-            if !ok {
-                return Err("MMIO ACPI PM timer did not advance");
+                let (tsc, apic_ticks) = pm_window(timer, || reg.read32(0), PM_WINDOW)
+                    .ok_or("MMIO ACPI PM timer did not advance")?;
+                tsc_samples[i] = tsc;
+                apic_samples[i] = apic_ticks;
             }
         }
     }
@@ -148,34 +138,26 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     let prot =
         nk_mm::protect::protection(nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE)
             .ok_or("cannot compute HPET protection")?;
-    let base = mm::io::map_physical(hpet_pa, HPET_PAGE, prot)
+    // SAFETY: ACPI HPET table describes this 4 KiB MMIO register block.
+    let mapping = unsafe { mm::io::IoMapping::map_device(hpet_pa, HPET_PAGE, prot) }
         .ok_or("cannot map HPET registers for clock calibration")?;
-    let read64 = |off: usize| -> u64 {
-        // SAFETY: `base` maps the 4 KiB HPET register page.
-        unsafe { base.add(off).cast::<u64>().read_volatile() }
-    };
-    let write64 = |off: usize, val: u64| {
-        // SAFETY: `base` maps the 4 KiB HPET register page.
-        unsafe { base.add(off).cast::<u64>().write_volatile(val) }
-    };
+    let regs = mapping.mmio();
 
-    let cap = read64(HPET_CAPABILITIES);
+    let cap = regs.read64(HPET_CAPABILITIES);
     let is_64bit = (cap & HPET_CAP_COUNT_SIZE_64) != 0;
     let period_fs = cap >> 32;
     if period_fs == 0 || period_fs > 100_000_000 {
-        // SAFETY: `base` came from `map_physical` above and is not used after.
-        unsafe { mm::io::unmap_physical(base, HPET_PAGE) };
         return Err("HPET reports implausible counter period");
     }
-    let was_cfg = read64(HPET_CONFIGURATION);
+    let was_cfg = regs.read64(HPET_CONFIGURATION);
     if was_cfg & HPET_ENABLE == 0 {
-        write64(HPET_CONFIGURATION, was_cfg | HPET_ENABLE);
+        regs.write64(HPET_CONFIGURATION, was_cfg | HPET_ENABLE);
     }
     // 20 ms = 20_000_000_000_000 fs.
     let target_ticks =
         (u128::from(WINDOW_MS) * 1_000_000_000_000u128 / u128::from(period_fs)).max(1) as u64;
     let read_counter = || -> u64 {
-        let v = read64(HPET_COUNTER);
+        let v = regs.read64(HPET_COUNTER);
         if is_64bit { v } else { u64::from(v as u32) }
     };
     let mut tsc_samples = [0u64; SAMPLES];
@@ -216,10 +198,8 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
         apic_samples[i] = u64::from(apic::timer_elapsed());
     }
     if was_cfg & HPET_ENABLE == 0 {
-        write64(HPET_CONFIGURATION, was_cfg);
+        regs.write64(HPET_CONFIGURATION, was_cfg);
     }
-    // SAFETY: `base` came from `map_physical` above and is not used after.
-    unsafe { mm::io::unmap_physical(base, HPET_PAGE) };
     if stalled {
         return Err("HPET main counter did not advance");
     }

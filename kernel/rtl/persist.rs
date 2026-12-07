@@ -23,17 +23,17 @@ static NO_MAP: AtomicBool = AtomicBool::new(false);
 ///
 /// # Safety
 /// `s` is a readable NUL-terminated string.
-unsafe fn wide(s: *const u16) -> alloc::vec::Vec<u16> {
+unsafe fn wide(s: *const u16) -> Result<alloc::vec::Vec<u16>, NTSTATUS> {
     let mut out = alloc::vec::Vec::new();
     // SAFETY: per the contract, every unit up to the NUL is readable.
     unsafe {
         let mut at = s;
         while at.read_unaligned() != 0 {
-            out.push(at.read_unaligned());
+            crate::rt::try_push(&mut out, at.read_unaligned())?;
             at = at.add(1);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Copy `units` and a NUL into `target` if `length` bytes hold them;
@@ -89,27 +89,54 @@ pub unsafe extern "system" fn RtlGetPersistedStateLocation(
     if !NO_MAP.load(Ordering::Relaxed) {
         if crate::cm::exists(map) {
             // SAFETY: per the contract.
-            let (source, value) = unsafe {
-                let value = if custom_value.is_null() {
-                    TARGET.encode_utf16().collect()
-                } else {
-                    wide(custom_value)
-                };
-                (wide(source_id), value)
+            let source = match unsafe { wide(source_id) } {
+                Ok(v) => v,
+                Err(st) => return st,
             };
-            let entry = alloc::format!(
-                "{map}\\{}",
-                alloc::string::String::from_utf16_lossy(&source)
-            );
-            let value = alloc::string::String::from_utf16_lossy(&value);
+            let value_wide = if custom_value.is_null() {
+                let mut v = match crate::rt::try_vec_with_capacity(TARGET.len()) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                for u in TARGET.encode_utf16() {
+                    if let Err(st) = crate::rt::try_push(&mut v, u) {
+                        return st;
+                    }
+                }
+                v
+            } else {
+                // SAFETY: per the contract.
+                match unsafe { wide(custom_value) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                }
+            };
+            let Ok(source_str) = crate::rt::try_utf16_lossy(&source) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            let Ok(value) = crate::rt::try_utf16_lossy(&value_wide) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            let mut entry = alloc::string::String::new();
+            if entry
+                .try_reserve_exact(map.len() + 1 + source_str.len())
+                .is_err()
+            {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            entry.push_str(map);
+            entry.push('\\');
+            entry.push_str(&source_str);
             match crate::cm::read(&entry, &value) {
                 Ok((REG_SZ, data)) => {
-                    let mut units: alloc::vec::Vec<u16> = data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect();
+                    let chunks = data.as_chunks::<2>().0;
+                    let Ok(mut units) = crate::rt::try_vec_with_capacity::<u16>(chunks.len())
+                    else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
+                    for c in chunks {
+                        units.push(u16::from_le_bytes(*c));
+                    }
                     if units.last() == Some(&0) {
                         units.pop();
                     }
@@ -131,10 +158,12 @@ pub unsafe extern "system" fn RtlGetPersistedStateLocation(
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     // SAFETY: per the contract.
-    unsafe {
-        let units = wide(default_path);
-        give(&units, target_path, buffer_length_in, buffer_length_out)
-    }
+    let units = match unsafe { wide(default_path) } {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    unsafe { give(&units, target_path, buffer_length_in, buffer_length_out) }
 }
 
 /// `REG_SZ`.

@@ -8,17 +8,6 @@ use nk_ntabi::resource::{CM_PARTIAL_RESOURCE_DESCRIPTOR, IO_RESOURCE_DESCRIPTOR}
 use nk_ntabi::status::*;
 use nk_rtl::resource::{self, EncodeError};
 
-/// Store `value` through `to` unless it is null.
-///
-/// # Safety
-/// `to` is null or writable.
-unsafe fn store<T>(to: *mut T, value: T) {
-    if !to.is_null() {
-        // SAFETY: per the contract.
-        unsafe { to.write_unaligned(value) };
-    }
-}
-
 /// [`RtlCmDecodeMemIoResource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcmdecodememioresource):
 /// the length in bytes of a port or memory resource, and where it
 /// starts.
@@ -32,7 +21,9 @@ pub unsafe extern "C" fn RtlCmDecodeMemIoResource(
     // SAFETY: per the contract.
     unsafe {
         let generic = &raw const (*descriptor).u.Generic;
-        store(start, (&raw const (*generic).Start).read_unaligned() as u64);
+        if !start.is_null() {
+            start.write_unaligned((&raw const (*generic).Start).read_unaligned() as u64);
+        }
         resource::cm_decode(
             (&raw const (*descriptor).Type).read(),
             (&raw const (*descriptor).Flags).read_unaligned(),
@@ -91,25 +82,29 @@ pub unsafe extern "C" fn RtlIoDecodeMemIoResource(
     maximum: *mut u64,
 ) -> u64 {
     // SAFETY: per the contract.
-    unsafe {
+    let (ty, flags, raw_len, raw_align, min_addr, max_addr) = unsafe {
         let generic = &raw const (*descriptor).u.Generic;
-        let (length, aligned) = resource::io_decode(
+        (
             (&raw const (*descriptor).Type).read(),
             (&raw const (*descriptor).Flags).read_unaligned(),
             (&raw const (*generic).Length).read_unaligned(),
             (&raw const (*generic).Alignment).read_unaligned(),
-        );
-        store(alignment, aligned);
-        store(
-            minimum,
             (&raw const (*generic).MinimumAddress).read_unaligned() as u64,
-        );
-        store(
-            maximum,
             (&raw const (*generic).MaximumAddress).read_unaligned() as u64,
-        );
-        length
+        )
+    };
+    let (length, aligned) = resource::io_decode(ty, flags, raw_len, raw_align);
+    for (dst, val) in [
+        (alignment, aligned),
+        (minimum, min_addr),
+        (maximum, max_addr),
+    ] {
+        if !dst.is_null() {
+            // SAFETY: per the contract.
+            unsafe { dst.write_unaligned(val) };
+        }
     }
+    length
 }
 
 /// [`RtlIoEncodeMemIoResource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlioencodememioresource):

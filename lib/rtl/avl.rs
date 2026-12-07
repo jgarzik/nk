@@ -15,35 +15,40 @@ use core::cmp::Ordering;
 
 /// The links of the nodes of one tree.
 pub trait Links {
-    fn parent(&self, node: usize) -> usize;
-    fn left(&self, node: usize) -> usize;
-    fn right(&self, node: usize) -> usize;
-    fn balance(&self, node: usize) -> i8;
-    fn set_parent(&mut self, node: usize, to: usize);
-    fn set_left(&mut self, node: usize, to: usize);
-    fn set_right(&mut self, node: usize, to: usize);
-    fn set_balance(&mut self, node: usize, to: i8);
+    /// Opaque handle naming a node of the tree (plus the sentinel [`Self::NULL`]).
+    type Node: Copy + PartialEq;
+    /// Sentinel representing "no node".
+    const NULL: Self::Node;
+
+    fn parent(&self, node: Self::Node) -> Self::Node;
+    fn left(&self, node: Self::Node) -> Self::Node;
+    fn right(&self, node: Self::Node) -> Self::Node;
+    fn balance(&self, node: Self::Node) -> i8;
+    fn set_parent(&mut self, node: Self::Node, to: Self::Node);
+    fn set_left(&mut self, node: Self::Node, to: Self::Node);
+    fn set_right(&mut self, node: Self::Node, to: Self::Node);
+    fn set_balance(&mut self, node: Self::Node, to: i8);
 }
 
 /// Where a search ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Search {
+pub enum Search<N = usize> {
     /// The node that compares equal.
-    Found(usize),
+    Found(N),
     /// Not there: a new node would be `parent`'s left child if `left`,
     /// else its right child (for an empty tree, the head's right).
-    Absent { parent: usize, left: bool },
+    Absent { parent: N, left: bool },
 }
 
 /// Find the node for which `order` answers `Equal`. `order(node)` is how
 /// the key sought compares with `node`'s element.
 pub fn find<L: Links + ?Sized>(
     tree: &L,
-    head: usize,
-    mut order: impl FnMut(usize) -> Ordering,
-) -> Search {
+    head: L::Node,
+    mut order: impl FnMut(L::Node) -> Ordering,
+) -> Search<L::Node> {
     let (mut parent, mut left, mut at) = (head, false, tree.right(head));
-    while at != 0 {
+    while at != L::NULL {
         match order(at) {
             Ordering::Equal => return Search::Found(at),
             Ordering::Less => (parent, left, at) = (at, true, tree.left(at)),
@@ -54,7 +59,7 @@ pub fn find<L: Links + ?Sized>(
 }
 
 /// The number of nodes from the root down to `node`, both counted.
-pub fn depth<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> u32 {
+pub fn depth<L: Links + ?Sized>(tree: &L, head: L::Node, mut node: L::Node) -> u32 {
     let mut depth = 0;
     while node != head {
         depth += 1;
@@ -63,24 +68,24 @@ pub fn depth<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> u32 {
     depth
 }
 
-/// The leftmost (smallest) node in the tree, or `0` if empty.
-pub fn first<L: Links + ?Sized>(tree: &L, head: usize) -> usize {
+/// The leftmost (smallest) node in the tree, or `L::NULL` if empty.
+pub fn first<L: Links + ?Sized>(tree: &L, head: L::Node) -> L::Node {
     let mut at = tree.right(head);
-    if at == 0 {
-        return 0;
+    if at == L::NULL {
+        return L::NULL;
     }
-    while tree.left(at) != 0 {
+    while tree.left(at) != L::NULL {
         at = tree.left(at);
     }
     at
 }
 
-/// The in-order successor of `node`, or `0` if `node` is the largest.
-pub fn next<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> usize {
+/// The in-order successor of `node`, or `L::NULL` if `node` is the largest.
+pub fn next<L: Links + ?Sized>(tree: &L, head: L::Node, mut node: L::Node) -> L::Node {
     let r = tree.right(node);
-    if r != 0 {
+    if r != L::NULL {
         let mut at = r;
-        while tree.left(at) != 0 {
+        while tree.left(at) != L::NULL {
             at = tree.left(at);
         }
         return at;
@@ -88,7 +93,7 @@ pub fn next<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> usize 
     loop {
         let parent = tree.parent(node);
         if parent == head {
-            return 0;
+            return L::NULL;
         }
         if tree.left(parent) == node {
             return parent;
@@ -100,14 +105,14 @@ pub fn next<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> usize 
 /// Link `node` where a search left off, and restore the balance.
 pub fn insert<L: Links + ?Sized>(
     tree: &mut L,
-    head: usize,
-    parent: usize,
+    head: L::Node,
+    parent: L::Node,
     left: bool,
-    node: usize,
+    node: L::Node,
 ) {
     tree.set_parent(node, parent);
-    tree.set_left(node, 0);
-    tree.set_right(node, 0);
+    tree.set_left(node, L::NULL);
+    tree.set_right(node, L::NULL);
     tree.set_balance(node, 0);
     if left {
         tree.set_left(parent, node);
@@ -140,15 +145,15 @@ pub fn insert<L: Links + ?Sized>(
 }
 
 /// Unlink `node`, and restore the balance.
-pub fn remove<L: Links + ?Sized>(tree: &mut L, head: usize, node: usize) {
+pub fn remove<L: Links + ?Sized>(tree: &mut L, head: L::Node, node: L::Node) {
     let parent = tree.parent(node);
     let (left, right) = (tree.left(node), tree.right(node));
     // Where a subtree became one shorter, and on which side.
     let (mut at, mut shrank_left);
-    if left != 0 && right != 0 {
+    if left != L::NULL && right != L::NULL {
         // The successor takes the node's place, balance and children.
         let mut next = right;
-        while tree.left(next) != 0 {
+        while tree.left(next) != L::NULL {
             next = tree.left(next);
         }
         if next == right {
@@ -157,7 +162,7 @@ pub fn remove<L: Links + ?Sized>(tree: &mut L, head: usize, node: usize) {
             let above = tree.parent(next);
             let below = tree.right(next);
             tree.set_left(above, below);
-            if below != 0 {
+            if below != L::NULL {
                 tree.set_parent(below, above);
             }
             tree.set_right(next, right);
@@ -170,10 +175,10 @@ pub fn remove<L: Links + ?Sized>(tree: &mut L, head: usize, node: usize) {
         tree.set_parent(next, parent);
         replace(tree, parent, node, next);
     } else {
-        let child = if left != 0 { left } else { right };
+        let child = if left != L::NULL { left } else { right };
         shrank_left = tree.left(parent) == node;
         replace(tree, parent, node, child);
-        if child != 0 {
+        if child != L::NULL {
             tree.set_parent(child, parent);
         }
         at = parent;
@@ -200,7 +205,7 @@ pub fn remove<L: Links + ?Sized>(tree: &mut L, head: usize, node: usize) {
 }
 
 /// Put `new` in `old`'s place among `parent`'s children.
-fn replace<L: Links + ?Sized>(tree: &mut L, parent: usize, old: usize, new: usize) {
+fn replace<L: Links + ?Sized>(tree: &mut L, parent: L::Node, old: L::Node, new: L::Node) {
     if tree.left(parent) == old {
         tree.set_left(parent, new);
     } else {
@@ -209,11 +214,11 @@ fn replace<L: Links + ?Sized>(tree: &mut L, parent: usize, old: usize, new: usiz
 }
 
 /// Rotate `node`'s left child up into its place.
-fn rotate_right<L: Links + ?Sized>(tree: &mut L, node: usize) -> usize {
+fn rotate_right<L: Links + ?Sized>(tree: &mut L, node: L::Node) -> L::Node {
     let (up, parent) = (tree.left(node), tree.parent(node));
     let across = tree.right(up);
     tree.set_left(node, across);
-    if across != 0 {
+    if across != L::NULL {
         tree.set_parent(across, node);
     }
     tree.set_right(up, node);
@@ -224,11 +229,11 @@ fn rotate_right<L: Links + ?Sized>(tree: &mut L, node: usize) -> usize {
 }
 
 /// Rotate `node`'s right child up into its place.
-fn rotate_left<L: Links + ?Sized>(tree: &mut L, node: usize) -> usize {
+fn rotate_left<L: Links + ?Sized>(tree: &mut L, node: L::Node) -> L::Node {
     let (up, parent) = (tree.right(node), tree.parent(node));
     let across = tree.left(up);
     tree.set_right(node, across);
-    if across != 0 {
+    if across != L::NULL {
         tree.set_parent(across, node);
     }
     tree.set_left(up, node);
@@ -241,7 +246,7 @@ fn rotate_left<L: Links + ?Sized>(tree: &mut L, node: usize) -> usize {
 /// Rebalance the subtree at `node`, whose balance has become `balance`
 /// (-2 or 2). Returns whether the subtree is now one shorter than it was
 /// before the change that unbalanced it grew or shrank it.
-fn restore<L: Links + ?Sized>(tree: &mut L, node: usize, balance: i8) -> bool {
+fn restore<L: Links + ?Sized>(tree: &mut L, node: L::Node, balance: i8) -> bool {
     // The heavy side's child, and the direction it leans (+1 for the
     // same way as `node`).
     let sign = balance.signum();
@@ -309,6 +314,9 @@ mod tests {
     const HEAD: usize = 1;
 
     impl Links for Arena {
+        type Node = usize;
+        const NULL: usize = 0;
+
         fn parent(&self, n: usize) -> usize {
             self.0[n].parent
         }

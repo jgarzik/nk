@@ -400,7 +400,8 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         return STATUS_NOT_MAPPED_VIEW;
     };
     // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
         return STATUS_INVALID_PARAMETER;
     };
     let offset = if section_offset.is_null() {
@@ -651,10 +652,6 @@ struct SystemView {
     section: ObRef<super::section::Section>,
 }
 
-// SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
-// object; `SYSTEM_VIEWS` serializes all access under its push lock.
-unsafe impl Send for SystemView {}
-
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
 // ATOMIC(stat): active system-view diagnostic counter
@@ -748,7 +745,8 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section) }) else {
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.

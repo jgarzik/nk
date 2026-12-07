@@ -13,11 +13,17 @@
 
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
 use crate::ke::{Rank, SpinLock};
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_mm::frames::Within;
 #[cfg(feature = "selftest")]
 use nk_mm::heap::Usage;
 use nk_mm::heap::{Arena, HeapError};
 use nk_mm::pooltab::{self, Entry};
+use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
 
 const ARENA_PAGES: usize = 256;
 /// Requests at least this big bypass the arenas.
@@ -584,6 +590,385 @@ pub extern "C" fn ExAllocatePoolWithQuotaTag(
     block.cast()
 }
 
+/// Handle a [`free`] error by bugchecking with the Windows pool stop code.
+#[inline]
+fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
+    match res {
+        Ok(_) => {}
+        Err(PoolError::NotAllocated) => crate::kd::bugcheck(format_args!(
+            "0x000000C2 BAD_POOL_CALLER: free of {addr:#x}, which is not a live pool block"
+        )),
+        Err(PoolError::Overrun { tag, size }) => crate::kd::bugcheck(format_args!(
+            "0x00000019 BAD_POOL_HEADER: block {addr:#x} (tag {tag:#x}, {size} bytes) was overrun"
+        )),
+    }
+}
+
+/// Owned, fallibly allocated value in the executive pool under an explicit
+/// 4-byte NT pool tag.
+///
+/// Carries a raw `NonNull<T>` pointer (not `Box<T>`'s `noalias` pointer), so
+/// moving a `PoolBox<Opaque<U>>` while a driver writes through an exported raw
+/// pointer is sound; allocation failure returns `STATUS_INSUFFICIENT_RESOURCES`,
+/// and dropping verifies pool integrity via [`free_checked`].
+///
+/// # Invariants
+/// - When `size_of::<T>() > 0`, `ptr` is a uniquely owned live allocation from
+///   [`alloc`] holding an initialized `T` aligned to `align_of::<T>()`.
+/// - When `size_of::<T>() == 0`, `ptr` is `NonNull::dangling()`.
+#[must_use]
+pub struct PoolBox<T> {
+    ptr: NonNull<T>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: `PoolBox<T>` uniquely owns a `T` on the executive pool; moving it
+// across threads is sound whenever `T: Send`.
+unsafe impl<T: Send> Send for PoolBox<T> {}
+// SAFETY: sharing `&PoolBox<T>` only exposes `&T`, which is sound whenever `T: Sync`.
+unsafe impl<T: Sync> Sync for PoolBox<T> {}
+
+impl<T> PoolBox<T> {
+    /// Allocate raw pool storage sized and aligned for `T` under `tag`.
+    fn alloc_raw(tag: u32) -> Result<NonNull<T>, NTSTATUS> {
+        const { assert!(align_of::<T>() <= PAGE_SIZE) };
+        if size_of::<T>() == 0 {
+            return Ok(NonNull::dangling());
+        }
+        if crate::rt::pool_refused() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let size = if align_of::<T>() > 16 {
+            size_of::<T>().max(PAGE_SIZE)
+        } else {
+            size_of::<T>()
+        };
+        NonNull::new(alloc(size, tag).cast::<T>()).ok_or(STATUS_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Fallibly allocate `value` in the executive pool under `tag`.
+    pub fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+        let ptr = Self::alloc_raw(tag)?;
+        // SAFETY: `ptr` is a fresh aligned slot for `T` (or dangling for ZST).
+        unsafe { ptr.as_ptr().write(value) };
+        Ok(Self {
+            ptr,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Fallibly allocate a zero-initialized `T` in the executive pool under `tag`.
+    #[allow(dead_code)]
+    pub fn try_new_zeroed(tag: u32) -> Result<Self, NTSTATUS>
+    where
+        T: nk_pod::FromBytes,
+    {
+        let ptr = Self::alloc_raw(tag)?;
+        if size_of::<T>() > 0 {
+            // SAFETY: `ptr` is a fresh `size_of::<T>()` allocation and `T: FromBytes`
+            // guarantees all-zero bytes represent a valid `T`.
+            unsafe { ptr.as_ptr().cast::<u8>().write_bytes(0, size_of::<T>()) };
+        }
+        Ok(Self {
+            ptr,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Raw pointer to the owned allocation.
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
+    }
+
+    /// Raw mutable pointer to the owned allocation.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    /// Consume the owner without freeing, transferring ownership to the raw pointer.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn into_raw(self) -> *mut T {
+        let this = ManuallyDrop::new(self);
+        this.ptr.as_ptr()
+    }
+
+    /// Reclaim ownership of a raw pointer previously returned by [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must have come from [`PoolBox::<T>::into_raw`] (or an equivalent
+    /// [`alloc`] block holding an initialized `T` with matching alignment) and
+    /// must not be aliased or freed elsewhere.
+    #[inline]
+    #[allow(dead_code)]
+    pub unsafe fn from_raw(ptr: *mut T) -> Self {
+        let ptr = NonNull::new(ptr).expect("PoolBox::from_raw called with null pointer");
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Deref for PoolBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `self` uniquely owns the initialized `T` at `self.ptr`.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<T> DerefMut for PoolBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `&mut self` grants exclusive access to the initialized `T`.
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+impl<T> Drop for PoolBox<T> {
+    fn drop(&mut self) {
+        let raw = self.ptr.as_ptr();
+        // SAFETY: `self` uniquely owns `raw`; drop `T` in place before freeing.
+        unsafe { core::ptr::drop_in_place(raw) };
+        if size_of::<T>() > 0 {
+            // SAFETY: `raw` came from `alloc` and is no longer referenced.
+            check_free_result(raw as usize, unsafe { free(raw.cast()) });
+        }
+    }
+}
+
+#[repr(C)]
+struct PoolArcInner<T> {
+    value: T,
+    // ATOMIC(lock): PoolArc strong reference count
+    count: AtomicUsize,
+}
+
+/// Fallibly allocated, tagged, atomically reference-counted smart pointer
+/// backed by [`PoolBox`].
+///
+/// # Invariants
+/// `inner` points to a live [`PoolArcInner<T>`] allocated via [`PoolBox`] whose
+/// strong `count >= 1` for the lifetime of this handle.
+#[must_use]
+pub struct PoolArc<T> {
+    inner: NonNull<PoolArcInner<T>>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: `PoolArc<T>` shares `&T` across threads and drops `T` on whichever
+// thread releases the final reference; both are sound whenever `T: Send + Sync`.
+unsafe impl<T: Send + Sync> Send for PoolArc<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync> Sync for PoolArc<T> {}
+
+impl<T> PoolArc<T> {
+    /// Fallibly allocate `value` in a reference-counted pool block under `tag`.
+    #[allow(dead_code)]
+    pub fn try_new(tag: u32, value: T) -> Result<Self, NTSTATUS> {
+        let boxed = PoolBox::try_new(
+            tag,
+            PoolArcInner {
+                count: AtomicUsize::new(1),
+                value,
+            },
+        )?;
+        Ok(Self {
+            // SAFETY: `PoolBox::into_raw` on non-ZST `PoolArcInner<T>` is non-null.
+            inner: unsafe { NonNull::new_unchecked(boxed.into_raw()) },
+            _marker: PhantomData,
+        })
+    }
+
+    /// True if `a` and `b` point to the same allocation.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.inner == b.inner
+    }
+
+    /// Consume one strong reference and return a raw pointer to `T`.
+    #[inline]
+    pub fn into_raw(this: Self) -> *const T {
+        let this = ManuallyDrop::new(this);
+        this.inner.as_ptr().cast::<T>()
+    }
+
+    /// Reclaim one strong reference previously converted via [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must have come from [`PoolArc::<T>::into_raw`] and the strong
+    /// reference it represents must not have been reclaimed already.
+    #[inline]
+    pub unsafe fn from_raw(ptr: *const T) -> Self {
+        let inner = NonNull::new(ptr.cast_mut().cast::<PoolArcInner<T>>())
+            .expect("PoolArc::from_raw called with null pointer");
+        Self {
+            inner,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for PoolArc<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: `self` holds a live strong count keeping `inner` valid.
+        let prev = unsafe { self.inner.as_ref() }
+            .count
+            .fetch_add(1, Ordering::Relaxed);
+        if prev > isize::MAX as usize {
+            crate::kd::bugcheck(format_args!("PoolArc reference count overflow"));
+        }
+        Self {
+            inner: self.inner,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Deref for PoolArc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `self` holds a live strong count keeping `inner` valid.
+        unsafe { &self.inner.as_ref().value }
+    }
+}
+
+impl<T> Drop for PoolArc<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns one strong count; when it transitions `1 -> 0` the
+        // Acquire fence synchronizes with all prior Release decrements before
+        // reclaiming the underlying `PoolBox<PoolArcInner<T>>`.
+        unsafe {
+            if self.inner.as_ref().count.fetch_sub(1, Ordering::Release) == 1 {
+                core::sync::atomic::fence(Ordering::Acquire);
+                drop(PoolBox::from_raw(self.inner.as_ptr()));
+            }
+        }
+    }
+}
+
+/// Fallible-growth vector backed by the kernel pool (`alloc::vec::Vec`).
+///
+/// Exposes only fallible allocation/growth operations so callers cannot
+/// accidentally trigger an alloc-error abort on user-reachable paths.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct PoolVec<T>(alloc::vec::Vec<T>);
+
+#[allow(dead_code)]
+impl<T> PoolVec<T> {
+    /// Empty vector (no allocation).
+    pub const fn new() -> Self {
+        Self(alloc::vec::Vec::new())
+    }
+
+    /// Fallibly pre-allocate room for `cap` elements.
+    pub fn try_with_capacity(cap: usize) -> Result<Self, NTSTATUS> {
+        Ok(Self(crate::rt::try_vec_with_capacity(cap)?))
+    }
+
+    /// Fallibly clone `src` into a new `PoolVec<T>`.
+    pub fn try_from_slice(src: &[T]) -> Result<Self, NTSTATUS>
+    where
+        T: Clone,
+    {
+        Ok(Self(crate::rt::try_clone_slice(src)?))
+    }
+
+    /// Fallibly reserve capacity for at least `additional` more elements.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), NTSTATUS> {
+        self.0
+            .try_reserve(additional)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Fallibly append one element.
+    pub fn try_push(&mut self, value: T) -> Result<(), NTSTATUS> {
+        self.try_reserve(1)?;
+        self.0.push(value);
+        Ok(())
+    }
+
+    /// Fallibly append all elements of `src`.
+    pub fn try_extend_from_slice(&mut self, src: &[T]) -> Result<(), NTSTATUS>
+    where
+        T: Copy,
+    {
+        self.try_reserve(src.len())?;
+        self.0.extend_from_slice(src);
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+
+    pub fn remove(&mut self, index: usize) -> T {
+        self.0.remove(index)
+    }
+
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        self.0.swap_remove(index)
+    }
+
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        self.0.retain(f);
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    pub fn into_vec(self) -> alloc::vec::Vec<T> {
+        self.0
+    }
+}
+
+impl<T> Default for PoolVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Deref for PoolVec<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for PoolVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+impl<T> IntoIterator for PoolVec<T> {
+    type Item = T;
+    type IntoIter = alloc::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 /// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
 /// Freeing what was not allocated, or a block written past its end, stops
 /// the system, as on Windows.
@@ -593,15 +978,7 @@ pub extern "C" fn ExAllocatePoolWithQuotaTag(
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    match unsafe { free(p.cast()) } {
-        Ok(_) => {}
-        Err(PoolError::NotAllocated) => crate::kd::bugcheck(format_args!(
-            "0x000000C2 BAD_POOL_CALLER: free of {p:p}, which is not a live pool block"
-        )),
-        Err(PoolError::Overrun { tag, size }) => crate::kd::bugcheck(format_args!(
-            "0x00000019 BAD_POOL_HEADER: block {p:p} (tag {tag:#x}, {size} bytes) was overrun"
-        )),
-    }
+    check_free_result(p as usize, unsafe { free(p.cast()) });
 }
 
 /// [`ExFreePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exfreepool):
@@ -661,6 +1038,48 @@ pub fn variants_test() -> Result<u32, &'static str> {
     }
     if usage() != before {
         return Err("ExFreePool did not give the blocks back");
+    }
+    // Exercise `PoolBox`, `PoolArc`, and `PoolVec` including OOM injection.
+    {
+        let mut bx =
+            PoolBox::try_new(TAG, 0x1234_5678u64).map_err(|_| "PoolBox::try_new failed")?;
+        *bx ^= 0xFFFF;
+        if *bx != (0x1234_5678u64 ^ 0xFFFF) {
+            return Err("PoolBox deref_mut mismatch");
+        }
+        let raw = bx.into_raw();
+        // SAFETY: `raw` just came from `PoolBox::into_raw`.
+        let bx2 = unsafe { PoolBox::from_raw(raw) };
+        if *bx2 != (0x1234_5678u64 ^ 0xFFFF) {
+            return Err("PoolBox::from_raw mismatch");
+        }
+        let arc = PoolArc::try_new(TAG, 42u32).map_err(|_| "PoolArc::try_new failed")?;
+        let arc2 = arc.clone();
+        if !PoolArc::ptr_eq(&arc, &arc2) || *arc2 != 42 {
+            return Err("PoolArc clone mismatch");
+        }
+        let mut pv = PoolVec::try_with_capacity(4).map_err(|_| "PoolVec::try_with_capacity")?;
+        pv.try_extend_from_slice(&[1u32, 2, 3])
+            .map_err(|_| "PoolVec::try_extend_from_slice")?;
+        pv.try_push(4).map_err(|_| "PoolVec::try_push")?;
+        if *pv != [1, 2, 3, 4] {
+            return Err("PoolVec contents mismatch");
+        }
+        crate::rt::watch(1);
+        let oom_box = PoolBox::try_new(TAG, 7u64);
+        let _ = crate::rt::unwatch();
+        if oom_box.is_ok() {
+            return Err("PoolBox ignored OOM injection");
+        }
+        crate::rt::watch(1);
+        let oom_arc = PoolArc::try_new(TAG, 7u64);
+        let _ = crate::rt::unwatch();
+        if oom_arc.is_ok() {
+            return Err("PoolArc ignored OOM injection");
+        }
+    }
+    if usage() != before {
+        return Err("PoolBox/PoolArc/PoolVec leaked pool memory");
     }
     Ok(blocks)
 }

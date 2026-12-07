@@ -36,16 +36,16 @@ pub use chkstk::nk_chkstk;
 #[cfg(feature = "selftest")]
 pub use ioapic::TestSource as InterruptTestSource;
 pub use ioapic::{
-    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
-    level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
+    isa_line, level_line_polarity,
 };
-pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
+pub use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 
 pub use apic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
-    init as interrupts_init, interrupt_enable, interrupts_enabled, interrupts_off,
-    interrupts_restore, self_interrupt,
+    init as interrupts_init, interrupt_enable, interrupts_enabled, self_interrupt,
 };
+pub(super) use apic::{interrupts_off_raw, interrupts_restore_raw};
 
 pub use cpu::{
     current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql,
@@ -63,9 +63,10 @@ pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
+pub(super) use switch::wait_for_interrupt_raw;
 #[cfg(feature = "selftest")]
 pub use switch::{all_registers_survive, callee_saved_survive};
-pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use switch::{call_on_stack, context_switch, new_context};
 pub use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
 pub use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
@@ -94,12 +95,21 @@ fn inb(port: u16) -> u8 {
 /// The diagnostic UART: a 16550 on I/O ports, probed via its scratch register
 /// and initialized to 115200 8N1 so bare-metal machines without a COM port
 /// return `None` instead of hanging on `TX_EMPTY`.
+///
+/// # Invariants
+/// - `port` is the firmware-described, scratch-probed 16550A COM port base.
+#[derive(Clone, Copy)]
 pub struct Uart {
     port: u16,
 }
 
 impl Uart {
-    pub fn new(info: &BootInfo) -> Option<Self> {
+    /// Construct a diagnostic UART handle from the boot-supplied [`BootInfo`].
+    ///
+    /// # Safety
+    /// `info` must be the verified firmware-provided [`BootInfo`] describing
+    /// this machine's serial hardware (not an arbitrary caller-fabricated address).
+    pub unsafe fn new(info: &BootInfo) -> Option<Self> {
         if info.serial.kind != Serial::PORT_16550
             || info.serial.base == 0
             || info.serial.base > u64::from(u16::MAX)
@@ -398,23 +408,40 @@ fn flush_tlb_all_local() {
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
 }
 
-/// Write back and invalidate all data cache lines covering `[base, base + length)`
-/// across all processors (`CLFLUSH` + `MFENCE`).
+/// Write back and invalidate all data cache lines covering mapped pages in
+/// `[base, base + length)` across all processors (`CLFLUSH` + `MFENCE`).
+/// Unmapped pages are skipped so safe callers cannot trigger a fault.
 pub fn invalidate_cache_range(base: usize, length: usize) {
     const LINE: usize = 64;
-    let start = base & !(LINE - 1);
-    let end = base.saturating_add(length);
-    let mut addr = start;
-    while addr < end {
-        // SAFETY: caller guarantees `[base, base + length)` is mapped readable memory;
-        // `clflush` broadcasts coherently across all x86-64 CPUs.
-        unsafe {
-            core::arch::asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
-        }
-        addr = addr.saturating_add(LINE);
+    const PAGE: usize = crate::mm::PAGE_SIZE;
+    if length == 0 {
+        return;
     }
-    // SAFETY: serialize prior `clflush` instructions.
-    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+    let end = base.saturating_add(length);
+    let mut cur = base;
+    let mut flushed = false;
+    while cur < end {
+        let page_va = cur & !(PAGE - 1);
+        let page_end = page_va.saturating_add(PAGE);
+        let seg_end = page_end.min(end);
+        if crate::mm::map::physical(page_va as u64).is_some() {
+            let mut addr = cur & !(LINE - 1);
+            while addr < seg_end {
+                // SAFETY: `page_va` is verified mapped above; `clflush`
+                // broadcasts coherently across all x86-64 CPUs.
+                unsafe {
+                    core::arch::asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
+                }
+                addr = addr.saturating_add(LINE);
+            }
+            flushed = true;
+        }
+        cur = seg_end;
+    }
+    if flushed {
+        // SAFETY: serialize prior `clflush` instructions.
+        unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+    }
 }
 
 /// Write back and invalidate all processor caches on every CPU (`WBINVD` IPI).
@@ -433,31 +460,6 @@ pub fn pt_root_of(_va: u64) -> u64 {
     pt_root()
 }
 
-/// Before a call into firmware's runtime code: switch to `SYSTEM_CR3`, where
-/// firmware's regions are identity-mapped in the low half, and return the
-/// caller's previous root.
-pub fn firmware_enter() -> u64 {
-    let saved = current_address_space();
-    let system = kernel_address_space();
-    if system != 0 && saved != system {
-        // SAFETY: `system` is `SYSTEM_CR3`.
-        unsafe { switch_address_space(system) };
-    }
-    saved
-}
-
-/// After a firmware call that returned: restore the address space saved by
-/// [`firmware_enter`].
-///
-/// # Safety
-/// `saved` must be `0` or a live PML4 physical address returned by [`firmware_enter`].
-pub unsafe fn firmware_leave(saved: u64) {
-    if saved != 0 && current_address_space() != saved {
-        // SAFETY: per caller contract.
-        unsafe { switch_address_space(saved) };
-    }
-}
-
 /// Run a UEFI runtime service call while preserving full x87/SSE/AVX extended
 /// processor state (the kernel compiles without SSE, while UEFI runtime code
 /// freely uses XMM/YMM) and temporarily switching CR3 to the system address
@@ -468,10 +470,17 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let mut fp = XSaveArea([0u8; xstate::MAX_AREA_SIZE]);
     // SAFETY: `fp` is 64-byte aligned and `MAX_AREA_SIZE >= xstate::area_size()`.
     unsafe { xstate::save(fp.0.as_mut_ptr()) };
-    let saved = firmware_enter();
+    let saved = current_address_space();
+    let system = kernel_address_space();
+    if system != 0 && saved != system {
+        // SAFETY: `system` is `SYSTEM_CR3`.
+        unsafe { switch_address_space(system) };
+    }
     let result = call();
-    // SAFETY: `saved` came from `firmware_enter` on this CPU.
-    unsafe { firmware_leave(saved) };
+    if saved != 0 && current_address_space() != saved {
+        // SAFETY: `saved` was the live PML4 active on entry to `firmware_call`.
+        unsafe { switch_address_space(saved) };
+    }
     // SAFETY: `fp` holds the exact image saved above on the same CPU.
     unsafe { xstate::restore(fp.0.as_mut_ptr()) };
     result
@@ -540,13 +549,10 @@ pub fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
-    crate::ke::ipi::call_all(flush_range_local, (&raw const range).addr());
+    crate::ke::ipi::call_ref(u64::MAX, &range, flush_range_local);
 }
 
-fn flush_range_local(range: usize) {
-    // SAFETY: the caller's pair lives until every processor has
-    // answered (`ipi::call` waits).
-    let [va, pages] = unsafe { (range as *const [u64; 2]).read() };
+fn flush_range_local(&[va, pages]: &[u64; 2]) {
     if pages as usize > FULL_TLB_FLUSH_THRESHOLD {
         // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
         // them all in one shot. High-half kernel addresses have `PTE.G` set
@@ -566,7 +572,7 @@ fn flush_range_local(range: usize) {
                 );
             }
         } else {
-            let were_on = interrupts_off();
+            let _irq = super::InterruptsOff::new();
             // SAFETY: toggling CR4.PGE (bit 7) off and back on with interrupts
             // masked discards all global and non-global TLBs without racing an
             // interrupt handler while PGE is temporarily clear.
@@ -582,7 +588,6 @@ fn flush_range_local(range: usize) {
                     options(nostack)
                 );
             }
-            interrupts_restore(were_on);
         }
         return;
     }
@@ -661,30 +666,6 @@ pub fn stack_pointer() -> usize {
     rsp
 }
 
-/// Read a 16-bit value from an I/O port (used by ACPI PM1a/PM1b read-modify-write).
-///
-/// # Safety
-/// `port` is a valid firmware-described ACPI PM1 control port.
-pub unsafe fn io_in16(port: u16) -> u16 {
-    let value: u16;
-    // SAFETY: per caller contract.
-    unsafe {
-        core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
-    }
-    value
-}
-
-/// Write a 16-bit value to an I/O port (used by ACPI PM1a/PM1b S5 fallback).
-///
-/// # Safety
-/// `port` is a valid firmware-described ACPI PM1 control port.
-pub unsafe fn io_out16(port: u16, value: u16) {
-    // SAFETY: per caller contract.
-    unsafe {
-        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack));
-    }
-}
-
 /// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from
 /// CPUID leaves 0 and 1 and the calibrated TSC frequency.
 pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
@@ -726,9 +707,16 @@ pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) 
 /// an explicit non-cached virtual mapping alias (false on cache-coherent x86-64).
 pub const DMA_NEEDS_UNCACHED_COMMON: bool = false;
 
-/// Architecture cache maintenance for DMA transfers (no-op on cache-coherent x86-64).
+/// Minimum DMA buffer alignment in bytes (1 on cache-coherent x86-64).
 #[inline]
-pub fn dma_cache_sync_va(_start: *const u8, _len: usize, _write_to_device: bool) {}
+pub fn dma_alignment() -> u32 {
+    1
+}
+
+/// Architecture cache maintenance for DMA transfers over RAM (no-op on
+/// cache-coherent x86-64).
+#[inline]
+pub fn dma_cache_sync_ram(_pa: u64, _len: usize, _write_to_device: bool) {}
 
 /// Arm hardware SMAP (`clac`) on entry to an NK kernel export from a driver
 /// and return the caller's saved `AC` and entry-IRQL state.

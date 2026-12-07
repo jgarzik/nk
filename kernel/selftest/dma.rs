@@ -227,7 +227,8 @@ fn adapter() -> Result<u32, &'static str> {
         }
         let alignment: Alignment = a.op(|o| o.GetDmaAlignment);
         let flush: FlushBuffer = a.op(|o| o.FlushDmaBuffer);
-        if alignment(a.adapter) != 1 || flush(a.adapter, core::ptr::null_mut(), 1) != STATUS_SUCCESS
+        if alignment(a.adapter) != crate::arch::dma_alignment()
+            || flush(a.adapter, core::ptr::null_mut(), 1) != STATUS_SUCCESS
         {
             return Err("a bus master's alignment or flush is wrong");
         }

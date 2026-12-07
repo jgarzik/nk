@@ -13,110 +13,139 @@
 
 use super::smp;
 use crate::hal::platform;
-use crate::mm;
+#[cfg(feature = "selftest")]
+use crate::mm::io::IoMapping;
+use crate::mm::{self, io::Mmio};
 use nk_hal::interrupt::Line;
 #[cfg(feature = "selftest")]
 use nk_hal::interrupt::{Polarity, Trigger};
 use nk_hal::x86::{
-    DEVICE_VECTORS, IoApic, REDIRECTION_MASKED, VectorMap, device_irql_of_vector, io_apic_inputs,
-    irql_of_vector, message, redirection, redirection_target,
+    DEVICE_VECTORS, MAX_IO_APICS, REDIRECTION_MASKED, VectorMap, device_irql_of_vector,
+    io_apic_inputs, irql_of_vector, message, redirection, redirection_target,
 };
 
 const INDEX: usize = 0x00;
 const DATA: usize = 0x10;
+const IOAPIC_MMIO_LEN: usize = 0x20;
 const REG_VERSION: u32 = 1;
 const REG_REDIRECTION: u32 = 0x10;
 
-fn read(io: &IoApic, register: u32) -> u32 {
-    let base = mm::phys_to_virt(io.address);
-    // SAFETY: the I/O APIC's register page in the direct map: an index
-    // register and a data register, read and written volatile.
-    unsafe {
-        base.add(INDEX).cast::<u32>().write_volatile(register);
-        base.add(DATA).cast::<u32>().read_volatile()
+#[derive(Clone, Copy)]
+struct IoApicEntry {
+    mmio: Mmio<'static>,
+    gsi_base: u32,
+    inputs: u32,
+}
+
+impl IoApicEntry {
+    fn read(&self, register: u32) -> u32 {
+        self.mmio.write32(INDEX, register);
+        self.mmio.read32(DATA)
+    }
+
+    fn write(&self, register: u32, value: u32) {
+        self.mmio.write32(INDEX, register);
+        self.mmio.write32(DATA, value);
     }
 }
 
-fn write(io: &IoApic, register: u32, value: u32) {
-    let base = mm::phys_to_virt(io.address);
-    // SAFETY: as in `read`.
-    unsafe {
-        base.add(INDEX).cast::<u32>().write_volatile(register);
-        base.add(DATA).cast::<u32>().write_volatile(value);
-    }
+/// Exclusive owner of all I/O APIC MMIO register blocks, stored inside
+/// `hal::interrupt::STATE` so index/data register pairs are serialized by
+/// Rust's borrow checker (`&mut self`) rather than caller convention.
+pub struct LineController {
+    entries: [Option<IoApicEntry>; MAX_IO_APICS],
+    len: usize,
 }
 
-/// Mask every input of every I/O APIC: firmware may have left some
-/// routed (its timer, for one).
-pub fn init() {
-    for io in platform::get().controllers.io_apics() {
-        for input in 0..io_apic_inputs(read(io, REG_VERSION)) {
-            let register = REG_REDIRECTION + 2 * input;
-            write(io, register, read(io, register) | REDIRECTION_MASKED);
+impl LineController {
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; MAX_IO_APICS],
+            len: 0,
         }
     }
-}
 
-/// The I/O APIC that global system interrupt `gsi` is an input of, and
-/// the low register of that input.
-fn input(gsi: u32) -> Option<(&'static IoApic, u32)> {
-    platform::get()
-        .controllers
-        .io_apics()
-        .iter()
-        .find_map(|io| {
+    /// Discover all MADT I/O APICs, mint their [`Mmio`] capabilities, and mask
+    /// every input (firmware may have left its timer or other lines routed).
+    pub fn init(&mut self) {
+        self.len = 0;
+        for io in platform::get().controllers.io_apics() {
+            if self.len >= MAX_IO_APICS {
+                break;
+            }
+            // SAFETY: MADT-described I/O APIC register block in the permanent
+            // direct map, owned exclusively by `LineController` under
+            // `hal::interrupt::STATE`.
+            let Some(mmio) = (unsafe { Mmio::new(mm::phys_to_virt(io.address), IOAPIC_MMIO_LEN) })
+            else {
+                continue;
+            };
+            let mut entry = IoApicEntry {
+                mmio,
+                gsi_base: io.gsi_base,
+                inputs: 0,
+            };
+            let inputs = io_apic_inputs(entry.read(REG_VERSION));
+            entry.inputs = inputs;
+            for input in 0..inputs {
+                let register = REG_REDIRECTION + 2 * input;
+                let cur = entry.read(register);
+                entry.write(register, cur | REDIRECTION_MASKED);
+            }
+            self.entries[self.len] = Some(entry);
+            self.len += 1;
+        }
+    }
+
+    /// The I/O APIC that global system interrupt `gsi` is an input of, and
+    /// the low register of that input.
+    fn input(&self, gsi: u32) -> Option<(&IoApicEntry, u32)> {
+        self.entries[..self.len].iter().flatten().find_map(|io| {
             let input = gsi.checked_sub(io.gsi_base)?;
-            (input < io_apic_inputs(read(io, REG_VERSION)))
-                .then_some((io, REG_REDIRECTION + 2 * input))
+            (input < io.inputs).then_some((io, REG_REDIRECTION + 2 * input))
         })
-}
+    }
 
-/// The global system interrupts of the controller `gsi` is a line of:
-/// the first, and how many.
-pub fn line_set(gsi: u32) -> Option<(u32, u32)> {
-    platform::get()
-        .controllers
-        .io_apics()
-        .iter()
-        .find_map(|io| {
-            let inputs = io_apic_inputs(read(io, REG_VERSION));
-            (gsi.checked_sub(io.gsi_base)? < inputs).then_some((io.gsi_base, inputs))
+    /// The global system interrupts of the controller `gsi` is a line of:
+    /// the first, and how many.
+    pub fn line_set(&mut self, gsi: u32) -> Option<(u32, u32)> {
+        self.entries[..self.len].iter().flatten().find_map(|io| {
+            (gsi.checked_sub(io.gsi_base)? < io.inputs).then_some((io.gsi_base, io.inputs))
         })
-}
+    }
 
-/// Have `line` raise `vector` on processor `processor`, masked for now.
-/// `false` if no I/O APIC has that input or the processor cannot be
-/// named in a redirection register.
-pub fn line_route(line: Line, vector: u32, _level: u8, processor: usize) -> bool {
-    let (Some((io, register)), Some(target)) = (
-        input(line.gsi),
-        redirection_target(smp::hardware_id(processor)),
-    ) else {
-        return false;
-    };
-    // Masked first, so the input never fires half written.
-    write(
-        io,
-        register,
-        redirection(vector, line.trigger, line.polarity, true),
-    );
-    write(io, register + 1, target);
-    true
-}
-
-/// Unmask or mask the input `gsi`.
-pub fn line_enable(gsi: u32, on: bool) {
-    if let Some((io, register)) = input(gsi) {
-        let entry = read(io, register);
-        write(
-            io,
+    /// Have `line` raise `vector` on processor `processor`, masked for now.
+    /// `false` if no I/O APIC has that input or the processor cannot be
+    /// named in a redirection register.
+    pub fn line_route(&mut self, line: Line, vector: u32, _level: u8, processor: usize) -> bool {
+        let (Some((io, register)), Some(target)) = (
+            self.input(line.gsi),
+            redirection_target(smp::hardware_id(processor)),
+        ) else {
+            return false;
+        };
+        // Masked first, so the input never fires half written.
+        io.write(
             register,
-            if on {
-                entry & !REDIRECTION_MASKED
-            } else {
-                entry | REDIRECTION_MASKED
-            },
+            redirection(vector, line.trigger, line.polarity, true),
         );
+        io.write(register + 1, target);
+        true
+    }
+
+    /// Unmask or mask the input `gsi`.
+    pub fn line_enable(&mut self, gsi: u32, on: bool) {
+        if let Some((io, register)) = self.input(gsi) {
+            let entry = io.read(register);
+            io.write(
+                register,
+                if on {
+                    entry & !REDIRECTION_MASKED
+                } else {
+                    entry | REDIRECTION_MASKED
+                },
+            );
+        }
     }
 }
 
@@ -228,22 +257,13 @@ impl InterruptVectors {
 /// input no ISA device has; `fire` sets its comparator a moment ahead,
 /// and it then holds its line until its status bit is written.
 pub struct TestSource {
-    /// The timer block's registers, mapped.
-    registers: *mut u8,
+    /// The timer block's registers, mapped and automatically unmapped on drop.
+    registers: IoMapping,
     timer: usize,
     gsi: u32,
     /// The block's configuration as found.
     was: u64,
 }
-
-// SAFETY: the pointer names device registers; the service routine and
-// the test use them from different processors by volatile accesses of
-// whole registers.
-#[cfg(feature = "selftest")]
-unsafe impl Sync for TestSource {}
-// SAFETY: as above.
-#[cfg(feature = "selftest")]
-unsafe impl Send for TestSource {}
 
 #[cfg(feature = "selftest")]
 const HPET_CAPABILITIES: usize = 0x000;
@@ -264,18 +284,12 @@ const HPET_PAGE: usize = 0x400;
 
 #[cfg(feature = "selftest")]
 impl TestSource {
-    fn register(&self, offset: usize) -> *mut u64 {
-        self.registers.wrapping_add(offset).cast()
-    }
-
     fn get(&self, offset: usize) -> u64 {
-        // SAFETY: a 64-bit register of the timer block, mapped by `find`.
-        unsafe { self.register(offset).read_volatile() }
+        self.registers.mmio().read64(offset)
     }
 
     fn put(&self, offset: usize, value: u64) {
-        // SAFETY: as in `get`.
-        unsafe { self.register(offset).write_volatile(value) }
+        self.registers.mmio().write64(offset, value);
     }
 
     fn configuration(&self) -> usize {
@@ -290,13 +304,11 @@ impl TestSource {
     /// timer that can be routed to an input above the ISA interrupts.
     pub fn find() -> Option<Self> {
         let address = platform::get().firmware.hpet?;
-        let registers = mm::io::map_physical(
-            address,
-            HPET_PAGE,
-            nk_mm::protect::protection(
-                nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
-            )?,
+        let prot = nk_mm::protect::protection(
+            nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_NOCACHE,
         )?;
+        // SAFETY: ACPI HPET table describes this MMIO register block.
+        let registers = unsafe { IoMapping::map_device(address, HPET_PAGE, prot) }?;
         let mut source = Self {
             registers,
             timer: 0,
@@ -309,8 +321,6 @@ impl TestSource {
         source.timer = timers - 1;
         let routes = (source.get(source.configuration()) >> 32) as u32 & !0xFFFF;
         if routes == 0 {
-            // SAFETY: `registers` came from `map_physical` above and is not used after.
-            unsafe { mm::io::unmap_physical(registers, HPET_PAGE) };
             return None;
         }
         source.gsi = 31 - routes.leading_zeros();
@@ -361,7 +371,5 @@ impl Drop for TestSource {
     fn drop(&mut self) {
         self.quiet();
         self.put(HPET_CONFIGURATION, self.was);
-        // SAFETY: `self.registers` came from `map_physical` and is dropped here.
-        unsafe { mm::io::unmap_physical(self.registers, HPET_PAGE) };
     }
 }

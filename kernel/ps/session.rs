@@ -549,8 +549,13 @@ pub(crate) fn open_session(
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
 
-    let found =
-        crate::ob::open_by_name_typed::<SessionObject>(root, &wide, oa_attrs, desired_access, rq);
+    let found = crate::ob::open_by_name_typed::<SessionObject>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &wide,
+        oa_attrs,
+        desired_access,
+        rq,
+    );
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {

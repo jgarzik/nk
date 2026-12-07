@@ -22,17 +22,24 @@
 /// Where a format's arguments come from, and how what they point to is
 /// read.
 pub trait Arguments {
+    /// Opaque handle for a string pointer read from the argument stream.
+    /// Implementors whose backing reads raw memory keep the inner pointer
+    /// private so callers cannot forge arbitrary addresses.
+    type Str: Copy;
+
     /// The next argument, as the 64 bits it was passed in.
     fn next(&mut self) -> u64;
-    /// The characters of the NUL-terminated narrow string at `address`,
+    /// Pop the next string-pointer argument; `None` if null.
+    fn next_str(&mut self) -> Option<Self::Str>;
+    /// Pop the next counted-string (`ANSI_STRING` or `UNICODE_STRING`) argument
+    /// and return its buffer handle and character count, or `None` if either
+    /// the descriptor pointer or its buffer pointer is null.
+    fn next_counted(&mut self, wide: bool) -> Option<(Self::Str, usize)>;
+    /// The characters of the NUL-terminated narrow string `s`,
     /// at most `limit` of them.
-    fn narrow(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16));
+    fn narrow(&mut self, s: Self::Str, limit: usize, out: &mut dyn FnMut(u16));
     /// The same for a wide string.
-    fn wide(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16));
-    /// The buffer address and length in characters of the counted
-    /// string (`ANSI_STRING`, or `UNICODE_STRING` if `wide`) at
-    /// `address`.
-    fn counted(&mut self, address: u64, wide: bool) -> (u64, usize);
+    fn wide(&mut self, s: Self::Str, limit: usize, out: &mut dyn FnMut(u16));
 }
 
 /// Where produced characters go.
@@ -123,43 +130,43 @@ fn number(
 }
 
 /// A string argument: counted first, so that it can be padded.
-fn string(
+fn string<A: Arguments + ?Sized>(
     spec: &Spec,
-    args: &mut dyn Arguments,
-    address: u64,
+    args: &mut A,
+    text: Option<A::Str>,
     wide: bool,
     limit: usize,
     out: &mut dyn FnMut(u16),
 ) {
-    if address == 0 {
+    let Some(text) = text else {
         let null = b"(null)";
         let shown = spec.precision.map_or(null.len(), |p| p.min(null.len()));
         return padded(spec, shown, out, &mut |out| {
             null[..shown].iter().for_each(|&c| out(u16::from(c)));
         });
-    }
+    };
     let limit = spec.precision.map_or(limit, |p| p.min(limit));
     let mut len = 0;
     if wide {
-        args.wide(address, limit, &mut |_| len += 1);
+        args.wide(text, limit, &mut |_| len += 1);
     } else {
-        args.narrow(address, limit, &mut |_| len += 1);
+        args.narrow(text, limit, &mut |_| len += 1);
     }
     padded(spec, len, out, &mut |out| {
         if wide {
-            args.wide(address, limit, out);
+            args.wide(text, limit, out);
         } else {
-            args.narrow(address, limit, out);
+            args.narrow(text, limit, out);
         }
     });
 }
 
 /// A width or precision at `pending`: digits, or `*` for "the next
 /// argument". None if there is neither.
-fn count(
+fn count<A: Arguments + ?Sized>(
     pending: &mut Option<u16>,
     format: &mut dyn Iterator<Item = u16>,
-    args: &mut dyn Arguments,
+    args: &mut A,
 ) -> Option<i64> {
     if *pending == Some(u16::from(b'*')) {
         *pending = format.next();
@@ -179,10 +186,10 @@ fn count(
 /// Write `format`, with its arguments substituted, to `out`.
 /// `wide_format` says whether the format itself is a wide string, which
 /// decides what a bare `%s` and `%c` mean.
-pub fn format(
+pub fn format<A: Arguments + ?Sized>(
     format: &mut dyn Iterator<Item = u16>,
     wide_format: bool,
-    args: &mut dyn Arguments,
+    args: &mut A,
     out: &mut dyn FnMut(u16),
 ) {
     let is = |c: Option<u16>, ch: u8| c == Some(u16::from(ch));
@@ -296,17 +303,14 @@ pub fn format(
             }
             b's' | b'S' => {
                 let wide = spec.wide.unwrap_or((kind == b's') == wide_format);
-                let address = args.next();
-                string(&spec, args, address, wide, usize::MAX, out);
+                let text = args.next_str();
+                string(&spec, args, text, wide, usize::MAX, out);
             }
             b'Z' => {
                 let wide = spec.wide == Some(true);
-                let address = args.next();
-                if address == 0 {
-                    string(&spec, args, 0, wide, 0, out);
-                } else {
-                    let (buffer, len) = args.counted(address, wide);
-                    string(&spec, args, buffer, wide, len, out);
+                match args.next_counted(wide) {
+                    None => string(&spec, args, None, wide, 0, out),
+                    Some((buffer, len)) => string(&spec, args, Some(buffer), wide, len, out),
                 }
             }
             // Not a type this engine knows: Windows prints the
@@ -339,27 +343,31 @@ mod tests {
     }
 
     impl Arguments for Test<'_> {
+        type Str = usize;
+
         fn next(&mut self) -> u64 {
             self.values
                 .next()
                 .expect("the format asks for an argument that was not passed")
         }
-        fn narrow(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-            self.narrow[address as usize - 1]
+        fn next_str(&mut self) -> Option<usize> {
+            let v = self.next();
+            (v != 0).then_some(v as usize)
+        }
+        fn next_counted(&mut self, wide: bool) -> Option<(usize, usize)> {
+            let addr = self.next_str()?;
+            let table = if wide { self.wide } else { self.narrow };
+            // Counted strings: the same tables, but only the first 3.
+            Some((addr, table[addr - 1].len().min(3)))
+        }
+        fn narrow(&mut self, s: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+            self.narrow[s - 1]
                 .bytes()
                 .take(limit)
                 .for_each(|b| out(u16::from(b)));
         }
-        fn wide(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-            self.wide[address as usize - 1]
-                .encode_utf16()
-                .take(limit)
-                .for_each(out);
-        }
-        fn counted(&mut self, address: u64, wide: bool) -> (u64, usize) {
-            let table = if wide { self.wide } else { self.narrow };
-            // Counted strings: the same tables, but only the first 3.
-            (address, table[address as usize - 1].len().min(3))
+        fn wide(&mut self, s: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+            self.wide[s - 1].encode_utf16().take(limit).for_each(out);
         }
     }
 

@@ -786,7 +786,7 @@ fn open_goes_to_the_top() -> Result<u32, &'static str> {
         }
         // SAFETY: the file is open: its object names its device.
         unsafe {
-            let file = crate::ob::handle::reference(opened, Some(&raw const object::FILE_TYPE))
+            let file = crate::ob::handle::reference(opened, Some(&object::FILE_TYPE))
                 .map_err(|_| "the handle names no file")?;
             let named = (*file.cast::<FILE_OBJECT>()).DeviceObject;
             drop(file);

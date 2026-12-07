@@ -832,7 +832,8 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
         frame.x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
         return 2;
     }
-    super::enable_interrupts();
+    // SAFETY: terminating an EL0 thread at PASSIVE_LEVEL after trap entry.
+    unsafe { super::enable_interrupts() };
     let st = thread::CurrentThread::current().exit_status();
     crate::ps::user::notify_thread_exit(st);
     // SAFETY: as above.
@@ -842,7 +843,8 @@ pub fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
 /// Mark the current process terminated with `status` and either unwind an
 /// active `KeUserModeCallback` (returning `2`) or exit the thread cleanly.
 pub fn terminate_user_trap(frame: &mut Frame, status: NTSTATUS) -> u8 {
-    super::enable_interrupts();
+    // SAFETY: terminating an EL0 trap at PASSIVE_LEVEL with no masked-IRQ guard held.
+    unsafe { super::enable_interrupts() };
     crate::ps::user::request_terminate_current_process(status);
     finish_user_trap_exit(frame)
 }
@@ -889,11 +891,14 @@ pub fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
         frame.x[0],
         0,
     ) {
-        super::enable_interrupts();
-        // SAFETY: selftest observer thread holds no NK guards or callbacks.
-        unsafe { thread::exit() };
+        // SAFETY: selftest observer thread exits at PASSIVE_LEVEL with no guards or callbacks.
+        unsafe {
+            super::enable_interrupts();
+            thread::exit()
+        };
     }
-    super::enable_interrupts();
+    // SAFETY: EL0 `__fastfail` at PASSIVE_LEVEL before logging and termination.
+    unsafe { super::enable_interrupts() };
     kprintln!(
         "user: __fastfail(brk 0xF003) pc={:#x} code={:#x} sp={:#x}",
         frame.elr,

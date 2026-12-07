@@ -68,64 +68,54 @@ impl<'a> OpenRequest<'a> {
     }
 }
 
-/// Active in-flight `(thread_addr, open_packet_addr)` pairs created by NK's
-/// `open_object_as` / `parse_file`. Checked instead of trusting magic
-/// bytes in a foreign driver's `ParseContext`.
-static ACTIVE_OPEN_PACKETS: ke::SpinLock<Vec<(usize, usize)>> =
-    ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new());
-
-/// RAII registration of an in-flight stack [`OpenPacket`] for the current thread.
+/// RAII registration of an in-flight stack [`OpenPacket`] on the current
+/// thread's intrusive LIFO stack (zero lock, zero heap allocation).
 struct OpenPacketGuard {
-    thread: usize,
-    pkt: usize,
+    prev: ke::thread::OpenPacketHead,
+    pkt: ke::thread::OpenPacketHead,
 }
 
 impl OpenPacketGuard {
-    fn enter(pkt: *mut OpenPacket<'_>) -> Self {
+    fn enter(pkt: ke::thread::OpenPacketHead) -> Self {
         ke::thread::guard_enter();
-        let thread = ke::thread::current().addr();
-        let pkt = pkt.addr();
-        ACTIVE_OPEN_PACKETS.lock().push((thread, pkt));
-        Self { thread, pkt }
+        let prev = ke::thread::swap_open_packet_head(pkt);
+        Self { prev, pkt }
     }
 }
 
 impl Drop for OpenPacketGuard {
     fn drop(&mut self) {
-        let empty = {
-            let mut active = ACTIVE_OPEN_PACKETS.lock();
-            if let Some(pos) = active
-                .iter()
-                .rposition(|&(t, p)| t == self.thread && p == self.pkt)
-            {
-                active.swap_remove(pos);
-            }
-            if active.is_empty() {
-                core::mem::take(&mut *active)
-            } else {
-                Vec::new()
-            }
-        };
-        drop(empty);
+        let popped = ke::thread::swap_open_packet_head(self.prev);
+        debug_assert_eq!(
+            popped.addr(),
+            self.pkt.addr(),
+            "OpenPacketGuard dropped out of LIFO order"
+        );
         ke::thread::guard_leave();
     }
 }
 
-/// True iff `context` is a live [`OpenPacket`] registered by the current thread.
-fn is_active_open_packet(context: *mut c_void) -> bool {
-    if context.is_null() {
+/// True iff `addr` is a live [`OpenPacket`] registered on the current thread's
+/// intrusive stack.
+fn is_active_open_packet_addr(addr: usize) -> bool {
+    if addr == 0 {
         return false;
     }
-    let thread = ke::thread::current().addr();
-    let addr = context.addr();
-    ACTIVE_OPEN_PACKETS
-        .lock()
-        .iter()
-        .any(|&(t, p)| t == thread && p == addr)
+    let mut cur = ke::thread::open_packet_head();
+    while !cur.is_null() {
+        if cur.addr() == addr {
+            return true;
+        }
+        // SAFETY: every node on this thread's `open_packet_head` chain is a
+        // live `#[repr(C)] OpenPacket` on this thread's stack whose first field
+        // is `prev: OpenPacketHead`, unlinked before its stack frame leaves.
+        cur = unsafe { cur.as_ptr().cast::<ke::thread::OpenPacketHead>().read() };
+    }
+    false
 }
 
 /// Magic tag still carried on [`OpenPacket`] for diagnostics alongside
-/// [`ACTIVE_OPEN_PACKETS`] membership.
+/// per-thread intrusive stack membership.
 const OPEN_PACKET_MAGIC: u64 = u64::from_le_bytes(*b"NKOPNPKT");
 
 /// Maximum number of `STATUS_REPARSE` redirections followed during one open
@@ -134,8 +124,12 @@ const MAX_REPARSE: usize = 32;
 
 /// Internal parse context passed through `ob::open_by_name_with_state` into
 /// [`parse_device`] / [`parse_file`] (`IopParseDevice` / `IopParseFile`).
+///
+/// `prev` MUST remain the first field (`offset_of!(OpenPacket, prev) == 0`) so
+/// [`is_active_open_packet_addr`] can walk the per-thread intrusive chain.
 #[repr(C)]
 struct OpenPacket<'a> {
+    prev: ke::thread::OpenPacketHead,
     magic: u64,
     request: &'a OpenRequest<'a>,
     extra: &'a Extra,
@@ -195,7 +189,7 @@ pub unsafe extern "C" fn parse_device(
     let remainder = remainder_owned.as_slice();
     // Verify `context` against the current thread's active `OpenPacket` table
     // rather than trusting magic bytes in foreign memory.
-    let is_pkt = is_active_open_packet(context);
+    let is_pkt = is_active_open_packet_addr(context.addr());
 
     // Direct `DEVICE_OBJECT` lookup via `ObReferenceObjectByName` /
     // `ObOpenObjectByName` with `IoDeviceObjectType`.
@@ -502,7 +496,7 @@ pub unsafe extern "C" fn parse_device(
                     (*irp).SystemBuffer = system.cast();
                     (*irp).Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
                 }
-                match start(file, irp, req_mode).wait_for_create() {
+                match start(file, irp, req_mode)?.wait_for_create() {
                     Err(IoError::NotCompleted { dispatch_status }) => {
                         create_not_completed(related_device(file), major, dispatch_status)
                     }
@@ -638,7 +632,7 @@ pub unsafe extern "C" fn parse_file(
         {
             return STATUS_OBJECT_PATH_SYNTAX_BAD;
         }
-        let is_pkt = is_active_open_packet(context);
+        let is_pkt = is_active_open_packet_addr(context.addr());
         if is_pkt {
             let pkt = &mut *context.cast::<OpenPacket<'_>>();
             pkt.related = Some(ObRef::new(parse_object.cast()));
@@ -686,7 +680,9 @@ pub unsafe extern "C" fn parse_file(
                 location_flags: loc_flags,
                 ..Extra::default()
             };
+            let prev = ke::thread::open_packet_head();
             let mut pkt = OpenPacket {
+                prev,
                 magic: OPEN_PACKET_MAGIC,
                 request: &req,
                 extra: &extra,
@@ -697,7 +693,8 @@ pub unsafe extern "C" fn parse_file(
                 reparse_name: None,
             };
             let pkt_ptr = &raw mut pkt;
-            ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
+            let pkt_head = ke::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+            ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
                 parse_device(
                     dev.cast(),
                     object_type,
@@ -982,7 +979,9 @@ pub fn open_object_as(
     };
     for _ in 0..=MAX_REPARSE {
         let cur_name = owned_name.as_deref().unwrap_or(name);
+        let prev = ke::thread::open_packet_head();
         let mut pkt = OpenPacket {
+            prev,
             magic: OPEN_PACKET_MAGIC,
             request,
             extra,
@@ -993,10 +992,11 @@ pub fn open_object_as(
             reparse_name: None,
         };
         let pkt_ptr = &raw mut pkt;
-        let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_ptr), |_| {
-            // SAFETY: `pkt_ptr` stays live on this stack frame and is registered
-            // in `ACTIVE_OPEN_PACKETS` until `OpenPacketGuard` drops on return or
-            // SEH unwind.
+        let pkt_head = ke::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+        let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
+            // SAFETY: `pkt_ptr` stays live on this stack frame and is linked on
+            // the current thread's `open_packet_head` chain until
+            // `OpenPacketGuard` drops on return or SEH unwind.
             unsafe {
                 ob::open_by_name_with_state(
                     cur_root,

@@ -150,7 +150,6 @@ kernel/io/symlink.rs
 kernel/io/wmi.rs
 kernel/io/zwfile.rs
 kernel/kd/debugger.rs
-kernel/kd/fbcon.rs
 kernel/kd/mod.rs
 kernel/ke/apc.rs
 kernel/ke/bugcheck.rs

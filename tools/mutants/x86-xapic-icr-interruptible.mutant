@@ -4,5 +4,6 @@
 scenario: x86_64-soak-tcg
 fails: smp.ipi-interrupted
 file: kernel/arch/x86_64/apic.rs
-replace:         let saved = interrupts_off();
-with:         let saved = interrupts_off(); interrupts_restore(saved);
+occurrence: 1
+replace:         let _irq = crate::arch::InterruptsOff::new();
+with:         let _ = crate::arch::InterruptsOff::new();

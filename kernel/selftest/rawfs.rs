@@ -163,9 +163,8 @@ fn mount() -> Result<(), &'static str> {
             return Err("RAW FSCTL_UNLOCK_VOLUME did not succeed");
         }
         // F6: exercise `FO_SYNCHRONOUS_IO` per-file serialization lock.
-        let fo =
-            crate::ob::handle::reference(handle, Some(&raw const crate::ob::object::FILE_TYPE))
-                .map_err(|_| "could not reference file object for lock test")?;
+        let fo = crate::ob::handle::reference(handle, Some(&crate::ob::object::FILE_TYPE))
+            .map_err(|_| "could not reference file object for lock test")?;
         // SAFETY: `fo` holds a live `FILE_OBJECT`.
         let _lock = unsafe {
             file::FileObjectLock::acquire(fo.cast(), crate::svc::capture::PreviousMode::Kernel)

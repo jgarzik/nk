@@ -56,8 +56,18 @@ unsafe extern "C" {
 mod adapter {
     use nk_rtl::format::Arguments;
 
+    /// Opaque string-buffer handle produced exclusively from a [`Passed`]
+    /// argument stream.
+    #[derive(Clone, Copy)]
+    pub(super) struct PassedStr(*const u8);
+
     /// The arguments of a variadic call, as the entry stub laid them out.
     /// Constructible only via `unsafe fn new`.
+    ///
+    /// # Invariants
+    /// `self.0` points to the caller's variadic argument array matching its
+    /// format string, and every string or counted-string argument read from it
+    /// satisfies the C `printf` / NT `STRING` contract.
     pub(super) struct Passed(*const u64);
 
     impl Passed {
@@ -71,6 +81,8 @@ mod adapter {
     }
 
     impl Arguments for Passed {
+        type Str = PassedStr;
+
         fn next(&mut self) -> u64 {
             // SAFETY: `Passed::new`'s contract guarantees at least as many
             // arguments as the format string asks for.
@@ -81,11 +93,37 @@ mod adapter {
             }
         }
 
-        fn narrow(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-            let text = address as *const u8;
+        fn next_str(&mut self) -> Option<PassedStr> {
+            let addr = self.next();
+            (addr != 0).then_some(PassedStr(addr as *const u8))
+        }
+
+        fn next_counted(&mut self, wide: bool) -> Option<(PassedStr, usize)> {
+            let addr = self.next();
+            if addr == 0 {
+                return None;
+            }
+            // `ANSI_STRING` and `UNICODE_STRING` share a shape: length in
+            // bytes, capacity, buffer.
+            let string = addr as *const nk_ntabi::rtl::STRING;
+            // SAFETY: `Passed::new`'s contract guarantees a valid counted string.
+            let (bytes, buffer) = unsafe {
+                (
+                    usize::from((&raw const (*string).Length).read_unaligned()),
+                    (&raw const (*string).Buffer).read_unaligned(),
+                )
+            };
+            if buffer.is_null() {
+                return None;
+            }
+            Some((PassedStr(buffer), if wide { bytes / 2 } else { bytes }))
+        }
+
+        fn narrow(&mut self, s: PassedStr, limit: usize, out: &mut dyn FnMut(u16)) {
+            let text = s.0;
             for i in 0..limit {
-                // SAFETY: per `Passed::new`'s contract: NUL-terminated or at
-                // least `limit` characters long.
+                // SAFETY: `s` came from `Passed` per `Passed::new`'s contract:
+                // NUL-terminated or at least `limit` characters long.
                 match unsafe { text.add(i).read() } {
                     0 => break,
                     c => out(u16::from(c)),
@@ -93,26 +131,14 @@ mod adapter {
             }
         }
 
-        fn wide(&mut self, address: u64, limit: usize, out: &mut dyn FnMut(u16)) {
-            let text = address as *const u16;
+        fn wide(&mut self, s: PassedStr, limit: usize, out: &mut dyn FnMut(u16)) {
+            let text = s.0.cast::<u16>();
             for i in 0..limit {
                 // SAFETY: as in `narrow`.
                 match unsafe { text.add(i).read_unaligned() } {
                     0 => break,
                     c => out(c),
                 }
-            }
-        }
-
-        fn counted(&mut self, address: u64, wide: bool) -> (u64, usize) {
-            // `ANSI_STRING` and `UNICODE_STRING` share a shape: length in
-            // bytes, capacity, buffer.
-            let string = address as *const nk_ntabi::rtl::STRING;
-            // SAFETY: the driver passed a counted string.
-            unsafe {
-                let bytes = usize::from((&raw const (*string).Length).read_unaligned());
-                let buffer = (&raw const (*string).Buffer).read_unaligned() as u64;
-                (buffer, if wide { bytes / 2 } else { bytes })
             }
         }
     }

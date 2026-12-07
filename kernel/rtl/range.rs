@@ -17,7 +17,7 @@ use core::mem::{offset_of, size_of};
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST, RTL_RANGE_LIST_ITERATOR};
 use nk_ntabi::status::*;
-use nk_rtl::range::{self, FindError, Range, Ranges, Tolerance};
+use nk_rtl::range::{self, FindError, Ranges, Tolerance};
 
 /// One range of a list: what a driver sees of it, then its place in the
 /// chain. The links lie where Windows' entries have theirs.
@@ -35,126 +35,195 @@ const _: () = {
 /// Pool tag of the entries.
 const TAG: u32 = u32::from_le_bytes(*b"RRle");
 
-/// A driver's list.
-struct Driver(*mut RTL_RANGE_LIST);
+mod adapter {
+    use super::{Entry, TAG};
+    use crate::mm::pool;
+    use core::mem::{offset_of, size_of};
+    use nk_ntabi::ke::LIST_ENTRY;
+    use nk_ntabi::rtl::{RTL_RANGE, RTL_RANGE_LIST};
+    use nk_rtl::range::{Range, Ranges};
 
-// `Driver`'s methods, and the `Ranges` methods below, take raw entry
-// pointers and are safe: a `Driver` is made only by the unsafe `of`,
-// whose contract covers the list and every entry chained from it, and
-// the entry pointers they are handed are ones the same list gave
-// (doc/UNSAFE.md, rule 1).
-impl Driver {
-    /// # Safety
-    /// `list` is an initialised range list, and stays valid, with every
-    /// entry chained from it, while the result is used; nothing else
-    /// changes it meanwhile.
-    unsafe fn of(list: *mut RTL_RANGE_LIST) -> Self {
-        Self(list)
+    /// Opaque handle to a live range-list [`Entry`], constructible only by
+    /// [`Driver`] from a validated list or freshly allocated pool block.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct EntryId(*mut Entry);
+
+    impl EntryId {
+        pub(super) fn as_ptr(self) -> *mut Entry {
+            self.0
+        }
+
+        pub(super) fn addr(self) -> usize {
+            self.0.addr()
+        }
     }
 
-    fn head(&self) -> *mut LIST_ENTRY {
-        self.0.cast()
+    /// A driver's range list.
+    ///
+    /// # Invariants
+    /// `self.0` points to an initialised `RTL_RANGE_LIST` that remains live,
+    /// along with every `Entry` linked from it, for the lifetime of this
+    /// adapter, with no concurrent mutation.
+    pub(super) struct Driver(*mut RTL_RANGE_LIST);
+
+    impl Driver {
+        /// # Safety
+        /// `list` is an initialised range list, and stays valid, with every
+        /// entry chained from it, while the result is used; nothing else
+        /// changes it meanwhile.
+        pub(super) unsafe fn of(list: *mut RTL_RANGE_LIST) -> Self {
+            Self(list)
+        }
+
+        /// Wrap an existing iterator's current entry pointer into an [`EntryId`].
+        ///
+        /// # Safety
+        /// `ptr` is null or points to a live [`Entry`] currently linked in `self`.
+        pub(super) unsafe fn cursor(&self, ptr: *mut Entry) -> Option<EntryId> {
+            (!ptr.is_null()).then_some(EntryId(ptr))
+        }
+
+        /// Allocate a fresh unlinked entry initialised with `range`.
+        pub(super) fn alloc_entry(range: RTL_RANGE) -> Option<EntryId> {
+            let entry = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
+            if entry.is_null() {
+                return None;
+            }
+            // SAFETY: fresh pool block sized for `Entry`.
+            unsafe { (&raw mut (*entry).range).write(range) };
+            Some(EntryId(entry))
+        }
+
+        /// Allocate a fresh unlinked entry copied from `src` (incrementing the
+        /// counted user-data share count if `COUNTED` is set).
+        pub(super) fn clone_entry(&self, src: EntryId) -> Option<EntryId> {
+            let twin = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
+            if twin.is_null() {
+                return None;
+            }
+            // SAFETY: `twin` is a fresh pool block; `src` is a live entry of `self`.
+            unsafe {
+                (&raw mut (*twin).range)
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping(
+                        (&raw const (*src.0).range).cast(),
+                        size_of::<RTL_RANGE>(),
+                    );
+                if (&raw const (*twin).range.Flags).read() & nk_rtl::range::COUNTED != 0 {
+                    let count = (&raw const (*twin).range.UserData).read().cast::<u32>();
+                    count.write_unaligned(count.read_unaligned().wrapping_add(1));
+                }
+            }
+            Some(EntryId(twin))
+        }
+
+        /// Count one change to the list: `by` more ranges, and a new stamp.
+        pub(super) fn changed(&mut self, by: i32) {
+            // SAFETY: `Driver::of` guarantees `self.0` is a live writable range list.
+            unsafe {
+                let count = &raw mut (*self.0).Count;
+                count.write(count.read().wrapping_add_signed(by));
+                let stamp = &raw mut (*self.0).Stamp;
+                stamp.write(stamp.read().wrapping_add(1));
+            }
+        }
+
+        fn head(&self) -> *mut LIST_ENTRY {
+            self.0.cast()
+        }
+
+        /// The entry whose links are at `links`, unless that is the head.
+        fn entry(&self, links: *mut LIST_ENTRY) -> Option<EntryId> {
+            (links != self.head())
+                .then(|| EntryId(links.wrapping_byte_sub(offset_of!(Entry, links)).cast()))
+        }
     }
 
-    /// The entry whose links are at `links`, unless that is the head.
-    fn entry(&self, links: *mut LIST_ENTRY) -> Option<*mut Entry> {
-        (links != self.head()).then(|| links.wrapping_byte_sub(offset_of!(Entry, links)).cast())
-    }
-}
+    impl Ranges for Driver {
+        type Id = EntryId;
 
-impl Ranges for Driver {
-    type Id = *mut Entry;
+        fn first(&self) -> Option<EntryId> {
+            // SAFETY: `of`'s contract.
+            self.entry(unsafe { (&raw const (*self.head()).Flink).read() })
+        }
 
-    fn first(&self) -> Option<*mut Entry> {
-        // SAFETY: `of`'s contract.
-        self.entry(unsafe { (&raw const (*self.head()).Flink).read() })
-    }
+        fn last(&self) -> Option<EntryId> {
+            // SAFETY: `of`'s contract.
+            self.entry(unsafe { (&raw const (*self.head()).Blink).read() })
+        }
 
-    fn last(&self) -> Option<*mut Entry> {
-        // SAFETY: `of`'s contract.
-        self.entry(unsafe { (&raw const (*self.head()).Blink).read() })
-    }
+        fn next(&self, id: EntryId) -> Option<EntryId> {
+            // SAFETY: `of`'s contract: `id` is an entry of the list.
+            self.entry(unsafe { (&raw const (*id.0).links.Flink).read() })
+        }
 
-    fn next(&self, id: *mut Entry) -> Option<*mut Entry> {
-        // SAFETY: `of`'s contract: `id` is an entry of the list.
-        self.entry(unsafe { (&raw const (*id).links.Flink).read() })
-    }
+        fn previous(&self, id: EntryId) -> Option<EntryId> {
+            // SAFETY: as for `next`.
+            self.entry(unsafe { (&raw const (*id.0).links.Blink).read() })
+        }
 
-    fn previous(&self, id: *mut Entry) -> Option<*mut Entry> {
-        // SAFETY: as for `next`.
-        self.entry(unsafe { (&raw const (*id).links.Blink).read() })
-    }
+        fn range(&self, id: EntryId) -> Range {
+            // SAFETY: as for `next`.
+            unsafe {
+                Range {
+                    start: (&raw const (*id.0).range.Start).read(),
+                    end: (&raw const (*id.0).range.End).read(),
+                    attributes: (&raw const (*id.0).range.Attributes).read(),
+                    flags: (&raw const (*id.0).range.Flags).read(),
+                    owner: (&raw const (*id.0).range.Owner).read().addr(),
+                }
+            }
+        }
 
-    fn range(&self, id: *mut Entry) -> Range {
-        // SAFETY: as for `next`.
-        unsafe {
-            Range {
-                start: (&raw const (*id).range.Start).read(),
-                end: (&raw const (*id).range.End).read(),
-                attributes: (&raw const (*id).range.Attributes).read(),
-                flags: (&raw const (*id).range.Flags).read(),
-                owner: (&raw const (*id).range.Owner).read().addr(),
+        fn set_flags(&mut self, id: EntryId, flags: u8) {
+            // SAFETY: as for `next`.
+            unsafe { (&raw mut (*id.0).range.Flags).write(flags) }
+        }
+
+        fn insert(&mut self, new: EntryId, before: Option<EntryId>) {
+            // SAFETY: `of`'s contract; `new` is an unlinked pool entry.
+            unsafe {
+                let after = match before {
+                    Some(before) => &raw mut (*before.0).links,
+                    None => self.head(),
+                };
+                let links = &raw mut (*new.0).links;
+                let previous = (&raw const (*after).Blink).read();
+                links.write(LIST_ENTRY {
+                    Flink: after,
+                    Blink: previous,
+                });
+                (&raw mut (*previous).Flink).write(links);
+                (&raw mut (*after).Blink).write(links);
+            }
+        }
+
+        fn remove(&mut self, id: EntryId) {
+            // SAFETY: as for `next`.
+            unsafe {
+                let LIST_ENTRY { Flink, Blink } = (&raw const (*id.0).links).read();
+                (&raw mut (*Blink).Flink).write(Flink);
+                (&raw mut (*Flink).Blink).write(Blink);
             }
         }
     }
-
-    fn set_flags(&mut self, id: *mut Entry, flags: u8) {
-        // SAFETY: as for `next`.
-        unsafe { (&raw mut (*id).range.Flags).write(flags) }
-    }
-
-    fn insert(&mut self, new: *mut Entry, before: Option<*mut Entry>) {
-        // SAFETY: `of`'s contract; `new` is a block of the caller's that
-        // is in no list.
-        unsafe {
-            let after = match before {
-                Some(before) => &raw mut (*before).links,
-                None => self.head(),
-            };
-            let links = &raw mut (*new).links;
-            let previous = (&raw const (*after).Blink).read();
-            links.write(LIST_ENTRY {
-                Flink: after,
-                Blink: previous,
-            });
-            (&raw mut (*previous).Flink).write(links);
-            (&raw mut (*after).Blink).write(links);
-        }
-    }
-
-    fn remove(&mut self, id: *mut Entry) {
-        // SAFETY: as for `next`.
-        unsafe {
-            let LIST_ENTRY { Flink, Blink } = (&raw const (*id).links).read();
-            (&raw mut (*Blink).Flink).write(Flink);
-            (&raw mut (*Flink).Blink).write(Blink);
-        }
-    }
 }
 
-/// Count one change to the list: `by` more ranges, and a new stamp.
-///
-/// # Safety
-/// `list` is a range list.
-unsafe fn changed(list: *mut RTL_RANGE_LIST, by: i32) {
-    // SAFETY: per the contract.
-    unsafe {
-        let count = &raw mut (*list).Count;
-        count.write(count.read().wrapping_add_signed(by));
-        let stamp = &raw mut (*list).Stamp;
-        stamp.write(stamp.read().wrapping_add(1));
-    }
-}
+use adapter::{Driver, EntryId};
 
 /// Give an entry back to the pool. One added with the flag 0x10 gives
 /// up its share of its user data, a pool block of the driver's that
 /// starts with a count of the entries pointing to it, and frees the
 /// block with the last share: what the pinned kernel does
 /// (`RtlpFreeRangeListEntry`).
-fn free(entry: *mut Entry) {
-    // SAFETY: the entry is a pool block of this module's, in no list;
-    // counted user data is, by the flag's contract, a pool block that
-    // starts with a `ULONG`. The caller serialises the list's users.
+///
+/// # Safety
+/// `entry` must be a live, unlinked pool block allocated by [`Driver`] and
+/// must not be freed or accessed again afterwards.
+unsafe fn free(entry: EntryId) {
+    let entry = entry.as_ptr();
+    // SAFETY: per the contract; counted user data is a pool block starting
+    // with a `ULONG`, and the caller serialises the list's users.
     unsafe {
         if (&raw const (*entry).range.Flags).read() & range::COUNTED != 0 {
             let data = (&raw const (*entry).range.UserData).read();
@@ -232,36 +301,33 @@ pub unsafe extern "C" fn RtlAddRange(
     if end < start {
         return STATUS_INVALID_PARAMETER;
     }
-    let entry = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
-    if entry.is_null() {
+    let Some(entry) = Driver::alloc_entry(RTL_RANGE {
+        Start: start,
+        End: end,
+        UserData: user_data,
+        Owner: owner,
+        Attributes: attributes,
+        Flags: if flags & range::ADD_SHARED != 0 {
+            range::SHARED
+        } else {
+            0
+        } | if flags & range::ADD_COUNTED != 0 {
+            range::COUNTED
+        } else {
+            0
+        },
+    }) else {
         // Windows' status for an entry it cannot allocate.
         return STATUS_UNSUCCESSFUL;
-    }
-    // SAFETY: the block is fresh and large enough; the list is the
-    // caller's, per the contract.
+    };
+    // SAFETY: the list is the caller's, per the contract.
     unsafe {
-        (&raw mut (*entry).range).write(RTL_RANGE {
-            Start: start,
-            End: end,
-            UserData: user_data,
-            Owner: owner,
-            Attributes: attributes,
-            Flags: if flags & range::ADD_SHARED != 0 {
-                range::SHARED
-            } else {
-                0
-            } | if flags & range::ADD_COUNTED != 0 {
-                range::COUNTED
-            } else {
-                0
-            },
-        });
         let mut ranges = Driver::of(list);
         if range::add(&mut ranges, entry, flags & range::ADD_IF_CONFLICT != 0).is_err() {
             free(entry);
             return STATUS_RANGE_LIST_CONFLICT;
         }
-        changed(list, 1);
+        ranges.changed(1);
     }
     STATUS_SUCCESS
 }
@@ -285,7 +351,7 @@ pub unsafe extern "C" fn RtlDeleteRange(
         };
         range::remove(&mut ranges, entry);
         free(entry);
-        changed(list, -1);
+        ranges.changed(-1);
     }
     STATUS_SUCCESS
 }
@@ -304,7 +370,7 @@ pub unsafe extern "C" fn RtlDeleteOwnersRanges(
         while let Some(entry) = range::owned_by(&ranges, owner.addr()) {
             range::remove(&mut ranges, entry);
             free(entry);
-            changed(list, -1);
+            ranges.changed(-1);
         }
     }
     STATUS_SUCCESS
@@ -332,22 +398,10 @@ pub unsafe extern "C" fn RtlCopyRangeList(
         let (from, mut to) = (Driver::of(source), Driver::of(copy));
         let mut at = from.first();
         while let Some(entry) = at {
-            let twin = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
-            if twin.is_null() {
+            let Some(twin) = from.clone_entry(entry) else {
                 RtlFreeRangeList(copy);
                 return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            (&raw mut (*twin).range)
-                .cast::<u8>()
-                .copy_from_nonoverlapping(
-                    (&raw const (*entry).range).cast(),
-                    size_of::<RTL_RANGE>(),
-                );
-            // The copy points to the same counted user data.
-            if (&raw const (*twin).range.Flags).read() & range::COUNTED != 0 {
-                let count = (&raw const (*twin).range.UserData).read().cast::<u32>();
-                count.write_unaligned(count.read_unaligned().wrapping_add(1));
-            }
+            };
             to.insert(twin, None);
             at = from.next(entry);
         }
@@ -361,7 +415,7 @@ pub unsafe extern "C" fn RtlCopyRangeList(
 /// # Safety
 /// `callback` is null or a routine of that type, callable with
 /// `context`.
-unsafe fn asker(context: *mut c_void, callback: *const c_void) -> impl FnMut(*mut Entry) -> bool {
+unsafe fn asker(context: *mut c_void, callback: *const c_void) -> impl FnMut(EntryId) -> bool {
     move |entry| {
         if callback.is_null() {
             return false;
@@ -465,9 +519,9 @@ pub unsafe extern "C" fn RtlIsRangeAvailable(
 unsafe fn at(
     iterator: *mut RTL_RANGE_LIST_ITERATOR,
     found: *mut *mut RTL_RANGE,
-    entry: Option<*mut Entry>,
+    entry: Option<EntryId>,
 ) -> NTSTATUS {
-    let entry = entry.unwrap_or(core::ptr::null_mut());
+    let entry = entry.map_or(core::ptr::null_mut(), EntryId::as_ptr);
     // SAFETY: per the contract.
     unsafe {
         (&raw mut (*iterator).Current).write(entry.cast());
@@ -522,13 +576,11 @@ pub unsafe extern "C" fn RtlGetNextRange(
             return STATUS_INVALID_PARAMETER;
         }
         let ranges = Driver::of(list);
-        let current = (&raw const (*iterator).Current).read().cast::<Entry>();
-        let entry = if current.is_null() {
-            None
-        } else if move_forwards != 0 {
-            ranges.next(current)
-        } else {
-            ranges.previous(current)
+        let current = ranges.cursor((&raw const (*iterator).Current).read().cast::<Entry>());
+        let entry = match current {
+            None => None,
+            Some(cur) if move_forwards != 0 => ranges.next(cur),
+            Some(cur) => ranges.previous(cur),
         };
         at(iterator, found, entry)
     }

@@ -19,6 +19,8 @@ mod entropy;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::{
     BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE,
     HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module,
@@ -50,13 +52,18 @@ const STACK_PAGES: usize = 3 * (KERNEL_STACK_SIZE as usize) / 4096;
 const MMAP_PAGES: usize = 16;
 const BLOCK_2M: u64 = 2 << 20;
 
+/// Serial port used by the post-`ExitBootServices` panic handler (defaults to
+/// the architecture default and updated once SPCR is parsed).
+static PANIC_SERIAL_KIND: AtomicU32 = AtomicU32::new(arch::DEFAULT_SERIAL.kind);
+static PANIC_SERIAL_BASE: AtomicU64 = AtomicU64::new(arch::DEFAULT_SERIAL.base);
+
 /// Page tables in firmware-allocated pages, reached by physical address
 /// (firmware identity-maps RAM).
-struct Tables;
+struct Tables<'a>(&'a efi::Boot);
 
-impl TableMem for Tables {
+impl TableMem for Tables<'_> {
     fn alloc_table(&mut self) -> Option<u64> {
-        efi::alloc_pages(1)
+        self.0.alloc_pages(1)
     }
 
     fn read(&self, table: u64, index: usize) -> u64 {
@@ -99,7 +106,12 @@ fn page_prot(pe: &Pe<'_>, rva: u32) -> Option<Prot> {
 }
 
 /// Hand the kernel the contents of a file as the boot module `name`.
-fn add_module(info: &mut BootInfo, name: &str, data: &[u8]) -> Result<(), &'static str> {
+fn add_module(
+    boot: &efi::Boot,
+    info: &mut BootInfo,
+    name: &str,
+    data: &[u8],
+) -> Result<(), &'static str> {
     if info.nmodules as usize == MAX_MODULES {
         return Err("too many boot files");
     }
@@ -109,7 +121,7 @@ fn add_module(info: &mut BootInfo, name: &str, data: &[u8]) -> Result<(), &'stat
     module.set_name(name.as_bytes());
     info.modules[info.nmodules as usize] = module;
     info.nmodules += 1;
-    println!("nkload: module {name} ({} bytes)", data.len());
+    println!(boot, "nkload: module {name} ({} bytes)", data.len());
     Ok(())
 }
 
@@ -135,7 +147,7 @@ fn basename(path: &str) -> &str {
 
 /// Open a Windows-relative image path (`System32\drivers\foo.sys` or a bare
 /// DLL name) on the flat-boot volume.
-fn open_flat_image(root: &efi::File, rel_or_name: &str) -> Option<&'static [u8]> {
+fn open_flat_image(root: &efi::File<'_>, rel_or_name: &str) -> Option<&'static [u8]> {
     if rel_or_name.contains('\\') {
         let full = format!("\\Windows\\{rel_or_name}");
         if let Some(f) = root.open(&full) {
@@ -157,14 +169,15 @@ fn open_flat_image(root: &efi::File, rel_or_name: &str) -> Option<&'static [u8]>
 /// (the boot volume's FS driver, which is `Start=3` in WinPE hives), and loads
 /// the transitive PE import closure from `\Windows\...`.
 fn load_flat_modules(
-    root: &efi::File,
-    hive_file: efi::File,
+    boot: &efi::Boot,
+    root: &efi::File<'_>,
+    hive_file: efi::File<'_>,
     info: &mut BootInfo,
 ) -> Result<(), &'static str> {
     let hive_bytes = hive_file
         .read_all()
         .ok_or("cannot read \\Windows\\System32\\config\\SYSTEM")?;
-    add_module(info, HIVE_MODULE, hive_bytes)?;
+    add_module(boot, info, HIVE_MODULE, hive_bytes)?;
     info.flags |= BOOT_FLAG_FLAT;
     if info.is_winpe() {
         info.flags |= BOOT_FLAG_WINPE;
@@ -193,7 +206,7 @@ fn load_flat_modules(
         let Some(bytes) = open_flat_image(root, &spec) else {
             continue;
         };
-        add_module(info, leaf, bytes)?;
+        add_module(boot, info, leaf, bytes)?;
         loaded += 1;
         if let Ok(pe) = Pe::parse(bytes) {
             let _ = pe.for_each_import_dll(|dll| {
@@ -207,15 +220,15 @@ fn load_flat_modules(
         }
     }
     println!(
-        "nkload: flat boot loaded {loaded} boot-start images (flags={:#x})",
-        info.flags
+        boot,
+        "nkload: flat boot loaded {loaded} boot-start images (flags={:#x})", info.flags
     );
     Ok(())
 }
 
 /// Copy a `Vec<u8>` into permanent `EfiLoaderData` pages for handoff in `BootInfo`.
-fn copy_to_pages(data: &[u8]) -> Option<&'static [u8]> {
-    let phys = efi::alloc_pages(data.len().div_ceil(4096).max(1))?;
+fn copy_to_pages(boot: &efi::Boot, data: &[u8]) -> Option<&'static [u8]> {
+    let phys = boot.alloc_pages(data.len().div_ceil(4096).max(1))?;
     // SAFETY: `phys` is a freshly allocated unique buffer of at least `data.len()` bytes.
     let buf = unsafe { efi::page_slice(phys, data.len()) };
     buf.copy_from_slice(data);
@@ -224,18 +237,22 @@ fn copy_to_pages(data: &[u8]) -> Option<&'static [u8]> {
 
 /// Read a Windows-relative image path (`System32\drivers\foo.sys` or a bare
 /// DLL name) from an in-memory WIM archive into permanent loader pages.
-fn open_wim_image(wim: &nk_wim::Wim<'_>, rel_or_name: &str) -> Option<&'static [u8]> {
+fn open_wim_image(
+    boot: &efi::Boot,
+    wim: &nk_wim::Wim<'_>,
+    rel_or_name: &str,
+) -> Option<&'static [u8]> {
     if rel_or_name.contains('\\') {
         let full = format!("\\Windows\\{rel_or_name}");
         if let Ok(bytes) = wim.read_file(&full) {
-            return copy_to_pages(&bytes);
+            return copy_to_pages(boot, &bytes);
         }
     }
     let leaf = basename(rel_or_name);
     for dir in ["\\Windows\\System32\\drivers", "\\Windows\\System32"] {
         let full = format!("{dir}\\{leaf}");
         if let Ok(bytes) = wim.read_file(&full) {
-            return copy_to_pages(&bytes);
+            return copy_to_pages(boot, &bytes);
         }
     }
     None
@@ -250,8 +267,9 @@ fn open_wim_image(wim: &nk_wim::Wim<'_>, rel_or_name: &str) -> Option<&'static [
 ///    `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`), and loads their
 ///    transitive PE import closure into `BootInfo::modules`.
 fn load_wim_modules(
-    root: &efi::File,
-    wim_file: efi::File,
+    boot: &efi::Boot,
+    root: &efi::File<'_>,
+    wim_file: efi::File<'_>,
     info: &mut BootInfo,
 ) -> Result<(), &'static str> {
     let wim_size = wim_file
@@ -272,7 +290,8 @@ fn load_wim_modules(
 
     let total_usize = usize::try_from(plan.total_size)
         .map_err(|_| "SDI+WIM ramdisk image exceeds address space")?;
-    let ramdisk_phys = efi::alloc_pages(total_usize.div_ceil(4096))
+    let ramdisk_phys = boot
+        .alloc_pages(total_usize.div_ceil(4096))
         .ok_or("out of memory for SDI+WIM ramdisk image")?;
     // SAFETY: `ramdisk_phys` is a freshly allocated unique buffer of `total_usize` bytes.
     let ramdisk_buf = unsafe { efi::page_slice(ramdisk_phys, total_usize) };
@@ -282,6 +301,7 @@ fn load_wim_modules(
     nk_wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
         .map_err(|_| "cannot patch SDI WIM TOC size")?;
     println!(
+        boot,
         "nkload: reading \\sources\\boot.wim ({wim_size} bytes) into RAM disk at {ramdisk_phys:#x}+{wim_off:#x}"
     );
     wim_file
@@ -303,9 +323,9 @@ fn load_wim_modules(
     let hive_vec = wim
         .read_file(FLAT_HIVE_PATH)
         .map_err(|_| "cannot read \\Windows\\System32\\config\\SYSTEM from boot.wim")?;
-    let hive_bytes = copy_to_pages(&hive_vec).ok_or("out of memory for SYSTEM hive")?;
+    let hive_bytes = copy_to_pages(boot, &hive_vec).ok_or("out of memory for SYSTEM hive")?;
     drop(hive_vec);
-    add_module(info, HIVE_MODULE, hive_bytes)?;
+    add_module(boot, info, HIVE_MODULE, hive_bytes)?;
 
     let regf = Regf::parse(hive_bytes).map_err(|_| "SYSTEM hive in boot.wim is not valid REGF")?;
     let mut queue: Vec<String> = Vec::new();
@@ -336,10 +356,10 @@ fn load_wim_modules(
         if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
             continue;
         }
-        let Some(bytes) = open_wim_image(&wim, &spec) else {
+        let Some(bytes) = open_wim_image(boot, &wim, &spec) else {
             continue;
         };
-        add_module(info, leaf, bytes)?;
+        add_module(boot, info, leaf, bytes)?;
         loaded += 1;
         if let Ok(pe) = Pe::parse(bytes) {
             let _ = pe.for_each_import_dll(|dll| {
@@ -353,6 +373,7 @@ fn load_wim_modules(
         }
     }
     println!(
+        boot,
         "nkload: WIM ramdisk boot loaded {loaded} boot-start images (ramdisk={ramdisk_phys:#x}, total={:#x})",
         plan.total_size
     );
@@ -363,14 +384,18 @@ fn load_wim_modules(
 /// `\NK\OVERLAY`), or auto-detect a flat Windows/WinPE boot volume when
 /// `\NK\drivers` is absent and `\Windows\System32\config\SYSTEM` exists, or
 /// an untouched `\sources\boot.wim` + `\boot\boot.sdi` RAM-disk boot image.
-fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static str> {
+fn load_modules(
+    boot: &efi::Boot,
+    root: &efi::File<'_>,
+    info: &mut BootInfo,
+) -> Result<(), &'static str> {
     let dir = root.open(DRIVER_DIR);
     if dir.is_none() && root.open(HIVE_PATH).is_none() {
         if let Some(flat_hive) = root.open(FLAT_HIVE_PATH) {
-            return load_flat_modules(root, flat_hive, info);
+            return load_flat_modules(boot, root, flat_hive, info);
         }
         if let Some(wim_file) = root.open(WIM_PATH) {
-            return load_wim_modules(root, wim_file, info);
+            return load_wim_modules(boot, root, wim_file, info);
         }
     }
     for (path, module, unread) in [
@@ -378,7 +403,7 @@ fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static st
         (OVERLAY_PATH, OVERLAY_MODULE, "cannot read \\NK\\OVERLAY"),
     ] {
         if let Some(file) = root.open(path) {
-            add_module(info, module, file.read_all().ok_or(unread)?)?;
+            add_module(boot, info, module, file.read_all().ok_or(unread)?)?;
         }
     }
     let Some(dir) = dir else {
@@ -394,7 +419,7 @@ fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static st
             .open(name)
             .and_then(|f| f.read_all())
             .ok_or("cannot read a boot driver")?;
-        add_module(info, name, data)?;
+        add_module(boot, info, name, data)?;
     }
     Ok(())
 }
@@ -402,16 +427,18 @@ fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static st
 /// Build the kernel's page tables: direct map, kernel image, and on
 /// architectures that need it a minimal identity map.
 fn build_tables(
+    boot: &efi::Boot,
     arch: &arch::PtArch,
     pe: &Pe<'_>,
     image_phys: u64,
     map: &[u8],
     desc_size: usize,
 ) -> Result<u64, &'static str> {
-    let mut t = Tables;
+    let mut t = Tables(boot);
     // Place the root page table below 4 GiB so x86-64 AP bootstrap can load
     // CR3 in 32-bit protected mode even on >4 GiB machines (BOOT-1).
-    let root = efi::alloc_pages_below(1, u64::from(u32::MAX))
+    let root = boot
+        .alloc_pages_below(1, u64::from(u32::MAX))
         .or_else(|| t.alloc_table())
         .ok_or("out of memory for page tables")?;
     let top = arch::map_top(ram_top(map, desc_size)).next_multiple_of(BLOCK_2M);
@@ -491,9 +518,9 @@ fn build_tables(
     Ok(root)
 }
 
-fn serial() -> Serial {
+fn serial(boot: &efi::Boot) -> Serial {
     let mut spcr_buf = [0u8; 256];
-    let spcr = nk_acpi::find_table(&Identity, efi::rsdp(), b"SPCR").and_then(|t| {
+    let spcr = nk_acpi::find_table(&Identity, boot.rsdp(), b"SPCR").and_then(|t| {
         if t.len > spcr_buf.len()
             || !<Identity as nk_acpi::PhysMem>::read(&Identity, t.addr, &mut spcr_buf[..t.len])
         {
@@ -505,10 +532,23 @@ fn serial() -> Serial {
         .unwrap_or(arch::DEFAULT_SERIAL)
 }
 
-fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
+/// Everything prepared while UEFI boot services are active; once
+/// `exit_boot_services` succeeds, no fallible operations remain.
+struct Prepared {
+    info: BootInfo,
+    info_phys: u64,
+    mmap: &'static mut [u8],
+    root: u64,
+    entry: u64,
+    stack_top: u64,
+}
+
+fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static str> {
     // Where the loader's time begins, for the time source.
     let started = arch::cycles();
-    let root_dir = efi::File::boot_volume(image).ok_or("cannot open the boot volume")?;
+    let root_dir = boot
+        .boot_volume(image)
+        .ok_or("cannot open the boot volume")?;
     let file = root_dir
         .open(KERNEL_PATH)
         .and_then(|f| f.read_all())
@@ -519,50 +559,70 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
     let h = pe.headers();
 
     let size = h.size_of_image as usize;
-    let image_phys = efi::alloc_pages(size.div_ceil(4096)).ok_or("out of memory for the kernel")?;
+    let image_phys = boot
+        .alloc_pages(size.div_ceil(4096))
+        .ok_or("out of memory for the kernel")?;
     // SAFETY: `image_phys` is a freshly allocated unique buffer of `size` bytes.
     let mapped = unsafe { efi::page_slice(image_phys, size) };
     pe.map_into(mapped)
         .map_err(|_| "cannot map the kernel image")?;
     nk_pe::relocate(mapped, &h, KERNEL_BASE).map_err(|_| "cannot relocate the kernel")?;
-    println!("nkload: kernel {size:#x} bytes at {image_phys:#x} -> {KERNEL_BASE:#x}");
+    println!(
+        boot,
+        "nkload: kernel {size:#x} bytes at {image_phys:#x} -> {KERNEL_BASE:#x}"
+    );
 
-    let info_phys =
-        efi::alloc_pages(size_of::<BootInfo>().div_ceil(4096)).ok_or("out of memory")?;
-    let stack = efi::alloc_pages(STACK_PAGES).ok_or("out of memory")?;
-    let mmap_phys = efi::alloc_pages(MMAP_PAGES).ok_or("out of memory")?;
+    let info_phys = boot
+        .alloc_pages(size_of::<BootInfo>().div_ceil(4096))
+        .ok_or("out of memory")?;
+    let stack = boot.alloc_pages(STACK_PAGES).ok_or("out of memory")?;
+    let stack_top = HHDM_BASE
+        + stack_top_in(stack, (STACK_PAGES * 4096) as u64).ok_or("no room for the boot stack")?;
+    let mmap_phys = boot.alloc_pages(MMAP_PAGES).ok_or("out of memory")?;
     // SAFETY: `mmap_phys` is a freshly allocated unique buffer of `MMAP_PAGES * 4096` bytes.
     let mmap = unsafe { efi::page_slice(mmap_phys, MMAP_PAGES * 4096) };
 
     let mut info = BootInfo::new();
     info.kernel_phys = image_phys;
     info.kernel_size = size as u64;
-    info.rsdp = efi::rsdp();
-    info.boot_time = efi::time()
+    info.rsdp = boot.rsdp();
+    info.boot_time = boot
+        .time()
         .and_then(|[y, mo, d, h, mi, s]| windows_time(y, mo, d, h, mi, s))
         .unwrap_or(0);
-    info.efi_runtime = efi::runtime() as u64;
-    info.serial = serial();
-    if let Some(part) = efi::find_system_partition() {
+    info.efi_runtime = boot.runtime() as u64;
+    info.serial = serial(boot);
+    PANIC_SERIAL_KIND.store(info.serial.kind, Ordering::Release);
+    PANIC_SERIAL_BASE.store(info.serial.base, Ordering::Release);
+    if let Some(part) = boot.find_system_partition() {
         info.system_partition = part;
         println!(
+            boot,
             "nkload: system partition #{} (type {}, lba {})",
-            part.number, part.sig_type, part.start_lba
+            part.number,
+            part.sig_type,
+            part.start_lba
         );
     }
-    if let Some(fb) = efi::find_framebuffer() {
+    if let Some(fb) = boot.find_framebuffer() {
         info.framebuffer = fb;
         println!(
+            boot,
             "nkload: gop {}x{} stride={} fmt={} phys={:#x} size={:#x}",
-            fb.width, fb.height, fb.stride, fb.format, fb.phys, fb.size
+            fb.width,
+            fb.height,
+            fb.stride,
+            fb.format,
+            fb.phys,
+            fb.size
         );
     }
     if let Some(file) = root_dir.open(CMDLINE_PATH) {
         let text = file.read_all().ok_or("cannot read \\NK\\cmdline.txt")?;
         info.set_cmdline(text.trim_ascii())?;
-        println!("nkload: command line: {}", info.cmdline());
+        println!(boot, "nkload: command line: {}", info.cmdline());
     }
-    load_modules(&root_dir, &mut info)?;
+    load_modules(boot, &root_dir, &mut info)?;
     let hive = info
         .modules()
         .iter()
@@ -580,58 +640,100 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
         }
         Some(&oem0_buf[..t.len])
     });
-    info.entropy = entropy::gather(hive, oem0, started)?;
+    info.entropy = entropy::gather(boot, hive, oem0, started)?;
     drop(root_dir);
 
     let pt_arch = arch::pt_arch(&mut info)?;
-    let (len, desc_size, _) = efi::memory_map(mmap).ok_or("cannot read the memory map")?;
-    let root = build_tables(&pt_arch, &pe, image_phys, &mmap[..len], desc_size)?;
-    println!("nkload: starting kernel");
+    let (len, desc_size, _) = boot.memory_map(mmap).ok_or("cannot read the memory map")?;
+    let root = build_tables(boot, &pt_arch, &pe, image_phys, &mmap[..len], desc_size)?;
+    println!(boot, "nkload: starting kernel");
 
+    Ok(Prepared {
+        info,
+        info_phys,
+        mmap,
+        root,
+        entry: KERNEL_BASE + u64::from(h.entry_rva),
+        stack_top,
+    })
+}
+
+fn exit_and_enter(
+    mut boot: efi::Boot,
+    image: efi::Handle,
+    mut prep: Prepared,
+) -> Result<core::convert::Infallible, (efi::Boot, &'static str)> {
     // Nothing may allocate or print from here: either would change the
     // memory map and invalidate the key. One retry, as the UEFI
     // specification allows for a map that changed during the first call.
-    let mut left = None;
     for _ in 0..2 {
-        let (len, desc_size, key) = efi::memory_map(mmap).ok_or("cannot read the memory map")?;
-        if efi::exit_boot_services(image, key) {
-            left = Some((len, desc_size));
-            break;
+        let Some((len, desc_size, key)) = boot.memory_map(prep.mmap) else {
+            return Err((boot, "cannot read the memory map"));
+        };
+        match boot.exit_boot_services(image, key) {
+            Ok(_runtime) => {
+                prep.info.mmap_phys = prep.mmap.as_ptr() as u64;
+                prep.info.mmap_len = len as u64;
+                prep.info.mmap_desc_size = desc_size as u64;
+                // SAFETY: `info_phys` is a fresh allocation large enough for BootInfo.
+                unsafe { (prep.info_phys as *mut BootInfo).write(prep.info) };
+                // SAFETY: boot services are gone; `root` maps the kernel image,
+                // the direct map holding the stack and BootInfo, and (where the
+                // architecture needs it) the identity range this code runs from.
+                unsafe {
+                    arch::enter(
+                        prep.root,
+                        prep.entry,
+                        prep.stack_top,
+                        HHDM_BASE + prep.info_phys,
+                    )
+                }
+            }
+            Err(returned) => boot = returned,
         }
     }
-    let (len, desc_size) = left.ok_or("ExitBootServices failed")?;
-    info.mmap_phys = mmap.as_ptr() as u64;
-    info.mmap_len = len as u64;
-    info.mmap_desc_size = desc_size as u64;
-    // SAFETY: `info_phys` is a fresh allocation large enough for BootInfo.
-    unsafe { (info_phys as *mut BootInfo).write(info) };
-
-    let entry = KERNEL_BASE + u64::from(h.entry_rva);
-    let stack_top = HHDM_BASE
-        + stack_top_in(stack, (STACK_PAGES * 4096) as u64).ok_or("no room for the boot stack")?;
-    // SAFETY: boot services are gone; `root` maps the kernel image, the
-    // direct map holding the stack and BootInfo, and (where the
-    // architecture needs it) the identity range this code runs from.
-    unsafe { arch::enter(root, entry, stack_top, HHDM_BASE + info_phys) }
+    Err((boot, "ExitBootServices failed"))
 }
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
     // SAFETY: firmware passes its system table to the image entry point.
-    unsafe { efi::init(st) };
+    let boot = unsafe { efi::init(st) };
     println!(
+        &boot,
         "nkload: NK loader {} ({})",
         env!("CARGO_PKG_VERSION"),
         arch::NAME
     );
-    let Err(why) = load(image);
+    let (boot, why) = match prepare(&boot, image) {
+        Ok(prep) => match exit_and_enter(boot, image, prep) {
+            Err(pair) => pair,
+        },
+        Err(why) => (boot, why),
+    };
     // The boot test reads this line; then power off rather than hang.
-    println!("NK-TEST boot:FAIL nkload: {why}");
+    println!(&boot, "NK-TEST boot:FAIL nkload: {why}");
     efi::shutdown()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    println!("NK-TEST boot:FAIL nkload PANIC: {info}");
+    if !efi::write_panic_console(format_args!("NK-TEST boot:FAIL nkload PANIC: {info}\n")) {
+        struct UartPanic(Serial);
+        impl fmt::Write for UartPanic {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                arch::panic_uart_write(self.0, s);
+                Ok(())
+            }
+        }
+        let serial = Serial::new(
+            PANIC_SERIAL_KIND.load(Ordering::Acquire),
+            PANIC_SERIAL_BASE.load(Ordering::Acquire),
+        );
+        let _ = fmt::Write::write_fmt(
+            &mut UartPanic(serial),
+            format_args!("NK-TEST boot:FAIL nkload PANIC: {info}\n"),
+        );
+    }
     efi::shutdown()
 }

@@ -320,17 +320,6 @@ impl FlushWaiters {
 
 static FLUSH_WAITERS: PeekPtr<FlushWaiter, PfnLock> = PeekPtr::new(core::ptr::null_mut());
 
-/// Link `waiter` onto [`FLUSH_WAITERS`] under the PFN lock.
-///
-/// # Safety
-/// `waiter` lives on the caller's stack until detached and signalled.
-unsafe fn enqueue_flush_waiter(g: &mut Guard, waiter: *mut FlushWaiter) {
-    let prev = FLUSH_WAITERS.get(g);
-    // SAFETY: per the contract for `waiter`; guarded by `PfnLock`.
-    unsafe { (*waiter).next = prev };
-    FLUSH_WAITERS.set(g, waiter);
-}
-
 /// Detach every queued flush waiter under the PFN lock so the caller can
 /// signal them after dropping the lock via [`FlushWaiters::wake`].
 pub(super) fn take_flush_waiters(g: &mut Guard) -> FlushWaiters {
@@ -466,6 +455,8 @@ fn gather(
                 // stop our current cluster (if any) or wait for that write
                 // to finish so we neither return early nor miss a failure.
                 if nframes == 0 {
+                    let prev = FLUSH_WAITERS.get(&g);
+                    waiter.next = prev;
                     // SAFETY: `event` and `waiter` live on the caller's stack
                     // until signalled after `WRITE_IN_PROGRESS` clears.
                     unsafe {
@@ -474,8 +465,8 @@ fn gather(
                             crate::ke::EventKind::Notification,
                             false,
                         );
-                        enqueue_flush_waiter(&mut g, core::ptr::from_mut(waiter));
                     }
+                    FLUSH_WAITERS.set(&mut g, core::ptr::from_mut(waiter));
                     drop(g);
                     if flush_lo < flush_hi {
                         arch::flush_tlb_range(

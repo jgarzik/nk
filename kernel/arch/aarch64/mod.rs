@@ -26,10 +26,10 @@ pub use chkstk::nk_chkstk;
 #[cfg(feature = "selftest")]
 pub use device::TestSource as InterruptTestSource;
 pub use device::{
-    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
-    level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
+    isa_line, level_line_polarity,
 };
-pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
+pub use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 pub use user::{
     KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,
     raise_exception,
@@ -39,8 +39,9 @@ pub use user::{
 pub use gic::{TEST_HIGH, TEST_LOW, TEST_STRAY};
 pub use gic::{
     disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
-    interrupts_enabled, interrupts_off, interrupts_restore, self_interrupt, stop_others,
+    interrupts_enabled, self_interrupt, stop_others,
 };
+pub(super) use gic::{interrupts_off_raw, interrupts_restore_raw};
 
 /// `(interrupt id, IRQL)` of the interrupt that runs a thread's kernel
 /// APCs: APC_LEVEL.
@@ -76,9 +77,10 @@ pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
+pub(super) use switch::wait_for_interrupt_raw;
 #[cfg(feature = "selftest")]
 pub use switch::{all_registers_survive, callee_saved_survive};
-pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use switch::{call_on_stack, context_switch, new_context};
 pub use trap::driver_breakpoint;
 #[cfg(feature = "selftest")]
 pub use trap::{breakpoint, breakpoints, fp_trap_test};
@@ -88,31 +90,40 @@ use nk_bootinfo::{BootInfo, Serial};
 pub const NAME: &str = "aarch64";
 
 /// The diagnostic UART: an ARM PL011, as firmware left it set up.
+///
+/// # Invariants
+/// - `mmio` covers the firmware-described 4 KiB PL011 register page in the
+///   permanent direct map.
+#[derive(Clone, Copy)]
 pub struct Uart {
-    base: *mut u32,
+    mmio: crate::mm::io::Mmio<'static>,
 }
 
-// SAFETY: the pointer names device registers, not shared Rust data; all
-// access is volatile and serialised by the console lock.
-unsafe impl Send for Uart {}
-
 impl Uart {
-    pub fn new(info: &BootInfo) -> Option<Self> {
-        let base = (info.hhdm_base + info.serial.base) as *mut u32;
-        (info.serial.kind == Serial::MMIO_PL011).then_some(Self { base })
+    /// Construct a diagnostic UART handle from the boot-supplied [`BootInfo`].
+    ///
+    /// # Safety
+    /// `info` must be the verified firmware-provided [`BootInfo`] describing
+    /// this machine's PL011 serial hardware in the permanent direct map.
+    pub unsafe fn new(info: &BootInfo) -> Option<Self> {
+        if info.serial.kind != Serial::MMIO_PL011 || info.serial.base == 0 {
+            return None;
+        }
+        let va = info.hhdm_base.checked_add(info.serial.base)?;
+        // SAFETY: per caller contract; PL011 occupies one 4 KiB device page in
+        // the direct map.
+        let mmio = unsafe { crate::mm::io::Mmio::new(va as *mut u8, crate::mm::PAGE_SIZE) }?;
+        Some(Self { mmio })
     }
 
     pub fn put(&self, byte: u8) {
-        const FLAGS: usize = 0x18 / 4;
+        const DATA: usize = 0x00;
+        const FLAGS: usize = 0x18;
         const TX_FULL: u32 = 1 << 5;
-        // SAFETY: `base` is the PL011 register block, mapped as device
-        // memory in the direct map; these are its data and flag registers.
-        unsafe {
-            while self.base.add(FLAGS).read_volatile() & TX_FULL != 0 {
-                core::hint::spin_loop();
-            }
-            self.base.write_volatile(u32::from(byte));
+        while self.mmio.read32(FLAGS) & TX_FULL != 0 {
+            core::hint::spin_loop();
         }
+        self.mmio.write32(DATA, u32::from(byte));
     }
 }
 
@@ -339,31 +350,6 @@ pub fn pt_root_of(va: u64) -> u64 {
     }
 }
 
-/// Before a call into firmware's runtime code: switch `TTBR0_EL1` to
-/// `LOW_ROOT` (where firmware's runtime regions are identity-mapped) and
-/// return the caller's previous root.
-pub fn firmware_enter() -> u64 {
-    let saved = current_address_space();
-    let system = kernel_address_space();
-    if system != 0 && saved != system {
-        // SAFETY: `system` is `LOW_ROOT`.
-        unsafe { switch_address_space(system) };
-    }
-    saved
-}
-
-/// After a firmware call that returned: restore the low-half root saved by
-/// [`firmware_enter`].
-///
-/// # Safety
-/// `saved` must be `0` or a live L0 table address returned by [`firmware_enter`].
-pub unsafe fn firmware_leave(saved: u64) {
-    if saved != 0 && current_address_space() != saved {
-        // SAFETY: per caller contract.
-        unsafe { switch_address_space(saved) };
-    }
-}
-
 /// Run a UEFI runtime service call while preserving NEON/FP state (q0..q31,
 /// FPCR, FPSR) and switching `TTBR0_EL1` to `LOW_ROOT` where firmware runtime
 /// regions are identity-mapped.
@@ -407,10 +393,17 @@ pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
             options(nostack),
         );
     }
-    let saved = firmware_enter();
+    let saved = current_address_space();
+    let system = kernel_address_space();
+    if system != 0 && saved != system {
+        // SAFETY: `system` is `LOW_ROOT`.
+        unsafe { switch_address_space(system) };
+    }
     let result = call();
-    // SAFETY: `saved` came from `firmware_enter` on this CPU.
-    unsafe { firmware_leave(saved) };
+    if saved != 0 && current_address_space() != saved {
+        // SAFETY: `saved` was the live L0 root active on entry to `firmware_call`.
+        unsafe { switch_address_space(saved) };
+    }
     // SAFETY: restoring the exact state saved above.
     unsafe {
         core::arch::asm!(
@@ -499,20 +492,6 @@ pub fn stack_pointer() -> usize {
     sp
 }
 
-/// Port I/O is absent on aarch64 (ACPI PM1 uses MMIO or PSCI/UEFI).
-///
-/// # Safety
-/// No-op on aarch64.
-pub unsafe fn io_in16(_port: u16) -> u16 {
-    0
-}
-
-/// Port I/O is absent on aarch64 (ACPI PM1 uses MMIO or PSCI/UEFI).
-///
-/// # Safety
-/// No-op on aarch64.
-pub unsafe fn io_out16(_port: u16, _value: u16) {}
-
 /// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from
 /// `MIDR_EL1` and the architectural counter frequency.
 pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
@@ -569,22 +548,40 @@ pub fn flush_icache_all() {
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
 }
 
-/// Clean and invalidate data cache lines covering `[base, base + length)` to PoC.
+/// Clean and invalidate data cache lines covering mapped pages in
+/// `[base, base + length)` to PoC. Unmapped pages are skipped so safe callers
+/// cannot trigger a translation fault.
 pub fn invalidate_cache_range(base: usize, length: usize) {
-    let line = dcache_line_size();
-    let start = base & !(line - 1);
-    let end = base.saturating_add(length);
-    let mut addr = start;
-    while addr < end {
-        // SAFETY: caller guarantees `[base, base + length)` is mapped readable memory;
-        // `dc civac` cleans and invalidates to the Point of Coherency across inner-shareable CPUs.
-        unsafe {
-            core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
-        }
-        addr = addr.saturating_add(line);
+    const PAGE: usize = crate::mm::PAGE_SIZE;
+    if length == 0 {
+        return;
     }
-    // SAFETY: complete cache maintenance across the inner-shareable domain.
-    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    let line = dcache_line_size();
+    let end = base.saturating_add(length);
+    let mut cur = base;
+    let mut flushed = false;
+    while cur < end {
+        let page_va = cur & !(PAGE - 1);
+        let page_end = page_va.saturating_add(PAGE);
+        let seg_end = page_end.min(end);
+        if crate::mm::map::physical(page_va as u64).is_some() {
+            let mut addr = cur & !(line - 1);
+            while addr < seg_end {
+                // SAFETY: `page_va` is verified mapped above; `dc civac` cleans
+                // and invalidates to the Point of Coherency across inner-shareable CPUs.
+                unsafe {
+                    core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
+                }
+                addr = addr.saturating_add(line);
+            }
+            flushed = true;
+        }
+        cur = seg_end;
+    }
+    if flushed {
+        // SAFETY: complete cache maintenance across the inner-shareable domain.
+        unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+    }
 }
 
 /// Clean/invalidate caches across all processors on arm64.
@@ -710,18 +707,30 @@ pub fn counter() -> u64 {
 }
 
 /// Make freshly written code executable: clean the data cache to the
-/// point of unification for the written range, then drop every cached
-/// instruction (the code will run from a different virtual address than
-/// it was written through).
+/// point of unification for mapped pages in `[start, start + len)`, then drop
+/// every cached instruction. Unmapped pages are skipped safely.
 pub fn sync_icache(start: *const u8, len: usize) {
+    const PAGE: usize = crate::mm::PAGE_SIZE;
+    if len == 0 {
+        return;
+    }
     let line = dcache_line_size();
     let end = (start as usize).saturating_add(len);
-    let mut addr = start as usize & !(line - 1);
-    while addr < end {
-        // SAFETY: cache maintenance on a mapped address has no
-        // memory-safety effect.
-        unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack)) };
-        addr = addr.saturating_add(line);
+    let mut cur = start as usize;
+    while cur < end {
+        let page_va = cur & !(PAGE - 1);
+        let page_end = page_va.saturating_add(PAGE);
+        let seg_end = page_end.min(end);
+        if crate::mm::map::physical(page_va as u64).is_some() {
+            let mut addr = cur & !(line - 1);
+            while addr < seg_end {
+                // SAFETY: `page_va` is verified mapped above; cache maintenance
+                // has no memory-safety effect.
+                unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack)) };
+                addr = addr.saturating_add(line);
+            }
+        }
+        cur = seg_end;
     }
     flush_icache_all();
 }
@@ -782,45 +791,47 @@ pub fn xstate_self_test() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Make memory hold what the data cache holds of a range, and drop
-/// the cached lines, for a device that reads or writes the range
-/// behind the processor's back.
+/// Make memory hold what the data cache holds of mapped pages in
+/// `[start, start + len)`, and drop the cached lines, for a device that reads
+/// or writes the range behind the processor's back. Unmapped pages are skipped.
 pub fn sync_dcache(start: *const u8, len: usize) {
-    let line = dcache_line_size();
-    let end = (start as usize).saturating_add(len);
-    let mut addr = start as usize & !(line - 1);
-    while addr < end {
-        // SAFETY: cache maintenance on a mapped address has no
-        // memory-safety effect.
-        unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
-        addr = addr.saturating_add(line);
-    }
-    // SAFETY: as above.
-    unsafe { core::arch::asm!("dsb ish", options(nostack)) };
+    invalidate_cache_range(start as usize, len);
 }
 
 /// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require
 /// an explicit non-cached virtual mapping alias (true on non-coherent arm64).
 pub const DMA_NEEDS_UNCACHED_COMMON: bool = true;
 
-/// Architecture cache maintenance for DMA transfers on ARM64: clean (`dc cvac`)
-/// before write-to-device and clean+invalidate (`dc civac`) after
-/// read-from-device, followed by `dsb sy` for non-coherent DMA masters.
-pub fn dma_cache_sync_va(start: *const u8, len: usize, write_to_device: bool) {
-    if len == 0 {
+/// Minimum DMA buffer alignment in bytes (data cache line size from `CTR_EL0`
+/// on non-coherent arm64 so line-granularity maintenance never corrupts
+/// adjacent allocations).
+#[inline]
+pub fn dma_alignment() -> u32 {
+    dcache_line_size() as u32
+}
+
+/// Architecture cache maintenance for DMA transfers over physical RAM on ARM64:
+/// clean (`dc cvac`) before write-to-device and clean+invalidate (`dc civac`)
+/// after read-from-device, followed by `dsb sy` for non-coherent DMA masters.
+/// Validates `mm::is_ram(pa, len)` before touching the direct map.
+pub fn dma_cache_sync_ram(pa: u64, len: usize, write_to_device: bool) {
+    if len == 0 || !crate::mm::is_ram(pa, len as u64) {
         return;
     }
+    let Some(start) = crate::mm::try_phys_to_virt(pa) else {
+        return;
+    };
     let line = dcache_line_size();
     let end = (start as usize).saturating_add(len);
     let mut addr = start as usize & !(line - 1);
     while addr < end {
         if write_to_device {
-            // SAFETY: `start..start+len` is mapped kernel RAM; cache clean by VA
-            // to Point of Coherency has no memory-safety effect.
+            // SAFETY: `[pa, pa + len)` is verified RAM in the direct map; cache
+            // clean by VA to Point of Coherency has no memory-safety effect.
             unsafe { core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack)) };
         } else {
-            // SAFETY: `start..start+len` is mapped kernel RAM; cache clean+invalidate
-            // by VA to Point of Coherency has no memory-safety effect.
+            // SAFETY: `[pa, pa + len)` is verified RAM in the direct map; cache
+            // clean+invalidate by VA to PoC has no memory-safety effect.
             unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
         }
         addr = addr.saturating_add(line);

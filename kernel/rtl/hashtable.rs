@@ -15,8 +15,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::mm::pool;
-use alloc::boxed::Box;
+use crate::mm::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -91,13 +90,9 @@ unsafe fn with_dir_mut<R>(
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index` within `dir`.
-///
-/// # Safety
-/// `index < table.TableSize` so `(chunk, slot)` lies within `dir.chunks`.
-unsafe fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
+fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
     let (chunk, slot) = hashtable::chunk_coords(index);
-    // SAFETY: per the contract, `chunk < dir.chunks.len()` and `slot < CHUNK_SIZE`.
-    unsafe { dir.chunks[chunk].add(slot) }
+    dir.chunks[chunk].wrapping_add(slot)
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index`.
@@ -233,25 +228,37 @@ pub unsafe extern "C" fn RtlCreateHashTableEx(
         };
         chunks.push(chunk);
     }
-    let dir = Box::into_raw(Box::new(Directory { chunks }));
+    let Ok(dir) = PoolBox::try_new(TAG, Directory { chunks }) else {
+        return 0;
+    };
     // SAFETY: `hash_table` is non-null per check above.
     let existing = unsafe { hash_table.read_unaligned() };
     let (table, table_flags) = if existing.is_null() {
-        let raw =
-            pool::alloc(size_of::<RTL_DYNAMIC_HASH_TABLE>(), TAG).cast::<RTL_DYNAMIC_HASH_TABLE>();
-        if raw.is_null() {
-            // SAFETY: `dir` was just created above and owns its chunks.
-            let dir = unsafe { Box::from_raw(dir) };
-            for c in dir.chunks {
-                // SAFETY: chunks owned by `dir`.
+        let Ok(raw_box) = PoolBox::try_new(
+            TAG,
+            RTL_DYNAMIC_HASH_TABLE {
+                Flags: RTL_HASH_ALLOCATED_HEADER,
+                Shift: shift,
+                TableSize: table_size,
+                Pivot: 0,
+                DivisorMask: divisor_mask,
+                NumEntries: 0,
+                NonEmptyBuckets: 0,
+                NumEnumerators: 0,
+                Directory: null_mut(),
+            },
+        ) else {
+            for c in dir.chunks.iter().copied() {
+                // SAFETY: freshly allocated chunks owned exclusively here.
                 unsafe { free_chunk(c) };
             }
             return 0;
-        }
-        (raw, RTL_HASH_ALLOCATED_HEADER)
+        };
+        (raw_box.into_raw(), RTL_HASH_ALLOCATED_HEADER)
     } else {
         (existing, 0)
     };
+    let dir = dir.into_raw();
     // SAFETY: `table` is writable (caller-supplied or just allocated); `hash_table` is writable.
     unsafe {
         table.write(RTL_DYNAMIC_HASH_TABLE {
@@ -300,14 +307,14 @@ pub unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_HASH_TA
             .cast::<Directory>();
         (&raw mut (*hash_table).Directory).write(null_mut());
         if !dir_ptr.is_null() {
-            let dir = Box::from_raw(dir_ptr);
-            for chunk in dir.chunks {
+            let dir = PoolBox::from_raw(dir_ptr);
+            for chunk in dir.chunks.iter().copied() {
                 free_chunk(chunk);
             }
         }
         let flags = (&raw const (*hash_table).Flags).read();
         if flags & RTL_HASH_ALLOCATED_HEADER != 0 {
-            let _ = pool::free(hash_table.cast());
+            drop(PoolBox::from_raw(hash_table));
         }
     }
 }

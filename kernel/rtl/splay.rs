@@ -3,54 +3,76 @@
 
 #![allow(non_snake_case)]
 
-use core::ptr::null_mut;
 use nk_ntabi::rtl::RTL_SPLAY_LINKS;
-use nk_rtl::splay::{self, Links};
+use nk_rtl::splay;
 
-/// The links of the nodes of one driver's tree, read and written in
-/// place.
-struct Tree(());
+mod adapter {
+    use core::ptr::null_mut;
+    use nk_ntabi::rtl::RTL_SPLAY_LINKS;
+    use nk_rtl::splay::Links;
 
-impl Tree {
-    /// # Safety
-    /// Every node reached through the links of the node the caller
-    /// passes is the driver's valid `RTL_SPLAY_LINKS`, which nothing else
-    /// changes while the tree is in use.
-    unsafe fn new() -> Self {
-        Tree(())
+    /// Opaque handle to a validated `RTL_SPLAY_LINKS` node.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct SplayNode(*mut RTL_SPLAY_LINKS);
+
+    impl SplayNode {
+        pub(super) fn as_ptr(self) -> *mut RTL_SPLAY_LINKS {
+            self.0
+        }
+    }
+
+    /// The links of the nodes of one driver's tree, read and written in
+    /// place.
+    ///
+    /// # Invariants
+    /// Every non-null `SplayNode` reachable from the root handed to
+    /// [`Tree::new`] points to a live, writable `RTL_SPLAY_LINKS` exclusively
+    /// accessed by the caller for the duration of this adapter.
+    pub(super) struct Tree(());
+
+    impl Tree {
+        /// # Safety
+        /// `links` and every node reached through its links are the driver's
+        /// valid `RTL_SPLAY_LINKS`, which nothing else changes while the tree
+        /// is in use.
+        pub(super) unsafe fn new(links: *mut RTL_SPLAY_LINKS) -> (Self, SplayNode) {
+            (Tree(()), SplayNode(links))
+        }
+    }
+
+    impl Links for Tree {
+        type Node = SplayNode;
+        const NULL: SplayNode = SplayNode(null_mut());
+        fn parent(&self, n: SplayNode) -> SplayNode {
+            // SAFETY: `Tree::new`'s contract: `n` is a node of the tree.
+            SplayNode(unsafe { (&raw const (*n.0).Parent).read_unaligned() })
+        }
+        fn left(&self, n: SplayNode) -> SplayNode {
+            // SAFETY: as `parent`.
+            SplayNode(unsafe { (&raw const (*n.0).LeftChild).read_unaligned() })
+        }
+        fn right(&self, n: SplayNode) -> SplayNode {
+            // SAFETY: as `parent`.
+            SplayNode(unsafe { (&raw const (*n.0).RightChild).read_unaligned() })
+        }
+        fn set_parent(&mut self, n: SplayNode, to: SplayNode) {
+            // SAFETY: as `parent`.
+            unsafe { (&raw mut (*n.0).Parent).write_unaligned(to.0) }
+        }
+        fn set_left(&mut self, n: SplayNode, to: SplayNode) {
+            // SAFETY: as `parent`.
+            unsafe { (&raw mut (*n.0).LeftChild).write_unaligned(to.0) }
+        }
+        fn set_right(&mut self, n: SplayNode, to: SplayNode) {
+            // SAFETY: as `parent`.
+            unsafe { (&raw mut (*n.0).RightChild).write_unaligned(to.0) }
+        }
     }
 }
+
+use adapter::Tree;
 
 type Node = *mut RTL_SPLAY_LINKS;
-
-impl Links for Tree {
-    type Node = Node;
-    const NULL: Node = null_mut();
-    fn parent(&self, n: Node) -> Node {
-        // SAFETY: `Tree::new`'s contract: `n` is a node of the tree.
-        unsafe { (&raw const (*n).Parent).read_unaligned() }
-    }
-    fn left(&self, n: Node) -> Node {
-        // SAFETY: as `parent`.
-        unsafe { (&raw const (*n).LeftChild).read_unaligned() }
-    }
-    fn right(&self, n: Node) -> Node {
-        // SAFETY: as `parent`.
-        unsafe { (&raw const (*n).RightChild).read_unaligned() }
-    }
-    fn set_parent(&mut self, n: Node, to: Node) {
-        // SAFETY: as `parent`.
-        unsafe { (&raw mut (*n).Parent).write_unaligned(to) }
-    }
-    fn set_left(&mut self, n: Node, to: Node) {
-        // SAFETY: as `parent`.
-        unsafe { (&raw mut (*n).LeftChild).write_unaligned(to) }
-    }
-    fn set_right(&mut self, n: Node, to: Node) {
-        // SAFETY: as `parent`.
-        unsafe { (&raw mut (*n).RightChild).write_unaligned(to) }
-    }
-}
 
 /// [`RtlSplay`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlsplay):
 /// make `links` the root of its tree; returns it.
@@ -59,8 +81,8 @@ impl Links for Tree {
 /// `links` is a node of a well-formed tree the caller holds.
 pub unsafe extern "C" fn RtlSplay(links: Node) -> Node {
     // SAFETY: per the contract.
-    let mut tree = unsafe { Tree::new() };
-    splay::splay(&mut tree, links)
+    let (mut tree, node) = unsafe { Tree::new(links) };
+    splay::splay(&mut tree, node).as_ptr()
 }
 
 /// [`RtlDelete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldelete):
@@ -71,8 +93,8 @@ pub unsafe extern "C" fn RtlSplay(links: Node) -> Node {
 /// As [`RtlSplay`].
 pub unsafe extern "C" fn RtlDelete(links: Node) -> Node {
     // SAFETY: per the contract.
-    let mut tree = unsafe { Tree::new() };
-    splay::delete(&mut tree, links)
+    let (mut tree, node) = unsafe { Tree::new(links) };
+    splay::delete(&mut tree, node).as_ptr()
 }
 
 /// [`RtlDeleteNoSplay`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldeletenosplay):
@@ -82,11 +104,11 @@ pub unsafe extern "C" fn RtlDelete(links: Node) -> Node {
 /// `links` is a node of a well-formed tree rooted at `*root`.
 pub unsafe extern "C" fn RtlDeleteNoSplay(links: Node, root: *mut Node) {
     // SAFETY: per the contract.
-    let mut tree = unsafe { Tree::new() };
-    if let Some(new_root) = splay::delete_no_splay(&mut tree, links)
+    let (mut tree, node) = unsafe { Tree::new(links) };
+    if let Some(new_root) = splay::delete_no_splay(&mut tree, node)
         && !root.is_null()
     {
         // SAFETY: per the contract.
-        unsafe { root.write_unaligned(new_root) };
+        unsafe { root.write_unaligned(new_root.as_ptr()) };
     }
 }

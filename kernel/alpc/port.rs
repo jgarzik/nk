@@ -336,20 +336,25 @@ pub(super) fn connect_core(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     // Connecting requires `PORT_CONNECT`.
-    let (conn_obj, _) =
-        match ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq) {
-            Ok(found) => found,
-            Err(st) => {
-                if crate::kd::trace_miss() {
-                    kprintln!(
-                        "alpc-miss: connect(\"{}\") -> {:#x}",
-                        alloc::string::String::from_utf16_lossy(name),
-                        st as u32
-                    );
-                }
-                return Err(st);
+    let (conn_obj, _) = match ob::open_by_name_typed::<AlpcPort>(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name,
+        oa_attrs,
+        PORT_CONNECT,
+        rq,
+    ) {
+        Ok(found) => found,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "alpc-miss: connect(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(name),
+                    st as u32
+                );
             }
-        };
+            return Err(st);
+        }
+    };
     match &server_check {
         ServerIdentityCheck::None => {}
         ServerIdentityCheck::Sid(req_sid) => {
@@ -548,8 +553,13 @@ fn connect_port_common<'s>(
     let (view_tx, msg_ctx) = if out_message_attributes.is_null() {
         (None, 0usize)
     } else {
-        let (conn_obj, _) =
-            ob::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
+        let (conn_obj, _) = ob::open_by_name_typed::<AlpcPort>(
+            nk_ntabi::ob::Handle::from_raw(root),
+            name,
+            oa_attrs,
+            PORT_CONNECT,
+            rq,
+        )?;
         let conn_id = conn_obj.id;
         let CapturedSendAttrs { view, msg_ctx, .. } =
             capture_send_attrs(rq, conn_id, out_message_attributes)?;

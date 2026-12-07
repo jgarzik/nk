@@ -17,6 +17,44 @@ type IrqState = bool;
 #[cfg(target_arch = "aarch64")]
 type IrqState = u64;
 
+/// Non-`Copy` witness token proving local processor interrupts were masked by
+/// [`interrupts_off`] on this processor.
+///
+/// Consumed by [`interrupts_restore`] or [`wait_for_interrupt`] so safe code
+/// can never forge an unmasking flag or re-enable interrupts inside a region
+/// that entered with interrupts already disabled.
+#[must_use = "discarding IrqMask leaves local interrupts masked"]
+pub struct IrqMask {
+    saved: IrqState,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+/// Mask local processor interrupts and return a one-shot [`IrqMask`] witness
+/// holding the prior enable state for [`interrupts_restore`] or
+/// [`wait_for_interrupt`].
+#[inline]
+pub fn interrupts_off() -> IrqMask {
+    IrqMask {
+        saved: imp::interrupts_off_raw(),
+        _not_send: core::marker::PhantomData,
+    }
+}
+
+/// Restore the local interrupt mask state witnessed by `mask`.
+#[inline]
+pub fn interrupts_restore(mask: IrqMask) {
+    imp::interrupts_restore_raw(mask.saved);
+}
+
+/// Atomically wait for an interrupt and restore the prior interrupt state
+/// witnessed by `mask` without a race window. If interrupts were already
+/// masked before [`interrupts_off`], leaves them masked and returns without
+/// unmasking.
+#[inline]
+pub fn wait_for_interrupt(mask: IrqMask) {
+    imp::wait_for_interrupt_raw(mask.saved);
+}
+
 /// RAII guard masking local processor interrupts (`cli` / `daifset #2`) until
 /// dropped. `!Send` so interrupts are always restored on the same
 /// processor in LIFO order.
@@ -31,7 +69,7 @@ impl InterruptsOff {
     #[inline]
     pub fn new() -> Self {
         Self {
-            saved: interrupts_off(),
+            saved: imp::interrupts_off_raw(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -40,7 +78,7 @@ impl InterruptsOff {
 impl Drop for InterruptsOff {
     #[inline]
     fn drop(&mut self) {
-        interrupts_restore(self.saved);
+        imp::interrupts_restore_raw(self.saved);
     }
 }
 
