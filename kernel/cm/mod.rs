@@ -744,8 +744,9 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 /// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
 const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
 
-/// Parse context passed through `ob::open_by_name` to [`parse_key`].
-struct KeyParseContext<'a> {
+/// Parse context passed through [`crate::ob::ParseContext::Key`] into
+/// [`parse_key_typed`].
+pub(crate) struct KeyParseContext<'a> {
     create: bool,
     options: u32,
     class: &'a [u8],
@@ -807,15 +808,110 @@ fn backup_restore_rights(
     }
 }
 
-/// `KEY_TYPE`'s `OB_PARSE_METHOD` (`CmpParseKey`): resolves or creates a key
-/// relative to `parse_object` (`\Registry` or an open key handle) and returns
-/// a newly allocated referenced `KEY_TYPE` object in `*object`.
+impl crate::ob::TypedParser for KeyParseContext<'_> {
+    fn target_type(&self) -> &'static object::ObjectType {
+        &object::KEY_TYPE
+    }
+
+    fn parse(
+        &mut self,
+        found: ObRef,
+        remaining: &[u16],
+        desired_access: u32,
+        prev_mode: PreviousMode,
+    ) -> Result<(ObRef, u32, u32), NTSTATUS> {
+        let key_obj = found
+            .downcast::<KeyBody>()
+            .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
+        let (opened, extra_prev, rem) =
+            parse_key_typed(&key_obj, remaining, desired_access, prev_mode, self)?;
+        Ok((opened.into_untyped(), extra_prev, rem))
+    }
+}
+
+/// Safe typed key parse core called by [`crate::ob::TypedParser`] when
+/// resolving a [`KeyBody`] with [`crate::ob::ParseContext::Typed`].
+///
+/// Returns `(created_key, backup_restore_granted, remaining_desired)`.
+fn parse_key_typed(
+    parse_object: &ObRef<KeyBody>,
+    remaining: &[u16],
+    desired_access: u32,
+    prev_mode: PreviousMode,
+    ctx: &mut KeyParseContext<'_>,
+) -> Result<(ObRef<KeyBody>, u32, u32), NTSTATUS> {
+    let start_key = KeyId::from_index(parse_object.index());
+    if let Some(asked) = ctx.asked.as_mut() {
+        asked.clear();
+        asked.extend_from_slice(remaining);
+    }
+    let (key, existing_sd) = if ctx.create {
+        match create_below_id(
+            start_key,
+            remaining,
+            ctx.options,
+            ctx.class,
+            ctx.explicit_sd,
+            ctx.caller_token,
+            prev_mode,
+        ) {
+            Ok((key, is_new, sd)) => {
+                ctx.is_new = is_new;
+                if is_new {
+                    ctx.assigned_sd = sd;
+                    (key, None)
+                } else {
+                    (key, sd)
+                }
+            }
+            Err(st) => return Err(st),
+        }
+    } else {
+        let mut hive = HIVE.lock();
+        let key = hive.open(start_key, remaining).map_err(status)?;
+        let existing_sd = hive
+            .security(key)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec);
+        hive.opened(key);
+        (key, existing_sd)
+    };
+    let Some(created) = object::create_in_place(object::InitValue(KeyBody::new(key.index())))
+    else {
+        HIVE.lock().closed(key);
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let mut extra_prev = 0u32;
+    let mut rem = desired_access;
+    if !ctx.is_new {
+        if let Some(sd) = existing_sd {
+            // Attach persisted security descriptor before `ob::open_by_name` runs
+            // `check_access`; fail closed on allocation failure.
+            if !crate::ob::security::set_typed(&created, &sd) {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+        }
+        if (ctx.options & REG_OPTION_BACKUP_RESTORE) != 0 {
+            let priv_rights = backup_restore_rights(ctx.options, rem, prev_mode, ctx.caller_token);
+            if priv_rights != 0 {
+                extra_prev = priv_rights;
+                rem &= !priv_rights;
+            }
+        }
+    }
+    Ok((created, extra_prev, rem))
+}
+
+/// `KEY_TYPE`'s C ABI `OB_PARSE_METHOD` (`CmpParseKey`): used only when a
+/// driver calls `ObOpenObjectByName` with `CmKeyObjectType` and a null parse
+/// context. NK's own registry opens route through typed [`parse_key_typed`]
+/// with zero `*mut c_void` context casts.
 ///
 /// # Safety
-/// Called by `ob::open_by_name` with a live `KEY_TYPE` object in
-/// `parse_object`, a valid `UNICODE_STRING` in `remaining_name`, a
-/// `KeyParseContext` in `context`, and a writable `*mut *mut c_void` in
-/// `object`.
+/// Called with a live `KEY_TYPE` object in `parse_object`, a valid
+/// `UNICODE_STRING` in `remaining_name`, optional `ACCESS_STATE`, and a
+/// writable `*mut *mut c_void` in `object`.
 pub unsafe extern "C" fn parse_key(
     parse_object: *mut c_void,
     object_type: *mut c_void,
@@ -831,15 +927,20 @@ pub unsafe extern "C" fn parse_key(
     if !core::ptr::eq(
         object_type.cast::<object::ObjectType>(),
         &raw const object::KEY_TYPE,
-    ) || context.is_null()
+    ) || !context.is_null()
     {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    // SAFETY: per the contract; `parse_object` is a live `KEY_TYPE` object
-    // whose body is its `KeyId` index.
-    let (start_key, remaining_owned, ctx) = unsafe {
-        let start_key = KeyId::from_index(parse_object.cast::<usize>().read());
-        let remaining_owned = if remaining_name.is_null() || (*remaining_name).Length == 0 {
+    if parse_object.is_null() || object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract, `parse_object` is a live `KEY_TYPE` object.
+    let Ok(parent) = (unsafe { ObRef::new(parse_object.cast()) }).downcast::<KeyBody>() else {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    };
+    // SAFETY: per the contract, `remaining_name` is null or a valid `UNICODE_STRING`.
+    let remaining_owned = unsafe {
+        if remaining_name.is_null() || (*remaining_name).Length == 0 {
             alloc::vec::Vec::new()
         } else {
             let len = usize::from((*remaining_name).Length) / 2;
@@ -851,89 +952,44 @@ pub unsafe extern "C" fn parse_key(
                 return STATUS_INSUFFICIENT_RESOURCES;
             };
             vec
-        };
-        (
-            start_key,
-            remaining_owned,
-            &mut *context.cast::<KeyParseContext<'_>>(),
-        )
-    };
-    let remaining = remaining_owned.as_slice();
-    if let Some(asked) = ctx.asked.as_mut() {
-        asked.clear();
-        asked.extend_from_slice(remaining);
-    }
-    let (key, existing_sd) = if ctx.create {
-        match create_below_id(
-            start_key,
-            remaining,
-            ctx.options,
-            ctx.class,
-            ctx.explicit_sd,
-            ctx.caller_token,
-            PreviousMode::from_raw(access_mode),
-        ) {
-            Ok((key, is_new, sd)) => {
-                ctx.is_new = is_new;
-                if is_new {
-                    ctx.assigned_sd = sd;
-                    (key, None)
-                } else {
-                    (key, sd)
-                }
-            }
-            Err(st) => return st,
         }
+    };
+    let mut ctx = KeyParseContext {
+        create: false,
+        options: 0,
+        class: &[],
+        explicit_sd: Ok(None),
+        caller_token: None,
+        assigned_sd: None,
+        is_new: false,
+        asked: None,
+    };
+    let desired = if access_state.is_null() {
+        0
     } else {
-        let mut hive = HIVE.lock();
-        let key = match hive.open(start_key, remaining) {
-            Ok(key) => key,
-            Err(err) => return status(err),
-        };
-        let existing_sd = hive
-            .security(key)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(<[u8]>::to_vec);
-        hive.opened(key);
-        (key, existing_sd)
-    };
-    let Some(created) = object::create_in_place(object::InitValue(KeyBody::new(key.index())))
-    else {
-        HIVE.lock().closed(key);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let body = created.as_ptr().cast::<u8>();
-    if !ctx.is_new {
-        if let Some(sd) = existing_sd {
-            // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
-            // security descriptor before `ob::open_by_name` runs `check_access`.
-            // Fail closed on allocation failure rather than skipping the DACL.
-            if !unsafe { crate::ob::security::set(body, &sd) } {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
+        // SAFETY: per the contract, `access_state` is a valid `ACCESS_STATE`.
+        unsafe {
+            (&raw const (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).RemainingDesiredAccess)
+                .read()
         }
-        if !access_state.is_null() && (ctx.options & REG_OPTION_BACKUP_RESTORE) != 0 {
-            let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
-            // SAFETY: `access_state` is a valid `ACCESS_STATE` from `open_by_name`.
-            let remaining = unsafe { (&raw const (*as_ptr).RemainingDesiredAccess).read() };
-            let priv_rights = backup_restore_rights(
-                ctx.options,
-                remaining,
-                PreviousMode::from_raw(access_mode),
-                ctx.caller_token,
-            );
-            if priv_rights != 0 {
-                // SAFETY: `access_state` is a valid `ACCESS_STATE`; update via raw pointers
-                // rather than creating `&mut ACCESS_STATE` over a caller-owned struct.
-                unsafe {
-                    let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
-                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | priv_rights);
-                    // Keep `MAXIMUM_ALLOWED` in `RemainingDesiredAccess` so the
-                    // DACL check can still accumulate additional allowed rights.
-                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(remaining & !priv_rights);
-                }
-            }
+    };
+    let (created, extra_prev, rem) = match parse_key_typed(
+        &parent,
+        &remaining_owned,
+        desired,
+        PreviousMode::from_raw(access_mode),
+        &mut ctx,
+    ) {
+        Ok(res) => res,
+        Err(st) => return st,
+    };
+    if !access_state.is_null() && extra_prev != 0 {
+        let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+        // SAFETY: `access_state` is a valid `ACCESS_STATE`.
+        unsafe {
+            let prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read();
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(prev | extra_prev);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write(rem);
         }
     }
     // SAFETY: per the contract, `object` is writable; transfer the creation
@@ -1406,18 +1462,15 @@ fn open_key_core(
         is_new: false,
         asked: (crate::kd::trace_registry() || crate::kd::trace_miss()).then_some(&mut asked),
     };
-    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-    let found = unsafe {
-        crate::ob::open_by_name(
-            root,
-            &path,
-            oa_attrs,
-            Some(&object::KEY_TYPE),
-            desired_access,
-            rq,
-            (&raw mut ctx).cast(),
-        )
-    };
+    let found = crate::ob::open_by_name(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &path,
+        oa_attrs,
+        Some(&object::KEY_TYPE),
+        desired_access,
+        rq,
+        crate::ob::ParseContext::Typed(&mut ctx),
+    );
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa_attrs & 0x2 != 0,
@@ -1760,18 +1813,15 @@ fn create_key_core(
         is_new: false,
         asked: None,
     };
-    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-    let (body, granted) = unsafe {
-        crate::ob::open_by_name(
-            root,
-            &path,
-            oa_attrs,
-            Some(&object::KEY_TYPE),
-            desired_access,
-            rq,
-            (&raw mut ctx).cast(),
-        )
-    }?;
+    let (body, granted) = crate::ob::open_by_name(
+        nk_ntabi::ob::Handle::from_raw(root),
+        &path,
+        oa_attrs,
+        Some(&object::KEY_TYPE),
+        desired_access,
+        rq,
+        crate::ob::ParseContext::Typed(&mut ctx),
+    )?;
     let new = ctx.is_new;
     let sd_for_handle = ctx.assigned_sd;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);

@@ -128,7 +128,7 @@ const MAX_REPARSE: usize = 32;
 /// `prev` MUST remain the first field (`offset_of!(OpenPacket, prev) == 0`) so
 /// [`is_active_open_packet_addr`] can walk the per-thread intrusive chain.
 #[repr(C)]
-struct OpenPacket<'a> {
+pub(crate) struct OpenPacket<'a> {
     prev: ke::thread::OpenPacketHead,
     magic: u64,
     request: &'a OpenRequest<'a>,
@@ -1039,11 +1039,10 @@ pub fn open_object_as(
             granted: 0,
             reparse_name: None,
         };
-        let pkt_ptr = &raw mut pkt;
-        let pkt_head = ke::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+        let pkt_head = ke::thread::OpenPacketHead((&raw const pkt).cast::<u8>());
         let open_res = ke::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
-            // SAFETY: `pkt_ptr` stays live on this stack frame and is linked on
-            // the current thread's `open_packet_head` chain until
+            // SAFETY: `access_state` is null; `pkt` stays live on this stack frame
+            // and is linked on the current thread's `open_packet_head` chain until
             // `OpenPacketGuard` drops on return or SEH unwind.
             unsafe {
                 ob::open_by_name_with_state(
@@ -1054,7 +1053,7 @@ pub fn open_object_as(
                     request.desired_access,
                     rq.mode(),
                     core::ptr::null_mut(),
-                    pkt_ptr.cast(),
+                    ob::ParseContext::Io(&mut pkt),
                 )
             }
         });

@@ -410,27 +410,87 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
     }
 }
 
+/// Evaluate an access check against an immutable self-relative security
+/// descriptor byte slice (such as [`crate::ob::security::SdRef::bytes`]) for
+/// `subject`.
+///
+/// # Safety
+/// `subject` must point to a captured `SECURITY_SUBJECT_CONTEXT`.
+pub unsafe fn check_subject_sd_slice(
+    sd_bytes: &[u8],
+    subject: *mut SECURITY_SUBJECT_CONTEXT,
+    mapping: GENERIC_MAPPING,
+    desired: u32,
+    previously_granted: u32,
+    mode: crate::svc::capture::PreviousMode,
+) -> Result<u32, NTSTATUS> {
+    let map = nk_se::access::GenericMapping {
+        read: mapping.GenericRead,
+        write: mapping.GenericWrite,
+        execute: mapping.GenericExecute,
+        all: mapping.GenericAll,
+    };
+    let kernel_mode = mode.is_kernel();
+    let empty_parts = Copies::empty();
+    let parsed;
+    let descriptor = if kernel_mode {
+        empty_parts.parts()
+    } else {
+        let Some(p) = nk_se::parse_relative(sd_bytes) else {
+            return Err(STATUS_ACCESS_DENIED);
+        };
+        parsed = p;
+        parsed
+    };
+    // SAFETY: `subject` is a captured `SECURITY_SUBJECT_CONTEXT` with live token refs.
+    let (Some(snap), imp) = (unsafe {
+        (
+            token::effective_body(subject).map(token::TokenBody::snapshot),
+            impersonation_level(subject),
+        )
+    }) else {
+        return Err(STATUS_NO_TOKEN);
+    };
+    let Outcome {
+        granted, status, ..
+    } = access_check(&Request {
+        token: &snap,
+        impersonation_level: imp,
+        descriptor: &descriptor,
+        desired,
+        previously_granted,
+        mapping: map,
+        kernel_mode,
+    });
+    match status {
+        Status::Success => Ok(granted),
+        Status::AccessDenied => Err(STATUS_ACCESS_DENIED),
+        Status::PrivilegeNotHeld => Err(STATUS_PRIVILEGE_NOT_HELD),
+        Status::BadImpersonationLevel => Err(STATUS_BAD_IMPERSONATION_LEVEL),
+    }
+}
+
 /// Check whether the current thread's subject may be granted `desired` access
-/// to an object whose self-relative security descriptor is `sd` (or null if
+/// to an object whose self-relative security descriptor is `sd` (or `None` if
 /// the object has no descriptor attached), forwarding `previously_granted`
-/// rights directly to [`SeAccessCheck`].
+/// rights.
 ///
 /// For `KernelMode` without `force_access_check`, bypasses the descriptor and
 /// grants the generic-mapped `desired` rights directly, as Windows does.
-///
-/// # Safety
-/// `sd` is null or points to a valid self-relative security descriptor;
-/// `mapping` points to a valid `GENERIC_MAPPING`.
-pub unsafe fn check_current_subject_with_prev(
-    sd: *const u8,
-    mapping: *const GENERIC_MAPPING,
+pub fn check_current_subject_with_prev(
+    sd: Option<&[u8]>,
+    mapping: GENERIC_MAPPING,
     desired: u32,
     previously_granted: u32,
     mode: crate::svc::capture::PreviousMode,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
-    // SAFETY: per the contract.
-    let map = unsafe { mapping_of(mapping) };
+    let map = nk_se::access::GenericMapping {
+        read: mapping.GenericRead,
+        write: mapping.GenericWrite,
+        execute: mapping.GenericExecute,
+        all: mapping.GenericAll,
+    };
     let mapped = nk_se::access::map_generic(desired, &map);
     let expand_max = |m: u32| {
         if m & nk_se::access::MAXIMUM_ALLOWED != 0 {
@@ -442,37 +502,26 @@ pub unsafe fn check_current_subject_with_prev(
     if mode.is_kernel() && !force_access_check {
         return Ok(expand_max(mapped) | previously_granted);
     }
-    if sd.is_null() {
+    let Some(sd_bytes) = sd else {
         return Ok(expand_max(mapped) | previously_granted);
-    }
+    };
     if mapped == 0 {
         return Ok(previously_granted);
     }
     let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
-    let mut granted = 0u32;
-    let mut status = STATUS_ACCESS_DENIED;
-    // SAFETY: local subject context and output slots; `sd` and `mapping` valid
-    // per caller contract.
+    // SAFETY: local subject context initialized and released symmetrically.
     unsafe {
         token::SeCaptureSubjectContext(subject.as_mut_ptr());
-        let allowed = SeAccessCheck(
-            sd.cast_mut().cast(),
+        let res = check_subject_sd_slice(
+            sd_bytes,
             subject.as_mut_ptr(),
-            0,
+            mapping,
             mapped,
             previously_granted,
-            core::ptr::null_mut(),
-            mapping,
-            nk_ntabi::io::USER_MODE,
-            &raw mut granted,
-            &raw mut status,
+            crate::svc::capture::PreviousMode::User,
         );
         token::SeReleaseSubjectContext(subject.as_mut_ptr());
-        if allowed != 0 {
-            Ok(granted)
-        } else {
-            Err(status)
-        }
+        res
     }
 }
 

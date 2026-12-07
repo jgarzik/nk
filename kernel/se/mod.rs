@@ -307,6 +307,22 @@ impl Copies {
         }
     }
 
+    /// Decode owned copies of the parts of a self-relative security descriptor
+    /// byte slice (such as [`crate::ob::security::SdRef::bytes`]).
+    pub(crate) fn from_relative(bytes: &[u8]) -> Option<Self> {
+        let p = nk_se::parse_relative(bytes)?;
+        let mut parts = [const { None }; 4];
+        for (slot, src) in parts.iter_mut().zip([p.owner, p.group, p.sacl, p.dacl]) {
+            if let Some(s) = src {
+                *slot = Some(crate::rt::try_clone_slice(s).ok()?);
+            }
+        }
+        Some(Self {
+            control: p.control,
+            parts,
+        })
+    }
+
     pub(crate) fn parts(&self) -> Parts<'_> {
         let [owner, group, sacl, dacl] = self.parts.each_ref().map(Option::as_deref);
         Parts {
@@ -1931,7 +1947,7 @@ pub(crate) unsafe fn set_default_object_security(
         let merged = {
             let old = match old_ref.as_ref() {
                 None => Copies::empty(),
-                Some(sd) => match Copies::of(sd.as_ptr()) {
+                Some(sd) => match Copies::from_relative(sd.bytes()) {
                     Some(c) => c,
                     None => return Err(STATUS_INSUFFICIENT_RESOURCES),
                 },
@@ -1973,15 +1989,39 @@ pub(crate) unsafe fn query_default_object_security(
     if information.is_null() || length.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(sd) = crate::ob::security::SdRef::get(body) else {
-            length.write_unaligned(0);
-            return STATUS_SUCCESS;
-        };
-        let mut sd_ptr = sd.as_mut_ptr().cast::<c_void>();
-        descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr)
-    }
+    // SAFETY: `body` is a live OB object per caller contract.
+    let Some(sd) = (unsafe { crate::ob::security::SdRef::get(body) }) else {
+        // SAFETY: `length` is writable per caller contract.
+        unsafe { length.write_unaligned(0) };
+        return STATUS_SUCCESS;
+    };
+    let Some(parts) = nk_se::parse_relative(sd.bytes()) else {
+        return STATUS_BAD_DESCRIPTOR_FORMAT;
+    };
+    // SAFETY: `length` and `information` are readable per caller contract.
+    let (room, info) = unsafe {
+        (
+            length.read_unaligned() as usize,
+            information.read_unaligned(),
+        )
+    };
+    let Ok(mut answer) = crate::rt::try_zeroed_bytes(room) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let (out_len, status) = match nk_se::descriptor::query_security(Some(&parts), info, &mut answer)
+    {
+        Ok(used) => {
+            if used > 0 {
+                // SAFETY: `out` has `room >= used` writable bytes per caller contract.
+                unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
+            }
+            (used as u32, STATUS_SUCCESS)
+        }
+        Err(needed) => (needed as u32, STATUS_BUFFER_TOO_SMALL),
+    };
+    // SAFETY: `length` is writable per caller contract.
+    unsafe { length.write_unaligned(out_len) };
+    status
 }
 
 /// Capture `descriptor` as self-relative bytes in a `Vec<u8>`.
@@ -2105,10 +2145,7 @@ fn assign_created_sd_inner(
     let Some(eff_snap) = token::snapshot_current_effective() else {
         return Ok(None);
     };
-    let parent_copies = parent_sd.and_then(|psd| {
-        // SAFETY: `psd` holds a referenced self-relative SD.
-        unsafe { Copies::of(psd.as_ptr()) }
-    });
+    let parent_copies = parent_sd.and_then(|psd| Copies::from_relative(psd.bytes()));
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
     let explicit_parts = explicit.map(Copies::parts);
     // SAFETY: `mapping` is a valid `&GENERIC_MAPPING`.

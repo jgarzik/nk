@@ -100,7 +100,7 @@ pub(crate) fn create_directory_object(
                 }
             };
             let made = super::create_directory_with_sd_ref(
-                start.as_ref().map(ObRef::body),
+                start.as_ref().map(|d| d.as_ptr().cast()),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
@@ -216,32 +216,28 @@ fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
 pub(crate) fn make_temporary_object(rq: &Requestor<'_>, handle: Handle) -> NtResult {
     const DELETE: u32 = 0x0001_0000;
     let (held, _) = handle::reference_for(handle.as_u64(), None, DELETE, rq)?;
-    let body = held.body();
-    // SAFETY: the reference just taken, given up at the end.
-    unsafe {
-        let ty = object::type_of(body);
-        if core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE)
-            || core::ptr::eq(ty, &raw const object::EVENT_TYPE)
-            || core::ptr::eq(ty, &raw const object::SYMBOLIC_LINK_TYPE)
-            || core::ptr::eq(ty, &raw const object::SECTION_TYPE)
-            || core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE)
-            || core::ptr::eq(ty, &raw const object::MUTANT_TYPE)
-            || core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE)
-            || core::ptr::eq(ty, &raw const object::TIMER_TYPE)
-        {
-            super::make_temporary(body);
-        } else if object::has_name(body) {
-            if rq.is_user() {
-                return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-            }
-            let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
-                .map(|c| c.unwrap_or('?'))
-                .collect();
-            crate::kd::bugcheck(format_args!(
-                "ZwMakeTemporaryObject: making a named object of type {name} temporary is not \
-                 implemented"
-            ));
+    let ty = held.object_type();
+    if core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE)
+        || core::ptr::eq(ty, &raw const object::EVENT_TYPE)
+        || core::ptr::eq(ty, &raw const object::SYMBOLIC_LINK_TYPE)
+        || core::ptr::eq(ty, &raw const object::SECTION_TYPE)
+        || core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE)
+        || core::ptr::eq(ty, &raw const object::MUTANT_TYPE)
+        || core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE)
+        || core::ptr::eq(ty, &raw const object::TIMER_TYPE)
+    {
+        held.make_temporary();
+    } else if held.has_name() {
+        if rq.is_user() {
+            return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
         }
+        let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
+            .map(|c| c.unwrap_or('?'))
+            .collect();
+        crate::kd::bugcheck(format_args!(
+            "ZwMakeTemporaryObject: making a named object of type {name} temporary is not \
+             implemented"
+        ));
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -560,7 +556,7 @@ pub(crate) fn create_symbolic_link_object(
     )?;
     let start = super::resolve_namespace_root(oa.root(), false, rq)?;
     let (held, existed, granted) = match super::create_link_as(
-        start.as_ref().map(ObRef::body),
+        start.as_ref().map(|d| d.as_ptr().cast()),
         &name,
         &target,
         oa.attributes() & OBJ_PERMANENT != 0,
@@ -1107,8 +1103,10 @@ mod embedded_tests {
                     .cast::<u8>()
             };
             // The handle keeps the directory once the reference goes.
-            let disk_body =
-                handle::reference(disk, None).map_or(core::ptr::null_mut(), |held| held.body());
+            let disk_body = handle::reference(disk, None)
+                .ok()
+                .and_then(|held| held.downcast::<object::DirectoryBody>().ok())
+                .map_or(core::ptr::null_mut(), |held| held.as_ptr().cast());
             // SAFETY: the running thread, an object nothing is below.
             let thread =
                 unsafe { handle::open(crate::ke::thread::current().cast(), 0) }.unwrap_or(0);

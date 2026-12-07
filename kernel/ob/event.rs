@@ -115,7 +115,7 @@ fn create_event_core(
         Ok(sd_bytes) => {
             let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
             let made = super::create_event_with_sd_ref(
-                start.as_ref().map(ObRef::body),
+                start.as_ref().map(|d| d.as_ptr().cast()),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_EXCLUSIVE != 0,
@@ -197,18 +197,15 @@ pub(crate) fn open_event(
     let root = oa.root();
     let given = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
-    // SAFETY: no parse context is needed for opening an event object.
-    let (held, granted) = match unsafe {
-        super::open_by_name(
-            root,
-            &wide,
-            given,
-            Some(&object::EVENT_TYPE),
-            desired_access,
-            rq,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (held, granted) = match super::open_by_name(
+        Handle::from_raw(root),
+        &wide,
+        given,
+        Some(&object::EVENT_TYPE),
+        desired_access,
+        rq,
+        super::ParseContext::None,
+    ) {
         Ok(found) => found,
         Err(status) => {
             if crate::kd::trace_miss() {
@@ -293,19 +290,14 @@ pub(super) fn wait_for_single_object_inner(
     timeout_val: Option<i64>,
 ) -> NtResult {
     let (held, _) = handle::reference_for(handle.as_u64(), None, SYNCHRONIZE, rq)?;
-    let body = held.body();
-    // SAFETY: the object is referenced until the wait is over; its
-    // type says its body is a dispatcher object.
-    unsafe {
-        let ty = object::type_of(body);
-        let Some(disp) = waitable_dispatcher(body, ty) else {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
-        };
-        let mode = rq.mode();
-        NtSuccess::from_status(
-            wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS,
-        )
-    }
+    let Some(disp) = held.waitable_dispatcher() else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
+    };
+    let mode = rq.mode();
+    // SAFETY: `held` keeps the dispatcher object alive for the duration of the wait.
+    NtSuccess::from_status(unsafe {
+        wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
+    })
 }
 
 const EVENT_MODIFY_STATE: u32 = 0x2;
@@ -465,18 +457,15 @@ pub(crate) fn create_mutant(
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
-            // SAFETY: no parse context needed for mutant opens.
-            match unsafe {
-                super::open_by_name(
-                    root,
-                    &name,
-                    attributes,
-                    Some(&object::MUTANT_TYPE),
-                    desired_access,
-                    rq,
-                    core::ptr::null_mut(),
-                )
-            } {
+            match super::open_by_name(
+                Handle::from_raw(root),
+                &name,
+                attributes,
+                Some(&object::MUTANT_TYPE),
+                desired_access,
+                rq,
+                super::ParseContext::None,
+            ) {
                 Ok((held, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
                     let pending = handle::PendingHandle::reserve_untyped(
@@ -540,7 +529,7 @@ pub(crate) fn create_mutant(
         // `OBJ_OPENIF` match name-pinned through access check and handle open.
         match unsafe {
             super::insert_named_ref(
-                start.as_ref().map(ObRef::body),
+                start.as_ref().map(|d| d.as_ptr().cast()),
                 &name,
                 created.as_ptr().cast(),
                 &object::MUTANT_TYPE,
@@ -631,18 +620,15 @@ pub(crate) fn open_mutant(
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
-    // SAFETY: `parse_context` is null for mutant opens.
-    let (held, granted) = match unsafe {
-        super::open_by_name(
-            root,
-            &wide,
-            oa_attrs,
-            Some(&object::MUTANT_TYPE),
-            desired_access,
-            rq,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (held, granted) = match super::open_by_name(
+        Handle::from_raw(root),
+        &wide,
+        oa_attrs,
+        Some(&object::MUTANT_TYPE),
+        desired_access,
+        rq,
+        super::ParseContext::None,
+    ) {
         Ok(found) => found,
         Err(st) => {
             if crate::kd::trace_miss() {
@@ -719,18 +705,15 @@ pub(crate) fn create_semaphore(
     ) {
         Ok(sd) => sd,
         Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
-            // SAFETY: no parse context needed for semaphore opens.
-            match unsafe {
-                super::open_by_name(
-                    root,
-                    &name,
-                    attributes,
-                    Some(&object::SEMAPHORE_TYPE),
-                    desired_access,
-                    rq,
-                    core::ptr::null_mut(),
-                )
-            } {
+            match super::open_by_name(
+                Handle::from_raw(root),
+                &name,
+                attributes,
+                Some(&object::SEMAPHORE_TYPE),
+                desired_access,
+                rq,
+                super::ParseContext::None,
+            ) {
                 Ok((held, granted)) => {
                     let kernel_handle = handle::is_kernel_handle_open(rq, attributes);
                     let pending = handle::PendingHandle::reserve_untyped(
@@ -846,18 +829,15 @@ pub(crate) fn open_semaphore(
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
-    // SAFETY: `parse_context` is null for semaphore opens.
-    let (held, granted) = match unsafe {
-        super::open_by_name(
-            root,
-            &wide,
-            oa_attrs,
-            Some(&object::SEMAPHORE_TYPE),
-            desired_access,
-            rq,
-            core::ptr::null_mut(),
-        )
-    } {
+    let (held, granted) = match super::open_by_name(
+        Handle::from_raw(root),
+        &wide,
+        oa_attrs,
+        Some(&object::SEMAPHORE_TYPE),
+        desired_access,
+        rq,
+        super::ParseContext::None,
+    ) {
         Ok(found) => found,
         Err(st) => {
             if crate::kd::trace_miss() {

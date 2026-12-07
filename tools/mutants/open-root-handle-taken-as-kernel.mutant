@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.user-root
 file: kernel/ob/mod.rs
-replace:                 &crate::svc::capture::Requestor::from_mode(prev_mode),
-with:                 &crate::svc::capture::Requestor::kernel(),
+replace:         let rq = unsafe { crate::svc::capture::Requestor::from_mode(prev_mode) };
+with:         let rq = unsafe { crate::svc::capture::Requestor::kernel() };

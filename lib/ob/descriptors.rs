@@ -95,6 +95,17 @@ impl Entry {
         // SAFETY: per the contract.
         unsafe { core::slice::from_raw_parts(Self::descriptor(entry), (*entry).length) }
     }
+
+    /// Borrow the immutable self-relative descriptor bytes for a stored
+    /// descriptor pointer returned by [`Store::log`].
+    ///
+    /// # Safety
+    /// `descriptor` must point to a live stored descriptor preceded by its
+    /// [`Entry`] whose reference count remains positive for `'a`.
+    pub unsafe fn descriptor_bytes<'a>(descriptor: *mut u8) -> &'a [u8] {
+        // SAFETY: per the contract.
+        unsafe { Self::bytes(Self::of(descriptor)) }
+    }
 }
 
 /// What giving up references did.

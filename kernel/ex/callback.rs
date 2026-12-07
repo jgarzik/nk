@@ -213,18 +213,17 @@ pub unsafe extern "C" fn ExCreateCallback(
     // An object of that name, if there is one.
     let mut status = STATUS_UNSUCCESSFUL;
     if let Some(path) = &path {
-        // SAFETY: no parse context is needed for opening a callback object.
-        match unsafe {
-            ob::open_by_name(
-                root,
-                path,
-                attributes,
-                Some(&object::CALLBACK_TYPE),
-                0,
-                &crate::svc::capture::Requestor::kernel(),
-                core::ptr::null_mut(),
-            )
-        } {
+        // SAFETY: `ExCreateCallback` is a kernel-mode driver export.
+        let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+        match ob::open_by_name(
+            nk_ntabi::ob::Handle::from_raw(root),
+            path,
+            attributes,
+            Some(&object::CALLBACK_TYPE),
+            0,
+            &rq,
+            ob::ParseContext::None,
+        ) {
             Ok((body, _)) => {
                 // SAFETY: per the contract; the reference is the driver's.
                 unsafe { callback_object.write_unaligned(body.into_raw().cast()) };
