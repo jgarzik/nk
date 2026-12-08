@@ -3,7 +3,7 @@
 
 #![allow(non_snake_case)]
 
-use super::{lock_contexts, unlock_contexts};
+use super::{ContextLockGuard, free_pool};
 use crate::executive::pushlock::{PassiveRank, PushLock};
 use crate::kcore::seh::{self, DriverCall, Guard};
 use crate::memory::pool;
@@ -62,9 +62,10 @@ pub(crate) unsafe extern "C" fn FsRtlInsertPerStreamContext(
     if !unsafe { stream_supported(header) } || ctx.is_null() {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    // SAFETY: per the contract.
+    // SAFETY: `header` is a valid advanced FCB header supporting filter contexts,
+    // and `ctx` is caller-allocated per WDK contract.
     unsafe {
-        lock_contexts(header);
+        let _lock = ContextLockGuard::acquire(header);
         let head = &raw mut (*header).FilterContexts;
         let entry = &raw mut (*ctx).Links;
         let first = (*head).Flink;
@@ -72,7 +73,6 @@ pub(crate) unsafe extern "C" fn FsRtlInsertPerStreamContext(
         (*entry).Blink = head;
         (*first).Blink = entry;
         (*head).Flink = entry;
-        unlock_contexts(header);
     }
     STATUS_SUCCESS
 }
@@ -90,9 +90,9 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
     if !unsafe { stream_supported(header) } {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
+    // SAFETY: `header` is a valid advanced FCB header supporting filter contexts.
     unsafe {
-        lock_contexts(header);
+        let _lock = ContextLockGuard::acquire(header);
         let head = &raw mut (*header).FilterContexts;
         let mut cur = (*head).Flink;
         let mut found = core::ptr::null_mut();
@@ -104,7 +104,6 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
             }
             cur = (*cur).Flink;
         }
-        unlock_contexts(header);
         found
     }
 }
@@ -122,9 +121,9 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerStreamContext(
     if !unsafe { stream_supported(header) } {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
+    // SAFETY: `header` is a valid advanced FCB header supporting filter contexts.
     unsafe {
-        lock_contexts(header);
+        let _lock = ContextLockGuard::acquire(header);
         let head = &raw mut (*header).FilterContexts;
         let mut cur = (*head).Flink;
         let mut removed = core::ptr::null_mut();
@@ -142,7 +141,6 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerStreamContext(
             }
             cur = (*cur).Flink;
         }
-        unlock_contexts(header);
         removed
     }
 }
@@ -203,7 +201,7 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
         Ok(_) => Some(fresh),
         Err(winner) => {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(fresh.cast()) }.ok();
+            unsafe { free_pool(fresh.cast()) };
             Some(winner.cast())
         }
     }
@@ -352,7 +350,7 @@ pub(crate) unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut 
             (*head).Flink = head;
             (*head).Blink = head;
         }
-        pool::free(ctrl.cast()).ok();
+        free_pool(ctrl.cast());
     }
     seh::for_each_drop_on_unwind(to_free.into_iter(), |(ctx, cb)| {
         // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH.

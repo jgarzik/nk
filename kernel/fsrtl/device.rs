@@ -73,7 +73,7 @@ pub(crate) unsafe fn io_control(
             &raw mut (*waiting).status_block,
         );
         if request.is_null() {
-            pool::free(block).ok();
+            super::free_pool(block);
             return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
         }
         let next = (*request).CurrentStackLocation.sub(1);
@@ -100,7 +100,7 @@ pub(crate) unsafe fn io_control(
         } else {
             Vec::new()
         };
-        pool::free(block).ok();
+        super::free_pool(block);
         (status, answer)
     }
 }

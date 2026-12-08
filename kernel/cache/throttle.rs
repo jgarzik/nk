@@ -16,7 +16,7 @@ use super::DIRTY;
 use super::lazy::{schedule_scan, threshold};
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::wait;
-use crate::memory::{PAGE_SIZE, pool};
+use crate::memory::PAGE_SIZE;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use nk_ntabi::io::FILE_OBJECT;
@@ -155,7 +155,7 @@ pub(crate) fn post_deferred() {
                 } => {
                     let pooled = (*e).pooled;
                     if pooled {
-                        pool::free(e.cast()).ok();
+                        super::free_in_pool(e);
                     }
                     seh::call(routine, [context1, context2, 0, 0], &Guard::Nothing);
                 }

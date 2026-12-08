@@ -418,19 +418,32 @@ fn within_view(v: &MappedView, offset: u64, len: u32, routine: &str) {
     }
 }
 
-/// `ETHREAD.DisablePageFaultClustering` set to `on` around `f`.
+/// `ETHREAD.DisablePageFaultClustering` set to `on` around `f`, restoring the
+/// previous value on both normal return and SEH unwind.
 fn with_clustering_off<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let thread = crate::kcore::pcr::current_thread();
-    // SAFETY: the current thread's own byte.
-    let was = unsafe { thread.add(DISABLE_PAGE_FAULT_CLUSTERING).read() };
-    if on {
-        // SAFETY: as above.
-        unsafe { thread.add(DISABLE_PAGE_FAULT_CLUSTERING).write(1) };
+    struct ClusteringGuard {
+        thread: *mut u8,
+        was: u8,
     }
-    let r = f();
-    // SAFETY: as above.
-    unsafe { thread.add(DISABLE_PAGE_FAULT_CLUSTERING).write(was) };
-    r
+    impl Drop for ClusteringGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the current thread's own clustering byte.
+            unsafe {
+                self.thread
+                    .wrapping_add(DISABLE_PAGE_FAULT_CLUSTERING)
+                    .write(self.was)
+            };
+        }
+    }
+    let thread = crate::kcore::pcr::current_thread();
+    // SAFETY: reads the current thread's own clustering byte.
+    let was = unsafe { thread.wrapping_add(DISABLE_PAGE_FAULT_CLUSTERING).read() };
+    let guard = ClusteringGuard { thread, was };
+    if on {
+        // SAFETY: sets the current thread's own clustering byte.
+        unsafe { thread.wrapping_add(DISABLE_PAGE_FAULT_CLUSTERING).write(1) };
+    }
+    crate::kcore::seh::drop_on_unwind(guard, |_| f())
 }
 
 /// The arguments a file system gives a map or pin: the file offset.

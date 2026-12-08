@@ -159,18 +159,23 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, 
     }
 }
 
-/// Internal helper: acquire EOF ownership while caller ALREADY holds `fm`.
-/// Temporarily drops and re-acquires `fm` if another thread holds `eof`.
+/// Internal helper: acquire EOF ownership while caller holds the header's
+/// `FAST_MUTEX`. When another thread holds `eof`, enqueues a stack waiter and
+/// calls `wait_on_event` (which must drop the mutex, wait on the event, and
+/// re-acquire the mutex).
 ///
 /// # Safety
-/// `eof` is initialized, `fm` is held by the current thread, IRQL <= `APC_LEVEL`.
-unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
+/// `eof` is initialized, caller holds `eof->header->FastMutex`, IRQL <= `APC_LEVEL`.
+unsafe fn acquire_eof_under_mutex(
+    eof: *mut FsRtlEofLock,
+    mut wait_on_event: impl FnMut(*mut KEVENT),
+) {
     let me = thread::current();
     loop {
-        // SAFETY: holding `fm`.
+        // SAFETY: caller holds `eof->header->FastMutex`.
         let owner = unsafe { (*eof).owner_thread };
         if owner.is_null() {
-            // SAFETY: holding `fm`.
+            // SAFETY: caller holds `eof->header->FastMutex`.
             unsafe {
                 (*eof).owner_thread = me;
                 (*eof).recursion_count = 1;
@@ -178,32 +183,28 @@ unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
             return;
         }
         if owner == me {
-            // SAFETY: holding `fm`.
+            // SAFETY: caller holds `eof->header->FastMutex`.
             unsafe {
                 (*eof).recursion_count = (*eof).recursion_count.saturating_add(1);
             }
             return;
         }
-        // Enqueue a stack waiter on `eof->wait_list`, drop `fm`, wait, and retry.
+        // Enqueue a stack waiter on `eof->wait_list`, drop mutex, wait, and retry.
         let mut waiter = MaybeUninit::<EofWaiter>::zeroed();
         let wptr = waiter.as_mut_ptr();
         // SAFETY: stack-owned `EofWaiter` stays alive until signalled and unlinked.
-        unsafe {
-            wait::init_event_raw(
-                &raw mut (*wptr).event,
-                crate::kcore::EventKind::Notification,
-                false,
-            );
+        let event = unsafe {
+            let ev = &raw mut (*wptr).event;
+            wait::init_event_raw(ev, crate::kcore::EventKind::Notification, false);
             let head = &raw mut (*eof).wait_list;
             let blink = (*head).Blink;
             (*wptr).entry.Flink = head;
             (*wptr).entry.Blink = blink;
             (*blink).Flink = &raw mut (*wptr).entry;
             (*head).Blink = &raw mut (*wptr).entry;
-            ExReleaseFastMutex(fm);
-            wait::wait(Some((&raw mut (*wptr).event).cast()), None);
-            ExAcquireFastMutex(fm);
-        }
+            ev
+        };
+        wait_on_event(event);
     }
 }
 
@@ -215,15 +216,20 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
     if eof.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
+    // SAFETY: `eof` is an initialized `FsRtlEofLock`.
     let fm = unsafe { header_mutex(eof) };
     if fm.is_null() {
         return;
     }
-    // SAFETY: valid `FAST_MUTEX`.
+    // SAFETY: `fm` is an initialized `FAST_MUTEX` at <= APC_LEVEL.
+    let mut fm_guard = Some(unsafe { crate::kcore::mutex::FastMutexGuard::acquire(fm) });
+    // SAFETY: `eof` is initialized and `fm_guard` holds `eof->header->FastMutex`.
     unsafe {
-        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(fm);
-        acquire_eof_under_mutex(eof, fm);
+        acquire_eof_under_mutex(eof, |event| {
+            drop(fm_guard.take());
+            wait::wait(Some(event.cast()), None);
+            fm_guard = Some(crate::kcore::mutex::FastMutexGuard::acquire(fm));
+        });
         inc_optional(counter);
     }
 }
@@ -327,7 +333,11 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         }
         let fm = header_mutex(eof);
         if !fm.is_null() {
-            acquire_eof_under_mutex(eof, fm);
+            acquire_eof_under_mutex(eof, |event| {
+                ExReleaseFastMutex(fm);
+                wait::wait(Some(event.cast()), None);
+                ExAcquireFastMutex(fm);
+            });
             inc_optional(counter);
             acquired.write(1);
         } else {

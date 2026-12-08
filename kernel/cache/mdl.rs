@@ -15,15 +15,81 @@ use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
 use crate::kcore::seh::{self, Guard};
 use crate::memory::cache::{self, Resident};
+use core::cell::Cell;
 use nk_ntabi::cc::FO_WRITE_THROUGH;
 use nk_ntabi::io::{
-    FAST_IO_DISPATCH, FILE_OBJECT, IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, MDL,
+    FAST_IO_DISPATCH, FAST_IO_MDL_READ_COMPLETE, FAST_IO_MDL_WRITE_COMPLETE, FILE_OBJECT,
+    IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, MDL, fast_io_offset,
 };
 use nk_ntabi::status::*;
 
-/// Offsets in `FAST_IO_DISPATCH`.
-const FAST_IO_MDL_READ_COMPLETE: usize = 0x88;
-const FAST_IO_MDL_WRITE_COMPLETE: usize = 0x98;
+/// Exclusively owned, locked MDL whose pages are unlocked and freed on drop
+/// unless linked into an [`MdlChain`].
+#[must_use]
+struct OwnedMdl(*mut MDL);
+
+impl OwnedMdl {
+    fn into_raw(self) -> *mut MDL {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.0
+    }
+}
+
+impl Drop for OwnedMdl {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an exclusively owned locked MDL allocated by `lock_range`.
+        unsafe {
+            MmUnlockPages(self.0);
+            IoFreeMdl(self.0);
+        }
+    }
+}
+
+/// RAII owner of an in-construction locked MDL chain; unlocks and frees every
+/// pushed MDL on error or SEH unwind unless released via [`MdlChain::take`].
+#[must_use]
+struct MdlChain {
+    head: Cell<*mut MDL>,
+    tail: Cell<*mut MDL>,
+}
+
+impl MdlChain {
+    const fn new() -> Self {
+        Self {
+            head: Cell::new(core::ptr::null_mut()),
+            tail: Cell::new(core::ptr::null_mut()),
+        }
+    }
+
+    /// Append a freshly allocated, locked MDL (with `Next == null`) to the chain.
+    fn push(&self, mdl: OwnedMdl) {
+        let raw = mdl.into_raw();
+        let prev = self.tail.get();
+        if prev.is_null() {
+            self.head.set(raw);
+        } else {
+            // SAFETY: `prev` is the last MDL owned by `self`.
+            unsafe { (*prev).Next = raw };
+        }
+        self.tail.set(raw);
+    }
+
+    /// Disarm the guard and return the head of the completed chain.
+    fn take(&self) -> *mut MDL {
+        self.tail.set(core::ptr::null_mut());
+        self.head.replace(core::ptr::null_mut())
+    }
+}
+
+impl Drop for MdlChain {
+    fn drop(&mut self) {
+        let head = self.head.get();
+        if !head.is_null() {
+            // SAFETY: every MDL in `head` was allocated and locked by `lock_range`.
+            unsafe { release_chain(head) };
+        }
+    }
+}
 
 /// Lock the pages of `[offset, offset + length)` of `scm`, view by view,
 /// into a chain of MDLs, after `prepare` made each view's part resident.
@@ -35,63 +101,41 @@ fn lock_range(
     operation: u32,
     prepare: impl Fn(usize, usize) -> Result<bool, NTSTATUS>,
 ) -> Result<*mut MDL, NTSTATUS> {
-    struct ChainGuard {
-        chain: core::cell::Cell<*mut MDL>,
-    }
-    impl Drop for ChainGuard {
-        fn drop(&mut self) {
-            let head = self.chain.get();
-            if !head.is_null() {
-                // SAFETY: every MDL in `head` was allocated and locked by `lock_range`.
-                unsafe { release_chain(head) };
-            }
-        }
-    }
     let (mut at, end) = (offset, offset.saturating_add(length));
-    seh::drop_on_unwind(
-        ChainGuard {
-            chain: core::cell::Cell::new(core::ptr::null_mut()),
-        },
-        |guard| {
-            let mut tail: *mut *mut MDL = guard.chain.as_ptr();
-            while at < end {
-                let v = vacb::get_va(scm, at)?;
-                let part = u64::from(v.left()).min(end - at);
-                let mdl = seh::drop_on_unwind(v, |v| {
-                    prepare(v.va(), part as usize)?;
-                    // SAFETY: the view's pages, mapped while it is held.
-                    let mdl = unsafe {
-                        IoAllocateMdl(v.va() as *mut _, part as u32, 0, 0, core::ptr::null_mut())
-                    };
-                    if mdl.is_null() {
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
-                    }
-                    // SAFETY: a fresh MDL of the view's pages.
-                    match unsafe {
-                        probe_and_lock(
-                            mdl,
-                            crate::syscall::capture::PreviousMode::Kernel,
-                            operation,
-                        )
-                    } {
-                        Ok(()) => Ok(mdl),
-                        Err(status) => {
-                            // SAFETY: ours, not locked.
-                            unsafe { IoFreeMdl(mdl) };
-                            Err(io_status(status))
-                        }
-                    }
-                })?;
-                // SAFETY: the chain's last link, ours.
-                unsafe {
-                    *tail = mdl;
-                    tail = &raw mut (*mdl).Next;
+    seh::drop_on_unwind(MdlChain::new(), |chain| {
+        while at < end {
+            let v = vacb::get_va(scm, at)?;
+            let part = u64::from(v.left()).min(end - at);
+            let mdl = seh::drop_on_unwind(v, |v| {
+                prepare(v.va(), part as usize)?;
+                // SAFETY: the view's pages, mapped while it is held.
+                let mdl = unsafe {
+                    IoAllocateMdl(v.va() as *mut _, part as u32, 0, 0, core::ptr::null_mut())
+                };
+                if mdl.is_null() {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
-                at += part;
-            }
-            Ok(guard.chain.replace(core::ptr::null_mut()))
-        },
-    )
+                // SAFETY: a fresh MDL of the view's pages.
+                match unsafe {
+                    probe_and_lock(
+                        mdl,
+                        crate::syscall::capture::PreviousMode::Kernel,
+                        operation,
+                    )
+                } {
+                    Ok(()) => Ok(OwnedMdl(mdl)),
+                    Err(status) => {
+                        // SAFETY: ours, not locked.
+                        unsafe { IoFreeMdl(mdl) };
+                        Err(io_status(status))
+                    }
+                }
+            })?;
+            chain.push(mdl);
+            at += part;
+        }
+        Ok(chain.take())
+    })
 }
 
 /// Unlock and free every MDL of `chain`.
@@ -221,7 +265,7 @@ pub(crate) unsafe fn mdl_read_complete2(chain: *mut MDL) {
 pub(crate) unsafe extern "C" fn CcMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
-        if let Some((routine, device)) = fast_io(file, FAST_IO_MDL_READ_COMPLETE)
+        if let Some((routine, device)) = fast_io(file, fast_io_offset(FAST_IO_MDL_READ_COMPLETE))
             && seh::call(
                 routine,
                 [file.addr(), chain.addr(), device, 0],
@@ -382,7 +426,7 @@ unsafe extern "C" fn nk_cc_mdl_write_complete(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        if let Some((routine, device)) = fast_io(file, FAST_IO_MDL_WRITE_COMPLETE)
+        if let Some((routine, device)) = fast_io(file, fast_io_offset(FAST_IO_MDL_WRITE_COMPLETE))
             && seh::call(
                 routine,
                 [file.addr(), offset.addr(), chain.addr(), device],

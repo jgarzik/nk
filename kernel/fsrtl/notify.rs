@@ -114,42 +114,47 @@ struct NotifyCompletion {
     information: usize,
 }
 
-/// Acquire `REAL_NOTIFY_SYNC` recursively.
-///
-/// # Safety
-/// `sync` is an initialized `REAL_NOTIFY_SYNC` pointer; IRQL <= `APC_LEVEL`.
-unsafe fn acquire_sync(sync: *mut c_void) {
-    let s = sync.cast::<Sync>();
-    let me = thread::current();
-    // SAFETY: per caller contract; enter a kernel critical region on the
-    // outer 0->1 acquisition (matching WDK `FsRtlEnterFileSystem`) and access
-    // `owner` atomically so concurrent callers never race.
-    unsafe {
-        let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
-        if owner.load(Ordering::Acquire) != me {
-            crate::kcore::mutex::enter_critical_region();
-            ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
-            owner.store(me, Ordering::Release);
+/// RAII guard for a `REAL_NOTIFY_SYNC` recursive lock.
+#[must_use]
+struct NotifySyncGuard(*mut c_void);
+
+impl NotifySyncGuard {
+    /// Acquire `REAL_NOTIFY_SYNC` recursively; one recursion level is released on drop.
+    ///
+    /// # Safety
+    /// `sync` is an initialized `REAL_NOTIFY_SYNC` pointer; IRQL <= `APC_LEVEL`.
+    unsafe fn acquire(sync: *mut c_void) -> Self {
+        let s = sync.cast::<Sync>();
+        let me = thread::current();
+        // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC`; enter a kernel critical
+        // region on the outer 0->1 acquisition (matching WDK `FsRtlEnterFileSystem`)
+        // and access `owner` atomically so concurrent callers never race.
+        unsafe {
+            let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
+            if owner.load(Ordering::Acquire) != me {
+                crate::kcore::mutex::enter_critical_region();
+                ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
+                owner.store(me, Ordering::Release);
+            }
+            (&raw mut (*s).count).write((*s).count + 1);
         }
-        (&raw mut (*s).count).write((*s).count + 1);
+        Self(sync)
     }
 }
 
-/// Release one recursion level of `REAL_NOTIFY_SYNC`.
-///
-/// # Safety
-/// Caller currently holds `sync`.
-unsafe fn release_sync(sync: *mut c_void) {
-    let s = sync.cast::<Sync>();
-    // SAFETY: per caller contract.
-    unsafe {
-        let count = (*s).count.saturating_sub(1);
-        (&raw mut (*s).count).write(count);
-        if count == 0 {
-            AtomicPtr::from_ptr(&raw mut (*s).owner)
-                .store(core::ptr::null_mut(), Ordering::Release);
-            ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
-            crate::kcore::mutex::leave_critical_region();
+impl Drop for NotifySyncGuard {
+    fn drop(&mut self) {
+        let s = self.0.cast::<Sync>();
+        // SAFETY: `self.0` was acquired by `NotifySyncGuard::acquire`.
+        unsafe {
+            let count = (*s).count.saturating_sub(1);
+            (&raw mut (*s).count).write(count);
+            if count == 0 {
+                AtomicPtr::from_ptr(&raw mut (*s).owner)
+                    .store(core::ptr::null_mut(), Ordering::Release);
+                ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
+                crate::kcore::mutex::leave_critical_region();
+            }
         }
     }
 }
@@ -425,7 +430,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_vo
     unsafe {
         let object = sync.read_unaligned();
         if !object.is_null() {
-            pool::free(object.cast()).ok();
+            super::free_pool(object.cast());
             sync.write_unaligned(core::ptr::null_mut());
         }
     }
@@ -503,55 +508,102 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
     let dir_name = unsafe { read_unicode(full_directory_name) };
     let mut immediate: Option<NotifyCompletion> = None;
 
-    // SAFETY: `notify_sync` is an initialized `REAL_NOTIFY_SYNC`.
-    unsafe { acquire_sync(notify_sync) };
+    {
+        // SAFETY: `notify_sync` is an initialized `REAL_NOTIFY_SYNC`.
+        let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
-    // SAFETY: holding `notify_sync`.
-    unsafe {
-        if let Some(node_ptr) = find_node(notify_list, fs_context) {
-            let node = &mut *node_ptr;
-            if !notify_irp.is_null() {
-                if node.cleanup_seen {
-                    immediate = Some(NotifyCompletion {
-                        irp: notify_irp,
-                        status: STATUS_NOTIFY_CLEANUP,
-                        information: 0,
-                    });
-                } else if node.buffer.has_pending() {
-                    if node.ignore_buffer || node.buffer.is_overflowed() {
-                        node.buffer.clear();
+        // SAFETY: holding `notify_sync`.
+        unsafe {
+            if let Some(node_ptr) = find_node(notify_list, fs_context) {
+                let node = &mut *node_ptr;
+                if !notify_irp.is_null() {
+                    if node.cleanup_seen {
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
-                            status: STATUS_NOTIFY_ENUM_DIR,
+                            status: STATUS_NOTIFY_CLEANUP,
                             information: 0,
                         });
-                    } else if let Some(mut dst) = irp_output_view(notify_irp) {
-                        match node.buffer.drain_into(&mut dst) {
-                            Some(n) => {
-                                immediate = Some(NotifyCompletion {
-                                    irp: notify_irp,
-                                    status: STATUS_SUCCESS,
-                                    information: n,
-                                });
+                    } else if node.buffer.has_pending() {
+                        if node.ignore_buffer || node.buffer.is_overflowed() {
+                            node.buffer.clear();
+                            immediate = Some(NotifyCompletion {
+                                irp: notify_irp,
+                                status: STATUS_NOTIFY_ENUM_DIR,
+                                information: 0,
+                            });
+                        } else if let Some(mut dst) = irp_output_view(notify_irp) {
+                            match node.buffer.drain_into(&mut dst) {
+                                Some(n) => {
+                                    immediate = Some(NotifyCompletion {
+                                        irp: notify_irp,
+                                        status: STATUS_SUCCESS,
+                                        information: n,
+                                    });
+                                }
+                                None => {
+                                    immediate = Some(NotifyCompletion {
+                                        irp: notify_irp,
+                                        status: STATUS_NOTIFY_ENUM_DIR,
+                                        information: 0,
+                                    });
+                                }
                             }
-                            None => {
-                                immediate = Some(NotifyCompletion {
-                                    irp: notify_irp,
-                                    status: STATUS_NOTIFY_ENUM_DIR,
-                                    information: 0,
-                                });
-                            }
+                        } else {
+                            node.buffer.clear();
+                            immediate = Some(NotifyCompletion {
+                                irp: notify_irp,
+                                status: STATUS_NOTIFY_ENUM_DIR,
+                                information: 0,
+                            });
                         }
+                    } else if arm_notify_irp(node.watch_id, notify_irp) {
+                        // Armed and queued under `ACTIVE_NOTIFY_IRPS`.
                     } else {
-                        node.buffer.clear();
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
-                            status: STATUS_NOTIFY_ENUM_DIR,
+                            status: STATUS_CANCELLED,
                             information: 0,
                         });
                     }
-                } else if arm_notify_irp(node.watch_id, notify_irp) {
-                    // Armed and queued under `ACTIVE_NOTIFY_IRPS`.
+                }
+            } else if !notify_irp.is_null() {
+                // Create a new watch node and link it into `notify_list`.
+                let buf_limit = if ignore_buffer != 0 {
+                    0
+                } else {
+                    let loc = (*notify_irp).CurrentStackLocation;
+                    let irp_len = if loc.is_null() {
+                        0
+                    } else {
+                        (*loc).Parameters[0] as usize
+                    };
+                    if irp_len == 0 {
+                        0
+                    } else {
+                        irp_len.min(DEFAULT_BUFFER_LIMIT)
+                    }
+                };
+                let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+                let node = Box::new(NotifyChange {
+                    list_entry: LIST_ENTRY {
+                        Flink: core::ptr::null_mut(),
+                        Blink: core::ptr::null_mut(),
+                    },
+                    watch_id,
+                    fs_context,
+                    full_dir_name: dir_name,
+                    watch_tree: watch_tree != 0,
+                    ignore_buffer: ignore_buffer != 0 || buf_limit == 0,
+                    completion_filter,
+                    buffer: NotifyBuffer::new(buf_limit),
+                    subject_context,
+                    traverse_callback,
+                    filter_callback,
+                    cleanup_seen: false,
+                });
+                if arm_notify_irp(watch_id, notify_irp) {
+                    let raw = Box::into_raw(node);
+                    insert_tail(notify_list, raw);
                 } else {
                     immediate = Some(NotifyCompletion {
                         irp: notify_irp,
@@ -560,56 +612,8 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                     });
                 }
             }
-        } else if !notify_irp.is_null() {
-            // Create a new watch node and link it into `notify_list`.
-            let buf_limit = if ignore_buffer != 0 {
-                0
-            } else {
-                let loc = (*notify_irp).CurrentStackLocation;
-                let irp_len = if loc.is_null() {
-                    0
-                } else {
-                    (*loc).Parameters[0] as usize
-                };
-                if irp_len == 0 {
-                    0
-                } else {
-                    irp_len.min(DEFAULT_BUFFER_LIMIT)
-                }
-            };
-            let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
-            let node = Box::new(NotifyChange {
-                list_entry: LIST_ENTRY {
-                    Flink: core::ptr::null_mut(),
-                    Blink: core::ptr::null_mut(),
-                },
-                watch_id,
-                fs_context,
-                full_dir_name: dir_name,
-                watch_tree: watch_tree != 0,
-                ignore_buffer: ignore_buffer != 0 || buf_limit == 0,
-                completion_filter,
-                buffer: NotifyBuffer::new(buf_limit),
-                subject_context,
-                traverse_callback,
-                filter_callback,
-                cleanup_seen: false,
-            });
-            if arm_notify_irp(watch_id, notify_irp) {
-                let raw = Box::into_raw(node);
-                insert_tail(notify_list, raw);
-            } else {
-                immediate = Some(NotifyCompletion {
-                    irp: notify_irp,
-                    status: STATUS_CANCELLED,
-                    information: 0,
-                });
-            }
         }
     }
-
-    // SAFETY: balanced with `acquire_sync`.
-    unsafe { release_sync(notify_sync) };
 
     if let Some(c) = immediate {
         // File systems (e.g. `fastfat.sys`) always return `STATUS_PENDING` after
@@ -650,28 +654,28 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
     // complete all watches on `notify_list` with `STATUS_NOTIFY_CLEANUP` (volume dismount).
     if fs_context.is_null() && notify_irp.is_null() {
         let mut to_complete = Vec::new();
-        // SAFETY: `notify_sync` is initialized.
-        unsafe { acquire_sync(notify_sync) };
-        // SAFETY: holding `notify_sync`.
-        unsafe {
-            let mut cur = (*notify_list).Flink;
-            while !cur.is_null() && cur != notify_list {
-                let next = (*cur).Flink;
-                let node_ptr = cur.cast::<NotifyChange>();
-                for irp_ptr in drain_watch_irps((*node_ptr).watch_id) {
-                    to_complete.push(NotifyCompletion {
-                        irp: irp_ptr,
-                        status: STATUS_NOTIFY_CLEANUP,
-                        information: 0,
-                    });
+        {
+            // SAFETY: `notify_sync` is initialized.
+            let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
+            // SAFETY: holding `notify_sync`.
+            unsafe {
+                let mut cur = (*notify_list).Flink;
+                while !cur.is_null() && cur != notify_list {
+                    let next = (*cur).Flink;
+                    let node_ptr = cur.cast::<NotifyChange>();
+                    for irp_ptr in drain_watch_irps((*node_ptr).watch_id) {
+                        to_complete.push(NotifyCompletion {
+                            irp: irp_ptr,
+                            status: STATUS_NOTIFY_CLEANUP,
+                            information: 0,
+                        });
+                    }
+                    remove_entry(node_ptr);
+                    drop(Box::from_raw(node_ptr));
+                    cur = next;
                 }
-                remove_entry(node_ptr);
-                drop(Box::from_raw(node_ptr));
-                cur = next;
             }
         }
-        // SAFETY: balanced with `acquire_sync`.
-        unsafe { release_sync(notify_sync) };
         // SAFETY: claimed IRPs.
         unsafe { complete_all(to_complete) };
         return;
@@ -788,17 +792,11 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     /// Releases `REAL_NOTIFY_SYNC` and drops owned buffers if a driver
     /// traverse/filter callback raises.
     struct NotifyReportGuard {
-        sync: *mut c_void,
+        _sync: NotifySyncGuard,
         completions: core::cell::RefCell<Vec<NotifyCompletion>>,
         target: Vec<u16>,
         stream: Vec<u16>,
         candidates: core::cell::RefCell<Vec<NotifyCandidate>>,
-    }
-    impl Drop for NotifyReportGuard {
-        fn drop(&mut self) {
-            // SAFETY: balanced with `acquire_sync`.
-            unsafe { release_sync(self.sync) };
-        }
     }
 
     // SAFETY: readable caller strings.
@@ -807,11 +805,11 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     let stream = unsafe { read_unicode(stream_name) };
 
     // SAFETY: `notify_sync` is initialized.
-    unsafe { acquire_sync(notify_sync) };
+    let sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
     let completions = seh::drop_on_unwind(
         NotifyReportGuard {
-            sync: notify_sync,
+            _sync: sync,
             completions: core::cell::RefCell::new(Vec::new()),
             target,
             stream,
@@ -1013,28 +1011,27 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyCleanup(
 
     let mut to_complete = Vec::new();
 
-    // SAFETY: `notify_sync` is initialized.
-    unsafe { acquire_sync(notify_sync) };
+    {
+        // SAFETY: `notify_sync` is initialized.
+        let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
-    // SAFETY: holding `notify_sync`.
-    unsafe {
-        if let Some(node_ptr) = find_node(notify_list, fs_context) {
-            let node = &mut *node_ptr;
-            node.cleanup_seen = true;
-            for irp_ptr in drain_watch_irps(node.watch_id) {
-                to_complete.push(NotifyCompletion {
-                    irp: irp_ptr,
-                    status: STATUS_NOTIFY_CLEANUP,
-                    information: 0,
-                });
+        // SAFETY: holding `notify_sync`.
+        unsafe {
+            if let Some(node_ptr) = find_node(notify_list, fs_context) {
+                let node = &mut *node_ptr;
+                node.cleanup_seen = true;
+                for irp_ptr in drain_watch_irps(node.watch_id) {
+                    to_complete.push(NotifyCompletion {
+                        irp: irp_ptr,
+                        status: STATUS_NOTIFY_CLEANUP,
+                        information: 0,
+                    });
+                }
+                remove_entry(node_ptr);
+                drop(Box::from_raw(node_ptr));
             }
-            remove_entry(node_ptr);
-            drop(Box::from_raw(node_ptr));
         }
     }
-
-    // SAFETY: balanced with `acquire_sync`.
-    unsafe { release_sync(notify_sync) };
 
     // SAFETY: claimed IRPs.
     unsafe { complete_all(to_complete) };

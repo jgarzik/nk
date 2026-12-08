@@ -1020,23 +1020,16 @@ fn create_file_section_from_object(
         )?;
         // SAFETY: `file` owns a live `FILE_OBJECT`; acquire for section sync around attachment.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
-        if has_dev {
-            // SAFETY: `file_obj` is pinned by `file` at PASSIVE_LEVEL.
-            let acq = unsafe {
-                crate::fsrtl::acquire::acquire_for_nt_create_section(
-                    file_obj,
+        let file_lock = has_dev
+            .then(|| {
+                crate::fsrtl::acquire::FileAcquired::acquire_for_nt_create_section(
+                    file,
                     section_page_protection,
                 )
-            };
-            if nt_error(acq) {
-                return Err(acq);
-            }
-        }
+            })
+            .transpose()?;
         let attached = section::attach_image_section(file, parsed);
-        if has_dev {
-            // SAFETY: matches `acquire_for_nt_create_section` above.
-            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
-        }
+        drop(file_lock);
         let (ica, backing) = attached?;
         let size = backing.image_size;
         section::create_user_section(
@@ -1076,23 +1069,16 @@ fn create_file_section_from_object(
         }
         // SAFETY: `file` owns a live `FILE_OBJECT`.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
-        if has_dev {
-            // SAFETY: `file_obj` is pinned by `file` at PASSIVE_LEVEL.
-            let acq = unsafe {
-                crate::fsrtl::acquire::acquire_for_nt_create_section(
-                    file_obj,
+        let file_lock = has_dev
+            .then(|| {
+                crate::fsrtl::acquire::FileAcquired::acquire_for_nt_create_section(
+                    file,
                     section_page_protection,
                 )
-            };
-            if nt_error(acq) {
-                return Err(acq);
-            }
-        }
+            })
+            .transpose()?;
         let ca_res = section::attach_data_section(file, eff_size);
-        if has_dev {
-            // SAFETY: matches `acquire_for_nt_create_section` above.
-            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
-        }
+        drop(file_lock);
         let ca = ca_res?;
         let backing = DataFileBacking {
             file_name: fname,

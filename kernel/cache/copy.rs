@@ -14,7 +14,7 @@
 
 use super::flush::{flush_scm, set_dirty_in_mask};
 use super::vacb::{self, MappedView};
-use super::{MASTER, STATUS_INVALID_USER_BUFFER, Scm, cache_manager_bugcheck, cached, io_status};
+use super::{MASTER, Scm, cache_manager_bugcheck, cached, io_status};
 use super::{or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::kcore::seh::{self, Guard};

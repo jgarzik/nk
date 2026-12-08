@@ -56,11 +56,6 @@ const TAG_SCM: u32 = u32::from_le_bytes(*b"CcSc");
 const TAG_PCM: u32 = u32::from_le_bytes(*b"CcPc");
 const TAG_BCB: u32 = u32::from_le_bytes(*b"CcBc");
 
-/// `STATUS_UNEXPECTED_MM_CREATE_ERR`, `_MAP_ERROR`, `_EXTEND_ERR`.
-pub(crate) const STATUS_UNEXPECTED_MM_CREATE_ERR: NTSTATUS = 0xC000_00EA_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_MM_MAP_ERROR: NTSTATUS = 0xC000_00EB_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = 0xC000_00EC_u32 as NTSTATUS;
-
 /// A shared cache map's `Flags`, Windows' values.
 pub(crate) mod flag {
     pub(crate) const DISABLE_READ_AHEAD: u32 = 0x1;
@@ -345,15 +340,6 @@ pub(crate) unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) 
         Err(status) => unsafe { raise_status(context, status) },
     }
 }
-
-/// `STATUS_INVALID_USER_BUFFER`, what a fault on a caller's buffer
-/// becomes; `STATUS_UNEXPECTED_IO_ERROR`, what a status a file system
-/// would not expect does.
-pub(crate) const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00E8_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9_u32 as NTSTATUS;
-
-/// `STATUS_CACHE_MANAGER_CALLBACK_NEEDED` (`0xC000A008`).
-const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = 0xC000_A008u32 as NTSTATUS;
 
 impl Scm {
     /// Invoke the stream's registered WAL `FlushToLsn` callback (if any) before

@@ -373,10 +373,10 @@ pub(crate) fn get_va_wait(
                     .set(view, None);
                 let waiters = v.take_waiters();
                 (
-                    Err(
-                        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_MAP as u32)
-                            as NTSTATUS,
-                    ),
+                    Err(nk_fsrtl::status::normalize(
+                        status as u32,
+                        STATUS_UNEXPECTED_MM_MAP_ERROR as u32,
+                    ) as NTSTATUS),
                     waiters,
                     Some(section),
                 )
@@ -388,8 +388,6 @@ pub(crate) fn get_va_wait(
     drop(drop_section);
     result
 }
-
-const STATUS_UNEXPECTED_MM_MAP: NTSTATUS = super::STATUS_UNEXPECTED_MM_MAP_ERROR;
 
 /// Increment the active user count of an already-pinned VACB `i`.
 fn add_ref(i: usize) {

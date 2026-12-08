@@ -15,8 +15,9 @@ use crate::io::irp;
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::wait;
 use crate::kcore::{Rank, SpinLock};
-use crate::object::object;
+use crate::object::object::ObRef;
 use crate::process::process;
+use crate::process::process::Process;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -122,39 +123,29 @@ struct OplockObject {
     pending_irps: Vec<PendingIrp>,
     /// Waiters blocked on an in-progress oplock break acknowledgement.
     waiters: Vec<Waiter>,
-    /// Referenced `EPROCESS` pointers for active/breaking holders so
-    /// [`FsRtlOplockGetAnyBreakOwnerProcess`] can safely take a reference
-    /// under `OPLOCK_LOCK` without UAF if the owning process exits.
-    holder_procs: Vec<*mut u8>,
+    /// Referenced `Process` handles for active/breaking holders so
+    /// [`FsRtlOplockGetAnyBreakOwnerProcess`] can clone a reference under
+    /// `OPLOCK_LOCK` without UAF if the owning process exits.
+    holder_procs: Vec<ObRef<Process>>,
 }
 
 /// Prune `obj.holder_procs` to only processes still referenced by active or
-/// breaking holders in `obj.machine`, returning the dropped `EPROCESS` pointers
-/// to be dereferenced after releasing `OPLOCK_LOCK`.
-fn prune_holder_procs(obj: &mut OplockObject) -> Vec<*mut u8> {
+/// breaking holders in `obj.machine`, returning the removed `ObRef<Process>`
+/// handles to be dropped after releasing `OPLOCK_LOCK`.
+fn prune_holder_procs(obj: &mut OplockObject) -> Vec<ObRef<Process>> {
     let mut dropped = Vec::new();
     let mut i = 0;
     while i < obj.holder_procs.len() {
-        let p = obj.holder_procs[i];
-        if obj.machine.has_process(p.addr() as u64) {
+        if obj
+            .machine
+            .has_process(obj.holder_procs[i].as_ptr().addr() as u64)
+        {
             i += 1;
         } else {
-            obj.holder_procs.swap_remove(i);
-            dropped.push(p);
+            dropped.push(obj.holder_procs.swap_remove(i));
         }
     }
     dropped
-}
-
-/// Drop `EPROCESS` references collected outside `OPLOCK_LOCK`.
-///
-/// # Safety
-/// Every pointer in `procs` holds one OB reference owned by the caller.
-unsafe fn deref_procs(procs: Vec<*mut u8>) {
-    for p in procs {
-        // SAFETY: per caller contract; `PROCESS_TYPE` uses `deletes_at_passive`.
-        unsafe { object::dereference(p) };
-    }
 }
 
 /// Global oplock subsystem state guarded by [`OPLOCK_LOCK`].
@@ -208,24 +199,6 @@ unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
             return false;
         }
         true
-    }
-}
-
-/// Complete a list of broken oplock holder IRPs outside `OPLOCK_LOCK`.
-///
-/// # Safety
-/// Every IRP in `completions` has already had its cancel routine cleared and is
-/// exclusively owned by the caller.
-/// Dereferences pruned holder `EPROCESS` pointers on normal return or SEH unwind.
-struct ProcDerefGuard(Vec<*mut u8>);
-
-impl Drop for ProcDerefGuard {
-    fn drop(&mut self) {
-        let procs = core::mem::take(&mut self.0);
-        if !procs.is_empty() {
-            // SAFETY: pruned under `OPLOCK_LOCK`.
-            unsafe { deref_procs(procs) };
-        }
     }
 }
 
@@ -463,7 +436,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     seh::drop_on_unwind(
         (
             core::cell::RefCell::new(waiters_to_wake.into_iter()),
-            ProcDerefGuard(dropped_procs),
+            dropped_procs,
         ),
         |(waiters, _procs)| {
             use seh::DriverCall;
@@ -694,7 +667,7 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void
         (
             core::cell::RefCell::new(to_complete.into_iter()),
             core::cell::RefCell::new(to_wake.into_iter()),
-            ProcDerefGuard(to_deref),
+            to_deref,
             boxed,
         ),
         |(completions, waiters, _procs, _boxed)| {
@@ -892,16 +865,21 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     }
                 }
             };
-            if !waiters_to_wake.is_empty() {
-                seh::for_each_drop_on_unwind(waiters_to_wake.into_iter(), |w| {
-                    // SAFETY: drained under `OPLOCK_LOCK`.
-                    unsafe { wake_one_waiter(w) };
-                });
-            }
-            if !dropped_procs.is_empty() {
-                // SAFETY: pruned under `OPLOCK_LOCK`.
-                unsafe { deref_procs(dropped_procs) };
-            }
+            seh::drop_on_unwind(
+                (
+                    core::cell::RefCell::new(waiters_to_wake.into_iter()),
+                    dropped_procs,
+                ),
+                |(waiters, _procs)| {
+                    loop {
+                        let Some(w) = waiters.borrow_mut().next() else {
+                            break;
+                        };
+                        // SAFETY: drained under `OPLOCK_LOCK`.
+                        unsafe { wake_one_waiter(w) };
+                    }
+                },
+            );
             if status == STATUS_PENDING {
                 STATUS_PENDING
             } else {
@@ -933,12 +911,13 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
                         RequestOutcome::Granted => {
                             // SAFETY: `irp_ptr` is owned by us.
                             if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                                let proc_ptr = proc_id as usize as *mut u8;
-                                if !proc_ptr.is_null() && !obj.holder_procs.contains(&proc_ptr) {
-                                    // SAFETY: `PsGetCurrentProcess()` is live; retain an OB
-                                    // reference while this process holds an oplock on `obj`.
-                                    unsafe { object::reference(proc_ptr) };
-                                    obj.holder_procs.push(proc_ptr);
+                                let proc_ptr = proc_id as usize as *mut Process;
+                                if !proc_ptr.is_null()
+                                    && !obj.holder_procs.iter().any(|p| p.as_ptr() == proc_ptr)
+                                {
+                                    // SAFETY: `PsGetCurrentProcess()` is a live `Process`; retain an
+                                    // `ObRef<Process>` while this process holds an oplock on `obj`.
+                                    obj.holder_procs.push(unsafe { ObRef::new_typed(proc_ptr) });
                                 }
                                 obj.pending_irps.push(PendingIrp { irp: irp_ptr });
                                 (Ok(()), Vec::new(), false)
@@ -1237,7 +1216,7 @@ unsafe fn check_or_break_impl(
         (
             core::cell::RefCell::new(break_irps.into_iter()),
             core::cell::RefCell::new(waiters_to_wake.into_iter()),
-            ProcDerefGuard(dropped_procs),
+            dropped_procs,
             SyncWaiterGuard {
                 oplock,
                 event: sync_event_ptr,
@@ -1629,14 +1608,17 @@ pub(crate) unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     let Some(addr) = obj.machine.any_break_owner_process() else {
         return core::ptr::null_mut();
     };
-    let Some(&proc_ptr) = obj.holder_procs.iter().find(|p| p.addr() == addr as usize) else {
+    let Some(proc_ref) = obj
+        .holder_procs
+        .iter()
+        .find(|p| p.as_ptr().addr() == addr as usize)
+    else {
         return core::ptr::null_mut();
     };
-    // SAFETY: `obj.holder_procs` holds a live OB reference to `proc_ptr` while
-    // `OPLOCK_LOCK` is held; `object::reference` is a lock-free atomic increment.
-    // Caller must `ObDereferenceObject` the returned pointer per WDK contract.
-    unsafe { object::reference(proc_ptr) };
-    proc_ptr.cast()
+    // `obj.holder_procs` holds a live `ObRef<Process>` while `OPLOCK_LOCK` is
+    // held; `clone_ref` is a lock-free atomic increment and caller must
+    // `ObDereferenceObject` the returned pointer per WDK contract.
+    proc_ref.clone_ref().into_typed_raw().cast()
 }
 
 /// [`FsRtlOplockIsSharedRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockissharedrequest).

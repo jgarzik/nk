@@ -12,10 +12,11 @@
 
 use super::vacb::{self, Busy};
 use super::{
-    MASTER, MasterGuard, Pcm, Scm, TAG_PCM, TAG_SCM, alloc_in_pool, cache_manager_bugcheck, flag,
-    free_in_pool, or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
+    MASTER, MasterGuard, Pcm, Scm, TAG_PCM, TAG_SCM, cache_manager_bugcheck, flag, free_in_pool,
+    or_raise, trace, wait_lifecycle, wake_lifecycle_waiters,
 };
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
+use crate::memory::pool::PoolBox;
 use crate::memory::{flush, section};
 use crate::object::object;
 use core::cell::UnsafeCell;
@@ -40,13 +41,14 @@ fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
     }
 }
 
-/// A fresh shared cache map for `sop`, being created, or null.
+/// A fresh shared cache map for `sop`, being created, owned by a [`PoolBox`].
 fn new_scm(
     sop: section::Sop,
     callbacks: *const CACHE_MANAGER_CALLBACKS,
     context: *mut c_void,
-) -> *mut Scm {
-    let scm = alloc_in_pool(
+) -> Result<PoolBox<Scm>, NTSTATUS> {
+    let mut scm = PoolBox::try_new(
+        TAG_SCM,
         Scm {
             open_count: LockedCell::new(0),
             refs: LockedCell::new(1),
@@ -81,16 +83,14 @@ fn new_scm(
             pcm: new_pcm(core::ptr::null_mut(), core::ptr::null_mut()),
             pcm_used: LockedCell::new(false),
         },
-        TAG_SCM,
-    );
-    if !scm.is_null() {
-        // SAFETY: the fresh block, ours alone; it does not move.
-        unsafe {
-            (*scm).bcb_lock.init();
-            core::ptr::write(&raw mut (*scm).pcm, new_pcm(core::ptr::null_mut(), scm));
-        }
+    )?;
+    let raw = scm.as_mut_ptr();
+    // SAFETY: `scm` is uniquely owned at its stable heap address and not yet published.
+    unsafe {
+        (*raw).bcb_lock.init();
+        core::ptr::write(&raw mut (*raw).pcm, new_pcm(core::ptr::null_mut(), raw));
     }
-    scm
+    Ok(scm)
 }
 
 /// Link `scm` at the head of the list of maps.
@@ -259,22 +259,11 @@ unsafe fn initialize(
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let fresh = new_scm(sop, callbacks, lazy_context);
-    let spare = alloc_in_pool(new_pcm(file, core::ptr::null_mut()), TAG_PCM);
-    let free_unused = |fresh: *mut Scm, spare: *mut Pcm| {
-        if !fresh.is_null() {
-            // SAFETY: a block of this call nothing else has seen.
-            unsafe { free_in_pool(fresh) };
-        }
-        if !spare.is_null() {
-            // SAFETY: as above.
-            unsafe { free_in_pool(spare) };
-        }
-    };
-    if fresh.is_null() || spare.is_null() {
-        free_unused(fresh, spare);
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let mut fresh = Some(new_scm(sop, callbacks, lazy_context)?);
+    let mut spare = Some(PoolBox::try_new(
+        TAG_PCM,
+        new_pcm(file, core::ptr::null_mut()),
+    )?);
     // Find the map, or install the fresh one, holding a reference.
     let (scm_ptr, created) = loop {
         let mut m = MASTER.lock();
@@ -284,16 +273,17 @@ unsafe fn initialize(
         // SAFETY: a map named by the pointer is live under the lock.
         match unsafe { existing.as_ref() } {
             None => {
-                // SAFETY: the fresh map, not yet seen by anyone else.
-                let s = unsafe { &*fresh };
+                let raw = fresh.take().expect("fresh Scm available").into_raw();
+                // SAFETY: `raw` is the fresh map, not yet seen by anyone else.
+                let s = unsafe { &*raw };
                 if pin_access {
                     let f = s.flags.get(&m) | flag::PIN_ACCESS;
                     s.set_flags(&mut m, f);
                 }
                 link(&mut m, s);
-                // SAFETY: as above.
-                unsafe { (*sop.as_ptr()).SharedCacheMap = fresh.cast() };
-                break (fresh, true);
+                // SAFETY: `sop` is live; `SharedCacheMap` is synchronized by `MASTER`.
+                unsafe { (*sop.as_ptr()).SharedCacheMap = raw.cast() };
+                break (raw, true);
             }
             Some(s) if s.flags.get(&m) & (flag::BEING_CREATED | flag::BEING_DELETED) != 0 => {
                 wait_lifecycle(m, sop);
@@ -324,28 +314,18 @@ unsafe fn initialize(
             // SAFETY: `scm_ptr` is still pinned by our `refs` increment.
             release(unsafe { &*scm_ptr });
         }
-        free_unused(
-            if created {
-                core::ptr::null_mut()
-            } else {
-                fresh
-            },
-            spare,
-        );
         return Err(status);
     }
     // SAFETY: `scm_ptr` is live (`BEING_CREATED` cleared or pinned by our ref).
     let scm = unsafe { &*scm_ptr };
     // The file object's private map.
-    let used_spare = {
+    let open_count = {
         let mut m = MASTER.lock();
         // SAFETY: the file object's field is the cache manager's.
         let has = unsafe { !(*file).PrivateCacheMap.is_null() };
-        let mut used_spare = false;
         if !has {
             let pcm = if scm.pcm_used.read(&m) {
-                used_spare = true;
-                spare
+                spare.take().expect("spare Pcm available").into_raw()
             } else {
                 scm.pcm_used.set(&mut m, true);
                 core::ptr::from_ref(&scm.pcm).cast_mut()
@@ -363,21 +343,9 @@ unsafe fn initialize(
         }
         let open_count = scm.open_count.read(&m);
         scm.refs.update(&mut m, |r| r - 1);
-        (used_spare, open_count)
+        open_count
     };
-    let (used_spare, open_count) = used_spare;
-    free_unused(
-        if created {
-            core::ptr::null_mut()
-        } else {
-            fresh
-        },
-        if used_spare {
-            core::ptr::null_mut()
-        } else {
-            spare
-        },
-    );
+    drop((fresh, spare));
     trace(format_args!(
         "initialize {file:p}: map {:p}{}, open {open_count}",
         core::ptr::from_ref(scm),
@@ -397,7 +365,7 @@ fn create(
     let write_access = unsafe { (*raw_file).WriteAccess } != 0;
     let size = nk_cache::first_section_size(sizes.AllocationSize as u64, write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
+        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
             as NTSTATUS
     })?;
     let size = section.size();
@@ -476,7 +444,7 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     }
     let size = nk_cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, super::STATUS_UNEXPECTED_MM_EXTEND_ERR as u32)
+        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_EXTEND_ERR as u32)
             as NTSTATUS
     })?;
     vacb::grow_index(scm, grown)?;

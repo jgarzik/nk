@@ -26,12 +26,11 @@ use nk_ntabi::io::{
 };
 use nk_ntabi::status::{
     NTSTATUS, STATUS_CANCELLED, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_PENDING, STATUS_RANGE_NOT_LOCKED, STATUS_SUCCESS,
+    STATUS_LOCK_NOT_GRANTED, STATUS_PENDING, STATUS_RANGE_NOT_LOCKED, STATUS_SUCCESS,
 };
 
 const IRP_MN_UNLOCK_ALL: u8 = 0x03;
 const IRP_MN_UNLOCK_ALL_BY_KEY: u8 = 0x04;
-const STATUS_LOCK_NOT_GRANTED: NTSTATUS = 0xC000_0055u32 as i32;
 
 /// Pool tag for allocated `FILE_LOCK` blocks (`FsFl`).
 const TAG_FILE_LOCK: u32 = u32::from_le_bytes(*b"FsFl");
@@ -645,7 +644,7 @@ pub(crate) unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     impl Drop for FileLockPoolGuard {
         fn drop(&mut self) {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(self.0.cast()) }.ok();
+            unsafe { super::free_pool(self.0.cast()) };
         }
     }
     seh::drop_on_unwind(FileLockPoolGuard(lock), |_| {

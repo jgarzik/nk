@@ -157,7 +157,7 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut
             // SAFETY: `self.0` came from `pool::alloc` and is exclusively owned here.
             unsafe {
                 (&raw mut (*self.0).Signature).write(0);
-                pool::free(self.0.cast()).ok();
+                super::free_pool(self.0.cast());
             }
         }
     }
@@ -304,7 +304,7 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut 
             unsafe {
                 (&raw mut (*self.hdr).signature).write(0);
                 if !self.caller_owned {
-                    pool::free(self.hdr.cast()).ok();
+                    super::free_pool(self.hdr.cast());
                 }
             }
         }

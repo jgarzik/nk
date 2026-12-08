@@ -92,36 +92,65 @@ use crate::object::object::ObRef;
 const TAG_NESTING: u32 = u32::from_le_bytes(*b"FsNe");
 use nk_ntabi::fsrtl::*;
 
-/// Take the lock that guards a header's `FilterContexts`: its push
-/// lock, in a critical region, or the file system's fast mutex in a
-/// header too old to have a push lock.
+/// Free an executive pool block previously allocated by `pool::alloc*`,
+/// bugchecking on double-free or corruption.
 ///
 /// # Safety
-/// `header` is an initialised advanced header, at or below `APC_LEVEL`.
-unsafe fn lock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
-    // SAFETY: per the contract; the lock is where the version says.
-    unsafe {
-        if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
-            mutex::enter_critical_region();
-            pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*header).PushLock, 0);
-        } else {
-            mutex::ExAcquireFastMutex((*header).FastMutex);
+/// `block` came from `crate::memory::pool::alloc*` and is no longer referenced.
+pub(super) unsafe fn free_pool(block: *mut u8) {
+    // SAFETY: caller transfers sole ownership of a live executive pool block.
+    if let Err(e) = unsafe { crate::memory::pool::free(block) } {
+        debug::bugcheck(format_args!("fsrtl: freeing {block:p}: {e:?}"));
+    }
+}
+
+/// Which lock a stream header's `FilterContexts` uses, captured on acquisition
+/// so release always matches even if a driver mutates header fields.
+enum ContextLock {
+    PushLock(*mut nk_ntabi::ex::EX_PUSH_LOCK),
+    FastMutex(*mut nk_ntabi::ke::FAST_MUTEX),
+}
+
+/// RAII guard for an `FSRTL_ADVANCED_FCB_HEADER`'s `FilterContexts` lock.
+#[must_use]
+pub(super) struct ContextLockGuard(ContextLock);
+
+impl ContextLockGuard {
+    /// Take the lock that guards `header`'s `FilterContexts`: its push lock
+    /// inside a critical region for V1+ headers, or the file system's fast
+    /// mutex for V0 headers.
+    ///
+    /// # Safety
+    /// `header` is an initialized advanced FCB header, at or below `APC_LEVEL`.
+    pub(super) unsafe fn acquire(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> Self {
+        // SAFETY: `header` is an initialized advanced FCB header at <= APC_LEVEL.
+        unsafe {
+            if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
+                mutex::enter_critical_region();
+                let pl = &raw mut (*header).PushLock;
+                pushlock::ExAcquirePushLockExclusiveEx(pl, 0);
+                Self(ContextLock::PushLock(pl))
+            } else {
+                let fm = (*header).FastMutex;
+                mutex::ExAcquireFastMutex(fm);
+                Self(ContextLock::FastMutex(fm))
+            }
         }
     }
 }
 
-/// Give up what [`lock_contexts`] took.
-///
-/// # Safety
-/// The caller holds the lock of this header.
-unsafe fn unlock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
-    // SAFETY: per the contract.
-    unsafe {
-        if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
-            pushlock::ExReleasePushLockEx(&raw mut (*header).PushLock, 0);
-            mutex::leave_critical_region();
-        } else {
-            mutex::ExReleaseFastMutex((*header).FastMutex);
+impl Drop for ContextLockGuard {
+    fn drop(&mut self) {
+        match self.0 {
+            ContextLock::PushLock(pl) => {
+                // SAFETY: `pl` was acquired exclusively inside a critical region by `acquire`.
+                unsafe { pushlock::ExReleasePushLockEx(pl, 0) };
+                mutex::leave_critical_region();
+            }
+            ContextLock::FastMutex(fm) => {
+                // SAFETY: `fm` was acquired by `acquire`.
+                unsafe { mutex::ExReleaseFastMutex(fm) };
+            }
         }
     }
 }
@@ -164,33 +193,32 @@ pub(crate) unsafe extern "C" fn FsRtlTeardownPerStreamContexts(
         if (*head).Flink == head {
             return;
         }
-        lock_contexts(header);
         loop {
-            let entry = (*head).Flink;
-            if entry == head {
-                break;
-            }
-            let next = (*entry).Flink;
-            if (*entry).Blink != head || (*next).Blink != entry {
-                debug::bugcheck(format_args!(
-                    "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts of the \
-                     header at {header:p} are not a list at {entry:p} (parameters 0x3, 0, 0, 0)"
-                ));
-            }
-            (*head).Flink = next;
-            (*next).Blink = head;
-            // `Links` is a context's first field.
-            let context = entry.cast::<FSRTL_PER_STREAM_CONTEXT>();
-            unlock_contexts(header);
+            let context = {
+                let _lock = ContextLockGuard::acquire(header);
+                let entry = (*head).Flink;
+                if entry == head {
+                    break;
+                }
+                let next = (*entry).Flink;
+                if (*entry).Blink != head || (*next).Blink != entry {
+                    debug::bugcheck(format_args!(
+                        "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts of the \
+                         header at {header:p} are not a list at {entry:p} (parameters 0x3, 0, 0, 0)"
+                    ));
+                }
+                (*head).Flink = next;
+                (*next).Blink = head;
+                // `Links` is a context's first field.
+                entry.cast::<FSRTL_PER_STREAM_CONTEXT>()
+            };
             // The filter's routine, called whatever the field holds, as
-            // Windows calls it. If it raises, this frame is unwound
-            // owing nothing: the context is off the list and no lock is
-            // held.
+            // Windows calls it. `_lock` was dropped above so if it raises,
+            // this frame is unwound owing nothing: the context is off the
+            // list and no lock is held.
             let free = (&raw const (*context).FreeCallback).cast::<usize>().read();
             seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing);
-            lock_contexts(header);
         }
-        unlock_contexts(header);
     }
 }
 
@@ -278,7 +306,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             &raw mut (*waiting).status_block,
         );
         if request.is_null() {
-            crate::memory::pool::free(waiting.cast()).ok();
+            free_pool(waiting.cast());
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let was_enabled = crate::process::IoSetThreadHardErrorMode(0);
@@ -300,7 +328,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         drop(held);
         let status = (&raw const (*waiting).status_block).read().Status;
         let answer = (*waiting).answer;
-        crate::memory::pool::free(waiting.cast()).ok();
+        free_pool(waiting.cast());
         if !nt_success(status) {
             return status;
         }
@@ -492,8 +520,6 @@ pub(crate) unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
     reparse_buffer: *const u8,
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::status::*;
-    const STATUS_IO_REPARSE_DATA_INVALID: NTSTATUS = 0xC000_0275u32 as i32;
-    const STATUS_IO_REPARSE_TAG_INVALID: NTSTATUS = 0xC000_0276u32 as i32;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
@@ -620,7 +646,6 @@ pub(crate) unsafe extern "C" fn FsRtlHeatLogIo(
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::io::{IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE};
     use nk_ntabi::status::*;
-    const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xC000_00F0u32 as i32;
     if irp_ptr.is_null() {
         return STATUS_INVALID_PARAMETER_2;
     }

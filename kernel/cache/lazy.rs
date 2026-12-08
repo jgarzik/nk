@@ -977,28 +977,26 @@ fn lazy_close(scm_ref: ScmRef) {
     crate::kcore::seh::drop_on_unwind(
         (core::cell::Cell::new(Some(scm_ref)), file),
         |(scm_slot, file)| {
-            // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
-            let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file.as_ptr()) };
-            if nt_error(acq) {
+            let Ok(acq) = crate::fsrtl::acquire::FileAcquired::acquire_exclusive(file) else {
                 return;
-            }
-            let (delete, scm_ptr) = {
-                let mut m = MASTER.lock();
-                let scm_ref = scm_slot.take().expect("ScmRef held");
-                let now = closing(&m, scm_ref.as_ref());
-                if now {
-                    map::begin_delete(&mut m, scm_ref.as_ref());
-                }
-                let ptr = scm_ref.release_locked(&mut m);
-                (now, ptr)
             };
-            if delete {
-                trace(format_args!("lazy close {scm_ptr:p}"));
-                // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
-                unsafe { map::delete(scm_ptr) };
-            }
-            // SAFETY: matches `acquire_file_exclusive` above.
-            unsafe { crate::fsrtl::acquire::release_file(file.as_ptr()) };
+            crate::kcore::seh::drop_on_unwind(acq, |_| {
+                let (delete, scm_ptr) = {
+                    let mut m = MASTER.lock();
+                    let scm_ref = scm_slot.take().expect("ScmRef held");
+                    let now = closing(&m, scm_ref.as_ref());
+                    if now {
+                        map::begin_delete(&mut m, scm_ref.as_ref());
+                    }
+                    let ptr = scm_ref.release_locked(&mut m);
+                    (now, ptr)
+                };
+                if delete {
+                    trace(format_args!("lazy close {scm_ptr:p}"));
+                    // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
+                    unsafe { map::delete(scm_ptr) };
+                }
+            });
         },
     );
 }

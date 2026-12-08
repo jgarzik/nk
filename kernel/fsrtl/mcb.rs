@@ -83,12 +83,48 @@ impl McbPairs for RawMcbPairs {
     }
 }
 
+/// RAII guard for a `LARGE_MCB`'s `GuardedMutex`.
+#[must_use]
+struct GuardedMutexGuard(*mut FAST_MUTEX);
+
+impl GuardedMutexGuard {
+    /// Acquire `mutex` as a guarded mutex; released on drop.
+    ///
+    /// # Safety
+    /// `mutex` is an initialized `FAST_MUTEX` and IRQL <= `APC_LEVEL`.
+    unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
+        // SAFETY: `mutex` is an initialized `LARGE_MCB` guarded mutex at <= APC_LEVEL.
+        unsafe { KeAcquireGuardedMutex(mutex) };
+        Self(mutex)
+    }
+}
+
+impl Drop for GuardedMutexGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was acquired by `GuardedMutexGuard::acquire`.
+        unsafe { KeReleaseGuardedMutex(self.0) };
+    }
+}
+
+/// Return `Ok` or raise `status` in the driver's frame (the export edge, after
+/// all local RAII guards and buffers have been dropped).
+///
+/// # Safety
+/// `context` came from `nk_with_caller_context`; no locks or RAII values are live.
+unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
+    match r {
+        Ok(v) => v,
+        // SAFETY: caller's SEH context; caller dropped all guards before calling `or_raise`.
+        Err(status) => unsafe { raise(context, status as u32, EXCEPTION_NONCONTINUABLE, &[]) },
+    }
+}
+
 /// Replace `base`'s pairs, growing its pool array if needed. Returns `false` on OOM.
 ///
 /// # Safety
 /// `base` is an initialized `BASE_MCB` synchronized by its caller.
 unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
-    // SAFETY: per the contract; the array is a pool block `MaximumPairCount` pairs long.
+    // SAFETY: `base` is a synchronized `BASE_MCB`; `Mapping` is our pool array of `MaximumPairCount` pairs.
     unsafe {
         let mut room = (*base).MaximumPairCount;
         if pairs.len() > room as usize || (*base).Mapping.is_null() {
@@ -103,29 +139,18 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
                 return false;
             }
             if !(*base).Mapping.is_null() {
-                pool::free((*base).Mapping.cast()).ok();
+                super::free_pool((*base).Mapping.cast());
             }
             (*base).Mapping = array.cast();
             (*base).MaximumPairCount = room;
         }
         let array = (*base).Mapping.cast::<Pair>();
         for (i, pair) in pairs.iter().enumerate() {
-            array.add(i).write(*pair);
+            array.wrapping_add(i).write(*pair);
         }
         (*base).PairCount = pairs.len() as u32;
     }
     true
-}
-
-/// Make `pairs` the control block's, growing its array if they do not
-/// fit. False if there was no memory for that, the control block
-/// unchanged.
-///
-/// # Safety
-/// `mcb` is an initialised large MCB whose mutex the caller holds.
-unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
-    // SAFETY: per the contract.
-    unsafe { write_base(&raw mut (*mcb).BaseMcb, pairs) }
 }
 
 /// Run `f` on the control block's pairs with its mutex held (zero allocation).
@@ -134,44 +159,35 @@ unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
 /// `mcb` is an initialised large MCB; the caller is at or below
 /// `APC_LEVEL`.
 unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&RawMcbPairs) -> R) -> R {
-    // SAFETY: per the contract.
+    // SAFETY: `mcb` is an initialized `LARGE_MCB` at <= APC_LEVEL.
     unsafe {
-        KeAcquireGuardedMutex((*mcb).GuardedMutex);
+        let _guard = GuardedMutexGuard::acquire((*mcb).GuardedMutex);
         let pairs = RawMcbPairs::from_base(&raw const (*mcb).BaseMcb);
-        let r = f(&pairs);
-        KeReleaseGuardedMutex((*mcb).GuardedMutex);
-        r
+        f(&pairs)
     }
 }
 
-/// Replace the pairs with what `f` makes of them, with the mutex held;
-/// raise in the caller if there is no memory for the result.
+/// Replace the pairs with what `f` makes of them under the mutex, returning
+/// `Err(STATUS_INSUFFICIENT_RESOURCES)` on OOM after releasing the mutex and
+/// dropping all local allocations.
 ///
 /// # Safety
-/// As [`locked`]; `context` is the caller's, from
-/// `nk_with_caller_context`.
-unsafe fn update<R>(
+/// `mcb` is an initialized large MCB at or below `APC_LEVEL`.
+unsafe fn try_update<R>(
     mcb: *mut LARGE_MCB,
-    context: *mut Context,
     f: impl FnOnce(&RawMcbPairs) -> (Option<Vec<Pair>>, R),
-) -> R {
-    // SAFETY: per the contract. Nothing is held when raising: the mutex
-    // is given up and every Rust value dropped first.
+) -> Result<R, NTSTATUS> {
+    // SAFETY: `mcb` is an initialized `LARGE_MCB` at <= APC_LEVEL.
     unsafe {
-        KeAcquireGuardedMutex((*mcb).GuardedMutex);
+        let _guard = GuardedMutexGuard::acquire((*mcb).GuardedMutex);
         let pairs = RawMcbPairs::from_base(&raw const (*mcb).BaseMcb);
         let (new, r) = f(&pairs);
-        let stored = new.is_none_or(|pairs| write(mcb, &pairs));
-        KeReleaseGuardedMutex((*mcb).GuardedMutex);
-        if !stored {
-            raise(
-                context,
-                STATUS_INSUFFICIENT_RESOURCES as u32,
-                EXCEPTION_NONCONTINUABLE,
-                &[],
-            );
+        let stored = new.is_none_or(|pairs| write_base(&raw mut (*mcb).BaseMcb, &pairs));
+        if stored {
+            Ok(r)
+        } else {
+            Err(STATUS_INSUFFICIENT_RESOURCES)
         }
-        r
     }
 }
 
@@ -184,6 +200,38 @@ unsafe fn put(to: *mut i64, value: Option<u32>) {
     if !to.is_null() {
         // SAFETY: caller guarantees `to` is null or writable.
         unsafe { to.write_unaligned(value.map_or(-1, i64::from)) };
+    }
+}
+
+/// RAII owner for a raw executive pool block during fallible `LARGE_MCB`
+/// initialization; frees the block on error before raising at the export edge.
+#[must_use]
+struct RawPoolBlock(*mut u8);
+
+impl RawPoolBlock {
+    fn alloc(size: usize, tag: u32) -> Result<Self, NTSTATUS> {
+        let ptr = pool::alloc(size, tag);
+        if ptr.is_null() {
+            Err(STATUS_INSUFFICIENT_RESOURCES)
+        } else {
+            Ok(Self(ptr))
+        }
+    }
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.0
+    }
+
+    fn into_raw(self) -> *mut u8 {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.0
+    }
+}
+
+impl Drop for RawPoolBlock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `pool::alloc` in `Self::alloc` and is unshared.
+        unsafe { super::free_pool(self.0) };
     }
 }
 
@@ -200,36 +248,27 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
     _: usize,
     context: *mut Context,
 ) {
-    let mutex = pool::alloc(size_of::<FAST_MUTEX>(), TAG_MUTEX).cast::<FAST_MUTEX>();
-    let array = pool::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS);
-    if mutex.is_null() || array.is_null() {
-        for block in [mutex.cast::<u8>(), array] {
-            if !block.is_null() {
-                // SAFETY: pool block is uniquely owned and no longer referenced.
-                unsafe { pool::free(block) }.ok();
-            }
-        }
-        // SAFETY: the caller's context; nothing is held.
+    let r: Result<(), NTSTATUS> = (|| {
+        let mutex = RawPoolBlock::alloc(size_of::<FAST_MUTEX>(), TAG_MUTEX)?;
+        let array = RawPoolBlock::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS)?;
+        // SAFETY: `mutex` is a fresh uniquely owned `FAST_MUTEX` pool block.
+        unsafe { KeInitializeGuardedMutex(mutex.as_mut_ptr().cast()) };
+        let mutex_ptr = mutex.into_raw().cast::<FAST_MUTEX>();
+        let array_ptr = array.into_raw();
+        // SAFETY: `mcb` is caller's writable `LARGE_MCB`; `mutex_ptr` and `array_ptr` are fresh blocks.
         unsafe {
-            raise(
-                context,
-                STATUS_INSUFFICIENT_RESOURCES as u32,
-                EXCEPTION_NONCONTINUABLE,
-                &[],
-            )
+            (*mcb).GuardedMutex = mutex_ptr;
+            let base = &raw mut (*mcb).BaseMcb;
+            (*base).MaximumPairCount = FIRST_PAIRS;
+            (*base).PairCount = 0;
+            (*base).PoolType = pool_type as u16;
+            (*base).Flags = RAISE_ON_FAILURE;
+            (*base).Mapping = array_ptr.cast();
         }
-    }
-    // SAFETY: per the contract; the mutex is a fresh pool block.
-    unsafe {
-        KeInitializeGuardedMutex(mutex);
-        (*mcb).GuardedMutex = mutex;
-        let base = &raw mut (*mcb).BaseMcb;
-        (*base).MaximumPairCount = FIRST_PAIRS;
-        (*base).PairCount = 0;
-        (*base).PoolType = pool_type as u16;
-        (*base).Flags = RAISE_ON_FAILURE;
-        (*base).Mapping = array.cast();
-    }
+        Ok(())
+    })();
+    // SAFETY: `context` came from `nk_with_caller_context`; all local allocations dropped on `Err`.
+    unsafe { or_raise(context, r) }
 }
 
 /// [`FsRtlUninitializeLargeMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtluninitializelargemcb):
@@ -239,10 +278,10 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
 /// `mcb` is an initialised large MCB nothing else uses.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
-    // SAFETY: per the contract; both blocks are this module's.
+    // SAFETY: `mcb` is an unshared initialized `LARGE_MCB` whose blocks came from this module.
     unsafe {
-        pool::free((*mcb).BaseMcb.Mapping.cast()).ok();
-        pool::free((*mcb).GuardedMutex.cast()).ok();
+        super::free_pool((*mcb).BaseMcb.Mapping.cast());
+        super::free_pool((*mcb).GuardedMutex.cast());
         (*mcb).BaseMcb.Mapping = core::ptr::null_mut();
         (*mcb).GuardedMutex = core::ptr::null_mut();
     }
@@ -256,14 +295,13 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
 /// `mcb` is an initialised large MCB.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn FsRtlResetLargeMcb(mcb: *mut LARGE_MCB, self_synchronized: u8) {
-    // SAFETY: per the contract.
+    // SAFETY: `mcb` is an initialized `LARGE_MCB`.
     unsafe {
         if self_synchronized != 0 {
             (*mcb).BaseMcb.PairCount = 0;
         } else {
-            KeAcquireGuardedMutex((*mcb).GuardedMutex);
+            let _guard = GuardedMutexGuard::acquire((*mcb).GuardedMutex);
             (*mcb).BaseMcb.PairCount = 0;
-            KeReleaseGuardedMutex((*mcb).GuardedMutex);
         }
     }
 }
@@ -282,10 +320,10 @@ unsafe extern "C" fn nk_fsrtl_add_large_mcb_entry(
     lbn: i64,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: per the contract; the fourth argument is the count.
-    unsafe {
+    // SAFETY: `context` came from `nk_with_caller_context`; `mcb` is an initialized `LARGE_MCB`.
+    let r = unsafe {
         let count = fourth_argument(&*context) as u32;
-        update(mcb, context, |pairs| {
+        try_update(mcb, |pairs| {
             match mcb::add(
                 pairs,
                 Vbn::from_i64_trunc(vbn),
@@ -296,7 +334,9 @@ unsafe extern "C" fn nk_fsrtl_add_large_mcb_entry(
                 None => (None, 0),
             }
         })
-    }
+    };
+    // SAFETY: `context` came from `nk_with_caller_context`; `try_update` dropped all guards.
+    unsafe { or_raise(context, r) }
 }
 
 /// What `FsRtlRemoveLargeMcbEntry` is entered as: make `count` VBNs from
@@ -311,15 +351,17 @@ unsafe extern "C" fn nk_fsrtl_remove_large_mcb_entry(
     count: i64,
     context: *mut Context,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        update(mcb, context, |pairs| {
+    // SAFETY: `mcb` is an initialized `LARGE_MCB`.
+    let r = unsafe {
+        try_update(mcb, |pairs| {
             (
                 Some(mcb::remove(pairs, Vbn::from_i64_trunc(vbn), count as u32)),
                 (),
             )
         })
-    }
+    };
+    // SAFETY: `context` came from `nk_with_caller_context`; `try_update` dropped all guards.
+    unsafe { or_raise(context, r) }
 }
 
 /// What `FsRtlTruncateLargeMcb` is entered as: forget every VBN from
@@ -334,12 +376,14 @@ unsafe extern "C" fn nk_fsrtl_truncate_large_mcb(
     _: usize,
     context: *mut Context,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        update(mcb, context, |pairs| {
+    // SAFETY: `mcb` is an initialized `LARGE_MCB`.
+    let r = unsafe {
+        try_update(mcb, |pairs| {
             (Some(mcb::truncate(pairs, Vbn::from_i64_trunc(vbn))), ())
         })
-    }
+    };
+    // SAFETY: `context` came from `nk_with_caller_context`; `try_update` dropped all guards.
+    unsafe { or_raise(context, r) }
 }
 
 /// [`FsRtlLookupLargeMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllookuplargemcbentry):
@@ -488,7 +532,7 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
     // SAFETY: per caller contract.
     unsafe {
         if !(*mcb).Mapping.is_null() {
-            pool::free((*mcb).Mapping.cast()).ok();
+            super::free_pool((*mcb).Mapping.cast());
             (*mcb).Mapping = core::ptr::null_mut();
         }
         (*mcb).PairCount = 0;
