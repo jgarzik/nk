@@ -409,94 +409,39 @@ pub(crate) unsafe extern "C" fn RtlUTF8ToUnicodeN(
         view
     };
     let max_units = (unicode_max_bytes / 2) as usize;
-    let mut written_units = 0usize;
-    let mut needed_units = 0usize;
-    let mut overflow = false;
-    let mut some_not_mapped = false;
-    let mut emit_char = |ch: char| {
-        let mut pair = [0u16; 2];
-        let enc = ch.encode_utf16(&mut pair);
-        needed_units += enc.len();
-        if !unicode_dst.is_null() && !overflow {
-            if written_units + enc.len() <= max_units {
-                for &u in enc.iter() {
-                    // SAFETY: `written_units < max_units` and `unicode_dst` has `unicode_max_bytes`.
-                    unsafe { unicode_dst.add(written_units).write_unaligned(u) };
-                    written_units += 1;
-                }
-            } else {
-                overflow = true;
-            }
-        }
-    };
-    let mut chunk = [0u8; 64];
-    let mut carry = 0usize;
     let mut off = 0usize;
-    while off < src.len() || carry > 0 {
-        let take = (src.len() - off).min(chunk.len() - carry);
-        if take > 0 {
-            let _ = src.copy_elements_at(off, &mut chunk[carry..carry + take]);
-            off += take;
-        }
-        let filled = carry + take;
-        let at_eof = off == src.len();
-        let mut pos = 0usize;
-        carry = 0;
-        while pos < filled {
-            match core::str::from_utf8(&chunk[pos..filled]) {
-                Ok(valid) => {
-                    for ch in valid.chars() {
-                        emit_char(ch);
-                    }
-                    pos = filled;
-                }
-                Err(err) => {
-                    let good = err.valid_up_to();
-                    if good > 0 {
-                        if let Ok(valid) = core::str::from_utf8(&chunk[pos..pos + good]) {
-                            for ch in valid.chars() {
-                                emit_char(ch);
-                            }
-                        }
-                        pos += good;
-                    }
-                    match err.error_len() {
-                        Some(bad) => {
-                            some_not_mapped = true;
-                            pos += bad.max(1);
-                            emit_char('\u{FFFD}');
-                        }
-                        None if !at_eof => {
-                            carry = filled - pos;
-                            chunk.copy_within(pos..filled, 0);
-                            break;
-                        }
-                        None => {
-                            some_not_mapped = true;
-                            pos = filled;
-                            emit_char('\u{FFFD}');
-                        }
-                    }
-                }
+    let outcome = nk_rtl::codepage::utf8_to_utf16(
+        !unicode_dst.is_null(),
+        max_units,
+        |buf| {
+            let take = (src.len() - off).min(buf.len());
+            if take > 0 {
+                let _ = src.copy_elements_at(off, &mut buf[..take]);
+                off += take;
             }
-        }
-    }
+            take
+        },
+        |idx, unit| {
+            // SAFETY: `idx < max_units` and `unicode_dst` has `unicode_max_bytes`.
+            unsafe { unicode_dst.add(idx).write_unaligned(unit) };
+        },
+    );
     let out_bytes = if unicode_dst.is_null() {
-        (needed_units * 2) as u32
+        (outcome.needed * 2) as u32
     } else {
-        (written_units * 2) as u32
+        (outcome.written * 2) as u32
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };
     if unicode_dst.is_null() {
-        if some_not_mapped {
+        if outcome.some_not_mapped {
             STATUS_SOME_NOT_MAPPED
         } else {
             STATUS_SUCCESS
         }
-    } else if overflow {
+    } else if outcome.overflow {
         STATUS_BUFFER_TOO_SMALL
-    } else if some_not_mapped {
+    } else if outcome.some_not_mapped {
         STATUS_SOME_NOT_MAPPED
     } else {
         STATUS_SUCCESS
@@ -524,49 +469,33 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToUTF8N(
         // SAFETY: per the contract.
         unsafe { unicode_src.add(idx).read_unaligned() }
     });
-    let mut written = 0usize;
-    let mut needed = 0usize;
-    let mut overflow = false;
-    let mut some_not_mapped = false;
-    for res in core::char::decode_utf16(units) {
-        let ch = match res {
-            Ok(c) => c,
-            Err(_) => {
-                some_not_mapped = true;
-                '\u{FFFD}'
+    let outcome = nk_rtl::codepage::utf16_to_utf8(
+        !utf8_dst.is_null(),
+        utf8_max_bytes as usize,
+        units,
+        |written, enc| {
+            // SAFETY: `written + enc.len() <= utf8_max_bytes`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(enc.as_ptr(), utf8_dst.add(written), enc.len());
             }
-        };
-        let mut buf = [0u8; 4];
-        let enc = ch.encode_utf8(&mut buf).as_bytes();
-        needed += enc.len();
-        if !utf8_dst.is_null() && !overflow {
-            if written + enc.len() <= utf8_max_bytes as usize {
-                // SAFETY: `written + enc.len() <= utf8_max_bytes`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(enc.as_ptr(), utf8_dst.add(written), enc.len());
-                }
-                written += enc.len();
-            } else {
-                overflow = true;
-            }
-        }
-    }
+        },
+    );
     let out_bytes = if utf8_dst.is_null() {
-        needed as u32
+        outcome.needed as u32
     } else {
-        written as u32
+        outcome.written as u32
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };
     if utf8_dst.is_null() {
-        if some_not_mapped {
+        if outcome.some_not_mapped {
             STATUS_SOME_NOT_MAPPED
         } else {
             STATUS_SUCCESS
         }
-    } else if overflow {
+    } else if outcome.overflow {
         STATUS_BUFFER_TOO_SMALL
-    } else if some_not_mapped {
+    } else if outcome.some_not_mapped {
         STATUS_SOME_NOT_MAPPED
     } else {
         STATUS_SUCCESS

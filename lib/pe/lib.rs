@@ -926,5 +926,72 @@ pub const fn security_cookie(entropy: u64) -> u64 {
     }
 }
 
+/// Validate DOS + `PE\0\0` signatures and return the byte offset of
+/// `IMAGE_NT_HEADERS` (`e_lfanew`) inside `bytes`, matching
+/// `RtlImageNtHeader` (`0x40 <= e_lfanew < 0x1000_0000`).
+pub fn nt_header_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.get(..2) != Some(b"MZ") {
+        return None;
+    }
+    let lfanew = u32_at(bytes, 0x3C).ok()? as usize;
+    if !(0x40..0x1000_0000).contains(&lfanew) {
+        return None;
+    }
+    let end = lfanew.checked_add(4)?;
+    if bytes.get(lfanew..end) != Some(b"PE\0\0") {
+        return None;
+    }
+    Some(lfanew)
+}
+
+/// Locate data directory `directory_entry` inside a PE32 (`0x10B`) or PE32+
+/// (`0x20B`) image `bytes`, returning `(byte_offset, dir_size)` (matching
+/// `RtlImageDirectoryEntryToData` for both `mapped_as_image = true` and raw
+/// file layout `mapped_as_image = false`).
+pub fn directory_entry_offset(
+    bytes: &[u8],
+    mapped_as_image: bool,
+    directory_entry: u16,
+) -> Option<(usize, u32)> {
+    let nt = nt_header_offset(bytes)?;
+    let num_sections = u16_at(bytes, nt.checked_add(6)?).ok()? as usize;
+    let opt_size = u16_at(bytes, nt.checked_add(20)?).ok()? as usize;
+    let opt = nt.checked_add(24)?;
+    let magic = u16_at(bytes, opt).ok()?;
+    let (count_off, dir_off) = match magic {
+        0x10B => (92usize, 96usize),
+        0x20B => (108usize, 112usize),
+        _ => return None,
+    };
+    let num_dirs = u32_at(bytes, opt.checked_add(count_off)?).ok()?;
+    if u32::from(directory_entry) >= num_dirs {
+        return None;
+    }
+    let entry_off = opt
+        .checked_add(dir_off)?
+        .checked_add(usize::from(directory_entry).checked_mul(8)?)?;
+    let rva = u32_at(bytes, entry_off).ok()?;
+    let dir_size = u32_at(bytes, entry_off.checked_add(4)?).ok()?;
+    if rva == 0 || dir_size == 0 {
+        return None;
+    }
+    if mapped_as_image {
+        return Some((rva as usize, dir_size));
+    }
+    // Raw file mapping: translate RVA via section headers.
+    let sections = opt.checked_add(opt_size)?;
+    for i in 0..num_sections {
+        let sec = sections.checked_add(i.checked_mul(SECTION_HEADER_SIZE)?)?;
+        let virt_addr = u32_at(bytes, sec.checked_add(12)?).ok()?;
+        let raw_size = u32_at(bytes, sec.checked_add(16)?).ok()?;
+        let raw_ptr = u32_at(bytes, sec.checked_add(20)?).ok()?;
+        if rva >= virt_addr && rva < virt_addr.saturating_add(raw_size) {
+            let offset = rva.checked_sub(virt_addr)?.checked_add(raw_ptr)?;
+            return Some((offset as usize, dir_size));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests;

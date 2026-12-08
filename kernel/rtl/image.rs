@@ -277,22 +277,38 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
     if base.is_null() {
         return core::ptr::null_mut();
     }
+    let base_addr = base.addr() as u64;
+    if let Some(found) = loader::with_module_view(base_addr, |module, image| {
+        if module.base != base_addr {
+            return None;
+        }
+        nk_pe::nt_header_offset(image)
+    }) {
+        return match found {
+            Some(off) => base.cast::<u8>().wrapping_add(off).cast(),
+            None => core::ptr::null_mut(),
+        };
+    }
     let bytes = base.cast::<u8>();
     // SAFETY: per the contract, DOS header is readable at `base`.
-    unsafe {
-        if bytes.read() != b'M' || bytes.add(1).read() != b'Z' {
-            return core::ptr::null_mut();
-        }
-        let lfanew = bytes.add(0x3C).cast::<u32>().read_unaligned() as usize;
-        if !(0x40..0x1000_0000).contains(&lfanew) {
-            return core::ptr::null_mut();
-        }
-        let nt = bytes.add(lfanew);
-        if nt.cast::<u32>().read_unaligned() != 0x0000_4550 {
-            return core::ptr::null_mut();
-        }
-        nt.cast()
+    let b0 = unsafe { bytes.read() };
+    // SAFETY: per the contract, DOS header is readable at `base`.
+    let b1 = unsafe { bytes.add(1).read() };
+    if b0 != b'M' || b1 != b'Z' {
+        return core::ptr::null_mut();
     }
+    // SAFETY: per the contract, `e_lfanew` lies at offset 0x3C of DOS header.
+    let lfanew = unsafe { bytes.add(0x3C).cast::<u32>().read_unaligned() } as usize;
+    if !(0x40..0x1000_0000).contains(&lfanew) {
+        return core::ptr::null_mut();
+    }
+    let nt = bytes.wrapping_add(lfanew);
+    // SAFETY: `lfanew` validated within caller's PE header.
+    let sig = unsafe { nt.cast::<u32>().read_unaligned() };
+    if sig != 0x0000_4550 {
+        return core::ptr::null_mut();
+    }
+    nt.cast()
 }
 
 /// [`RtlImageDirectoryEntryToData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntimage/nf-ntimage-rtlimagedirectoryentrytodata):
@@ -312,53 +328,65 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
         // SAFETY: per the contract.
         unsafe { size.write_unaligned(0) };
     }
+    if base.is_null() {
+        return core::ptr::null_mut();
+    }
+    let base_addr = base.addr() as u64;
+    if let Some(found) = loader::with_module_view(base_addr, |module, image| {
+        if module.base != base_addr {
+            return None;
+        }
+        nk_pe::directory_entry_offset(image, mapped_as_image != 0, directory_entry)
+    }) {
+        return match found {
+            Some((off, dir_size)) => {
+                if !size.is_null() {
+                    // SAFETY: per the contract.
+                    unsafe { size.write_unaligned(dir_size) };
+                }
+                base.cast::<u8>().wrapping_add(off).cast()
+            }
+            None => core::ptr::null_mut(),
+        };
+    }
+    // Caller-supplied non-module PE buffer: copy bounded headers into a local
+    // buffer and delegate parsing + RVA translation to total `nk_pe`.
     // SAFETY: per the contract.
     let nt = unsafe { RtlImageNtHeader(base) }.cast::<u8>();
     if nt.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `nt` points to a validated PE header (`PE\0\0` + COFF + Optional).
-    unsafe {
-        let num_sections = nt.add(6).cast::<u16>().read_unaligned() as usize;
-        let opt_size = nt.add(20).cast::<u16>().read_unaligned() as usize;
-        let opt = nt.add(24);
-        let magic = opt.cast::<u16>().read_unaligned();
-        // PE32 (0x10B): NumberOfRvaAndSizes at opt+92, DataDirectory at opt+96.
-        // PE32+ (0x20B): NumberOfRvaAndSizes at opt+108, DataDirectory at opt+112.
-        let (count_off, dir_off) = match magic {
-            0x10B => (92usize, 96usize),
-            0x20B => (108usize, 112usize),
-            _ => return core::ptr::null_mut(),
-        };
-        let num_dirs = opt.add(count_off).cast::<u32>().read_unaligned();
-        if u32::from(directory_entry) >= num_dirs {
-            return core::ptr::null_mut();
-        }
-        let entry = opt.add(dir_off + usize::from(directory_entry) * 8);
-        let rva = entry.cast::<u32>().read_unaligned();
-        let dir_size = entry.add(4).cast::<u32>().read_unaligned();
-        if rva == 0 || dir_size == 0 {
-            return core::ptr::null_mut();
-        }
-        if !size.is_null() {
-            size.write_unaligned(dir_size);
-        }
-        if mapped_as_image != 0 {
-            return base.cast::<u8>().add(rva as usize).cast();
-        }
-        // Raw file mapping: translate RVA via section headers.
-        let sections = opt.add(opt_size);
-        for i in 0..num_sections {
-            let sec = sections.add(i * 40);
-            let virt_addr = sec.add(12).cast::<u32>().read_unaligned();
-            let raw_size = sec.add(16).cast::<u32>().read_unaligned();
-            let raw_ptr = sec.add(20).cast::<u32>().read_unaligned();
-            if rva >= virt_addr && rva < virt_addr.saturating_add(raw_size) {
-                let offset = (rva - virt_addr) + raw_ptr;
-                return base.cast::<u8>().add(offset as usize).cast();
+    let lfanew = nt.addr().wrapping_sub(base.addr());
+    // SAFETY: `nt` points to validated `PE\0\0` + COFF header.
+    let num_sections = unsafe { nt.add(6).cast::<u16>().read_unaligned() } as usize;
+    // SAFETY: `nt` points to validated `PE\0\0` + COFF header.
+    let opt_size = unsafe { nt.add(20).cast::<u16>().read_unaligned() } as usize;
+    let Some(hdr_len) = lfanew
+        .checked_add(24)
+        .and_then(|v| v.checked_add(opt_size))
+        .and_then(|v| v.checked_add(num_sections.checked_mul(40)?))
+    else {
+        return core::ptr::null_mut();
+    };
+    let Ok(mut hdrs) = crate::rt::try_zeroed_bytes(hdr_len) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: caller's PE image has `hdr_len` readable header bytes.
+    let Some(view) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(base.cast::<u8>(), hdr_len) })
+    else {
+        return core::ptr::null_mut();
+    };
+    let _ = view.copy_elements_at(0, &mut hdrs);
+    match nk_pe::directory_entry_offset(&hdrs, mapped_as_image != 0, directory_entry) {
+        Some((off, dir_size)) => {
+            if !size.is_null() {
+                // SAFETY: per the contract.
+                unsafe { size.write_unaligned(dir_size) };
             }
+            base.cast::<u8>().wrapping_add(off).cast()
         }
-        core::ptr::null_mut()
+        None => core::ptr::null_mut(),
     }
 }
 

@@ -19,6 +19,21 @@
 //!
 //! Floating point is not: the kernel's own does not format it either.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
+/// Upper bound on padding or numeric leading zeros emitted for one specifier,
+/// preventing malformed formats (e.g. `%99999999999999999999d`) from hanging.
+const MAX_PAD: usize = 65_536;
+
 /// Where a format's arguments come from, and how what they point to is
 /// read.
 pub trait Arguments {
@@ -61,7 +76,7 @@ struct Spec {
 
 /// Pad `body` (given as a way to emit it, and its length) to the width.
 fn padded(spec: &Spec, len: usize, out: &mut dyn FnMut(u16), body: &mut dyn FnMut(Sink<'_>)) {
-    let pad = spec.width.saturating_sub(len);
+    let pad = spec.width.saturating_sub(len).min(MAX_PAD);
     if !spec.left {
         (0..pad).for_each(|_| out(u16::from(b' ')));
     }
@@ -82,50 +97,65 @@ fn number(
     out: &mut dyn FnMut(u16),
 ) {
     let mut digits = [0u8; 22];
-    let mut n = 0;
+    let mut n = 0usize;
     let mut rest = value;
     while rest != 0 {
-        let d = (rest % radix) as u8;
-        digits[n] = match d {
-            0..=9 => b'0' + d,
-            _ if upper => b'A' + d - 10,
-            _ => b'a' + d - 10,
+        let Some(rem) = rest.checked_rem(radix) else {
+            break;
         };
-        n += 1;
-        rest /= radix;
+        let d = rem as u8;
+        let ch = match d {
+            0..=9 => b'0'.wrapping_add(d),
+            _ if upper => b'A'.wrapping_add(d.wrapping_sub(10)),
+            _ => b'a'.wrapping_add(d.wrapping_sub(10)),
+        };
+        if let Some(slot) = digits.get_mut(n) {
+            *slot = ch;
+            n = n.saturating_add(1);
+        }
+        let Some(next) = rest.checked_div(radix) else {
+            break;
+        };
+        rest = next;
     }
     // Zero prints as "0" unless the precision is zero.
     if n == 0 && spec.precision != Some(0) {
-        digits[0] = b'0';
+        digits = [b'0'; 22];
         n = 1;
     }
     let mut prefix = [0u8; 2];
-    let mut p = 0;
+    let mut p = 0usize;
     if negative {
-        prefix[0] = b'-';
+        prefix = [b'-', 0];
         p = 1;
     } else if radix == 10 && spec.plus {
-        prefix[0] = b'+';
+        prefix = [b'+', 0];
         p = 1;
     } else if radix == 10 && spec.space {
-        prefix[0] = b' ';
+        prefix = [b' ', 0];
         p = 1;
     } else if spec.alternate && radix == 16 && value != 0 {
         prefix = [b'0', if upper { b'X' } else { b'x' }];
         p = 2;
     } else if spec.alternate && radix == 8 && value != 0 {
-        prefix[0] = b'0';
+        prefix = [b'0', 0];
         p = 1;
     }
     let zeros = match spec.precision {
         Some(precision) => precision.saturating_sub(n),
-        None if spec.zero && !spec.left => spec.width.saturating_sub(n + p),
+        None if spec.zero && !spec.left => spec.width.saturating_sub(n.saturating_add(p)),
         None => 0,
-    };
-    padded(spec, p + zeros + n, out, &mut |out| {
-        prefix[..p].iter().for_each(|&c| out(u16::from(c)));
+    }
+    .min(MAX_PAD);
+    let total = p.saturating_add(zeros).saturating_add(n);
+    padded(spec, total, out, &mut |out| {
+        if let Some(pref) = prefix.get(..p) {
+            pref.iter().for_each(|&c| out(u16::from(c)));
+        }
         (0..zeros).for_each(|_| out(u16::from(b'0')));
-        digits[..n].iter().rev().for_each(|&c| out(u16::from(c)));
+        if let Some(digs) = digits.get(..n) {
+            digs.iter().rev().for_each(|&c| out(u16::from(c)));
+        }
     });
 }
 
@@ -142,15 +172,17 @@ fn string<A: Arguments + ?Sized>(
         let null = b"(null)";
         let shown = spec.precision.map_or(null.len(), |p| p.min(null.len()));
         return padded(spec, shown, out, &mut |out| {
-            null[..shown].iter().for_each(|&c| out(u16::from(c)));
+            if let Some(slice) = null.get(..shown) {
+                slice.iter().for_each(|&c| out(u16::from(c)));
+            }
         });
     };
     let limit = spec.precision.map_or(limit, |p| p.min(limit));
-    let mut len = 0;
+    let mut len = 0usize;
     if wide {
-        args.wide(text, limit, &mut |_| len += 1);
+        args.wide(text, limit, &mut |_| len = len.saturating_add(1));
     } else {
-        args.narrow(text, limit, &mut |_| len += 1);
+        args.narrow(text, limit, &mut |_| len = len.saturating_add(1));
     }
     padded(spec, len, out, &mut |out| {
         if wide {
@@ -177,7 +209,12 @@ fn count<A: Arguments + ?Sized>(
         .and_then(|c| u8::try_from(c).ok())
         .filter(u8::is_ascii_digit)
     {
-        value = Some(value.unwrap_or(0i64).saturating_mul(10) + i64::from(d - b'0'));
+        value = Some(
+            value
+                .unwrap_or(0i64)
+                .saturating_mul(10)
+                .saturating_add(i64::from(d.saturating_sub(b'0'))),
+        );
         *pending = format.next();
     }
     value
@@ -632,5 +669,139 @@ mod tests {
         );
         assert_eq!(snprintf_result(11, 10), -1);
         assert_eq!(snprintf_result(0, 0), 0);
+    }
+
+    #[test]
+    fn huge_width_and_precision_do_not_overflow_or_panic() {
+        struct InfiniteArgs(u64);
+        impl Arguments for InfiniteArgs {
+            type Str = usize;
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(1);
+                self.0
+            }
+            fn next_str(&mut self) -> Option<usize> {
+                let v = self.next();
+                (v % 3 != 0).then_some((v % 2) as usize + 1)
+            }
+            fn next_counted(&mut self, _: bool) -> Option<(usize, usize)> {
+                Some((1, 4))
+            }
+            fn narrow(&mut self, _: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+                b"abcd".iter().take(limit).for_each(|&b| out(u16::from(b)));
+            }
+            fn wide(&mut self, _: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+                "wxyz".encode_utf16().take(limit).for_each(out);
+            }
+        }
+        for fmt in [
+            "%99999999999999999999d",
+            "%.99999999999999999999d",
+            "%99999999999999999999.99999999999999999999x",
+            "%*.*d",
+            "%I",
+            "%I6",
+            "%I3",
+            "%llllll",
+            "%hhwZ",
+            "%%%",
+        ] {
+            let mut args = InfiniteArgs(0x8000_0000_0000_0000);
+            let mut emitted = 0usize;
+            format(&mut fmt.encode_utf16(), false, &mut args, &mut |_| {
+                emitted += 1
+            });
+            assert!(emitted <= MAX_PAD * 4 + 64);
+        }
+    }
+
+    #[test]
+    fn totality_truncation_corruption_and_prng_splice_sweep() {
+        struct SweepArgs(u64);
+        impl Arguments for SweepArgs {
+            type Str = usize;
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn next_str(&mut self) -> Option<usize> {
+                let v = self.next();
+                (v & 3 != 0).then_some(1)
+            }
+            fn next_counted(&mut self, _: bool) -> Option<(usize, usize)> {
+                let v = self.next();
+                (v & 1 == 0).then_some((1, (v as usize) & 7))
+            }
+            fn narrow(&mut self, _: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+                b"hello".iter().take(limit).for_each(|&b| out(u16::from(b)));
+            }
+            fn wide(&mut self, _: usize, limit: usize, out: &mut dyn FnMut(u16)) {
+                "wide".encode_utf16().take(limit).for_each(out);
+            }
+        }
+        let seeds: &[&[u8]] = &[
+            b"%08X-%+5.3d-%#llx-%I64u-%wZ-%Z-%*.*s-%p-%hc-%wc-%%",
+            b"%-0+ #12.4hd %I32o %ws %hs %S %C %q",
+        ];
+        // Truncation sweep.
+        for seed in seeds {
+            for len in 0..=seed.len() {
+                let mut args = SweepArgs(len as u64 + 1);
+                let mut it = seed[..len].iter().map(|&b| u16::from(b));
+                format(&mut it, len % 2 == 0, &mut args, &mut |_| {});
+            }
+        }
+        // Single-byte corruption sweep.
+        let interesting = [
+            0u8, b'%', b'*', b'.', b'-', b'0', b'9', b'I', b'h', b'l', b'Z', 0xFF,
+        ];
+        for seed in seeds {
+            for pos in 0..seed.len() {
+                for &byte in &interesting {
+                    let mut mutated = seed.to_vec();
+                    mutated[pos] = byte;
+                    let mut args = SweepArgs((pos as u64) << 8 | u64::from(byte));
+                    let mut it = mutated.iter().map(|&b| u16::from(b));
+                    format(&mut it, false, &mut args, &mut |_| {});
+                }
+            }
+        }
+        // Seeded PRNG splice sweep (keep digit runs <= 3 so test stays fast while hitting all paths).
+        let mut rng = 0x5EED_F044_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let alphabet = b"%+-# 012.*hlwI364diuxXopcCsSZq\x00\xff";
+        for _ in 0..512 {
+            let n = (next_u64() as usize) % 48;
+            let mut buf = Vec::new();
+            let mut digit_run = 0usize;
+            for _ in 0..n {
+                let mut b = alphabet[(next_u64() as usize) % alphabet.len()];
+                if b.is_ascii_digit() {
+                    digit_run += 1;
+                    if digit_run > 3 {
+                        b = b'x';
+                        digit_run = 0;
+                    }
+                } else {
+                    digit_run = 0;
+                }
+                buf.push(u16::from(b));
+            }
+            let mut args = SweepArgs(next_u64());
+            format(
+                &mut buf.into_iter(),
+                (next_u64() & 1) != 0,
+                &mut args,
+                &mut |_| {},
+            );
+        }
     }
 }

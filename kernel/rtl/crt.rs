@@ -466,43 +466,23 @@ pub(crate) unsafe extern "C" fn qsort(
     let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
-    let cmp = |a: *const u8, b: *const u8| -> i32 {
-        // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
-        unsafe { seh::call(cmp_addr, [a.addr(), b.addr(), 0, 0], &Guard::Nothing) as i32 }
-    };
-    let sift_down = |mut root: usize, end: usize| {
-        loop {
-            let child = root * 2 + 1;
-            if child >= end {
-                break;
+    crt::heapsort(
+        num,
+        |a, b| {
+            // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
+            unsafe {
+                seh::call(
+                    cmp_addr,
+                    [elem(a).addr(), elem(b).addr(), 0, 0],
+                    &Guard::Nothing,
+                ) as i32
             }
-            let mut swap = root;
-            if cmp(elem(swap), elem(child)) < 0 {
-                swap = child;
-            }
-            if child + 1 < end && cmp(elem(swap), elem(child + 1)) < 0 {
-                swap = child + 1;
-            }
-            if swap == root {
-                break;
-            }
+        },
+        |a, b| {
             // SAFETY: distinct element slices within `base`.
-            unsafe { swap_bytes(elem(root), elem(swap), width) };
-            root = swap;
-        }
-    };
-    let mut start = num / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down(start, num);
-    }
-    let mut end = num;
-    while end > 1 {
-        end -= 1;
-        // SAFETY: distinct elements 0 and `end`.
-        unsafe { swap_bytes(elem(0), elem(end), width) };
-        sift_down(0, end);
-    }
+            unsafe { swap_bytes(elem(a), elem(b), width) };
+        },
+    );
 }
 
 /// [`bsearch`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bsearch):
@@ -527,22 +507,15 @@ pub(crate) unsafe extern "C" fn bsearch(
     }
     let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
-    let (mut lo, mut hi) = (0usize, num);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    let found = crt::bsearch(num, |mid| {
         let ptr = bytes.wrapping_add(mid * width);
         // SAFETY: per the contract; no NK RAII guards are held.
-        let cmp =
-            unsafe { seh::call(cmp_addr, [key.addr(), ptr.addr(), 0, 0], &Guard::Nothing) as i32 };
-        if cmp < 0 {
-            hi = mid;
-        } else if cmp > 0 {
-            lo = mid + 1;
-        } else {
-            return ptr.cast_mut().cast();
-        }
+        unsafe { seh::call(cmp_addr, [key.addr(), ptr.addr(), 0, 0], &Guard::Nothing) as i32 }
+    });
+    match found {
+        Some(idx) => bytes.wrapping_add(idx * width).cast_mut().cast(),
+        None => core::ptr::null_mut(),
     }
-    core::ptr::null_mut()
 }
 
 /// [`qsort_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/qsort-s):
@@ -574,49 +547,23 @@ pub(crate) unsafe extern "C" fn qsort_s(
     let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
     let elem = |idx: usize| bytes.wrapping_add(idx * width);
-    let cmp = |a: *const u8, b: *const u8| -> i32 {
-        // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
-        unsafe {
-            seh::call(
-                cmp_addr,
-                [context.addr(), a.addr(), b.addr(), 0],
-                &Guard::Nothing,
-            ) as i32
-        }
-    };
-    let sift_down = |mut root: usize, end: usize| {
-        loop {
-            let child = root * 2 + 1;
-            if child >= end {
-                break;
+    crt::heapsort(
+        num,
+        |a, b| {
+            // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
+            unsafe {
+                seh::call(
+                    cmp_addr,
+                    [context.addr(), elem(a).addr(), elem(b).addr(), 0],
+                    &Guard::Nothing,
+                ) as i32
             }
-            let mut swap = root;
-            if cmp(elem(swap), elem(child)) < 0 {
-                swap = child;
-            }
-            if child + 1 < end && cmp(elem(swap), elem(child + 1)) < 0 {
-                swap = child + 1;
-            }
-            if swap == root {
-                break;
-            }
+        },
+        |a, b| {
             // SAFETY: distinct element slices within `base`.
-            unsafe { swap_bytes(elem(root), elem(swap), width) };
-            root = swap;
-        }
-    };
-    let mut start = num / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down(start, num);
-    }
-    let mut end = num;
-    while end > 1 {
-        end -= 1;
-        // SAFETY: distinct elements 0 and `end`.
-        unsafe { swap_bytes(elem(0), elem(end), width) };
-        sift_down(0, end);
-    }
+            unsafe { swap_bytes(elem(a), elem(b), width) };
+        },
+    );
 }
 
 /// [`bsearch_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bsearch-s):
@@ -647,27 +594,21 @@ pub(crate) unsafe extern "C" fn bsearch_s(
     }
     let cmp_addr = compare as *const () as usize;
     let bytes = base.cast::<u8>();
-    let (mut lo, mut hi) = (0usize, num);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    let found = crt::bsearch(num, |mid| {
         let ptr = bytes.wrapping_add(mid * width);
         // SAFETY: per the contract; no NK RAII guards are held.
-        let cmp = unsafe {
+        unsafe {
             seh::call(
                 cmp_addr,
                 [context.addr(), key.addr(), ptr.addr(), 0],
                 &Guard::Nothing,
             ) as i32
-        };
-        if cmp < 0 {
-            hi = mid;
-        } else if cmp > 0 {
-            lo = mid + 1;
-        } else {
-            return ptr.cast_mut().cast();
         }
+    });
+    match found {
+        Some(idx) => bytes.wrapping_add(idx * width).cast_mut().cast(),
+        None => core::ptr::null_mut(),
     }
-    core::ptr::null_mut()
 }
 
 /// [`strcmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strcmp-wcscmp-mbscmp).

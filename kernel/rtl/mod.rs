@@ -195,33 +195,11 @@ pub(crate) extern "C" fn RtlIsNtDdiVersionAvailable(version: u32) -> u8 {
 /// record comparison operator `condition` (1..=7) for each version field bit
 /// set in `type_mask`.
 pub(crate) extern "C" fn VerSetConditionMask(
-    mut condition_mask: u64,
+    condition_mask: u64,
     type_mask: u32,
     condition: u8,
 ) -> u64 {
-    let op = u64::from(condition & 0x7);
-    if type_mask == 0 {
-        return condition_mask;
-    }
-    for bit in 0..8u32 {
-        if type_mask & (1 << bit) != 0 {
-            let shift = bit * 3;
-            condition_mask = (condition_mask & !(0x7u64 << shift)) | (op << shift);
-        }
-    }
-    condition_mask
-}
-
-/// Compare `actual` against `asked` under Windows' `VER_*` condition code.
-fn version_matches(actual: u32, asked: u32, condition: u8) -> bool {
-    match condition {
-        1 => actual == asked, // VER_EQUAL
-        2 => actual > asked,  // VER_GREATER
-        3 => actual >= asked, // VER_GREATER_EQUAL
-        4 => actual < asked,  // VER_LESS
-        5 => actual <= asked, // VER_LESS_EQUAL
-        _ => false,
-    }
+    nk_rtl::version::set_condition_mask(condition_mask, type_mask, condition)
 }
 
 /// [`RtlVerifyVersionInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlverifyversioninfo):
@@ -240,87 +218,26 @@ pub(crate) unsafe extern "C" fn RtlVerifyVersionInfo(
     }
     // SAFETY: checked non-null; per the contract.
     let info = unsafe { version_info.read_unaligned() };
-    let cond = |bit: u32| ((condition_mask >> (bit * 3)) & 0x7) as u8;
-    // Hierarchical comparison for major/minor/build/SP per Microsoft docs:
-    // if major/minor/SP are compared with >= or <=, a strictly greater/lesser
-    // higher component satisfies lower components automatically.
-    const VER_MINORVERSION: u32 = 0x01;
-    const VER_MAJORVERSION: u32 = 0x02;
-    const VER_BUILDNUMBER: u32 = 0x04;
-    const VER_PLATFORMID: u32 = 0x08;
-    const VER_SERVICEPACKMINOR: u32 = 0x10;
-    const VER_SERVICEPACKMAJOR: u32 = 0x20;
-    const VER_SUITENAME: u32 = 0x40;
-    const VER_PRODUCT_TYPE: u32 = 0x80;
-
-    // NK reports Windows 10.0.19045, Platform 2 (NT), SP 0.0, ProductType 1 (Workstation).
-    let actual_major = 10u32;
-    let actual_minor = 0u32;
-    let actual_build = 19045u32;
-    let actual_platform = 2u32;
-    let actual_sp_major = 0u32;
-    let actual_sp_minor = 0u32;
-    let actual_suite = 0x0110u32;
-    let actual_product = 1u32;
-
-    if type_mask & VER_PLATFORMID != 0
-        && !version_matches(actual_platform, info.dwPlatformId, cond(3))
-    {
-        return STATUS_REVISION_MISMATCH;
+    let asked = nk_rtl::version::OsVersion {
+        major: info.dwMajorVersion,
+        minor: info.dwMinorVersion,
+        build: info.dwBuildNumber,
+        platform_id: info.dwPlatformId,
+        sp_major: info.wServicePackMajor,
+        sp_minor: info.wServicePackMinor,
+        suite_mask: info.wSuiteMask,
+        product_type: info.wProductType,
+    };
+    if nk_rtl::version::verify_version_info(
+        nk_rtl::version::NK_OS_VERSION,
+        asked,
+        type_mask,
+        condition_mask,
+    ) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_REVISION_MISMATCH
     }
-    if type_mask & VER_PRODUCT_TYPE != 0
-        && !version_matches(actual_product, u32::from(info.wProductType), cond(7))
-    {
-        return STATUS_REVISION_MISMATCH;
-    }
-    if type_mask & VER_SUITENAME != 0 {
-        let asked = u32::from(info.wSuiteMask);
-        let ok = match cond(6) {
-            6 => (actual_suite & asked) == asked, // VER_AND
-            7 => (actual_suite & asked) != 0,     // VER_OR
-            other => version_matches(actual_suite, asked, other),
-        };
-        if !ok {
-            return STATUS_REVISION_MISMATCH;
-        }
-    }
-    if type_mask & VER_BUILDNUMBER != 0
-        && !version_matches(actual_build, info.dwBuildNumber, cond(2))
-    {
-        return STATUS_REVISION_MISMATCH;
-    }
-    // Hierarchical version tuple comparison (major, minor, sp_major, sp_minor).
-    // VER_BUILDNUMBER is intentionally evaluated independently above: on Windows
-    // a strictly greater major version does not short-circuit build-number checks.
-    let mut decided = false;
-    for (mask, bit, actual, asked) in [
-        (VER_MAJORVERSION, 1, actual_major, info.dwMajorVersion),
-        (VER_MINORVERSION, 0, actual_minor, info.dwMinorVersion),
-        (
-            VER_SERVICEPACKMAJOR,
-            5,
-            actual_sp_major,
-            u32::from(info.wServicePackMajor),
-        ),
-        (
-            VER_SERVICEPACKMINOR,
-            4,
-            actual_sp_minor,
-            u32::from(info.wServicePackMinor),
-        ),
-    ] {
-        if type_mask & mask == 0 || decided {
-            continue;
-        }
-        let op = cond(bit);
-        if !version_matches(actual, asked, op) {
-            return STATUS_REVISION_MISMATCH;
-        }
-        if actual != asked && matches!(op, 2..=5) {
-            decided = true;
-        }
-    }
-    STATUS_SUCCESS
 }
 
 /// The room `RtlDeriveCapabilitySidsFromName` clears in its callers'
@@ -527,67 +444,6 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     STATUS_SUCCESS
 }
 
-/// Clean-room RFC 3174 SHA-1 for RFC 4122 v5 UUID generation (`RtlGenerateClass5Guid`).
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "internal SHA-1 digest helper over small bounded GUID+input buffers"
-    )]
-    let mut msg = alloc::vec::Vec::with_capacity((data.len() + 9).next_multiple_of(64));
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, &word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 /// `RtlGenerateClass5Guid`: RFC 4122 version-5 (SHA-1) deterministic UUID from
 /// `namespace_guid` + `input[0..input_len]`.
 ///
@@ -605,29 +461,27 @@ pub(crate) unsafe extern "C" fn RtlGenerateClass5Guid(
     }
     // SAFETY: per the contract.
     let ns = unsafe { namespace_guid.read_unaligned() };
-    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(16 + input_len as usize) else {
-        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    };
-    buf.extend_from_slice(&ns.Data1.to_be_bytes());
-    buf.extend_from_slice(&ns.Data2.to_be_bytes());
-    buf.extend_from_slice(&ns.Data3.to_be_bytes());
-    buf.extend_from_slice(&ns.Data4);
+    let mut hasher = nk_rtl::version::Sha1::new();
+    hasher.update(&ns.Data1.to_be_bytes());
+    hasher.update(&ns.Data2.to_be_bytes());
+    hasher.update(&ns.Data3.to_be_bytes());
+    hasher.update(&ns.Data4);
     if input_len > 0 {
         let n = input_len as usize;
         // SAFETY: per the contract.
         let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(input, n) }) else {
             return STATUS_INVALID_PARAMETER;
         };
-        buf.resize(16 + n, 0);
-        let _ = view.copy_elements_at(0, &mut buf[16..]);
+        let mut chunk = [0u8; 64];
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(chunk.len());
+            let _ = view.copy_elements_at(off, &mut chunk[..take]);
+            hasher.update(&chunk[..take]);
+            off += take;
+        }
     }
-    let digest = sha1(&buf);
-    let data1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    let data2 = u16::from_be_bytes([digest[4], digest[5]]);
-    let data3 = (u16::from_be_bytes([digest[6], digest[7]]) & 0x0FFF) | 0x5000;
-    let mut data4 = [0u8; 8];
-    data4.copy_from_slice(&digest[8..16]);
-    data4[0] = (data4[0] & 0x3F) | 0x80;
+    let (data1, data2, data3, data4) = nk_rtl::version::finish_class5_guid(hasher.finalize());
     // SAFETY: per the contract.
     unsafe {
         guid_out.write_unaligned(nk_ntabi::rtl::GUID {
@@ -1027,66 +881,50 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
     let Ok(mut out_units) = crate::rt::try_vec_with_capacity::<u16>(src_units.len() + 1) else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     };
-    let mut i = 0usize;
-    while i < src_units.len() {
-        let ch = src_units[i];
-        if ch == u16::from(b'%') && i + 1 < src_units.len() {
-            let next = src_units[i + 1];
-            match next {
-                x if x == u16::from(b'%') => {
-                    out_units.push(u16::from(b'%'));
-                    i += 2;
-                    continue;
-                }
-                x if x == u16::from(b'n') => {
-                    out_units.push(u16::from(b'\r'));
-                    out_units.push(u16::from(b'\n'));
-                    i += 2;
-                    continue;
-                }
-                x if x == u16::from(b'0') => {
-                    break;
-                }
-                x if ignore_inserts == 0
-                    && !arguments.is_null()
-                    && x >= u16::from(b'1')
-                    && x <= u16::from(b'9') =>
-                {
-                    let idx = usize::from(x - u16::from(b'1'));
-                    let _ = arguments_are_an_array;
-                    // SAFETY: caller-provided argument array or va_list slot.
-                    let ptr = unsafe { arguments.add(idx).read_unaligned() };
-                    if ptr != 0 {
-                        if ansi != 0 {
-                            let mut s = ptr as *const u8;
-                            // SAFETY: caller supplied NUL-terminated ANSI insert.
-                            unsafe {
-                                while s.read() != 0 {
-                                    out_units.push(u16::from(s.read()));
-                                    s = s.add(1);
-                                }
-                            }
-                        } else {
-                            let mut s = ptr as *const u16;
-                            // SAFETY: caller supplied NUL-terminated UTF-16 insert.
-                            unsafe {
-                                while s.read_unaligned() != 0 {
-                                    out_units.push(s.read_unaligned());
-                                    s = s.add(1);
-                                }
-                            }
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                _ => {}
+    let _ = arguments_are_an_array;
+    let mut oom = false;
+    nk_rtl::message::format_message(
+        &src_units,
+        ignore_inserts != 0 || arguments.is_null(),
+        |idx, sink| {
+            // SAFETY: caller-provided argument array or va_list slot for `%1`..`%9`.
+            let ptr = unsafe { arguments.add(idx).read_unaligned() };
+            if ptr == 0 {
+                return;
             }
-        }
-        out_units.push(ch);
-        i += 1;
+            if ansi != 0 {
+                let mut s = ptr as *const u8;
+                loop {
+                    // SAFETY: caller supplied NUL-terminated ANSI insert.
+                    let b = unsafe { s.read() };
+                    if b == 0 {
+                        break;
+                    }
+                    sink(u16::from(b));
+                    s = s.wrapping_add(1);
+                }
+            } else {
+                let mut s = ptr as *const u16;
+                loop {
+                    // SAFETY: caller supplied NUL-terminated UTF-16 insert.
+                    let u = unsafe { s.read_unaligned() };
+                    if u == 0 {
+                        break;
+                    }
+                    sink(u);
+                    s = s.wrapping_add(1);
+                }
+            }
+        },
+        |u| {
+            if !oom && crate::rt::try_push(&mut out_units, u).is_err() {
+                oom = true;
+            }
+        },
+    );
+    if oom {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
-    out_units.push(0);
 
     let need_bytes = if ansi != 0 {
         out_units.len()
