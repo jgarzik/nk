@@ -288,7 +288,7 @@ pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
 /// Allocate `size` bytes labelled `tag` as whole, zeroed pages whose
 /// frames are one run where `within` allows. Null if there is no such
 /// run free. The block is freed like any other.
-pub(crate) fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
+fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
     alloc_large(&mut POOL.lock(), size.max(1), tag, Some(within))
 }
 
@@ -827,6 +827,18 @@ impl PoolBlock {
         tag: u32,
     ) -> Result<Self, NTSTATUS> {
         let ptr = NonNull::new(alloc_with_tag(pool_type, len, tag).cast::<u8>())
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Fallibly allocate a zero-initialized, physically contiguous `len`-byte
+    /// pool block whose frames lie within `within`, under `tag`.
+    pub(crate) fn try_alloc_contiguous(
+        len: usize,
+        tag: u32,
+        within: &Within,
+    ) -> Result<Self, NTSTATUS> {
+        let ptr = NonNull::new(alloc_contiguous(len, tag, within))
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         Ok(Self { ptr, len })
     }

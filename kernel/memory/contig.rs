@@ -2,7 +2,7 @@
 //! what a device that cannot reach all of memory, or needs one run of
 //! it, is given.
 //!
-//! The memory is a pool block of whole pages (`pool::alloc_contiguous`),
+//! The memory is a pool block of whole pages (`PoolBlock::try_alloc_contiguous`),
 //! so it is counted and checked like any other, lies in the map of all
 //! RAM, and is zeroed. It is always cached, readable and writable and
 //! not executable: a request for other caching gets cached memory,
@@ -28,7 +28,8 @@ pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *
         boundary,
         PAGE_SIZE as u64,
     ) {
-        Some(within) if bytes != 0 => pool::alloc_contiguous(bytes, TAG, &within),
+        Some(within) if bytes != 0 => pool::PoolBlock::try_alloc_contiguous(bytes, TAG, &within)
+            .map_or(core::ptr::null_mut(), pool::PoolBlock::into_raw),
         _ => core::ptr::null_mut(),
     }
 }

@@ -116,14 +116,14 @@ RAW_REGION_ALLOWED_FILES = frozenset(
     }
 )
 RAW_POOL_FREE_RE = re.compile(
-    r"(?:\bpool::free\s*\("
-    r"|\bpool::free\b(?=\s*(?:;|as\b))"
-    r"|\bpool::\{[^{}]*\bfree\b)"
+    r"(?:\bpool::free\b"
+    r"|\bpool::\{(?:\{[^{}]*\}|[^{}])*\bfree\b)"
 )
 RAW_POOL_ALLOC_RE = re.compile(
-    r"(?:\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\s*\("
-    r"|\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\b(?=\s*(?:;|as\b))"
-    r"|\bpool::\{[^{}]*\b(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\b)"
+    r"(?:\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|alloc_contiguous|free_checked)\b"
+    r"|\bpool::\{(?:\{[^{}]*\}|[^{}])*\b(?:alloc|alloc_zeroed|alloc_with_tag|alloc_contiguous|free_checked)\b"
+    r"|\bpool::\*"
+    r"|\bpool\s+as\b)"
 )
 RAW_POOL_FREE_ALLOWED_FILES = frozenset(
     {
