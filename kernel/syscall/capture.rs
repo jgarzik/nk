@@ -2229,6 +2229,29 @@ impl<'s> UserInBuf<'s> {
         Ok(Captured { val, rq })
     }
 
+    /// Consuming single-shot capture of `count` elements of `T` into
+    /// [`Captured<'s, T>`] entries (using fallible allocation).
+    pub(crate) fn capture_array<T: FromBytes>(
+        self,
+        count: usize,
+    ) -> Result<Vec<Captured<'s, T>>, NTSTATUS> {
+        let rq = self.rq;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(byte_len) = count.checked_mul(size_of::<T>()) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let bytes = self.capture_bytes(byte_len)?;
+        let mut out = crate::rt::try_vec_with_capacity(count)?;
+        for chunk in bytes.chunks_exact(size_of::<T>()) {
+            if let Some(val) = T::read_from(chunk) {
+                out.push(Captured { val, rq });
+            }
+        }
+        Ok(out)
+    }
+
     /// Consuming capture of a `UNICODE_STRING` stored at offset 0.
     #[inline]
     pub(crate) fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {

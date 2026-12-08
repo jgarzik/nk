@@ -87,7 +87,7 @@ partial unsafe RtlCheckTokenMembership(*mut core::ffi::c_void, nk_ntabi::se::PSI
 partial unsafe RtlCapabilityCheck(*mut core::ffi::c_void, *const nk_ntabi::io::UNICODE_STRING, *mut u8) -> nk_ntabi::status::NTSTATUS => security::RtlCapabilityCheck
 impl <=PASSIVE unsafe SeAssignSecurityEx(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void, *const nk_ntabi::rtl::GUID, u8, u32, *mut nk_ntabi::se::SECURITY_SUBJECT_CONTEXT, *const nk_ntabi::ob::GENERIC_MAPPING, u32) -> nk_ntabi::status::NTSTATUS => security::SeAssignSecurityEx
 partial unsafe SeConvertStringSecurityDescriptorToSecurityDescriptor(*const nk_ntabi::io::UNICODE_STRING, u32, *mut *mut core::ffi::c_void, *mut u32) -> nk_ntabi::status::NTSTATUS => security::SeConvertStringSecurityDescriptorToSecurityDescriptor
-impl safe_key SeIsParentOfChildAppContainer(*const core::ffi::c_void, *const core::ffi::c_void) -> u8 => security::SeIsParentOfChildAppContainer
+impl unsafe SeIsParentOfChildAppContainer(*const core::ffi::c_void, *const core::ffi::c_void) -> u8 => security::SeIsParentOfChildAppContainer
 impl safe_key SePrivilegeObjectAuditAlarm(*mut core::ffi::c_void, *const core::ffi::c_void, u32, *const core::ffi::c_void, u8, i8) => security::SePrivilegeObjectAuditAlarm
 impl unsafe SeTokenIsRestricted(*mut crate::security::token::DriverToken) -> u8 => security::SeTokenIsRestricted
 impl unsafe SeQueryAuthenticationIdToken(*mut crate::security::token::DriverToken, *mut nk_ntabi::se::LUID) -> nk_ntabi::status::NTSTATUS => security::SeQueryAuthenticationIdToken

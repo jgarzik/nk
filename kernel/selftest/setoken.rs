@@ -2323,6 +2323,74 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         // SAFETY: `cur_thread` is current thread.
         crate::security::impersonate::set(unsafe { &*cur_thread }, None);
     };
+    let open_ev_oa = |access: u32,
+                      oa: &OBJECT_ATTRIBUTES|
+     -> (nk_ntabi::status::NTSTATUS, nk_ntabi::ob::Handle) {
+        let mut h = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: caller passes a valid stack `OBJECT_ATTRIBUTES`.
+        let st = unsafe { ZwOpenEvent(&raw mut h, access, oa) };
+        (st, h)
+    };
+    let create_ev_oa = |access: u32,
+                        oa: &OBJECT_ATTRIBUTES|
+     -> (nk_ntabi::status::NTSTATUS, nk_ntabi::ob::Handle) {
+        let mut h = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: caller passes a valid stack `OBJECT_ATTRIBUTES`.
+        let st = unsafe { ZwCreateEvent(&raw mut h, access, oa, 0, 0) };
+        (st, h)
+    };
+    let open_ev_status = |name_str: &str, access: u32| -> nk_ntabi::status::NTSTATUS {
+        let w: Vec<u16> = name_str.encode_utf16().collect();
+        let us = UNICODE_STRING {
+            Length: (w.len() * 2) as u16,
+            MaximumLength: (w.len() * 2) as u16,
+            Buffer: w.as_ptr().cast_mut(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let (st, h) = open_ev_oa(access, &oa);
+        if st == STATUS_SUCCESS {
+            ZwClose(h);
+        }
+        st
+    };
+    let create_ev_sd =
+        |name_str: &str, sd_bytes: &[u8]| -> Result<nk_ntabi::ob::Handle, &'static str> {
+            let w: Vec<u16> = name_str.encode_utf16().collect();
+            let us = UNICODE_STRING {
+                Length: (w.len() * 2) as u16,
+                MaximumLength: (w.len() * 2) as u16,
+                Buffer: w.as_ptr().cast_mut(),
+            };
+            let oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: sd_bytes.as_ptr().cast_mut().cast(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let (st, h) = create_ev_oa(EVENT_ALL_ACCESS, &oa);
+            if st != STATUS_SUCCESS {
+                return Err("se.acl: ZwCreateEvent failed");
+            }
+            Ok(h)
+        };
+    let open_key_status = |oa: &OBJECT_ATTRIBUTES, access: u32| -> nk_ntabi::status::NTSTATUS {
+        let mut h = nk_ntabi::ob::Handle::NULL;
+        // SAFETY: caller passes a valid stack `OBJECT_ATTRIBUTES`.
+        let st = unsafe { ZwOpenKey(&raw mut h, access, oa) };
+        if st == STATUS_SUCCESS {
+            ZwClose(h);
+        }
+        st
+    };
 
     let verdict = (|| -> Result<(), &'static str> {
         // 1. OB Event: explicit DACL via OBJECT_ATTRIBUTES.SecurityDescriptor,
@@ -2342,17 +2410,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: ev_sd.pointer(),
             SecurityQualityOfService: core::ptr::null_mut(),
         };
-        let mut ev_sys_h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st = unsafe {
-            ZwCreateEvent(
-                &raw mut ev_sys_h,
-                EVENT_ALL_ACCESS,
-                &raw const ev_create_oa,
-                0,
-                0,
-            )
-        };
+        let (st, ev_sys_h) = create_ev_oa(EVENT_ALL_ACCESS, &ev_create_oa);
         if st != STATUS_SUCCESS {
             return Err("se.acl: failed to create protected event");
         }
@@ -2374,59 +2432,26 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         };
 
         impersonate_user();
-        let mut h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_read = unsafe { ZwOpenEvent(&raw mut h, EVENT_QUERY_STATE, &raw const ev_open_oa) };
+        let (st_read, h) = open_ev_oa(EVENT_QUERY_STATE, &ev_open_oa);
         if st_read == STATUS_SUCCESS {
             ZwClose(h);
         }
-        let mut h_deny = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_write =
-            unsafe { ZwOpenEvent(&raw mut h_deny, EVENT_MODIFY_STATE, &raw const ev_open_oa) };
+        let (st_write, h_deny) = open_ev_oa(EVENT_MODIFY_STATE, &ev_open_oa);
         if st_write == STATUS_SUCCESS {
             ZwClose(h_deny);
         }
-        let mut h_openif_deny = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_openif_deny = unsafe {
-            ZwCreateEvent(
-                &raw mut h_openif_deny,
-                EVENT_MODIFY_STATE,
-                &raw const ev_openif_oa,
-                0,
-                0,
-            )
-        };
+        let (st_openif_deny, h_openif_deny) = create_ev_oa(EVENT_MODIFY_STATE, &ev_openif_oa);
         if nt_success(st_openif_deny) {
             ZwClose(h_openif_deny);
         }
-        let mut h_openif_ok = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_openif_ok = unsafe {
-            ZwCreateEvent(
-                &raw mut h_openif_ok,
-                EVENT_QUERY_STATE,
-                &raw const ev_openif_oa,
-                0,
-                0,
-            )
-        };
+        let (st_openif_ok, h_openif_ok) = create_ev_oa(EVENT_QUERY_STATE, &ev_openif_oa);
         if nt_success(st_openif_ok) {
             ZwClose(h_openif_ok);
         }
         revert_system();
 
         // SYSTEM must still succeed with EVENT_MODIFY_STATE under OBJ_FORCE_ACCESS_CHECK.
-        let mut h_sys_check = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_sys_ev = unsafe {
-            ZwOpenEvent(
-                &raw mut h_sys_check,
-                EVENT_MODIFY_STATE,
-                &raw const ev_open_oa,
-            )
-        };
+        let (st_sys_ev, h_sys_check) = open_ev_oa(EVENT_MODIFY_STATE, &ev_open_oa);
         if st_sys_ev == STATUS_SUCCESS {
             ZwClose(h_sys_check);
         }
@@ -2437,17 +2462,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
             ..ev_openif_oa
         };
-        let mut h_bad_sd = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_bad_sd_openif = unsafe {
-            ZwCreateEvent(
-                &raw mut h_bad_sd,
-                EVENT_QUERY_STATE,
-                &raw const ev_bad_sd_openif_oa,
-                0,
-                0,
-            )
-        };
+        let (st_bad_sd_openif, h_bad_sd) = create_ev_oa(EVENT_QUERY_STATE, &ev_bad_sd_openif_oa);
         if nt_success(st_bad_sd_openif) {
             ZwClose(h_bad_sd);
         }
@@ -2629,18 +2644,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         };
 
         impersonate_user();
-        let mut kr_h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_key_r = unsafe { ZwOpenKey(&raw mut kr_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
-        if st_key_r == STATUS_SUCCESS {
-            ZwClose(kr_h);
-        }
-        let mut kw_h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_key_w = unsafe { ZwOpenKey(&raw mut kw_h, KEY_SET_VALUE, &raw const key_open_oa) };
-        if st_key_w == STATUS_SUCCESS {
-            ZwClose(kw_h);
-        }
+        let st_key_r = open_key_status(&key_open_oa, KEY_QUERY_VALUE);
+        let st_key_w = open_key_status(&key_open_oa, KEY_SET_VALUE);
         let mut kc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         let st_key_create_existing = unsafe {
@@ -2668,27 +2673,10 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             ZwSetSecurityObject(key_sys_h, DACL_SECURITY_INFORMATION, tight_sd.pointer())
         };
         impersonate_user();
-        let mut kr2_h = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_key_r_after =
-            unsafe { ZwOpenKey(&raw mut kr2_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
-        if st_key_r_after == STATUS_SUCCESS {
-            ZwClose(kr2_h);
-        }
+        let st_key_r_after = open_key_status(&key_open_oa, KEY_QUERY_VALUE);
         revert_system();
 
-        let mut key_sys_check = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_sys_key = unsafe {
-            ZwOpenKey(
-                &raw mut key_sys_check,
-                KEY_SET_VALUE,
-                &raw const key_open_oa,
-            )
-        };
-        if st_sys_key == STATUS_SUCCESS {
-            ZwClose(key_sys_check);
-        }
+        let st_sys_key = open_key_status(&key_open_oa, KEY_SET_VALUE);
         let _ = ZwDeleteKey(key_sys_h);
         ZwClose(key_sys_h);
 
@@ -2719,13 +2707,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: failed to recreate key after delete");
         }
         impersonate_user();
-        let mut kreused_u = nk_ntabi::ob::Handle::NULL;
-        // SAFETY: valid kernel pointers.
-        let st_reused_open =
-            unsafe { ZwOpenKey(&raw mut kreused_u, KEY_SET_VALUE, &raw const key_open_oa) };
-        if st_reused_open == STATUS_SUCCESS {
-            ZwClose(kreused_u);
-        }
+        let st_reused_open = open_key_status(&key_open_oa, KEY_SET_VALUE);
         revert_system();
         let _ = ZwDeleteKey(key_reused_h);
         ZwClose(key_reused_h);
@@ -3126,52 +3108,18 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 return Err("se.acl: failed to create child event in traverse-denied dir");
             }
 
-            let open_exist_oa = OBJECT_ATTRIBUTES {
-                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                RootDirectory: core::ptr::null_mut(),
-                ObjectName: &raw const child_us,
-                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
-                SecurityDescriptor: core::ptr::null_mut(),
-                SecurityQualityOfService: core::ptr::null_mut(),
-            };
-            let missing_w: Vec<u16> = "\\BaseNamedObjects\\NkSeNoTrav\\DoesNotExist"
-                .encode_utf16()
-                .collect();
-            let missing_us = UNICODE_STRING {
-                Length: (missing_w.len() * 2) as u16,
-                MaximumLength: (missing_w.len() * 2) as u16,
-                Buffer: missing_w.as_ptr().cast_mut(),
-            };
-            let open_missing_oa = OBJECT_ATTRIBUTES {
-                ObjectName: &raw const missing_us,
-                ..open_exist_oa
-            };
-
             impersonate_user();
-            let mut h1 = nk_ntabi::ob::Handle::NULL;
-            // SAFETY: valid kernel pointers.
             let st_exist =
-                unsafe { ZwOpenEvent(&raw mut h1, EVENT_QUERY_STATE, &raw const open_exist_oa) };
-            if st_exist == STATUS_SUCCESS {
-                ZwClose(h1);
-            }
-            let mut h2 = nk_ntabi::ob::Handle::NULL;
-            // SAFETY: valid kernel pointers.
-            let st_missing =
-                unsafe { ZwOpenEvent(&raw mut h2, EVENT_QUERY_STATE, &raw const open_missing_oa) };
-            if st_missing == STATUS_SUCCESS {
-                ZwClose(h2);
-            }
+                open_ev_status("\\BaseNamedObjects\\NkSeNoTrav\\Secret", EVENT_QUERY_STATE);
+            let st_missing = open_ev_status(
+                "\\BaseNamedObjects\\NkSeNoTrav\\DoesNotExist",
+                EVENT_QUERY_STATE,
+            );
             revert_system();
 
             // SYSTEM (with `SeChangeNotifyPrivilege`) still reaches the child.
-            let mut h3 = nk_ntabi::ob::Handle::NULL;
-            // SAFETY: valid kernel pointers.
             let st_sys_child =
-                unsafe { ZwOpenEvent(&raw mut h3, EVENT_QUERY_STATE, &raw const open_exist_oa) };
-            if st_sys_child == STATUS_SUCCESS {
-                ZwClose(h3);
-            }
+                open_ev_status("\\BaseNamedObjects\\NkSeNoTrav\\Secret", EVENT_QUERY_STATE);
 
             ZwClose(child_h);
             ZwClose(dir_h);
@@ -3185,6 +3133,498 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             if st_sys_child != STATUS_SUCCESS {
                 return Err("se.acl: SYSTEM could not open child under traverse-denied dir");
             }
+        }
+
+        // ---- 8. Mandatory Integrity Control (MIC) across OB & CM ----
+        {
+            const LABEL_SECURITY_INFORMATION: u32 = 0x0000_0010;
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            const KEY_READ: u32 = 0x0002_0019;
+
+            let hi_nw_sd =
+                nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;HI)")
+                    .map_err(|_| "se.acl: failed to parse HI NW SDDL")?;
+            let hi_nwnr_sd =
+                nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NWNR;;;HI)")
+                    .map_err(|_| "se.acl: failed to parse HI NWNR SDDL")?;
+
+            let nw_h = create_ev_sd("\\BaseNamedObjects\\NkSeMicHiNw", &hi_nw_sd)?;
+            let nwnr_h = match create_ev_sd("\\BaseNamedObjects\\NkSeMicHiNwNr", &hi_nwnr_sd) {
+                Ok(h) => h,
+                Err(e) => {
+                    ZwClose(nw_h);
+                    return Err(e);
+                }
+            };
+
+            let nw_name: Vec<u16> = "\\BaseNamedObjects\\NkSeMicHiNw".encode_utf16().collect();
+            let nw_us = UNICODE_STRING {
+                Length: (nw_name.len() * 2) as u16,
+                MaximumLength: (nw_name.len() * 2) as u16,
+                Buffer: nw_name.as_ptr().cast_mut(),
+            };
+            let nw_open_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const nw_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+
+            // Medium user token vs HI NW event: read passes, write fails, MAXIMUM_ALLOWED strips write.
+            impersonate_user();
+            let st_rd = open_ev_status(
+                "\\BaseNamedObjects\\NkSeMicHiNw",
+                EVENT_QUERY_STATE | SYNCHRONIZE,
+            );
+            let st_wr = open_ev_status("\\BaseNamedObjects\\NkSeMicHiNw", EVENT_MODIFY_STATE);
+            let (st_max, h_max) = open_ev_oa(MAXIMUM_ALLOWED, &nw_open_oa);
+            let max_granted = if st_max == STATUS_SUCCESS {
+                let g = super::with_kernel_rq(|krq| {
+                    crate::object::handle::lookup::<
+                        nk_ntabi::ke::KEVENT,
+                        crate::object::handle::NoAccess,
+                    >(h_max, krq)
+                    .map(|held| held.granted_access())
+                })
+                .unwrap_or(u32::MAX);
+                ZwClose(h_max);
+                g
+            } else {
+                u32::MAX
+            };
+            // Medium user token vs HI NWNR event: read is also blocked by NO_READ_UP.
+            let st_nwnr = open_ev_status("\\BaseNamedObjects\\NkSeMicHiNwNr", EVENT_QUERY_STATE);
+            revert_system();
+
+            ZwClose(nwnr_h);
+            ZwClose(nw_h);
+
+            if st_rd != STATUS_SUCCESS {
+                return Err("se.acl: MIC HI NW blocked Medium read");
+            }
+            if st_wr != STATUS_ACCESS_DENIED {
+                return Err("se.acl: MIC HI NW allowed Medium write");
+            }
+            if st_max != STATUS_SUCCESS
+                || (max_granted & EVENT_QUERY_STATE) == 0
+                || (max_granted & (EVENT_MODIFY_STATE | DELETE)) != 0
+            {
+                return Err("se.acl: MIC HI NW MAXIMUM_ALLOWED failed to strip write right");
+            }
+            if st_nwnr != STATUS_ACCESS_DENIED {
+                return Err("se.acl: MIC HI NWNR allowed Medium read");
+            }
+
+            // Registry key with High NO_WRITE_UP set via NtSetSecurityObject(LABEL_SECURITY_INFORMATION).
+            let key_w: Vec<u16> = "\\Registry\\Machine\\Software\\NkSeMicKey"
+                .encode_utf16()
+                .collect();
+            let key_us = UNICODE_STRING {
+                Length: (key_w.len() * 2) as u16,
+                MaximumLength: (key_w.len() * 2) as u16,
+                Buffer: key_w.as_ptr().cast_mut(),
+            };
+            let key_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;KA;;;WD)")
+                .map_err(|_| "se.acl: failed to parse key Everyone SDDL")?;
+            let key_create_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const key_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: key_dacl_sd.as_ptr().cast_mut().cast(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut key_h = nk_ntabi::ob::Handle::NULL;
+            let mut disp = 0u32;
+            // SAFETY: valid kernel pointers.
+            if unsafe {
+                ZwCreateKey(
+                    &raw mut key_h,
+                    KEY_ALL_ACCESS,
+                    &raw const key_create_oa,
+                    0,
+                    core::ptr::null(),
+                    0,
+                    &raw mut disp,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("se.acl: ZwCreateKey (MIC) failed");
+            }
+            let hi_label_sd = nk_security::sddl::parse("S:(ML;;NW;;;HI)")
+                .map_err(|_| "se.acl: failed to parse HI label SDDL")?;
+            // SAFETY: valid kernel handle and self-relative SD.
+            if unsafe {
+                crate::syscall::nt::NtSetSecurityObject(
+                    key_h,
+                    LABEL_SECURITY_INFORMATION,
+                    hi_label_sd.as_ptr().cast_mut().cast(),
+                )
+            } != STATUS_SUCCESS
+            {
+                ZwClose(key_h);
+                return Err("se.acl: NtSetSecurityObject(LABEL_SECURITY_INFORMATION) failed");
+            }
+            let key_open_oa = OBJECT_ATTRIBUTES {
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                SecurityDescriptor: core::ptr::null_mut(),
+                ..key_create_oa
+            };
+            impersonate_user();
+            let st_krd = open_key_status(&key_open_oa, KEY_READ);
+            let st_kwr = open_key_status(&key_open_oa, KEY_SET_VALUE);
+            revert_system();
+            let _ = ZwDeleteKey(key_h);
+            ZwClose(key_h);
+            if st_krd != STATUS_SUCCESS {
+                return Err("se.acl: MIC HI key blocked Medium read");
+            }
+            if st_kwr != STATUS_ACCESS_DENIED {
+                return Err("se.acl: MIC HI key allowed Medium write");
+            }
+        }
+
+        // ---- 9. AppContainer LowBox tokens, capabilities, parent/child, and SeAccessCheckFromState ----
+        {
+            use nk_ntabi::se::SID_AND_ATTRIBUTES;
+            use nk_security::information::{
+                TOKEN_ACCESS_INFORMATION_CLASS, TOKEN_APP_CONTAINER_NUMBER,
+                TOKEN_APP_CONTAINER_SID, TOKEN_CAPABILITIES, TOKEN_INTEGRITY_LEVEL,
+                TOKEN_IS_APP_CONTAINER, TOKEN_IS_SANDBOXED,
+            };
+
+            let make_lowbox = |src: nk_ntabi::ob::Handle,
+                               pkg: &[u8],
+                               caps: &[SID_AND_ATTRIBUTES]|
+             -> (nk_ntabi::status::NTSTATUS, nk_ntabi::ob::Handle) {
+                let mut h = nk_ntabi::ob::Handle::NULL;
+                let cap_ptr = if caps.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    caps.as_ptr().cast_mut().cast()
+                };
+                // SAFETY: valid kernel pointers.
+                let st = unsafe {
+                    crate::syscall::nt::NtCreateLowBoxToken(
+                        &raw mut h,
+                        src,
+                        0x000F_01FF,
+                        core::ptr::null(),
+                        pkg.as_ptr().cast(),
+                        caps.len() as u32,
+                        cap_ptr,
+                        0,
+                        core::ptr::null(),
+                    )
+                };
+                (st, h)
+            };
+            let query_tok = |tok_h: nk_ntabi::ob::Handle,
+                             class: u32,
+                             buf: &mut [u8]|
+             -> (nk_ntabi::status::NTSTATUS, u32) {
+                let mut rlen = 0u32;
+                let ptr = if buf.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr().cast()
+                };
+                // SAFETY: valid token handle and caller buffer.
+                let st = unsafe {
+                    ZwQueryInformationToken(tok_h, class, ptr, buf.len() as u32, &raw mut rlen)
+                };
+                (st, rlen)
+            };
+            let is_parent_ac = |p: &[u8], c: &[u8]| -> u8 {
+                // SAFETY: valid SID buffers.
+                unsafe {
+                    crate::security::SeIsParentOfChildAppContainer(
+                        p.as_ptr().cast(),
+                        c.as_ptr().cast(),
+                    )
+                }
+            };
+            let cap_check = |tok_h: nk_ntabi::ob::Handle,
+                             name: &str|
+             -> (nk_ntabi::status::NTSTATUS, u8) {
+                let w: Vec<u16> = name.encode_utf16().collect();
+                let us = UNICODE_STRING {
+                    Length: (w.len() * 2) as u16,
+                    MaximumLength: (w.len() * 2) as u16,
+                    Buffer: w.as_ptr().cast_mut(),
+                };
+                let mut has = 0xA5u8;
+                // SAFETY: valid token handle and stack buffers.
+                let st = unsafe {
+                    crate::security::RtlCapabilityCheck(tok_h.as_raw(), &raw const us, &raw mut has)
+                };
+                (st, has)
+            };
+            let check_from_state =
+                |sd_bytes: &[u8], tai_buf: &[u8], access: u32| -> (u8, u32, i32) {
+                    let ev_gm = object::EVENT_TYPE.generic_mapping_copy();
+                    let (mut granted, mut status) = (0u32, 0i32);
+                    // SAFETY: valid SD and TOKEN_ACCESS_INFORMATION buffer.
+                    let ok = unsafe {
+                        SeAccessCheckFromState(
+                            sd_bytes.as_ptr().cast_mut().cast(),
+                            tai_buf.as_ptr().cast(),
+                            core::ptr::null(),
+                            access,
+                            0,
+                            core::ptr::null_mut(),
+                            &raw const ev_gm,
+                            1, // UserMode
+                            &raw mut granted,
+                            &raw mut status,
+                        )
+                    };
+                    (ok, granted, status)
+                };
+
+            let mut h_sys = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: valid kernel pointers.
+            if unsafe {
+                ZwOpenProcessTokenEx(
+                    nk_ntabi::ob::Handle::CURRENT_PROCESS,
+                    0x000F_01FF,
+                    OBJ_KERNEL_HANDLE,
+                    &raw mut h_sys,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("se.acl: ZwOpenProcessTokenEx failed");
+            }
+
+            let parent_pkg = nk_security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70])
+                .expect("valid parent pkg SID");
+            let child_pkg = nk_security::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4])
+                .expect("valid child pkg SID");
+            let other_pkg = nk_security::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70])
+                .expect("valid other pkg SID");
+            let cap_inet = nk_security::Sid::new(15, &[3, 1]).expect("valid internetClient SID");
+
+            if is_parent_ac(parent_pkg.as_slice(), child_pkg.as_slice()) != 1
+                || is_parent_ac(child_pkg.as_slice(), parent_pkg.as_slice()) != 0
+                || is_parent_ac(other_pkg.as_slice(), child_pkg.as_slice()) != 0
+            {
+                ZwClose(h_sys);
+                return Err("se.acl: SeIsParentOfChildAppContainer mismatch");
+            }
+
+            // NtCreateLowBoxToken rejects non-capability SIDs.
+            let bad_cap = [SID_AND_ATTRIBUTES {
+                Sid: nk_security::token::LOCAL_SYSTEM.as_ptr().cast_mut().cast(),
+                Attributes: nk_security::token::SE_GROUP_ENABLED,
+            }];
+            let (st_bad_cap, h_bad) = make_lowbox(h_sys, parent_pkg.as_slice(), &bad_cap);
+            if st_bad_cap != STATUS_INVALID_PARAMETER {
+                if st_bad_cap == STATUS_SUCCESS {
+                    ZwClose(h_bad);
+                }
+                ZwClose(h_sys);
+                return Err("se.acl: NtCreateLowBoxToken accepted non-capability SID");
+            }
+
+            let good_cap = [SID_AND_ATTRIBUTES {
+                Sid: cap_inet.as_ptr().cast_mut().cast(),
+                Attributes: nk_security::token::SE_GROUP_ENABLED,
+            }];
+            let (st_ac, h_ac) = make_lowbox(h_sys, parent_pkg.as_slice(), &good_cap);
+            if st_ac != STATUS_SUCCESS {
+                ZwClose(h_sys);
+                return Err("se.acl: NtCreateLowBoxToken with capability failed");
+            }
+            let (st_child, h_child) = make_lowbox(h_sys, child_pkg.as_slice(), &[]);
+            let (st_other, h_other) = make_lowbox(h_sys, other_pkg.as_slice(), &[]);
+            if st_child != STATUS_SUCCESS || st_other != STATUS_SUCCESS {
+                if st_child == STATUS_SUCCESS {
+                    ZwClose(h_child);
+                }
+                if st_other == STATUS_SUCCESS {
+                    ZwClose(h_other);
+                }
+                ZwClose(h_ac);
+                ZwClose(h_sys);
+                return Err("se.acl: child/other NtCreateLowBoxToken failed");
+            }
+
+            for (class, err_msg) in [
+                (TOKEN_IS_APP_CONTAINER, "se.acl: TokenIsAppContainer != 1"),
+                (TOKEN_IS_SANDBOXED, "se.acl: TokenIsSandboxed != 1"),
+                (
+                    TOKEN_APP_CONTAINER_NUMBER,
+                    "se.acl: TokenAppContainerNumber == 0",
+                ),
+            ] {
+                let mut u32_buf = [0u8; 4];
+                let (st_q, _) = query_tok(h_ac, class, &mut u32_buf);
+                if st_q != STATUS_SUCCESS || u32::from_le_bytes(u32_buf) == 0 {
+                    ZwClose(h_other);
+                    ZwClose(h_child);
+                    ZwClose(h_ac);
+                    ZwClose(h_sys);
+                    return Err(err_msg);
+                }
+            }
+            let mut il_buf = [0u8; 64];
+            let (st_il, _) = query_tok(h_ac, TOKEN_INTEGRITY_LEVEL, &mut il_buf);
+            let il_ptr = usize::from_le_bytes(il_buf[0..8].try_into().unwrap());
+            let il_off = il_ptr.wrapping_sub(il_buf.as_ptr().addr());
+            let il_rid = if st_il == STATUS_SUCCESS && il_off + 12 <= il_buf.len() {
+                u32::from_le_bytes(il_buf[il_off + 8..il_off + 12].try_into().unwrap())
+            } else {
+                u32::MAX
+            };
+            let mut caps_buf = [0u8; 128];
+            let (st_caps, _) = query_tok(h_ac, TOKEN_CAPABILITIES, &mut caps_buf);
+            let caps_count = u32::from_le_bytes(caps_buf[0..4].try_into().unwrap());
+            let mut pkg_buf = [0u8; 128];
+            let (st_pkg, _) = query_tok(h_ac, TOKEN_APP_CONTAINER_SID, &mut pkg_buf);
+            let pkg_out_ptr = usize::from_le_bytes(pkg_buf[0..8].try_into().unwrap());
+            if il_rid != nk_security::token::SECURITY_MANDATORY_LOW_RID
+                || st_caps != STATUS_SUCCESS
+                || caps_count != 1
+                || st_pkg != STATUS_SUCCESS
+                || pkg_out_ptr == 0
+            {
+                ZwClose(h_other);
+                ZwClose(h_child);
+                ZwClose(h_ac);
+                ZwClose(h_sys);
+                return Err("se.acl: LowBox token IL/capabilities/package query mismatch");
+            }
+
+            if cap_check(h_ac, "internetClient") != (STATUS_SUCCESS, 1)
+                || cap_check(h_ac, "privateNetworkClientServer") != (STATUS_SUCCESS, 0)
+                || cap_check(h_sys, "privateNetworkClientServer") != (STATUS_SUCCESS, 1)
+            {
+                ZwClose(h_other);
+                ZwClose(h_child);
+                ZwClose(h_ac);
+                ZwClose(h_sys);
+                return Err("se.acl: RtlCapabilityCheck mismatch");
+            }
+
+            let sd_wd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;WD)S:(ML;;NW;;;LW)")
+                .map_err(|_| "se.acl: sd_wd parse failed")?;
+            let sd_ac = nk_security::sddl::parse(
+                "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000001;;;AC)S:(ML;;NW;;;LW)",
+            )
+            .map_err(|_| "se.acl: sd_ac parse failed")?;
+            let sd_cap = nk_security::sddl::parse(
+                "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000003;;;S-1-15-3-1)S:(ML;;NW;;;LW)",
+            )
+            .map_err(|_| "se.acl: sd_cap parse failed")?;
+            let sd_par = nk_security::sddl::parse(
+                "O:SYG:SYD:(A;;0x001F0003;;;WD)(A;;0x00000003;;;S-1-15-2-10-20-30-40-50-60-70)S:(ML;;NW;;;LW)",
+            )
+            .map_err(|_| "se.acl: sd_par parse failed")?;
+
+            let try_open_as = |tok_h: nk_ntabi::ob::Handle,
+                               name_str: &str,
+                               access: u32|
+             -> Result<nk_ntabi::status::NTSTATUS, &'static str> {
+                let tok_ref =
+                    crate::object::handle::reference(tok_h.as_u64(), Some(&object::TOKEN_TYPE))
+                        .and_then(|r| {
+                            r.downcast::<TokenBody>()
+                                .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)
+                        })
+                        .map_err(|_| "se.acl: failed to ref AC token")?;
+                // SAFETY: `cur_thread` is current thread.
+                crate::security::impersonate::set(
+                    unsafe { &*cur_thread },
+                    Some(crate::security::impersonate::Worn {
+                        token: tok_ref,
+                        level: SECURITY_IMPERSONATION,
+                        effective_only: false,
+                        copy_on_open: false,
+                    }),
+                );
+                let st = open_ev_status(name_str, access);
+                revert_system();
+                Ok(st)
+            };
+
+            let ev_wd = create_ev_sd("\\BaseNamedObjects\\NkSeAcWd", &sd_wd);
+            let ev_ac = create_ev_sd("\\BaseNamedObjects\\NkSeAcAllPkg", &sd_ac);
+            let ev_cap = create_ev_sd("\\BaseNamedObjects\\NkSeAcCap", &sd_cap);
+            let ev_par = create_ev_sd("\\BaseNamedObjects\\NkSeAcPar", &sd_par);
+
+            let ac_verdict: Result<(), &'static str> = (|| {
+                let _ = ev_wd?;
+                let _ = ev_ac?;
+                let _ = ev_cap?;
+                let _ = ev_par?;
+                if try_open_as(h_ac, "\\BaseNamedObjects\\NkSeAcWd", EVENT_QUERY_STATE)?
+                    != STATUS_ACCESS_DENIED
+                {
+                    return Err("se.acl: AppContainer opened WD-only event");
+                }
+                if try_open_as(h_ac, "\\BaseNamedObjects\\NkSeAcAllPkg", EVENT_QUERY_STATE)?
+                    != STATUS_SUCCESS
+                {
+                    return Err("se.acl: AppContainer denied AC-allowed read");
+                }
+                if try_open_as(h_ac, "\\BaseNamedObjects\\NkSeAcAllPkg", EVENT_MODIFY_STATE)?
+                    != STATUS_ACCESS_DENIED
+                {
+                    return Err("se.acl: AppContainer allowed AC-ungranted write");
+                }
+                if try_open_as(h_ac, "\\BaseNamedObjects\\NkSeAcCap", EVENT_MODIFY_STATE)?
+                    != STATUS_SUCCESS
+                {
+                    return Err("se.acl: AppContainer denied granted capability SID");
+                }
+                if try_open_as(h_child, "\\BaseNamedObjects\\NkSeAcCap", EVENT_MODIFY_STATE)?
+                    != STATUS_ACCESS_DENIED
+                {
+                    return Err("se.acl: child AppContainer allowed ungranted capability SID");
+                }
+                if try_open_as(h_child, "\\BaseNamedObjects\\NkSeAcPar", EVENT_MODIFY_STATE)?
+                    != STATUS_SUCCESS
+                {
+                    return Err("se.acl: child AppContainer denied parent package SID");
+                }
+                if try_open_as(h_other, "\\BaseNamedObjects\\NkSeAcPar", EVENT_MODIFY_STATE)?
+                    != STATUS_ACCESS_DENIED
+                {
+                    return Err("se.acl: unrelated AppContainer allowed parent package SID");
+                }
+
+                let (_, tai_len) = query_tok(h_ac, TOKEN_ACCESS_INFORMATION_CLASS, &mut []);
+                if tai_len == 0 {
+                    return Err("se.acl: TokenAccessInformation returned zero length");
+                }
+                let mut tai_buf = alloc::vec![0u8; tai_len as usize];
+                let (st_tai, _) = query_tok(h_ac, TOKEN_ACCESS_INFORMATION_CLASS, &mut tai_buf);
+                if st_tai != STATUS_SUCCESS {
+                    return Err("se.acl: ZwQueryInformationToken(TokenAccessInformation) failed");
+                }
+                let (ok_wd, _, status_wd) = check_from_state(&sd_wd, &tai_buf, EVENT_QUERY_STATE);
+                let (ok_cap, granted_cap, status_cap) =
+                    check_from_state(&sd_cap, &tai_buf, EVENT_MODIFY_STATE);
+                if ok_wd != 0 || status_wd != STATUS_ACCESS_DENIED {
+                    return Err("se.acl: SeAccessCheckFromState allowed AC on WD-only SD");
+                }
+                if ok_cap == 0 || status_cap != STATUS_SUCCESS || granted_cap != EVENT_MODIFY_STATE
+                {
+                    return Err("se.acl: SeAccessCheckFromState denied AC on capability SD");
+                }
+                Ok(())
+            })();
+
+            for h in [ev_par, ev_cap, ev_ac, ev_wd].into_iter().flatten() {
+                ZwClose(h);
+            }
+            ZwClose(h_other);
+            ZwClose(h_child);
+            ZwClose(h_ac);
+            ZwClose(h_sys);
+            ac_verdict?;
         }
         Ok(())
     })();

@@ -450,6 +450,7 @@ pub const OWNER_SECURITY_INFORMATION: u32 = 1;
 pub const GROUP_SECURITY_INFORMATION: u32 = 2;
 pub const DACL_SECURITY_INFORMATION: u32 = 4;
 pub const SACL_SECURITY_INFORMATION: u32 = 8;
+pub const LABEL_SECURITY_INFORMATION: u32 = 0x10;
 
 /// What is wrong with a descriptor's parts, as the status Windows gives
 /// for it.
@@ -545,7 +546,10 @@ impl<'a> Parts<'a> {
         if take(DACL_SECURITY_INFORMATION, dacl_bits) {
             merged.dacl = new.dacl;
         }
-        if take(SACL_SECURITY_INFORMATION, sacl_bits) {
+        if take(
+            SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+            sacl_bits,
+        ) {
             merged.sacl = new.sacl;
         }
         merged

@@ -304,7 +304,7 @@ impl Copies {
         const PART_BITS: [u32; 4] = [
             nk_security::OWNER_SECURITY_INFORMATION,
             nk_security::GROUP_SECURITY_INFORMATION,
-            nk_security::SACL_SECURITY_INFORMATION,
+            nk_security::SACL_SECURITY_INFORMATION | nk_security::LABEL_SECURITY_INFORMATION,
             nk_security::DACL_SECURITY_INFORMATION,
         ];
         // SAFETY: `sd` points to a readable security descriptor header.
@@ -1160,22 +1160,65 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
     STATUS_SUCCESS
 }
 
+/// Check whether `token_handle` (or the current thread/process subject token
+/// when null) grants the named capability `capability_name`.
+///
+/// Non-AppContainer tokens (SYSTEM/standard desktop) grant capabilities
+/// (`Ok(true)`); AppContainer tokens derive `(group_sid, capability_sid)` via
+/// `nk_security::capability::derive` and require an enabled matching capability
+/// or group SID.
+pub(crate) fn check_token_capability(
+    token_handle: nk_ntabi::ob::Handle,
+    capability_name: &[u16],
+    rq: &crate::syscall::capture::Requestor<'_>,
+) -> Result<bool, NTSTATUS> {
+    if capability_name.is_empty() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let tok = if token_handle.is_null() {
+        let subject = token::SubjectContext::capture();
+        subject.effective().ok_or(STATUS_NO_TOKEN)?.snapshot()
+    } else {
+        zwtoken::lookup_token::<token::TokenQuery>(token_handle, rq)?.snapshot()
+    };
+    if !tok.is_appcontainer {
+        return Ok(true);
+    }
+    let upper: Vec<u16> = capability_name
+        .iter()
+        .copied()
+        .map(nk_rtl::upcase::upcase_char)
+        .collect();
+    let (group_sid, cap_sid) = nk_security::capability::derive(&upper);
+    Ok(tok.has_capability(&cap_sid) || tok.has_sid(&group_sid, false))
+}
+
 /// `RtlCapabilityCheck`: check whether `token_handle` grants `capability_name`.
-/// Non-AppContainer System/admin tokens grant capabilities (`TRUE`).
+/// Non-AppContainer tokens grant capabilities (`TRUE`); AppContainer tokens
+/// are checked against their capability and group SIDs.
 ///
 /// # Safety
 /// `capability_name` is a readable `UNICODE_STRING`; `has_capability` is writable.
 pub(crate) unsafe extern "C" fn RtlCapabilityCheck(
-    _token_handle: *mut c_void,
+    token_handle: *mut c_void,
     capability_name: *const nk_ntabi::io::UNICODE_STRING,
     has_capability: *mut u8,
 ) -> NTSTATUS {
     if capability_name.is_null() || has_capability.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe { has_capability.write(1) };
-    STATUS_SUCCESS
+    // SAFETY: caller guarantees `capability_name` points to a readable `UNICODE_STRING`.
+    let name = unsafe { crate::rtl::copy_unicode(capability_name) };
+    // SAFETY: `RtlCapabilityCheck` is a kernel-mode driver export.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let (val, st) =
+        match check_token_capability(nk_ntabi::ob::Handle::from_raw(token_handle), &name, &rq) {
+            Ok(has) => (u8::from(has), STATUS_SUCCESS),
+            Err(st) => (0, st),
+        };
+    // SAFETY: caller guarantees `has_capability` is writable.
+    unsafe { has_capability.write(val) };
+    st
 }
 
 /// [`RtlValidRelativeSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlvalidrelativesecuritydescriptor):
@@ -2109,6 +2152,23 @@ pub(crate) fn set_security_object(
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
         }
     }
+    if rq.is_user()
+        && (information & LABEL_SECURITY_INFORMATION) != 0
+        && let Some(sacl) = captured.parts().sacl()
+    {
+        let tok = token::snapshot_current_effective();
+        let caller_il = tok.as_ref().map_or(0, |t| t.effective_integrity_level());
+        let can_relabel = tok
+            .as_ref()
+            .is_some_and(|t| t.privilege_enabled(nk_security::token::SE_RELABEL_PRIVILEGE));
+        if !can_relabel
+            && nk_security::acl::aces(sacl)
+                .filter_map(|a| a.mandatory_label())
+                .any(|(_, rid)| rid > caller_il)
+        {
+            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+        }
+    }
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let st = crate::kcore::seh::drop_on_unwind(kblock, |kblock| {
@@ -2165,16 +2225,15 @@ pub(crate) unsafe fn merge_sd_block(
     new: &Copies,
     information: u32,
 ) -> Option<*mut u8> {
-    // SAFETY: per the contract.
-    unsafe {
-        let old = if old.is_null() {
-            Copies::empty()
-        } else {
-            Copies::of(old)?
-        };
-        Copies::block(&old.parts().replaced(&new.parts(), information))
-            .map(pool::PoolBlock::into_raw)
-    }
+    let old = if old.is_null() {
+        Copies::empty()
+    } else {
+        // SAFETY: `old` is a live self-relative security descriptor per caller contract.
+        unsafe { Copies::of(old) }?
+    };
+    let bytes =
+        nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information).ok()?;
+    Copies::block(&nk_security::parse_relative(&bytes)?).map(pool::PoolBlock::into_raw)
 }
 
 /// Default `SET_SECURITY_DESCRIPTOR` implementation for objects backed by the
@@ -2203,20 +2262,11 @@ pub(crate) unsafe fn set_default_object_security(
                 None => return Err(STATUS_INSUFFICIENT_RESOURCES),
             },
         };
-        let parts = old.parts().replaced(&new.parts(), information);
-        let needed = parts.relative_length();
-        match crate::rt::try_vec_with_capacity::<u8>(needed) {
-            Ok(mut buf) => {
-                buf.resize(needed, 0);
-                parts.write_relative(&mut buf).ok().map(|_| buf)
-            }
-            Err(_) => None,
-        }
+        nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information)
+            .map_err(|_| STATUS_INVALID_ACL)?
     };
     drop(old_ref);
-    let Some(bytes) = merged else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
+    let bytes = merged;
     // SAFETY: `body` is a live referenced object.
     if !unsafe { crate::object::security::set(body, &bytes) } {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -2707,12 +2757,33 @@ pub(crate) unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescr
     STATUS_SUCCESS
 }
 
-/// `SeIsParentOfChildAppContainer`: NK has no AppContainer hierarchy; returns 0.
-pub(crate) extern "C" fn SeIsParentOfChildAppContainer(
-    _parent_sid: *const c_void,
-    _child_sid: *const c_void,
+/// `SeIsParentOfChildAppContainer`: returns `1` when `child_sid` is a valid
+/// child AppContainer SID (`S-1-15-2-a-b-c-d-e-f-g-c1-c2-c3-c4`) whose parent
+/// package SID equals `parent_sid`, and `0` otherwise.
+///
+/// # Safety
+/// `parent_sid` and `child_sid` are null or point to readable SIDs.
+pub(crate) unsafe extern "C" fn SeIsParentOfChildAppContainer(
+    parent_sid: *const c_void,
+    child_sid: *const c_void,
 ) -> u8 {
-    0
+    if parent_sid.is_null() || child_sid.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `parent_sid` points to a readable SID.
+    let Some((parent_bytes, parent_len)) = (unsafe { sid::copy(parent_sid.cast()) }) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `child_sid` points to a readable SID.
+    let Some((child_bytes, child_len)) = (unsafe { sid::copy(child_sid.cast()) }) else {
+        return 0;
+    };
+    let Some((expected_parent, expected_len)) =
+        nk_security::sid::app_container_parent(&child_bytes[..child_len])
+    else {
+        return 0;
+    };
+    u8::from(parent_bytes[..parent_len] == expected_parent[..expected_len])
 }
 
 /// `SePrivilegeObjectAuditAlarm`: security audit logging no-op.

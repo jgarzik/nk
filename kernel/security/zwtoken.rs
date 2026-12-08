@@ -578,7 +578,7 @@ pub(crate) fn create_token<'s>(
         capture::Unsupported::absent(),
         capture::Unsupported::absent(),
         capture::Unsupported::absent(),
-        capture::Unsupported::absent(),
+        UserIn::null(rq),
         owner,
         primary_group,
         default_dacl,
@@ -602,7 +602,7 @@ pub(crate) fn create_token_ex<'s>(
     user_attributes: capture::Unsupported,
     device_attributes: capture::Unsupported,
     device_groups: capture::Unsupported,
-    mandatory_policy: capture::Unsupported,
+    mandatory_policy: UserIn<'s, u32>,
     owner: UserInBuf<'s>,
     primary_group: UserInBuf<'s>,
     default_dacl: UserInBuf<'s>,
@@ -612,7 +612,11 @@ pub(crate) fn create_token_ex<'s>(
     user_attributes.reject_if_present()?;
     device_attributes.reject_if_present()?;
     device_groups.reject_if_present()?;
-    mandatory_policy.reject_if_present()?;
+    let captured_mandatory_policy = match mandatory_policy.read_opt()? {
+        Some(policy) if (policy & !3) == 0 => policy,
+        Some(_) => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
+        None => nk_security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+    };
     if token_handle.is_null()
         || authentication_id.is_null()
         || expiration_time.is_null()
@@ -720,7 +724,7 @@ pub(crate) fn create_token_ex<'s>(
         restricted: false,
         write_restricted: false,
         origin: 0,
-        mandatory_policy: 1,
+        mandatory_policy: captured_mandatory_policy,
         ui_access: 0,
         virtualization_allowed: 0,
         virtualization_enabled: 0,
@@ -781,6 +785,16 @@ pub(crate) fn create_token_ex<'s>(
     open_created(rq, &new_body, grant, oa_attrs, token_handle)
 }
 
+/// Validate that `sid` is a Windows AppContainer capability SID (`S-1-15-3-*`).
+fn is_capability_sid(sid: &nk_security::Sid) -> bool {
+    let b = sid.as_slice();
+    b.len() >= 16
+        && b[0] == 1
+        && b[1] >= 2
+        && b[2..8] == [0, 0, 0, 0, 0, 15]
+        && u32::from_le_bytes([b[8], b[9], b[10], b[11]]) == 3
+}
+
 /// `NtCreateLowBoxToken`: create a LowBox / AppContainer duplicate of
 /// `existing_token_handle`.
 #[allow(clippy::too_many_arguments)]
@@ -792,19 +806,46 @@ pub(crate) fn create_low_box_token(
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     package_sid: UserSelfDelimited<'_>,
     capability_count: u32,
-    capabilities: capture::Unsupported,
+    capabilities: UserInBuf<'_>,
     _handle_count: u32,
     handles: UserIn<'_, Handle>,
 ) -> NtResult {
+    const MAX_CAPABILITIES: u32 = 256;
     handles.ignore("NtCreateLowBoxToken handle list is not retained on NK tokens");
-    if capability_count != 0 {
-        capabilities.reject_if_present()?;
-    } else {
-        capabilities.ignore("capability_count is zero");
-    }
-    if token_handle.is_null() {
+    if capability_count > MAX_CAPABILITIES {
+        capabilities.ignore("capability_count exceeds maximum");
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
+    if token_handle.is_null() {
+        capabilities.ignore("null token_handle output");
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let captured_caps = if capability_count == 0 {
+        capabilities.ignore("capability_count is zero");
+        alloc::vec::Vec::new()
+    } else {
+        if capabilities.is_null() {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        }
+        let entries =
+            capabilities.capture_array::<SID_AND_ATTRIBUTES>(capability_count as usize)?;
+        let mut out = crate::rt::try_vec_with_capacity(entries.len())?;
+        for entry in entries {
+            let sid = entry
+                .nested_user_self_delimited(fields::SID_AND_ATTRIBUTES_SID)
+                .capture_sid()?;
+            if !is_capability_sid(&sid) {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            let attrs = nk_security::token::SE_GROUP_ENABLED
+                | (entry.Attributes & nk_security::token::SE_GROUP_USE_FOR_DENY_ONLY);
+            out.push(nk_security::token::SidAndAttributes {
+                sid,
+                attributes: attrs,
+            });
+        }
+        out
+    };
     let tok_ref = lookup_token::<TokenDuplicate>(existing_token_handle, rq)?;
     let granted = tok_ref.granted_access();
     let oa = object_attributes.capture_oa()?;
@@ -828,7 +869,12 @@ pub(crate) fn create_low_box_token(
             _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
         }
         copy.is_appcontainer = true;
+        copy.appcontainer_number = token::allocate_appcontainer_number();
         copy.package_sid = Some(pkg);
+        copy.capabilities = captured_caps;
+        if copy.effective_integrity_level() > nk_security::token::SECURITY_MANDATORY_LOW_RID {
+            copy.set_integrity_level(nk_security::token::SECURITY_MANDATORY_LOW_RID);
+        }
         for g in &mut copy.groups {
             if g.sid.as_slice() == nk_security::token::ADMINISTRATORS
                 || g.sid.as_slice() == nk_security::token::LOCAL_SYSTEM
@@ -841,6 +887,8 @@ pub(crate) fn create_low_box_token(
         }
         copy.privileges
             .retain(|p| matches!(p.luid, 19 | 23 | 25 | 33 | 34));
+    } else if !captured_caps.is_empty() {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let new_body = token::create(copy).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     if let Some(ref sd_bytes) = sd

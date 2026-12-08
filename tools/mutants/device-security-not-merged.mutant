@@ -5,5 +5,5 @@
 scenario: x86_64
 fails: se.device
 file: kernel/security/mod.rs
-replace:         Copies::block(&old.parts().replaced(&new.parts(), information))
-with:         Copies::block(&new.parts().replaced(&old.parts(), 0))
+replace:         nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information).ok()?;
+with:         nk_security::descriptor::replaced_relative(&new.parts(), &old.parts(), 0).ok()?;

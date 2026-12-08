@@ -2650,7 +2650,7 @@ register_services! {
         user_attributes: Unsupported,
         device_attributes: Unsupported,
         device_groups: Unsupported,
-        mandatory_policy: Unsupported,
+        mandatory_policy: UserIn<'_, u32>,
         owner: UserInBuf<'_>[8],
         primary_group: UserInBuf<'_>[8],
         default_dacl: UserInBuf<'_>[8],
@@ -2663,7 +2663,7 @@ register_services! {
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         package_sid: UserSelfDelimited<'_>,
         capability_count: u32,
-        capabilities: Unsupported,
+        capabilities: UserInBuf<'_>[(capability_count.min(256) as usize) * core::mem::size_of::<nk_ntabi::se::SID_AND_ATTRIBUTES>()],
         handle_count: u32,
         handles: UserIn<'_, Handle>,
     );

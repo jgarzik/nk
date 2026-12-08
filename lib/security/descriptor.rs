@@ -51,12 +51,13 @@
 //! [Set]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo
 
 use crate::access::GenericMapping;
-use crate::acl::applied;
+use crate::acl::{SYSTEM_MANDATORY_LABEL_ACE, aces, applied, build};
 use crate::{
-    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, Parts,
-    SACL_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED,
-    SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_GROUP_DEFAULTED, SE_OWNER_DEFAULTED,
-    SE_SACL_AUTO_INHERITED, SE_SACL_DEFAULTED, SE_SACL_PRESENT, SE_SACL_PROTECTED, parse_relative,
+    ACL_REVISION, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, Parts, SACL_SECURITY_INFORMATION,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PRESENT,
+    SE_DACL_PROTECTED, SE_GROUP_DEFAULTED, SE_OWNER_DEFAULTED, SE_SACL_AUTO_INHERITED,
+    SE_SACL_DEFAULTED, SE_SACL_PRESENT, SE_SACL_PROTECTED, acl_used, parse_relative,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -90,6 +91,78 @@ pub fn query_security(
         .map(|object| object.present().selected(information))
         .unwrap_or_default()
         .write_queried(out)
+}
+
+/// Merge `SYSTEM_MANDATORY_LABEL_ACE` entries from `new_sacl` into `old_sacl`
+/// (`LABEL_SECURITY_INFORMATION` without `SACL_SECURITY_INFORMATION`),
+/// preserving any non-label audit/alarm ACEs already present in `old_sacl`.
+/// Returns `Ok(None)` when the merged SACL would contain zero ACEs and `old_sacl`
+/// had no non-label ACEs.
+pub fn merge_label_sacl(
+    old_sacl: Option<&[u8]>,
+    new_sacl: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, SetError> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut revision = ACL_REVISION;
+    if let Some(old) = old_sacl
+        && acl_used(old).is_some()
+    {
+        revision = revision.max(old[0]);
+        for ace in aces(old) {
+            if ace.kind != SYSTEM_MANDATORY_LABEL_ACE {
+                entries.push(ace.bytes.to_vec());
+            }
+        }
+    }
+    if let Some(new) = new_sacl {
+        if acl_used(new).is_none() {
+            return Err(SetError::InvalidAcl);
+        }
+        revision = revision.max(new[0]);
+        for ace in aces(new) {
+            if ace.kind == SYSTEM_MANDATORY_LABEL_ACE {
+                entries.push(ace.bytes.to_vec());
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    build(revision, &entries)
+        .map(Some)
+        .ok_or(SetError::InvalidAcl)
+}
+
+/// Replace the parts of `old` named by `information` with those of `new`
+/// (merging only `SYSTEM_MANDATORY_LABEL_ACE` entries when
+/// `LABEL_SECURITY_INFORMATION` is set without `SACL_SECURITY_INFORMATION`)
+/// and encode the result as a self-relative security descriptor.
+pub fn replaced_relative(
+    old: &Parts<'_>,
+    new: &Parts<'_>,
+    information: u32,
+) -> Result<Vec<u8>, SetError> {
+    let label_only = (information & LABEL_SECURITY_INFORMATION) != 0
+        && (information & SACL_SECURITY_INFORMATION) == 0;
+    let label_sacl = if label_only {
+        merge_label_sacl(old.sacl, new.sacl)?
+    } else {
+        None
+    };
+    let mut parts = old.replaced(new, information);
+    if label_only {
+        if let Some(ref sacl_bytes) = label_sacl {
+            parts.sacl = Some(sacl_bytes.as_slice());
+            parts.control |= SE_SACL_PRESENT;
+        } else {
+            parts.sacl = None;
+            parts.control &= !(SE_SACL_PRESENT | SE_SACL_DEFAULTED);
+        }
+    }
+    let mut block = vec![0; parts.relative_length()];
+    let written = parts.write_relative(&mut block);
+    debug_assert_eq!(written, Ok(block.len()));
+    Ok(block)
 }
 
 /// `SeSetSecurityDescriptorInfo`: the descriptor `object` (a
@@ -129,7 +202,13 @@ pub fn set_security(
             .transpose()
     };
     let new_dacl = mapped(new.dacl.filter(|_| named(DACL_SECURITY_INFORMATION)))?;
-    let new_sacl = mapped(new.sacl.filter(|_| named(SACL_SECURITY_INFORMATION)))?;
+    let new_sacl = if named(SACL_SECURITY_INFORMATION) {
+        mapped(new.sacl)?
+    } else if named(LABEL_SECURITY_INFORMATION) {
+        merge_label_sacl(old.sacl, new.sacl)?
+    } else {
+        None
+    };
     let (dacl, dacl_bits) = if named(DACL_SECURITY_INFORMATION) {
         const INHERITS: u16 = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
         let inherited = if new.control & INHERITS == INHERITS {
@@ -150,6 +229,13 @@ pub fn set_security(
         if named(SACL_SECURITY_INFORMATION) {
             let bits = new.control & LIST | old.control & INHERITANCE;
             (new_sacl.as_deref(), bits)
+        } else if named(LABEL_SECURITY_INFORMATION) {
+            let present = if new_sacl.is_some() {
+                SE_SACL_PRESENT
+            } else {
+                0
+            };
+            (new_sacl.as_deref(), present | (old.control & INHERITANCE))
         } else {
             (old.sacl, old.control & (LIST | INHERITANCE))
         }
@@ -599,5 +685,56 @@ mod tests {
             );
         }
         assert_eq!(set_security(Some(&object), &new, 0, &MAPPING), Ok(object));
+    }
+
+    #[test]
+    fn label_security_information_merges_without_dropping_audit_aces() {
+        use crate::acl::{SYSTEM_AUDIT_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP};
+        use crate::token::{HIGH_LABEL, LOW_LABEL};
+
+        let audit_ace = entry(SYSTEM_AUDIT_ACE, 0, 1, &WORLD);
+        let low_ml = entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            &LOW_LABEL,
+        );
+        let old_sacl = list(&[audit_ace.clone(), low_ml]);
+        let object = block(&Parts {
+            control: SE_SACL_PRESENT,
+            owner: Some(&LOCAL_SYSTEM),
+            group: Some(&LOCAL_SYSTEM),
+            sacl: Some(&old_sacl),
+            dacl: None,
+        });
+
+        let high_ml = entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            &HIGH_LABEL,
+        );
+        let new_sacl = list(&[high_ml]);
+        let mod_parts = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&new_sacl),
+            ..Parts::default()
+        };
+        let updated = set_security(
+            Some(&object),
+            &mod_parts,
+            LABEL_SECURITY_INFORMATION,
+            &MAPPING,
+        )
+        .unwrap();
+        let parsed = parse_relative(&updated).unwrap();
+        assert_ne!(parsed.control & SE_SACL_PRESENT, 0);
+        let got_aces: Vec<_> = aces(parsed.sacl.unwrap()).collect();
+        assert_eq!(got_aces.len(), 2);
+        assert_eq!(got_aces[0].kind, SYSTEM_AUDIT_ACE);
+        assert_eq!(
+            got_aces[1].mandatory_label(),
+            Some((SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, 0x3000))
+        );
     }
 }
