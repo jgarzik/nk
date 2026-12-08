@@ -2114,6 +2114,7 @@ mod embedded_tests {
         static ALERTS: AtomicU64 = AtomicU64::new(0);
         static SIGNALS: AtomicU64 = AtomicU64::new(0);
         static SETS: AtomicU64 = AtomicU64::new(0);
+        static SETTER_STOP: AtomicBool = AtomicBool::new(false);
         fn count(status: u32) {
             match status {
                 STATUS_ALERTED => ALERTS.fetch_add(1, Ordering::Relaxed),
@@ -2136,7 +2137,7 @@ mod embedded_tests {
             }
         }
         fn setter(_: usize) {
-            while !STOP.load(Ordering::Acquire) {
+            while !SETTER_STOP.load(Ordering::Acquire) {
                 if set(&EVENT) == 0 {
                     SETS.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2146,6 +2147,7 @@ mod embedded_tests {
         let before = thread::count();
         init_event(&EVENT, true, false);
         STOP.store(false, Ordering::Release);
+        SETTER_STOP.store(false, Ordering::Release);
         for counter in [&ALERTS, &SIGNALS, &SETS] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -2166,9 +2168,13 @@ mod embedded_tests {
             }
             thread::yield_now();
         }
-        STOP.store(true, Ordering::Release);
+        // Stop `setter` and wait for it to exit BEFORE stopping `waiter`, so
+        // `setter` cannot signal `EVENT` after `waiter`'s final non-blocking
+        // drain returns `STATUS_TIMEOUT`.
+        SETTER_STOP.store(true, Ordering::Release);
         // SAFETY: `helper` is a referenced thread owned by this test.
         unsafe { wait(Some(helper.cast()), None) };
+        STOP.store(true, Ordering::Release);
         // SAFETY: `target` is a referenced thread owned by this test.
         unsafe { wait(Some(target.cast()), None) };
         // SAFETY: releasing the test's reference to `helper`.
