@@ -1848,7 +1848,7 @@ register_services! {
         data: Unsupported,
     );
     typed Partial, NtTraceEvent => crate::tracing::trace::trace_event, ZwTraceEvent(
-        trace_handle: UserVa,
+        trace_handle: Handle,
         flags: u32,
         field_size: u32,
         fields: UserInBuf<'_>[field_size as usize],

@@ -13,13 +13,24 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ntabi::ke::KEVENT;
-use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_WMI_INSTANCE_NOT_FOUND,
+use nk_ntabi::etw::{
+    ETW_ENABLE_NOTIFICATION_PACKET, ETW_EVENT_HEADER, ETW_LAST_ENABLE_INFO,
+    ETW_NOTIFICATION_HEADER, ETW_REALTIME_CONNECT_CONTEXT, ETW_REGISTER_GUID,
+    ETW_REGISTER_GUID_INPUT, ETW_TRACE_ENABLE_INFO, ETW_TRACE_EVENT_INPUT, EVENT_DATA_DESCRIPTOR,
+    GUID, WMI_BUFFER_HEADER, WMI_LOGGER_INFORMATION,
 };
+use nk_ntabi::io::UNICODE_STRING64;
+use nk_ntabi::ke::KEVENT;
+use nk_ntabi::ob::Handle;
+use nk_ntabi::status::{
+    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED, STATUS_ALREADY_REGISTERED,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
+    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
+    STATUS_WMI_INSTANCE_NOT_FOUND,
+};
+use nk_pod::{FromBytes, IntoBytes};
 
 /// Maximum concurrent ETW trace sessions (Windows default: 64, IDs `1..=63`).
 const MAX_SESSIONS: usize = 64;
@@ -36,21 +47,19 @@ const MAX_RESERVE_SIZE: u32 = 64 * 1024 * 1024;
 /// Maximum ETW session buffer size in KiB (16 MiB).
 const MAX_BUFFER_SIZE_KB: u32 = 16 * 1024;
 /// Fixed header size of `WMI_LOGGER_INFORMATION` on x64/arm64.
-const WMI_LOGGER_INFO_SIZE: usize = 0xB0;
+const WMI_LOGGER_INFO_SIZE: usize = size_of::<WMI_LOGGER_INFORMATION>();
 /// Fixed size of `ETW_REALTIME_CONNECT_CONTEXT` on Windows 10 x64/arm64.
-const REALTIME_CONNECT_SIZE: usize = 0x60;
+const REALTIME_CONNECT_SIZE: usize = size_of::<ETW_REALTIME_CONNECT_CONTEXT>();
 /// Fixed size of `ETW_REGISTER_GUID` (`op = 15`) on Windows 10 x64/arm64.
-const REGISTER_GUID_SIZE: usize = 0xA0;
+const REGISTER_GUID_SIZE: usize = size_of::<ETW_REGISTER_GUID>();
 /// Fixed size of `ETW_NOTIFICATION_HEADER`.
-const NOTIFICATION_HEADER_SIZE: usize = 0x48;
+const NOTIFICATION_HEADER_SIZE: usize = size_of::<ETW_NOTIFICATION_HEADER>();
 /// Minimum size of an `EtwNotificationTypeEnable` packet (`0x48 + 0x30`).
-const ENABLE_PACKET_MIN_SIZE: usize = 0x78;
-/// `STATUS_ALREADY_REGISTERED` (`0xC0000718`).
-const STATUS_ALREADY_REGISTERED: NTSTATUS = 0xC000_0718u32 as i32;
+const ENABLE_PACKET_MIN_SIZE: usize = size_of::<ETW_ENABLE_NOTIFICATION_PACKET>();
 /// `WMI_BUFFER_HEADER` size (72 bytes).
-const WMI_BUFFER_HEADER_SIZE: usize = 0x48;
+const WMI_BUFFER_HEADER_SIZE: usize = size_of::<WMI_BUFFER_HEADER>();
 /// `EVENT_HEADER` size (80 bytes).
-const EVENT_HEADER_SIZE: usize = 0x50;
+const EVENT_HEADER_SIZE: usize = size_of::<ETW_EVENT_HEADER>();
 
 /// `NtTraceControl` function codes (`ETWTRACECONTROLCODE`).
 const ETW_START_LOGGER: u32 = 1;
@@ -325,51 +334,63 @@ fn signal_events(events: Vec<ObRef<KEVENT>>) {
     }
 }
 
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+/// Build an `ETW_ENABLE_NOTIFICATION_PACKET` serialized into a fallible byte `Vec`.
+#[allow(clippy::too_many_arguments)]
+fn build_enable_packet(
+    reg_index: u32,
+    source_pid: u64,
+    dest_guid: [u8; 16],
+    source_guid: [u8; 16],
+    is_enabled: u32,
+    level: u8,
+    enable_property: u32,
+    match_any: u64,
+    match_all: u64,
+    logger_id: u16,
+    last_level: u8,
+    last_match_any_low: u32,
+) -> Option<Vec<u8>> {
+    let mut pkt: ETW_ENABLE_NOTIFICATION_PACKET = nk_pod::zeroed();
+    pkt.Header.NotificationType = ETW_NOTIFICATION_TYPE_ENABLE;
+    pkt.Header.NotificationSize = u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX);
+    pkt.Header.Offset = 1;
+    pkt.Header.ReplyObjectOrCount = 1;
+    pkt.Header.RegHandle = u64::from(reg_index);
+    pkt.Header.SourceProcessId = u32::try_from(source_pid).unwrap_or(u32::MAX);
+    pkt.Header.DestinationGuid = dest_guid;
+    pkt.Header.SourceGuid = source_guid;
+    pkt.EnableInfo = ETW_TRACE_ENABLE_INFO {
+        IsEnabled: is_enabled,
+        Level: level,
+        Reserved1: 0,
+        LoggerId: 0,
+        EnableProperty: enable_property | 0x40,
+        Reserved2: 0,
+        MatchAnyKeyword: match_any,
+        MatchAllKeyword: match_all,
+    };
+    pkt.LastEnable = ETW_LAST_ENABLE_INFO {
+        LoggerId: logger_id,
+        Level: last_level,
+        Reserved1: 0,
+        MatchAnyLow: last_match_any_low,
+        IsEnabled: is_enabled,
+        Reserved2: 0,
+    };
+    let mut bytes = crate::rt::try_zeroed_bytes(ENABLE_PACKET_MIN_SIZE).ok()?;
+    bytes.copy_from_slice(pkt.as_bytes());
+    Some(bytes)
 }
 
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-
-/// Extract a `UNICODE_STRING` at `us_off` inside `WMI_LOGGER_INFORMATION`.
+/// Extract a `UNICODE_STRING64` referenced inside `WMI_LOGGER_INFORMATION`.
 fn read_logger_string<'s>(
     rq: &'s Requestor<'s>,
     in_bytes: &[u8],
     in_base_addr: usize,
-    us_off: usize,
+    us: UNICODE_STRING64,
 ) -> Vec<u16> {
-    if in_bytes.len() < us_off + 16 {
-        return Vec::new();
-    }
-    let byte_len = (read_u16_le(in_bytes, us_off) as usize) & !1;
-    let Ok(buf_ptr) = usize::try_from(read_u64_le(in_bytes, us_off + 8)) else {
+    let byte_len = usize::from(us.Length) & !1;
+    let Ok(buf_ptr) = usize::try_from(us.Buffer) else {
         return Vec::new();
     };
     if byte_len == 0 || buf_ptr == 0 || byte_len > 2048 {
@@ -385,7 +406,7 @@ fn read_logger_string<'s>(
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
         // SAFETY: `byte_len` and `buf_ptr` come from the single captured
-        // `in_bytes` snapshot at `us_off`; `UserMode` reads are probed.
+        // `in_bytes` snapshot; `UserMode` reads are probed.
         match unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(buf_ptr), byte_len) }
             .capture_bytes(byte_len)
         {
@@ -408,32 +429,34 @@ fn read_logger_string<'s>(
 
 /// Populate `out_bytes` (`>= WMI_LOGGER_INFO_SIZE`) from `session`.
 fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr: usize) -> usize {
-    write_u64_le(out_bytes, 0x08, u64::from(session.logger_id));
-    out_bytes[0x18..0x28].copy_from_slice(&session.guid);
-    write_u32_le(out_bytes, 0x28, session.client_context);
-    write_u32_le(out_bytes, 0x30, session.buffer_size_kb);
-    write_u32_le(out_bytes, 0x34, session.min_buffers);
-    write_u32_le(out_bytes, 0x38, session.max_buffers);
-    write_u32_le(out_bytes, 0x3C, session.max_file_size);
-    write_u32_le(out_bytes, 0x40, session.log_file_mode);
-    write_u32_le(out_bytes, 0x44, session.flush_timer);
-    write_u32_le(out_bytes, 0x48, session.enable_flags);
-    write_u32_le(out_bytes, 0x4C, session.age_limit as u32);
-    write_u32_le(out_bytes, 0x60, session.min_buffers);
-    write_u32_le(out_bytes, 0x64, session.min_buffers);
-    write_u32_le(out_bytes, 0x68, session.events_lost);
-    write_u32_le(out_bytes, 0x6C, session.buffers_written);
+    let mut info =
+        WMI_LOGGER_INFORMATION::read_from_prefix(out_bytes).unwrap_or_else(nk_pod::zeroed);
+    info.Wnode.HistoricalContext = u64::from(session.logger_id);
+    info.Wnode.Guid = GUID::read_from(&session.guid).unwrap_or_else(nk_pod::zeroed);
+    info.Wnode.ClientContext = session.client_context;
+    info.BufferSize = session.buffer_size_kb;
+    info.MinimumBuffers = session.min_buffers;
+    info.MaximumBuffers = session.max_buffers;
+    info.MaximumFileSize = session.max_file_size;
+    info.LogFileMode = session.log_file_mode;
+    info.FlushTimer = session.flush_timer;
+    info.EnableFlags = session.enable_flags;
+    info.AgeLimit = session.age_limit;
+    info.NumberOfBuffers = session.min_buffers;
+    info.FreeBuffers = session.min_buffers;
+    info.EventsLost = session.events_lost;
+    info.BuffersWritten = session.buffers_written;
 
     let mut cursor = WMI_LOGGER_INFO_SIZE;
-    let write_us = |dst: &mut [u8], cur: &mut usize, us_off: usize, s: &[u16]| {
+    let write_us = |dst: &mut [u8], cur: &mut usize, us: &mut UNICODE_STRING64, s: &[u16]| {
         if s.is_empty() {
-            write_u16_le(dst, us_off, 0);
+            us.Length = 0;
             return;
         }
         let byte_len = s.len() * 2;
         let need = byte_len + 2;
-        let existing_ptr = usize::try_from(read_u64_le(dst, us_off + 8)).unwrap_or(0);
-        let existing_max = read_u16_le(dst, us_off + 2) as usize;
+        let existing_ptr = usize::try_from(us.Buffer).unwrap_or(0);
+        let existing_max = usize::from(us.MaximumLength);
         let base_after_hdr = (out_base_addr != 0)
             .then(|| out_base_addr.checked_add(WMI_LOGGER_INFO_SIZE))
             .flatten();
@@ -451,22 +474,31 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
             None
         };
         if let Some(rel) = target_rel {
-            for (i, &ch) in s.iter().enumerate() {
-                write_u16_le(dst, rel + i * 2, ch);
-            }
-            write_u16_le(dst, rel + byte_len, 0);
-            write_u16_le(dst, us_off, u16::try_from(byte_len).unwrap_or(u16::MAX));
-            write_u16_le(dst, us_off + 2, u16::try_from(need).unwrap_or(u16::MAX));
-            write_u64_le(dst, us_off + 8, out_base_addr.wrapping_add(rel) as u64);
+            dst[rel..rel + byte_len].copy_from_slice(nk_pod::as_bytes_slice(s));
+            dst[rel + byte_len..rel + need].fill(0);
+            us.Length = u16::try_from(byte_len).unwrap_or(u16::MAX);
+            us.MaximumLength = u16::try_from(need).unwrap_or(u16::MAX);
+            us.Buffer = out_base_addr.wrapping_add(rel) as u64;
             if rel.saturating_add(need) > *cur {
                 *cur = rel.saturating_add(need);
             }
         }
     };
-    write_us(out_bytes, &mut cursor, 0x90, &session.name_u16);
-    write_us(out_bytes, &mut cursor, 0x80, &session.log_file_u16);
+    write_us(
+        out_bytes,
+        &mut cursor,
+        &mut info.LoggerName,
+        &session.name_u16,
+    );
+    write_us(
+        out_bytes,
+        &mut cursor,
+        &mut info.LogFileName,
+        &session.log_file_u16,
+    );
     let total = cursor.max(WMI_LOGGER_INFO_SIZE).min(out_bytes.len());
-    write_u32_le(out_bytes, 0x00, u32::try_from(total).unwrap_or(u32::MAX));
+    info.Wnode.BufferSize = u32::try_from(total).unwrap_or(u32::MAX);
+    out_bytes[..WMI_LOGGER_INFO_SIZE].copy_from_slice(info.as_bytes());
     total
 }
 
@@ -511,14 +543,15 @@ fn handle_logger_control<'s>(
     let in_base_addr = in_buf.addr();
     let cap_in = (in_len as usize).min(16 * 1024);
     let in_bytes = in_buf.capture_bytes(cap_in)?;
-    let hist = read_u64_le(&in_bytes, 0x08);
-    let req_logger_id = (hist & 0xFFFF) as u16;
+    let in_info = WMI_LOGGER_INFORMATION::read_from_prefix(&in_bytes)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let req_logger_id = u16::try_from(in_info.Wnode.HistoricalContext & 0xFFFF).unwrap_or(0);
     let mut guid = [0u8; 16];
-    guid.copy_from_slice(&in_bytes[0x18..0x28]);
-    let name_u16 = read_logger_string(rq, &in_bytes, in_base_addr, 0x90);
+    guid.copy_from_slice(in_info.Wnode.Guid.as_bytes());
+    let name_u16 = read_logger_string(rq, &in_bytes, in_base_addr, in_info.LoggerName);
     let name_str = String::from_utf16_lossy(&name_u16);
     let name_lower = name_str.to_ascii_lowercase();
-    let log_file_u16 = read_logger_string(rq, &in_bytes, in_base_addr, 0x80);
+    let log_file_u16 = read_logger_string(rq, &in_bytes, in_base_addr, in_info.LogFileName);
 
     let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
         let cap_out = (out_len as usize).min(16 * 1024);
@@ -564,9 +597,9 @@ fn handle_logger_control<'s>(
                     if g.sessions.try_reserve(1).is_err() {
                         (STATUS_INSUFFICIENT_RESOURCES, 0)
                     } else {
-                        let buf_kb = read_u32_le(&in_bytes, 0x30);
-                        let min_b = read_u32_le(&in_bytes, 0x34);
-                        let max_b = read_u32_le(&in_bytes, 0x38);
+                        let buf_kb = in_info.BufferSize;
+                        let min_b = in_info.MinimumBuffers;
+                        let max_b = in_info.MaximumBuffers;
                         let session = TraceSession {
                             logger_id: id,
                             owner_pid: caller_pid,
@@ -574,7 +607,7 @@ fn handle_logger_control<'s>(
                             name_lower,
                             log_file_u16,
                             guid,
-                            client_context: read_u32_le(&in_bytes, 0x28),
+                            client_context: in_info.Wnode.ClientContext,
                             buffer_size_kb: if buf_kb == 0 {
                                 64
                             } else {
@@ -582,11 +615,11 @@ fn handle_logger_control<'s>(
                             },
                             min_buffers: if min_b == 0 { 2 } else { min_b },
                             max_buffers: if max_b == 0 { 24 } else { max_b },
-                            max_file_size: read_u32_le(&in_bytes, 0x3C),
-                            log_file_mode: read_u32_le(&in_bytes, 0x40),
-                            flush_timer: read_u32_le(&in_bytes, 0x44),
-                            enable_flags: read_u32_le(&in_bytes, 0x48),
-                            age_limit: read_u32_le(&in_bytes, 0x4C) as i32,
+                            max_file_size: in_info.MaximumFileSize,
+                            log_file_mode: in_info.LogFileMode,
+                            flush_timer: in_info.FlushTimer,
+                            enable_flags: in_info.EnableFlags,
+                            age_limit: in_info.AgeLimit,
                             buffers_written: 0,
                             events_lost: 0,
                         };
@@ -648,12 +681,12 @@ fn handle_logger_control<'s>(
                         (STATUS_ACCESS_DENIED, 0)
                     } else {
                         let s = &mut g.sessions[idx];
-                        let new_mode = read_u32_le(&in_bytes, 0x40);
+                        let new_mode = in_info.LogFileMode;
                         if new_mode != 0 {
                             s.log_file_mode = new_mode;
                         }
-                        s.flush_timer = read_u32_le(&in_bytes, 0x44);
-                        s.enable_flags = read_u32_le(&in_bytes, 0x48);
+                        s.flush_timer = in_info.FlushTimer;
+                        s.enable_flags = in_info.EnableFlags;
                         let n = if let Some(ref mut ob) = out_bytes {
                             fill_logger_info(s, ob, out_buf.addr())
                         } else {
@@ -711,15 +744,15 @@ fn handle_realtime_connect(
     if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
-    let mut ctx = in_buf.capture_bytes(REALTIME_CONNECT_SIZE)?;
-    let logger_id = (read_u32_le(&ctx, 0x00) & 0xFFFF) as u16;
-    let reserve_size = read_u32_le(&ctx, 0x04);
-    let reserve_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x08));
-    let bitmap_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x10));
-    let disc_h = read_u64_le(&ctx, 0x18);
-    let data_h = read_u64_le(&ctx, 0x20);
-    let list_head_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x28));
-    let buf_cnt_ptr = UserVa::from_u64(read_u64_le(&ctx, 0x30));
+    let mut ctx: ETW_REALTIME_CONNECT_CONTEXT = in_buf.read()?;
+    let logger_id = u16::try_from(ctx.LoggerId & 0xFFFF).unwrap_or(0);
+    let reserve_size = ctx.ReserveBufferSpaceSize;
+    let reserve_ptr = UserVa::from_u64(ctx.ReserveBufferSpace);
+    let bitmap_ptr = UserVa::from_u64(ctx.BitMapBuffer);
+    let disc_h = ctx.DisconnectEvent;
+    let data_h = ctx.DataAvailableEvent;
+    let list_head_ptr = UserVa::from_u64(ctx.BufferListHead);
+    let buf_cnt_ptr = UserVa::from_u64(ctx.BufferCount);
     if reserve_size < 4096 || (reserve_size & 0xFFF) != 0 || reserve_size > MAX_RESERVE_SIZE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -825,14 +858,14 @@ fn handle_realtime_connect(
     let connect_handle = pending.handle().as_u64();
 
     let sys_time = crate::kcore::time::system_time();
-    let perf = crate::kcore::time::performance_counter() as u64;
-    write_u64_le(&mut ctx, 0x48, connect_handle);
-    write_u64_le(&mut ctx, 0x50, sys_time);
-    write_u64_le(&mut ctx, 0x58, perf);
+    let perf = u64::try_from(crate::kcore::time::performance_counter()).unwrap_or(0);
+    ctx.RealTimeConnectHandle = connect_handle;
+    ctx.SystemTime = sys_time;
+    ctx.PerfCounter = perf;
     // Copy the connection context out to the caller BEFORE inserting the
     // consumer or publishing the reserved handle so a copy-out fault leaves
     // neither a live handle nor a consumer entry.
-    if let Err(st) = out_buf.copy_from_slice(&ctx) {
+    if let Err(st) = out_buf.copy_from_slice(ctx.as_bytes()) {
         drop((pending, obj_ref, disconnect_event, data_available_event));
         return Err(st.into());
     }
@@ -1045,9 +1078,10 @@ fn handle_register_um_guid(
     }
     let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
     let in_bytes = in_buf.capture_bytes(copy_in)?;
-    let mut guid = [0u8; 16];
-    guid.copy_from_slice(&in_bytes[0..16]);
-    let reg_index = read_u32_le(&in_bytes, 20);
+    let in_hdr = ETW_REGISTER_GUID_INPUT::read_from_prefix(&in_bytes)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let guid = in_hdr.Guid;
+    let reg_index = in_hdr.RegIndex;
     let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
     let pid = crate::process::process::PsGetCurrentProcessId() as u64;
 
@@ -1078,34 +1112,36 @@ fn handle_register_um_guid(
             .copied()
     };
 
-    let mut out = [0u8; REGISTER_GUID_SIZE];
-    out[..copy_in].copy_from_slice(&in_bytes);
-    write_u64_le(&mut out, 0x18, h);
-    write_u32_le(
-        &mut out,
-        0x2C,
-        u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX),
-    );
+    let mut out_raw = [0u8; REGISTER_GUID_SIZE];
+    out_raw[..copy_in].copy_from_slice(&in_bytes);
+    let mut out = ETW_REGISTER_GUID::read_from(&out_raw).unwrap_or_else(nk_pod::zeroed);
+    out.RegHandle = h;
+    out.Size = u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX);
     if let Some(en) = existing_enable {
-        write_u32_le(&mut out, 0x70, en.is_enabled);
-        out[0x74] = en.level;
-        write_u32_le(&mut out, 0x78, en.enable_property | 0x40);
-        write_u64_le(&mut out, 0x80, en.match_any);
-        write_u64_le(&mut out, 0x88, en.match_all);
-        write_u16_le(&mut out, 0x90, en.logger_id);
-        out[0x92] = en.level;
-        write_u32_le(
-            &mut out,
-            0x94,
-            u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
-        );
-        write_u32_le(&mut out, 0x98, en.is_enabled);
+        out.EnableInfo = ETW_TRACE_ENABLE_INFO {
+            IsEnabled: en.is_enabled,
+            Level: en.level,
+            Reserved1: 0,
+            LoggerId: 0,
+            EnableProperty: en.enable_property | 0x40,
+            Reserved2: 0,
+            MatchAnyKeyword: en.match_any,
+            MatchAllKeyword: en.match_all,
+        };
+        out.LastEnable = ETW_LAST_ENABLE_INFO {
+            LoggerId: en.logger_id,
+            Level: en.level,
+            Reserved1: 0,
+            MatchAnyLow: u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+            IsEnabled: en.is_enabled,
+            Reserved2: 0,
+        };
     }
 
     // Copy registration output BEFORE publishing to `g.regs` or committing the
     // reserved handle, so a fault never leaves queued packets, a registration
     // entry, or a live handle behind.
-    out_buf.copy_from_slice(&out)?;
+    out_buf.copy_from_slice(out.as_bytes())?;
 
     let wake_ev = {
         let mut g = TRACE_STATE.lock();
@@ -1126,34 +1162,22 @@ fn handle_register_um_guid(
             .collect();
         let mut queued_any = false;
         for en in &matched {
-            let Ok(mut pkt) = crate::rt::try_zeroed_bytes(ENABLE_PACKET_MIN_SIZE) else {
+            let Some(pkt) = build_enable_packet(
+                reg_index,
+                pid,
+                guid,
+                [0u8; 16],
+                en.is_enabled,
+                en.level,
+                en.enable_property,
+                en.match_any,
+                en.match_all,
+                en.logger_id,
+                en.level,
+                u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
+            ) else {
                 break;
             };
-            write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-            write_u32_le(
-                &mut pkt,
-                0x04,
-                u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
-            );
-            write_u32_le(&mut pkt, 0x08, 1);
-            write_u32_le(&mut pkt, 0x14, 1);
-            write_u64_le(&mut pkt, 0x18, u64::from(reg_index));
-            write_u32_le(&mut pkt, 0x24, u32::try_from(pid).unwrap_or(u32::MAX));
-            pkt[0x28..0x38].copy_from_slice(&guid);
-            write_u32_le(&mut pkt, 0x48, en.is_enabled);
-            pkt[0x4C] = en.level;
-            write_u16_le(&mut pkt, 0x4E, 0);
-            write_u32_le(&mut pkt, 0x50, en.enable_property | 0x40);
-            write_u64_le(&mut pkt, 0x58, en.match_any);
-            write_u64_le(&mut pkt, 0x60, en.match_all);
-            write_u16_le(&mut pkt, 0x68, en.logger_id);
-            pkt[0x6A] = en.level;
-            write_u32_le(
-                &mut pkt,
-                0x6C,
-                u32::try_from(en.match_any & u64::from(u32::MAX)).unwrap_or(0),
-            );
-            write_u32_le(&mut pkt, 0x70, en.is_enabled);
             if let Some(pe) = g.try_proc_entry_mut(pid)
                 && pe.queue.len() < 256
             {
@@ -1276,145 +1300,126 @@ fn handle_send_notification(
     }
     let cap_in = (in_len as usize).min(16 * 1024);
     let in_bytes = in_buf.capture_bytes(cap_in)?;
-    let ntype = read_u32_le(&in_bytes, 0x00);
-    let mut dest_guid = [0u8; 16];
-    dest_guid.copy_from_slice(&in_bytes[0x28..0x38]);
+    let in_hdr = ETW_NOTIFICATION_HEADER::read_from_prefix(&in_bytes)
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let ntype = in_hdr.NotificationType;
+    let dest_guid = in_hdr.DestinationGuid;
 
-    let (notify_count, wakes) =
-        if ntype == ETW_NOTIFICATION_TYPE_ENABLE && in_bytes.len() >= ENABLE_PACKET_MIN_SIZE {
-            let is_enabled = read_u32_le(&in_bytes, 0x48);
-            let raw_level = in_bytes[0x4C];
-            let logger_id = read_u16_le(&in_bytes, 0x4E);
-            let enable_property = read_u32_le(&in_bytes, 0x50);
-            let raw_match_any = read_u64_le(&in_bytes, 0x58);
-            let match_all = read_u64_le(&in_bytes, 0x60);
-            // Windows ETW convention: `Level == 0` means all levels (`0xFF`) and
-            // `MatchAnyKeyword == 0` means all keywords (`u64::MAX`) when enabling.
-            let level = if is_enabled != 0 && raw_level == 0 {
-                0xFF
-            } else {
-                raw_level
-            };
-            let match_any = if is_enabled != 0 && raw_match_any == 0 {
-                u64::MAX
-            } else {
-                raw_match_any
-            };
-
-            let pid_caller = crate::process::process::PsGetCurrentProcessId() as u64;
-            let is_admin = caller_can_control_etw(rq);
-            let mut g = TRACE_STATE.lock();
-            let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
-                return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
-            };
-            // Modifying session provider enables / injecting ETW notifications
-            // requires ETW control privileges or session ownership.
-            if !is_admin && sess.owner_pid != pid_caller {
-                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
-            }
-            if is_enabled == 0 {
-                g.enables
-                    .retain(|e| !(e.guid == dest_guid && e.logger_id == logger_id));
-            } else if let Some(slot) = g
-                .enables
-                .iter_mut()
-                .find(|e| e.guid == dest_guid && e.logger_id == logger_id)
-            {
-                slot.is_enabled = is_enabled;
-                slot.level = level;
-                slot.enable_property = enable_property;
-                slot.match_any = match_any;
-                slot.match_all = match_all;
-            } else {
-                if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
-                    return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-                }
-                g.enables.push(EnableEntry {
-                    guid: dest_guid,
-                    logger_id,
-                    is_enabled,
-                    level,
-                    enable_property,
-                    match_any,
-                    match_all,
-                });
-            }
-
-            let targets: Vec<(u64, u32)> = g
-                .regs
-                .iter()
-                .filter(|r| r.guid == dest_guid)
-                .map(|r| (r.pid, r.reg_index))
-                .collect();
-            let mut wake_pids = Vec::new();
-            for (pid, reg_index) in &targets {
-                let Ok(mut pkt) = crate::rt::try_zeroed_bytes(ENABLE_PACKET_MIN_SIZE) else {
-                    break;
-                };
-                write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
-                write_u32_le(
-                    &mut pkt,
-                    0x04,
-                    u32::try_from(ENABLE_PACKET_MIN_SIZE).unwrap_or(u32::MAX),
-                );
-                write_u32_le(&mut pkt, 0x08, 1);
-                write_u32_le(&mut pkt, 0x14, 1);
-                write_u64_le(&mut pkt, 0x18, u64::from(*reg_index));
-                write_u32_le(
-                    &mut pkt,
-                    0x24,
-                    u32::try_from(pid_caller).unwrap_or(u32::MAX),
-                );
-                pkt[0x28..0x38].copy_from_slice(&dest_guid);
-                pkt[0x38..0x48].copy_from_slice(&in_bytes[0x38..0x48]);
-                // `TRACE_ENABLE_INFO` (`0x48..0x68`) with normalized `Level` / `MatchAnyKeyword`
-                // matching Windows 10 `NtTraceControl(16)` output (`0x4E = 0`, `0x50 |= 0x40`).
-                write_u32_le(&mut pkt, 0x48, is_enabled);
-                pkt[0x4C] = level;
-                write_u16_le(&mut pkt, 0x4E, 0);
-                write_u32_le(&mut pkt, 0x50, enable_property | 0x40);
-                write_u64_le(&mut pkt, 0x58, match_any);
-                write_u64_le(&mut pkt, 0x60, match_all);
-                // `ETW_LAST_ENABLE_INFO` / user enable context (`0x68..0x78`).
-                write_u16_le(&mut pkt, 0x68, logger_id);
-                pkt[0x6A] = raw_level;
-                write_u32_le(
-                    &mut pkt,
-                    0x6C,
-                    u32::try_from(raw_match_any & u64::from(u32::MAX)).unwrap_or(0),
-                );
-                write_u32_le(&mut pkt, 0x70, is_enabled);
-                if let Some(pe) = g.try_proc_entry_mut(*pid)
-                    && pe.queue.len() < 256
-                {
-                    pe.queue.push_back(pkt);
-                    if !wake_pids.contains(pid) {
-                        wake_pids.push(*pid);
-                    }
-                }
-            }
-            let mut wakes = Vec::new();
-            for pid in wake_pids {
-                if let Some(pe) = g.procs.iter().find(|p| p.pid == pid)
-                    && let Some(ref ev) = pe.event
-                {
-                    wakes.push(ev.clone_ref());
-                }
-            }
-            (u32::try_from(targets.len()).unwrap_or(u32::MAX), wakes)
+    let (notify_count, wakes) = if ntype == ETW_NOTIFICATION_TYPE_ENABLE
+        && let Some(in_pkt) = ETW_ENABLE_NOTIFICATION_PACKET::read_from_prefix(&in_bytes)
+    {
+        let is_enabled = in_pkt.EnableInfo.IsEnabled;
+        let raw_level = in_pkt.EnableInfo.Level;
+        let logger_id = in_pkt.EnableInfo.LoggerId;
+        let enable_property = in_pkt.EnableInfo.EnableProperty;
+        let raw_match_any = in_pkt.EnableInfo.MatchAnyKeyword;
+        let match_all = in_pkt.EnableInfo.MatchAllKeyword;
+        // Windows ETW convention: `Level == 0` means all levels (`0xFF`) and
+        // `MatchAnyKeyword == 0` means all keywords (`u64::MAX`) when enabling.
+        let level = if is_enabled != 0 && raw_level == 0 {
+            0xFF
         } else {
-            (0u32, Vec::new())
+            raw_level
         };
+        let match_any = if is_enabled != 0 && raw_match_any == 0 {
+            u64::MAX
+        } else {
+            raw_match_any
+        };
+
+        let pid_caller = crate::process::process::PsGetCurrentProcessId() as u64;
+        let is_admin = caller_can_control_etw(rq);
+        let mut g = TRACE_STATE.lock();
+        let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
+            return Err(nk_ntabi::nt_err!(STATUS_WMI_INSTANCE_NOT_FOUND));
+        };
+        // Modifying session provider enables / injecting ETW notifications
+        // requires ETW control privileges or session ownership.
+        if !is_admin && sess.owner_pid != pid_caller {
+            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+        }
+        if is_enabled == 0 {
+            g.enables
+                .retain(|e| !(e.guid == dest_guid && e.logger_id == logger_id));
+        } else if let Some(slot) = g
+            .enables
+            .iter_mut()
+            .find(|e| e.guid == dest_guid && e.logger_id == logger_id)
+        {
+            slot.is_enabled = is_enabled;
+            slot.level = level;
+            slot.enable_property = enable_property;
+            slot.match_any = match_any;
+            slot.match_all = match_all;
+        } else {
+            if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
+                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+            }
+            g.enables.push(EnableEntry {
+                guid: dest_guid,
+                logger_id,
+                is_enabled,
+                level,
+                enable_property,
+                match_any,
+                match_all,
+            });
+        }
+
+        let targets: Vec<(u64, u32)> = g
+            .regs
+            .iter()
+            .filter(|r| r.guid == dest_guid)
+            .map(|r| (r.pid, r.reg_index))
+            .collect();
+        let mut wake_pids = Vec::new();
+        for (pid, reg_index) in &targets {
+            let Some(pkt) = build_enable_packet(
+                *reg_index,
+                pid_caller,
+                dest_guid,
+                in_hdr.SourceGuid,
+                is_enabled,
+                level,
+                enable_property,
+                match_any,
+                match_all,
+                logger_id,
+                raw_level,
+                u32::try_from(raw_match_any & u64::from(u32::MAX)).unwrap_or(0),
+            ) else {
+                break;
+            };
+            if let Some(pe) = g.try_proc_entry_mut(*pid)
+                && pe.queue.len() < 256
+            {
+                pe.queue.push_back(pkt);
+                if !wake_pids.contains(pid) {
+                    wake_pids.push(*pid);
+                }
+            }
+        }
+        let mut wakes = Vec::new();
+        for pid in wake_pids {
+            if let Some(pe) = g.procs.iter().find(|p| p.pid == pid)
+                && let Some(ref ev) = pe.event
+            {
+                wakes.push(ev.clone_ref());
+            }
+        }
+        (u32::try_from(targets.len()).unwrap_or(u32::MAX), wakes)
+    } else {
+        (0u32, Vec::new())
+    };
 
     if !wakes.is_empty() {
         signal_events(wakes);
     }
 
     let copy_out = if !out_buf.is_null() && (out_len as usize) >= NOTIFICATION_HEADER_SIZE {
-        let mut hdr = [0u8; NOTIFICATION_HEADER_SIZE];
-        hdr.copy_from_slice(&in_bytes[..NOTIFICATION_HEADER_SIZE]);
-        write_u32_le(&mut hdr, 0x14, notify_count);
-        out_buf.copy_from_slice(&hdr)?;
+        let mut hdr = in_hdr;
+        hdr.ReplyObjectOrCount = notify_count;
+        out_buf.copy_from_slice(hdr.as_bytes())?;
         u32::try_from(NOTIFICATION_HEADER_SIZE).unwrap_or(u32::MAX)
     } else {
         0u32
@@ -1481,7 +1486,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         return;
     };
     let Some(entry_va) = slot_off
-        .checked_add(0x20)
+        .checked_add(offset_of!(WMI_BUFFER_HEADER, BufferListEntry))
         .and_then(|off| t.reserve.va_at(off))
     else {
         return;
@@ -1497,18 +1502,23 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Ok(filled_u32) = u32::try_from(filled) else {
         return;
     };
-    write_u32_le(&mut buf, 0x00, t.buf_size_bytes);
-    write_u32_le(&mut buf, 0x04, filled_u32);
-    write_u32_le(&mut buf, 0x08, filled_u32 | 0x0001_0000);
-    write_u64_le(&mut buf, 0x10, qpc as u64);
-    write_u64_le(&mut buf, 0x18, t.seq);
-    // `ClientContext` (`_ETW_BUFFER_CONTEXT`): ProcessorIndex=0, LoggerId at +2.
-    write_u16_le(&mut buf, 0x28, 0);
-    write_u16_le(&mut buf, 0x2A, t.logger_id);
-    write_u32_le(&mut buf, 0x2C, 3); // EtwBufferStateFlush
-    write_u32_le(&mut buf, 0x30, filled_u32);
-    write_u16_le(&mut buf, 0x34, 0x0021); // ETW_BUFFER_FLAG_FLUSH_MARKER | NORMAL
-    write_u16_le(&mut buf, 0x36, 0); // ETW_BUFFER_TYPE_GENERIC
+    let buf_hdr = WMI_BUFFER_HEADER {
+        BufferSize: t.buf_size_bytes,
+        SavedOffset: filled_u32,
+        CurrentOffset: filled_u32 | 0x0001_0000,
+        ReferenceCount: 0,
+        TimeStamp: qpc.cast_unsigned(),
+        SequenceNumber: t.seq,
+        BufferListEntry: 0,
+        ProcessorIndex: 0,
+        LoggerId: t.logger_id,
+        State: 3, // EtwBufferStateFlush
+        Offset: filled_u32,
+        BufferFlag: 0x0021, // ETW_BUFFER_FLAG_FLUSH_MARKER | NORMAL
+        BufferType: 0,      // ETW_BUFFER_TYPE_GENERIC
+        Reserved38: [0; 2],
+    };
+    buf[..WMI_BUFFER_HEADER_SIZE].copy_from_slice(buf_hdr.as_bytes());
     buf[WMI_BUFFER_HEADER_SIZE..].copy_from_slice(event_record);
 
     // Claim only the allocated bits atomically per 32-bit word so concurrent
@@ -1674,7 +1684,7 @@ pub(crate) fn trace_control<'s>(
 /// consumer attached to a session that has enabled the provider.
 pub(crate) fn trace_event<'s>(
     rq: &'s Requestor<'s>,
-    trace_handle: UserVa,
+    trace_handle: Handle,
     flags: u32,
     field_size: u32,
     fields: UserInBuf<'s>,
@@ -1687,10 +1697,7 @@ pub(crate) fn trace_event<'s>(
     // Resolve provider GUID from `ETW_REG_TYPE` handle (fallback to header at +0x18).
     let mut guid_from_reg = None;
     if !trace_handle.is_null()
-        && let Ok(obj) = handle::lookup::<EtwRegObject, handle::NoAccess>(
-            nk_ntabi::ob::Handle::from_u64(trace_handle.as_u64()),
-            rq,
-        )
+        && let Ok(obj) = handle::lookup::<EtwRegObject, handle::NoAccess>(trace_handle, rq)
     {
         let reg_id = obj.reg_id;
         let g = TRACE_STATE.read();
@@ -1700,32 +1707,40 @@ pub(crate) fn trace_event<'s>(
     }
 
     // `ETW_NT_FLAGS_TRACE_EVENT` (`0x300`): `fields` is a 120-byte (`0x78`) block
-    // containing `EVENT_DESCRIPTOR` at `+0x28..+0x38`, `ActivityId` at `+0x40..+0x50`,
-    // `UserDataCount` (`u32`) at `+0x54`, and `UserData` (`*const EVENT_DATA_DESCRIPTOR`)
-    // at `+0x58`. Gather the user data descriptors and pack into `EVENT_HEADER` (80 bytes)
-    // followed by the concatenated user payload.
-    let (provider_guid, event_record) = if (flags & 0x300) == 0x300 && raw.len() >= 0x60 {
+    // whose leading `ETW_TRACE_EVENT_INPUT` carries `EventDescriptor`,
+    // `ActivityId`, `UserDataCount`, and `UserData`. Gather the user data
+    // descriptors and pack into `ETW_EVENT_HEADER` (80 bytes) followed by the
+    // concatenated user payload.
+    let (provider_guid, event_record) = if (flags & 0x300) == 0x300
+        && let Some(ev_in) = ETW_TRACE_EVENT_INPUT::read_from_prefix(&raw)
+    {
         let Some(guid) = guid_from_reg else {
             return Ok(NtSuccess::SUCCESS);
         };
-        let ud_count = read_u32_le(&raw, 0x54) as usize;
-        let ud_ptr = usize::try_from(read_u64_le(&raw, 0x58)).unwrap_or(0);
+        let ud_count = ev_in.UserDataCount as usize;
+        let ud_ptr = usize::try_from(ev_in.UserData).unwrap_or(0);
         let mut payload = Vec::new();
+        let desc_stride = size_of::<EVENT_DATA_DESCRIPTOR>();
         if ud_count > 0
             && ud_count <= 128
             && ud_ptr != 0
-            // SAFETY: `ud_count` (+0x54) and `ud_ptr` (+0x58) come from the
-            // single captured `raw` ETW descriptor snapshot.
+            // SAFETY: `ud_count` and `ud_ptr` come from the single captured
+            // `raw` ETW descriptor snapshot.
             && let Ok(descs) = unsafe {
-                rq.nested_in_buf(core::ptr::with_exposed_provenance(ud_ptr), ud_count * 16)
+                rq.nested_in_buf(
+                    core::ptr::with_exposed_provenance(ud_ptr),
+                    ud_count * desc_stride,
+                )
             }
-            .capture_bytes(ud_count * 16)
+            .capture_bytes(ud_count * desc_stride)
         {
-            for i in 0..ud_count {
-                let off = i * 16;
-                let d_ptr = usize::try_from(read_u64_le(&descs, off)).unwrap_or(0);
-                let d_sz = read_u32_le(&descs, off + 8) as usize;
-                let d_type = descs[off + 12];
+            for chunk in descs.chunks_exact(desc_stride) {
+                let Some(desc) = EVENT_DATA_DESCRIPTOR::read_from(chunk) else {
+                    continue;
+                };
+                let d_ptr = usize::try_from(desc.Ptr).unwrap_or(0);
+                let d_sz = desc.Size as usize;
+                let d_type = desc.Reserved & 0xFF;
                 if d_type == 0
                     && d_ptr != 0
                     && d_sz > 0
@@ -1745,18 +1760,23 @@ pub(crate) fn trace_event<'s>(
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
         let unaligned_u16 = u16::try_from(unaligned).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        write_u16_le(&mut rec, 0x00, unaligned_u16);
-        rec[0x02] = 0x13;
-        rec[0x03] = 0xC0;
         let tid = crate::process::process::PsGetCurrentThreadId() as u32;
         let pid = crate::process::process::PsGetCurrentProcessId() as u32;
         let qpc = crate::kcore::time::performance_counter();
-        write_u32_le(&mut rec, 0x08, tid);
-        write_u32_le(&mut rec, 0x0C, pid);
-        write_u64_le(&mut rec, 0x10, qpc as u64);
-        rec[0x18..0x28].copy_from_slice(&guid);
-        rec[0x28..0x38].copy_from_slice(&raw[0x28..0x38]);
-        rec[0x40..0x50].copy_from_slice(&raw[0x40..0x50]);
+        let ev_hdr = ETW_EVENT_HEADER {
+            Size: unaligned_u16,
+            HeaderType: 0x13,
+            MarkerFlags: 0xC0,
+            FlagsAndProperty: 0,
+            ThreadId: tid,
+            ProcessId: pid,
+            TimeStamp: qpc.cast_unsigned(),
+            ProviderId: guid,
+            EventDescriptor: ev_in.EventDescriptor,
+            ProcessorTime: 0,
+            ActivityId: ev_in.ActivityId,
+        };
+        rec[..EVENT_HEADER_SIZE].copy_from_slice(ev_hdr.as_bytes());
         rec[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
         (guid, rec)
     } else {

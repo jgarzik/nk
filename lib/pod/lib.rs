@@ -1068,6 +1068,172 @@ impl_pod_struct!(nk_ntabi::etw::GUID {
     Data4: [u8; 8],
 });
 
+impl_pod_struct!(nk_ntabi::etw::EVENT_DESCRIPTOR {
+    Id: u16,
+    Version: u8,
+    Channel: u8,
+    Level: u8,
+    Opcode: u8,
+    Task: u16,
+    Keyword: u64,
+});
+
+impl_pod_struct!(nk_ntabi::etw::EVENT_DATA_DESCRIPTOR {
+    Ptr: u64,
+    Size: u32,
+    Reserved: u32,
+});
+
+impl_pod_struct!(nk_ntabi::etw::WNODE_HEADER {
+    BufferSize: u32,
+    ProviderId: u32,
+    HistoricalContext: u64,
+    TimeStamp: i64,
+    Guid: nk_ntabi::etw::GUID,
+    ClientContext: u32,
+    Flags: u32,
+});
+
+impl_pod_struct!(nk_ntabi::etw::WMI_LOGGER_INFORMATION {
+    Wnode: nk_ntabi::etw::WNODE_HEADER,
+    BufferSize: u32,
+    MinimumBuffers: u32,
+    MaximumBuffers: u32,
+    MaximumFileSize: u32,
+    LogFileMode: u32,
+    FlushTimer: u32,
+    EnableFlags: u32,
+    AgeLimit: i32,
+    Wow: u32,
+    _pad54: u32,
+    LogFileHandle: u64,
+    NumberOfBuffers: u32,
+    FreeBuffers: u32,
+    EventsLost: u32,
+    BuffersWritten: u32,
+    LogBuffersLost: u32,
+    RealTimeBuffersLost: u32,
+    LoggerThreadId: u64,
+    LogFileName: nk_ntabi::io::UNICODE_STRING64,
+    LoggerName: nk_ntabi::io::UNICODE_STRING64,
+    Checksum: u64,
+    LoggerExtension: u64,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_REALTIME_CONNECT_CONTEXT {
+    LoggerId: u32,
+    ReserveBufferSpaceSize: u32,
+    ReserveBufferSpace: u64,
+    BitMapBuffer: u64,
+    DisconnectEvent: u64,
+    DataAvailableEvent: u64,
+    BufferListHead: u64,
+    BufferCount: u64,
+    Reserved38: [u64; 2],
+    RealTimeConnectHandle: u64,
+    SystemTime: u64,
+    PerfCounter: u64,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_TRACE_ENABLE_INFO {
+    IsEnabled: u32,
+    Level: u8,
+    Reserved1: u8,
+    LoggerId: u16,
+    EnableProperty: u32,
+    Reserved2: u32,
+    MatchAnyKeyword: u64,
+    MatchAllKeyword: u64,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_LAST_ENABLE_INFO {
+    LoggerId: u16,
+    Level: u8,
+    Reserved1: u8,
+    MatchAnyLow: u32,
+    IsEnabled: u32,
+    Reserved2: u32,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_REGISTER_GUID_INPUT {
+    Guid: [u8; 16],
+    Reserved10: u32,
+    RegIndex: u32,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_REGISTER_GUID {
+    Guid: [u8; 16],
+    Reserved10: u32,
+    RegIndex: u32,
+    RegHandle: u64,
+    Reserved20: [u32; 3],
+    Size: u32,
+    Reserved30: [u8; 0x40],
+    EnableInfo: nk_ntabi::etw::ETW_TRACE_ENABLE_INFO,
+    LastEnable: nk_ntabi::etw::ETW_LAST_ENABLE_INFO,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_NOTIFICATION_HEADER {
+    NotificationType: u32,
+    NotificationSize: u32,
+    Offset: u32,
+    Checksum: u32,
+    ReplyRequested: u32,
+    ReplyObjectOrCount: u32,
+    RegHandle: u64,
+    Reserved20: u32,
+    SourceProcessId: u32,
+    DestinationGuid: [u8; 16],
+    SourceGuid: [u8; 16],
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_ENABLE_NOTIFICATION_PACKET {
+    Header: nk_ntabi::etw::ETW_NOTIFICATION_HEADER,
+    EnableInfo: nk_ntabi::etw::ETW_TRACE_ENABLE_INFO,
+    LastEnable: nk_ntabi::etw::ETW_LAST_ENABLE_INFO,
+});
+
+impl_pod_struct!(nk_ntabi::etw::WMI_BUFFER_HEADER {
+    BufferSize: u32,
+    SavedOffset: u32,
+    CurrentOffset: u32,
+    ReferenceCount: u32,
+    TimeStamp: u64,
+    SequenceNumber: u64,
+    BufferListEntry: u64,
+    ProcessorIndex: u16,
+    LoggerId: u16,
+    State: u32,
+    Offset: u32,
+    BufferFlag: u16,
+    BufferType: u16,
+    Reserved38: [u64; 2],
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_TRACE_EVENT_INPUT {
+    Reserved00: [u8; 0x28],
+    EventDescriptor: [u8; 16],
+    Reserved38: [u8; 8],
+    ActivityId: [u8; 16],
+    Reserved50: u32,
+    UserDataCount: u32,
+    UserData: u64,
+});
+
+impl_pod_struct!(nk_ntabi::etw::ETW_EVENT_HEADER {
+    Size: u16,
+    HeaderType: u8,
+    MarkerFlags: u8,
+    FlagsAndProperty: u32,
+    ThreadId: u32,
+    ProcessId: u32,
+    TimeStamp: u64,
+    ProviderId: [u8; 16],
+    EventDescriptor: [u8; 16],
+    ProcessorTime: u64,
+    ActivityId: [u8; 16],
+});
+
 impl_pod_struct!(nk_ntabi::mm::MEM_EXTENDED_PARAMETER {
     Type: u64,
     Value: u64,
