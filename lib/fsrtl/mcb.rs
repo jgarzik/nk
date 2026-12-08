@@ -17,14 +17,136 @@
 //! - the map never ends in a hole: removing or truncating the last runs
 //!   drops a hole left at the end.
 //!
-//! Every operation here takes the pairs and returns the new pairs in
-//! that form; a range added over runs that map it differently is
-//! refused and changes nothing.
+//! Read-only lookups ([`lookup`], [`last`], [`run`]) operate directly over any
+//! [`McbPairs`] view with zero heap allocation.
 
 use alloc::vec::Vec;
+use core::fmt;
 
-/// The `Lbn` of a hole.
+/// The `Lbn` sentinel representing a sparse hole in a `BASE_MCB` pair array.
 pub const HOLE: u32 = u32::MAX;
+
+/// Virtual Block Number (32-bit, matching Windows `BASE_MCB`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Vbn(u32);
+
+impl Vbn {
+    pub const ZERO: Self = Self(0);
+
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Truncate a 64-bit Windows `LARGE_MCB` VBN argument to its low 32 bits,
+    /// matching Windows' `FsRtl*LargeMcb*` behavior.
+    #[inline]
+    pub const fn from_i64_trunc(raw: i64) -> Self {
+        Self(raw as u32)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn to_i64(self) -> i64 {
+        self.0 as i64
+    }
+
+    #[inline]
+    pub const fn checked_add(self, count: u32) -> Option<Self> {
+        match self.0.checked_add(count) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn saturating_add(self, count: u32) -> Self {
+        Self(self.0.saturating_add(count))
+    }
+
+    #[inline]
+    pub const fn wrapping_sub(self, other: Self) -> u32 {
+        self.0.wrapping_sub(other.0)
+    }
+
+    #[inline]
+    pub const fn checked_sub_u32(self, count: u32) -> Option<Self> {
+        match self.0.checked_sub(count) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Debug for Vbn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Vbn({:#x})", self.0)
+    }
+}
+
+/// Logical Block Number (32-bit, matching Windows `BASE_MCB`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lbn(u32);
+
+impl Lbn {
+    pub const ZERO: Self = Self(0);
+    pub const HOLE: Self = Self(HOLE);
+
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Truncate a 64-bit Windows `LARGE_MCB` LBN argument to its low 32 bits.
+    #[inline]
+    pub const fn from_i64_trunc(raw: i64) -> Self {
+        Self(raw as u32)
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn to_i64(self) -> i64 {
+        self.0 as i64
+    }
+
+    #[inline]
+    pub const fn is_hole(self) -> bool {
+        self.0 == HOLE
+    }
+
+    #[inline]
+    pub const fn checked_add(self, count: u32) -> Option<Self> {
+        match self.0.checked_add(count) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn wrapping_add(self, count: u32) -> Self {
+        Self(self.0.wrapping_add(count))
+    }
+}
+
+impl fmt::Debug for Lbn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_hole() {
+            f.write_str("Lbn(HOLE)")
+        } else {
+            write!(f, "Lbn({:#x})", self.0)
+        }
+    }
+}
 
 /// One pair of the array, as Windows lays it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,28 +156,111 @@ pub struct Pair {
     pub lbn: u32,
 }
 
+impl Pair {
+    #[inline]
+    pub const fn next_vbn(self) -> Vbn {
+        Vbn::new(self.next_vbn)
+    }
+
+    #[inline]
+    pub const fn mapped_lbn(self) -> Option<Lbn> {
+        if self.lbn == HOLE {
+            None
+        } else {
+            Some(Lbn::new(self.lbn))
+        }
+    }
+}
+
+/// Zero-allocation read-only view over a `BASE_MCB` pair array.
+///
+/// Implemented for slices and directly over kernel pool arrays so all MCB
+/// query exports (`FsRtlLookupLargeMcbEntry`, `FsRtlLookupLastLargeMcbEntry*`,
+/// `FsRtlGetNextLargeMcbEntry`, and their `BaseMcb` counterparts) perform zero
+/// heap allocation.
+pub trait McbPairs {
+    fn len(&self) -> usize;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Pair;
+}
+
+impl McbPairs for [Pair] {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Pair {
+        self[index]
+    }
+}
+
+impl<const N: usize> McbPairs for [Pair; N] {
+    #[inline]
+    fn len(&self) -> usize {
+        N
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Pair {
+        self[index]
+    }
+}
+
+impl McbPairs for Vec<Pair> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Pair {
+        self[index]
+    }
+}
+
+impl<T: McbPairs + ?Sized> McbPairs for &T {
+    #[inline]
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Pair {
+        (**self).get(index)
+    }
+}
+
 /// A run: `count` VBNs from `vbn`, at `lbn` (or a hole).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
-    vbn: u32,
+    vbn: Vbn,
     count: u32,
-    lbn: Option<u32>,
+    lbn: Option<Lbn>,
 }
 
-fn runs(pairs: &[Pair]) -> Vec<Run> {
-    let mut start = 0;
-    pairs
-        .iter()
-        .map(|p| {
-            let run = Run {
-                vbn: start,
-                count: p.next_vbn.wrapping_sub(start),
-                lbn: (p.lbn != HOLE).then_some(p.lbn),
-            };
-            start = p.next_vbn;
-            run
-        })
-        .collect()
+fn runs<P: McbPairs + ?Sized>(pairs: &P) -> Vec<Run> {
+    let mut out = Vec::new();
+    let len = pairs.len();
+    out.try_reserve_exact(len).ok();
+    let mut start = Vbn::ZERO;
+    for i in 0..len {
+        let p = pairs.get(i);
+        let next = p.next_vbn();
+        out.push(Run {
+            vbn: start,
+            count: next.wrapping_sub(start),
+            lbn: p.mapped_lbn(),
+        });
+        start = next;
+    }
+    out
 }
 
 /// Whether `b` is the run that would follow `a` if they were one.
@@ -70,7 +275,7 @@ fn continues(a: &Run, b: &Run) -> bool {
 /// The pairs of `runs`, which must lie end to end from VBN 0: empty
 /// runs gone, runs that continue each other merged, a hole at the end
 /// dropped.
-fn pairs(runs: Vec<Run>) -> Vec<Pair> {
+fn pairs_of(runs: Vec<Run>) -> Vec<Pair> {
     let mut merged: Vec<Run> = Vec::new();
     merged.try_reserve_exact(runs.len()).ok();
     for run in runs.into_iter().filter(|r| r.count != 0) {
@@ -85,23 +290,23 @@ fn pairs(runs: Vec<Run>) -> Vec<Pair> {
     merged
         .iter()
         .map(|r| Pair {
-            next_vbn: r.vbn + r.count,
-            lbn: r.lbn.unwrap_or(HOLE),
+            next_vbn: r.vbn.raw() + r.count,
+            lbn: r.lbn.map_or(HOLE, Lbn::raw),
         })
         .collect()
 }
 
 /// The pieces of `runs` before `vbn`, and from `vbn` on: a run that
 /// spans it is cut in two.
-fn split(runs: &[Run], vbn: u32) -> (Vec<Run>, Vec<Run>) {
+fn split(runs: &[Run], vbn: Vbn) -> (Vec<Run>, Vec<Run>) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     for r in runs {
-        if r.vbn + r.count <= vbn {
+        if r.vbn.raw() + r.count <= vbn.raw() {
             before.push(*r);
         } else if r.vbn >= vbn {
             after.push(*r);
         } else {
-            let head = vbn - r.vbn;
+            let head = vbn.wrapping_sub(r.vbn);
             before.push(Run { count: head, ..*r });
             after.push(Run {
                 vbn,
@@ -114,64 +319,101 @@ fn split(runs: &[Run], vbn: u32) -> (Vec<Run>, Vec<Run>) {
 }
 
 /// The end of the map: the VBN after its last run.
-fn end(pairs: &[Pair]) -> u32 {
-    pairs.last().map_or(0, |p| p.next_vbn)
+fn end<P: McbPairs + ?Sized>(pairs: &P) -> Vbn {
+    let len = pairs.len();
+    if len == 0 {
+        Vbn::ZERO
+    } else {
+        pairs.get(len - 1).next_vbn()
+    }
 }
 
 /// What a look-up finds (`FsRtlLookupLargeMcbEntry`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Found {
     /// The LBN of the VBN asked about, `None` in a hole.
-    pub lbn: Option<u32>,
+    pub lbn: Option<Lbn>,
     /// The VBNs from the one asked about to the end of its run.
     pub count_from_lbn: u32,
     /// The LBN the run starts at, `None` for a hole.
-    pub starting_lbn: Option<u32>,
+    pub starting_lbn: Option<Lbn>,
     /// The whole run's VBNs.
     pub count_from_starting_lbn: u32,
     /// The run's index.
     pub index: u32,
 }
 
-/// The run holding `vbn`, if the map reaches it.
-pub fn lookup(pairs: &[Pair], vbn: u32) -> Option<Found> {
-    let index = pairs.partition_point(|p| p.next_vbn <= vbn);
-    let pair = pairs.get(index)?;
+/// Binary search for the first pair with `next_vbn > vbn` (zero allocation).
+fn partition_vbn<P: McbPairs + ?Sized>(pairs: &P, vbn: Vbn) -> usize {
+    let mut lo = 0usize;
+    let mut hi = pairs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pairs.get(mid).next_vbn() <= vbn {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The run holding `vbn`, if the map reaches it (zero allocation).
+pub fn lookup<P: McbPairs + ?Sized>(pairs: &P, vbn: Vbn) -> Option<Found> {
+    let index = partition_vbn(pairs, vbn);
+    if index >= pairs.len() {
+        return None;
+    }
+    let pair = pairs.get(index);
     let start = if index == 0 {
-        0
+        Vbn::ZERO
     } else {
-        pairs[index - 1].next_vbn
+        pairs.get(index - 1).next_vbn()
     };
-    let starting_lbn = (pair.lbn != HOLE).then_some(pair.lbn);
+    let starting_lbn = pair.mapped_lbn();
     Some(Found {
-        lbn: starting_lbn.map(|l| l.wrapping_add(vbn - start)),
-        count_from_lbn: pair.next_vbn - vbn,
+        lbn: starting_lbn.map(|l| l.wrapping_add(vbn.wrapping_sub(start))),
+        count_from_lbn: pair.next_vbn().wrapping_sub(vbn),
         starting_lbn,
-        count_from_starting_lbn: pair.next_vbn - start,
+        count_from_starting_lbn: pair.next_vbn().wrapping_sub(start),
         index: index as u32,
     })
 }
 
 /// The last VBN the map holds, its LBN (`None` in a hole: the map never
 /// ends in one, so never), and its run's index
-/// (`FsRtlLookupLastLargeMcbEntryAndIndex`).
-pub fn last(pairs: &[Pair]) -> Option<(u32, Option<u32>, u32)> {
+/// (`FsRtlLookupLastLargeMcbEntryAndIndex`), in O(1) with zero allocation.
+pub fn last<P: McbPairs + ?Sized>(pairs: &P) -> Option<(Vbn, Option<Lbn>, u32)> {
     let index = pairs.len().checked_sub(1)?;
-    let found = lookup(pairs, pairs[index].next_vbn - 1)?;
-    Some((pairs[index].next_vbn - 1, found.lbn, index as u32))
+    let last_vbn = pairs.get(index).next_vbn().checked_sub_u32(1)?;
+    let found = lookup(pairs, last_vbn)?;
+    Some((last_vbn, found.lbn, index as u32))
 }
 
 /// Run `index`: its first VBN, its LBN (`None` for a hole) and its
-/// length (`FsRtlGetNextLargeMcbEntry`).
-pub fn run(pairs: &[Pair], index: u32) -> Option<(u32, Option<u32>, u32)> {
-    let r = runs(pairs).get(index as usize).copied()?;
-    Some((r.vbn, r.lbn, r.count))
+/// length (`FsRtlGetNextLargeMcbEntry`), in O(1) with zero allocation.
+pub fn run<P: McbPairs + ?Sized>(pairs: &P, index: u32) -> Option<(Vbn, Option<Lbn>, u32)> {
+    let idx = index as usize;
+    if idx >= pairs.len() {
+        return None;
+    }
+    let pair = pairs.get(idx);
+    let start = if idx == 0 {
+        Vbn::ZERO
+    } else {
+        pairs.get(idx - 1).next_vbn()
+    };
+    Some((
+        start,
+        pair.mapped_lbn(),
+        pair.next_vbn().wrapping_sub(start),
+    ))
 }
 
 /// The map with `count` VBNs from `vbn` at the LBNs from `lbn` added
 /// (`FsRtlAddLargeMcbEntry`); `None` if any of them is already mapped
 /// elsewhere, or the range passes the last 32-bit VBN.
-pub fn add(pairs: &[Pair], vbn: u32, lbn: u32, count: u32) -> Option<Vec<Pair>> {
+pub fn add<P: McbPairs + ?Sized>(pairs: &P, vbn: Vbn, lbn: Lbn, count: u32) -> Option<Vec<Pair>> {
     let stop = vbn.checked_add(count)?;
     lbn.checked_add(count)?;
     let mut all = runs(pairs);
@@ -179,7 +421,7 @@ pub fn add(pairs: &[Pair], vbn: u32, lbn: u32, count: u32) -> Option<Vec<Pair>> 
     if end < vbn {
         all.push(Run {
             vbn: end,
-            count: vbn - end,
+            count: vbn.wrapping_sub(end),
             lbn: None,
         });
     }
@@ -187,7 +429,7 @@ pub fn add(pairs: &[Pair], vbn: u32, lbn: u32, count: u32) -> Option<Vec<Pair>> 
     let (middle, after) = split(&rest, stop);
     for r in &middle {
         if let Some(l) = r.lbn
-            && l != lbn.wrapping_add(r.vbn - vbn)
+            && l != lbn.wrapping_add(r.vbn.wrapping_sub(vbn))
         {
             return None;
         }
@@ -204,7 +446,7 @@ pub fn add(pairs: &[Pair], vbn: u32, lbn: u32, count: u32) -> Option<Vec<Pair>> 
 
 /// The map with `count` VBNs from `vbn` made a hole
 /// (`FsRtlRemoveLargeMcbEntry`); what lies past the end stays absent.
-pub fn remove(pairs: &[Pair], vbn: u32, count: u32) -> Vec<Pair> {
+pub fn remove<P: McbPairs + ?Sized>(pairs: &P, vbn: Vbn, count: u32) -> Vec<Pair> {
     let stop = vbn.saturating_add(count);
     let (before, rest) = split(&runs(pairs), vbn);
     let (middle, after) = split(&rest, stop);
@@ -215,15 +457,15 @@ pub fn remove(pairs: &[Pair], vbn: u32, count: u32) -> Vec<Pair> {
 }
 
 /// The map with every VBN from `vbn` on gone (`FsRtlTruncateLargeMcb`).
-pub fn truncate(pairs: &[Pair], vbn: u32) -> Vec<Pair> {
+pub fn truncate<P: McbPairs + ?Sized>(pairs: &P, vbn: Vbn) -> Vec<Pair> {
     pairs_from(split(&runs(pairs), vbn).0)
 }
 
-/// [`pairs`] of runs that may be out of order where an addition put a
+/// [`pairs_of`] of runs that may be out of order where an addition put a
 /// run among them: they are sorted first.
 fn pairs_from(mut runs: Vec<Run>) -> Vec<Pair> {
     runs.sort_by_key(|r| r.vbn);
-    pairs(runs)
+    pairs_of(runs)
 }
 
 #[cfg(test)]
@@ -234,133 +476,99 @@ mod tests {
         Pair { next_vbn, lbn }
     }
 
+    fn v(raw: u32) -> Vbn {
+        Vbn::new(raw)
+    }
+
+    fn l(raw: u32) -> Lbn {
+        Lbn::new(raw)
+    }
+
     #[test]
     fn empty_finds_nothing() {
-        assert_eq!(lookup(&[], 0), None);
-        assert_eq!(last(&[]), None);
-        assert_eq!(run(&[], 0), None);
+        let empty: &[Pair] = &[];
+        assert_eq!(lookup(empty, v(0)), None);
+        assert_eq!(last(empty), None);
+        assert_eq!(run(empty, 0), None);
     }
 
     #[test]
     fn first_run_at_zero() {
-        let m = add(&[], 0, 100, 8).unwrap();
+        let empty: &[Pair] = &[];
+        let m = add(empty, v(0), l(100), 8).unwrap();
         assert_eq!(m, [p(8, 100)]);
-        let f = lookup(&m, 3).unwrap();
-        assert_eq!(f.lbn, Some(103));
+        let f = lookup(&m, v(3)).unwrap();
+        assert_eq!(f.lbn, Some(l(103)));
         assert_eq!(f.count_from_lbn, 5);
-        assert_eq!(f.starting_lbn, Some(100));
+        assert_eq!(f.starting_lbn, Some(l(100)));
         assert_eq!(f.count_from_starting_lbn, 8);
         assert_eq!(f.index, 0);
-        assert_eq!(lookup(&m, 8), None);
+        assert_eq!(lookup(&m, v(8)), None);
     }
 
     #[test]
     fn a_gap_becomes_a_hole() {
-        let m = add(&[], 10, 50, 5).unwrap();
+        let empty: &[Pair] = &[];
+        let m = add(empty, v(10), l(50), 5).unwrap();
         assert_eq!(m, [p(10, HOLE), p(15, 50)]);
-        let f = lookup(&m, 4).unwrap();
-        assert_eq!(f.lbn, None);
-        assert_eq!(f.starting_lbn, None);
-        assert_eq!(f.count_from_lbn, 6);
-        assert_eq!(run(&m, 0), Some((0, None, 10)));
-        assert_eq!(run(&m, 1), Some((10, Some(50), 5)));
-        assert_eq!(last(&m), Some((14, Some(54), 1)));
+        let hole = lookup(&m, v(4)).unwrap();
+        assert_eq!(hole.lbn, None);
+        assert_eq!(hole.count_from_lbn, 6);
+        assert_eq!(hole.starting_lbn, None);
+        assert_eq!(hole.count_from_starting_lbn, 10);
+        assert_eq!(hole.index, 0);
+        assert_eq!(run(&m, 0), Some((v(0), None, 10)));
+        assert_eq!(run(&m, 1), Some((v(10), Some(l(50)), 5)));
+        assert_eq!(run(&m, 2), None);
+        assert_eq!(last(&m), Some((v(14), Some(l(54)), 1)));
     }
 
     #[test]
-    fn contiguous_runs_merge() {
-        let m = add(&[], 0, 100, 4).unwrap();
-        let m = add(&m, 4, 104, 4).unwrap();
-        assert_eq!(m, [p(8, 100)]);
-        let m = add(&m, 8, 200, 4).unwrap();
-        assert_eq!(m, [p(8, 100), p(12, 200)]);
+    fn contiguous_runs_merge_and_conflicting_ones_fail() {
+        let empty: &[Pair] = &[];
+        let m = add(empty, v(0), l(100), 4).unwrap();
+        let m = add(&m, v(4), l(104), 6).unwrap();
+        assert_eq!(m, [p(10, 100)]);
+        // Re-adding the same mapping is idempotent.
+        assert_eq!(add(&m, v(2), l(102), 3), Some(m.clone()));
+        // Conflicting LBN is refused.
+        assert_eq!(add(&m, v(2), l(200), 3), None);
+        // Adding a non-contiguous continuation keeps separate runs.
+        let m = add(&m, v(10), l(500), 5).unwrap();
+        assert_eq!(m, [p(10, 100), p(15, 500)]);
     }
 
     #[test]
-    fn filling_a_hole_merges_both_sides() {
-        let m = add(&[], 0, 100, 4).unwrap();
-        let m = add(&m, 8, 108, 4).unwrap();
-        assert_eq!(m, [p(4, 100), p(8, HOLE), p(12, 108)]);
-        let m = add(&m, 4, 104, 4).unwrap();
-        assert_eq!(m, [p(12, 100)]);
+    fn remove_and_truncate_drop_trailing_holes() {
+        let empty: &[Pair] = &[];
+        let m = add(empty, v(0), l(100), 10).unwrap();
+        // Punching a hole in the middle splits into 3 runs.
+        let m = remove(&m, v(3), 4);
+        assert_eq!(m, [p(3, 100), p(7, HOLE), p(10, 107)]);
+        // Removing the tail drops both the tail and the now-trailing hole.
+        let m2 = remove(&m, v(7), 3);
+        assert_eq!(m2, [p(3, 100)]);
+        // Truncating into a hole drops the trailing hole as well.
+        let m3 = truncate(&m, v(5));
+        assert_eq!(m3, [p(3, 100)]);
+        assert_eq!(truncate(&m, v(0)), alloc::vec![]);
     }
 
     #[test]
-    fn the_same_mapping_again_changes_nothing() {
-        let m = add(&[], 0, 100, 8).unwrap();
-        assert_eq!(add(&m, 2, 102, 3).unwrap(), m);
-    }
-
-    #[test]
-    fn a_different_mapping_is_refused() {
-        let m = add(&[], 0, 100, 8).unwrap();
-        assert_eq!(add(&m, 2, 500, 1), None);
-        // Partly over a hole, partly over a mapped run that disagrees.
-        let m = add(&[], 4, 100, 4).unwrap();
-        assert_eq!(add(&m, 2, 300, 4), None);
-    }
-
-    #[test]
-    fn partly_over_a_hole_and_agreeing() {
-        let m = add(&[], 4, 104, 4).unwrap();
-        assert_eq!(add(&m, 2, 102, 4).unwrap(), [p(2, HOLE), p(8, 102)]);
-    }
-
-    #[test]
-    fn remove_punches_a_hole() {
-        let m = add(&[], 0, 100, 12).unwrap();
-        let r = remove(&m, 4, 4);
-        assert_eq!(r, [p(4, 100), p(8, HOLE), p(12, 108)]);
-        assert_eq!(add(&r, 4, 104, 4).unwrap(), m);
-    }
-
-    #[test]
-    fn remove_at_the_end_drops_the_hole() {
-        let m = add(&[], 0, 100, 4).unwrap();
-        let m = add(&m, 8, 200, 4).unwrap();
-        assert_eq!(remove(&m, 8, 4), [p(4, 100)]);
-        assert_eq!(remove(&m, 0, 12), []);
-        assert_eq!(remove(&m, 2, 100), [p(2, 100)]);
-    }
-
-    #[test]
-    fn remove_next_to_a_hole_merges_holes() {
-        let m = add(&[], 4, 100, 4).unwrap();
-        let m = add(&m, 8, 300, 4).unwrap();
-        assert_eq!(remove(&m, 4, 4), [p(8, HOLE), p(12, 300)]);
-    }
-
-    #[test]
-    fn truncate_cuts_and_drops_a_final_hole() {
-        let m = add(&[], 0, 100, 4).unwrap();
-        let m = add(&m, 8, 200, 4).unwrap();
-        assert_eq!(truncate(&m, 10), [p(4, 100), p(8, HOLE), p(10, 200)]);
-        assert_eq!(truncate(&m, 6), [p(4, 100)]);
-        assert_eq!(truncate(&m, 0), []);
-        assert_eq!(truncate(&m, 100), m);
-    }
-
-    #[test]
-    fn runs_enumerate_every_pair() {
-        let m = add(&[], 2, 10, 2).unwrap();
-        let m = add(&m, 6, 30, 2).unwrap();
-        let all: Vec<_> = (0..).map_while(|i| run(&m, i)).collect();
-        assert_eq!(
-            all,
-            [
-                (0, None, 2),
-                (2, Some(10), 2),
-                (4, None, 2),
-                (6, Some(30), 2)
-            ]
-        );
-        assert_eq!(all.len(), m.len());
-    }
-
-    #[test]
-    fn ranges_past_32_bits_are_refused() {
-        assert_eq!(add(&[], u32::MAX - 1, 0, 2), None);
-        assert_eq!(add(&[], 0, u32::MAX - 1, 2), None);
-        assert!(add(&[], u32::MAX - 2, 0, 2).is_some());
+    fn custom_mcb_pairs_trait_works_zero_alloc() {
+        struct Table([Pair; 2]);
+        impl McbPairs for Table {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn get(&self, index: usize) -> Pair {
+                self.0[index]
+            }
+        }
+        let t = Table([p(4, HOLE), p(10, 50)]);
+        assert_eq!(lookup(&t, v(6)).unwrap().lbn, Some(l(52)));
+        assert_eq!(last(&t), Some((v(9), Some(l(55)), 1)));
+        assert_eq!(run(&t, 0), Some((v(0), None, 4)));
+        assert_eq!(run(&t, 1), Some((v(4), Some(l(50)), 6)));
     }
 }

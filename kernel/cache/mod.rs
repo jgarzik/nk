@@ -510,7 +510,7 @@ pub(crate) unsafe extern "C" fn CcGetDirtyPages(
                                 let old = b.oldest_lsn.read(&d);
                                 let new = b.newest_lsn.read(&d);
                                 drop(d);
-                                entries.push((b.file_offset as i64, b.byte_length, old, new));
+                                entries.push((b.file_offset().as_i64(), b.byte_length(), old, new));
                             }
                         }
                     });

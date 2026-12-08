@@ -19,7 +19,7 @@ use crate::kcore::seh::{EXCEPTION_NONCONTINUABLE, raise};
 use crate::memory::pool;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_fsrtl::mcb::{self, Pair};
+use nk_fsrtl::mcb::{self, Lbn, McbPairs, Pair, Vbn};
 use nk_ntabi::fsrtl::{BASE_MCB, LARGE_MCB};
 use nk_ntabi::ke::FAST_MUTEX;
 use nk_ntabi::status::{
@@ -35,19 +35,51 @@ const FIRST_PAIRS: u32 = 15;
 /// `BASE_MCB.Flags`: raise when memory runs out, as a large MCB does.
 const RAISE_ON_FAILURE: u16 = 1;
 
-/// Read a `BASE_MCB`'s pairs without taking any lock.
+/// Zero-allocation read-only view over a `BASE_MCB`'s pool-allocated pair array.
 ///
-/// # Safety
-/// `base` is an initialized `BASE_MCB` synchronized by its caller.
-unsafe fn read_base(base: *const BASE_MCB) -> Vec<Pair> {
-    // SAFETY: per the contract; the array holds `PairCount` pairs.
-    unsafe {
-        let count = (*base).PairCount as usize;
-        let pairs = (*base).Mapping.cast::<Pair>();
-        if count == 0 || pairs.is_null() {
-            return Vec::new();
+/// # Invariants
+/// `ptr` is null when `len == 0`, or points to `len` initialized `Pair` entries
+/// synchronized by the caller (`LARGE_MCB.GuardedMutex` or caller-held lock for
+/// `BASE_MCB`).
+struct RawMcbPairs {
+    ptr: *const Pair,
+    len: usize,
+}
+
+impl RawMcbPairs {
+    /// Borrow `base`'s pair array without copying or allocating.
+    ///
+    /// # Safety
+    /// `base` is an initialized `BASE_MCB` synchronized for the duration of the
+    /// returned view.
+    unsafe fn from_base(base: *const BASE_MCB) -> Self {
+        // SAFETY: `base` is a synchronized initialized `BASE_MCB`.
+        let count = unsafe { (*base).PairCount } as usize;
+        // SAFETY: `base` is a synchronized initialized `BASE_MCB`.
+        let ptr = unsafe { (*base).Mapping }.cast::<Pair>();
+        if count == 0 || ptr.is_null() {
+            Self {
+                ptr: core::ptr::null(),
+                len: 0,
+            }
+        } else {
+            Self { ptr, len: count }
         }
-        (0..count).map(|i| pairs.add(i).read()).collect()
+    }
+}
+
+impl McbPairs for RawMcbPairs {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Pair {
+        debug_assert!(index < self.len);
+        // SAFETY: `index < self.len` and `self.ptr` points to `self.len` live
+        // synchronized `Pair` entries per `RawMcbPairs` invariants.
+        unsafe { self.ptr.wrapping_add(index).read() }
     }
 }
 
@@ -85,36 +117,28 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
     true
 }
 
-/// The control block's pairs.
-///
-/// # Safety
-/// `mcb` is an initialised large MCB whose mutex the caller holds.
-unsafe fn read(mcb: *const LARGE_MCB) -> Vec<Pair> {
-    // SAFETY: per the contract.
-    unsafe { read_base(&raw const (*mcb).BaseMcb) }
-}
-
 /// Make `pairs` the control block's, growing its array if they do not
 /// fit. False if there was no memory for that, the control block
 /// unchanged.
 ///
 /// # Safety
-/// As [`read`].
+/// `mcb` is an initialised large MCB whose mutex the caller holds.
 unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
     // SAFETY: per the contract.
     unsafe { write_base(&raw mut (*mcb).BaseMcb, pairs) }
 }
 
-/// Run `f` on the control block's pairs with its mutex held.
+/// Run `f` on the control block's pairs with its mutex held (zero allocation).
 ///
 /// # Safety
 /// `mcb` is an initialised large MCB; the caller is at or below
 /// `APC_LEVEL`.
-unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&[Pair]) -> R) -> R {
+unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&RawMcbPairs) -> R) -> R {
     // SAFETY: per the contract.
     unsafe {
         KeAcquireGuardedMutex((*mcb).GuardedMutex);
-        let r = f(&read(mcb));
+        let pairs = RawMcbPairs::from_base(&raw const (*mcb).BaseMcb);
+        let r = f(&pairs);
         KeReleaseGuardedMutex((*mcb).GuardedMutex);
         r
     }
@@ -129,13 +153,14 @@ unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&[Pair]) -> R) -> R {
 unsafe fn update<R>(
     mcb: *mut LARGE_MCB,
     context: *mut Context,
-    f: impl FnOnce(&[Pair]) -> (Option<Vec<Pair>>, R),
+    f: impl FnOnce(&RawMcbPairs) -> (Option<Vec<Pair>>, R),
 ) -> R {
     // SAFETY: per the contract. Nothing is held when raising: the mutex
     // is given up and every Rust value dropped first.
     unsafe {
         KeAcquireGuardedMutex((*mcb).GuardedMutex);
-        let (new, r) = f(&read(mcb));
+        let pairs = RawMcbPairs::from_base(&raw const (*mcb).BaseMcb);
+        let (new, r) = f(&pairs);
         let stored = new.is_none_or(|pairs| write(mcb, &pairs));
         KeReleaseGuardedMutex((*mcb).GuardedMutex);
         if !stored {
@@ -150,15 +175,14 @@ unsafe fn update<R>(
     }
 }
 
-/// Write a 64-bit number, a VBN, LBN or count, where the caller asked
-/// for one: 32-bit values zero-extended, a hole's LBN as -1, as the
-/// pinned kernel writes them.
+/// Write a 64-bit VBN, LBN, or count where the caller asked for one: 32-bit
+/// values zero-extended, a hole's LBN as -1, as the pinned kernel writes them.
 ///
 /// # Safety
 /// `to` is null or writable.
 unsafe fn put(to: *mut i64, value: Option<u32>) {
     if !to.is_null() {
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `to` is null or writable.
         unsafe { to.write_unaligned(value.map_or(-1, i64::from)) };
     }
 }
@@ -262,7 +286,12 @@ unsafe extern "C" fn nk_fsrtl_add_large_mcb_entry(
     unsafe {
         let count = fourth_argument(&*context) as u32;
         update(mcb, context, |pairs| {
-            match mcb::add(pairs, vbn as u32, lbn as u32, count) {
+            match mcb::add(
+                pairs,
+                Vbn::from_i64_trunc(vbn),
+                Lbn::from_i64_trunc(lbn),
+                count,
+            ) {
                 Some(new) => (Some(new), 1),
                 None => (None, 0),
             }
@@ -285,7 +314,10 @@ unsafe extern "C" fn nk_fsrtl_remove_large_mcb_entry(
     // SAFETY: per the contract.
     unsafe {
         update(mcb, context, |pairs| {
-            (Some(mcb::remove(pairs, vbn as u32, count as u32)), ())
+            (
+                Some(mcb::remove(pairs, Vbn::from_i64_trunc(vbn), count as u32)),
+                (),
+            )
         })
     }
 }
@@ -305,7 +337,7 @@ unsafe extern "C" fn nk_fsrtl_truncate_large_mcb(
     // SAFETY: per the contract.
     unsafe {
         update(mcb, context, |pairs| {
-            (Some(mcb::truncate(pairs, vbn as u32)), ())
+            (Some(mcb::truncate(pairs, Vbn::from_i64_trunc(vbn))), ())
         })
     }
 }
@@ -328,12 +360,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLargeMcbEntry(
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
-        let Some(found) = locked(mcb, |pairs| mcb::lookup(pairs, vbn as u32)) else {
+        let Some(found) = locked(mcb, |pairs| mcb::lookup(pairs, Vbn::from_i64_trunc(vbn))) else {
             return 0;
         };
-        put(lbn, found.lbn);
+        put(lbn, found.lbn.map(Lbn::raw));
         put(count_from_lbn, Some(found.count_from_lbn));
-        put(starting_lbn, found.starting_lbn);
+        put(starting_lbn, found.starting_lbn.map(Lbn::raw));
         put(count_from_starting_lbn, Some(found.count_from_starting_lbn));
         if !index.is_null() {
             index.write_unaligned(found.index);
@@ -360,8 +392,8 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLastLargeMcbEntryAndIndex(
         let Some((last, at, run)) = locked(mcb, mcb::last) else {
             return 0;
         };
-        put(vbn, Some(last));
-        put(lbn, at);
+        put(vbn, Some(last.raw()));
+        put(lbn, at.map(Lbn::raw));
         index.write_unaligned(run);
         1
     }
@@ -385,8 +417,8 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
         let Some((start, at, length)) = locked(mcb, |pairs| mcb::run(pairs, index)) else {
             return 0;
         };
-        put(vbn, Some(start));
-        put(lbn, at);
+        put(vbn, Some(start.raw()));
+        put(lbn, at.map(Lbn::raw));
         put(count, Some(length));
         1
     }
@@ -493,8 +525,13 @@ pub(crate) unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
-        let Some(new) = mcb::add(&pairs, vbn as u32, lbn as u32, count as u32) else {
+        let pairs = RawMcbPairs::from_base(mcb);
+        let Some(new) = mcb::add(
+            &pairs,
+            Vbn::from_i64_trunc(vbn),
+            Lbn::from_i64_trunc(lbn),
+            count as u32,
+        ) else {
             return STATUS_INVALID_PARAMETER;
         };
         if write_base(mcb, &new) {
@@ -535,8 +572,8 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
-        let new = mcb::remove(&pairs, vbn as u32, count as u32);
+        let pairs = RawMcbPairs::from_base(mcb);
+        let new = mcb::remove(&pairs, Vbn::from_i64_trunc(vbn), count as u32);
         u8::from(write_base(mcb, &new))
     }
 }
@@ -552,8 +589,8 @@ pub(crate) unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i6
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
-        let new = mcb::truncate(&pairs, vbn as u32);
+        let pairs = RawMcbPairs::from_base(mcb);
+        let new = mcb::truncate(&pairs, Vbn::from_i64_trunc(vbn));
         let _ = write_base(mcb, &new);
     }
 }
@@ -577,13 +614,13 @@ pub(crate) unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
-        let Some(found) = mcb::lookup(&pairs, vbn as u32) else {
+        let pairs = RawMcbPairs::from_base(mcb);
+        let Some(found) = mcb::lookup(&pairs, Vbn::from_i64_trunc(vbn)) else {
             return 0;
         };
-        put(lbn, found.lbn);
+        put(lbn, found.lbn.map(Lbn::raw));
         put(count_from_lbn, Some(found.count_from_lbn));
-        put(starting_lbn, found.starting_lbn);
+        put(starting_lbn, found.starting_lbn.map(Lbn::raw));
         put(count_from_starting_lbn, Some(found.count_from_starting_lbn));
         if !index.is_null() {
             index.write_unaligned(found.index);
@@ -607,12 +644,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
+        let pairs = RawMcbPairs::from_base(mcb);
         let Some((last, at, _)) = mcb::last(&pairs) else {
             return 0;
         };
-        put(vbn, Some(last));
-        put(lbn, at);
+        put(vbn, Some(last.raw()));
+        put(lbn, at.map(Lbn::raw));
         1
     }
 }
@@ -633,12 +670,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
+        let pairs = RawMcbPairs::from_base(mcb);
         let Some((last, at, run)) = mcb::last(&pairs) else {
             return 0;
         };
-        put(vbn, Some(last));
-        put(lbn, at);
+        put(vbn, Some(last.raw()));
+        put(lbn, at.map(Lbn::raw));
         if !index.is_null() {
             index.write_unaligned(run);
         }
@@ -663,12 +700,12 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
     }
     // SAFETY: per caller contract.
     unsafe {
-        let pairs = read_base(mcb);
+        let pairs = RawMcbPairs::from_base(mcb);
         let Some((start, at, length)) = mcb::run(&pairs, index) else {
             return 0;
         };
-        put(vbn, Some(start));
-        put(lbn, at);
+        put(vbn, Some(start.raw()));
+        put(lbn, at.map(Lbn::raw));
         put(count, Some(length));
         1
     }

@@ -38,7 +38,8 @@ use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use nk_cache::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
+use nk_cache::bcblist::{self, BCB_NODE, BcbList, Entry, Handle, OBCB_NODE};
+use nk_cache::{FileOffset, FileRange};
 use nk_kcore::{LockedCell, PeekBool};
 use nk_memory::pt::Prot;
 use nk_ntabi::cc::*;
@@ -50,16 +51,15 @@ use nk_ntabi::thread::DISABLE_PAGE_FAULT_CLUSTERING;
 /// No VACB.
 const NO_VACB: usize = usize::MAX;
 
-/// A buffer control block. `node_type` comes first, as the handle tests
-/// read it there.
+/// A buffer control block. Begins with Windows' driver-visible [`PUBLIC_BCB`]
+/// prefix (`NodeTypeCode`, `NodeByteSize`, `MappedLength`, `MappedFileOffset`)
+/// at offset 0.
 #[repr(C)]
 pub(crate) struct Bcb {
-    node_type: u16,
+    pub public: PUBLIC_BCB,
     /// Under [`DIRTY`].
     pub(super) dirty: PeekBool<CcDirtyLock>,
-    pub byte_length: u32,
-    pub file_offset: u64,
-    pub beyond_last_byte: u64,
+    pub beyond_last_byte: FileOffset,
     pub oldest_lsn: LockedCell<i64, CcDirtyLock>,
     pub newest_lsn: LockedCell<i64, CcDirtyLock>,
     // Under the map's BCB mutex.
@@ -79,7 +79,45 @@ pub(crate) struct Bcb {
     resource: UnsafeCell<ERESOURCE>,
 }
 
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(Bcb, public) == 0);
+    assert!(offset_of!(PUBLIC_BCB, NodeTypeCode) == 0x00);
+    assert!(offset_of!(PUBLIC_BCB, NodeByteSize) == 0x02);
+    assert!(offset_of!(PUBLIC_BCB, MappedLength) == 0x04);
+    assert!(offset_of!(PUBLIC_BCB, MappedFileOffset) == 0x08);
+    assert!(size_of::<Bcb>() <= i16::MAX as usize);
+};
+
+/// Zero-allocation [`BcbList`] adapter over a live `BcbSlot` slice borrowed
+/// under `Scm::with_bcbs`.
+struct LiveBcbs<'a>(&'a [super::BcbSlot]);
+
+impl BcbList for LiveBcbs<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Entry {
+        // SAFETY: `LiveBcbs` is only constructed inside `Scm::with_bcbs`, where
+        // every `BcbSlot` in `self.0` points to a live `Bcb`.
+        unsafe { (*self.0[index].as_ptr()).entry() }
+    }
+}
+
 impl Bcb {
+    #[inline]
+    pub(crate) fn file_offset(&self) -> FileOffset {
+        FileOffset::new(self.public.MappedFileOffset as u64)
+    }
+
+    #[inline]
+    pub(crate) fn byte_length(&self) -> u32 {
+        self.public.MappedLength
+    }
+
     fn resource(&self) -> *mut ERESOURCE {
         self.resource.get()
     }
@@ -90,7 +128,7 @@ impl Bcb {
 
     fn entry(&self) -> Entry {
         Entry {
-            offset: self.file_offset,
+            offset: self.file_offset(),
             beyond: self.beyond_last_byte,
             dirty: self.is_dirty(),
         }
@@ -98,8 +136,8 @@ impl Bcb {
 
     /// Pages the BCB's range touches.
     fn pages(&self) -> u64 {
-        let page = PAGE_SIZE as u64;
-        self.beyond_last_byte.div_ceil(page) - self.file_offset / page
+        FileRange::new(self.file_offset(), self.beyond_last_byte)
+            .map_or(0, FileRange::touched_pages)
     }
 
     /// Its address while pinned: where its first byte is mapped.
@@ -350,7 +388,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
         for (b, _) in &(*obcb_ptr).bcbs {
             let child = &**b;
             if child.is_dirty() && child.vacb.load(Ordering::Acquire) != NO_VACB {
-                cache::set_range_modified(child.base(), child.byte_length as usize);
+                cache::set_range_modified(child.base(), child.byte_length() as usize);
             }
         }
         if (*obcb_ptr).va_pages > 0 {
@@ -574,11 +612,14 @@ fn pin_file_data(
     };
     let fresh = alloc_in_pool(
         Bcb {
-            node_type: BCB_NODE,
+            public: PUBLIC_BCB {
+                NodeTypeCode: BCB_NODE as i16,
+                NodeByteSize: size_of::<Bcb>() as i16,
+                MappedLength: (bcb_end - bcb_offset) as u32,
+                MappedFileOffset: bcb_offset as i64,
+            },
             dirty: PeekBool::new(false),
-            byte_length: (bcb_end - bcb_offset) as u32,
-            file_offset: bcb_offset,
-            beyond_last_byte: bcb_end,
+            beyond_last_byte: FileOffset::new(bcb_end),
             oldest_lsn: LockedCell::new(0),
             newest_lsn: LockedCell::new(0),
             pin_count: Cell::new(0),
@@ -601,19 +642,17 @@ fn pin_file_data(
     // SAFETY: the fresh BCB, ours alone; its resource does not move.
     unsafe { resource::ExInitializeResourceLite((*fresh).resource()) };
     let mut view_opt = Some(v);
+    let req_range =
+        FileRange::new(FileOffset::new(offset), FileOffset::new(end)).expect("validated pin range");
     let (bcb_nn, used_fresh, takes_resource) = scm.with_bcbs(|bcbs, _| {
-        // SAFETY: BCBs on the list are live under the mutex.
-        let entries: alloc::vec::Vec<Entry> = bcbs
-            .iter()
-            .map(|&b| unsafe { (*b.as_ptr()).entry() })
-            .collect();
-        let (bcb, used_fresh) = match bcblist::find(&entries, offset, end) {
+        let view = LiveBcbs(bcbs);
+        let (bcb, used_fresh) = match bcblist::find(&view, req_range) {
             Ok(i) => (bcbs[i], false),
             Err(_) if flags & PIN_IF_BCB != 0 => {
                 return (None, false, false);
             }
             Err(_) => {
-                let at = entries.partition_point(|e| e.offset <= bcb_offset);
+                let at = bcblist::partition_offset(&view, FileOffset::new(bcb_offset));
                 if bcbs.try_reserve(1).is_err() {
                     return (None, false, false);
                 }
@@ -622,7 +661,7 @@ fn pin_file_data(
                 (slot, true)
             }
         };
-        // SAFETY: as above.
+        // SAFETY: BCBs on the list are live under the mutex.
         let b = unsafe { &*bcb.as_ptr() };
         let prev = b.pin_count.get();
         b.pin_count.set(prev + 1);
@@ -636,7 +675,7 @@ fn pin_file_data(
         if b.vacb.load(Ordering::Relaxed) == NO_VACB {
             let adopted = view_opt.take().expect("MappedView held");
             b.base_address.store(
-                adopted.va() - (offset - b.file_offset) as usize,
+                adopted.va() - (offset - b.file_offset().raw()) as usize,
                 Ordering::Relaxed,
             );
             b.vacb.store(adopted.into_raw_vacb(), Ordering::Release);
@@ -679,7 +718,7 @@ fn pin_file_data(
             }
             pinned.release_resource = true;
         }
-        b.base() + (offset - b.file_offset) as usize
+        b.base() + (offset - b.file_offset().raw()) as usize
     };
     let bcb_ptr = if flags & PIN_NO_READ == 0 {
         let mode = match how {
@@ -736,7 +775,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
             // Mark dirty pages modified in PfnDb before releasing the VACB so a
             // subsequent flush never loses writes even after `b.vacb` is cleared.
             if b.is_dirty() && b.vacb.load(Ordering::Acquire) != NO_VACB {
-                cache::set_range_modified(b.base(), b.byte_length as usize);
+                cache::set_range_modified(b.base(), b.byte_length() as usize);
             }
             let view = b.vacb.swap(NO_VACB, Ordering::AcqRel);
             b.base_address.store(0, Ordering::Release);
@@ -754,7 +793,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
         // SAFETY: off the list, pinned by nobody, and all `&Bcb` borrows ended above.
         // Poison node_type before free so stale handle reuse fails closed.
         unsafe {
-            (*bcb).node_type = 0;
+            (*bcb).public.NodeTypeCode = 0;
             resource::ExDeleteResourceLite((*bcb).resource());
             free_in_pool(bcb);
         }
@@ -1291,10 +1330,10 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
                 if lsn != 0 {
                     scm.flush_log_to_lsn(lsn);
                 }
-                cache::set_range_modified(b.base(), b.byte_length as usize);
+                cache::set_range_modified(b.base(), b.byte_length() as usize);
                 let result = flush::flush_section(
                     scm.sop,
-                    Some((b.file_offset, b.byte_length)),
+                    Some((b.file_offset().raw(), b.byte_length())),
                     Some(crate::fsrtl::acquire::CC_FLUSH),
                 );
                 if !(nt_error(result.Status)
@@ -1413,7 +1452,7 @@ pub(crate) fn delete_bcbs(scm: &Scm) {
                     "a map is deleted with BCB {bcb:p} pinned or dirty"
                 ));
             }
-            (*bcb).node_type = 0;
+            (*bcb).public.NodeTypeCode = 0;
             resource::ExDeleteResourceLite((*bcb).resource());
             free_in_pool(bcb);
         }
@@ -1446,30 +1485,28 @@ pub(crate) fn take_dirty_run(
 ) -> Option<DirtyRun> {
     let run = scm.with_bcbs(|bcbs, _| {
         let want_resource = uses_resource(scm);
-        // SAFETY: BCBs on the list are live under the mutex.
-        let entries: alloc::vec::Vec<Entry> = bcbs
-            .iter()
-            .map(|&b| unsafe { (*b.as_ptr()).entry() })
-            .collect();
-        let (start, stop, members) = bcblist::dirty_run(&entries, from, most)?;
+        let view = LiveBcbs(bcbs);
+        let mut taken: alloc::vec::Vec<(*mut Bcb, bool, i64, i64)> = alloc::vec::Vec::new();
+        let range = bcblist::dirty_run_into(&view, FileOffset::new(from), most, |i| {
+            if taken.try_reserve(1).is_err() {
+                return false;
+            }
+            taken.push((bcbs[i].as_ptr(), false, 0, 0));
+            true
+        })?;
+        let (start, stop) = (range.start().raw(), range.end().raw());
         if start >= end {
             return None;
         }
-        let Ok(mut taken) =
-            crate::rt::try_vec_with_capacity::<(*mut Bcb, bool, i64, i64)>(members.len())
-        else {
-            return None;
-        };
-        for &i in &members {
-            let ptr = bcbs[i].as_ptr();
-            // SAFETY: as above.
+        for &mut (ptr, ref mut takes, _, _) in &mut taken {
+            // SAFETY: BCBs on the list are live under the mutex.
             let b = unsafe { &*ptr };
             let prev = b.pin_count.get();
             b.pin_count.set(prev + 1);
             if prev == 0 {
                 b.uses_resource.set(want_resource);
             }
-            taken.push((ptr, b.uses_resource.get(), 0, 0));
+            *takes = b.uses_resource.get();
         }
         on_take(start, stop);
         Some(DirtyRun {
@@ -1488,9 +1525,13 @@ pub(crate) fn take_dirty_run(
             unsafe { resource::ExAcquireResourceExclusiveLite(b.resource(), 1) };
         }
         if b.vacb.load(Ordering::Acquire) != NO_VACB {
-            cache::set_range_modified(b.base(), b.byte_length as usize);
+            cache::set_range_modified(b.base(), b.byte_length() as usize);
         } else {
-            cache::set_section_range_modified(scm.sop, b.file_offset, b.byte_length as usize);
+            cache::set_section_range_modified(
+                scm.sop,
+                b.file_offset().raw(),
+                b.byte_length() as usize,
+            );
         }
         let (_, oldest, lsn) = set_clean(b);
         *oldest_saved = oldest;
@@ -1533,7 +1574,7 @@ pub(crate) fn discard_range(scm: &Scm, from: u64, to: u64) {
         bcbs.retain(|&b| {
             // SAFETY: BCBs on the list are live under the mutex.
             let bcb = unsafe { &*b.as_ptr() };
-            if bcb.beyond_last_byte <= from || bcb.file_offset >= to {
+            if bcb.beyond_last_byte.raw() <= from || bcb.file_offset().raw() >= to {
                 return true;
             }
             set_clean(bcb);
@@ -1548,7 +1589,7 @@ pub(crate) fn discard_range(scm: &Scm, from: u64, to: u64) {
     for b in gone {
         // SAFETY: off the list and pinned by nobody.
         unsafe {
-            (*b).node_type = 0;
+            (*b).public.NodeTypeCode = 0;
             resource::ExDeleteResourceLite((*b).resource());
             free_in_pool(b);
         }

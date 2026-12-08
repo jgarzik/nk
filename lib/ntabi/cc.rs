@@ -6,6 +6,17 @@ use crate::DriverFn;
 use crate::ke::KEVENT;
 use core::ffi::c_void;
 
+/// [`PUBLIC_BCB`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_public_bcb):
+/// driver-visible header prefix of a cache manager Buffer Control Block (`BCB`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PUBLIC_BCB {
+    pub NodeTypeCode: i16,
+    pub NodeByteSize: i16,
+    pub MappedLength: u32,
+    pub MappedFileOffset: i64,
+}
+
 /// [`CC_FILE_SIZES`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_cc_file_sizes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +82,11 @@ pub const PIN_HIGH_PRIORITY: u32 = 0x40;
 
 const _: () = {
     use core::mem::{offset_of, size_of};
+    assert!(size_of::<PUBLIC_BCB>() == 0x10);
+    assert!(offset_of!(PUBLIC_BCB, NodeTypeCode) == 0x00);
+    assert!(offset_of!(PUBLIC_BCB, NodeByteSize) == 0x02);
+    assert!(offset_of!(PUBLIC_BCB, MappedLength) == 0x04);
+    assert!(offset_of!(PUBLIC_BCB, MappedFileOffset) == 0x08);
     assert!(size_of::<CC_FILE_SIZES>() == 0x18);
     assert!(offset_of!(CC_FILE_SIZES, FileSize) == 0x08);
     assert!(offset_of!(CC_FILE_SIZES, ValidDataLength) == 0x10);
