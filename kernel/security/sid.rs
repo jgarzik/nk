@@ -34,7 +34,7 @@ unsafe fn valid(sid: PSID) -> bool {
 ///
 /// # Safety
 /// `sid` is null or points to a SID.
-unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
+pub(super) unsafe fn copy(sid: PSID) -> Option<([u8; SID_MAX_SIZE], usize)> {
     // SAFETY: per the contract; `sid` is null or its first two bytes are readable.
     if !unsafe { valid(sid) } {
         return None;

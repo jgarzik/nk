@@ -154,9 +154,8 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
             // WMI, which keeps only the names of the data blocks: the
             // references go back.
             for pdo in pdos {
-                // SAFETY: an object the driver referenced on WMI's
-                // behalf.
-                unsafe { object::object::dereference(pdo as *mut u8) };
+                // SAFETY: adopts and drops an object reference the driver took on WMI's behalf.
+                drop(unsafe { object::object::ObRef::adopt(pdo as *mut u8) });
             }
             if let Some(guids) = rules::registration_guids(&reply) {
                 WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);

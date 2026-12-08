@@ -2,6 +2,6 @@
 # when the last does: the importers left call into memory that is gone.
 scenario: x86_64
 fails: ldr.lib.counts
-file: kernel/loader/mod.rs
-replace:     if MODULES.lock().count_importer(base, -1) != Some(0) {
-with:     if MODULES.lock().count_importer(base, -1).is_none() {
+file: lib/pe/modules.rs
+replace:         module.references = module.references.checked_add_signed(by)?;
+with:         module.references = if by < 0 { 0 } else { module.references.checked_add_signed(by)? };

@@ -115,10 +115,8 @@ fn current(thread: &Thread) -> Option<RawImpersonation> {
 pub(crate) fn reference(thread: &Thread) -> Option<Worn> {
     let _lock = IMPERSONATION.lock();
     let found = current(thread)?;
-    // SAFETY: `IMPERSONATION` keeps `found.token` alive until we increment its refcount.
-    unsafe { object::reference(found.token.cast()) };
-    // SAFETY: adopts the +1 reference just acquired above.
-    let token = unsafe { object::ObRef::adopt_typed(found.token) };
+    // SAFETY: `IMPERSONATION` keeps `found.token` alive while we take a counted `ObRef`.
+    let token = unsafe { object::ObRef::new_typed(found.token) };
     Some(Worn {
         token,
         level: found.level,
@@ -180,8 +178,8 @@ pub(crate) fn set(thread: &Thread, new: Option<Worn>) {
 pub(crate) unsafe extern "C" fn thread_deleted(body: *mut c_void) {
     // SAFETY: thread is being deleted so no other reference exists to race `ClientSecurity`.
     if let Some(left) = current(unsafe { &*body.cast::<Thread>() }) {
-        // SAFETY: releases the thread slot's owned reference to its impersonation token.
-        unsafe { object::dereference(left.token.cast()) };
+        // SAFETY: adopts and drops the thread slot's owned reference to its impersonation token.
+        drop(unsafe { object::ObRef::<token::TokenBody>::adopt_typed(left.token) });
     }
 }
 
@@ -221,8 +219,8 @@ pub(crate) unsafe extern "C" fn PsReferenceImpersonationToken(
 /// `token` is null or a token the caller holds a reference to.
 pub(crate) unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut token::TokenBody) {
     if !token.is_null() {
-        // SAFETY: per the contract.
-        unsafe { object::dereference(token.cast()) };
+        // SAFETY: per the contract, adopts and drops the caller's token reference.
+        drop(unsafe { object::ObRef::adopt_typed(token) });
     }
 }
 
@@ -252,10 +250,8 @@ pub(crate) unsafe extern "C" fn PsImpersonateClient(
     let imp = if token.is_null() {
         None
     } else {
-        // SAFETY: `token` is a live `TOKEN_TYPE` per caller contract; take +1 ref.
-        unsafe { object::reference(token.cast()) };
-        // SAFETY: adopts the +1 reference just acquired for ownership by `Worn`.
-        let tok_ref = unsafe { object::ObRef::adopt_typed(token) };
+        // SAFETY: `token` is a live `TOKEN_TYPE` per caller contract; take a counted `ObRef`.
+        let tok_ref = unsafe { object::ObRef::new_typed(token) };
         Some(Worn {
             token: tok_ref,
             level: impersonation_level,
@@ -420,28 +416,21 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
         {
             return STATUS_BAD_IMPERSONATION_LEVEL;
         }
-        // SAFETY: `subject.ClientToken` is kept live by `subject_context`; take +1 ref.
-        unsafe { object::reference(subject.ClientToken.cast()) };
-        subject.ClientToken.cast::<token::TokenBody>()
+        // SAFETY: `subject.ClientToken` is kept live by `subject_context`; take a counted `ObRef`.
+        unsafe { object::ObRef::<token::TokenBody>::new_typed(subject.ClientToken.cast()) }
     } else if !subject.PrimaryToken.is_null() {
-        // SAFETY: `subject.PrimaryToken` is kept live by `subject_context`; take +1 ref.
-        unsafe { object::reference(subject.PrimaryToken.cast()) };
-        subject.PrimaryToken.cast::<token::TokenBody>()
+        // SAFETY: `subject.PrimaryToken` is kept live by `subject_context`; take a counted `ObRef`.
+        unsafe { object::ObRef::<token::TokenBody>::new_typed(subject.PrimaryToken.cast()) }
     } else {
         return STATUS_NO_TOKEN;
     };
     let effective_only = asked.EffectiveOnly != 0;
     let dynamic = asked.ContextTrackingMode != 0;
     let token = if dynamic {
-        client
+        client.into_typed_raw()
     } else {
-        let copy = {
-            // SAFETY: `client` holds a live +1 reference to a `TokenBody`.
-            let tok = unsafe { &*client };
-            tok.duplicate(TokenType::Impersonation, asked.ImpersonationLevel, false)
-        };
-        // SAFETY: releases the temporary +1 reference taken on `client` above.
-        unsafe { object::dereference(client.cast()) };
+        let copy = client.duplicate(TokenType::Impersonation, asked.ImpersonationLevel, false);
+        drop(client);
         match copy {
             Some(copy) => copy.into_typed_raw(),
             None => return STATUS_INSUFFICIENT_RESOURCES,
@@ -556,10 +545,8 @@ pub(crate) unsafe extern "C" fn SeImpersonateClientEx(
             .read_unaligned()
     }
     .cast::<token::TokenBody>();
-    // SAFETY: `context` holds a live reference to `tok_ptr`; take +1 ref.
-    unsafe { object::reference(tok_ptr.cast()) };
-    // SAFETY: adopts the +1 reference just acquired above.
-    let token = unsafe { object::ObRef::adopt_typed(tok_ptr) };
+    // SAFETY: `context` holds a live reference to `tok_ptr`; take a counted `ObRef`.
+    let token = unsafe { object::ObRef::new_typed(tok_ptr) };
     // SAFETY: `thread` is a live `ETHREAD`; `token` owns its reference.
     set(
         unsafe { &*thread },

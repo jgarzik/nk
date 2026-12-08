@@ -48,18 +48,21 @@
 //! nobody grants.
 //!
 //! Not done: object-specific and conditional entries (skipped, as are
-//! all types but allow and deny), restricted tokens, mandatory integrity
-//! policy and process trust labels, AppContainer and central access
-//! policy checks, auditing.
+//! all types but allow, deny, and mandatory label), process trust
+//! labels, central access policy checks, auditing.
 //!
 //! [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/4f1bbcbb-814a-4c70-a11e-2a5b8779a6f9
 //! ["How DACLs control access to an object"]: https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object
 //! [SeAccessCheck]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck
 
-use crate::acl::{ACCESS_DENIED_ACE, INHERIT_ONLY_ACE, aces};
+use crate::acl::{
+    ACCESS_DENIED_ACE, INHERIT_ONLY_ACE, SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+    SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    SYSTEM_MANDATORY_LABEL_VALID_MASK, aces,
+};
 use crate::token::{
     Luid, OWNER_RIGHTS, SE_SECURITY_PRIVILEGE, SE_TAKE_OWNERSHIP_PRIVILEGE, SECURITY_IMPERSONATION,
-    Token,
+    SECURITY_MANDATORY_MEDIUM_RID, TOKEN_MANDATORY_POLICY_NO_WRITE_UP, Token,
 };
 use crate::{ACCESS_ALLOWED_ACE, Parts, acl_used};
 use alloc::vec::Vec;
@@ -156,6 +159,72 @@ pub fn subject_token<'a>(client: Option<&'a Token>, primary: &'a Token) -> &'a T
     client.unwrap_or(primary)
 }
 
+/// Extract the effective mandatory integrity `(level_rid, policy_mask)` of
+/// `descriptor` from the first non-inherit-only `SYSTEM_MANDATORY_LABEL_ACE`
+/// in its SACL. Objects without an effective mandatory label default to
+/// Medium (`0x2000`) with `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` (`0x1`),
+/// matching Windows (MS-DTYP 2.5.3.2).
+pub fn mandatory_label(descriptor: &Parts<'_>) -> (u32, u32) {
+    if let Some(sacl) = descriptor.sacl
+        && acl_used(sacl).is_some()
+    {
+        for ace in aces(sacl) {
+            if ace.flags & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            if let Some((mask, rid)) = ace.mandatory_label() {
+                return (rid, mask & SYSTEM_MANDATORY_LABEL_VALID_MASK);
+            }
+        }
+    }
+    (
+        SECURITY_MANDATORY_MEDIUM_RID,
+        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    )
+}
+
+/// Maximum access mask permitted by Mandatory Integrity Control (MIC) for
+/// `token` against `descriptor` under `mapping`.
+fn mandatory_allowed_mask(token: &Token, descriptor: &Parts<'_>, mapping: &GenericMapping) -> u32 {
+    let (obj_il, obj_policy) = mandatory_label(descriptor);
+    if token.effective_integrity_level() >= obj_il {
+        return u32::MAX;
+    }
+    let no_write_up = (obj_policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) != 0
+        && (token.mandatory_policy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP) != 0;
+    let no_read_up = (obj_policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP) != 0;
+    let no_execute_up = (obj_policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP) != 0;
+    if !no_write_up && !no_read_up && !no_execute_up {
+        return u32::MAX;
+    }
+    if no_write_up {
+        let mut allowed = 0u32;
+        if !no_read_up {
+            allowed |= mapping.read | READ_CONTROL | SYNCHRONIZE;
+        }
+        if !no_execute_up {
+            allowed |= mapping.execute | SYNCHRONIZE;
+        }
+        if no_read_up {
+            allowed &= !((mapping.read & !SYNCHRONIZE) | READ_CONTROL);
+        }
+        if no_execute_up {
+            allowed &= !(mapping.execute & !(mapping.read | READ_CONTROL | SYNCHRONIZE));
+        }
+        allowed
+    } else {
+        let mut allowed = u32::MAX;
+        if no_read_up {
+            allowed &= !((mapping.read & !SYNCHRONIZE) | READ_CONTROL);
+        }
+        if no_execute_up {
+            allowed &=
+                !(mapping.execute & !(mapping.read | mapping.write | READ_CONTROL | SYNCHRONIZE));
+        }
+        allowed
+    }
+}
+
 /// `SeAccessCheck`: see the module's description for the rules.
 pub fn access_check(request: &Request<'_>) -> Outcome {
     let refused = |status| Outcome {
@@ -206,6 +275,29 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
     if descriptor.dacl.is_some_and(|dacl| acl_used(dacl).is_none()) {
         return refused(Status::AccessDenied);
     }
+    let mut priv_allowed = 0;
+    let mut privileges = Vec::new();
+    // `ACCESS_SYSTEM_SECURITY` is checked via `SeSecurityPrivilege` before MIC
+    // so callers lacking the privilege always receive `STATUS_PRIVILEGE_NOT_HELD`
+    // and callers holding it are not blocked by `NO_WRITE_UP`.
+    if wanted & ACCESS_SYSTEM_SECURITY != 0 {
+        if !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
+            return refused(Status::PrivilegeNotHeld);
+        }
+        priv_allowed |= ACCESS_SYSTEM_SECURITY;
+        wanted &= !ACCESS_SYSTEM_SECURITY;
+        privileges.push(SE_SECURITY_PRIVILEGE);
+        if !maximum && wanted == 0 {
+            return granted(priv_allowed, privileges);
+        }
+    }
+    // Mandatory Integrity Control (MIC) evaluates before DACL/owner checks:
+    // any explicitly requested right (other than `SeSecurityPrivilege`-granted
+    // `ACCESS_SYSTEM_SECURITY`) blocked by MIC fails immediately.
+    let mic_allowed = mandatory_allowed_mask(token, &descriptor, mapping);
+    if (explicit_wanted & !priv_allowed) & !mic_allowed != 0 {
+        return refused(Status::AccessDenied);
+    }
     // An entry of the DACL that takes part: (denies, mask, SID).
     let effective =
         || {
@@ -220,79 +312,89 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
                 })
         };
 
-    // Dual-pass restricted-SID enforcement (`NtFilterToken` / `CreateRestrictedToken`).
-    // For a restricted token against a present DACL, non-privileged rights (all
-    // of them, or only rights outside `read | execute | SYNCHRONIZE` when
-    // `write_restricted` is set) must also be granted by `token.restricted_sids`.
-    let finalize = |dacl_rights: u32, priv_rights: u32, privileges: Vec<Luid>| -> Outcome {
-        if !token.is_restricted() || descriptor.dacl.is_none() {
-            return granted(dacl_rights | priv_rights, privileges);
-        }
-        // For `WRITE_RESTRICTED` tokens, Windows evaluates Pass 2 on write/
-        // modify rights: `GenericWrite` (excluding read/execute/control/sync
-        // bits such as `STANDARD_RIGHTS_WRITE == READ_CONTROL`) plus
-        // `DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY` (which
-        // are always restricted even if a mapping includes them in read/exec).
-        // Non-write custom rights outside `GenericWrite` (e.g. LSA
-        // `POLICY_NOTIFICATION = 0x1000`) remain exempt.
-        let write_rights = (mapping.write
-            & !(mapping.read | mapping.execute | READ_CONTROL | SYNCHRONIZE))
-            | DELETE
-            | WRITE_DAC
-            | WRITE_OWNER
-            | ACCESS_SYSTEM_SECURITY;
-        let (need_restrict, exempt) = if token.write_restricted {
-            (dacl_rights & write_rights, dacl_rights & !write_rights)
-        } else {
-            (dacl_rights, 0)
-        };
-        if need_restrict == 0 {
-            return granted(dacl_rights | priv_rights, privileges);
-        }
-        let owner2 = descriptor
+    // Secondary DACL pass helper shared by restricted tokens (`NtFilterToken`)
+    // and AppContainer tokens (`NtCreateLowBoxToken`).
+    let secondary_dacl_pass = |match_sid: &dyn Fn(&[u8], bool) -> bool| -> u32 {
+        let owner_pass = descriptor
             .owner
-            .is_some_and(|owner| token.has_restricted_sid(owner, false));
-        let mut allowed2 = 0u32;
-        if owner2 && !effective().any(|(_, _, sid)| sid == OWNER_RIGHTS) {
-            allowed2 |= READ_CONTROL | WRITE_DAC;
+            .is_some_and(|owner| match_sid(owner, false));
+        let mut allowed_pass = 0u32;
+        if owner_pass && !effective().any(|(_, _, sid)| sid == OWNER_RIGHTS) {
+            allowed_pass |= READ_CONTROL | WRITE_DAC;
         }
-        let (mut collected2, mut denied2) = (0u32, 0u32);
+        let (mut collected_pass, mut denied_pass) = (0u32, 0u32);
         for (denies, mask, sid) in effective() {
             let applies = if sid == OWNER_RIGHTS {
-                owner2
+                owner_pass
             } else {
-                token.has_restricted_sid(sid, denies)
+                match_sid(sid, denies)
             };
             if !applies {
                 continue;
             }
             let mask = mask & !(ACCESS_SYSTEM_SECURITY | MAXIMUM_ALLOWED);
             if denies {
-                denied2 |= mask & !collected2;
+                denied_pass |= mask & !collected_pass;
             } else {
-                collected2 |= mask & !denied2;
+                collected_pass |= mask & !denied_pass;
             }
         }
-        let pass2_allowed = allowed2 | collected2;
-        if maximum {
-            let final_rights = priv_rights | exempt | (need_restrict & pass2_allowed);
-            if explicit_wanted & !(final_rights | request.previously_granted) != 0 {
-                return refused(Status::AccessDenied);
+        allowed_pass | collected_pass
+    };
+
+    // Dual-pass restricted-SID enforcement (`NtFilterToken`), AppContainer
+    // sandbox enforcement (`NtCreateLowBoxToken`), and MIC ceiling masking.
+    let finalize = |dacl_rights: u32, priv_rights: u32, privileges: Vec<Luid>| -> Outcome {
+        let mut rights = dacl_rights;
+        if token.is_restricted() && descriptor.dacl.is_some() {
+            // For `WRITE_RESTRICTED` tokens, Windows evaluates Pass 2 on write/
+            // modify rights: `GenericWrite` (excluding read/execute/control/sync
+            // bits such as `STANDARD_RIGHTS_WRITE == READ_CONTROL`) plus
+            // `DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY` (which
+            // are always restricted even if a mapping includes them in read/exec).
+            // Non-write custom rights outside `GenericWrite` (e.g. LSA
+            // `POLICY_NOTIFICATION = 0x1000`) remain exempt.
+            let write_rights = (mapping.write
+                & !(mapping.read | mapping.execute | READ_CONTROL | SYNCHRONIZE))
+                | DELETE
+                | WRITE_DAC
+                | WRITE_OWNER
+                | ACCESS_SYSTEM_SECURITY;
+            let (need_restrict, exempt) = if token.write_restricted {
+                (rights & write_rights, rights & !write_rights)
+            } else {
+                (rights, 0)
+            };
+            if need_restrict != 0 {
+                let pass2_allowed =
+                    secondary_dacl_pass(&|sid, denies| token.has_restricted_sid(sid, denies));
+                if maximum {
+                    rights = exempt | (need_restrict & pass2_allowed);
+                } else if need_restrict & !pass2_allowed != 0 {
+                    return refused(Status::AccessDenied);
+                }
             }
-            granted(final_rights, privileges)
-        } else {
-            if need_restrict & !pass2_allowed != 0 {
-                return refused(Status::AccessDenied);
-            }
-            granted(dacl_rights | priv_rights, privileges)
         }
+        if token.is_appcontainer && descriptor.dacl.is_some() {
+            let ac_allowed =
+                secondary_dacl_pass(&|sid, denies| token.has_appcontainer_sid(sid, denies));
+            if maximum {
+                rights &= ac_allowed;
+            } else if rights & !ac_allowed != 0 {
+                return refused(Status::AccessDenied);
+            }
+        }
+        let mic_exempt = priv_rights & ACCESS_SYSTEM_SECURITY;
+        let final_rights = ((rights | priv_rights) & mic_allowed) | mic_exempt;
+        if maximum && explicit_wanted & !(final_rights | request.previously_granted) != 0 {
+            return refused(Status::AccessDenied);
+        }
+        granted(final_rights, privileges)
     };
 
     // What ownership and privileges give, before any entry is read.
     // Each right given is no longer wanted of the DACL.
     let mut owner_allowed = 0;
-    let mut priv_allowed = 0;
-    let mut privileges = Vec::new();
     let owner = descriptor
         .owner
         .is_some_and(|owner| token.has_sid(owner, false));
@@ -307,20 +409,10 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
             return finalize(owner_allowed, priv_allowed, privileges);
         }
     }
-    if wanted & ACCESS_SYSTEM_SECURITY != 0 {
-        if !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
-            return refused(Status::PrivilegeNotHeld);
-        }
-        priv_allowed |= ACCESS_SYSTEM_SECURITY;
-        wanted &= !ACCESS_SYSTEM_SECURITY;
-        privileges.push(SE_SECURITY_PRIVILEGE);
-        if !maximum && wanted == 0 {
-            return finalize(owner_allowed, priv_allowed, privileges);
-        }
-    }
     if descriptor.dacl.is_none() {
+        let mic_exempt = priv_allowed & ACCESS_SYSTEM_SECURITY;
         return granted(
-            owner_allowed | priv_allowed | everything(wanted),
+            ((owner_allowed | priv_allowed | everything(wanted)) & mic_allowed) | mic_exempt,
             privileges,
         );
     }
@@ -1383,5 +1475,406 @@ mod tests {
         assert!(disjoint.is_restricted());
         assert!(disjoint.restricted_sids.is_empty());
         assert_eq!(req(&disjoint, 1), (0, NO));
+    }
+
+    #[test]
+    fn mandatory_integrity_control_enforces_policies() {
+        use crate::SE_SACL_PRESENT;
+        use crate::acl::{
+            SYSTEM_MANDATORY_LABEL_ACE, SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+            SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        };
+        use crate::token::{
+            HIGH_LABEL, LOW_LABEL, SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID,
+            SECURITY_MANDATORY_MEDIUM_RID, SYSTEM_LABEL, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+            TOKEN_MANDATORY_POLICY_OFF,
+        };
+
+        let acl_all = dacl(&[(
+            ALLOW,
+            0,
+            MAPPING.all | DELETE | WRITE_DAC | WRITE_OWNER | READ_CONTROL | SYNCHRONIZE,
+            EVERYONE,
+        )]);
+        let ask_sd = |tok: &Token, sd: &Parts<'_>, desired: u32, kernel_mode: bool| {
+            let out = access_check(&Request {
+                token: tok,
+                impersonation_level: None,
+                descriptor: sd,
+                desired,
+                previously_granted: 0,
+                mapping: MAPPING,
+                kernel_mode,
+            });
+            (out.granted, out.status)
+        };
+
+        // 1. Unlabeled object defaults to Medium (0x2000) + NO_WRITE_UP.
+        let unlabeled = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(ALICE),
+            dacl: Some(&acl_all),
+            ..Parts::default()
+        };
+        assert_eq!(
+            mandatory_label(&unlabeled),
+            (
+                SECURITY_MANDATORY_MEDIUM_RID,
+                SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+            )
+        );
+        let mut low_tok = token(PLAIN);
+        low_tok.set_integrity_level(SECURITY_MANDATORY_LOW_RID);
+        // Low token can read/execute/READ_CONTROL/SYNCHRONIZE on unlabeled Medium object,
+        // but cannot write, delete, or change DACL/owner — even when owner!
+        assert_eq!(
+            ask_sd(&low_tok, &unlabeled, MAPPING.read, false),
+            (MAPPING.read, OK)
+        );
+        assert_eq!(
+            ask_sd(&low_tok, &unlabeled, MAPPING.execute, false),
+            (MAPPING.execute, OK)
+        );
+        assert_eq!(
+            ask_sd(&low_tok, &unlabeled, READ_CONTROL | SYNCHRONIZE, false),
+            (READ_CONTROL | SYNCHRONIZE, OK)
+        );
+        assert_eq!(ask_sd(&low_tok, &unlabeled, MAPPING.write, false), (0, NO));
+        assert_eq!(ask_sd(&low_tok, &unlabeled, DELETE, false), (0, NO));
+        assert_eq!(ask_sd(&low_tok, &unlabeled, WRITE_DAC, false), (0, NO));
+        assert_eq!(ask_sd(&low_tok, &unlabeled, WRITE_OWNER, false), (0, NO));
+        // MAXIMUM_ALLOWED strips write/delete/WRITE_DAC/WRITE_OWNER down to read|exec|RC|SYNC.
+        assert_eq!(
+            ask_sd(&low_tok, &unlabeled, MAX, false),
+            (
+                MAPPING.read | MAPPING.execute | READ_CONTROL | SYNCHRONIZE,
+                OK
+            )
+        );
+        // KernelMode bypasses MIC.
+        assert_eq!(
+            ask_sd(&low_tok, &unlabeled, MAPPING.write, true),
+            (MAPPING.write, OK)
+        );
+
+        // 2. Token with TOKEN_MANDATORY_POLICY_OFF disables NO_WRITE_UP enforcement.
+        let mut policy_off = low_tok.clone();
+        policy_off.mandatory_policy = TOKEN_MANDATORY_POLICY_OFF;
+        assert_eq!(
+            ask_sd(&policy_off, &unlabeled, MAPPING.write, false),
+            (MAPPING.write, OK)
+        );
+        policy_off.mandatory_policy = TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+        assert_eq!(
+            ask_sd(&policy_off, &unlabeled, MAPPING.write, false),
+            (0, NO)
+        );
+
+        // 3. Explicit Low label lets Low token write; High label with NO_READ_UP + NO_WRITE_UP
+        // blocks both read and write for Medium token (leaving only execute + SYNCHRONIZE).
+        let sacl_low = list(&[entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            &LOW_LABEL,
+        )]);
+        let low_sd = Parts {
+            control: SE_DACL_PRESENT | SE_SACL_PRESENT,
+            owner: Some(BOB),
+            sacl: Some(&sacl_low),
+            dacl: Some(&acl_all),
+            ..Parts::default()
+        };
+        assert_eq!(
+            ask_sd(&low_tok, &low_sd, MAPPING.write | DELETE, false),
+            (MAPPING.write | DELETE, OK)
+        );
+
+        let sacl_high_nr_nw = list(&[entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+            &HIGH_LABEL,
+        )]);
+        let high_sd = Parts {
+            control: SE_DACL_PRESENT | SE_SACL_PRESENT,
+            owner: Some(BOB),
+            sacl: Some(&sacl_high_nr_nw),
+            dacl: Some(&acl_all),
+            ..Parts::default()
+        };
+        let mut med_tok = token(PLAIN);
+        med_tok.set_integrity_level(SECURITY_MANDATORY_MEDIUM_RID);
+        assert_eq!(ask_sd(&med_tok, &high_sd, MAPPING.read, false), (0, NO));
+        assert_eq!(ask_sd(&med_tok, &high_sd, READ_CONTROL, false), (0, NO));
+        assert_eq!(ask_sd(&med_tok, &high_sd, MAPPING.write, false), (0, NO));
+        // `FILE_GENERIC_EXECUTE` includes `READ_CONTROL | FILE_READ_ATTRIBUTES`
+        // (read rights), so `NO_READ_UP` blocks it while pure `FILE_EXECUTE | SYNCHRONIZE` passes.
+        assert_eq!(ask_sd(&med_tok, &high_sd, MAPPING.execute, false), (0, NO));
+        let exec_only = MAPPING.execute & !((MAPPING.read & !SYNCHRONIZE) | READ_CONTROL);
+        assert_eq!(
+            ask_sd(&med_tok, &high_sd, exec_only, false),
+            (exec_only, OK)
+        );
+        assert_eq!(ask_sd(&med_tok, &high_sd, MAX, false), (exec_only, OK));
+        // High token passes High label cleanly.
+        let mut high_tok = token(PLAIN);
+        high_tok.set_integrity_level(SECURITY_MANDATORY_HIGH_RID);
+        assert_eq!(
+            ask_sd(&high_tok, &high_sd, MAPPING.read | MAPPING.write, false),
+            (MAPPING.read | MAPPING.write, OK)
+        );
+
+        // 4. NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP blocks everything for lower IL, even NULL DACL.
+        let sacl_sys_all = list(&[entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+                | SYSTEM_MANDATORY_LABEL_NO_READ_UP
+                | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+            &SYSTEM_LABEL,
+        )]);
+        let null_dacl_sys = Parts {
+            control: SE_SACL_PRESENT,
+            owner: Some(BOB),
+            sacl: Some(&sacl_sys_all),
+            dacl: None,
+            ..Parts::default()
+        };
+        assert_eq!(
+            ask_sd(&high_tok, &null_dacl_sys, MAPPING.read, false),
+            (0, NO)
+        );
+        assert_eq!(
+            ask_sd(&high_tok, &null_dacl_sys, MAPPING.execute, false),
+            (0, NO)
+        );
+        assert_eq!(ask_sd(&high_tok, &null_dacl_sys, MAX, false), (0, NO));
+
+        // 5. Inherit-only mandatory label ACE does not apply to the object itself (defaults to Medium).
+        let sacl_io_only = list(&[entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            INHERIT_ONLY_ACE,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+            &SYSTEM_LABEL,
+        )]);
+        let io_sd = Parts {
+            control: SE_DACL_PRESENT | SE_SACL_PRESENT,
+            owner: Some(BOB),
+            sacl: Some(&sacl_io_only),
+            dacl: Some(&acl_all),
+            ..Parts::default()
+        };
+        assert_eq!(
+            mandatory_label(&io_sd),
+            (
+                SECURITY_MANDATORY_MEDIUM_RID,
+                SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+            )
+        );
+        assert_eq!(
+            ask_sd(&med_tok, &io_sd, MAPPING.write, false),
+            (MAPPING.write, OK)
+        );
+
+        // 6. ACCESS_SYSTEM_SECURITY checks SeSecurityPrivilege before MIC:
+        // lacking the privilege yields PrivilegeNotHeld, while holding it
+        // succeeds even at Low IL against a Medium/High object.
+        assert_eq!(
+            ask_sd(&low_tok, &high_sd, ACCESS_SYSTEM_SECURITY, false),
+            (0, Status::PrivilegeNotHeld)
+        );
+        let mut low_sec_priv = low_tok.clone();
+        low_sec_priv.privileges.push(Privilege {
+            luid: SE_SECURITY_PRIVILEGE,
+            attributes: SE_PRIVILEGE_ENABLED,
+        });
+        assert_eq!(
+            ask_sd(&low_sec_priv, &high_sd, ACCESS_SYSTEM_SECURITY, false),
+            (ACCESS_SYSTEM_SECURITY, OK)
+        );
+    }
+
+    #[test]
+    fn appcontainer_sandbox_enforces_package_parent_and_capabilities() {
+        use crate::SE_SACL_PRESENT;
+        use crate::acl::{SYSTEM_MANDATORY_LABEL_ACE, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP};
+        use crate::token::{ALL_APPLICATION_PACKAGES, LOW_LABEL, SECURITY_MANDATORY_LOW_RID};
+
+        let parent_pkg = crate::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70]).unwrap();
+        let child_pkg = crate::Sid::new(15, &[2, 10, 20, 30, 40, 50, 60, 70, 1, 2, 3, 4]).unwrap();
+        let other_pkg = crate::Sid::new(15, &[2, 99, 20, 30, 40, 50, 60, 70]).unwrap();
+        let cap_net = crate::Sid::new(15, &[3, 1]).unwrap();
+        let cap_disabled = crate::Sid::new(15, &[3, 2]).unwrap();
+
+        let make_ac = |pkg: &crate::Sid, caps: Vec<SidAndAttributes>| {
+            let mut t = token(PLAIN);
+            t.set_integrity_level(SECURITY_MANDATORY_LOW_RID);
+            t.is_appcontainer = true;
+            t.appcontainer_number = 7;
+            t.package_sid = Some(pkg.clone());
+            t.capabilities = caps;
+            t
+        };
+
+        let ac_parent = make_ac(
+            &parent_pkg,
+            vec![
+                SidAndAttributes {
+                    sid: cap_net.clone(),
+                    attributes: SE_GROUP_ENABLED,
+                },
+                SidAndAttributes {
+                    sid: cap_disabled.clone(),
+                    attributes: 0,
+                },
+            ],
+        );
+        let ac_child = make_ac(&child_pkg, Vec::new());
+        let ac_other = make_ac(&other_pkg, Vec::new());
+
+        let sacl_low = list(&[entry(
+            SYSTEM_MANDATORY_LABEL_ACE,
+            0,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            &LOW_LABEL,
+        )]);
+
+        let ask_ac =
+            |tok: &Token, dacl_bytes: Option<&[u8]>, owner: Option<&[u8]>, desired: u32| {
+                let sd = Parts {
+                    control: SE_SACL_PRESENT
+                        | if dacl_bytes.is_some() {
+                            SE_DACL_PRESENT
+                        } else {
+                            0
+                        },
+                    owner,
+                    sacl: Some(&sacl_low),
+                    dacl: dacl_bytes,
+                    ..Parts::default()
+                };
+                let out = access_check(&Request {
+                    token: tok,
+                    impersonation_level: None,
+                    descriptor: &sd,
+                    desired,
+                    previously_granted: 0,
+                    mapping: MAPPING,
+                    kernel_mode: false,
+                });
+                (out.granted, out.status)
+            };
+
+        // 1. Everyone-only DACL denies AppContainer even when user is owner.
+        let everyone_acl = dacl(&[(ALLOW, 0, MAPPING.all, EVERYONE)]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&everyone_acl), Some(ALICE), MAPPING.read),
+            (0, NO)
+        );
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&everyone_acl), Some(ALICE), MAX),
+            (0, NO)
+        );
+
+        // 2. ALL APPLICATION PACKAGES grants read to all AppContainers, denies write.
+        let ac_acl = dacl(&[
+            (ALLOW, 0, MAPPING.all, EVERYONE),
+            (ALLOW, 0, MAPPING.read, &ALL_APPLICATION_PACKAGES),
+        ]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&ac_acl), Some(BOB), MAPPING.read),
+            (MAPPING.read, OK)
+        );
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&ac_acl), Some(BOB), MAPPING.write),
+            (0, NO)
+        );
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&ac_acl), Some(BOB), MAX),
+            (MAPPING.read, OK)
+        );
+
+        // 3. Explicit deny for specific package SID overrides ALL APPLICATION PACKAGES.
+        let deny_pkg_acl = list(&[
+            entry(DENY, 0, MAPPING.read, parent_pkg.as_slice()),
+            entry(ALLOW, 0, MAPPING.read, &ALL_APPLICATION_PACKAGES),
+            entry(ALLOW, 0, MAPPING.read, EVERYONE),
+        ]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&deny_pkg_acl), Some(BOB), MAPPING.read),
+            (0, NO)
+        );
+        assert_eq!(
+            ask_ac(&ac_other, Some(&deny_pkg_acl), Some(BOB), MAPPING.read),
+            (MAPPING.read, OK)
+        );
+
+        // 4. Parent package SID ACE grants access to both parent and child AppContainers,
+        // but NOT to an unrelated package SID.
+        let parent_acl = list(&[
+            entry(ALLOW, 0, MAPPING.all, EVERYONE),
+            entry(
+                ALLOW,
+                0,
+                MAPPING.read | MAPPING.write,
+                parent_pkg.as_slice(),
+            ),
+        ]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&parent_acl), Some(BOB), MAPPING.write),
+            (MAPPING.write, OK)
+        );
+        assert_eq!(
+            ask_ac(&ac_child, Some(&parent_acl), Some(BOB), MAPPING.write),
+            (MAPPING.write, OK)
+        );
+        assert_eq!(
+            ask_ac(&ac_other, Some(&parent_acl), Some(BOB), MAPPING.read),
+            (0, NO)
+        );
+
+        // 5. Capability SID grants access only when enabled in the token.
+        let cap_acl = list(&[
+            entry(ALLOW, 0, MAPPING.all, EVERYONE),
+            entry(ALLOW, 0, MAPPING.read, cap_net.as_slice()),
+            entry(ALLOW, 0, MAPPING.write, cap_disabled.as_slice()),
+        ]);
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&cap_acl), Some(BOB), MAPPING.read),
+            (MAPPING.read, OK)
+        );
+        assert_eq!(
+            ask_ac(&ac_parent, Some(&cap_acl), Some(BOB), MAPPING.write),
+            (0, NO)
+        );
+        assert_eq!(
+            ask_ac(&ac_other, Some(&cap_acl), Some(BOB), MAPPING.read),
+            (0, NO)
+        );
+
+        // 6. NULL DACL grants access to AppContainer (still bounded by MIC!).
+        assert_eq!(
+            ask_ac(&ac_parent, None, Some(BOB), MAPPING.read | MAPPING.write),
+            (MAPPING.read | MAPPING.write, OK)
+        );
+        // On an unlabeled (default Medium) NULL-DACL object, Low AppContainer is blocked from write by MIC.
+        let med_null_dacl = Parts {
+            control: 0,
+            owner: Some(BOB),
+            sacl: None,
+            dacl: None,
+            ..Parts::default()
+        };
+        let out_write = access_check(&Request {
+            token: &ac_parent,
+            impersonation_level: None,
+            descriptor: &med_null_dacl,
+            desired: MAPPING.write,
+            previously_granted: 0,
+            mapping: MAPPING,
+            kernel_mode: false,
+        });
+        assert_eq!((out_write.granted, out_write.status), (0, NO));
     }
 }

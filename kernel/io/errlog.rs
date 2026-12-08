@@ -71,22 +71,26 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
         OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
-    if !device.is_null() {
-        // SAFETY: `device` is a live object; the reference is dropped when the packet is written or freed.
-        unsafe { object::object::reference(device.cast()) };
-    }
-    if !driver.is_null() {
-        // SAFETY: `driver` is a live object; the reference is dropped when the packet is written or freed.
-        unsafe { object::object::reference(driver.cast()) };
-    }
+    let device_raw = if device.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `device` is a live object; the reference is owned by `entry` until written or freed.
+        unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(device) }.into_typed_raw()
+    };
+    let driver_raw = if driver.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `driver` is a live object; the reference is owned by `entry` until written or freed.
+        unsafe { object::object::ObRef::<DRIVER_OBJECT>::new_typed(driver) }.into_typed_raw()
+    };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
     unsafe { (*entry).Type = IO_TYPE_ERROR_LOG };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
     unsafe { (*entry).Size = total_i16 };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
-    unsafe { (*entry).DeviceObject = device };
+    unsafe { (*entry).DeviceObject = device_raw };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
-    unsafe { (*entry).DriverObject = driver };
+    unsafe { (*entry).DriverObject = driver_raw };
     entry.wrapping_add(1).cast()
 }
 
@@ -191,12 +195,12 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
     // SAFETY: `entry` is uniquely owned and being retired.
     unsafe { (*entry).Type = 0 };
     if !device.is_null() {
-        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
-        unsafe { object::object::dereference(device.cast()) };
+        // SAFETY: adopts and drops the reference taken in `IoAllocateErrorLogEntry`.
+        drop(unsafe { object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(device) });
     }
     if !driver.is_null() {
-        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
-        unsafe { object::object::dereference(driver.cast()) };
+        // SAFETY: adopts and drops the reference taken in `IoAllocateErrorLogEntry`.
+        drop(unsafe { object::object::ObRef::<DRIVER_OBJECT>::adopt_typed(driver) });
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
     unsafe { pool::free_checked(entry.cast()) };
@@ -231,12 +235,12 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
     // SAFETY: `entry` is uniquely owned and being freed.
     unsafe { (*entry).Type = 0 };
     if !device.is_null() {
-        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
-        unsafe { object::object::dereference(device.cast()) };
+        // SAFETY: adopts and drops the reference taken in `IoAllocateErrorLogEntry`.
+        drop(unsafe { object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(device) });
     }
     if !driver.is_null() {
-        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
-        unsafe { object::object::dereference(driver.cast()) };
+        // SAFETY: adopts and drops the reference taken in `IoAllocateErrorLogEntry`.
+        drop(unsafe { object::object::ObRef::<DRIVER_OBJECT>::adopt_typed(driver) });
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
     unsafe { pool::free_checked(entry.cast()) };

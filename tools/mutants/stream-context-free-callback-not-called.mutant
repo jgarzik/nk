@@ -4,4 +4,5 @@
 scenario: x86_64
 fails: fsrtl.teardown-stream-contexts
 file: kernel/fsrtl/mod.rs
-remove:             seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing);
+replace:             seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing);
+with:             if false { seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing); }

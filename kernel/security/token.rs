@@ -220,6 +220,16 @@ pub(crate) fn allocate_luid() -> u64 {
     NEXT_LUID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Allocate a non-zero session-unique AppContainer number (`TokenAppContainerNumber`).
+pub(crate) fn allocate_appcontainer_number() -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "AppContainer number is a 32-bit identifier derived from monotonic NEXT_LUID"
+    )]
+    let raw = (allocate_luid() as u32) & 0x7FFF_FFFF;
+    if raw == 0 { 1 } else { raw }
+}
+
 /// A token object holding `token`, with one reference: the caller's.
 /// The token is given its own id and modification id.
 pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
@@ -1038,9 +1048,9 @@ pub(crate) enum AdjustPrivilegesOutcome {
 /// `SidAttr` array is readable for `SidCount` entries.
 unsafe fn parse_sid_hash(
     hash: *const nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
-) -> Option<(SidAndAttributes, alloc::vec::Vec<SidAndAttributes>)> {
+) -> Option<alloc::vec::Vec<SidAndAttributes>> {
     if hash.is_null() {
-        return None;
+        return Some(alloc::vec::Vec::new());
     }
     // SAFETY: per the contract, `hash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
     let count = unsafe {
@@ -1051,6 +1061,9 @@ unsafe fn parse_sid_hash(
         .cast::<u32>()
         .read_unaligned()
     } as usize;
+    if count == 0 {
+        return Some(alloc::vec::Vec::new());
+    }
     // SAFETY: `hash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
     let arr = unsafe {
         hash.wrapping_byte_add(core::mem::offset_of!(
@@ -1060,11 +1073,10 @@ unsafe fn parse_sid_hash(
         .cast::<*mut SID_AND_ATTRIBUTES>()
         .read_unaligned()
     };
-    if arr.is_null() || count == 0 {
+    if arr.is_null() {
         return None;
     }
-    let mut user = None;
-    let mut groups = alloc::vec::Vec::new();
+    let mut entries = crate::rt::try_vec_with_capacity(count).ok()?;
     for i in 0..count {
         // SAFETY: `arr` has `count` readable `SID_AND_ATTRIBUTES` entries.
         let entry: SID_AND_ATTRIBUTES = unsafe { arr.wrapping_add(i).read_unaligned() };
@@ -1092,17 +1104,12 @@ unsafe fn parse_sid_hash(
             }
             continue;
         };
-        let sa = SidAndAttributes {
+        entries.push(SidAndAttributes {
             sid,
             attributes: entry.Attributes,
-        };
-        if i == 0 {
-            user = Some(sa);
-        } else {
-            groups.push(sa);
-        }
+        });
     }
-    Some((user?, groups))
+    Some(entries)
 }
 
 /// Reconstruct an `nk_security::token::Token` snapshot (plus an optional restricted
@@ -1110,13 +1117,13 @@ unsafe fn parse_sid_hash(
 /// `TOKEN_ACCESS_INFORMATION`.
 ///
 /// Returns `None` (fail-closed) if `SidHash` is null, empty, or entry 0 is
-/// invalid, or if `RestrictedSidHash` claims `SidCount > 0` with an invalid
-/// entry 0. Never synthesizes `LOCAL_SYSTEM`.
+/// invalid, or if `RestrictedSidHash`/`CapabilitiesHash` claims `SidCount > 0`
+/// with an invalid entry 0. Never synthesizes `LOCAL_SYSTEM`.
 ///
 /// # Safety
 /// `info` points to a readable `TOKEN_ACCESS_INFORMATION` whose non-null
-/// sub-pointers (`SidHash`, `RestrictedSidHash`, `Privileges`) are valid for
-/// the counts they state.
+/// sub-pointers (`SidHash`, `RestrictedSidHash`, `CapabilitiesHash`,
+/// `PackageSid`, `Privileges`) are valid for the counts they state.
 pub(crate) unsafe fn from_access_info(
     info: *const TOKEN_ACCESS_INFORMATION,
 ) -> Option<(Token, Option<Token>)> {
@@ -1126,7 +1133,12 @@ pub(crate) unsafe fn from_access_info(
     // SAFETY: per the contract, `info` points to a readable `TOKEN_ACCESS_INFORMATION`.
     let tai = unsafe { info.read_unaligned() };
     // SAFETY: `tai.SidHash` is null or a readable `SID_AND_ATTRIBUTES_HASH`.
-    let (user, groups) = unsafe { parse_sid_hash(tai.SidHash) }?;
+    let mut all_sids = unsafe { parse_sid_hash(tai.SidHash) }?;
+    if all_sids.is_empty() {
+        return None;
+    }
+    let user = all_sids.remove(0);
+    let groups = all_sids;
     let mut privileges = alloc::vec::Vec::new();
     if !tai.Privileges.is_null() {
         // SAFETY: non-null `tai.Privileges` points to a readable `TOKEN_PRIVILEGES`.
@@ -1164,25 +1176,17 @@ pub(crate) unsafe fn from_access_info(
     };
     let auth_id = u64::from(tai.AuthenticationId.LowPart)
         | (u64::from(tai.AuthenticationId.HighPart.cast_unsigned()) << 32);
-    let mut restricted_sids = alloc::vec::Vec::new();
-    if !tai.RestrictedSidHash.is_null() {
-        // SAFETY: non-null `tai.RestrictedSidHash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
-        let r_count = unsafe {
-            tai.RestrictedSidHash
-                .wrapping_byte_add(core::mem::offset_of!(
-                    nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
-                    SidCount
-                ))
-                .cast::<u32>()
-                .read_unaligned()
-        };
-        if r_count > 0 {
-            // SAFETY: `tai.RestrictedSidHash` is valid for its stated `SidCount` entries.
-            let (r_user, r_groups) = unsafe { parse_sid_hash(tai.RestrictedSidHash) }?;
-            restricted_sids.push(r_user);
-            restricted_sids.extend(r_groups);
-        }
-    }
+    // SAFETY: `tai.RestrictedSidHash` is null or a readable `SID_AND_ATTRIBUTES_HASH`.
+    let restricted_sids = unsafe { parse_sid_hash(tai.RestrictedSidHash) }?;
+    // SAFETY: `tai.CapabilitiesHash` is null or a readable `SID_AND_ATTRIBUTES_HASH`.
+    let capabilities = unsafe { parse_sid_hash(tai.CapabilitiesHash) }?;
+    let package_sid = if tai.PackageSid.is_null() {
+        None
+    } else {
+        // SAFETY: non-null `tai.PackageSid` points to a readable SID.
+        let (bytes, len) = unsafe { super::sid::copy(tai.PackageSid.cast()) }?;
+        Some(nk_security::Sid::from_slice(&bytes[..len])?)
+    };
     let restricted = !restricted_sids.is_empty() || (tai.Flags & 0x0010) != 0;
     let write_restricted = restricted && (tai.Flags & 0x0008) != 0;
     let owner = user.sid.clone();
@@ -1200,8 +1204,10 @@ pub(crate) unsafe fn from_access_info(
         ui_access: 0,
         virtualization_allowed: 0,
         virtualization_enabled: 0,
-        is_appcontainer: tai.AppContainerNumber != 0,
-        package_sid: None,
+        is_appcontainer: tai.AppContainerNumber != 0 || package_sid.is_some(),
+        appcontainer_number: tai.AppContainerNumber,
+        package_sid,
+        capabilities,
         privileges,
         owner,
         primary_group,
@@ -1570,12 +1576,12 @@ unsafe fn release_subject_context(context: *mut SECURITY_SUBJECT_CONTEXT) {
     // SAFETY: `context` is writable; clears `ClientToken` before releasing its ref.
     unsafe { client_slot.write_unaligned(core::ptr::null_mut()) };
     if !primary.is_null() {
-        // SAFETY: releases the primary token reference held by `context`.
-        unsafe { object::dereference(primary.cast()) };
+        // SAFETY: adopts and drops the primary token reference held by `context`.
+        drop(unsafe { object::ObRef::adopt(primary.cast()) });
     }
     if !client.is_null() {
-        // SAFETY: releases the client token reference held by `context`.
-        unsafe { object::dereference(client.cast()) };
+        // SAFETY: adopts and drops the client token reference held by `context`.
+        drop(unsafe { object::ObRef::adopt(client.cast()) });
     }
 }
 

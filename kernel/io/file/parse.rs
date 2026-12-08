@@ -365,8 +365,8 @@ pub(crate) unsafe extern "C" fn parse_device(
             device
         };
         // SAFETY: `stack_base` is live; `reference_in_stack` checks pointer
-        // equality under `DATABASE` before taking a reference.
-        if !unsafe { device::reference_in_stack(stack_base, hint_ptr) } {
+        // equality under `DATABASE` before returning a counted `ObRef`.
+        let Some(hint_ref) = (unsafe { device::reference_in_stack(stack_base, hint_ptr) }) else {
             if !vpb.is_null() {
                 // SAFETY: releases the `vpb` reference taken above.
                 unsafe { mount::release(vpb) };
@@ -374,10 +374,10 @@ pub(crate) unsafe extern "C" fn parse_device(
             // SAFETY: releases the `device` count taken above.
             unsafe { device::dereference(device) };
             return STATUS_INVALID_DEVICE_OBJECT_PARAMETER;
-        }
-        hint_ptr
+        };
+        Some(hint_ref)
     } else {
-        core::ptr::null_mut()
+        None
     };
     // Pool-backed create context so `ACCESS_STATE`, `AUX_ACCESS_DATA`,
     // `IO_SECURITY_CONTEXT`, optional QoS, and pipe/mailslot parameters
@@ -393,7 +393,9 @@ pub(crate) unsafe extern "C" fn parse_device(
         pipe: NAMED_PIPE_CREATE_PARAMETERS,
         mailslot: MAILSLOT_CREATE_PARAMETERS,
     }
-    let body_and_ctx = alloc_file_object().and_then(|body| {
+    let body_and_ctx = alloc_file_object().and_then(|raw_body| {
+        // SAFETY: sole unpublished creator reference to freshly allocated `FILE_OBJECT`.
+        let body = unsafe { ObRef::adopt(raw_body) };
         #[expect(
             clippy::disallowed_methods,
             reason = "zero-initializes pool-allocated C ABI CreateContext fields before SeCreateAccessState"
@@ -408,21 +410,15 @@ pub(crate) unsafe extern "C" fn parse_device(
             Kind::Mailslot(mailslot) => zero_ctx.mailslot = mailslot,
             Kind::File => {}
         }
-        let Ok(ctx_box) = crate::memory::pool::PoolBox::try_new(
+        let ctx_box = crate::memory::pool::PoolBox::try_new(
             TAG_CREATE_CTX,
             crate::object::object::Opaque::new(zero_ctx),
-        ) else {
-            // SAFETY: sole unpublished reference to freshly allocated `body`.
-            unsafe { object::dereference(body) };
-            return None;
-        };
+        )
+        .ok()?;
         Some((body, ctx_box))
     });
     let Some((body, ctx_box)) = body_and_ctx else {
-        if !hint_dev.is_null() {
-            // SAFETY: releases the `hint_dev` reference taken in `reference_in_stack`.
-            unsafe { object::dereference(hint_dev.cast()) };
-        }
+        drop(hint_dev);
         if !vpb.is_null() {
             // SAFETY: releases the `vpb` reference taken in `mount::mounted`.
             unsafe { mount::release(vpb) };
@@ -558,10 +554,11 @@ pub(crate) unsafe extern "C" fn parse_device(
     let named = unsafe { set_name(file, remainder) };
     // SAFETY: `file` is freshly allocated and owned by this open path.
     if let Some(file_ext) = unsafe { super::ext_raw(file) } {
-        if !hint_dev.is_null() {
-            file_ext
-                .device_hint
-                .store(hint_dev, core::sync::atomic::Ordering::Release);
+        if let Some(hint_ref) = hint_dev {
+            file_ext.device_hint.store(
+                hint_ref.into_typed_raw(),
+                core::sync::atomic::Ordering::Release,
+            );
         }
         if extra.txn_parameters != 0 {
             file_ext
@@ -670,7 +667,7 @@ pub(crate) unsafe extern "C" fn parse_device(
                 unsafe { rem_slot.write(0) };
             }
             // SAFETY: transfer the creator's reference on `body` to `ob`.
-            unsafe { object.write_unaligned(body.cast()) };
+            unsafe { object.write_unaligned(body.into_raw().cast()) };
             return STATUS_SUCCESS;
         }
         Ok((r, _)) => r.status,
@@ -683,9 +680,7 @@ pub(crate) unsafe extern "C" fn parse_device(
             // status. Leave `DeviceObject` / `Vpb` intact so `file::deleted`
             // sends `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` and tears down FS state
             // cleanly instead of leaking it.
-            // SAFETY: creator's sole reference; `file::deleted` runs cleanup+close
-            // and releases `vpb` and `device`.
-            unsafe { object::dereference(body) };
+            drop(body);
             return if nt_error(dispatch_status) {
                 dispatch_status
             } else {
@@ -706,8 +701,7 @@ pub(crate) unsafe extern "C" fn parse_device(
     }
     // SAFETY: releases the `device` count taken above.
     unsafe { device::dereference(device) };
-    // SAFETY: releases the sole creator reference on `body`.
-    unsafe { object::dereference(body) };
+    drop(body);
     status
 }
 
@@ -1464,8 +1458,8 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
                 .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel)
         };
         if !hint.is_null() {
-            // SAFETY: balances the OB reference taken when `device_hint` was stored.
-            unsafe { object::dereference(hint.cast()) };
+            // SAFETY: adopts and drops the OB reference taken when `device_hint` was stored.
+            drop(unsafe { ObRef::adopt_typed(hint) });
         }
         // SAFETY: `ext_ptr` is exclusively owned during deletion.
         unsafe { (*ext_ptr).magic = 0 };
@@ -1483,8 +1477,8 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
         // SAFETY: `comp_ctx` was allocated by `set_completion_context` and detached above.
         let port = unsafe { (*comp_ctx).Port };
         if !port.is_null() {
-            // SAFETY: balances the OB reference stored in `comp_ctx.Port`.
-            unsafe { object::dereference(port.cast()) };
+            // SAFETY: adopts and drops the OB reference stored in `comp_ctx.Port`.
+            drop(unsafe { ObRef::adopt(port.cast()) });
         }
         // SAFETY: `comp_ctx` was pool-allocated and is uniquely owned after swap.
         unsafe { pool::free_checked(comp_ctx.cast()) };

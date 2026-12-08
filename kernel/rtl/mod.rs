@@ -745,23 +745,6 @@ pub(crate) unsafe extern "C" fn RtlGetThreadLangIdByIndex(
     STATUS_SUCCESS
 }
 
-/// `RtlCapabilityCheckForSingleSessionSku`: check capability on single-session SKU.
-///
-/// # Safety
-/// `has_capability` is writable when non-null.
-pub(crate) unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
-    _token_handle: *mut core::ffi::c_void,
-    _capability_name: *const UNICODE_STRING,
-    has_capability: *mut u8,
-) -> NTSTATUS {
-    if has_capability.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: per the contract.
-    unsafe { has_capability.write(1) };
-    STATUS_SUCCESS
-}
-
 /// `RtlQueryPackageClaims`: AppX package identity claims (none on NK).
 pub(crate) extern "C" fn RtlQueryPackageClaims(
     _token_handle: *mut core::ffi::c_void,

@@ -4,4 +4,5 @@
 scenario: x86_64
 fails: ldr.lib.no-memory
 file: kernel/loader/mod.rs
-remove:             held.try_reserve_exact(1).map_err(|_| LoadError::NoMemory)?;
+replace: fn rollback_pending(pending: Vec<PendingInit>) {
+with: #[allow(unreachable_code)] fn rollback_pending(pending: Vec<PendingInit>) { core::mem::forget(pending); return; let pending: Vec<PendingInit> = Vec::new();

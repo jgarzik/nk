@@ -485,8 +485,9 @@ pub(crate) unsafe fn create_device(
     // and its PE image mapped until `IRP_MJ_CLOSE` finishes.
     // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
     if unsafe { object::object::is_object_of_type(driver.cast(), &object::object::DRIVER_TYPE) } {
-        // SAFETY: `driver` was verified to be a live OB `DRIVER_TYPE` object.
-        unsafe { object::object::reference(driver.cast()) };
+        // SAFETY: `driver` was verified to be a live OB `DRIVER_TYPE` object; transfer +1 ref to `device`.
+        let _ =
+            unsafe { object::object::ObRef::<DRIVER_OBJECT>::new_typed(driver) }.into_typed_raw();
         // SAFETY: `extra` lies inside the fresh exclusively owned object block.
         unsafe { (*extra).ExtensionFlags |= DOE_NK_DRIVER_REF };
     }
@@ -537,8 +538,8 @@ pub(crate) unsafe fn create_device(
         // SAFETY: `body` is a live newly created OB `DEVICE_TYPE` object.
         let status = unsafe { object::insert(effective_name, body) };
         if !nt_success(status) {
-            // SAFETY: insertion failed; drop the creation reference on `body`.
-            unsafe { object::object::dereference(body) };
+            // SAFETY: insertion failed; adopt and drop the creation reference on `body`.
+            drop(unsafe { object::object::ObRef::adopt(body) });
             return Err(status);
         }
         // SAFETY: `device` is a live `DEVICE_OBJECT`.
@@ -627,12 +628,12 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
     // Clearing `Type` makes a stale pointer fail `check` instead of looking valid.
     // SAFETY: `device` has no remaining users and is being torn down here.
     unsafe { (*device).Type = 0 };
-    // SAFETY: releasing `IoCreateDevice`'s creation OB pointer reference on `device`.
-    unsafe { object::object::dereference(device.cast()) };
+    // SAFETY: adopts and drops `IoCreateDevice`'s creation OB pointer reference on `device`.
+    drop(unsafe { object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(device) });
 }
 
 /// Check whether `hint` lies on the attached device stack starting at `base`,
-/// and if so take an OB reference on `hint` under `DATABASE`.
+/// and if so return a counted [`object::object::ObRef`] on `hint` under `DATABASE`.
 ///
 /// # Safety
 /// `base` is a live `DEVICE_OBJECT`; `hint` is a caller-supplied device pointer
@@ -640,22 +641,21 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
 pub(crate) unsafe fn reference_in_stack(
     base: *mut DEVICE_OBJECT,
     hint: *mut DEVICE_OBJECT,
-) -> bool {
+) -> Option<object::object::ObRef<DEVICE_OBJECT>> {
     if base.is_null() || hint.is_null() {
-        return false;
+        return None;
     }
     let _database = DATABASE.lock();
     let mut cur = base;
     while !cur.is_null() {
         if cur == hint {
             // SAFETY: `cur` is a live `DEVICE_OBJECT` on `base`'s stack under `DATABASE`.
-            unsafe { object::object::reference(cur.cast()) };
-            return true;
+            return Some(unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(cur) });
         }
         // SAFETY: walking `AttachedDevice` under `DATABASE` keeps stack members valid.
         cur = unsafe { (*cur).AttachedDevice };
     }
-    false
+    None
 }
 
 /// Mark `device` and every device attached above it `DOE_REMOVE_PENDING` under
@@ -723,8 +723,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
             // SAFETY: `device` is exclusively owned during OB deletion.
             let driver = unsafe { (*device).DriverObject };
             if !driver.is_null() {
-                // SAFETY: releases the OB reference on `DriverObject` taken in `create_device`.
-                unsafe { object::object::dereference(driver.cast()) };
+                // SAFETY: adopts and drops the OB reference on `DriverObject` taken in `create_device`.
+                drop(unsafe { object::object::ObRef::<DRIVER_OBJECT>::adopt_typed(driver) });
             }
         }
     }
@@ -1284,7 +1284,8 @@ pub(crate) unsafe extern "C" fn IoGetLowerDeviceObject(
     let lower = unsafe { (*ext).AttachedTo };
     if !lower.is_null() {
         // SAFETY: `lower` is a live `DEVICE_OBJECT` pinned by the stack under `DATABASE`.
-        unsafe { object::object::reference(lower.cast()) };
+        return unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(lower) }
+            .into_typed_raw();
     }
     lower
 }
@@ -1328,10 +1329,10 @@ pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
     let mut cur = unsafe { (*driver).DeviceObject };
     for idx in 0..to_copy {
         // SAFETY: `cur` is a live OB `DEVICE_TYPE` object on `driver`'s list under `DATABASE`.
-        unsafe { object::object::reference(cur.cast()) };
+        let owned = unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(cur) };
         let dst = list.wrapping_add(idx);
         // SAFETY: `idx < to_copy <= capacity` lies within caller's writable `list` buffer.
-        unsafe { dst.write_unaligned(cur) };
+        unsafe { dst.write_unaligned(owned.into_typed_raw()) };
         // SAFETY: `cur` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
         cur = unsafe { (*cur).NextDevice };
     }
@@ -1482,24 +1483,23 @@ pub(crate) unsafe extern "C" fn IoGetDiskDeviceObject(
             unsafe { (*file_system_device).Vpb }.cast::<VPB>()
         };
         if vpb.is_null() {
-            core::ptr::null_mut()
+            None
         } else {
             // SAFETY: `vpb` stays live while `VPB_LOCK` is held.
             let real = unsafe { (*vpb).RealDevice };
-            if !real.is_null() {
+            (!real.is_null()).then(|| {
                 // SAFETY: `real` is a live OB `DEVICE_TYPE` object pinned by `vpb` under `VPB_LOCK`.
-                unsafe { object::object::reference(real.cast()) };
-            }
-            real
+                unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(real) }
+            })
         }
     };
-    if real.is_null() {
+    let Some(real) = real else {
         // SAFETY: non-null `disk_device` is writable per caller contract.
         unsafe { disk_device.write_unaligned(core::ptr::null_mut()) };
         return STATUS_INVALID_PARAMETER;
-    }
+    };
     // SAFETY: non-null `disk_device` is writable per caller contract.
-    unsafe { disk_device.write_unaligned(real) };
+    unsafe { disk_device.write_unaligned(real.into_typed_raw()) };
     STATUS_SUCCESS
 }
 

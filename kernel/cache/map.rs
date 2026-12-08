@@ -431,8 +431,8 @@ unsafe fn abandon(scm_ptr: *mut Scm) {
     // SAFETY: waiters were detached exclusively by `take_waiters_for`.
     unsafe { wake_lifecycle_waiters(waiters) };
     if !file.is_null() {
-        // SAFETY: the reference `create` took.
-        unsafe { object::dereference(file.cast()) };
+        // SAFETY: adopts and drops the `FILE_OBJECT` reference that `create` took.
+        drop(unsafe { object::ObRef::adopt(file.cast()) });
     }
 }
 
@@ -708,6 +708,6 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
     // file-system callbacks or FCB locks.
     // SAFETY: waiters were detached exclusively by `take_waiters_for`.
     unsafe { wake_lifecycle_waiters(waiters) };
-    // SAFETY: the reference `create` took.
-    unsafe { object::dereference(file.cast()) };
+    // SAFETY: adopts and drops the `FILE_OBJECT` reference that `create` took.
+    drop(unsafe { object::ObRef::adopt(file.cast()) });
 }

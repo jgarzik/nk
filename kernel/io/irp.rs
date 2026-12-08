@@ -1759,8 +1759,8 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
     if claimed.is_err() {
         return;
     }
-    // SAFETY: `thread` was verified to be a live OB `THREAD_TYPE` object.
-    unsafe { crate::object::object::reference(thread.cast()) };
+    // SAFETY: `thread` was verified to be a live OB `THREAD_TYPE` object; transfer +1 ref to `tracked_thread`.
+    let _ = unsafe { crate::object::object::ObRef::new(thread.cast()) }.into_raw();
     let entry = irp
         .wrapping_byte_add(core::mem::offset_of!(IRP, ThreadListEntry))
         .cast::<LIST_ENTRY>();
@@ -1906,8 +1906,9 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
     if claimed.is_err() {
         return;
     }
-    // SAFETY: `file` is a live OB `FILE_OBJECT` per caller contract.
-    unsafe { crate::object::object::reference(file.cast()) };
+    // SAFETY: `file` is a live OB `FILE_OBJECT` per caller contract; transfer +1 ref to `tracked_file`.
+    let _ =
+        unsafe { crate::object::object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
     let head = file
         .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, IrpList))
         .cast::<LIST_ENTRY>();
@@ -1932,11 +1933,9 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
 ///
 /// # Safety
 /// `irp` must be a live IRP.
-unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
+unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> Option<crate::object::object::ObRef> {
     // SAFETY: `irp` is a live IRP per caller contract.
-    let Some(priv_block) = (unsafe { private(irp) }) else {
-        return core::ptr::null_mut();
-    };
+    let priv_block = unsafe { private(irp) }?;
     // SAFETY: `tracked_thread` is an atomic field inside `priv_block`.
     let thread = unsafe {
         (*priv_block)
@@ -1970,10 +1969,15 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
             // SAFETY: `file_ext.irp_lock` guards `(*file).IrpList`.
             unsafe { list_remove(link) };
         }
-        // SAFETY: releasing the tracked OB reference claimed above.
-        unsafe { crate::object::object::dereference(file.cast()) };
+        // SAFETY: adopts and drops the tracked OB reference claimed above.
+        drop(unsafe { crate::object::object::ObRef::<FILE_OBJECT>::adopt_typed(file) });
     }
-    thread.cast()
+    if thread.is_null() {
+        None
+    } else {
+        // SAFETY: transfers the tracked thread OB reference claimed above to an RAII `ObRef`.
+        Some(unsafe { crate::object::object::ObRef::adopt(thread.cast()) })
+    }
 }
 
 /// Unlink `irp` from its owning thread's `irp_list` and file's `IrpList`,
@@ -1983,11 +1987,7 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
 /// `irp` must be a live IRP.
 unsafe fn untrack_irp(irp: *mut IRP) {
     // SAFETY: `irp` is a live IRP per caller contract.
-    let thread = unsafe { untrack_irp_keep_thread(irp) };
-    if !thread.is_null() {
-        // SAFETY: releasing the tracked OB thread reference returned by `untrack_irp_keep_thread`.
-        unsafe { crate::object::object::dereference(thread) };
-    }
+    drop(unsafe { untrack_irp_keep_thread(irp) });
 }
 
 /// Configure asynchronous completion ownership on an NK-allocated IRP:
@@ -2027,10 +2027,10 @@ pub(crate) unsafe fn set_async_completion(
     // SAFETY: `irp` is a live unsent IRP per caller contract.
     let irp_thread = unsafe { (*irp).Thread }.cast::<u8>();
     if !irp_thread.is_null() {
-        // SAFETY: `irp_thread` is the live issuing `Thread` object bound to `irp`.
-        unsafe { crate::object::object::reference(irp_thread) };
+        // SAFETY: `irp_thread` is the live issuing `Thread` object bound to `irp`; transfer +1 ref to `held_thread`.
+        let held_raw = unsafe { crate::object::object::ObRef::new(irp_thread) }.into_raw();
         // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
-        unsafe { (*private).held_thread = irp_thread };
+        unsafe { (*private).held_thread = held_raw };
     }
     // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
     unsafe { (*private).apc_routine = apc_routine };
@@ -3259,21 +3259,18 @@ fn complete_request(completing: CompletingIrp) {
         // SAFETY: `event` is the requestor's live `KEVENT`, kept alive until signalled here.
         unsafe { kcore::wait::set_event_raw(event, boost) };
     }
-    if !tracked_thread_ref.is_null() {
-        // SAFETY: releasing the tracked thread OB reference returned by `untrack_irp_keep_thread`.
-        unsafe { crate::object::object::dereference(tracked_thread_ref) };
-    }
+    drop(tracked_thread_ref);
     if !held_thread.is_null() {
-        // SAFETY: releasing the async `held_thread` OB reference taken in `set_async_completion`.
-        unsafe { crate::object::object::dereference(held_thread) };
+        // SAFETY: adopts and drops the async `held_thread` OB reference taken in `set_async_completion`.
+        drop(unsafe { crate::object::object::ObRef::adopt(held_thread) });
     }
     if !held_event.is_null() {
-        // SAFETY: releasing the async `held_event` OB reference transferred to `set_async_completion`.
-        unsafe { crate::object::object::dereference(held_event) };
+        // SAFETY: adopts and drops the async `held_event` OB reference transferred to `set_async_completion`.
+        drop(unsafe { crate::object::object::ObRef::adopt(held_event) });
     }
     if !held_file.is_null() {
-        // SAFETY: releasing the async `held_file` OB reference transferred to `set_async_completion`.
-        unsafe { crate::object::object::dereference(held_file.cast()) };
+        // SAFETY: adopts and drops the async `held_file` OB reference transferred to `set_async_completion`.
+        drop(unsafe { crate::object::object::ObRef::<FILE_OBJECT>::adopt_typed(held_file) });
     }
 }
 

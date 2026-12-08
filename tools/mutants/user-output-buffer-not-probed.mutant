@@ -2,6 +2,6 @@
 # for a buffered request: a buffer in the kernel's half is written when
 # the request completes.
 scenario: x86_64
-fails: sioctl.user-buffers
+fails: io.user.firmware-buffer
 file: kernel/io/file/request.rs
 remove:                     probe_write(output)?;

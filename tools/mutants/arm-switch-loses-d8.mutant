@@ -5,6 +5,5 @@
 scenario: aarch64
 fails: thread.registers
 file: kernel/arch/aarch64/switch.rs
-occurrence: 1
-replace:     ldp d8, d9, [sp, #96]
-with:     ldp d16, d17, [sp, #96]
+replace:     ldp d8, d9, [sp, #{d8}]
+with:     ldp d16, d17, [sp, #{d8}]

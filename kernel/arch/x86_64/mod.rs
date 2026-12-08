@@ -555,6 +555,10 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
     if pages == 0 {
         return;
     }
+    if pages == 1 {
+        flush_tlb_page(va);
+        return;
+    }
     let range = [va, pages as u64];
     crate::kcore::ipi::call_ref(u64::MAX, &range, flush_range_local);
 }

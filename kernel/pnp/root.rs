@@ -134,10 +134,11 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
         .cast::<*mut DEVICE_OBJECT>();
     for (at, &device) in devices.iter().enumerate() {
-        // SAFETY: each entry in `devices` is a live `DEVICE_OBJECT` per caller contract.
-        unsafe { crate::object::object::reference(device.cast()) };
+        // SAFETY: each entry in `devices` is a live `DEVICE_OBJECT`; take a
+        // counted reference and transfer ownership into `DEVICE_RELATIONS`.
+        let owned = unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::new_typed(device) };
         // SAFETY: `at < devices.len()` lies within the allocated `Objects` array.
-        unsafe { objects.wrapping_add(at).write(device) };
+        unsafe { objects.wrapping_add(at).write(owned.into_typed_raw()) };
     }
     block as usize
 }

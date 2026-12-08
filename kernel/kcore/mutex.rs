@@ -1035,10 +1035,27 @@ mod embedded_tests {
             }
             GOT.store(u32::from(got), Ordering::Release);
         }
+        fn contended_waiter(_: usize) {
+            // SAFETY: `FAST` is a static, initialized fast mutex.
+            unsafe { ExAcquireFastMutex(FAST.ptr()) };
+            if irql::current() != APC_LEVEL {
+                WRONG.fetch_add(1, Ordering::Relaxed);
+            }
+            GOT.store(1, Ordering::Release);
+            // SAFETY: just acquired above.
+            unsafe { ExReleaseFastMutex(FAST.ptr()) };
+        }
+        let acquire = || {
+            // SAFETY: `FAST` is a static, initialized fast mutex; each caller releases what it took.
+            unsafe { ExAcquireFastMutex(FAST.ptr()) };
+        };
+        let release = || {
+            // SAFETY: `FAST` is held by this thread.
+            unsafe { ExReleaseFastMutex(FAST.ptr()) };
+        };
         init_fast();
         WRONG.store(0, Ordering::Relaxed);
-        // SAFETY: `FAST` is a static, initialized fast mutex.
-        unsafe { ExAcquireFastMutex(FAST.ptr()) };
+        acquire();
         if irql::current() != APC_LEVEL {
             return Err("taking a fast mutex did not raise the IRQL to APC_LEVEL");
         }
@@ -1046,14 +1063,40 @@ mod embedded_tests {
         if GOT.load(Ordering::Acquire) != 0 {
             return Err("a second thread got a fast mutex that is held");
         }
-        // SAFETY: `FAST` is held by this thread.
-        unsafe { ExReleaseFastMutex(FAST.ptr()) };
+        release();
         if irql::current() != irql::PASSIVE_LEVEL {
             return Err("releasing a fast mutex did not restore the IRQL");
         }
         in_another_thread(try_it)?;
         if GOT.load(Ordering::Acquire) != 1 || WRONG.load(Ordering::Relaxed) != 0 {
             return Err("a second thread could not take a free fast mutex at APC_LEVEL");
+        }
+        // Deterministic contended handoff: hold `FAST`, let a second thread
+        // block on `FAST.Event` (`Contention > 0`), then release and verify
+        // the waiter wakes, takes, and releases the mutex.
+        GOT.store(0, Ordering::Release);
+        let before = thread::count();
+        acquire();
+        thread::create(
+            contended_waiter,
+            0,
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )?;
+        let contention = || {
+            // SAFETY: `FAST` is live and `Contention` is atomic.
+            unsafe { (*FAST.ptr()).Contention.load(Ordering::Acquire) }
+        };
+        let deadline = crate::kcore::time::interrupt_time() + 20_000_000;
+        while contention() == 0 && crate::kcore::time::interrupt_time() < deadline {
+            thread::yield_now();
+        }
+        let saw_contention = contention() > 0;
+        release();
+        thread::settle(before);
+        if !saw_contention || GOT.load(Ordering::Acquire) != 1 || WRONG.load(Ordering::Relaxed) != 0
+        {
+            return Err("a contended fast mutex did not hand off to its waiter");
         }
         // The unsafe pair leaves the IRQL alone.
         enter_critical_region();
@@ -1066,13 +1109,7 @@ mod embedded_tests {
         if level != irql::PASSIVE_LEVEL {
             return Err("the unsafe fast-mutex routines changed the IRQL");
         }
-        let taken = exclusion(
-            // SAFETY: a static, initialised fast mutex; each thread
-            // releases what it took.
-            || unsafe { ExAcquireFastMutex(FAST.ptr()) },
-            // SAFETY: as for the taking.
-            || unsafe { ExReleaseFastMutex(FAST.ptr()) },
-        )?;
+        let taken = exclusion(acquire, release)?;
         // SAFETY: as above.
         if unsafe { (*FAST.ptr()).Count.load(Ordering::Acquire) } != 1 {
             return Err("the fast mutex was not left free");

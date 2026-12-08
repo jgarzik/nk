@@ -196,13 +196,17 @@ unsafe extern "C" fn key_security_procedure(
                         None => return STATUS_INSUFFICIENT_RESOURCES,
                     }
                 };
-                let parts = old.parts().replaced(&new.parts(), info);
-                let Ok(mut merged) = crate::rt::try_zeroed_bytes(parts.relative_length()) else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
+                let merged = match nk_security::descriptor::replaced_relative(
+                    &old.parts(),
+                    &new.parts(),
+                    info,
+                ) {
+                    Ok(buf) => buf,
+                    Err(nk_security::descriptor::SetError::NoMemory) => {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    Err(_) => return STATUS_INVALID_ACL,
                 };
-                if parts.write_relative(&mut merged).is_err() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
                 match hive.set_security(key, &merged) {
                     Ok(()) => {
                         hive.bump_write_seq();

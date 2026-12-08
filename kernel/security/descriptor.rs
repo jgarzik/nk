@@ -344,6 +344,7 @@ pub(crate) unsafe fn set_security_info_raw(
         Err(SetError::InvalidOwner) => STATUS_INVALID_OWNER,
         Err(SetError::InvalidPrimaryGroup) => STATUS_INVALID_PRIMARY_GROUP,
         Err(SetError::InvalidAcl) => STATUS_INVALID_ACL,
+        Err(SetError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
     }
 }
 

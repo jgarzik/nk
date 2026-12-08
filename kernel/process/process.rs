@@ -965,8 +965,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         .map_addr(|a| a & !layout::FAST_REF_COUNT_MASK)
         .cast::<u8>();
     if !old_tok.is_null() {
-        // SAFETY: releases the primary token reference previously stored in `EPROCESS.Token`.
-        unsafe { object::dereference(old_tok) };
+        // SAFETY: adopts and drops the primary token reference previously stored in `EPROCESS.Token`.
+        drop(unsafe { object::ObRef::adopt(old_tok) });
     }
     proc_ref.release_section_object();
     // Take the session reference before dropping `Process` so `Session::pdpt`
@@ -2070,7 +2070,7 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
     }
     // Pin an object reference until `PsReleaseProcessExitSynchronization`.
     // SAFETY: `process` is a live OB-managed `PROCESS_TYPE` object.
-    unsafe { crate::object::object::reference(process.cast()) };
+    let _ = unsafe { object::ObRef::new_typed(process) }.into_typed_raw();
     STATUS_SUCCESS
 }
 
@@ -2083,8 +2083,8 @@ pub(crate) unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mu
     if !process.is_null() {
         // SAFETY: `process` is kept alive by the reference acquired in `PsAcquireProcessExitSynchronization`.
         unsafe { &*process }.exit_rundown.release_raw();
-        // SAFETY: releases the reference pinned in `PsAcquireProcessExitSynchronization`.
-        unsafe { crate::object::object::dereference(process.cast()) };
+        // SAFETY: adopts and drops the reference pinned in `PsAcquireProcessExitSynchronization`.
+        drop(unsafe { object::ObRef::adopt_typed(process) });
     }
 }
 
@@ -2421,8 +2421,8 @@ pub(crate) unsafe extern "C" fn PsReferencePrimaryToken(
 pub(crate) unsafe extern "C" fn PsDereferencePrimaryToken(
     token: *mut crate::security::token::TokenBody,
 ) {
-    // SAFETY: per the contract.
-    unsafe { object::dereference(token.cast()) };
+    // SAFETY: per the contract, adopts and drops the primary token reference.
+    drop(unsafe { object::ObRef::adopt_typed(token) });
 }
 
 /// An id for a new thread.

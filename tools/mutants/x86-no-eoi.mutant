@@ -1,7 +1,8 @@
 # The local APIC is never told an interrupt has finished, so it holds
 # back every later interrupt of the same or lower priority.
 scenario: x86_64
-fails: ke.interrupts
+# Without EOI, APIC interrupts stall during SMP boot and trigger an IPI timeout bugcheck.
+fails: scenario
 file: kernel/arch/x86_64/apic.rs
 replace:     interrupt::dispatch(vector, irql_of_vector(vector), || write(REG_EOI, 0));
 with:     interrupt::dispatch(vector, irql_of_vector(vector), || ());

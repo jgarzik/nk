@@ -1,6 +1,7 @@
 # The clock tick does not charge the running thread: a thread that never
 # yields keeps the processor from its equals for ever.
 scenario: aarch64
-fails: thread.quantum
+# Without quantum accounting, the spinning thread never yields so `thread.quantum` hangs until boot timeout.
+fails: scenario
 file: kernel/kcore/time.rs
 remove:     super::thread::tick();

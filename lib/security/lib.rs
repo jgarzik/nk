@@ -65,6 +65,7 @@ pub const SE_DACL_DEFAULTED: u16 = 0x0008;
 pub const SE_SACL_PRESENT: u16 = 0x0010;
 pub const SE_SACL_DEFAULTED: u16 = 0x0020;
 pub const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
+pub const SE_SACL_AUTO_INHERIT_REQ: u16 = 0x0200;
 pub const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
 pub const SE_SACL_AUTO_INHERITED: u16 = 0x0800;
 pub const SE_DACL_PROTECTED: u16 = 0x1000;
@@ -449,6 +450,7 @@ pub const OWNER_SECURITY_INFORMATION: u32 = 1;
 pub const GROUP_SECURITY_INFORMATION: u32 = 2;
 pub const DACL_SECURITY_INFORMATION: u32 = 4;
 pub const SACL_SECURITY_INFORMATION: u32 = 8;
+pub const LABEL_SECURITY_INFORMATION: u32 = 0x10;
 
 /// What is wrong with a descriptor's parts, as the status Windows gives
 /// for it.

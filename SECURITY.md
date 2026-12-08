@@ -11,7 +11,8 @@ NK is a research kernel, not a system to deploy.
 - **Not hardened against untrusted user-mode code.** NK runs unmodified
   Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
   `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`
-  probing, privilege checks, `SeAccessCheck` handle/object access checks,
+  probing, privilege checks, `SeAccessCheck` handle/object DACL, Mandatory
+  Integrity Control (MIC), and AppContainer package/capability access checks,
   default security descriptors derived from the creator token's default
   DACL/owner on securable objects (processes, threads, tokens, ALPC ports,
   sections, events, directories, etc.), and `DIRECTORY_TRAVERSE` checks for

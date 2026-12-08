@@ -5,4 +5,4 @@ scenario: aarch64
 fails: scenario
 file: kernel/io/irp.rs
 replace:         let routine = unsafe { (*irp).CancelRoutine.swap(null, Ordering::SeqCst) };
-with:         let routine = unsafe { (*irp).CancelRoutine.load(Ordering::Acquire) };
+with:         let routine = { let _: *mut core::ffi::c_void = null; unsafe { (*irp).CancelRoutine.load(Ordering::Acquire) } };
