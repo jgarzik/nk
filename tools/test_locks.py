@@ -253,12 +253,12 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         across distinct statics unless explicitly allowlisted.
         """
         allowlisted_ranks = {
-            "TableLeaf": ("ke", "permanent", "Band 1 non-nesting leaf tier (forbids leaf-to-leaf nesting)"),
-            # Internal unit-test statics in ke/{spinlock,irql}.rs
-            "Console": ("ke", "permanent", "irql.rs selftest ranked console helper"),
-            "Pool": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
-            "Pfn": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
-            "DpcQueue": ("ke", "permanent", "spinlock.rs selftest interrupt-flood inner lock"),
+            "TableLeaf": ("kcore", "permanent", "Band 1 non-nesting leaf tier (forbids leaf-to-leaf nesting)"),
+            # Internal unit-test statics in kcore/{spinlock,irql}.rs
+            "Console": ("kcore", "permanent", "irql.rs selftest ranked console helper"),
+            "Pool": ("kcore", "permanent", "irql.rs selftest lock-order negative test"),
+            "Pfn": ("kcore", "permanent", "irql.rs selftest lock-order negative test"),
+            "DpcQueue": ("kcore", "permanent", "spinlock.rs selftest interrupt-flood inner lock"),
         }
         pat = re.compile(
             r"static\s+([A-Z0-9_]+)\s*:[^=]+=\s*(?:\[\s*const\s*\{\s*)?"

@@ -1017,7 +1017,7 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
 
 
 def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
-    """Forbid production kernel code outside `kernel/svc/` and `kernel/export/`
+    """Forbid production kernel code outside `kernel/syscall/` and `kernel/export/`
     from referencing `syscall::zw::`, `syscall::nt::`, `syscall::zw_export::`, or `syscall::nt_export::`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
@@ -1087,7 +1087,7 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
 
 
 def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
-    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`)."""
+    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/kcore/`, and fatal bugcheck (`kernel/debug/mod.rs`)."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():

@@ -327,7 +327,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         )
 
     def test_se_and_ob_layering_boundaries(self) -> None:
-        """`kernel/se/` and `kernel/ob/` must stay decoupled from `crate::io::device` and `crate::registry`."""
+        """`kernel/security/` and `kernel/object/` must stay decoupled from `crate::io::device` and `crate::registry`."""
         offenders: list[str] = []
         for subdir in ("kernel/security", "kernel/object"):
             for path in sorted((ROOT / subdir).rglob("*.rs")):
