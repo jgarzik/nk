@@ -585,6 +585,12 @@ pub fn translate(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Op
 /// may be written: the leaf entry's protection, which is where `map`
 /// puts it.
 pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<(Pa, bool)> {
+    lookup_prot(mem, arch, root, va).map(|(pa, prot)| (pa, prot.write))
+}
+
+/// The physical address `va` maps to, if any, together with its decoded leaf
+/// [`Prot`] (write, exec, user, and cache attributes).
+pub fn lookup_prot(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<(Pa, Prot)> {
     let mut table = root;
     for l in (0..=3u8).rev() {
         let e = mem.read(table, index(va, l));
@@ -594,7 +600,13 @@ pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Optio
         if l < 3 && arch.is_leaf(e, l) {
             let mask = level_size(l) - 1;
             let pa = Pa::new((arch.addr(e).raw() & !mask) | (va & mask));
-            return Some((pa, arch.writable(e)));
+            let prot = Prot {
+                write: arch.writable(e),
+                exec: arch.executable(e),
+                user: arch.user(e),
+                cache: arch.cache(e),
+            };
+            return Some((pa, prot));
         }
         table = arch.addr(e);
     }
@@ -740,6 +752,48 @@ pub fn set_page_cache(
     let old = arch.cache(e);
     if old != cache {
         mem.write(leaf_table, idx, arch.set_cache(e, 0, cache));
+    }
+    Ok(Some((old, did_split)))
+}
+
+/// Update the write permission of the 4 KiB page at `va` to `writable`,
+/// splitting any enclosing 1 GiB or 2 MiB block mapping on demand while
+/// preserving its output address, execute permission, user bit, and caching
+/// attribute. Returns `Ok(None)` if `va` is unmapped, else
+/// `Ok(Some((old_writable, did_split)))`.
+pub fn set_page_writable(
+    mem: &mut impl TableMem,
+    arch: &impl Arch,
+    root: Pa,
+    va: u64,
+    writable: bool,
+    on_publish: impl FnMut(),
+) -> Result<Option<(bool, bool)>, MapError> {
+    if !va.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Unaligned);
+    }
+    let Some((leaf_table, did_split)) = split_to_4k(mem, arch, root, va, on_publish)? else {
+        return Ok(None);
+    };
+    let idx = index(va, 0);
+    let e = mem.read(leaf_table, idx);
+    if !arch.present(e) {
+        return Ok(None);
+    }
+    let old = arch.writable(e);
+    if old != writable {
+        let pa = arch.addr(e);
+        let prot = Prot {
+            write: writable,
+            exec: arch.executable(e),
+            user: arch.user(e),
+            cache: arch.cache(e),
+        };
+        let mut updated = arch.leaf(pa, 0, prot);
+        if va >> 63 == 0 {
+            updated &= !arch.global_bit();
+        }
+        mem.write(leaf_table, idx, updated);
     }
     Ok(Some((old, did_split)))
 }
@@ -1536,6 +1590,98 @@ mod tests {
             lookup_cache(&mem, &X86_64, root, hhdm + 0x3000),
             Some(Cache::Cached)
         );
+    }
+
+    #[test]
+    fn split_and_set_page_writable_both_arches() {
+        let arm = Aarch64::from_mair(0x00_44_FF).unwrap();
+        let hhdm = 0xFFFF_8000_0000_0000u64;
+        let target_off = 0x0002_3000u64;
+        let sibling_off = 0x0002_4000u64;
+
+        // x86-64: 2 MiB RW+NX direct-map block -> split -> RO+NX -> restore RW+NX.
+        {
+            let mut mem = Mem::default();
+            let root = mem.root();
+            map(&mut mem, &X86_64, root, hhdm, Pa::ZERO, 1, Prot::RW).unwrap();
+            let mut published = 0usize;
+            let res = set_page_writable(&mut mem, &X86_64, root, hhdm + target_off, false, || {
+                published += 1;
+            });
+            assert_eq!(res, Ok(Some((true, true))));
+            assert_eq!(published, 1);
+            assert_eq!(
+                lookup_prot(&mem, &X86_64, root, hhdm + target_off),
+                Some((pa(target_off), Prot::RO))
+            );
+            assert_eq!(
+                lookup_prot(&mem, &X86_64, root, hhdm + sibling_off),
+                Some((pa(sibling_off), Prot::RW))
+            );
+            // Idempotent RO write does not split again.
+            assert_eq!(
+                set_page_writable(&mut mem, &X86_64, root, hhdm + target_off, false, || {
+                    published += 1;
+                }),
+                Ok(Some((false, false)))
+            );
+            assert_eq!(published, 1);
+            // Restore RW+NX.
+            assert_eq!(
+                set_page_writable(&mut mem, &X86_64, root, hhdm + target_off, true, || {}),
+                Ok(Some((false, false)))
+            );
+            assert_eq!(
+                lookup_prot(&mem, &X86_64, root, hhdm + target_off),
+                Some((pa(target_off), Prot::RW))
+            );
+            // Unaligned & unmapped edge cases.
+            assert_eq!(
+                set_page_writable(&mut mem, &X86_64, root, hhdm + 1, false, || {}),
+                Err(MapError::Unaligned)
+            );
+            assert_eq!(
+                set_page_writable(&mut mem, &X86_64, root, hhdm + 0x4000_0000, false, || {}),
+                Ok(None)
+            );
+        }
+
+        // aarch64: 2 MiB RW+NX direct-map block -> split -> RO+NX -> restore RW+NX,
+        // plus WC cache-attribute preservation.
+        {
+            let mut mem = Mem::default();
+            let root = mem.root();
+            map(&mut mem, &arm, root, hhdm, Pa::ZERO, 1, Prot::RW).unwrap();
+            let res = set_page_writable(&mut mem, &arm, root, hhdm + target_off, false, || {});
+            assert_eq!(res, Ok(Some((true, true))));
+            assert_eq!(
+                lookup_prot(&mem, &arm, root, hhdm + target_off),
+                Some((pa(target_off), Prot::RO))
+            );
+            assert_eq!(
+                lookup_prot(&mem, &arm, root, hhdm + sibling_off),
+                Some((pa(sibling_off), Prot::RW))
+            );
+            // Preserve WC cache attribute across RO/RW toggle.
+            let wc_va = hhdm + 0x0020_0000;
+            map(&mut mem, &arm, root, wc_va, pa(0x0020_0000), 1, Prot::WC).unwrap();
+            assert_eq!(
+                set_page_writable(&mut mem, &arm, root, wc_va + 0x1000, false, || {}),
+                Ok(Some((true, true)))
+            );
+            assert_eq!(
+                lookup_prot(&mem, &arm, root, wc_va + 0x1000),
+                Some((
+                    pa(0x0020_1000),
+                    Prot {
+                        write: false,
+                        exec: false,
+                        user: false,
+                        cache: Cache::WriteCombine,
+                    }
+                ))
+            );
+        }
     }
 
     #[test]

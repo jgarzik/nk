@@ -448,11 +448,15 @@ fn load_modules(
 
 /// Build the kernel's page tables: direct map, kernel image, and on
 /// architectures that need it a minimal identity map.
+#[allow(clippy::too_many_arguments)]
 fn build_tables(
     boot: &efi::Boot,
     arch: &arch::PtArch,
     pe: &Pe<'_>,
     image_phys: Pa,
+    info: &BootInfo,
+    info_phys: Pa,
+    mmap_phys: Pa,
     map: &[u8],
     desc_size: usize,
 ) -> Result<Pa, &'static str> {
@@ -545,12 +549,40 @@ fn build_tables(
     if pe.headers().section_alignment < 4096 {
         return Err("kernel sections are not page aligned");
     }
+    let protect_direct_ro =
+        |t: &mut Tables<'_>, start_pa: u64, pages: usize| -> Result<(), &'static str> {
+            for page in 0..pages {
+                let va = HHDM_BASE + start_pa + (page as u64) * 4096;
+                pt::set_page_writable(t, arch, root, va, false, || {}).map_err(fail)?;
+            }
+            Ok(())
+        };
     for rva in (0..pe.headers().size_of_image).step_by(4096) {
         if let Some(prot) = page_prot(pe, rva) {
             let va = KERNEL_BASE + u64::from(rva);
             let pa = Pa::new(image_phys.raw() + u64::from(rva));
             pt::map(&mut t, arch, root, va, pa, 0, prot).map_err(fail)?;
+            // Eliminate writable direct-map aliases of non-writable kernel
+            // sections (.text, .rodata, PE headers, .pdata) from boot.
+            if !prot.write {
+                protect_direct_ro(&mut t, pa.raw(), 1)?;
+            }
         }
+    }
+    // Mark BootInfo, the final UEFI memory-map snapshot, and all immutable
+    // boot-module backing pages RO+NX in the direct map. `exit_and_enter`
+    // writes `BootInfo` and `mmap` through the UEFI identity map before
+    // loading `root`, and `info.ramdisk` / `info.entropy` stay RW+NX here
+    // (`entropy` is marked RO+NX once wiped by `executive::entropy`).
+    protect_direct_ro(
+        &mut t,
+        info_phys.raw(),
+        size_of::<BootInfo>().div_ceil(4096),
+    )?;
+    protect_direct_ro(&mut t, mmap_phys.raw(), MMAP_PAGES)?;
+    for module in info.modules() {
+        let pages = usize_from_u64(module.size.div_ceil(4096));
+        protect_direct_ro(&mut t, module.phys, pages)?;
     }
     Ok(root)
 }
@@ -688,6 +720,9 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         &pt_arch,
         &pe,
         Pa::new(image_phys),
+        &info,
+        info_phys,
+        Pa::new(mmap_phys),
         &mmap[..len],
         desc_size,
     )?;
